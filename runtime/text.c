@@ -1380,16 +1380,22 @@ TsString *ts_str_trim(TsString *s, int32_t start, int32_t end) {
 
 TsString *ts_str_repeat(TsString *s, double n) {
   int64_t k = to_integer(n);
-  if (k < 0) trap("repeat count must not be negative");
-  // `"x".repeat(Infinity)` saturates to the largest integer, and the length
-  // would overflow before anything tried to allocate it.
-  if (k > 0 && s->len > 0 && k > (INT64_MAX - 1) / s->len) {
-    trap("repeated string is too long");
+  if (k < 0 || isinf(n)) tsi_throw_named("RangeError", "Invalid count value");
+  if (k == 0 || s->len == 0) return ts_str_new_lit("");
+  if (k == 1) { ts_str_dup(s); return s; }
+  if (k > (INT64_MAX - 1) / s->len) {
+    tsi_throw_named("RangeError", "Invalid string length");
   }
   int64_t total = s->len * k;
   char *buf = bump((size_t)total + 1);
-  const char *d = ts_str_flatten(s);
-  for (int64_t i = 0; i < k; i++) memcpy(buf + i * s->len, d, (size_t)s->len);
+  memcpy(buf, ts_str_flatten(s), (size_t)s->len);
+  // Each copy doubles the completed prefix. The last copy consumes only
+  // the remaining bytes, so source and destination never overlap.
+  for (int64_t filled = s->len; filled < total;) {
+    int64_t count = filled < total - filled ? filled : total - filled;
+    memcpy(buf + filled, buf, (size_t)count);
+    filled += count;
+  }
   buf[total] = 0;
   return tsi_str_known(buf, total, s->u16len * k);
 }

@@ -39,8 +39,8 @@ void *tsi_error_new(const char *message);
 
 // The same with the `name` filled in, for a rejection that has to read as
 // node's: `fetch` rejects with a `TypeError` where the URL will not parse and
-// with an `Error` where the connection failed, and `e.name` is what tells the
-// two apart. A program whose `Error` has no `name` field gets the message
+// with an `Error` where the connection failed. Reachable built-in subclasses
+// use their compiler-supplied layouts, preserving `instanceof` as well as name. A program whose `Error` has no `name` field gets the message
 // alone, exactly as `tsi_throw_named` does.
 void *tsi_error_named(const char *name, const char *message);
 

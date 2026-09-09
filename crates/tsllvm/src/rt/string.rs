@@ -51,7 +51,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_str_upper", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_lower", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_trim", "ptr", &["ptr", "i32", "i32"], Flag::NOUNWIND),
-    rt("ts_str_repeat", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_str_repeat", "ptr", &["ptr", "double"], Flag::NONE),
     rt("ts_str_pad", "ptr", &["ptr", "double", "ptr", "i32"], Flag::NOUNWIND),
     rt("ts_str_replace", "ptr", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),
     rt("ts_str_char_code_at", "double", &["ptr", "double"], Flag::NOUNWIND),

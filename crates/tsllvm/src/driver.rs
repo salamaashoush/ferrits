@@ -697,6 +697,8 @@ fn build_via_mir(
             class_roots.insert(name.to_string());
         }
     }
+    // Named native errors are allocated through the same startup registry.
+    class_roots.extend(analysis.synth_errors.iter().cloned());
     // The thunk that presents a named function as a closure calls it by name,
     // and the thunk is written from `fn_thunks` rather than from a body.
     for name in &b.fn_thunks {

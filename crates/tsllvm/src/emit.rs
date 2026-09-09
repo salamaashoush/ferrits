@@ -458,6 +458,8 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(m, "@tsi_desc_count = constant i32 {}", desc_ops.len());
         let _ = writeln!(m, "@tsi_desc_ops = constant [{} x ptr] [{}]", desc_ops.len(), desc_ops.join(", "));
 
+        m.push_str(&self.desc_resolve_body());
+
         // String literals are constants in read-only memory with a count of
         // zero, which is what marks them persistent so a release leaves them
         // alone rather than faulting on a write.
@@ -1140,6 +1142,20 @@ impl<'a> Emitter<'a> {
                 entry,
                 "  call void @ts_set_error_layout(i64 {off}, i64 {name_off}, i64 {size}, ptr {vt}, ptr {ops}, i64 {kind})"
             );
+            if size != 0 && !self.a.synth_errors.is_empty() {
+                let mut layouts = Vec::new();
+                for name in &self.a.synth_errors {
+                    let size = self.a.classes[name].size;
+                    let kind = self.kind_word(&FieldOwner::Class(name.clone())).unwrap_or(0);
+                    let symbol = format!("ts.error.name.{name}");
+                    self.pending_globals.push(Self::napi_cstr(&symbol, name));
+                    layouts.push(format!("{{ ptr, i64, ptr, i64 }} {{ ptr @{symbol}, i64 {size}, ptr @vt.{name}, i64 {kind} }}"));
+                }
+                let count = layouts.len();
+                self.pending_globals.push(format!("@ts.error.layouts = private constant [{count} x {{ ptr, i64, ptr, i64 }}] [{}]\n", layouts.join(", ")));
+                self.rt_used("ts_set_named_error_layouts");
+                let _ = writeln!(entry, "  call void @ts_set_named_error_layouts(ptr @ts.error.layouts, i64 {count})");
+            }
             // The same for `CancellationError`, which the runtime builds when
             // a task is cancelled with no reason of its own. It is a subclass,
             // so it has a vtable of its own and a size the base's does not
@@ -3197,6 +3213,32 @@ impl<'a> Emitter<'a> {
     /// the program's sorted set of them.
     fn desc_id(&self, ty: &Ty) -> i64 {
         self.desc_types.iter().position(|t| t == ty).map_or(-1, |i| i as i64)
+    }
+
+    /// A base-class operand still owns the derived allocation. Resolve its
+    /// descriptor from the shared layout number before either emitted code or
+    /// a runtime helper boxes it. Non-class descriptors never inspect a header.
+    fn desc_resolve_body(&self) -> String {
+        let mut input = Vec::new();
+        let mut layouts = Vec::new();
+        let mut results = String::new();
+        for (id, ty) in self.desc_types.iter().enumerate() {
+            let Ty::Class(class) = ty else { continue };
+            if self.a.classes.get(class).is_some_and(|c| c.polymorphic) {
+                input.push(format!("i64 {id}, label %class"));
+            }
+            if let Some(layout) = self.a.layout_id(&FieldOwner::Class(class.clone())) {
+                layouts.push(format!("i32 {layout}, label %desc{id}"));
+                let _ = writeln!(results, "desc{id}:\n  ret i64 {id}");
+            }
+        }
+        if input.is_empty() {
+            return "\ndefine hidden i64 @tsi_desc_resolve(ptr %value, i64 %id) #0 {\n  ret i64 %id\n}\n".into();
+        }
+        format!(
+            "\ndefine hidden i64 @tsi_desc_resolve(ptr %value, i64 %id) #0 {{\nentry:\n  %null = icmp eq ptr %value, null\n  br i1 %null, label %keep, label %type\ntype:\n  switch i64 %id, label %keep [ {} ]\nclass:\n  %at = getelementptr inbounds i8, ptr %value, i64 -4\n  %kind = load i32, ptr %at\n  %shifted = lshr i32 %kind, 8\n  %layout = and i32 %shifted, 1048575\n  switch i32 %layout, label %keep [ {} ]\n{results}keep:\n  ret i64 %id\n}}\n",
+            input.join(" "), layouts.join(" ")
+        )
     }
 
     /// A `TsString` this file wrote for itself, persistent the way an interned
@@ -5741,6 +5783,13 @@ impl<'a> Emitter<'a> {
                     // operand already having been moved in by `rc.rs`.
                     crate::ty::SumSlot::Desc => {
                         let id = desc.as_ref().map_or(-1, |t| self.desc_id(t));
+                        let id = if matches!(desc, Some(Ty::Class(c)) if self.a.classes.get(c).is_some_and(|c| c.polymorphic)) {
+                            let actual = self.t();
+                            self.line(format!("{actual} = call i64 @tsi_desc_resolve(ptr {v}, i64 {id})"));
+                            actual
+                        } else {
+                            id.to_string()
+                        };
                         self.rt_used("ts_alloc_raw");
                         let p = self.t();
                         self.line(format!(
@@ -7191,6 +7240,21 @@ fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
                     seen.insert(t.clone());
                 }
             }
+        }
+    }
+    // A base-typed operand can hold any descendant. Walk each ancestry once
+    // instead of comparing every described base with every declared class.
+    let bases: BTreeSet<_> = seen.iter().filter_map(|ty| match ty {
+        Ty::Class(c) => Some(c.clone()), _ => None,
+    }).collect();
+    for class in a.classes.keys() {
+        let mut ancestor = Some(class.as_str());
+        while let Some(name) = ancestor {
+            if bases.contains(name) {
+                seen.insert(Ty::Class(class.clone()));
+                break;
+            }
+            ancestor = a.classes.get(name).and_then(|c| c.base.as_deref());
         }
     }
     seen.into_iter().collect()

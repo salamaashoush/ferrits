@@ -572,7 +572,12 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
 // caught exception is tagged where it is caught rather than where it was
 // thrown: only the throw site knows the type, and only the catch site knows
 // that anybody wants one.
+// Standalone runtime probes have no emitted module. Compiled programs supply
+// the resolver, using the same layout numbers as their ordinary allocations.
+extern int64_t tsi_desc_resolve(void *, int64_t) __attribute__((weak));
+
 void *tsi_unknown_desc(void *v, int64_t id) {
+  if (tsi_desc_resolve) id = tsi_desc_resolve(v, id);
   void *box = ts_alloc_raw(16, TS_OBJ_DESC);
   memcpy(box, &id, sizeof id);
   memcpy((char *)box + 8, &v, sizeof v);

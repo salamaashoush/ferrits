@@ -100,20 +100,7 @@ void *ts_exc_unknown_of(void *v, const TsElemOps *ops) {
 }
 
 void *ts_current_exc_unknown(void) {
-  void *v = tsi_exc;
-  if (!v) return NULL;
-  const TsElemOps *ops = tsi_exc_ops;
-  int slot;
-  switch (ops ? ops->any : TSI_ANY_NONE) {
-    // A rethrow: what was caught as an `unknown` is thrown as one.
-    case TSI_ANY_UNKNOWN: return v;
-    case TSI_ANY_STR: slot = TSI_UNK_STR; break;
-    case TSI_ANY_BOOL: slot = TSI_UNK_BOOL; break;
-    case TSI_ANY_ARR: slot = TSI_UNK_ARR; break;
-    case TSI_ANY_REC: slot = TSI_UNK_REC; break;
-    default: return tsi_unknown_desc(v, ops ? ops->desc : -1);
-  }
-  return tsi_unknown(v, slot);
+  return ts_exc_unknown_of(tsi_exc, tsi_exc_ops);
 }
 
 // The same value, for a handler that does not name it.
@@ -200,13 +187,33 @@ void ts_set_error_layout(int64_t off, int64_t name_off, int64_t size, void *vtab
   error_kind = (int32_t)kind;
 }
 
-// A zeroed `Error` with its header and vtable filled in, for every message
-// the runtime builds one around.
-void *tsi_error_alloc(void) {
-  void *e = ts_alloc((int64_t)tsi_error_size);
-  if (error_kind) ts_header(e)->kind = error_kind;
-  if (tsi_error_vtable) memcpy(e, &tsi_error_vtable, sizeof tsi_error_vtable);
+// The compiler supplies the built-in subclasses reachable in this program.
+// Their inherited fields use the base offsets, while size, vtable and tracing
+// identity belong to the actual class.
+typedef struct TsErrorLayout {
+  const char *name;
+  int64_t size;
+  void *vtable;
+  int64_t kind;
+} TsErrorLayout;
+
+static const TsErrorLayout *named_error_layouts;
+static int64_t named_error_count;
+
+void ts_set_named_error_layouts(const void *layouts, int64_t count) {
+  named_error_layouts = layouts;
+  named_error_count = count;
+}
+
+static void *error_alloc(size_t size, void *vtable, int32_t kind) {
+  void *e = ts_alloc((int64_t)size);
+  if (kind) ts_header(e)->kind = kind;
+  if (vtable) memcpy(e, &vtable, sizeof vtable);
   return e;
+}
+
+void *tsi_error_alloc(void) {
+  return error_alloc(tsi_error_size, tsi_error_vtable, error_kind);
 }
 
 // The message of a thrown Error, or NULL when there is none to print. Read
@@ -279,16 +286,25 @@ void *tsi_error_new(const char *message) {
   return e;
 }
 
-// The same, carrying the name node's own error would have had.
-//
-// A rejection is where this is needed rather than a throw: `fetch` rejects
-// with a `TypeError` and every other failure of it with an `Error`, and the
-// two are told apart by `e.name` alone, there being one `Error` class here.
+// Shared by immediate throws and asynchronous rejections. The name chooses
+// an allocation once; changing the object's name later never changes its class.
 void *tsi_error_named(const char *name, const char *message) {
-  void *e = tsi_error_new(message);
-  if (!e || !tsi_error_name_off) return e;
-  TsString *own = ts_str_new_lit(name);
-  memcpy((char *)e + tsi_error_name_off, &own, sizeof own);
+  if (!tsi_error_size) return NULL;
+  void *e = NULL;
+  for (int64_t i = 0; i < named_error_count; ++i) {
+    const TsErrorLayout *layout = &named_error_layouts[i];
+    if (strcmp(name, layout->name) == 0) {
+      e = error_alloc((size_t)layout->size, layout->vtable, (int32_t)layout->kind);
+      break;
+    }
+  }
+  if (!e) e = tsi_error_alloc();
+  TsString *msg = ts_str_new_lit(message);
+  memcpy((char *)e + tsi_error_msg_off, &msg, sizeof msg);
+  if (tsi_error_name_off) {
+    TsString *own = ts_str_new_lit(name);
+    memcpy((char *)e + tsi_error_name_off, &own, sizeof own);
+  }
   return e;
 }
 
@@ -312,22 +328,9 @@ void *tsi_error_named(const char *name, const char *message) {
   exit(1);
 }
 
-// The same, carrying the name node's own error would have had.
-//
-// There is one `Error` class here and no `SyntaxError` to be an instance of,
-// so what a program can read is `e.name` and what an uncaught one prints; both
-// come from this field, and filling it is the difference between a message
-// that reads like node's and one that says `Error` where node says
-// `SyntaxError`. `e instanceof SyntaxError` is a compile error naming the
-// class, which is the contract rather than a gap.
 [[noreturn]] void tsi_throw_named(const char *name, const char *message) {
-  if (!tsi_error_size || !tsi_error_name_off) tsi_throw_message(message);
-  TsString *msg = ts_str_new_lit(message);
-  void *err = tsi_error_alloc();
-  memcpy((char *)err + tsi_error_msg_off, &msg, sizeof msg);
-  TsString *own = ts_str_new_lit(name);
-  memcpy((char *)err + tsi_error_name_off, &own, sizeof own);
-  ts_throw(err, tsi_error_ops);
+  if (!tsi_error_size) tsi_throw_message(message);
+  ts_throw(tsi_error_named(name, message), tsi_error_ops);
 }
 
 [[noreturn]] void tsi_throw_message(const char *message) {
