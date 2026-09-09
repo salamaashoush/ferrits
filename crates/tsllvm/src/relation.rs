@@ -366,7 +366,9 @@ impl TypeRelation<'_> {
         if sh.fields.is_empty() || sh.null_proto || !sh.brands.is_empty() {
             return false;
         }
-        if !narrowing && sh.fields.iter().all(|f| matches!(f.ty.inner(), Ty::Fn(_))) {
+        if !narrowing && sh.fields.iter().all(|f| matches!(f.ty.inner(), Ty::Fn(_)))
+            && sh.fields.iter().any(|f| self.data_member(got, &f.name).is_none())
+        {
             return false;
         }
         // A member of a discriminated union is told apart by the layout
@@ -444,6 +446,28 @@ impl TypeRelation<'_> {
         self.same_layout(a, b, &mut Vec::new())
     }
 
+    /// Physical layout aliases, shared by view propagation, release, and
+    /// collection. Bucket by field names and representations before comparing
+    /// recursive slots; unrelated layouts need no pairwise type checks.
+    pub(crate) fn layout_twins(&self) -> Vec<Vec<u32>> {
+        let mut buckets: rustc_hash::FxHashMap<_, Vec<u32>> = Default::default();
+        let mut twins: Vec<_> = (0..self.a.shapes.len() as u32).map(|i| vec![i]).collect();
+        for (i, shape) in self.a.shapes.iter().enumerate() {
+            if shape.iface { continue; }
+            let key: Vec<_> = shape.fields.iter().map(|f| (f.name.as_str(), f.repr)).collect();
+            let bucket = buckets.entry(key).or_default();
+            for other in bucket.iter().copied() {
+                if self.interchangeable(i as u32, other) {
+                    twins[i].push(other);
+                    twins[other as usize].push(i as u32);
+                }
+            }
+            bucket.push(i as u32);
+        }
+        for group in &mut twins { group.sort_unstable(); }
+        twins
+    }
+
     /// Whether an assertion from `got` to `want` changes the brand and
     /// nothing else, which is how a program makes a branded value at all: a
     /// brand is a signature no value has, so `tsc` refuses every assignment
@@ -488,6 +512,12 @@ impl TypeRelation<'_> {
                     None => !narrowing && (f.ty.is_opt() || f.ty == Ty::Unknown),
                 };
             };
+            if let Some(held) = self.data_member(got, &f.name)
+                && matches!(held.inner(), Ty::Fn(_))
+            {
+                return self.compatible(&held, &f.ty)
+                    || (narrowing && self.compatible(&f.ty, &held));
+            }
             match self.bound_method(got, &f.name) {
                 Some(sig) => self.compatible(&Ty::Fn(Box::new(sig)), f.ty.inner()),
                 // A member the interface declared optional need not be there,
@@ -548,20 +578,13 @@ impl TypeRelation<'_> {
     }
 
     pub(crate) fn bound_method(&self, got: &Ty, name: &str) -> Option<crate::ty::FnTy> {
-        // Records and callable values expose declared function properties.
-        // The witness reads the current property through its storage ABI.
-        if matches!(got.inner(), Ty::Shape(_) | Ty::Fn(_)) {
-            let s = got.named_shape()?;
-            let (_, f) = self.a.shapes.get(s as usize)?.field(name)?;
-            let Ty::Fn(sig) = &f.ty else { return None };
-            return Some((**sig).clone());
-        }
-        // A witness reaches a member through its table, and a witness over
-        // one carries a call through that entry.
-        if let Ty::Iface(s) = got.inner() {
-            let (_, f) = self.a.shapes.get(*s as usize)?.field(name)?;
-            let Ty::Fn(sig) = f.ty.inner() else { return None };
-            return Some((**sig).clone());
+        // Callable data is read through the same member lookup for layouts,
+        // views, classes, getters, and function properties.
+        if let Some(held) = self.data_member(got, name) {
+            return match held.inner() {
+                Ty::Fn(sig) => Some((**sig).clone()),
+                _ => None,
+            };
         }
         // A class keeps its methods in a table of its own rather than as
         // fields, so a witness over one carries a call to the member the class
@@ -574,10 +597,7 @@ impl TypeRelation<'_> {
             if let Some(sig) = self.a.classes.get(c)?.methods.get(name) {
                 return Some(sig.as_value());
             }
-            // A closure in a prototype slot is a method of the class too.
-            let (_, f) = self.a.proto_slot(c, name)?;
-            let Ty::Fn(sig) = f.ty.inner() else { return None };
-            return Some((**sig).clone());
+            return None;
         }
         let m = crate::api::method(got.inner(), name)?;
         if !crate::api::thunkable(m) {

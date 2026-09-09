@@ -31,3 +31,22 @@ function retained(): unknown {
 }
 const retainedValue = retained();
 if (retainedValue instanceof Item) console.log(retainedValue.read());
+
+// Class function fields use the same callable-data getter/setter adapters.
+interface Callback { call: (n: number) => number }
+class CallbackItem { call: (n: number) => number = n => n + 1; }
+const callbackItem = new CallbackItem();
+const callbackView: Callback = callbackItem;
+const detached = callbackView.call;
+callbackView.call = n => n + 2;
+console.log(detached(40), callbackItem.call(40), callbackView.call(40));
+const callbackValue: unknown = callbackView;
+console.log(callbackValue instanceof CallbackItem);
+
+function storedViews(): Value[] {
+  const extra: Extra = new Item();
+  const value: Value = extra;
+  return [value];
+}
+const storedView: unknown = storedViews()[0]!;
+if (storedView instanceof Item) console.log(storedView.read());

@@ -54,7 +54,7 @@ pub struct ViewArm {
 }
 
 impl WitnessTable {
-    /// Release, canonical identity, and value erasure precede member entries.
+    /// Receiver element ops, canonical identity, and erasure precede member entries.
     pub const HEADER_SLOTS: u32 = 3;
 }
 

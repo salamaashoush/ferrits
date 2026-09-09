@@ -85,7 +85,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_function_property_has", "i32", &["ptr", "ptr"], Flag::NONE),
     rt("ts_check_initialized", "void", &["ptr", "ptr"], Flag::NONE),
     // A witness: the value that crossed into a structural type, and letting go
-    // of one. Slot zero of its table is the release for that value.
+    // of one. Slot zero holds the element operations for that value.
     rt("ts_iface_identity", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_iface_value", "ptr", &["ptr"], Flag::NONE),
     rt("ts_iface_drop", "void", &["ptr"], Flag::NOUNWIND),

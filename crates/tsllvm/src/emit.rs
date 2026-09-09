@@ -437,7 +437,7 @@ impl<'a> Emitter<'a> {
     pub fn analyse_cycles(&mut self, bodies: &[Body]) {
         self.desc_types = described_types(bodies, self.a);
         self.cyclic = crate::cycle::analyse(
-            self.a, &self.envs, &self.desc_types,
+            self.a, &self.envs, &self.desc_types, &self.witnesses,
             reaches_helper(bodies, |name| name == "ts_function_property_set"),
         );
     }
@@ -1497,18 +1497,7 @@ impl<'a> Emitter<'a> {
 
     fn witness_table(&mut self, sym: &str, table: &crate::mir::WitnessTable) -> String {
         let mut slots = Vec::new();
-        match crate::rc::counting_ops(&table.receiver) {
-            Some((_, drop)) => {
-                self.rt_used(drop);
-                slots.push(format!("ptr @{drop}"));
-            }
-            None if crate::mir::rc_managed(&table.receiver) => {
-                let owner = self.layout_of(&table.receiver).expect("a layout for a witnessed value");
-                let d = self.layout_drop(&owner);
-                slots.push(format!("ptr @{d}"));
-            }
-            None => slots.push("ptr null".to_string()),
-        }
+        slots.push(format!("ptr {}", self.elem_ops_symbol(&table.receiver)));
         let identity = match table.receiver.inner() {
             Ty::Fn(_) => Some("ts_closure_identity"),
             Ty::Iface(_) => Some("ts_iface_identity"),
@@ -1794,6 +1783,7 @@ impl<'a> Emitter<'a> {
             Ty::Channel(_) => self.rt_eops("@ts_elem_channel"),
             Ty::TracingChannel(_) => self.rt_eops("@ts_elem_tracing"),
             Ty::Fn(_) => self.rt_eops("@ts_elem_closure"),
+            Ty::Iface(_) => self.rt_eops("@ts_elem_iface"),
             // A union in a container is counted like any other object the
             // compiler laid out. Without this the element operations were
             // null, so an array of them released nothing it held. A `Sum` and
@@ -6482,10 +6472,8 @@ impl<'a> Emitter<'a> {
                 self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({})", parts.join(", ")));
                 (t, ret_ll.into())
             }
-            // A method reached through a witness. Entries follow the release
-            // and identity operations. Each entry is bound to the receiver,
-            // so the value goes in
-            // first and the call is a load and an indirect.
+            // A method reached through a witness. Entries follow the shared
+            // header. Each entry takes the receiver first.
             Callee::Bound { witness, slot } => {
                 let (w, _) = self.operand(b, witness);
                 let dp = self.t();

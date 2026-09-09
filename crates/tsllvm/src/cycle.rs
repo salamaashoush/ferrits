@@ -117,7 +117,8 @@ impl Cyclic {
                 .id
                 .contains_key(&FieldOwner::Class(c.clone()))
                 .then_some(CHILD_OBJECT),
-            Ty::Shape(i) | Ty::Iface(i) => self
+            Ty::Iface(_) => Some(CHILD_OBJECT),
+            Ty::Shape(i) => self
                 .id
                 .contains_key(&FieldOwner::Shape(*i))
                 .then_some(CHILD_OBJECT),
@@ -179,11 +180,20 @@ pub fn analyse(
     a: &Analysis,
     envs: &[Vec<EnvSlot>],
     described: &[Ty],
+    witnesses: &std::collections::BTreeMap<String, crate::mir::WitnessTable>,
     function_properties: bool,
 ) -> Cyclic {
+    let mut receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
+    for table in witnesses.values() {
+        if let Some(view) = table.view {
+            receivers.entry(view).or_default().push(table.receiver.clone());
+        }
+    }
+    for types in receivers.values_mut() { types.sort(); types.dedup(); }
     let mut g = Graph {
         a,
         described,
+        receivers,
         edges: HashMap::default(),
         nodes: Vec::new(),
         has_closures: false,
@@ -282,6 +292,7 @@ fn owner_key(o: &FieldOwner) -> (u8, u32, String) {
 struct Graph<'a> {
     a: &'a Analysis,
     described: &'a [Ty],
+    receivers: HashMap<u32, Vec<Ty>>,
     edges: HashMap<FieldOwner, Vec<FieldOwner>>,
     nodes: Vec<FieldOwner>,
     /// Whether the program has a lambda at all. A slot of function type in one
@@ -397,7 +408,17 @@ impl Graph<'_> {
                     }
                 }
             }
-            Ty::Shape(i) | Ty::Iface(i) => {
+            Ty::Iface(i) => {
+                // A witness owns its actual receiver, not fields of its view.
+                // The runtime follows this edge through the table's element ops.
+                for receiver in self.receivers.get(i).into_iter().flatten() {
+                    self.reach(receiver, out, seen, depth + 1);
+                }
+            }
+            Ty::Shape(i) => {
+                for twin in self.a.layout_twins.get(*i as usize).into_iter().flatten() {
+                    push(FieldOwner::Shape(*twin), out);
+                }
                 push(FieldOwner::Shape(*i), out);
                 // A structural slot can contain any recorded prefix-compatible
                 // allocation, including another index with the same fields.

@@ -966,12 +966,20 @@ void *ts_iface_value(void *p) {
 }
 
 void ts_iface_drop(void *p) {
-  if (!ts_obj_release(p)) return;
+  if (!p || p == tsi_null) return;
+  TsCounted *h = tsi_child_of(p, TS_CHILD_OBJECT);
+  if (!ts_obj_release(p)) {
+    if (tsi_traceable(h)) tsi_cycle_candidate(h);
+    return;
+  }
   TsIface *w = p;
-  void (*drop)(void *) = (void (*)(void *))w->vt[0];
-  if (drop) drop(w->data);
-  ts_free(p, (int64_t)sizeof(TsIface));
+  const TsElemOps *ops = w->vt[0];
+  if (ops && ops->drop) ops->drop(w->data);
+  tsi_cycle_free(h);
 }
+
+TS_ELEM_OPS_CHILD(ts_elem_iface, void, ts_obj_dup, ts_iface_drop, TSI_ANY_NONE,
+                  TS_CHILD_OBJECT);
 
 void *ts_closure_new(void *code, void *env) {
   TsClosureRef *c = ts_alloc(sizeof(TsClosureRef));

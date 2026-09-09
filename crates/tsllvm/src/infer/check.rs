@@ -19,7 +19,7 @@ enum MemberBody<'a> {
 
 
 impl<'a> Infer<'a> {
-    fn type_relation(&self) -> crate::relation::TypeRelation<'_> {
+    pub(super) fn type_relation(&self) -> crate::relation::TypeRelation<'_> {
         crate::relation::TypeRelation {
             a: &self.a,
             boxed: &self.boxed,
@@ -917,7 +917,6 @@ impl<'a> Infer<'a> {
         if viewed.is_empty() {
             return viewed;
         }
-        let relation = self.type_relation();
         let layouts: Vec<u32> =
             (0..self.a.shapes.len() as u32).filter(|i| !self.a.shapes[*i as usize].iface).collect();
         loop {
@@ -933,13 +932,7 @@ impl<'a> Infer<'a> {
                 if viewed.contains(i) {
                     continue;
                 }
-                let sh = &self.a.shapes[*i as usize];
-                let twin = known.iter().any(|v| {
-                    let other = &self.a.shapes[*v as usize];
-                    other.fields.len() == sh.fields.len()
-                        && other.fields.iter().zip(&sh.fields).all(|(a, b)| a.name == b.name)
-                        && relation.interchangeable(*i, *v)
-                });
+                let twin = self.a.layout_twins[*i as usize].iter().any(|v| known.contains(v));
                 if twin {
                     viewed.insert(*i);
                     grew = true;
@@ -957,25 +950,11 @@ impl<'a> Infer<'a> {
         if pairs.is_empty() {
             return HashMap::default();
         }
-        let relation = self.type_relation();
-        let layouts: Vec<u32> =
-            (0..self.a.shapes.len() as u32).filter(|i| !self.a.shapes[*i as usize].iface).collect();
-        let twins = |of: u32| -> Vec<u32> {
-            let len = self.a.shapes[of as usize].fields.len();
-            layouts
-                .iter()
-                .copied()
-                .filter(|i| {
-                    *i == of
-                        || (self.a.shapes[*i as usize].fields.len() == len
-                            && relation.interchangeable(*i, of))
-                })
-                .collect()
-        };
+        let twins = |of: u32| &self.a.layout_twins[of as usize];
         let mut out: HashMap<u32, Vec<u32>> = HashMap::default();
         for (wide, narrow) in pairs {
             let wides = twins(wide);
-            for a in twins(narrow) {
+            for &a in twins(narrow) {
                 out.entry(a).or_default().extend(wides.iter().copied());
             }
         }

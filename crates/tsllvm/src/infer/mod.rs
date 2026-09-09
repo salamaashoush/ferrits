@@ -1301,6 +1301,8 @@ pub struct Analysis {
     /// what makes the seventh member present only where it can be reached:
     /// the narrowing, the printer and the release all read it.
     pub described: Vec<Ty>,
+    /// Indices with interchangeable physical layouts, including each index itself.
+    pub layout_twins: Vec<Vec<u32>>,
     /// Unions with no layout in common, indexed by `Ty::Sum`.
     pub sums: Vec<SumInfo>,
     /// The one sum whose members name it: what an alias that expands into
@@ -3461,6 +3463,7 @@ fn analyze_once<'a>(
     inf.a.number_union_classes();
 
     *boxed_out = inf.boxed.borrow().iter().cloned().collect();
+    inf.a.layout_twins = inf.type_relation().layout_twins();
     inf.a.widened = inf.widened_closed();
     // The layouts the relation made views of, and then every type the
     // analysis recorded read with them as views: a decision made at one

@@ -122,24 +122,30 @@ static inline TsArray *as_array(const TsCounted *h) {
   return (TsArray *)__builtin_assume_aligned((void *)(uintptr_t)h, alignof(TsArray));
 }
 
-// Described boxes own one value. The compiler supplies its existing element
-// operations, indexed by the same descriptor id used for unboxing.
+// Described boxes and structural witnesses each own one value. Both use
+// the receiver's existing element operations for traversal and release.
 extern const TsElemOps *const tsi_desc_ops[] __attribute__((weak));
 extern const int32_t tsi_desc_count __attribute__((weak));
 
-static int is_desc(const TsCounted *h) {
-  return (h->kind & TS_KIND_MASK) == TS_OBJ_DESC;
+static int is_value_wrapper(const TsCounted *h) {
+  int kind = h->kind & TS_KIND_MASK;
+  return kind == TS_OBJ_DESC || kind == TS_OBJ_IFACE;
 }
 
-static const TsElemOps *desc_ops(const TsCounted *h) {
+static const TsElemOps *wrapped_ops(const TsCounted *h) {
+  if ((h->kind & TS_KIND_MASK) == TS_OBJ_IFACE) {
+    void *const *table = ts_load_ptr((const char *)h + TS_HDR + 8);
+    return table[0];
+  }
   if (!tsi_desc_ops || !&tsi_desc_count) return NULL;
   int64_t id;
   memcpy(&id, (const char *)h + TS_HDR, sizeof id);
   return id >= 0 && id < tsi_desc_count ? tsi_desc_ops[id] : NULL;
 }
 
-static void *desc_value(const TsCounted *h) {
-  return ts_load_ptr((const char *)h + TS_HDR + 8);
+static void *wrapped_value(const TsCounted *h) {
+  int offset = (h->kind & TS_KIND_MASK) == TS_OBJ_IFACE ? 0 : 8;
+  return ts_load_ptr((const char *)h + TS_HDR + offset);
 }
 
 // Whether the walk can follow this value.
@@ -154,8 +160,8 @@ static int traceable(const TsCounted *h) {
     const TsArray *a = as_array(h);
     return a->eops && a->eops->child != TS_CHILD_NONE && !a->owner;
   }
-  if (is_desc(h)) {
-    const TsElemOps *ops = desc_ops(h);
+  if (is_value_wrapper(h)) {
+    const TsElemOps *ops = wrapped_ops(h);
     return ops && ops->child != TS_CHILD_NONE;
   }
   if (is_target(h)) return 1;
@@ -192,9 +198,9 @@ static inline void check_traceable(const TsCounted *h) { (void)h; }
 // the escape analysis put in a frame has a zeroed header and no layout number,
 // and it arrives here through a field of exactly the type that does.
 static void children(TsCounted *h, TsVisit visit) {
-  if (is_desc(h)) {
-    const TsElemOps *ops = desc_ops(h);
-    TsCounted *c = ops ? tsi_child_of(desc_value(h), ops->child) : NULL;
+  if (is_value_wrapper(h)) {
+    const TsElemOps *ops = wrapped_ops(h);
+    TsCounted *c = ops ? tsi_child_of(wrapped_value(h), ops->child) : NULL;
     if (c) visit(c);
     return;
   }
@@ -265,7 +271,7 @@ static void free_block(TsCounted *h) {
     tsi_array_free_blocks(as_array(h));
     return;
   }
-  if (is_desc(h)) {
+  if (is_value_wrapper(h)) {
     ts_free((char *)h + TS_HDR, 16);
     return;
   }
@@ -369,10 +375,10 @@ void tsi_collect_child(TsCounted *c) {
 // else is released here, which is what stops a cycle of objects holding
 // strings from taking the strings with it.
 static void release_white(TsCounted *h) {
-  if (is_desc(h)) {
-    const TsElemOps *ops = desc_ops(h);
+  if (is_value_wrapper(h)) {
+    const TsElemOps *ops = wrapped_ops(h);
     if (ops && ops->drop) {
-      void *v = desc_value(h);
+      void *v = wrapped_value(h);
       TsCounted *c = tsi_child_of(v, ops->child);
       if (!c || !traceable(c)) ops->drop(v);
     }
