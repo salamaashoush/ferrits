@@ -4357,13 +4357,21 @@ impl<'a> Infer<'a> {
         // object, which is the one JavaScript needs, `typeof null` being
         // `"object"`.
         //
-        // Only the strict tests. `x != null` rules out `undefined` as well,
-        // and for a tagged type that is the null pointer rather than a member,
-        // so there would be nothing left to say it had gone.
-        if remove.null && !remove.undef && matches!(cur.inner(), Ty::Sum(_) | Ty::Unknown) {
-            let keep = want_nonnull != positive;
-            if let Some(r) = self.narrow_shape(target, keep, |t| matches!(t, Ty::Null)) {
-                return r;
+        let explicit_nullish_test = matches!(test, Expression::BinaryExpression(_));
+        // A failed truthiness test can still be zero, false, or an empty
+        // string. Only an explicit equality test proves a nullish value.
+        let keep_nullish = want_nonnull != positive;
+        let tagged_nullish_test = matches!(cur.inner(), Ty::Sum(_))
+            || (cur.inner() == &Ty::Unknown && remove.null && !remove.undef);
+        if tagged_nullish_test && (!keep_nullish || explicit_nullish_test) {
+            let keep = keep_nullish;
+            if let Some(mut narrowed) = self.narrow_shape(target, keep, |t| {
+                (*t == Ty::Null && remove.null) || (*t == Ty::Undef && remove.undef)
+            }) {
+                if !keep && remove.undef {
+                    self.narrow_chain_bases(target, &mut narrowed);
+                }
+                return narrowed;
             }
         }
         if want_nonnull != positive {
@@ -4440,9 +4448,12 @@ impl<'a> Infer<'a> {
         };
         let kept: Vec<Ty> = members.iter().filter(|m| pred(m) == keep).cloned().collect();
         let nullish = cur.nullish().unwrap_or(Nullish { null: false, undef: false });
-        // Neither `null` nor `undefined` is an array, so both survive only on
-        // the branch where the test failed.
-        let left = if keep { Nullish { null: false, undef: false } } else { nullish };
+        // Nullish values obey the same predicate whether carried in the
+        // tagged members or in an option around them.
+        let left = Nullish {
+            null: nullish.null && pred(&Ty::Null) == keep,
+            undef: nullish.undef && pred(&Ty::Undef) == keep,
+        };
         let narrowed = self.tagged_of(kept, &members, &of, left);
         if narrowed == cur {
             return None;
@@ -4759,7 +4770,7 @@ impl<'a> Infer<'a> {
         // around it, so what goes is that member and the option both.
         if matches!(cur.inner(), Ty::Sum(_) | Ty::Unknown) {
             return self
-                .narrow_shape(target, false, |t| matches!(t, Ty::Null))
+                .narrow_shape(target, false, |t| matches!(t, Ty::Null | Ty::Undef))
                 .unwrap_or_default();
         }
         if !cur.is_opt() {

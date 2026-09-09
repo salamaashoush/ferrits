@@ -2060,12 +2060,12 @@ impl<'a> Infer<'a> {
     }
 
     /// Close a speculative resolution and forget only instances that read
-    /// unfinished declarations. Keep both representation caches in step.
+    /// unfinished declarations, including recursive alias reservations.
     fn discard_provisional_instances(&mut self, outer: Option<Vec<InstantiationKey>>) -> bool {
         let made = std::mem::replace(&mut self.fresh_instances, outer).unwrap_or_default();
         for key in &made {
             self.instantiations.remove(key);
-            self.call_instantiations.remove(key);
+            self.alias_sums.remove(key);
         }
         !made.is_empty()
     }
@@ -2499,6 +2499,54 @@ impl<'a> Infer<'a> {
         fields
     }
 
+    /// Containers give recursion a finite representation: their element type
+    /// can refer to a reserved union without embedding that union's layout.
+    fn in_type_container(&mut self, resolve: impl FnOnce(&mut Self) -> Ty) -> Ty {
+        self.type_container_depth += 1;
+        let ty = resolve(self);
+        self.type_container_depth -= 1;
+        ty
+    }
+
+    /// Reserve the same tagged type for every occurrence before resolving its
+    /// members. Generic and ordinary aliases share this path and cache.
+    fn recursive_container_union(
+        &mut self,
+        key: InstantiationKey,
+        body: &'a TSType<'a>,
+        span: Span,
+    ) -> Ty {
+        if let Some((ty, pending)) = self.alias_sums.get(&key).cloned() {
+            if pending.is_some_and(|depth| self.type_container_depth <= depth) {
+                self.err(span, format!("`{}` has an unguarded recursive alias", key.1));
+                return Ty::Error;
+            }
+            return ty;
+        }
+        let index = self.a.sums.len() as u32;
+        let reserved = Ty::Sum(index);
+        self.a.sums.push(SumInfo { members: Vec::new() });
+        self.alias_sums.insert(key.clone(), (reserved.clone(), Some(self.type_container_depth)));
+        if let Some(log) = &mut self.fresh_instances {
+            log.push(key.clone());
+        }
+        let built = self.resolve(body);
+        let mut members = self.a.tagged_members(built.inner())
+            .unwrap_or_else(|| vec![built.inner().clone()]);
+        if let Ty::Opt(_, nullish) = &built {
+            if nullish.null { members.push(Ty::Null); }
+            if nullish.undef { members.push(Ty::Undef); }
+        }
+        members.sort();
+        members.dedup();
+        self.a.sums[index as usize].members = members;
+        // Absorbing unknown does not require an extra tagged type at uses of
+        // the alias. The reservation still describes recursive references.
+        let answer = if built == Ty::Unknown { built } else { reserved };
+        self.alias_sums.insert(key, (answer.clone(), None));
+        answer
+    }
+
     /// The value type of a lone index signature, which is what makes a type
     /// literal a record rather than a layout.
     ///
@@ -2512,7 +2560,7 @@ impl<'a> Infer<'a> {
             self.err(ix.span, format!("an index signature's keys must be strings; `{key}` is not"));
             return None;
         }
-        Some(self.resolve(&ix.type_annotation.type_annotation))
+        Some(self.in_type_container(|this| this.resolve(&ix.type_annotation.type_annotation)))
     }
 
     /// Interns an anonymous object layout, so `{x, y}` and `{y, x}` written in
@@ -3435,42 +3483,41 @@ impl<'a> Infer<'a> {
             else {
                 return Ty::Error;
             };
-            // An alias is a rewrite and has no layout to reserve, so one that
-            // rewrites into itself has no fixed point to stop at. Bounding it
-            // is what turns a stack overflow into a refusal naming the alias,
-            // which is what TypeScript's own TS2589 is; the depth is its.
-            // Named here rather than only at the general bound in `resolve`,
-            // because this is the shape that reaches it: an alias is a rewrite
-            // and has no layout to reserve, so one that rewrites into itself
-            // has no fixed point. A generic *interface* does have one, which
-            // is what `instantiations` below reserves.
-            // An alias for an object type does have a layout, so one that
-            // names itself can reserve it and fill it afterwards, exactly as a
-            // generic interface does below. That is the whole of what stopped
-            // `type Tree<T> = { value: T; kids: Tree<T>[] }` from resolving:
-            // the rewrite had no fixed point, and the layout is one.
-            //
-            // Only where it does name itself. A plain alias keeps rewriting
-            // and keeps interning its result, so two spellings of one object
-            // type stay one shape and nothing else here changes.
+            if recursive_container_body(g.body, name) {
+                let key = (g.file, name.to_string(),
+                    g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect());
+                let save = self.file;
+                self.file = g.file;
+                let outer = std::mem::replace(&mut self.ns_scope, ns_prefix(name));
+                self.type_params.push(args);
+                let ty = self.recursive_container_union(key, g.body, span);
+                self.type_params.pop();
+                self.ns_scope = outer;
+                self.file = save;
+                return ty;
+            }
+            // Recursive object aliases reserve their existing shape layout.
             if let TSType::TSTypeLiteral(lit) = g.body
                 && mentions_name(g.body, name)
             {
                 let key: Vec<Ty> =
                     g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
                 let id = (g.file, name.to_string(), key);
-                if let Some(i) = self.instantiations.get(&id) {
-                    return self.a.shape_ty(*i);
+                if let Some(ty) = self.instantiations.get(&id) {
+                    return match ty {
+                        Ty::Shape(i) | Ty::Iface(i) => self.a.shape_ty(*i),
+                        other => other.clone(),
+                    };
                 }
                 let idx = self.a.shapes.len() as u32;
                 self.a
                     .shapes
                     .push(Shape { name: Some(name.to_string()), ..Default::default() });
-                self.instantiations.insert(id.clone(), idx);
+                self.instantiations.insert(id.clone(), self.a.shape_ty(idx));
                 if let Some(log) = &mut self.fresh_instances {
                     log.push(id.clone());
                 }
-                self.a.shape_origin.insert(idx, (name.to_string(), id.2));
+                self.a.shape_origin.insert(idx, (name.to_string(), id.2.clone()));
                 let save = self.file;
                 self.file = g.file;
                 self.type_params.push(args);
@@ -3491,7 +3538,9 @@ impl<'a> Infer<'a> {
                 };
                 self.type_params.pop();
                 self.file = save;
-                return built.unwrap_or_else(|| self.a.shape_ty(idx));
+                let ty = built.unwrap_or_else(|| self.a.shape_ty(idx));
+                self.instantiations.insert(id, ty.clone());
+                return ty;
             }
             if self.alias_depth + 1 >= ALIAS_DEPTH {
                 self.err(
@@ -3527,14 +3576,16 @@ impl<'a> Infer<'a> {
         // files importing one interface and giving it the same arguments name
         // one layout, and a layout compared by index has to be that one.
         let id = (from, name.to_string(), key);
-        if let Some(f) = self.call_instantiations.get(&id) {
-            return Ty::Fn(Box::new(f.clone()));
-        }
-        if let Some(i) = self.instantiations.get(&id) {
-            if self.a.shapes[*i as usize].fields.is_empty() {
-                self.base_unfilled = true;
-            }
-            return self.a.shape_ty(*i);
+        if let Some(ty) = self.instantiations.get(&id) {
+            return match ty {
+                Ty::Shape(i) | Ty::Iface(i) => {
+                    if self.a.shapes[*i as usize].fields.is_empty() {
+                        self.base_unfilled = true;
+                    }
+                    self.a.shape_ty(*i)
+                }
+                other => other.clone(),
+            };
         }
         if self.type_params.len() > 32 {
             self.err(span, format!("`{name}` instantiates itself without end"));
@@ -3550,7 +3601,7 @@ impl<'a> Infer<'a> {
             iface: true,
             ..Default::default()
         });
-        self.instantiations.insert(id.clone(), idx);
+        self.instantiations.insert(id.clone(), self.a.shape_ty(idx));
         self.a.shape_origin.insert(idx, (name.to_string(), id.2.clone()));
         // Reserve before reading signatures or heritage: a base's arguments
         // may name this instantiation recursively. A callable answers its
@@ -3574,7 +3625,7 @@ impl<'a> Infer<'a> {
             self.discard_provisional_instances(outer_instances);
             if let Some(signature) = &mut callable {
                 signature.properties = Some(idx);
-                self.call_instantiations.insert(id.clone(), signature.clone());
+                self.instantiations.insert(id.clone(), Ty::Fn(Box::new(signature.clone())));
                 let fields = self.signature_fields_inner(&d.body.body, Some(signature));
                 signature.properties = if fields.is_empty() { None } else { Some(self.intern_shape(fields)) };
             }
@@ -3611,7 +3662,7 @@ impl<'a> Infer<'a> {
                 if provisional && let Some(log) = &mut self.fresh_instances {
                     log.push(id.clone());
                 }
-                self.call_instantiations.insert(id, f.clone());
+                self.instantiations.insert(id, Ty::Fn(Box::new(f.clone())));
                 return Ty::Fn(Box::new(f));
             }
         }
@@ -3673,13 +3724,15 @@ impl<'a> Infer<'a> {
         if (self.base_unfilled || self.key_unnamed)
             && let Some(log) = &mut self.fresh_instances
         {
-            log.push(id);
+            log.push(id.clone());
         }
         self.base_unfilled = outer_unfilled;
         self.key_unnamed = outer_unnamed;
         self.type_params.pop();
         self.file = save;
-        built.unwrap_or_else(|| self.a.shape_ty(idx))
+        let ty = built.unwrap_or_else(|| self.a.shape_ty(idx));
+        self.instantiations.insert(id, ty.clone());
+        ty
     }
 
     /// The fields an `extends` clause list contributes, in the order written.
@@ -4805,6 +4858,15 @@ impl<'a> Infer<'a> {
             // An alias written in another file names types in that file's
             // scope, so it is resolved there rather than here.
             if let Some((from, body)) = self.aliases[file].get(&n).copied() {
+                if recursive_container_body(body, &n) {
+                    let save = self.file;
+                    self.file = from;
+                    let outer = std::mem::replace(&mut self.ns_scope, ns_prefix(&n));
+                    let ty = self.recursive_container_union((from, n.clone(), Vec::new()), body, span);
+                    self.ns_scope = outer;
+                    self.file = save;
+                    return ty;
+                }
                 // An alias is a rewrite, so one that rewrites into itself
                 // has no fixed point. Caught by name, because the depth
                 // bound in `resolve` catches it 64 rewrites later and
@@ -4939,7 +5001,10 @@ impl<'a> Infer<'a> {
                 return Ty::TypedArray(p);
             }
             match n.as_str() {
-                "Array" | "ReadonlyArray" => return Ty::Array(Box::new(arg(self, 0))),
+                "Array" | "ReadonlyArray" => {
+                    let e = self.in_type_container(|this| arg(this, 0));
+                    return Ty::Array(Box::new(e));
+                }
                 // What a template tag is handed. `raw` is not carried, so
                 // reaching for it is an error rather than a wrong answer.
                 "TemplateStringsArray" => return Ty::Array(Box::new(Ty::Str)),
@@ -5157,7 +5222,7 @@ impl<'a> Infer<'a> {
                 }
                 "Record" => {
                     let k = arg(self, 0);
-                    let v = arg(self, 1);
+                    let v = self.in_type_container(|this| arg(this, 1));
                     // A literal key type is a `string` at run time, so
                     // `Record<"a" | "b", T>` is the same map as
                     // `Record<string, T>`. What the literal set buys is
@@ -5560,7 +5625,7 @@ impl<'a> Infer<'a> {
             TSType::TSNullKeyword(_) => Ty::Null,
             TSType::TSUndefinedKeyword(_) => Ty::Undef,
             TSType::TSArrayType(a) => {
-                let e = self.resolve(&a.element_type);
+                let e = self.in_type_container(|this| this.resolve(&a.element_type));
                 Ty::Array(Box::new(e))
             }
             TSType::TSParenthesizedType(p) => self.resolve(&p.type_annotation),
@@ -9540,6 +9605,23 @@ fn has_field_inits(class: &Class<'_>) -> bool {
         matches!(el, ClassElement::PropertyDefinition(pd) if pd.value.is_some())
     })
 }
+
+/// Container unions need stable tagged IDs; object-only recursive unions
+/// continue to use their discriminated layout reservations.
+fn recursive_container_body(body: &TSType<'_>, name: &str) -> bool {
+    let TSType::TSUnionType(union) = body else { return false };
+    union.types.iter().any(|arm| {
+        let container = match arm {
+            TSType::TSArrayType(_) => true,
+            TSType::TSTypeReference(reference) => matches!(&reference.type_name,
+                TSTypeName::IdentifierReference(id)
+                    if matches!(id.name.as_str(), "Array" | "ReadonlyArray" | "Record")),
+            _ => false,
+        };
+        container && mentions_name(arm, name)
+    })
+}
+
 
 /// Whether this type names `want` anywhere inside it.
 ///

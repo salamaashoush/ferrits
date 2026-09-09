@@ -2619,15 +2619,10 @@ pub struct Infer<'a> {
     /// another.
     pending_instances: Vec<(GenericFn<'a>, HashMap<String, Ty>, u32, String)>,
     return_inference_depth: usize,
-    /// The layout each `(file, name, arguments)` instantiation interned to.
-    ///
-    /// Reserved before the body is resolved, so a type that mentions itself
-    /// finds the slot rather than instantiating again forever.
-    instantiations: HashMap<InstantiationKey, u32>,
-    /// The same, for a generic interface whose members are all call
-    /// signatures. That is a function type at every instantiation rather than
-    /// a layout, so it has no shape to key and is kept here instead.
-    call_instantiations: HashMap<InstantiationKey, crate::ty::FnTy>,
+    /// The resolved type for each generic declaration and argument list.
+    /// Shapes are reserved before their body is read; completion can replace
+    /// the reservation with a callable or dictionary type.
+    instantiations: HashMap<InstantiationKey, Ty>,
     /// The instantiations made since a caller asked to be told, so it can undo
     /// them.
     ///
@@ -2715,6 +2710,9 @@ pub struct Infer<'a> {
     /// index: two reservations would make `Wrap<AST>` two shapes, and the
     /// union over them two types that no value is both of.
     alias_unions: HashMap<(FileId, String), u32>,
+    /// Stable tagged types for recursive container unions, including generic instances.
+    alias_sums: HashMap<InstantiationKey, (Ty, Option<usize>)>,
+    type_container_depth: usize,
     shape_by_name: Vec<HashMap<String, u32>>,
     /// An interface whose whole body is a call signature, which is a function
     /// type written the long way. It has no layout, so the name answers the
@@ -3023,7 +3021,6 @@ fn analyze_once<'a>(
         pending_instances: Vec::new(),
         return_inference_depth: 0,
         instantiations: HashMap::default(),
-        call_instantiations: HashMap::default(),
         fresh_instances: None,
         base_unfilled: false,
         key_unnamed: false,
@@ -3036,6 +3033,8 @@ fn analyze_once<'a>(
         pending_ext: Vec::new(),
         alias_depth: 0,
         alias_unions: HashMap::default(),
+        alias_sums: HashMap::default(),
+        type_container_depth: 0,
         expanding: HashSet::default(),
         cells: 0,
         recursed: HashSet::default(),
