@@ -8,7 +8,7 @@
 //! shape it does not have.
 
 use super::*;
-use crate::infer::decl::{type_params_of, Flat};
+use crate::infer::decl::type_params_of;
 
 impl<'a> Infer<'a> {
     pub(super) fn generic_alias(&mut self, callee: &'a Expression<'a>) -> Option<(GenericFn<'a>, Option<Ty>)> {
@@ -64,7 +64,7 @@ impl<'a> Infer<'a> {
     ) -> Ty {
         let Some(args) = self.type_args_for(c, g, hint) else { return Ty::Error };
         let over = self.layout_overrides(c, g, &args);
-        let Some(key) = self.instantiate_fn(g, args, &over, None) else { return Ty::Error };
+        let Some(key) = self.instantiate_fn(g, args, &over) else { return Ty::Error };
         let scope = self.scope;
         self.a.call_target.insert((scope, c.node_id()), key.clone());
         let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
@@ -257,7 +257,7 @@ impl<'a> Infer<'a> {
                 inner: Vec::new(),
             },
         };
-        self.instantiate_fn(&g, HashMap::default(), &over, None)
+        self.instantiate_fn(&g, HashMap::default(), &over)
     }
 
     /// A call to a method that has type parameters of its own.
@@ -347,6 +347,7 @@ impl<'a> Infer<'a> {
                     Some(a) => self.resolve(&a.type_annotation),
                     None => Ty::Void,
                 };
+                let predicate = self.predicate_of(f.return_type.as_deref(), &f.params);
                 self.type_params.pop();
                 self.type_params.pop();
                 self.file = save_file;
@@ -363,6 +364,8 @@ impl<'a> Infer<'a> {
                 };
                 let n = mparams.len();
                 let sig = FnSig {
+                    function_kind: if f.generator { crate::ty::FunctionKind::Generator } else { crate::ty::FunctionKind::NonConstructor },
+                    reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
                     min_args: super::decl::required_args(&f.params),
                     rest: f.params.rest.is_some(),
                     is_async: f.r#async,
@@ -376,8 +379,8 @@ impl<'a> Infer<'a> {
                     ret,
                     param_repr: vec![Repr::Int; n],
                     ret_repr: Repr::Int,
-                    predicate: None,
-                };
+                    predicate,
+                }.with_argument_tail();
                 self.a.classes.get_mut(cname)?.methods.insert(mangled.clone(), sig);
                 // Every instantiation is a body the class walk never reaches,
                 // the member having no name in the declaration, so each is
@@ -434,101 +437,6 @@ impl<'a> Infer<'a> {
             self.scope = save_scope;
             self.file = save_file;
         }
-    }
-
-    /// The body compiled for the overload signature this call matched.
-    ///
-    /// `tsc` never checks an implementation against its overloads: `f(1)`
-    /// answering a `number` where the body is declared `number | string` is a
-    /// promise nothing verifies, and a compiler that believed it would hand
-    /// the call site a layout the callee never returned. Monomorphisation is
-    /// what makes the promise checkable instead, and it is the answer this
-    /// compiler already gives for a type argument: the body is typed again
-    /// with the parameters and the return the signature names, so a signature
-    /// its own implementation cannot satisfy is a compile error rather than a
-    /// wrong answer at run time.
-    ///
-    /// `None` where the matched signature is the implementation's own, which
-    /// is every overload set that varies only in arity.
-    pub(super) fn specialise_overload(
-        &mut self,
-        c: &'a CallExpression<'a>,
-        name: &str,
-        sig: &FnSig,
-    ) -> Option<String> {
-        let key = self.fn_key(name)?.clone();
-        let overloads = self.a.overloads.get(&key)?.clone();
-        let flat = self.flat_args(c)?;
-        if flat.iter().any(|f| matches!(f, Flat::Rest(..))) {
-            return None;
-        }
-        let args: Vec<&'a Expression<'a>> = flat
-            .iter()
-            .filter_map(|f| match f {
-                Flat::Expr(e) => Some(*e),
-                _ => None,
-            })
-            .collect();
-        if args.len() != flat.len() {
-            return None;
-        }
-        // Quietly and at no hint: this is asking which signature the values
-        // fit, and `tc_sig_call` types every argument again against the one
-        // that is picked.
-        let quiet = std::mem::replace(&mut self.quiet, true);
-        let got: Vec<Ty> = args.iter().map(|e| self.tc_expr(e, None)).collect();
-        self.quiet = quiet;
-        // A hintless pass is exactly where an unannotated lambda parameter has
-        // nothing to be, so its type is the recovery, and the recovery is
-        // assignable in both directions. Letting one take part would match the
-        // first signature every time and compile the body against a promise
-        // the call never made: `run("plain", (t) => ...)` over a set whose
-        // first member takes `(t: Ctx) => void` answered `void` inside the
-        // implementation, where the implementation's own annotation says
-        // `void | Promise<void>`. Which signature a call means is a question
-        // an argument already refused cannot answer.
-        if got.iter().any(Ty::refused) {
-            return None;
-        }
-        let picked = overloads.iter().find(|o| {
-            got.len() >= o.min_args
-                && got.len() <= o.params.len()
-                && o.params.iter().zip(&got).all(|(w, g)| self.compatible(g, w))
-        })?;
-        // Nothing to specialise where the signature is what the body already
-        // compiles to.
-        let same_ret = picked.ret == sig.ret;
-        // Every overload shares one body and so one `min_args`: a parameter
-        // the implementation declared optional may still be absent whichever
-        // signature was matched. Narrowing `b?: number` to `number` because
-        // one overload names it left the body storing the absent case into a
-        // slot that no longer had room for it, which is a store of `null`
-        // into an `i64`. An override that changes optionality is therefore
-        // not one this can make.
-        let over: Vec<(usize, Ty)> = picked
-            .params
-            .iter()
-            .enumerate()
-            .filter(|(i, p)| match sig.params.get(*i) {
-                Some(w) => w != *p && w.is_opt() == p.is_opt(),
-                None => false,
-            })
-            .map(|(i, p)| (i, p.clone()))
-            .collect();
-        if same_ret && over.is_empty() {
-            return None;
-        }
-        let (decl, decl_file) = *self.plain_fns.get(&key)?;
-        let g = GenericFn {
-            file: decl_file,
-            name: key.clone(),
-            params: Vec::new(),
-            decl: GenericSyntax::Fn(decl),
-            body: None,
-            inner: Vec::new(),
-        };
-        let ret = (!same_ret).then(|| picked.ret.clone());
-        self.instantiate_fn(&g, HashMap::default(), &over, ret)
     }
 
     /// Whether every field the wanted layout names is in this one, at the same
@@ -1194,7 +1102,7 @@ impl<'a> Infer<'a> {
                         Some(sum) => sum.members.clone(),
                         None => return,
                     },
-                    _ => return,
+                    other => vec![other.clone()],
                 };
                 for w in &u.types {
                     for g in &members {
@@ -1259,7 +1167,7 @@ impl<'a> Infer<'a> {
                     // `negate(p: Predicate<A>)` handed a `(number) => boolean`
                     // has the declaration's own `(a: X): boolean` to match it
                     // against, and `X` is what the written `A` stands in for.
-                    (_, Ty::Fn(_)) => match self.callable_iface_args(n, got) {
+                    (_, Ty::Fn(_)) if self.generic_shapes[self.file as usize].contains_key(n) => match self.callable_iface_args(n, got) {
                         Some(args) => args,
                         None => return,
                     },
@@ -1298,7 +1206,6 @@ impl<'a> Infer<'a> {
         g: &GenericFn<'a>,
         args: HashMap<String, Ty>,
         over: &[(usize, Ty)],
-        ret_over: Option<Ty>,
     ) -> Option<String> {
         if self.member_read_pending { return None; }
         // The layout a parameter was handed is part of what picks a body, the
@@ -1307,11 +1214,6 @@ impl<'a> Infer<'a> {
         let mut key: Vec<Ty> =
             g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
         key.extend(over.iter().map(|(_, t)| t.clone()));
-        // Two overloads may differ only in what they answer, and each needs
-        // its own body: the one compiled for `(a: number): number` returns a
-        // number and the one for `(a: string): string` returns a string, from
-        // the same syntax.
-        key.extend(ret_over.iter().cloned());
         let id = (g.file, g.name.clone(), key.clone());
         if let Some(k) = self.fn_instances.get(&id) {
             return Some(k.clone());
@@ -1363,15 +1265,11 @@ impl<'a> Infer<'a> {
                 *slot = t.clone();
             }
         }
-        let declared = match (&ret_over, g.decl.return_type()) {
-            // What an overload signature answers, rather than what the
-            // implementation declared. The body is typed against it, so the
-            // promise is checked here rather than trusted the way `tsc`
-            // trusts it.
-            (Some(t), _) => t.clone(),
-            (None, Some(a)) => self.resolve(&a.type_annotation),
-            (None, None) => Ty::Void,
+        let declared = match g.decl.return_type() {
+            Some(annotation) => self.resolve(&annotation.type_annotation),
+            None => Ty::Void,
         };
+        let predicate = self.predicate_of(g.decl.return_type(), g.decl.params());
         self.composite = saved_composite;
         self.type_params.pop();
         self.file = save_file;
@@ -1388,6 +1286,8 @@ impl<'a> Infer<'a> {
         self.a.fns.insert(
             name.clone(),
             FnSig {
+                function_kind: g.code().1.function_kind(),
+                reads_arguments: g.code().1.reads_arguments(),
                 min_args: super::decl::required_args(g.decl.params()),
                 rest: g.decl.params().rest.is_some(),
                 is_async: g.decl.is_async(),
@@ -1398,8 +1298,8 @@ impl<'a> Infer<'a> {
                 ret,
                 param_repr: vec![Repr::Int; n],
                 ret_repr: Repr::Int,
-                predicate: None,
-            },
+                predicate,
+            }.with_argument_tail(),
         );
         let (body_file, body) = g.code();
         self.a.instances.push(FnInstance {
@@ -1408,7 +1308,7 @@ impl<'a> Infer<'a> {
             scope,
             key: name.clone(),
         });
-        let infer_return = g.decl.return_type().is_none() && ret_over.is_none();
+        let infer_return = g.decl.return_type().is_none();
         let constructor = matches!(&self.a.fns[&name].ret, Ty::Fn(sig) if sig.construct);
         if (infer_return || constructor) && !g.decl.is_generator() {
             if self.return_inference_depth >= 128 {
@@ -1468,15 +1368,10 @@ impl<'a> Infer<'a> {
         let args = self.bind_own_params(&g.params, once, false);
         self.quiet = quiet;
         self.file = save;
-        let key = self.instantiate_fn(g, args, &[], None)?;
+        let key = self.instantiate_fn(g, args, &[])?;
         let sig = self.a.fns.get(&key)?.clone();
         self.a.fn_value.insert((self.scope, node), key);
-        Some(Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
-            sig.params.clone(),
-            if sig.is_async { Ty::Promise(Box::new(sig.ret.clone())) } else { sig.ret.clone() },
-            sig.min_args,
-            sig.rest,
-        ))))
+        Some(Ty::Fn(Box::new(sig.as_value())))
     }
 
     /// A scope number nothing else is using, for a body whose types cannot

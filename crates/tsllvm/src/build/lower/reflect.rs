@@ -150,7 +150,7 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             // A layout does not lose a slot, so what can go is a property that
             // was allowed to be absent in the first place. Anything else would
             // answer `true` to a deletion that did not happen.
-            let Some(at) = b.presence_of(&owner).filter(|_| f.ty.nullish().is_some_and(|n| n.undef))
+            let Some(at) = b.presence_of(&owner).filter(|_| f.may_be_absent())
             else {
                 return err(
                     b.file,

@@ -5,8 +5,19 @@
 //! enums, types, classes, functions and exports, in that order.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use oxc_syntax::number::ToJsString;
 use super::*;
 use super::ALIAS_DEPTH;
+
+#[derive(Default)]
+struct LayoutOptions {
+    iface: bool,
+    null_proto: bool,
+    cells: Vec<crate::infer::Cell>,
+    brands: Vec<Ty>,
+    ordered: bool,
+    index_value: Option<Ty>,
+}
 
 /// Borrowed property metadata; materialize a type only when a projection keeps it.
 enum ProjectionMember<'a> {
@@ -27,8 +38,9 @@ impl ProjectionMember<'_> {
     }
 
     fn materialize(self, name: &str) -> Field {
+        let optional = matches!(&self, Self::Field(field) if field.optional);
         let (ty, repr) = self.type_and_repr();
-        Field { name: name.to_string(), ty, repr }
+        Field { optional, name: name.to_string(), ty, repr }
     }
 }
 
@@ -1014,6 +1026,7 @@ impl<'a> Infer<'a> {
     }
 
     pub fn namespace_of(&self, e: &Expression<'_>) -> Option<&'static str> {
+        if let Some(surface) = Analysis::global_surface(e, |root| self.sym_of(root).is_none()) { return Some(surface); }
         if let Some(Dep::Builtin(m)) = self.module_of(e) {
             return Some(m);
         }
@@ -1471,6 +1484,7 @@ impl<'a> Infer<'a> {
                 let Some(idx) = self.shape_by_name[file].get(name).copied() else { continue };
                 let methods = Self::all_methods(&lit.members);
                 let outer = self.cur_shape.replace(idx);
+                let index_value = self.signature_index(&lit.members);
                 let mut fields = self.signature_fields(&lit.members);
                 self.cur_shape = outer;
                 let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
@@ -1478,6 +1492,7 @@ impl<'a> Infer<'a> {
                 let sh = &mut self.a.shapes[idx as usize];
                 sh.iface = methods;
                 sh.fields = fields;
+                sh.index_value = index_value;
                 sh.keys = keys;
                 continue;
             }
@@ -1515,15 +1530,6 @@ impl<'a> Infer<'a> {
                 self.call_ifaces[file].insert(name.to_string(), f);
                 continue;
             }
-            // The record half of the `JsonArray` rule below. An interface
-            // whose one member is an index signature is a name for the record
-            // that says the keys are not known, exactly as the
-            // `type X = { [k: string]: V }` beside it already is. Only the
-            // alias spelling asked `index_value`, so `interface JsonSchema {
-            // [x: string]: unknown }` reported that an index signature and
-            // named properties have no single representation, there being no
-            // named properties. A base or a second declaration makes it a
-            // mixture again and it stays refused.
             if d.extends.is_empty()
                 && !merged.contains(name)
                 && let Some(v) = self.index_value(&d.body.body)
@@ -1534,6 +1540,7 @@ impl<'a> Infer<'a> {
             let Some(&idx) = self.shape_by_name[file].get(name) else { continue };
             let methods = Self::all_methods(&d.body.body);
             let outer = self.cur_shape.replace(idx);
+            let index_value = self.signature_index(&d.body.body);
             let mut fields = self.signature_fields(&d.body.body);
             self.cur_shape = outer;
             let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
@@ -1561,6 +1568,7 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
+            if index_value.is_some() { sh.index_value = index_value; }
             sh.brands = merge_brands(std::mem::take(&mut sh.brands), brands);
             if d.extends.is_empty() {
                 continue;
@@ -1622,6 +1630,7 @@ impl<'a> Infer<'a> {
         seen: &mut Vec<u32>,
     ) {
         let mut fields = self.a.shapes[idx as usize].fields.clone();
+        let mut index_value = self.a.shapes[idx as usize].index_value.clone();
         let own_keys = self.a.shapes[idx as usize].keys.clone();
         let mut keys: Vec<String> = Vec::new();
         let mut conflicts: Vec<Conflict> = Vec::new();
@@ -1644,6 +1653,7 @@ impl<'a> Infer<'a> {
                 seen.pop();
             }
             let inherited = self.a.shapes[base as usize].clone();
+            index_value = self.merge_index_value(index_value, inherited.index_value.clone(), span);
             for f in &inherited.fields {
                 if !base_names.contains(&f.name) {
                     base_names.push(f.name.clone());
@@ -1659,6 +1669,7 @@ impl<'a> Infer<'a> {
         }
         fields = base_first(fields, &base_names);
         let sh = &mut self.a.shapes[idx as usize];
+        sh.index_value = index_value;
         sh.fields = fields;
         sh.keys = keys;
         // A brand is inherited the way a member is: the derived interface's
@@ -1722,6 +1733,9 @@ impl<'a> Infer<'a> {
     fn heritage_shape(&mut self, heritage: &'a TSInterfaceHeritage<'a>) -> Option<u32> {
         let base = self.named_ty(heritage.span, &heritage.type_name, heritage.type_arguments.as_deref());
         if let Some(shape) = base.named_shape() { return Some(shape); }
+        if let Ty::Dict(value) = base.inner() {
+            return Some(self.intern_layout(Vec::new(), LayoutOptions { index_value: Some((**value).clone()), ..Default::default() }));
+        }
         // A class is an object type, and a program saying so is ordinary:
         // `interface YieldableError extends Error` is what Effect writes for
         // the error protocol every one of its failures joins, and node's own
@@ -1749,7 +1763,7 @@ impl<'a> Infer<'a> {
             // its own body may declare it again.
             Ty::Gen(a) => {
                 let entry = crate::ty::FnTy::new(Vec::new(), Ty::Gen(a.clone()));
-                let field = Field { name: ITERATOR.into(), ty: Ty::Fn(Box::new(entry)), repr: Repr::Int };
+                let field = Field { optional: false, name: ITERATOR.into(), ty: Ty::Fn(Box::new(entry)), repr: Repr::Int };
                 return Some(self.intern_shape(vec![field]));
             }
             // An index signature says the keys are not known, and a base
@@ -1880,6 +1894,7 @@ impl<'a> Infer<'a> {
             return Some(s);
         }
         match e.without_parentheses() {
+            Expression::NumericLiteral(number) => Some(number.value.to_js_string()),
             Expression::SequenceExpression(sequence) => {
                 sequence.expressions.last().and_then(|last| self.written_key(last))
             }
@@ -2189,25 +2204,25 @@ impl<'a> Infer<'a> {
         Some(sig)
     }
 
-    /// The syntax of a signature with type parameters of its own, and the
-    /// scope it is read in, kept for the calls through it: `GenericMember`.
-    /// `None` for a signature with none.
+    /// Generic parameters and predicates must be resolved for the selected
+    /// signature, rather than lost when overloads share one runtime entry.
     fn generic_member(
         &mut self,
         tps: Option<&'a TSTypeParameterDeclaration<'a>>,
         params: &'a FormalParameters<'a>,
         ret: Option<&'a TSType<'a>>,
     ) -> Option<crate::infer::GenericMember<'a>> {
-        let tps = tps?;
+        let predicate = matches!(ret, Some(TSType::TSTypePredicate(_)));
+        let bound = tps.is_none_or(|tps| tps.params.iter().all(|p| self.composite.contains(&p.name.name.to_string())));
         // Under a composite instantiation every parameter here is bound
         // already, and the signature is the concrete one it resolves to.
-        if tps.params.iter().all(|p| self.composite.contains(&p.name.name.to_string())) {
+        if bound && !predicate {
             return None;
         }
         Some(crate::infer::GenericMember {
             file: self.file,
             env: self.type_params.clone(),
-            params: type_params_of(tps),
+            params: if bound { Vec::new() } else { tps.map(type_params_of).unwrap_or_default() },
             formal: params,
             decl: crate::infer::Decl {
                 params: &params.items,
@@ -2282,6 +2297,7 @@ impl<'a> Infer<'a> {
             let mut widest = only.clone();
             let idx = self.a.fn_sets.len() as u32;
             self.a.fn_sets.push(vec![crate::infer::Overload {
+                predicate: None,
                 params: only.params.clone(),
                 min_args: only.min_args,
                 rest: only.rest,
@@ -2330,6 +2346,7 @@ impl<'a> Infer<'a> {
         let overloads: Vec<crate::infer::Overload> = sigs
             .iter()
             .map(|s| crate::infer::Overload {
+                predicate: None,
                 params: s.params.clone(),
                 min_args: s.min_args,
                 rest: s.rest,
@@ -2430,7 +2447,7 @@ impl<'a> Infer<'a> {
                     if p.optional {
                         ty = ty.opt_with(Nullish::UNDEF);
                     }
-                    fields.push(Field { name, ty, repr: Repr::Int });
+                    fields.push(Field { optional: p.optional, name, ty, repr: Repr::Int });
                 }
                 TSSignature::TSMethodSignature(m2) => {
                     let Some(name) = self.key_name(&m2.key) else { continue };
@@ -2478,18 +2495,9 @@ impl<'a> Infer<'a> {
                     if m2.optional {
                         ty = ty.opt_with(Nullish::UNDEF);
                     }
-                    fields.push(Field { name, ty, repr: Repr::Int });
+                    fields.push(Field { optional: m2.optional, name, ty, repr: Repr::Int });
                 }
-                // An index signature is not a field: it says the keys are
-                // not known, which is what makes the type a record rather
-                // than a layout. `signature_fields` answers fields, so the
-                // caller checks for one first and this only reports the
-                // mixture, which has no representation here.
-                TSSignature::TSIndexSignature(ix) => self.err(
-                    ix.span,
-                    "an index signature and named properties in one type have no single \
-                     representation; a type is either a layout or a record",
-                ),
+                TSSignature::TSIndexSignature(_) => {}
                 // A brand is not a member: `brands_of` reads it and the layout
                 // carries it, and there is no entry for a layout to be missing.
                 TSSignature::TSConstructSignatureDeclaration(c) if is_brand(c) => {}
@@ -2554,20 +2562,35 @@ impl<'a> Infer<'a> {
         answer
     }
 
-    /// The value type of a lone index signature, which is what makes a type
-    /// literal a record rather than a layout.
-    ///
-    /// Only a lone one: a type with both named properties and an index
-    /// signature is two things at once, and this compiler lays out the first
-    /// and searches the second, so it would have to be both.
-    fn index_value(&mut self, members: &'a [TSSignature<'a>]) -> Option<Ty> {
-        let [TSSignature::TSIndexSignature(ix)] = members else { return None };
-        let key = self.resolve(&ix.parameter.type_annotation.type_annotation);
-        if !matches!(key, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
-            self.err(ix.span, format!("an index signature's keys must be strings; `{key}` is not"));
-            return None;
+    fn signature_index(&mut self, members: &'a [TSSignature<'a>]) -> Option<Ty> {
+        let mut value = None;
+        for member in members {
+            if let TSSignature::TSIndexSignature(ix) = member {
+                let key = self.resolve(&ix.parameter.type_annotation.type_annotation);
+                let keys = self.property_key_ty(ix.span);
+                if !self.compatible(&key, &keys) {
+                    self.err(ix.span, format!("an index signature's keys must be strings, numbers or symbols; `{key}` is not"));
+                    continue;
+                }
+                let ty = self.in_type_container(|this| this.resolve(&ix.type_annotation.type_annotation));
+                if let Some(previous) = &value {
+                    if *previous != ty { self.err(ix.span, "duplicate index signatures disagree about their value type"); }
+                } else { value = Some(ty); }
+            }
         }
-        Some(self.in_type_container(|this| this.resolve(&ix.type_annotation.type_annotation)))
+        value
+    }
+
+    fn index_value(&mut self, members: &'a [TSSignature<'a>]) -> Option<Ty> {
+        if !matches!(members, [TSSignature::TSIndexSignature(_)]) { return None; }
+        self.signature_index(members)
+    }
+
+    fn merge_index_value(&mut self, own: Option<Ty>, base: Option<Ty>, span: Span) -> Option<Ty> {
+        match (own, base) {
+            (Some(own), Some(base)) => { self.check(span, &own, &base); Some(own) }
+            (own, base) => own.or(base),
+        }
     }
 
     /// Interns an anonymous object layout, so `{x, y}` and `{y, x}` written in
@@ -2582,19 +2605,21 @@ impl<'a> Infer<'a> {
     pub(super) fn settled_union(&mut self, value: Ty) -> Ty {
         let ok = self.intern_shape(vec![
             Field {
+                optional: false,
                 name: "status".into(),
                 ty: Ty::StrLit("fulfilled".into()),
                 repr: Repr::F64,
             },
-            Field { name: "value".into(), ty: value, repr: Repr::F64 },
+            Field { optional: false, name: "value".into(), ty: value, repr: Repr::F64 },
         ]);
         let bad = self.intern_shape(vec![
             Field {
+                optional: false,
                 name: "status".into(),
                 ty: Ty::StrLit("rejected".into()),
                 repr: Repr::F64,
             },
-            Field { name: "reason".into(), ty: Ty::Class("Error".into()), repr: Repr::F64 },
+            Field { optional: false, name: "reason".into(), ty: Ty::Class("Error".into()), repr: Repr::F64 },
         ]);
         self.union_of(
             "status",
@@ -2673,9 +2698,17 @@ impl<'a> Infer<'a> {
     fn iterator_result_variant(&mut self, value: Ty, done: bool) -> Ty {
         let discriminator = Ty::BoolLit(done);
         Ty::Shape(self.intern_shape(vec![
-            Field { name: "done".into(), ty: if done { discriminator } else { discriminator.opt() }, repr: Repr::F64 },
-            Field { name: "value".into(), ty: value, repr: Repr::F64 },
+            Field { optional: !done, name: "done".into(), ty: if done { discriminator } else { discriminator.opt() }, repr: Repr::F64 },
+            Field { optional: false, name: "value".into(), ty: value, repr: Repr::F64 },
         ]))
+    }
+
+    fn property_key_ty(&mut self, span: Span) -> Ty {
+        let mut parts = UnionParts::default();
+        for member in [Ty::Str, Ty::Num, Ty::Symbol] {
+            self.collect_member(member, &mut parts);
+        }
+        self.assemble_union(span, parts)
     }
 
     fn union_ty(&mut self, span: Span, types: &'a [TSType<'a>]) -> Ty {
@@ -2695,6 +2728,7 @@ impl<'a> Infer<'a> {
     /// built the same way or two spellings of one type would not be equal.
     pub(super) fn assemble_union(&mut self, span: Span, u: UnionParts) -> Ty {
         let UnionParts { n, mut lits, mut nums, mut members } = u;
+        if members.contains(&Ty::Any) { return Ty::Any; }
         Self::normalize_boolean_members(&mut members);
         // `symbol` swallows a unique symbol the way `string` swallows a
         // string literal: a symbol beside the type it is one of is that type.
@@ -2861,6 +2895,54 @@ impl<'a> Infer<'a> {
         Ty::Error
     }
 
+    /// Resolve a member needed before an interface's layout has been filled.
+    /// Use the declaration's lexical scope and the normal signature resolver;
+    /// inherited `this` projections continue to refer to the derived receiver.
+    fn interface_projection(&mut self, shape: u32, receiver: u32, name: &str, span: Span) -> Option<Ty> {
+        if let Some((_, field)) = self.a.shapes[shape as usize].field(name) {
+            return Some(field.ty.clone());
+        }
+        let (home, declaration_name, declaration) = self.interface_declarations.get(&shape)?.clone();
+        let key = (shape, name.to_string());
+        if !self.interface_projections.insert(key.clone()) {
+            self.err(span, format!("circular interface member type `{name}`"));
+            return Some(Ty::Error);
+        }
+        let outer_file = std::mem::replace(&mut self.file, home);
+        let outer_ns = std::mem::replace(&mut self.ns_scope, ns_prefix(&declaration_name));
+        let outer_params = std::mem::take(&mut self.type_params);
+        let outer_shape = self.cur_shape.replace(receiver);
+        let own = declaration.body.body.iter().find(|signature| {
+            let key = match signature {
+                TSSignature::TSPropertySignature(property) => &property.key,
+                TSSignature::TSMethodSignature(method) => &method.key,
+                _ => return false,
+            };
+            self.key_name(key).as_deref() == Some(name)
+        });
+        let result = if let Some(signature) = own {
+            self.signature_fields(std::slice::from_ref(signature)).into_iter()
+                .find(|field| field.name == name).map(|field| field.ty)
+        } else {
+            let mut result = None;
+            for heritage in &declaration.extends {
+                if let Some(base) = self.heritage_shape(heritage)
+                    && let Some(member) = self.interface_projection(base, receiver, name, span)
+                {
+                    result = Some(member);
+                    break;
+                }
+            }
+            result
+        };
+        self.file = outer_file;
+        self.ns_scope = outer_ns;
+        self.type_params = outer_params;
+        self.cur_shape = outer_shape;
+        self.interface_projections.remove(&key);
+        result
+    }
+
     /// `T[K]`, where `K` may name one key or a set of them.
     fn indexed_access(&mut self, span: Span, obj: &Ty, key: &Ty) -> Ty {
         // A refusal absorbs: what was wrong with the object was said where
@@ -2868,10 +2950,25 @@ impl<'a> Infer<'a> {
         if obj.refused() {
             return Ty::Error;
         }
+        if *key == Ty::Never { return Ty::Never; }
+        if let Ty::Sum(index) = key {
+            let mut values = UnionParts::default();
+            for key in self.a.sums[*index as usize].members.clone() {
+                let value = self.indexed_access(span, obj, &key);
+                self.collect_member(value, &mut values);
+            }
+            return self.assemble_union(span, values);
+        }
+        if let Ty::Indexed { value, .. } = obj
+            && matches!(key.inner(), Ty::Str | Ty::Num | Ty::NumSet(_))
+        {
+            return (**value).clone();
+        }
         let one = |me: &mut Self, name: &str| -> Ty {
             match obj.inner() {
                 Ty::Class(class) => match me.class_projection_member(obj, name) {
                     Some(member) => member.type_and_repr().0,
+                    None if let Ty::Indexed { value, .. } = obj => (**value).clone(),
                     None if !me.type_params.is_empty() => Ty::Undef,
                     // A class whose base is an expression the pass after the
                     // walk resolves has not got the base's members yet:
@@ -2887,8 +2984,11 @@ impl<'a> Infer<'a> {
                         Ty::Never
                     }
                 },
-                t if t.named_shape().is_some() => match me.a.shapes[t.named_shape().unwrap() as usize].field(name) {
-                    Some((_, f)) => f.ty.clone(),
+                t if t.named_shape().is_some() => match me.a.shapes[t.named_shape().unwrap() as usize].field(name).map(|(_, f)| f.ty.clone()) {
+                    Some(ty) => ty,
+                    None if let Some(member) = me.interface_projection(
+                        t.named_shape().unwrap(), t.named_shape().unwrap(), name, span,
+                    ) => member,
                     // An instantiated constraint can declare an optional
                     // property absent from the concrete argument's layout.
                     //
@@ -2953,11 +3053,11 @@ impl<'a> Infer<'a> {
                 }
                 self.assemble_union(span, u)
             }
-            Ty::Str => match obj.inner() {
+            Ty::Str | Ty::Symbol => match obj.inner() {
                 Ty::Dict(v) => (**v).clone().opt(),
                 Ty::Unknown => Ty::Unknown,
                 other => {
-                    self.err(span, format!("`{}` cannot be indexed by `string`", self.a.show(other)));
+                    self.err(span, format!("`{}` cannot be indexed by `{key}`", self.a.show(other)));
                     Ty::Never
                 }
             },
@@ -2976,7 +3076,16 @@ impl<'a> Infer<'a> {
                 }
                 self.assemble_union(span, union)
             }
+            Ty::NumSet(indices) if matches!(obj.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_)) => {
+                let mut values = UnionParts::default();
+                for index in indices {
+                    let value = one(self, &index.to_string());
+                    self.collect_member(value, &mut values);
+                }
+                self.assemble_union(span, values)
+            }
             Ty::Num | Ty::NumSet(_) => match obj.inner() {
+                Ty::Dict(value) => (**value).clone().opt(),
                 Ty::Array(e) => (**e).clone(),
                 Ty::TypedArray(p) => p.elem_ty(),
                 Ty::Unknown => Ty::Unknown,
@@ -3351,8 +3460,8 @@ impl<'a> Infer<'a> {
         let ty = self.resolve(body);
         match m.optional {
             Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus) => ty.opt(),
-            // Index signatures and required tuple positions keep explicitly
-            // allowed undefined when an optional modifier is removed.
+            // Required properties, index signatures, and required tuple positions
+            // keep explicitly allowed undefined when an optional modifier is removed.
             Some(TSMappedTypeModifierOperator::Minus) if !preserve_undefined => ty.without_undef(),
             _ => ty,
         }
@@ -3394,32 +3503,55 @@ impl<'a> Infer<'a> {
         Some(Ty::Tuple(result))
     }
 
+    fn mapped_keys(&self, keys: &Ty) -> Option<Vec<(Option<String>, Ty)>> {
+        match keys {
+            Ty::Never => Some(Vec::new()),
+            Ty::Str | Ty::Num | Ty::Symbol => Some(vec![(None, keys.clone())]),
+            Ty::StrLit(name) | Ty::UniqueSym(name) => Some(vec![(Some(name.clone()), keys.clone())]),
+            Ty::StrSet(names) => Some(names.iter().map(|name| (Some(name.clone()), Ty::StrLit(name.clone()))).collect()),
+            Ty::NumSet(values) => Some(values.iter().map(|value| (Some(value.to_string()), Ty::NumSet(vec![*value]))).collect()),
+            Ty::Sum(index) => {
+                let mut keys = Vec::new();
+                for member in &self.a.sums[*index as usize].members {
+                    keys.extend(self.mapped_keys(member)?);
+                }
+                Some(keys)
+            }
+            _ => None,
+        }
+    }
+
     /// Resolve a mapped type through the shared value evaluator.
     fn mapped_type(&mut self, m: &'a TSMappedType<'a>) -> Ty {
         if let Some(array) = self.mapped_sequence(m) { return array; }
+        let source = match &m.constraint {
+            TSType::TSTypeOperatorType(op) if op.operator == TSTypeOperatorOperator::Keyof => Some(self.resolve(&op.type_annotation)),
+            _ => None,
+        };
         let keys = self.resolve(&m.constraint);
-        let names: Vec<String> = match &keys {
-            t if t.string_literals().is_some() => t.string_literals().expect("finite keys").to_vec(),
-            // Mapping over `string` keeps a record a record: there is no field
-            // list to write out, and the body is what every value becomes.
-            Ty::Str => {
-                let mut scope = HashMap::default();
-                scope.insert(m.key.name.as_str().to_string(), Ty::Str);
-                self.type_params.push(scope);
-                let v = self.mapped_value(m, true);
-                self.type_params.pop();
-                return Ty::Dict(Box::new(v));
-            }
-            other => {
-                self.err(m.span, format!("a mapped type's keys have to be names, got `{}`", self.a.show(other)));
-                return Ty::Error;
-            }
+        let Some(keys) = self.mapped_keys(&keys) else {
+            self.err(m.span, format!("a mapped type's keys have to be names, got `{}`", self.a.show(&keys)));
+            return Ty::Error;
         };
         let param = m.key.name.as_str().to_string();
         let mut fields: Vec<Field> = Vec::new();
-        for name in names {
+        let mut index_value = None;
+        for (name, key) in keys {
+            let source_optional = source.as_ref().zip(name.as_deref()).is_some_and(|(ty, name)| {
+                match ty.inner() {
+                    Ty::Shape(id) | Ty::Iface(id) => self.a.shapes[*id as usize].field(name).is_some_and(|(_, field)| field.optional),
+                    Ty::Class(class) => self.a.classes.get(class).and_then(|class| class.field(name)).is_some_and(|(_, field)| field.optional),
+                    _ => false,
+                }
+            });
+            let optional = match m.optional {
+                Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus) => true,
+                Some(TSMappedTypeModifierOperator::Minus) => false,
+                None => source_optional,
+            };
+            let preserve_undefined = name.is_none() || !source_optional;
             let mut scope = HashMap::default();
-            scope.insert(param.clone(), Ty::StrLit(name.clone()));
+            scope.insert(param.clone(), key);
             self.type_params.push(scope);
             // `[K in keyof T as `get${Capitalize<K>}`]`, which renames the key
             // the body is written under. Resolved in the key's own scope, so
@@ -3428,33 +3560,51 @@ impl<'a> Infer<'a> {
             // TypeScript drops a key whose `as` answers `never`, and that is
             // how `Omit`-shaped mapped types are written, so it is the filter
             // rather than an error.
-            let name = match &m.name_type {
-                None => name,
-                Some(nt) => match self.resolve(nt).inner().clone() {
-                    Ty::StrLit(s) => s,
-                    Ty::Never => {
-                        self.type_params.pop();
-                        continue;
-                    }
-                    other => {
-                        let shown = self.a.show(&other).to_string();
+            let names = match &m.name_type {
+                None => vec![name],
+                Some(nt) => {
+                    let remapped = self.resolve(nt);
+                    let Some(keys) = self.mapped_keys(&remapped) else {
+                        let shown = self.a.show(&remapped).to_string();
                         self.type_params.pop();
                         self.err(
                             nt.span(),
-                            format!(
-                                "a mapped type's `as` has to name one key; `{shown}` \
-                                 is not one name"
-                            ),
+                            format!("a mapped type's `as` needs property keys; `{shown}` is not a key type"),
                         );
                         return Ty::Error;
-                    }
-                },
+                    };
+                    keys.into_iter().map(|(name, _)| name).collect()
+                }
             };
-            let ty = self.mapped_value(m, false);
+            if names.is_empty() {
+                self.type_params.pop();
+                continue;
+            }
+            let ty = self.mapped_value(m, preserve_undefined);
+            let ty = if optional { ty.opt() } else { ty };
             self.type_params.pop();
-            fields.push(Field { name, ty, repr: Repr::Int });
+            for name in names {
+                if let Some(name) = name {
+                    if let Some(index) = fields.iter().position(|field| field.name == name) {
+                        let mut values = UnionParts::default();
+                        self.collect_member(fields[index].ty.clone(), &mut values);
+                        self.collect_member(ty.clone(), &mut values);
+                        fields[index].ty = self.assemble_union(m.span, values);
+                    } else {
+                        fields.push(Field { optional, name, ty: ty.clone(), repr: Repr::Int });
+                    }
+                } else {
+                    if index_value.as_ref().is_some_and(|previous| previous != &ty) {
+                        self.err(m.span, "mapped index signatures with different value types need distinct key domains");
+                    }
+                    index_value = Some(ty.clone());
+                }
+            }
         }
-        Ty::Shape(self.intern_shape(fields))
+        if fields.is_empty() && let Some(value) = index_value {
+            return Ty::Dict(Box::new(value));
+        }
+        Ty::Shape(self.intern_layout(fields, LayoutOptions { index_value, ..Default::default() }))
     }
 
     /// `X<A, B>`, resolved once per set of arguments.    /// `X<A, B>`, resolved once per set of arguments.
@@ -3532,6 +3682,7 @@ impl<'a> Infer<'a> {
                     Some(v) => Some(Ty::Dict(Box::new(v))),
                     None => {
                         let outer = self.cur_shape.replace(idx);
+                        let index_value = self.signature_index(&lit.members);
                         let mut fields = self.signature_fields(&lit.members);
                         self.cur_shape = outer;
                         let keys =
@@ -3539,6 +3690,7 @@ impl<'a> Infer<'a> {
                         fields.sort_by(layout_cmp);
                         let sh = &mut self.a.shapes[idx as usize];
                         sh.fields = fields;
+                        sh.index_value = index_value;
                         sh.keys = keys;
                         None
                     }
@@ -3639,7 +3791,7 @@ impl<'a> Infer<'a> {
             if let Some(f) = &mut callable
                 && !d.extends.is_empty()
             {
-                let (mut fields, _) = self.inherited_fields(&d.extends);
+                let (mut fields, _, _) = self.inherited_fields(&d.extends);
                 if let Some(properties) = f.properties {
                     for own in self.a.shapes[properties as usize].fields.clone() {
                         match fields.iter_mut().find(|field| field.name == own.name) {
@@ -3685,12 +3837,14 @@ impl<'a> Infer<'a> {
         // plain ones: the arguments do not exist until there is a use.
         let outer_unfilled = std::mem::take(&mut self.base_unfilled);
         let outer_unnamed = std::mem::take(&mut self.key_unnamed);
-        let (inherited, inherited_brands) = self.inherited_fields(&d.extends);
-        let value = self.index_value(&d.body.body);
+        let (inherited, inherited_brands, inherited_index) = self.inherited_fields(&d.extends);
+        let value = if inherited.is_empty() && inherited_index.is_none() { self.index_value(&d.body.body) } else { None };
         let built = match value {
             Some(v) => Some(Ty::Dict(Box::new(v))),
             None => {
                 let outer = self.cur_shape.replace(idx);
+                let own_index = self.signature_index(&d.body.body);
+                let index_value = self.merge_index_value(own_index, inherited_index, d.span);
                 let own = self.signature_fields(&d.body.body);
                 let brands = self.brands_of(&d.body.body);
                 self.cur_shape = outer;
@@ -3719,6 +3873,7 @@ impl<'a> Infer<'a> {
                 let sh = &mut self.a.shapes[idx as usize];
                 sh.iface = methods;
                 sh.fields = fields;
+                sh.index_value = index_value;
                 sh.keys = keys;
                 sh.brands = merge_brands(brands, inherited_brands);
                 None
@@ -3749,18 +3904,20 @@ impl<'a> Infer<'a> {
     /// imported `$ZodType` are both a type reference and neither is a name in
     /// this file's interface table. A clause that does not resolve to a layout
     /// contributes nothing and says so once.
-    fn inherited_fields(&mut self, extends: &'a [TSInterfaceHeritage<'a>]) -> (Vec<Field>, Vec<Ty>) {
+    fn inherited_fields(&mut self, extends: &'a [TSInterfaceHeritage<'a>]) -> (Vec<Field>, Vec<Ty>, Option<Ty>) {
         let mut out: Vec<Field> = Vec::new();
         let mut brands: Vec<Ty> = Vec::new();
+        let mut index_value = None;
         for heritage in extends {
             let Some(bi) = self.heritage_shape(heritage) else { continue };
             // A base with no members yet is one `define_types` has not
             // reached, and merging it contributes nothing that will still be
             // true later. The instantiation around this is provisional, and
             // `instantiate` logs it so whoever asked this early can undo it.
-            if self.a.shapes[bi as usize].fields.is_empty() {
+            if self.a.shapes[bi as usize].fields.is_empty() && self.a.shapes[bi as usize].index_value.is_none() {
                 self.base_unfilled = true;
             }
+            index_value = self.merge_index_value(index_value, self.a.shapes[bi as usize].index_value.clone(), heritage.span);
             for f in self.a.shapes[bi as usize].fields.clone() {
                 match out.iter().position(|b: &Field| b.name == f.name) {
                     Some(i) => out[i] = f,
@@ -3769,7 +3926,7 @@ impl<'a> Infer<'a> {
             }
             brands.extend(self.a.shapes[bi as usize].brands.iter().cloned());
         }
-        (out, merge_brands(brands, Vec::new()))
+        (out, merge_brands(brands, Vec::new()), index_value)
     }
 
     /// The arguments a use gives a generic declaration, filled out with the
@@ -4151,7 +4308,13 @@ impl<'a> Infer<'a> {
             .ordered_fields(&sh)
             .into_iter()
             .map(|mut f| {
-                f.ty = if name == "Partial" { f.ty.opt() } else { f.ty.inner().clone() };
+                if name == "Partial" {
+                    f.ty = f.ty.opt();
+                    f.optional = true;
+                } else if f.optional {
+                    f.ty = f.ty.without_undef();
+                    f.optional = false;
+                }
                 f
             })
             .collect();
@@ -4454,7 +4617,16 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
-        self.intern_layout(fields, false, false, Vec::new(), Vec::new(), false)
+        self.intern_layout(fields, LayoutOptions::default())
+    }
+
+    pub(super) fn array_buffer_view_ty(&mut self, buffer: Option<Ty>) -> Ty {
+        let buffer = buffer.unwrap_or_else(|| Ty::Sum(self.intern_sum(vec![Ty::ArrayBuffer, Ty::SharedArrayBuffer])));
+        let fields = [("buffer", buffer), ("byteLength", Ty::Num), ("byteOffset", Ty::Num)]
+            .into_iter().map(|(name, ty)| Field { name: name.to_string(), ty, repr: Repr::F64, optional: false }).collect();
+        let shape = self.intern_shape(fields);
+        self.viewed.borrow_mut().insert(shape);
+        Ty::Iface(shape)
     }
 
     /// The same, for a type literal, which says two more things. Whether
@@ -4464,7 +4636,7 @@ impl<'a> Infer<'a> {
     /// `Shape::brands` says is part of the key: `{ new (_: never): T }` has
     /// no field and is not the empty layout.
     pub(super) fn intern_branded(&mut self, fields: Vec<Field>, iface: bool, brands: Vec<Ty>) -> u32 {
-        self.intern_layout(fields, iface, false, Vec::new(), brands, false)
+        self.intern_layout(fields, LayoutOptions { iface, brands, ..Default::default() })
     }
 
     /// The same, for a layout whose order is already decided.
@@ -4476,7 +4648,7 @@ impl<'a> Infer<'a> {
     /// contributor's order and are not sorted; the key is the sequence, and a
     /// sorted layout that happens to read the same is the same layout.
     pub(super) fn intern_ordered(&mut self, fields: Vec<Field>, iface: bool, brands: Vec<Ty>) -> u32 {
-        self.intern_layout(fields, iface, false, Vec::new(), brands, true)
+        self.intern_layout(fields, LayoutOptions { iface, brands, ordered: true, ..Default::default() })
     }
 
     /// The same, for a layout standing for an object made without a
@@ -4485,7 +4657,7 @@ impl<'a> Infer<'a> {
     /// literal that happens to have those fields print differently, and one
     /// layout cannot print two ways.
     pub(super) fn intern_row(&mut self, fields: Vec<Field>) -> u32 {
-        self.intern_layout(fields, false, true, Vec::new(), Vec::new(), false)
+        self.intern_layout(fields, LayoutOptions { null_proto: true, ..Default::default() })
     }
 
     /// The same, for a row whose cells sqlite described.
@@ -4501,18 +4673,11 @@ impl<'a> Infer<'a> {
         fields: Vec<Field>,
         cells: Vec<crate::infer::Cell>,
     ) -> u32 {
-        self.intern_layout(fields, false, true, cells, Vec::new(), false)
+        self.intern_layout(fields, LayoutOptions { null_proto: true, cells, ..Default::default() })
     }
 
-    fn intern_layout(
-        &mut self,
-        fields: Vec<Field>,
-        iface: bool,
-        null_proto: bool,
-        cells: Vec<crate::infer::Cell>,
-        brands: Vec<Ty>,
-        ordered: bool,
-    ) -> u32 {
+    fn intern_layout(&mut self, fields: Vec<Field>, options: LayoutOptions) -> u32 {
+        let LayoutOptions { iface, null_proto, cells, brands, ordered, index_value } = options;
         let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
         // The cells travel with the fields through the sort, so what is
         // recorded is in the layout's own order and a statement that writes
@@ -4535,14 +4700,15 @@ impl<'a> Infer<'a> {
         } else {
             ""
         };
-        let mut key: Vec<(String, Ty)> = fields
+        let mut key: Vec<(String, Ty, bool)> = fields
             .iter()
             .zip(&cells)
-            .map(|(f, c)| (format!("{mark}{}{}", cell_mark(*c), f.name), f.ty.clone()))
+            .map(|(f, c)| (format!("{mark}{}{}", cell_mark(*c), f.name), f.ty.clone(), f.optional))
             .collect();
         // Under a name no property can have, so a brand and a field never
         // read as one key.
-        key.extend(brands.iter().map(|b| ("\u{0}new".to_string(), b.clone())));
+        key.extend(brands.iter().map(|b| ("\u{0}new".to_string(), b.clone(), false)));
+        if let Some(value) = &index_value { key.push(("\u{0}index".to_string(), value.clone(), false)); }
         if let Some(i) = self.shape_intern.get(&key) {
             let sh = &mut self.a.shapes[*i as usize];
             match merge_keys(&sh.keys, &keys) {
@@ -4554,6 +4720,7 @@ impl<'a> Infer<'a> {
         let idx = self.a.shapes.len() as u32;
         self.a.shapes.push(Shape {
             name: None,
+            index_value,
             iface,
             fields,
             size: 0,
@@ -4596,7 +4763,7 @@ impl<'a> Infer<'a> {
                         }
                         out.push(t.clone());
                     }
-                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Opt(e, _) => {
+                    Ty::Array(e) | Ty::Iter(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Gen(e) | Ty::AsyncGen(e) | Ty::Opt(e, _) => {
                         walk(e, out)
                     }
                     // The pair a `Map` walks as, which is a layout nothing
@@ -4653,6 +4820,12 @@ impl<'a> Infer<'a> {
                 collect(p, &mut seen);
             }
             collect(&f.ret, &mut seen);
+            collect(&f.yields, &mut seen);
+        }
+        for ty in &self.a.described { collect(ty, &mut seen); }
+        for (_, from, to) in self.a.value_views.borrow().iter() {
+            collect(from, &mut seen);
+            collect(to, &mut seen);
         }
         let shape_fields: Vec<Ty> = self
             .a
@@ -4679,7 +4852,7 @@ impl<'a> Infer<'a> {
         let fields: Vec<Field> = elems
             .iter()
             .enumerate()
-            .map(|(i, t)| Field { name: i.to_string(), ty: t.clone(), repr: Repr::F64 })
+            .map(|(i, t)| Field { optional: false, name: i.to_string(), ty: t.clone(), repr: Repr::F64 })
             .collect();
         self.intern_shape(fields)
     }
@@ -5169,6 +5342,16 @@ impl<'a> Infer<'a> {
                 "ArrayBufferLike" => {
                     return Ty::Sum(self.intern_sum(vec![Ty::ArrayBuffer, Ty::SharedArrayBuffer]));
                 }
+                "ArrayBufferView" => {
+                    let buffer = targs.and_then(|args| args.params.first()).map(|ty| self.resolve(ty));
+                    if let Some(buffer) = &buffer {
+                        let constraint = Ty::Sum(self.intern_sum(vec![Ty::ArrayBuffer, Ty::SharedArrayBuffer]));
+                        if !self.compatible(buffer, &constraint) {
+                            self.err(span, "`ArrayBufferView` needs an `ArrayBufferLike` type argument");
+                        }
+                    }
+                    return self.array_buffer_view_ty(buffer);
+                }
                 "DataView" => return Ty::DataView,
                 // A worker and the port back to whoever started it. A program
                 // holding several workers keeps them in an array, and that
@@ -5239,8 +5422,9 @@ impl<'a> Infer<'a> {
                     // the checker's, and rejecting it here rejected an
                     // ordinary lookup table for being precise about its
                     // keys.
-                    if !matches!(k, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Error) {
-                        self.err(span, format!("`Record` keys must be strings; `{k}` is not"));
+                    let keys = self.property_key_ty(span);
+                    if !self.compatible(&k, &keys) {
+                        self.err(span, format!("`Record` keys must be strings, numbers or symbols; `{k}` is not"));
                     }
                     return Ty::Dict(Box::new(v));
                 }
@@ -5356,27 +5540,8 @@ impl<'a> Infer<'a> {
             if n == "IArguments" {
                 return Ty::Arguments;
             }
-            // `PropertyKey` is `string | number | symbol`, and a symbol has no
-            // representation here. What is left is the two, and a number key
-            // is its own decimal string wherever one is a key at all, which is
-            // JavaScript's own rule: `o[1]` and `o["1"]` are one property. So
-            // the answer is `string` and the number half is not lost, only
-            // spelled. A program writing `const k: PropertyKey = 1` is refused
-            // where `tsc` takes it, which is this compiler's safe direction;
-            // what it costs is that a `PropertyKey` reads as a `string`, which
-            // is a narrower diagnostic and not a wider layout.
             if n == "PropertyKey" {
-                return Ty::Str;
-            }
-            let refused = match n.as_str() {
-                "ArrayBufferView" => Some(
-                    "`ArrayBufferView` is every typed array and `DataView`, which is thirteen shapes and more tags than a cell has; name the width the value has, as `Uint8Array`",
-                ),
-                _ => None,
-            };
-            if let Some(why) = refused {
-                self.err(span, why);
-                return Ty::Error;
+                return self.property_key_ty(span);
             }
             // The namespace this body belongs to, whose own members a bare
             // name reaches before anything outside it does. That is ordinary
@@ -5751,9 +5916,10 @@ impl<'a> Infer<'a> {
                     return Ty::Dict(Box::new(v));
                 }
                 let methods = Self::all_methods(&l.members);
+                let index_value = self.signature_index(&l.members);
                 let fields = self.signature_fields(&l.members);
                 let brands = self.brands_of(&l.members);
-                let i = self.intern_branded(fields, methods, brands);
+                let i = self.intern_layout(fields, LayoutOptions { iface: methods, brands, index_value, ..Default::default() });
                 self.a.shape_ty(i)
             }
             TSType::TSConstructorType(c) => {
@@ -6000,6 +6166,15 @@ impl<'a> Infer<'a> {
                 if o.operator == TSTypeOperatorOperator::Keyof =>
             {
                 let t = self.resolve(&o.type_annotation);
+                if matches!(t, Ty::Indexed { .. }) {
+                    let mut members = UnionParts::default();
+                    self.collect_member(Ty::Str, &mut members);
+                    self.collect_member(Ty::Num, &mut members);
+                    let symbols: Vec<_> = self.projection_members(&t).unwrap_or_default().into_iter()
+                        .filter_map(|(name, _)| name.starts_with("@@").then(|| Ty::UniqueSym(name.to_string()))).collect();
+                    for symbol in symbols { self.collect_member(symbol, &mut members); }
+                    return self.assemble_union(o.span, members);
+                }
                 match t.inner() {
                     t if t.named_shape().is_some() || matches!(t, Ty::Class(_)) => {
                         let mut names: Vec<String> = self.projection_members(t)
@@ -6223,20 +6398,7 @@ impl<'a> Infer<'a> {
                 Ty::Sum(self.intern_sum(ms))
             }
             TSType::TSUnknownKeyword(_) => Ty::Unknown,
-            // `any` is `unknown` here, which is the same set of values and
-            // affords less: every operation on one has to be tested for
-            // first. That only ever refuses a program `tsc` accepts, and the
-            // refusal lands at the use rather than at the annotation.
-            //
-            // It was the annotation for a long time, on a judgement about
-            // diagnostics rather than about soundness: a program that writes
-            // `any` means to write `x.foo` with no narrowing and collects one
-            // error per use instead of one where it said so. What decided the
-            // other way is that a library's public surface writes `any` where
-            // its own types cannot describe a value, and a program builds only
-            // where the whole reachable set is clean, so one `any` in
-            // somebody else's `pipe` refused every program that imported it.
-            TSType::TSAnyKeyword(_) => Ty::Unknown,
+            TSType::TSAnyKeyword(_) => Ty::Any,
             // `A & B`, which is one layout holding both sets of fields: the
             // same merge `interface B extends A` does, and the same rule about
             // a name in both. What it is not is a value that is two types at
@@ -6244,6 +6406,8 @@ impl<'a> Infer<'a> {
             // ask for.
             TSType::TSIntersectionType(i) => {
                 let all: Vec<Ty> = i.types.iter().map(|t| self.resolve(t)).collect();
+                if all.contains(&Ty::Never) { return Ty::Never; }
+                if all.contains(&Ty::Any) { return Ty::Any; }
                 // `{}` in an intersection says the value is not null and
                 // nothing else, so it joins no field to a layout and narrows
                 // no primitive. `type CustomHeader = string & {}` is what a
@@ -6257,10 +6421,7 @@ impl<'a> Infer<'a> {
                 //
                 // `unknown` joins nothing for the same reason one level up:
                 // it is the top of the lattice, so `unknown & T` is `T` and
-                // `tsc` writes exactly that. It is also what `any` reads as
-                // here, and `any & T` is `any` there, so this narrows in the
-                // one direction the contract allows. Hono's renderer props
-                // are the shape that reaches it.
+                // `tsc` writes exactly that.
                 let empty = |me: &Self, t: &Ty| match t {
                     Ty::Shape(i) => {
                         let sh = &me.a.shapes[*i as usize];
@@ -6389,6 +6550,36 @@ impl<'a> Infer<'a> {
     /// a member may be a union itself: `Issue & { input }` where `Issue` is
     /// a union whose members include one.
     fn join_distributed(&mut self, parts: &[Ty], written: &[&'a TSType<'a>], span: Span) -> Ty {
+        if parts.iter().any(|part| matches!(part, Ty::Indexed { .. }))
+            || (parts.iter().any(|part| matches!(part, Ty::Class(_)))
+                && parts.iter().any(|part| matches!(part, Ty::Dict(_))))
+        {
+            let mut objects = Vec::new();
+            let mut object_syntax = Vec::new();
+            let mut indexes = Vec::new();
+            let mut index_syntax = Vec::new();
+            for (part, syntax) in parts.iter().zip(written) {
+                match part {
+                    Ty::Indexed { object, value } => {
+                        objects.push((**object).clone());
+                        object_syntax.push(*syntax);
+                        indexes.push(Ty::Dict(value.clone()));
+                        index_syntax.push(*syntax);
+                    }
+                    Ty::Dict(_) => {
+                        indexes.push(part.clone());
+                        index_syntax.push(*syntax);
+                    }
+                    _ => {
+                        objects.push(part.clone());
+                        object_syntax.push(*syntax);
+                    }
+                }
+            }
+            let object = self.join_distributed(&objects, &object_syntax, span);
+            let Ty::Dict(value) = self.join_shapes(&indexes, &index_syntax, span) else { return Ty::Error };
+            return Ty::Indexed { object: Box::new(object), value };
+        }
         // An intersection of the same type keeps that type's representation,
         // including class identity and private members. Apply this before
         // distribution and again for each distributed branch.
@@ -6396,6 +6587,33 @@ impl<'a> Infer<'a> {
             && parts.iter().all(|part| part == first)
         {
             return first.clone();
+        }
+        if let Some(part) = parts.iter().find(|part| {
+            let Ty::Class(class) = part else { return false };
+            parts.iter().all(|other| match other {
+                Ty::Class(base) => Self::derives_from(&self.a, class, base),
+                Ty::Shape(shape) | Ty::Iface(shape) => {
+                    let info = &self.a.shapes[*shape as usize];
+                    !info.fields.is_empty() && info.brands.is_empty() && !info.null_proto
+                        && info.fields.iter().all(|field| {
+                            if self.a.data_member(part, &field.name).as_ref() == Some(&field.ty) {
+                                return true;
+                            }
+                            let Ty::Fn(want) = &field.ty else { return false };
+                            let Some(got) = self.a.bound_method(part, &field.name) else { return false };
+                            let mut want = (**want).clone();
+                            if want.this_param.as_deref() == Some(&Ty::Unknown) {
+                                want.this_param = None;
+                            }
+                            // Bivariant assignment does not prove an intersection redundant.
+                            got == want && got.min_args == want.min_args && got.overloads == want.overloads
+                                && got.any == want.any && got.this_param == want.this_param
+                        })
+                }
+                _ => false,
+            })
+        }) {
+            return part.clone();
         }
         let union_at = parts.iter().position(|p| matches!(p.inner(), Ty::Sum(_) | Ty::Union(_)));
         let Some(at) = union_at else {
@@ -6474,6 +6692,11 @@ impl<'a> Infer<'a> {
                     let Some(idx) = signature.properties else { continue };
                     idx
                 }
+                Ty::Class(class) => {
+                    let joined = parts.iter().map(|part| self.a.show(part).to_string()).collect::<Vec<_>>().join(" & ");
+                    self.err(t.span(), format!("`&` joins object types; `{joined}` needs an intersection view that preserves class `{class}`"));
+                    return Ty::Error;
+                }
                 _ => {
                     self.err(t.span(), format!("`&` joins object types, and `{p}` is not one"));
                     return Ty::Error;
@@ -6493,6 +6716,9 @@ impl<'a> Infer<'a> {
             for name in &from.keys {
                 let Some((_, f)) = from.field(name) else { continue };
                 let f = f.clone();
+                if let Some(own) = fields.iter_mut().find(|own| own.name == f.name) {
+                    own.optional &= f.optional;
+                }
                 // A name on both sides takes the narrower of the two, which is
                 // what the intersection of the two types is. `@oxc-project/types`
                 // is where that stopped being pedantry: `decorators?: []` on one
@@ -6628,7 +6854,15 @@ impl<'a> Infer<'a> {
         ret: Option<&'a TSTypeAnnotation<'a>>,
         params: &'a FormalParameters<'a>,
     ) -> Option<crate::infer::Predicate> {
-        let TSType::TSTypePredicate(p) = &ret?.type_annotation else { return None };
+        self.predicate_type(ret.map(|ret| &ret.type_annotation), params)
+    }
+
+    pub(super) fn predicate_type(
+        &mut self,
+        ret: Option<&'a TSType<'a>>,
+        params: &'a FormalParameters<'a>,
+    ) -> Option<crate::infer::Predicate> {
+        let TSType::TSTypePredicate(p) = ret? else { return None };
         // `this is T` proves something about the receiver, which a method has
         // and a function does not. The narrowing is the same one a parameter
         // guard makes, applied to the object the call was made on.
@@ -6784,24 +7018,10 @@ impl<'a> Infer<'a> {
                     },
                 };
                 // `x?: T` is `T | undefined`, as it is in TypeScript.
-                if p.optional { t.opt() } else { t }
+                if p.optional || p.initializer.is_some() { t.opt() } else { t }
             })
             .collect();
         if let Some(rest) = &params.rest {
-            // A default among the fixed ones is what cannot be there: the
-            // callee decides whether to run it from the count the call
-            // appends, and a rest has no count, the arguments past the fixed
-            // ones having been packed into an array already. A parameter
-            // written `?` needs no count, its absence being a value the slot
-            // holds, so the call pads it with `undefined` and the body reads
-            // it the way it reads every other optional. `console.timeLog` is
-            // node's own signature for exactly that shape.
-            if params.items.iter().any(|p| p.initializer.is_some()) {
-                self.err(
-                    params.span,
-                    REST_AFTER_DEFAULT,
-                );
-            }
             let t = match &rest.type_annotation {
                 Some(a) => self.resolve(&a.type_annotation),
                 None => {
@@ -6822,14 +7042,12 @@ impl<'a> Infer<'a> {
     /// one tuple. The callee still sees one parameter, so what changes is
     /// only what the call site packs into it, and that is the same tuple a
     /// literal `[1, "s"]` builds. And `...args: any`, which TypeScript reads
-    /// as `any[]` and Effect writes on every `Make` bound; read off the
-    /// spelling, because `any` and `unknown` are one type here and
-    /// `...args: unknown` is an error in both compilers.
+    /// as `any[]`, while `...args: unknown` is an error.
     pub(super) fn rest_param_ty(&mut self, rest: &FormalParameterRest<'a>, t: Ty) -> Ty {
         if let Some(a) = &rest.type_annotation
             && matches!(a.type_annotation, TSType::TSAnyKeyword(_))
         {
-            return Ty::Array(Box::new(Ty::Unknown));
+            return Ty::Array(Box::new(Ty::Any));
         }
         if !matches!(t, Ty::Array(_) | Ty::ArrayMin(..) | Ty::Tuple(_) | Ty::Error) {
             let shown = self.a.show(&t).to_string();
@@ -6870,7 +7088,7 @@ impl<'a> Infer<'a> {
     /// `{ cause?: unknown }`, which `lib.es2022.error.d.ts` declares and
     /// which is the one layout the synthesised constructor reads.
     pub(super) fn error_options_shape(&mut self) -> u32 {
-        self.intern_shape(vec![Field { name: "cause".into(), ty: Ty::Unknown, repr: Repr::F64 }])
+        self.intern_shape(vec![Field { optional: false, name: "cause".into(), ty: Ty::Unknown, repr: Repr::F64 }])
     }
 
     /// `Error` exists unless the program declares one, so `throw new
@@ -6915,9 +7133,9 @@ impl<'a> Infer<'a> {
                 // own since 16.9, and the null pointer where none was
                 // given, which is how an `unknown` is absent.
                 fields: vec![
-                    Field { name: "message".into(), ty: Ty::Str, repr: Repr::F64 },
-                    Field { name: "name".into(), ty: Ty::Str, repr: Repr::F64 },
-                    Field { name: "cause".into(), ty: Ty::Unknown, repr: Repr::F64 },
+                    Field { optional: false, name: "message".into(), ty: Ty::Str, repr: Repr::F64 },
+                    Field { optional: false, name: "name".into(), ty: Ty::Str, repr: Repr::F64 },
+                    Field { optional: false, name: "cause".into(), ty: Ty::Unknown, repr: Repr::F64 },
                 ],
                 // None of the three enumerates in node: `JSON.stringify(new
                 // Error("x"))` is `{}`, and a spread of one copies nothing.
@@ -6933,6 +7151,8 @@ impl<'a> Infer<'a> {
         self.a.classes.get_mut("Error").expect("registered Error").methods.insert(
             "toString".into(),
             FnSig {
+                function_kind: crate::ty::FunctionKind::NonConstructor,
+                reads_arguments: false,
                 ll_name: "@ts.Error.toString".into(), min_args: 0, rest: false,
                 is_async: false, is_generator: false, yields: Ty::Void,
                 params: Vec::new(), ret: Ty::Str, param_repr: Vec::new(),
@@ -7001,6 +7221,7 @@ impl<'a> Infer<'a> {
                 // `message` is inherited from `Error` and prepended by the
                 // hierarchy pass, so only the new field is named here.
                 fields: vec![Field {
+                    optional: false,
                     name: "errors".into(),
                     ty: Ty::Array(Box::new(Ty::Class("Error".into()))),
                     repr: Repr::F64,
@@ -7696,6 +7917,8 @@ impl<'a> Infer<'a> {
             };
             if let Some(sig) = sig {
                 sig.params = params;
+                sig.rest = super::argument_tail(&mut sig.params, f.params.rest.is_some(), sig.reads_arguments);
+                sig.param_repr.resize(sig.params.len(), Repr::Int);
                 sig.ret = ret;
             }
         }
@@ -7755,6 +7978,7 @@ impl<'a> Infer<'a> {
         let constructor_field = format!("#constructor${key}");
         let ty = Ty::Fn(Box::new(self.a.classes[key].constructor_type()));
         self.a.classes.get_mut(key).unwrap().fields.push(Field {
+            optional: false,
             name: constructor_field.clone(), ty, repr: Repr::F64,
         });
         self.a.class_closures.insert(key.to_string(), ClassClosure {
@@ -7906,9 +8130,9 @@ impl<'a> Infer<'a> {
                             ty = ty.opt_with(Nullish::UNDEF);
                         }
                         if p.r#static {
-                            statics.push(Field { name: fname, ty, repr: Repr::Int });
+                            statics.push(Field { optional: p.optional, name: fname, ty, repr: Repr::Int });
                         } else {
-                            fields.push(Field { name: fname, ty, repr: Repr::Int });
+                            fields.push(Field { optional: p.optional, name: fname, ty, repr: Repr::Int });
                         }
                     }
                     ClassElement::MethodDefinition(m) if m.r#static => {
@@ -7976,6 +8200,8 @@ impl<'a> Infer<'a> {
                         self.a.fns.insert(
                             key.clone(),
                             FnSig {
+                                function_kind: crate::ty::FunctionKind::NonConstructor,
+                                reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
                                 min_args: required_args(&f.params),
                                 rest: f.params.rest.is_some(),
                                 is_async: f.r#async,
@@ -7987,7 +8213,7 @@ impl<'a> Infer<'a> {
                                 param_repr: vec![Repr::Int; n],
                                 ret_repr: Repr::Int,
                     predicate: None,
-                            },
+                            }.with_argument_tail(),
                         );
                     }
                     ClassElement::MethodDefinition(m) => {
@@ -8054,9 +8280,10 @@ impl<'a> Infer<'a> {
                                         continue;
                                     };
                                     let ty = params.get(i).cloned().unwrap_or(Ty::Num);
+                                    let ty = if prm.initializer.is_some() { ty.without_undef() } else { ty };
                                     let name = id.name.as_str().to_string();
                                     if !fields.iter().any(|f| f.name == name) {
-                                        fields.push(Field { name, ty, repr: Repr::Int });
+                                        fields.push(Field { optional: false, name, ty, repr: Repr::Int });
                                     }
                                 }
                                 // `Object.defineProperty(this, k, { value,
@@ -8065,7 +8292,7 @@ impl<'a> Infer<'a> {
                                 // would, and one that does not enumerate.
                                 for (fname, ty, enumerable) in self.defined_own_fields(f, &params) {
                                     if !fields.iter().any(|f| f.name == fname) {
-                                        fields.push(Field { name: fname.clone(), ty, repr: Repr::Int });
+                                        fields.push(Field { optional: false, name: fname.clone(), ty, repr: Repr::Int });
                                     }
                                     if !enumerable {
                                         hidden.insert(fname);
@@ -8103,6 +8330,7 @@ impl<'a> Infer<'a> {
                                         // call shape the member accepts; the
                                         // implementation registers the member.
                                         let over = Overload {
+                                            predicate: self.predicate_of(f.return_type.as_deref(), &f.params),
                                             params: params.clone(),
                                             min_args: required_args(&f.params),
                                             rest: f.params.rest.is_some(),
@@ -8120,6 +8348,8 @@ impl<'a> Infer<'a> {
                                 methods.insert(
                                     mname.clone(),
                                     FnSig {
+                                        function_kind: if f.generator { crate::ty::FunctionKind::Generator } else { crate::ty::FunctionKind::NonConstructor },
+                                        reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
                                         min_args: required_args(&f.params),
                                         rest: f.params.rest.is_some(),
                                         is_async: f.r#async,
@@ -8132,7 +8362,7 @@ impl<'a> Infer<'a> {
                                         ret_repr: Repr::Int,
                                         predicate: self
                                             .predicate_of(f.return_type.as_deref(), &f.params),
-                                    },
+                                    }.with_argument_tail(),
                                 );
                             }
                             MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
@@ -8165,6 +8395,8 @@ impl<'a> Infer<'a> {
                                     });
                                 }
                                 let sig = FnSig {
+                                    function_kind: crate::ty::FunctionKind::NonConstructor,
+                                    reads_arguments: false,
                                     min_args: n,
                                     rest: false,
                                     is_async: false,
@@ -8212,7 +8444,7 @@ impl<'a> Infer<'a> {
                     }
                     let Some(a) = &dp.type_annotation else { continue };
                     let ty = self.resolve(&a.type_annotation);
-                    let f = Field { name: fname, ty, repr: Repr::Int };
+                    let f = Field { optional: dp.optional, name: fname, ty, repr: Repr::Int };
                     if dp.r#static {
                         statics.push(f);
                     } else {
@@ -8246,7 +8478,7 @@ impl<'a> Infer<'a> {
                             if p.optional {
                                 ty = ty.opt_with(Nullish::UNDEF);
                             }
-                            extra.push(Field { name: fname, ty, repr: Repr::Int });
+                            extra.push(Field { optional: p.optional, name: fname, ty, repr: Repr::Int });
                         }
                         TSSignature::TSMethodSignature(m) => {
                             let Some(mname) = self.key_name(&m.key) else { continue };
@@ -8962,7 +9194,7 @@ impl<'a> Infer<'a> {
             if fields.iter().any(|f: &Field| f.name == name) {
                 return None;
             }
-            fields.push(Field { name, ty, repr: Repr::Int });
+            fields.push(Field { optional: false, name, ty, repr: Repr::Int });
         }
         if fields.is_empty() {
             return None;
@@ -9046,7 +9278,7 @@ impl<'a> Infer<'a> {
                 if fields.iter().any(|f: &Field| f.name == name) {
                     return None;
                 }
-                fields.push(Field { name, ty, repr: Repr::Int });
+                fields.push(Field { optional: false, name, ty, repr: Repr::Int });
             }
             if fields.is_empty() {
                 return None;
@@ -9232,6 +9464,7 @@ impl<'a> Infer<'a> {
                     Some(a) => unwrap_async(self.resolve(&a.type_annotation), f.r#async),
                     None => Ty::Void,
                 };
+                let predicate = self.predicate_of(f.return_type.as_deref(), &f.params);
                 if pushed {
                     self.type_params.pop();
                 }
@@ -9240,6 +9473,7 @@ impl<'a> Infer<'a> {
                     min_args: required_args(&f.params),
                     rest: f.params.rest.is_some(),
                     ret,
+                    predicate,
                 };
                 let key = self.fn_key(&local).cloned().unwrap_or(local);
                 self.a.overloads.entry(key).or_default().push(over);
@@ -9370,6 +9604,8 @@ impl<'a> Infer<'a> {
             self.a.fns.insert(
                 name.clone(),
                 FnSig {
+                    function_kind: GenericSyntax::Fn(f).function_kind(),
+                    reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
                     min_args: required_args(&f.params),
                     rest: f.params.rest.is_some(),
                     is_async: f.r#async,
@@ -9381,7 +9617,7 @@ impl<'a> Infer<'a> {
                     param_repr: vec![Repr::Int; n],
                     ret_repr: Repr::Int,
                     predicate,
-                },
+                }.with_argument_tail(),
             );
         }
         self.defer_done();
@@ -9809,24 +10045,12 @@ fn tag_literal(t: &Ty) -> Option<String> {
     }
 }
 
-/// Why a rest parameter and a default cannot be in one signature.
-///
-/// The body decides whether to run a default from the count the call appends,
-/// and a call that packs a rest appends none: everything past the fixed
-/// parameters is already an array. A parameter written `?` needs no count, its
-/// absence being a value the slot holds, so the call pads it with `undefined`
-/// and the body reads it the way it reads every other optional.
-pub(super) const REST_AFTER_DEFAULT: &str =
-    "a rest parameter cannot follow one with a default: the body decides \
-     whether to run a default from the count the call appends, and a call \
-     packing a rest appends none. Write the parameter `?` and read the absence";
-
 pub(super) fn required_args(params: &FormalParameters<'_>) -> usize {
     params
         .items
         .iter()
-        .position(|p| p.initializer.is_some() || p.optional)
-        .unwrap_or(params.items.len())
+        .rposition(|p| p.initializer.is_none() && !p.optional)
+        .map_or(0, |index| index + 1)
 }
 
 /// The fewest arguments a call through a written function *type* may pass.
@@ -10015,6 +10239,7 @@ pub fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
         PropertyKey::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        PropertyKey::NumericLiteral(number) => Some(number.value.to_js_string()),
         // The two well-known symbols a loop reads, and only those. A symbol is
         // not a value here, so this is not a computed name being evaluated: it
         // is the spelling the specification gives a member whose slot is
@@ -10531,6 +10756,8 @@ impl Infer<'_> {
                         self.a.fns.insert(
                             key,
                             FnSig {
+                                function_kind: crate::ty::FunctionKind::NonConstructor,
+                                reads_arguments: false,
                                 ll_name: s.ll_name,
                                 min_args: s.params.len(),
                                 rest: false,

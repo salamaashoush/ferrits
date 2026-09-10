@@ -70,6 +70,23 @@ TsSymbol *ts_symbol_new(TsString *desc, int32_t has_desc) {
   return symbol_alloc(has_desc ? desc : NULL, NULL);
 }
 
+TsSymbol *ts_symbol_well_known(int64_t index) {
+  static const char *names[] = {
+      "Symbol.asyncIterator", "Symbol.hasInstance", "Symbol.isConcatSpreadable",
+      "Symbol.iterator", "Symbol.match", "Symbol.matchAll", "Symbol.replace",
+      "Symbol.search", "Symbol.species", "Symbol.split", "Symbol.toPrimitive",
+      "Symbol.toStringTag", "Symbol.unscopables", "Symbol.dispose",
+      "Symbol.asyncDispose"};
+  static TsSymbol symbols[sizeof(names) / sizeof(names[0])];
+  TsSymbol *s = &symbols[index];
+  if (!s->desc) {
+    s->rc = TS_RC_PERSISTENT;
+    s->kind = TS_OBJ_SYMBOL;
+    s->desc = ts_str_new_lit(names[index]);
+  }
+  return s;
+}
+
 // The registry `Symbol.for` shares. It grows and never shrinks, every entry
 // being reachable by the key that made it.
 static TsSymbol **registry = NULL;

@@ -10,7 +10,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_promise_new_of", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_resolve", "void", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_resolved", "ptr", &["i64", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_promise_all", "ptr", &["ptr"], Flag::LOOP),
+    rt("ts_promise_all", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
     // `Promise.allSettled` builds an object per outcome, and only the compiler
     // knows those layouts, so the loop is emitted rather than called. These
     // are the three things it needs from the runtime: wait without throwing,
@@ -55,6 +55,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_promise_closure", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_task_park", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_await_value", "i64", &["ptr"], Flag::LOOP),
+    rt("ts_promise_value_ops", "ptr", &["ptr"], Flag::NOUNWIND),
     // Cancellation. `ts_signal_check` raises where the signal has already
     // aborted, and so does `ts_await_value` for a task the signal cancelled,
     // which is why that one has never been `nounwind`.

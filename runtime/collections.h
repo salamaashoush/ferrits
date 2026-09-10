@@ -30,17 +30,23 @@ TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops)
 void tsi_array_reserve(TsArray *a, int64_t want);
 
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops);
+void ts_map_set_query(TsMap *m, void *(*query)(void *, void *, int64_t));
+void *ts_map_query(TsMap *m, void *key, int64_t operation,
+                   void *(*fallback)(void *, void *, int64_t));
+int32_t ts_map_matches(TsMap *m, int32_t key_kind,
+                       const TsElemOps *kops, const TsElemOps *vops);
 void tsi_map_persist(TsMap *m);
 // Whether this table stands for an object made without a prototype, which
 // `console.log` prints in front of it. Set by `querystring.parse` and read by
 // `runtime/inspect.c`; the bit lives on the table because the type does not
 // say it and a program can see the difference.
 void tsi_map_null_proto(TsMap *m);
-int32_t tsi_map_is_null_proto(const TsMap *m);
+int32_t ts_map_is_null_proto(const TsMap *m);
 // The slot a key already has, or NULL. Unlike `insert` it neither adds an
 // entry nor releases the value that is there, which is what a caller that
 // wants to combine the two rather than replace one needs.
 uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks);
+uint64_t *ts_map_slot_number(TsMap *m, double key);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
 // Borrow a value, retaining it before releasing the previous entry.
 void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits);
@@ -92,6 +98,7 @@ typedef struct TsIterSource {
   int32_t terminal;
   int32_t (*next)(void *state, int64_t position, uint64_t *value);
   void (*drop)(void *state);
+  void (*close)(void *state);
 } TsIterSource;
 TsIter *tsi_iter_source_new(const TsIterSource *source, const TsElemOps *elements);
 void *tsi_iter_source_state(TsIter *iterator);
@@ -112,6 +119,7 @@ extern const TsElemOps ts_elem_rec;
 extern const TsElemOps ts_elem_f64;
 extern const TsElemOps ts_elem_int;
 extern const TsElemOps ts_elem_bool;
+extern const TsElemOps ts_elem_opt_num;
 extern const TsElemOps ts_elem_array;
 extern const TsElemOps ts_elem_iter;
 
@@ -128,3 +136,6 @@ TsMap *ts_set_symmetric_difference(TsMap *a, TsMap *b);
 int32_t ts_set_is_subset_of(TsMap *a, TsMap *b);
 int32_t ts_set_is_superset_of(TsMap *a, TsMap *b);
 int32_t ts_set_is_disjoint_from(TsMap *a, TsMap *b);
+
+void tsi_map_set_enumerable(TsMap *m, TsString *key, int enumerable);
+TsArray *ts_map_own_names(TsMap *m);

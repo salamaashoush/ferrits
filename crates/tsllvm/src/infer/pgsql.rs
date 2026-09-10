@@ -340,7 +340,7 @@ impl<'a> Infer<'a> {
                 } else {
                     ty
                 };
-                Field { name: c.name.clone(), ty, repr: Repr::F64 }
+                Field { optional: false, name: c.name.clone(), ty, repr: Repr::F64 }
             })
             .collect();
         Some(Ty::Shape(self.intern_row(fields)))

@@ -1,13 +1,13 @@
 # Effect execution corpus
 
-Nine deterministic programs cover composition, typed failures and recovery,
+Ten deterministic programs cover function utilities, composition, typed failures and recovery,
 generators, services and layers, bounded concurrency and fiber joins, resource
 cleanup on success and failure, interruption after acquisition, Schema decoding,
 and stream transformations. Interruption waits for an explicit signal before
 interrupting the child, so the test does not depend on scheduling delays.
 
 The reference is Effect 4.0.0-rc.112, source checkout commit `9bbe1a5`, with Node
-26.8.1. All nine programs pass the checked-in expected outputs under Node and
+26.8.1. All ten programs pass the checked-in expected outputs under Node and
 pass TypeScript with the options in `tsconfig.json`. Index checking follows the
 Effect source project's setting; it does not enable `noUncheckedIndexedAccess`.
 
@@ -34,9 +34,11 @@ expected stdout and no stderr. Each failing run writes its full result to a
 separate temporary log. A crash, timeout, mismatch, or compilation error fails
 the run; there are no expected native failures or skip exceptions.
 
-Current verified native baseline at compiler `20b1a3c9`: **0/9 pass**, all
-blocked by compilation errors in the declarations every program reaches through
-`effect`'s index, 30 sites in 8 files, and `docs/design/types.md` says which.
-The broader Effect goal is unfinished. This corpus runs separately from the
-dependency-free `just ready` gate so a green compiler gate cannot be mistaken
+The current native result is **1/10 pass**. `functions.ts` exercises `pipe`,
+`flow`, and `dual` with direct, curried, predicate, and fallback-arity calls. It
+also passes with reference-count checks and the address and undefined-behavior
+sanitizers. The other nine programs fail compilation, including prototype-chain
+operations, mixed index signatures and named properties, and class intersections.
+The broader Effect goal remains unfinished. This corpus runs separately from
+the dependency-free `just ready` gate so a green compiler gate cannot be mistaken
 for successful Effect execution.

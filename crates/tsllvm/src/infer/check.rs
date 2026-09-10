@@ -19,6 +19,22 @@ enum MemberBody<'a> {
 
 
 impl<'a> Infer<'a> {
+    pub(super) fn enter_arguments(&mut self, reads: bool, params: &[Ty], rest: bool, span: Span) {
+        self.binds_arguments.push(reads);
+        if !reads { return; }
+        let fixed = params.len() - usize::from(rest);
+        for ty in &params[..fixed] { self.check(span, ty, &Ty::Unknown); }
+        if rest {
+            match params[fixed].inner() {
+                Ty::Tuple(items) => {
+                    for ty in items { self.check(span, ty, &Ty::Unknown); }
+                }
+                Ty::Array(elem) => self.check(span, elem, &Ty::Unknown),
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn type_relation(&self) -> crate::relation::TypeRelation<'_> {
         crate::relation::TypeRelation {
             a: &self.a,
@@ -111,6 +127,7 @@ impl<'a> Infer<'a> {
     pub(super) fn infer_body_return(&mut self, body: GenericSyntax<'a>, name: &str, sig: &FnSig) -> Option<Ty> {
         let body_syntax = body.body()?;
         let quiet = std::mem::replace(&mut self.quiet, true);
+        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, body.span());
         self.bind_params(body.params(), &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name.to_string()));
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
@@ -126,6 +143,7 @@ impl<'a> Infer<'a> {
         self.in_async = prev_async;
         self.cur_fn = prev;
         self.quiet = quiet;
+        self.binds_arguments.pop();
         found
     }
 
@@ -520,6 +538,7 @@ impl<'a> Infer<'a> {
     pub(super) fn tc_body_of(&mut self, f: GenericSyntax<'a>, name: &str, sig: &FnSig) {
         let name = name.to_string();
         let sig = sig.clone();
+        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span());
         // A body knows nothing about the paths another body narrowed, and a
         // block no longer unwinds what it proved, so this is where the slate
         // is cleared.
@@ -559,6 +578,7 @@ impl<'a> Infer<'a> {
         self.in_async = prev_async;
         self.cur_fn = prev;
         self.narrowed = outer;
+        self.binds_arguments.pop();
     }
 
     fn tc_class(&mut self, class: &'a Class<'a>, name: &str) {
@@ -591,6 +611,7 @@ impl<'a> Infer<'a> {
     ) {
         let f = &m.value;
         let Some(b) = &f.body else { return };
+        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span());
         let outer = std::mem::take(&mut self.narrowed);
         self.this_sym.push(Ty::Class(cname.to_string()));
         self.cur_class = Some(cname.to_string());
@@ -617,6 +638,7 @@ impl<'a> Infer<'a> {
         self.cur_class = None;
         self.this_sym.pop();
         self.narrowed = outer;
+        self.binds_arguments.pop();
     }
 
     pub(super) fn tc_class_body(&mut self, class: &'a Class<'a>, cname: &str) {
@@ -690,6 +712,7 @@ impl<'a> Infer<'a> {
                 // body per set of type arguments, typed from the instance
                 // queue like any other generic function.
                 let Some(sig) = self.a.fns.get(&key).cloned() else { return };
+                self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
                 self.bind_params(&f.params, &sig.params);
                 let prev = self.cur_fn.replace(FnKey::Free(key));
                 let prev_yield = std::mem::replace(
@@ -710,6 +733,7 @@ impl<'a> Infer<'a> {
                 self.yield_ty = prev_yield;
                 self.in_async = prev_async;
                 self.cur_fn = prev;
+                self.binds_arguments.pop();
                 return;
             }
             self.this_sym.push(Ty::Class(cname.clone()));
@@ -736,6 +760,7 @@ impl<'a> Infer<'a> {
                         self.this_sym.pop();
                         return;
                     };
+                    self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
                     self.bind_params(&f.params, &sig.params);
                     let prev = self.cur_fn.replace(FnKey::Method(cname, mname));
                     // What a generator member hands over, which is what its
@@ -759,6 +784,7 @@ impl<'a> Infer<'a> {
                     self.yield_ty = prev_yield;
                     self.in_async = prev_async;
                     self.cur_fn = prev;
+                    self.binds_arguments.pop();
                 }
                 MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
                     let Some(pname) = crate::infer::member_name(&self.a, &m.key) else {
@@ -804,11 +830,12 @@ impl<'a> Infer<'a> {
             // one did not, so a default naming a `const` nothing else read was
             // refused by the MIR builder.
             if let Some(init) = &p.initializer {
-                let want = ty.inner().clone();
+                let want = ty.clone().without_undef();
                 let got = self.in_body_elsewhere(init, Some(&want));
                 self.check_assign(init.span(), &got, &want);
             }
-            self.bind_pattern(&p.pattern, ty.clone(), true);
+            let bound = if p.initializer.is_some() { ty.clone().without_undef() } else { ty.clone() };
+            self.bind_pattern(&p.pattern, bound, true);
         }
         // The rest is the last type, and it is an ordinary array binding.
         if let (Some(rest), Some(ty)) = (&params.rest, tys.get(params.items.len())) {
@@ -822,29 +849,6 @@ impl<'a> Infer<'a> {
 
     /// An element that disagrees with the one the literal started with.
     ///
-    /// Not an assignment: nothing here was assigned, and what the element is
-    /// measured against is a sibling rather than an annotation. An array is
-    /// one type, so a literal whose elements differ has no element type at
-    /// all, and naming both is what says where the other one came from.
-    ///
-    /// `Promise.all([Promise.resolve(1), Promise.resolve("x")])` is the shape
-    /// that reaches this most often. TypeScript answers a tuple there because
-    /// its own signature captures the argument; `NEXT-CONCURRENCY.md` has why
-    /// that is not what this table does and what it would cost.
-    pub(super) fn check_element(&mut self, at: Span, got: &Ty, want: &Ty) {
-        if self.compatible(got, want) {
-            return;
-        }
-        let (g, w) = (self.a.show(got).to_string(), self.a.show(want).to_string());
-        self.err(
-            at,
-            format!(
-                "an array literal holds one type, and this one holds `{w}` and `{g}`; \
-                 annotate it as a tuple where the elements are meant to differ"
-            ),
-        );
-    }
-
     /// Record both the result's type and any field adapters its runtime
     /// representation requires. All generic and overloaded calls share this.
     pub(super) fn record_narrow_result(&mut self, node: NodeId, span: Span, from: &Ty, to: &Ty) {
@@ -986,19 +990,6 @@ impl<'a> Infer<'a> {
             }
         }
         out
-    }
-
-    /// The iteration member a class declares, where it is a generator this
-    /// loop can drive. A member under that name that is not one is no answer:
-    /// what a `for...of` needs is a state machine to step.
-    ///
-    /// `r#async` picks which name and which kind of generator, and the caller
-    /// asks for the async one only under `for await`. A class that declares
-    /// both is walked by the one the loop asked for, which is what node does.
-    pub(super) fn iterator_of(&self, class: &str, r#async: bool) -> Option<&FnSig> {
-        let name = if r#async { crate::infer::ASYNC_ITERATOR } else { crate::infer::ITERATOR };
-        let sig = self.a.classes.get(class)?.methods.get(name)?;
-        (sig.is_generator && sig.is_async == r#async && sig.params.is_empty()).then_some(sig)
     }
 
     pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {
@@ -1256,6 +1247,25 @@ impl<'a> Infer<'a> {
         }
     }
 
+    pub(super) fn boxed_types(&self) -> Vec<Ty> {
+        if self.a.dynamic_prototypes.get() {
+            let mut visited = std::collections::BTreeSet::new();
+            loop {
+                let pending: Vec<_> = self.boxed.borrow().difference(&visited).cloned().collect();
+                if pending.is_empty() { break; }
+                for ty in pending {
+                    if let Ty::Shape(shape) = ty.inner() {
+                        for field in &self.a.shapes[*shape as usize].fields {
+                            self.compatible(&field.ty, &Ty::Unknown);
+                        }
+                    }
+                    visited.insert(ty);
+                }
+            }
+        }
+        self.boxed.borrow().iter().cloned().collect()
+    }
+
     /// Whether `using` can take a value of this type.
     ///
     /// A class that declares `[Symbol.dispose]()`, or one of the two values the
@@ -1291,7 +1301,7 @@ impl<'a> Infer<'a> {
             Statement::ReturnStatement(r) => {
                 let want = self.cur_ret();
                 match (&r.argument, want) {
-                    (None, Ty::Void) => {}
+                    (None, Ty::Void | Ty::Unknown) => {}
                     // A declared return that admits the absence is one a bare
                     // `return` answers: `void | Promise<void>` is what a
                     // handler is declared with and returning nothing is how
@@ -1513,9 +1523,9 @@ impl<'a> Infer<'a> {
                     // otherwise, awaiting each value it hands over, which is
                     // what node does with a sync iterable in that loop.
                     Ty::Class(c) => {
-                        let a = s.r#await.then(|| self.iterator_of(c, true)).flatten();
-                        match a.or_else(|| self.iterator_of(c, false)) {
-                            Some(sig) => sig.yields.clone(),
+                        let a = s.r#await.then(|| self.a.iterator_method(c, true)).flatten();
+                        match a.or_else(|| self.a.iterator_method(c, false)) {
+                            Some((_, elem)) => elem,
                             None => {
                                 let ci = self.a.classes.get(c);
                                 let has = |n: &str| {
@@ -1531,8 +1541,8 @@ impl<'a> Infer<'a> {
                                 } else if has(crate::infer::ITERATOR)
                                     || has(crate::infer::ASYNC_ITERATOR)
                                 {
-                                    "whose iteration member is not a generator of no \
-                                     arguments, which is the only shape this walks"
+                                    "whose iteration member must be callable without arguments \
+                                     and return a supported iterator"
                                 } else {
                                     "which has no `[Symbol.iterator]`"
                                 };
@@ -1829,7 +1839,7 @@ impl<'a> Infer<'a> {
                         f.return_type.as_deref(),
                         f.r#async,
                         None,
-                        false,
+                        GenericSyntax::Fn(f).function_kind(),
                         None,
                     )
                 });
@@ -1915,13 +1925,20 @@ impl<'a> Infer<'a> {
                 }
             }
             BindingPattern::ArrayPattern(ap) => {
+                if ty == Ty::Any {
+                    for binding in ap.elements.iter().flatten() { self.bind_pattern(binding, Ty::Any, mutable); }
+                    if let Some(rest) = &ap.rest {
+                        self.bind_pattern(&rest.argument, Ty::Array(Box::new(Ty::Any)), mutable);
+                    }
+                    return;
+                }
                 // `const [a, ...r] = xs` binds `r` to the rest as an array,
                 // which is `xs.slice(n)`. A tuple source would give each of
                 // the remaining elements its own type and there is nowhere to
                 // put them, so that one is named rather than approximated.
                 if let Some(rest) = &ap.rest {
                     match ty.inner() {
-                        Ty::Array(e) => {
+                        Ty::Array(e) | Ty::Gen(e) | Ty::Iter(e) => {
                             let t = Ty::Array(e.clone());
                             self.bind_pattern(&rest.argument, t, mutable);
                         }
@@ -1951,7 +1968,7 @@ impl<'a> Infer<'a> {
                     return;
                 }
                 let elem = match ty.inner() {
-                    Ty::Array(e) => (**e).clone().opt(),
+                    Ty::Array(e) | Ty::Gen(e) | Ty::Iter(e) => (**e).clone().opt(),
                     other => {
                         self.err(ap.span, format!("cannot destructure a `{}` as an array", self.a.show(other)));
                         Ty::Error
@@ -2162,10 +2179,10 @@ impl<'a> Infer<'a> {
             // named by the binding.
             if let Some(s) = self.binding_sym(id) {
                 let guard = match d.init.as_ref() {
-                    Some(Expression::ArrowFunctionExpression(f)) => {
+                    Some(Expression::ArrowFunctionExpression(f)) if f.type_parameters.is_none() => {
                         self.predicate_of(f.return_type.as_deref(), &f.params)
                     }
-                    Some(Expression::FunctionExpression(f)) => {
+                    Some(Expression::FunctionExpression(f)) if f.type_parameters.is_none() => {
                         self.predicate_of(f.return_type.as_deref(), &f.params)
                     }
                     _ => None,

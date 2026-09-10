@@ -430,14 +430,6 @@ TsArray *ts_bytes_subarray(TsArray *a, double from, double to) {
   return out;
 }
 
-int32_t ts_buffer_is_view(TsArray *a) {
-  (void)a;
-  // Every value that reaches here is a typed array, the type checker having
-  // refused anything else. A `DataView` will answer here too once there is
-  // one.
-  return 1;
-}
-
 // What an array of buffers needs, which is the same pair under the shape a
 // container holds.
 TS_ELEM_OPS(ts_elem_buffer, TsBuffer, ts_buffer_dup, ts_buffer_drop);

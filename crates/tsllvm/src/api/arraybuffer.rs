@@ -20,11 +20,7 @@ use super::*;
 
 members! {
     "ArrayBuffer" {
-        // Whether the value is a view over a buffer, which is every typed
-        // array and every `DataView` and nothing else. The type checker has
-        // already refused anything that is not one, so this is the answer the
-        // parameter's type gives.
-        fn isView(Bytes) -> Bool = Lower::Rt("ts_buffer_is_view", &[At(0)]);
+        fn isView(_) -> Bool = Lower::Custom(crate::build::lower::buffer::is_view);
     }
 
     "ArrayBuffer.prototype" {

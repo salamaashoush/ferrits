@@ -1,12 +1,3 @@
-// A rest parameter after an optional one, which is node's own signature for
-// `console.timeLog`. It was refused along with a default, and the two are not
-// the same question: the body decides whether to run a default from the count
-// the call appends, and a call packing a rest appends none, but an optional's
-// absence is a value the slot holds, so the call pads it with `undefined`.
-//
-// The count went with it. A signature with a rest reserved one anyway, which
-// declared a parameter no caller passes, and what the body read for it was
-// whatever the register held.
 function timeLog(label?: string, ...args: ReadonlyArray<number>): string {
   return `${label ?? "-"}:${args.join(",")}`;
 }

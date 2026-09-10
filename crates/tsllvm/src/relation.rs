@@ -2,7 +2,7 @@
 //! Recursive comparisons reuse assumptions; inference also records boxed types.
 
 use crate::infer::check::sub_member;
-use crate::infer::{Analysis, Field, Infer};
+use crate::infer::{Analysis, Field, Infer, ValueProducer};
 use crate::mir::FieldOwner;
 use crate::ty::Ty;
 use rustc_hash::FxHashSet;
@@ -28,6 +28,57 @@ pub(crate) struct TypeRelation<'a> {
 
 impl TypeRelation<'_> {
     pub fn compatible(&self, got: &Ty, want: &Ty) -> bool {
+        let compatible = self.compatible_types(got, want);
+        if compatible {
+            self.value_view(got, want);
+            if matches!(want.inner(), Ty::Iface(_)) && !matches!(got.inner(), Ty::Iface(_)) {
+                // Erasing a witness boxes its original receiver, not the interface.
+                self.compatible(got, &Ty::Unknown);
+            }
+            if let (Ty::Fn(from), Ty::Fn(to)) = (got.inner(), want.inner())
+                && (from.any || to.any)
+            {
+                for ty in from.params.iter().chain(&to.params).chain([&from.ret, &to.ret]) {
+                    self.compatible(ty, &Ty::Unknown);
+                }
+            }
+        }
+        compatible
+    }
+
+    fn value_view(&self, got: &Ty, want: &Ty) {
+        let (producer, from, to) = match (got.inner(), want.inner()) {
+            (Ty::Promise(from), Ty::Promise(to)) | (Ty::AsyncGen(from), Ty::AsyncGen(to)) => (ValueProducer::Promise, from, to),
+            (Ty::Gen(from), Ty::Gen(to)) => (ValueProducer::Generator, from, to),
+            _ => return,
+        };
+        if from != to && **from != Ty::Never {
+            self.a.value_views.borrow_mut().insert((producer, (**from).clone(), (**to).clone()));
+            self.compatible(from, &Ty::Unknown);
+        }
+    }
+
+    fn compatible_types(&self, got: &Ty, want: &Ty) -> bool {
+        if *got == Ty::Void && *want == Ty::Unknown { return true; }
+        if *want == Ty::Any { return self.compatible(got, &Ty::Unknown); }
+        if *got == Ty::Any { return *want != Ty::Never; }
+        match (got, want) {
+            (Ty::Indexed { object: from, value: fv }, Ty::Indexed { object: to, value: tv }) => {
+                return self.compatible(from, to) && self.compatible(fv, tv);
+            }
+            (Ty::Indexed { object, .. }, want) => return self.compatible(object, want),
+            (_, Ty::Indexed { object, value }) => {
+                if !self.compatible(got, object) { return false; }
+                return match got.inner() {
+                    Ty::Shape(shape) | Ty::Iface(shape) => self.a.shapes[*shape as usize].fields.iter()
+                        .all(|field| self.compatible(&field.ty, &Ty::Unknown)
+                            && (field.name.starts_with("@@") || self.compatible(&field.ty, value))),
+                    Ty::Dict(held) => self.compatible(held, value),
+                    _ => false,
+                };
+            }
+            _ => {}
+        }
         if sub_member(self.a, got, want) {
             return true;
         }
@@ -115,6 +166,13 @@ impl TypeRelation<'_> {
             // wider view storing something the narrower one would not have
             // taken, and it is a wrong string rather than a wrong layout.
             (Ty::Dict(a), Ty::Dict(b)) => self.compatible(a, b) && self.same_slot(a, b),
+            (Ty::Gen(a), Ty::Gen(b)) | (Ty::AsyncGen(a), Ty::AsyncGen(b)) => {
+                self.compatible(a, b)
+            }
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                a.required_count() >= b.required_count() && a.len() <= b.len()
+                    && a.iter().zip(b.iter()).all(|(from, to)| self.compatible(from, to))
+            }
             (Ty::Shape(i), Ty::Dict(v)) => {
                 let want = (**v).clone().opt();
                 self.a.shapes[*i as usize]
@@ -169,7 +227,8 @@ impl TypeRelation<'_> {
             // A container whose elements have no such word is refused here.
             // Reading one back would have to guess, and the alternative to a
             // divergence is stopping.
-            (Ty::Array(e) | Ty::Dict(e), Ty::Unknown) => crate::ty::describable(e),
+            (Ty::Array(e), Ty::Unknown) => crate::ty::describable(e),
+            (Ty::Dict(e), Ty::Unknown) => self.compatible(e, &Ty::Unknown),
             // Everything else the allocator hands out crosses as a described
             // box: sixteen bytes holding the type's compile-time id and the
             // value. The value itself goes in, so `caught === thrown` is the
@@ -177,6 +236,18 @@ impl TypeRelation<'_> {
             // `instanceof` read back out.
             (g, Ty::Unknown) if crate::ty::boxable(g) => {
                 self.boxed.borrow_mut().insert(g.clone());
+                match g {
+                    Ty::Map(key, value) => {
+                        self.compatible(key, &Ty::Unknown);
+                        self.compatible(value, &Ty::Unknown);
+                    }
+                    Ty::Set(key) => { self.compatible(key, &Ty::Unknown); }
+                    Ty::Gen(elem) | Ty::Iter(elem) => { self.compatible(elem, &Ty::Unknown); }
+                    Ty::Tuple(items) => {
+                        for elem in items.iter() { self.compatible(elem, &Ty::Unknown); }
+                    }
+                    _ => {}
+                }
                 true
             }
             // The same box named as a member, which is what `object` is: a sum
@@ -310,7 +381,12 @@ impl TypeRelation<'_> {
                         // is the shape: `res` takes an optional value and
                         // `setTimeout`'s callback declares none.
                         match (a.argument_type(i), b.argument_type(i)) {
-                            (Some(x), Some(y)) => self.compatible(&x, &y) || self.compatible(&y, &x),
+                            (Some(x), Some(y)) => {
+                                let compatible = self.compatible(&y, &x) || self.compatible(&x, &y);
+                                // Bivariance does not reverse the runtime flow into the implementation.
+                                if compatible { self.value_view(&y, &x); }
+                                compatible
+                            }
                             _ => true,
                         }
                     })
@@ -390,6 +466,7 @@ impl TypeRelation<'_> {
     /// reads than its runtime entry returns. Keep the object behind a view;
     /// each getter checks and converts its field, and writes go back to it.
     pub(crate) fn narrowing_view(&self, got: &Ty, want: &Ty) -> bool {
+        self.value_view(got, want);
         let (Ty::Shape(shape) | Ty::Iface(shape)) = want.inner() else { return false };
         matches!(got.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))
             && got != want && self.views(got, *shape, true)

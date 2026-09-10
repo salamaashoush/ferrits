@@ -58,6 +58,7 @@ macro_rules! records {
                 Record {
                     name: stringify!($name),
                     fields: || vec![$(Field {
+                        optional: false,
                         name: stringify!($f).into(),
                         ty: t!(&Ty::Void, $t),
                         // Every field but a boolean is a pointer or a double,

@@ -19,6 +19,12 @@
 # named under `script`, and `just bench <name>` runs them as they are.
 
 [[suite]]
+name = "core"
+doc = "core language patterns, dynamic boundaries and collection representations"
+files = "benchmarks/core/*.ts"
+flags = ["--unchecked-index"]
+
+[[suite]]
 name = "suite"
 doc = "the vendored benchmark suite: loops, arrays, objects, strings, closures"
 files = "benchmarks/suite/*.ts"

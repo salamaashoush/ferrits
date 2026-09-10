@@ -281,6 +281,12 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     let lto = opts.lto.or(build.lto).unwrap_or(if opts.release { Lto::Fat } else { Lto::Off });
     let linker = opts.linker.clone().or_else(|| build.linker.clone());
     let cflags_user: Vec<String> = build.cflags.iter().chain(&opts.cflags).cloned().collect();
+    let debug_symbols = cflags_user.iter().rev().find_map(|flag| match flag.as_str() {
+        "-g0" | "-ggdb0" => Some(false),
+        "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-ggdb1" | "-ggdb2" | "-ggdb3"
+        | "-gline-tables-only" | "-gline-directives-only" => Some(true),
+        _ => None,
+    }).unwrap_or(false);
     let ldflags_user: Vec<String> = build.ldflags.iter().chain(&opts.ldflags).cloned().collect();
 
     // raylib is not in a cross build's archive, its own headers belonging to
@@ -499,13 +505,13 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         // and which nothing at run time reads. The one thing that would is
         // `backtrace_symbols_fd` in `core.c`, and that sits inside
         // `#ifdef TS_RC_CHECK`; a sanitiser report wants them too. So both of
-        // those keep their symbols and everything else loses them:
+        // those and explicit debug-info flags keep their symbols:
         // `tests/conformance/url.ts` is 1,069,312 bytes with them and
         // 871,816 without.
         //
         // ELF only. macOS strips with `strip -x` after the fact rather than a
         // linker flag, and nothing here can test that.
-        .args(match (!tc.cross() && cfg!(target_os = "macos"), sanitize || opts.rc_check) {
+        .args(match (!tc.cross() && cfg!(target_os = "macos"), sanitize || opts.rc_check || debug_symbols) {
             (false, false) => &["-Wl,--strip-all"][..],
             _ => &[][..],
         })
@@ -609,8 +615,9 @@ fn build_via_mir(
     // below, which is after this: a `parMap` whose body called a helper bound
     // to a local was refused for naming no body, and it named one all along.
     let mut direct: Vec<usize> = Vec::with_capacity(bodies.len());
+    let targets = devirt::targets(&bodies);
     for body in &mut bodies {
-        direct.push(devirt::run(body));
+        direct.push(devirt::run(body, &targets));
     }
     if let Some(e) = b.check_parallel(&bodies) {
         return Err(e);

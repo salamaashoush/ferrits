@@ -56,6 +56,7 @@ pub fn row_of(r: &mut dyn Ret, sql: Option<&str>) -> Ty {
     let fields = names
         .into_iter()
         .map(|name| crate::infer::Field {
+            optional: false,
             name,
             ty: cell.clone(),
             repr: crate::ty::Repr::F64,
@@ -432,6 +433,7 @@ fn row_iter(r: &mut dyn Ret) -> Result<Ty, String> {
 /// rather than this one's and shows in the first `console.log` of either.
 pub fn changes_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let field = |name: &str| crate::infer::Field {
+        optional: false,
         name: name.to_string(),
         ty: Ty::Num,
         repr: crate::ty::Repr::F64,

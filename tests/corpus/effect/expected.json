@@ -2,6 +2,7 @@
   "basic.ts": "14\n",
   "concurrency.ts": "{\"values\":[1,4,9,16],\"result\":11}\n",
   "failures.ts": "17\nfailure:BAD\n",
+  "functions.ts": "43\n21 6 6\n10 10\n21 21\n",
   "generators.ts": "10101\n",
   "interruption.ts": "[\"acquired\",\"released\"]\n",
   "resources.ts": "{\"value\":10,\"error\":\"failed\",\"events\":[\"open:success\",\"close:success\",\"open:failure\",\"close:failure\"]}\n",

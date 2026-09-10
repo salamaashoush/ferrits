@@ -89,7 +89,9 @@ pub struct Predicate {
 
 #[derive(Clone)]
 pub struct FnSig {
+    pub function_kind: crate::ty::FunctionKind,
     pub ll_name: String,
+    pub reads_arguments: bool,
     /// Parameters before the first one with a default.
     pub min_args: usize,
     /// The last parameter is `...rest: T[]`, so every argument past the fixed
@@ -113,6 +115,16 @@ pub struct FnSig {
 }
 
 impl FnSig {
+    pub fn with_argument_tail(mut self) -> Self {
+        self.rest = argument_tail(&mut self.params, self.rest, self.reads_arguments);
+        self.param_repr.resize(self.params.len(), Repr::Int);
+        self
+    }
+
+    pub fn takes_argc(&self) -> bool {
+        self.reads_arguments || self.min_args < self.params.len() - usize::from(self.rest)
+    }
+
     pub fn call_result(&self) -> Ty {
         if self.is_generator {
             return if self.is_async {
@@ -144,11 +156,24 @@ impl FnSig {
     pub fn as_value(&self) -> crate::ty::FnTy {
         crate::ty::FnTy::with_rest(
             self.params.clone(),
-            self.ret.clone(),
+            self.call_result(),
             self.min_args,
             self.rest,
         )
     }
+}
+
+#[derive(Clone)]
+pub enum IndexKey {
+    Named(String),
+    Set(Vec<String>),
+}
+
+pub(super) fn argument_tail(params: &mut Vec<Ty>, rest: bool, reads_arguments: bool) -> bool {
+    if reads_arguments && !rest {
+        params.push(Ty::Array(Box::new(Ty::Any)));
+    }
+    rest || reads_arguments
 }
 
 /// One signature of an overload set: what a call site may write.
@@ -195,6 +220,7 @@ pub struct Overload {
     /// the fixed ones.
     pub rest: bool,
     pub ret: Ty,
+    pub predicate: Option<Predicate>,
 }
 
 impl Overload {
@@ -211,9 +237,18 @@ impl Overload {
 
 #[derive(Clone)]
 pub struct Field {
+    // Omission is distinct from a required field whose value admits undefined.
+    pub optional: bool,
     pub name: String,
     pub ty: Ty,
     pub repr: Repr,
+}
+
+impl Field {
+    pub fn may_be_absent(&self) -> bool {
+        matches!(self.ty, Ty::Unknown | Ty::Any)
+            || self.ty.nullish().is_some_and(|n| n.undef)
+    }
 }
 
 /// Whether a layout has to record which of its properties were written.
@@ -233,7 +268,7 @@ pub struct Field {
 /// it: `class C { x?: number }` answers `["x"]` to `Object.keys`. So a class
 /// has nothing to record and carries no word.
 pub fn tracks_presence(fields: &[Field]) -> bool {
-    fields.len() <= 32 && fields.iter().any(|f| f.ty.nullish().is_some_and(|n| n.undef))
+    fields.len() <= 32 && fields.iter().any(Field::may_be_absent)
 }
 
 /// The same question about a layout this analysis holds, which is the one to
@@ -384,6 +419,39 @@ impl ClassInfo {
 }
 
 impl Analysis {
+    pub fn global_name<'a>(
+        &self,
+        expression: &Expression<'a>,
+        symbol: impl Fn(&IdentifierReference<'a>) -> Option<SymbolId>,
+    ) -> Option<String> {
+        if let Some(surface) = Self::global_surface(expression, |root| symbol(root).is_none()) {
+            return Some(surface.to_string());
+        }
+        let Expression::Identifier(id) = expression.without_parentheses() else { return None };
+        if self.ext_globals.contains_key(id.name.as_str()) { return None; }
+        match symbol(id) {
+            Some(symbol) => self.ns_imports.get(&symbol).cloned(),
+            None => Some(id.name.to_string()),
+        }
+    }
+
+    pub fn global_surface<'a>(
+        expression: &Expression<'a>,
+        unbound: impl Fn(&IdentifierReference<'a>) -> bool,
+    ) -> Option<&'static str> {
+        let Expression::StaticMemberExpression(member) = expression.without_parentheses() else { return None };
+        let Expression::Identifier(root) = member.object.without_parentheses() else { return None };
+        if !matches!(root.name.as_str(), "globalThis" | "global") || !unbound(root) { return None; }
+        let name = member.property.name.as_str();
+        crate::api::surface_name(name).or_else(|| crate::api::namespace_root(name))
+    }
+
+    pub fn index_plan(&self, scope: u32, node: NodeId) -> Option<&IndexKey> {
+        self.scoped_index_key.get(&(scope, node))
+            .filter(|_| scope != 0)
+            .or_else(|| self.index_key.get(&node))
+    }
+
     /// A directly named class value, shared by checking and lowering.
     /// Module exports can still be under construction during declaration
     /// inference, so the caller supplies that lookup from its current table.
@@ -518,6 +586,19 @@ impl Analysis {
         Some(self.fns.get(&self.static_key(class, name)?)?.clone())
     }
 
+    pub fn iterator_method(&self, class: &str, asynchronous: bool) -> Option<(&FnSig, Ty)> {
+        let name = if asynchronous { ASYNC_ITERATOR } else { ITERATOR };
+        let sig = self.classes.get(class)?.methods.get(name)?;
+        if sig.min_args != 0 { return None; }
+        let result = sig.call_result();
+        let elem = match &result {
+            Ty::Gen(elem) | Ty::Iter(elem) if !asynchronous => (**elem).clone(),
+            Ty::AsyncGen(elem) if asynchronous => (**elem).clone(),
+            _ => return None,
+        };
+        Some((sig, elem))
+    }
+
     pub fn static_key(&self, class: &str, name: &str) -> Option<String> {
         let mut cur = Some(class.to_string());
         while let Some(k) = cur {
@@ -533,6 +614,17 @@ impl Analysis {
     /// Each member of a tagged type with the slot and tag it is held under.
     pub fn tagged_slots(&self, ty: &Ty) -> Option<Vec<(Ty, crate::ty::SumSlot, u8)>> {
         crate::ty::sum_slots(&self.tagged_members(ty)?)
+    }
+
+    pub fn is_array_buffer_like(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::ArrayBuffer | Ty::SharedArrayBuffer => true,
+            Ty::Sum(id) => {
+                let members = &self.sums[*id as usize].members;
+                !members.is_empty() && members.iter().all(|member| matches!(member, Ty::ArrayBuffer | Ty::SharedArrayBuffer))
+            }
+            _ => false,
+        }
     }
 
     /// The slot and tag one member of a tagged type is held under.
@@ -583,7 +675,7 @@ impl Analysis {
                 .properties
                 .and_then(|s| self.shapes.get(s as usize))
                 .and_then(|sh| sh.field(name).map(|(_, f)| f.ty.clone())),
-            _ => None,
+            _ => crate::api::property_on(got.inner(), name).map(|member| (member.ret)(got.inner())),
         }
     }
 
@@ -634,6 +726,30 @@ impl Analysis {
             // `never`, which the second `in` of a chain then reported.
             Ty::Dict(_) => true,
             _ => false,
+        }
+    }
+
+    pub fn has_property_adapter(&self, ty: &Ty) -> bool {
+        match ty.inner() {
+            Ty::Shape(_) | Ty::Dict(_) | Ty::Iface(_) | Ty::Fn(_) => true,
+            Ty::Union(id) => self.unions[*id as usize].members.iter()
+                .all(|(_, owner)| matches!(owner, FieldOwner::Shape(_))),
+            Ty::Sum(id) => self.sums[*id as usize].members.iter()
+                .all(|member| self.has_property_adapter(member)),
+            _ => false,
+        }
+    }
+
+    pub fn property_branch_possible(&self, ty: &Ty, name: &str, present: bool) -> bool {
+        let field = match ty.inner() {
+            Ty::Shape(id) | Ty::Iface(id) => self.shapes[*id as usize].field(name).map(|(_, field)| field),
+            Ty::Class(name_) => self.classes.get(name_).and_then(|class| class.field(name)).map(|(_, field)| field),
+            Ty::Dict(_) => return true,
+            _ => return self.member_has_field(ty, name) == present,
+        };
+        match field {
+            Some(field) => present || field.optional,
+            None => !present,
         }
     }
 
@@ -692,6 +808,9 @@ impl Analysis {
     /// witness. Everything else is the layout itself, so an options bag stays
     /// a set of offsets and pays nothing.
     pub fn shape_ty(&self, i: u32) -> Ty {
+        if let Some(value) = &self.shapes[i as usize].index_value {
+            return Ty::Indexed { object: Box::new(Ty::Iface(i)), value: Box::new(value.clone()) };
+        }
         if self.is_method_shape(i) || self.viewed.contains(&i) { Ty::Iface(i) } else { Ty::Shape(i) }
     }
 
@@ -708,6 +827,9 @@ impl Analysis {
             Ty::Opt(inner, n) => Ty::Opt(Box::new(self.viewed_ty(inner)), *n),
             Ty::Array(e) => Ty::Array(Box::new(self.viewed_ty(e))),
             Ty::ArrayMin(e, minimum) => Ty::ArrayMin(Box::new(self.viewed_ty(e)), *minimum),
+            Ty::Indexed { object, value } => Ty::Indexed {
+                object: Box::new(self.viewed_ty(object)), value: Box::new(self.viewed_ty(value)),
+            },
             Ty::Dict(e) => Ty::Dict(Box::new(self.viewed_ty(e))),
             Ty::Set(e) => Ty::Set(Box::new(self.viewed_ty(e))),
             Ty::Promise(e) => Ty::Promise(Box::new(self.viewed_ty(e))),
@@ -785,6 +907,7 @@ impl Analysis {
             }
         }
         for sh in &mut a.shapes {
+            sh.index_value = sh.index_value.as_ref().map(&map);
             for f in &mut sh.fields {
                 f.ty = map(&f.ty);
             }
@@ -835,6 +958,8 @@ impl Analysis {
             .iter()
             .map(|(k, v)| (k.iter().map(&map).collect(), *v))
             .collect();
+        *a.value_views.get_mut() = a.value_views.get_mut().iter()
+            .map(|(producer, from, to)| (*producer, map(from), map(to))).collect();
         *self = a;
     }
 
@@ -1236,6 +1361,12 @@ impl Analysis {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ValueProducer {
+    Promise,
+    Generator,
+}
+
 #[derive(Default)]
 pub struct Analysis {
     pub ty: HashMap<NodeId, Ty>,
@@ -1358,6 +1489,8 @@ pub struct Analysis {
     /// what makes the seventh member present only where it can be reached:
     /// the narrowing, the printer and the release all read it.
     pub described: Vec<Ty>,
+    pub dynamic_prototypes: std::cell::Cell<bool>,
+    pub value_views: std::cell::RefCell<std::collections::BTreeSet<(ValueProducer, Ty, Ty)>>,
     /// Indices with interchangeable physical layouts, including each index itself.
     pub layout_twins: Vec<Vec<u32>>,
     /// Unions with no layout in common, indexed by `Ty::Sum`.
@@ -1487,8 +1620,8 @@ pub struct Analysis {
     ///
     /// Scoped for the reason `scoped_ty` is: two instantiations of one generic
     /// are the same syntax and settle on different keys.
-    pub index_key: HashMap<NodeId, String>,
-    pub scoped_index_key: HashMap<(u32, NodeId), String>,
+    pub index_key: HashMap<NodeId, IndexKey>,
+    pub scoped_index_key: HashMap<(u32, NodeId), IndexKey>,
     /// The text a top-level `const` was written with, where it was written
     /// with a string.
     ///
@@ -1778,6 +1911,19 @@ pub enum GenericSyntax<'a> {
 }
 
 impl<'a> GenericSyntax<'a> {
+    pub fn function_kind(&self) -> crate::ty::FunctionKind {
+        match self {
+            Self::Arrow(_) => crate::ty::FunctionKind::Arrow,
+            Self::Fn(f) if f.generator => crate::ty::FunctionKind::Generator,
+            Self::Fn(f) if !f.r#async => crate::ty::FunctionKind::Ordinary,
+            _ => crate::ty::FunctionKind::NonConstructor,
+        }
+    }
+
+    pub fn reads_arguments(&self) -> bool {
+        matches!(self, Self::Fn(_)) && self.body().is_some_and(|body| body.reads_arguments())
+    }
+
     pub fn params(&self) -> &'a FormalParameters<'a> {
         match self {
             Self::Fn(f) => &f.params,
@@ -1931,6 +2077,7 @@ pub struct Instantiated {
     pub min_args: usize,
     pub rest: bool,
     pub ret: Ty,
+    pub predicate: Option<Predicate>,
 }
 
 /// A `function f<T>(x: A): B`, kept whole until a call site says what `T` is.
@@ -2124,6 +2271,7 @@ pub struct ExportVal {
 #[derive(Clone, Default)]
 pub struct Shape {
     pub name: Option<String>,
+    pub index_value: Option<Ty>,
     /// Every member of this type was written as a method, `write(c): void`
     /// rather than `write: (c) => void`, which is what makes it a type a value
     /// satisfies by having them rather than a layout a value has.
@@ -2201,6 +2349,7 @@ pub enum FnKey {
 
 #[derive(Clone)]
 pub struct Lambda {
+    pub function_kind: crate::ty::FunctionKind,
     pub ll_name: String,
     pub params: Vec<Ty>,
     pub param_repr: Vec<Repr>,
@@ -2531,6 +2680,7 @@ pub struct Infer<'a> {
     /// Whether literals are being read for a `const` type parameter, which is
     /// what keeps `"number"` a `"number"` rather than a `string`.
     const_ctx: bool,
+    tuple_context: Option<NodeId>,
     /// The types this pass saw cross into an `unknown` as a described box.
     ///
     /// Behind a cell because the assignability rule that decides it answers
@@ -2544,6 +2694,7 @@ pub struct Infer<'a> {
     /// second look, and reporting it twice would be worse than not reporting
     /// it at all.
     quiet: bool,
+    quiet_errors: u64,
     /// The file whose statements are being walked. Every name-keyed scope and
     /// every error reads it, so it is set once per file by each pass rather
     /// than threaded through the walk.
@@ -2623,6 +2774,7 @@ pub struct Infer<'a> {
     /// are discovered, before their member layouts are filled.
     interface_declarations: HashMap<u32, (FileId, String, &'a TSInterfaceDeclaration<'a>)>,
     interface_headers: HashMap<u32, InterfaceHeaderState>,
+    interface_projections: HashSet<(u32, String)>,
     /// A `function f<T>(...)`, by name. It has no signature until a call site
     /// says what `T` is, so what is kept is the declaration.
     generic_fns: Vec<HashMap<String, GenericFn<'a>>>,
@@ -2725,10 +2877,10 @@ pub struct Infer<'a> {
     key_unnamed: bool,
     /// The type each parameter in scope stands for, innermost last.
     type_params: Vec<HashMap<String, Ty>>,
-    /// The generic members of each overload set in `Analysis::fn_sets`, by
-    /// the set's index and in its order, `None` for a member with no type
-    /// parameters of its own. `GenericMember` says why they are kept.
+    /// Signatures requiring call-site resolution, including predicates without
+    /// type parameters, in the same order as `Analysis::fn_sets`.
     generic_sets: HashMap<u32, Vec<Option<GenericMember<'a>>>>,
+    call_predicates: HashMap<(u32, NodeId), Predicate>,
     /// What each instance of a generic function was made from, by the
     /// instance's name: the declaration and the arguments. A call through an
     /// instance's answer reads it to make the instance again with more.
@@ -2798,7 +2950,7 @@ pub struct Infer<'a> {
     /// Every global key handed out, so a second `Point` gets a second key
     /// rather than overwriting the first.
     taken: HashSet<String>,
-    shape_intern: HashMap<Vec<(String, Ty)>, u32>,
+    shape_intern: HashMap<Vec<(String, Ty, bool)>, u32>,
     lambda_n: u32,
     /// The declarators whose initializers are being typed, innermost last.
     ///
@@ -3052,6 +3204,7 @@ fn analyze_once<'a>(
         this_dropped: false,
         binds_arguments: Vec::new(),
         quiet: false,
+        quiet_errors: 0,
         runs_elsewhere: false,
         inferring_members: false,
         pending_member_returns: HashSet::default(),
@@ -3071,6 +3224,7 @@ fn analyze_once<'a>(
         generic_shapes: vec![HashMap::default(); n],
         interface_declarations: HashMap::default(),
         interface_headers: HashMap::default(),
+        interface_projections: HashSet::default(),
         generic_fns: vec![HashMap::default(); n],
         generic_statics: HashMap::default(),
         generic_classes: vec![HashMap::default(); n],
@@ -3101,6 +3255,7 @@ fn analyze_once<'a>(
         key_unnamed: false,
         type_params: Vec::new(),
         generic_sets: HashMap::default(),
+        call_predicates: HashMap::default(),
         instance_args: HashMap::default(),
         composite: Vec::new(),
         class_ifaces: vec![HashMap::default(); n],
@@ -3156,6 +3311,7 @@ fn analyze_once<'a>(
         viewed: std::cell::RefCell::new(HashSet::default()),
         deleted: HashMap::default(),
         const_ctx: false,
+        tuple_context: None,
         exhaustive: HashSet::default(),
         boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),
     };
@@ -3415,7 +3571,7 @@ fn analyze_once<'a>(
     // depend on; a body typed over a broken declaration reports about the
     // recovery type as often as about the program.
     if !inf.errors.is_empty() && std::env::var("TSLLVM_NO_CHECKPOINT").is_err() {
-        *boxed_out = inf.boxed.borrow().iter().cloned().collect();
+        *boxed_out = inf.boxed_types();
         return Err(inf.errors);
     }
 
@@ -3464,7 +3620,7 @@ fn analyze_once<'a>(
         }
     }
     if !inf.errors.is_empty() {
-        *boxed_out = inf.boxed.borrow().iter().cloned().collect();
+        *boxed_out = inf.boxed_types();
         return Err(inf.errors);
     }
 
@@ -3508,6 +3664,7 @@ fn analyze_once<'a>(
     // through eighty-odd places that ask whether a type is `Ty::Str`. Missing
     // one of those is a wrong answer, not a compile error, which is why this
     // is a single pass and not a wider match.
+    if inf.a.dynamic_prototypes.get() { inf.a.described = inf.boxed_types(); }
     erase_literal_types(&mut inf.a);
 
     // Tuples borrow the structural-layout machinery, so every tuple type that
@@ -3524,7 +3681,7 @@ fn analyze_once<'a>(
     // one handed out earlier would collide with a shape interned after it.
     inf.a.number_union_classes();
 
-    *boxed_out = inf.boxed.borrow().iter().cloned().collect();
+    *boxed_out = inf.boxed_types();
     inf.a.layout_twins = inf.type_relation().layout_twins();
     inf.a.widened = inf.widened_closed();
     // The layouts the relation made views of, and then every type the
@@ -3576,6 +3733,7 @@ fn erase_ty(t: &mut Ty) {
             erase_ty(v);
         }
         Ty::Dict(v) => erase_ty(v),
+        Ty::Indexed { object, value } => { erase_ty(object); erase_ty(value); }
         Ty::Tuple(ts) => ts.iter_mut().for_each(erase_ty),
         Ty::Fn(f) => {
             f.params.iter_mut().for_each(erase_ty);
@@ -3598,6 +3756,15 @@ fn erase_fields(fs: &mut [Field]) {
 }
 
 fn erase_literal_types(a: &mut Analysis) {
+    a.described.iter_mut().for_each(erase_ty);
+    a.described.sort();
+    a.described.dedup();
+    *a.value_views.get_mut() = std::mem::take(a.value_views.get_mut()).into_iter()
+        .map(|(producer, mut from, mut to)| {
+            erase_ty(&mut from);
+            erase_ty(&mut to);
+            (producer, from, to)
+        }).collect();
     for t in a.ty.values_mut() {
         erase_ty(t);
     }
@@ -3612,6 +3779,7 @@ fn erase_literal_types(a: &mut Analysis) {
         erase_ty(&mut l.ret);
     }
     for sh in &mut a.shapes {
+        if let Some(value) = &mut sh.index_value { erase_ty(value); }
         erase_fields(&mut sh.fields);
     }
     for c in a.classes.values_mut() {

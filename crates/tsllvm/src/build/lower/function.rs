@@ -123,50 +123,14 @@ impl<'a> Builder<'a> {
                 );
             }
         };
-        let held = self.materialise(rv, lt.clone(), lr);
+        let held = self.materialise(rv, lt, lr);
         let Some(base) = held.local() else {
             return err(self.file, list.span(), "`apply`'s array needs a local");
         };
         let len = self.into_temp(RValue::Len(held.clone()), Ty::Num, Repr::Int);
-        // A signature that is nothing but a rest takes one argument and it is
-        // the array, so `apply` hands over the one it was given. That is
-        // `Function`'s own shape, and `pipe`'s `ab.apply(this, arguments)` is
-        // what needs it: an `IArguments` and an `unknown[]` are one `TsArray`
-        // under two names, which is why this retypes rather than converts.
-        if sig.rest && sig.params.len() == 1 {
-            let want = sig.params[0].clone();
-            // The two arrays have to hold the same thing. A `number[]` handed
-            // where an `unknown[]` is wanted is a payload of raw doubles read
-            // as tagged words, and widening it is a loop over a length nobody
-            // knows here; the program can build the array it means to pass.
-            let same = match (&want, &elem) {
-                (Ty::Array(w), e) => **w == *e,
-                _ => false,
-            };
-            if !same {
-                let (w, g) = (self.a.show(&want), self.a.show(&lt));
-                return err(
-                    self.file,
-                    list.span(),
-                    format!(
-                        "`apply` hands the array over as the rest parameter, so it has to \
-                         hold what one holds: this is a `{g}` where a `{w}` is wanted"
-                    ),
-                );
-            }
-            let one = self.into_temp(RValue::Use(held), want, Repr::F64);
-            let ret = sig.ret.clone();
-            let rv = self.closure_call_n(
-                Callee::Closure(recv),
-                vec![one],
-                len,
-                ret.clone(),
-                Repr::F64,
-            );
-            return Ok((rv, ret, Repr::F64));
-        }
+        let fixed = sig.params.len() - usize::from(sig.rest);
         let mut args = Vec::new();
-        for (i, want) in sig.params.iter().enumerate() {
+        for (i, want) in sig.params[..fixed].iter().enumerate() {
             let slot = self.body.new_local(want.clone(), Repr::F64, Some(format!("ap{i}")));
             let short = self.fresh();
             let present = self.fresh();
@@ -190,6 +154,23 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(join);
             args.push(Operand::Copy(Place::Local(slot)));
+        }
+        if sig.rest {
+            let Ty::Array(rest_elem) = sig.params[fixed].inner() else {
+                return err(self.file, cx.span, "this rest parameter needs an array representation");
+            };
+            let rest_repr = self.elem_r(rest_elem);
+            let rest = self.into_temp(
+                RValue::Array { elem: (**rest_elem).clone(), elem_repr: rest_repr, items: Vec::new() },
+                sig.params[fixed].clone(), Repr::F64,
+            );
+            self.walk_array_value_from(held, &elem, self.elem_r(&elem), fixed, |b, value, got, repr| {
+                let (rv, ty, repr) = b.convert(RValue::Use(value), got.clone(), repr, rest_elem, rest_repr);
+                let value = b.materialise(rv, ty, repr);
+                b.push_array(&rest, value, rest_elem, rest_repr);
+                Ok(())
+            })?;
+            args.push(rest);
         }
         let ret = sig.ret.clone();
         let rv = self.closure_call_n(

@@ -25,6 +25,78 @@ struct SettledShapes {
 }
 
 impl<'a> Builder<'a> {
+    fn promise_all_finish(&mut self, name: &str, items: &crate::ty::TupleTy) -> R<Body> {
+        let result = Ty::Tuple(items.clone());
+        let array = Ty::Array(Box::new(Ty::Unknown));
+        self.body = Body::new(name.into(), (result.clone(), Repr::F64));
+        let input = self.body.new_local(array.clone(), Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let source = Operand::Copy(Place::Local(input));
+        let mut fields = Vec::new();
+        for (index, ty) in items.iter().enumerate() {
+            let (rv, got, repr) = self.element_of(source.clone(), &array, index, self.span)?;
+            let (rv, got, repr) = self.convert(rv, got, repr, ty, Repr::F64);
+            fields.push(self.materialise(rv, got, repr));
+        }
+        let shape = self.a.tuple_shape[items.as_slice()];
+        let length = self.into_temp(RValue::Len(source), Ty::Num, Repr::Int);
+        let value = self.into_temp(RValue::Tuple { shape, items: fields, length }, result, Repr::F64);
+        self.terminate(Term::Return(Some(value)));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn promise_tuple_inputs(&mut self, source: Operand, items: &crate::ty::TupleTy) -> R<Operand> {
+        let promise = Ty::Promise(Box::new(Ty::Unknown));
+        let array = Ty::Array(Box::new(promise.clone()));
+        let output = self.into_temp(RValue::Array { elem: promise.clone(), elem_repr: Repr::F64, items: Vec::new() }, array, Repr::F64);
+        let length = self.tuple_length(&source, items);
+        let source_ty = Ty::Tuple(items.clone());
+        for index in 0..items.len() {
+            let present = self.fresh();
+            let next = self.fresh();
+            let inside = self.into_temp(RValue::Binary(BinOp::Lt, Operand::Const(Const::Int(index as i64)), length.clone()), Ty::Bool, Repr::Int);
+            self.terminate(Term::If { cond: inside, then: present, else_: next });
+            self.start(present);
+            let (rv, ty, repr) = self.element_of(source.clone(), &source_ty, index, self.span)?;
+            let value = self.materialise(rv, ty.clone(), repr);
+            let rv = if matches!(ty, Ty::Promise(_)) {
+                self.convert(RValue::Use(value), ty, repr, &promise, Repr::F64).0
+            } else {
+                self.resolved_promise(value, ty, repr, promise.clone(), Repr::F64)
+            };
+            let value = self.materialise(rv, promise.clone(), Repr::F64);
+            self.push_array(&output, value, &promise, Repr::F64);
+            self.terminate(Term::Goto(next));
+            self.start(next);
+        }
+        Ok(output)
+    }
+
+    fn promise_all_store(&mut self, name: &str, value: &Ty) -> R<Body> {
+        self.body = Body::new(name.into(), (Ty::Void, Repr::Int));
+        let promise = self.body.new_local(Ty::Promise(Box::new(value.clone())), Repr::F64, None);
+        let array = self.body.new_local(Ty::Array(Box::new(value.clone())), Repr::F64, None);
+        let index = self.body.new_local(Ty::Num, Repr::Int, None);
+        self.body.params.extend([promise, array, index]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let promise = Operand::Copy(Place::Local(promise));
+        let bits = self.into_temp(
+            self.rt_call_args("ts_promise_take_value", vec![promise.clone()]),
+            Ty::Num, Repr::Int,
+        );
+        self.used_rt.insert("ts_promise_take_value");
+        let value = self.unpack_promise_value(promise, bits, value, Repr::F64)?;
+        self.emit(StmtKind::Assign(
+            Place::Index { base: array, index: Box::new(Operand::Copy(Place::Local(index))) },
+            RValue::Use(value),
+        ));
+        self.terminate(Term::Return(None));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
     /// An array the runtime built rather than the compiler.
     ///
     /// `ts_map_values` and friends copy raw eight-byte slots, and a number in
@@ -250,7 +322,7 @@ impl<'a> Builder<'a> {
                 Operand::Const(Const::FnRef(format!("{name}.body"))),
                 fr,
                 Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
-                Operand::Const(Const::ElemOps(result)),
+                Operand::Const(Const::ValueOps(result)),
                 src,
             ],
             ty.clone(),
@@ -268,7 +340,7 @@ impl<'a> Builder<'a> {
     /// is a second: a chained `then` therefore lands two microtasks after an
     /// unchained one, and awaiting the inner promise alone landed one early.
     /// `examples/conformance/promise_chains.ts` counts them.
-    fn await_chained(&mut self, inner: Operand, result: &Ty) {
+    fn await_chained(&mut self, inner: Operand, result: &Ty) -> R<()> {
         let tick = self.rt_call(
             "ts_promise_resolved",
             vec![Operand::Const(Const::Int(0)), Operand::Const(Const::Undef)],
@@ -291,7 +363,7 @@ impl<'a> Builder<'a> {
         let joined = self.fresh();
         let unwind = self.unwind_target();
         self.terminate(Term::Await {
-            promise: inner,
+            promise: inner.clone(),
             dest: Some(Place::Local(bits)),
             ret: joined,
             unwind,
@@ -299,14 +371,16 @@ impl<'a> Builder<'a> {
         self.start(joined);
         if *result == Ty::Void {
             self.terminate(Term::Return(None));
-            return;
+            return Ok(());
         }
-        let v = self.into_temp(
-            RValue::FromBits(Operand::Copy(Place::Local(bits)), result.clone()),
-            result.clone(),
+        let v = self.unpack_promise_value(
+            inner,
+            Operand::Copy(Place::Local(bits)),
+            result,
             Repr::F64,
-        );
+        )?;
         self.terminate(Term::Return(Some(v)));
+        Ok(())
     }
 
     /// The reaction's body: `await` the source, call the callback, return.
@@ -399,11 +473,8 @@ impl<'a> Builder<'a> {
         let raw = if empty {
             Operand::Const(Const::Undef)
         } else {
-            self.into_temp(
-                RValue::FromBits(Operand::Copy(Place::Local(bits)), value.clone()),
-                value,
-                Repr::F64,
-            )
+            self.unpack_promise_value(Operand::Copy(Place::Local(src)),
+                Operand::Copy(Place::Local(bits)), &value, Repr::F64)?
         };
         let answers = *result != Ty::Void;
         match kind {
@@ -424,7 +495,7 @@ impl<'a> Builder<'a> {
                 );
                 if chained {
                     let inner = self.materialise(out, ret, Repr::F64);
-                    self.await_chained(inner, result);
+                    self.await_chained(inner, result)?;
                 } else if answers {
                     let answer = self.materialise(out, result.clone(), Repr::F64);
                     self.terminate(Term::Return(Some(answer)));
@@ -493,7 +564,7 @@ impl<'a> Builder<'a> {
                         // A handler answering with a promise chains, the same
                         // way `then`'s callback does.
                         let inner = self.materialise(out, ret, Repr::F64);
-                        self.await_chained(inner, result);
+                        self.await_chained(inner, result)?;
                     } else if *result == Ty::Void {
                         self.emit(StmtKind::Eval(out));
                         self.terminate(Term::Return(None));
@@ -600,7 +671,7 @@ impl<'a> Builder<'a> {
                 Operand::Const(Const::FnRef(format!("{name}.body"))),
                 fr,
                 Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
-                Operand::Const(Const::ElemOps(value)),
+                Operand::Const(Const::ValueOps(value)),
                 gp,
             ],
             ty.clone(),
@@ -685,7 +756,7 @@ impl<'a> Builder<'a> {
             Repr::F64,
         );
         let bits = self.into_temp(
-            self.rt_call_args("ts_promise_take_value", vec![winner]),
+            self.rt_call_args("ts_promise_take_value", vec![winner.clone()]),
             Ty::Num,
             Repr::Int,
         );
@@ -693,8 +764,7 @@ impl<'a> Builder<'a> {
         if value == Ty::Void {
             self.terminate(Term::Return(None));
         } else {
-            let raw =
-                self.into_temp(RValue::FromBits(bits, value.clone()), value.clone(), Repr::F64);
+            let raw = self.unpack_promise_value(winner, bits, &value, Repr::F64)?;
             self.terminate(Term::Return(Some(raw)));
         }
 
@@ -945,7 +1015,7 @@ impl<'a> Builder<'a> {
                 Operand::Const(Const::FnRef(format!("{name}.body"))),
                 fr,
                 Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
-                Operand::Const(Const::ElemOps(arr_ty)),
+                Operand::Const(Const::ValueOps(arr_ty)),
                 gp,
             ],
             ty.clone(),
@@ -1113,11 +1183,12 @@ impl<'a> Builder<'a> {
             Repr::Int,
         );
         self.used_rt.insert("ts_promise_take_value");
-        let raw = self.into_temp(
-            RValue::FromBits(bits, ok_value_ty.clone()),
-            ok_value_ty.clone(),
+        let raw = self.unpack_promise_value(
+            p.clone(),
+            bits,
+            &ok_value_ty,
             Repr::F64,
-        );
+        )?;
         let (vrv, _, _) = self.convert(
             RValue::Use(raw),
             ok_value_ty.clone(),
@@ -1211,13 +1282,37 @@ impl<'a> Builder<'a> {
                         return err(self.file, span, "`Promise.all` takes an array");
                     };
                     let (arv, at, ar) = self.expr(e)?;
-                    let arr = self.materialise(arv, at, ar);
-                    if let Ty::Promise(inner) = ty.inner()
-                        && let Ty::Array(el) = inner.inner()
-                    {
-                        self.runtime_array(el, "Promise.all", span)?;
-                    }
-                    self.rt_call("ts_promise_all", vec![arr], ty.clone(), repr)
+                    let arr = self.materialise(arv, at.clone(), ar);
+                    let Ty::Promise(inner) = ty.inner() else {
+                        return err(self.file, span, "`Promise.all` answers with a promise");
+                    };
+                    let (arr, el, finish) = match (at.inner(), inner.inner()) {
+                        (Ty::Tuple(source), Ty::Tuple(result)) => {
+                            let arr = self.promise_tuple_inputs(arr, source)?;
+                            let name = format!("ts.all.finish.{}", self.extra.len());
+                            let saved = self.swap_out();
+                            let built = self.promise_all_finish(&name, result);
+                            self.swap_in(saved);
+                            self.extra.push(built?);
+                            (arr, Ty::Unknown, Operand::Const(Const::FnRef(name)))
+                        }
+                        (_, Ty::Array(el)) => (arr, (**el).clone(), Operand::Const(Const::Undef)),
+                        _ => return err(self.file, span, "`Promise.all` answers with an array or tuple"),
+                    };
+                    self.runtime_array(&el, "Promise.all", span)?;
+                    let store = if el != Ty::Unknown && !self.a.value_views.borrow().iter().any(|(producer, _, _)| *producer == crate::infer::ValueProducer::Promise) {
+                        Operand::Const(Const::Undef)
+                    } else {
+                        let name = format!("ts.all.store.{}", self.extra.len());
+                        let saved = self.swap_out();
+                        let built = self.promise_all_store(&name, &el);
+                        self.swap_in(saved);
+                        self.extra.push(built?);
+                        Operand::Const(Const::FnRef(name))
+                    };
+                    self.rt_call("ts_promise_all", vec![arr,
+                        Operand::Const(Const::ElemOps(el)), store,
+                        Operand::Const(Const::ValueOps((**inner).clone())), finish], ty.clone(), repr)
                 }
                 "withResolvers" => {
                     // The promise and the two closures over
@@ -1242,7 +1337,7 @@ impl<'a> Builder<'a> {
                     };
                     let prv = self.rt_call(
                         "ts_promise_new_of",
-                        vec![Operand::Const(Const::ElemOps(inner.clone()))],
+                        vec![Operand::Const(Const::ValueOps(inner.clone()))],
                         pty.clone(),
                         Repr::F64,
                     );
@@ -1302,7 +1397,7 @@ impl<'a> Builder<'a> {
                             "ts_promise_resolved",
                             vec![
                                 Operand::Const(Const::Int(0)),
-                                Operand::Const(Const::ElemOps(held)),
+                                Operand::Const(Const::ValueOps(held)),
                             ],
                             ty.clone(),
                             repr,
@@ -1422,7 +1517,7 @@ impl<'a> Builder<'a> {
                     };
                     self.rt_call(
                         "ts_promise_race",
-                        vec![arr, Operand::Const(Const::ElemOps(held))],
+                        vec![arr, Operand::Const(Const::ValueOps(held))],
                         ty.clone(),
                         repr,
                     )
@@ -1458,4 +1553,3 @@ pub fn reaction<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.promise_static(cx.call, cx.name(), cx.ty.clone(), cx.repr, cx.span)
 }
-

@@ -66,7 +66,8 @@ pub(in crate::build) use stmt::is_using;
 
 #[derive(Clone)]
 enum Cleanup<'x> {
-    Finally(&'x BlockStatement<'x>),
+    Finally { block: &'x BlockStatement<'x>, unwind_depth: usize },
+    Iterator { value: Operand, close: &'static str },
     /// A `using` binding, disposed at every way out of the scope that declared
     /// it. The stack is walked innermost first, which is the reverse
     /// declaration order the specification asks for.
@@ -291,6 +292,7 @@ pub struct Builder<'a> {
     /// shape, keyed by the pair they bridge, so two values crossing the same
     /// boundary share one.
     fn_adapters: HashMap<(crate::ty::FnTy, crate::ty::FnTy, usize, usize), (String, u32)>,
+    dynamic_calls: HashMap<crate::ty::FnTy, String>,
     /// The local holding `arguments` in the body being built, where its own
     /// source names it. There is no symbol to look one up by, `arguments`
     /// being a binding the language makes rather than the program.
@@ -347,6 +349,11 @@ pub struct Builder<'a> {
     /// Top-level functions used as values, each of which needs a closure
     /// thunk emitted for it.
     pub fn_thunks: std::collections::BTreeSet<String>,
+    property_getters: HashMap<(Ty, Option<bool>), String>,
+    described_inspectors: HashMap<(Ty, Option<u32>), String>,
+    boxed_iterators: HashMap<Ty, String>,
+    collection_queries: HashMap<Ty, String>,
+    prototype_setter: Option<String>,
     constructor_thunks: std::collections::BTreeSet<String>,
     class_envs: HashMap<String, u32>,
     /// The witness tables the program needs, by the symbol each is emitted

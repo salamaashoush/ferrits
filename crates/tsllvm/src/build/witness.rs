@@ -4,7 +4,7 @@ use super::*;
 use super::lambda::AdapterInput;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PropertyAccess { Read, Write }
+pub(super) enum PropertyAccess { Read, Write, Index, Has(bool) }
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn ensure_witness_table(&mut self, symbol: &str, receiver: &Ty, shape: u32) {
@@ -114,6 +114,15 @@ impl<'a> Builder<'a> {
         let name = format!("{symbol}.property.{index}");
         table.properties[index] = Some(name.clone());
         let receiver = table.receiver.clone();
+        if matches!(access, PropertyAccess::Index | PropertyAccess::Has(_)) {
+            let getter = if let PropertyAccess::Has(inherited) = access { self.property_has_getter(&receiver, inherited) }
+                else { self.property_getter(&receiver) };
+            match getter {
+                Ok(getter) => self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(getter),
+                Err(error) => self.refusals.push(error),
+            }
+            return;
+        }
         let held = self.a.data_member(&receiver, &member)
             .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Iface(_)).then_some(Ty::Unknown));
         if held.is_none() && access == PropertyAccess::Read && self.a.bound_method(&receiver, &member).is_some() {
@@ -122,6 +131,7 @@ impl<'a> Builder<'a> {
         }
         let saved = self.swap_out();
         let built = match access {
+            PropertyAccess::Index | PropertyAccess::Has(_) => unreachable!("indexed queries use shared property adapters"),
             PropertyAccess::Read => self.witness_getter(&name, &receiver, &member, held.as_ref(), &Ty::Unknown),
             PropertyAccess::Write => match held {
                 Some(held) => self.witness_setter(&name, &receiver, &member, &held, &Ty::Unknown),
@@ -140,6 +150,20 @@ impl<'a> Builder<'a> {
         self.require_property_receiver(recv.clone());
         let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Unknown, Repr::F64);
         (rv, Ty::Unknown, Repr::F64)
+    }
+
+    pub(in crate::build) fn view_index_get(&mut self, recv: Operand, view: u32, key: Operand) -> RValue {
+        let slot = self.view_property_slot(view, "", PropertyAccess::Index);
+        self.require_property_receiver(recv.clone());
+        self.closure_call(Callee::Bound { witness: recv, slot }, vec![key], 1, Ty::Unknown, Repr::F64)
+    }
+
+    pub(in crate::build) fn view_index_has(&mut self, recv: Operand, view: u32, key: Operand, inherited: bool) -> RValue {
+        let slot = self.view_property_slot(view, "", PropertyAccess::Has(inherited));
+        self.require_property_receiver(recv.clone());
+        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, vec![key], 1, Ty::Num, Repr::Int);
+        let present = self.into_temp(rv, Ty::Num, Repr::Int);
+        RValue::Binary(BinOp::Ne, present, Operand::Const(Const::Int(0)))
     }
 
     pub(in crate::build) fn view_property_set(&mut self, recv: Operand, view: u32, name: &str, value: Operand) {
@@ -210,6 +234,9 @@ impl<'a> Builder<'a> {
     /// One data member read off a value of a known layout: a field of a
     /// layout or a class, a class getter, or a callable's property.
     pub(in crate::build) fn member_value(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty) -> R<(RValue, Ty, Repr)> {
+        if let Some(property) = crate::api::property_on(receiver.inner(), member) {
+            return self.builtin_property_value(recv, receiver.inner().clone(), property, held, Repr::F64, self.span);
+        }
         // Views compose through the same getter row for every data type.
         if let Ty::Iface(s) = receiver.inner() {
             let shape = self.a.shapes[*s as usize].clone();
@@ -363,7 +390,7 @@ impl<'a> Builder<'a> {
         let sig = self.a.classes[class].methods[member].clone();
         let mut args = vec![recv];
         args.extend(self.adapter_arguments(input, &sig.as_value(), &sig.param_repr));
-        if !sig.rest && sig.params.len() > sig.min_args {
+        if sig.takes_argc() {
             args.push(Operand::Copy(Place::Local(input.count)));
         }
         let method = crate::infer::VSlot::Method(member.to_string());

@@ -134,6 +134,7 @@ misspelling cannot become prose that holds the file to nothing.
     tsan          every threaded example under the thread sanitiser
     tui           golden escape streams, grapheme widths, every TERM
     verify        every benchmark byte-identical to node
+    performance   core instruction counts and native/Bun timing regression limits
     pg            what postgres refuses about a program, decided while compiling
     gfx           the pixel-free half of the graphics gate
     values        value-style code allocates nothing
@@ -163,7 +164,7 @@ shipping configuration and not of the runner.
 
 `just bench` measures every case in `benchmarks/bench.toml` against node,
 bun and the suite's reference where it has one. Two numbers per case: the
-milliseconds the program prints for its own inner loop, the least of N rounds
+milliseconds the program prints for its own inner loop, the median of N rounds
 interleaved across engines so a busy machine hurts every engine alike, and
 for the binaries this compiler built the instructions retired in user mode
 from `perf stat`. Instructions move by a tenth of a percent between runs
@@ -186,6 +187,31 @@ faster by doing less work is reported rather than believed.
 
 Baselines live under the cache as `bench/<name>.json`; `last` is written on
 every run.
+
+`just performance` runs the core language regression gate. It also runs in
+the default `just ready` profile, with the worker slots reserved so other
+checks do not compete with its measurements. It requires Linux `perf` counters
+and Bun, plus `taskset` to pin every engine to the first two allowed CPUs.
+The second CPU lets the JIT engines compile in the background. Missing
+counters, missing cases, a missing baseline, changed benchmark
+inputs, or a checksum disagreement fail the gate.
+
+The core cases cover arithmetic, arrays, object fields, class dispatch,
+closures, dynamic calls, generic helpers, union narrowing, default/rest
+arguments, allocation, promises, and maps with typed or boxed keys and values.
+Each process warms its kernel before timing it. Five rounds alternate native,
+Node and Bun runs. Native instruction counts may increase by at most 1% over
+the reviewed baseline; median native time divided by Bun's time may increase
+by at most 10%. The `bun/ts` column reports Bun's median time divided by native
+time: `2.00x` means native is twice as fast. Staying within a regression limit
+does not mean the 2–3x speed target has been met.
+
+The baseline is `benchmarks/core/baseline.<architecture>.json`. To create a
+candidate, run `just bench core --runs 5 --json /tmp/core-baseline.json`.
+Review the results and source changes before replacing the tracked baseline.
+The gate never updates its baseline or the cached `last` table. An explicit
+benchmark comparison can use the same rules with
+`just bench core --gate --against benchmarks/core/baseline.x86_64.json`.
 
 ## Found on the way
 

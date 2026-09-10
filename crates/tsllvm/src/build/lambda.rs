@@ -15,6 +15,57 @@ impl AdapterInput<'_> {
 }
 
 impl<'a> Builder<'a> {
+    pub(in crate::build) fn materialize_arguments(
+        &mut self, parameters: &[LocalId], rest: bool, argc: LocalId,
+    ) -> R<()> {
+        let made = self.into_temp(
+            RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: Vec::new() },
+            Ty::Array(Box::new(Ty::Unknown)), Repr::F64,
+        );
+        let arr = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
+        self.emit(StmtKind::Assign(Place::Local(arr), RValue::Use(made)));
+        let recv = Operand::Copy(Place::Local(arr));
+        let fixed = parameters.len() - usize::from(rest);
+        for (index, parameter) in parameters[..fixed].iter().copied().enumerate() {
+            let have = self.into_temp(RValue::Binary(BinOp::Gt,
+                Operand::Copy(Place::Local(argc)), Operand::Const(Const::Int(index as i64))),
+                Ty::Bool, Repr::Int);
+            let push = self.fresh();
+            let done = self.fresh();
+            self.terminate(Term::If { cond: have, then: push, else_: done });
+            self.start(push);
+            let ty = self.body.ty_of(parameter).clone();
+            let repr = self.body.repr_of(parameter);
+            self.push_argument(&recv, RValue::Use(Operand::Copy(Place::Local(parameter))), &ty, repr);
+            self.terminate(Term::Goto(done));
+            self.start(done);
+        }
+        if rest {
+            let parameter = parameters[fixed];
+            let value = Operand::Copy(Place::Local(parameter));
+            let ty = self.body.ty_of(parameter).clone();
+            match ty.inner() {
+                Ty::Tuple(items) => self.walk_tuple(&value, items, |b, _, ty, rv| {
+                    b.push_argument(&recv, rv, ty, b.elem_r(ty));
+                    Ok(())
+                })?,
+                Ty::Array(elem) => self.walk_array_value(value, elem, self.elem_r(elem), |b, value, ty, repr| {
+                    b.push_argument(&recv, RValue::Use(value), ty, repr);
+                    Ok(())
+                })?,
+                _ => unreachable!("a rest parameter has an array or tuple representation"),
+            }
+        }
+        self.arguments_local = Some(arr);
+        Ok(())
+    }
+
+    fn push_argument(&mut self, array: &Operand, value: RValue, ty: &Ty, repr: Repr) {
+        let (rv, ty, repr) = self.convert(value, ty.clone(), repr, &Ty::Unknown, Repr::F64);
+        let value = self.materialise(rv, ty, repr);
+        self.push_array(array, value, &Ty::Unknown, Repr::F64);
+    }
+
     /// An object literal takes the layout `infer.rs` assigned it. Two literals
     /// with the same field list share a layout, which is what makes a
     /// structural type have a fixed offset at all.
@@ -78,6 +129,7 @@ impl<'a> Builder<'a> {
                 env: env_values,
                 env_shape,
                 kind: ClosureKind::Fresh,
+                function_kind: lam.function_kind,
             },
             ty,
             Repr::F64,
@@ -346,7 +398,7 @@ impl<'a> Builder<'a> {
                 ))),
                 fr,
                 Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
-                Operand::Const(Const::ElemOps(lam.ret.clone())),
+                Operand::Const(Const::ValueOps(lam.ret.clone())),
             ],
             out.clone(),
             Repr::F64,
@@ -452,12 +504,7 @@ impl<'a> Builder<'a> {
                 // walks it. The coroutine half was already right, because a
                 // spawner's arity comes from the same list this now reads.
                 let named = params.items.len() + usize::from(params.rest.is_some());
-                for i in named..lam.params.len() {
-                    let ty = lam.params[i].clone();
-                    let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
-                    let l = self.body.new_local(ty, repr, Some(format!("unnamed{i}")));
-                    self.body.params.push(l);
-                }
+                self.bind_unnamed_params(named, &lam.params, &lam.param_repr);
 
                 // The count the caller wrote, which every closure entry takes
                 // last. Reserved here rather than after the entry block,
@@ -480,8 +527,17 @@ impl<'a> Builder<'a> {
                 self.unpack_params()?;
             }
         }
+        self.arguments_local = None;
+        if lam.reads_arguments
+            && let Some(argc) = self.body.argc
+        {
+            let shift = 1 + usize::from(lam.this_param.is_some());
+            let parameters = self.body.params[shift..shift + lam.params.len()].to_vec();
+            self.materialize_arguments(&parameters, lam.rest, argc)?;
+        }
+
         if frame.is_none() {
-            self.lambda_defaults(lam, params)?;
+            self.parameter_defaults(params, &lam.params, &lam.param_repr)?;
         }
 
         // A closure's ABI passes every number as a double. Where the fixpoint
@@ -509,65 +565,6 @@ impl<'a> Builder<'a> {
             );
             self.emit(StmtKind::Assign(Place::Local(held), rv));
             self.vars.insert(sym, held);
-        }
-
-        // `arguments`, built from the parameters this body declares and cut to
-        // the count the caller wrote. There is nothing dynamic in it: the
-        // arity is the signature's and the count is a word the ABI already
-        // carries, so what a body pays is one array and one branch per
-        // parameter, and only where its own source names the word.
-        //
-        // A call that passed more than the signature declares loses the extra
-        // values, the ABI having nowhere to put them; the count still reports
-        // them, which is what `arguments.length >= 2` in `dual` reads.
-        self.arguments_local = None;
-        if lam.reads_arguments
-            && let Some(argc) = self.body.argc
-        {
-            let elem = Ty::Unknown;
-            let made = self.into_temp(
-                RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items: Vec::new() },
-                Ty::Array(Box::new(elem.clone())),
-                Repr::F64,
-            );
-            let arr = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
-            self.emit(StmtKind::Assign(Place::Local(arr), RValue::Use(made)));
-            let recv = Operand::Copy(Place::Local(arr));
-            let shift = 1 + usize::from(lam.this_param.is_some());
-            for i in 0..lam.params.len() {
-                let Some(&p) = self.body.params.get(i + shift) else { break };
-                let have = self.into_temp(
-                    RValue::Binary(
-                        BinOp::Gt,
-                        Operand::Copy(Place::Local(argc)),
-                        Operand::Const(Const::Int(i as i64)),
-                    ),
-                    Ty::Bool,
-                    Repr::Int,
-                );
-                let push = self.fresh();
-                let done = self.fresh();
-                self.terminate(Term::If { cond: have, then: push, else_: done });
-                self.start(push);
-                let pty = self.body.ty_of(p).clone();
-                let prepr = self.body.repr_of(p);
-                let (rv, t, r) = self.convert(
-                    RValue::Use(Operand::Copy(Place::Local(p))),
-                    pty,
-                    prepr,
-                    &elem,
-                    Repr::F64,
-                );
-                let v = self.materialise(rv, t, r);
-                let slot = self.slot_temp(elem.clone(), Repr::F64, &recv);
-                let call =
-                    self.rt_call("ts_array_push_slot", vec![recv.clone()], elem.clone(), Repr::F64);
-                self.emit(StmtKind::Assign(Place::Local(slot), call));
-                self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
-                self.terminate(Term::Goto(done));
-                self.start(done);
-            }
-            self.arguments_local = Some(arr);
         }
 
         // The receiver, out of the slot after the captures, into the local
@@ -653,6 +650,14 @@ impl<'a> Builder<'a> {
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
+    pub(in crate::build) fn bind_unnamed_params(&mut self, named: usize, tys: &[Ty], reprs: &[Repr]) {
+        for (i, ty) in tys.iter().enumerate().skip(named) {
+            let repr = reprs.get(i).copied().unwrap_or(Repr::F64);
+            let local = self.body.new_local(ty.clone(), repr, Some(format!("unnamed{i}")));
+            self.body.params.push(local);
+        }
+    }
+
     /// Declare one parameter. A destructured parameter still occupies one slot
     /// in the signature; the names inside it are pulled out of that slot once
     /// the entry block exists.
@@ -723,7 +728,7 @@ impl<'a> Builder<'a> {
         let this_ty = recv_ty.or_else(|| self_class.map(|c| Ty::Class(c.to_string())));
         let recv: Vec<(Ty, Repr)> =
             this_ty.clone().map(|t| (t, Repr::F64)).into_iter().collect();
-        let all: Vec<(Ty, Repr)> = recv
+        let mut all: Vec<(Ty, Repr)> = recv
             .iter()
             .cloned()
             .chain(
@@ -733,6 +738,7 @@ impl<'a> Builder<'a> {
                     .zip(sig.param_repr.iter().copied().chain(std::iter::repeat(Repr::F64))),
             )
             .collect();
+        if sig.takes_argc() { all.push((Ty::Num, Repr::Int)); }
         let param_lls: Vec<&'static str> = all.iter().map(|(t, r)| t.ll_repr(*r)).collect();
         let slots: Vec<FrameSlot> = all
             .iter()
@@ -753,6 +759,7 @@ impl<'a> Builder<'a> {
         self.unwind.clear();
         self.unwind_entry.clear();
         self.cleanups.clear();
+        self.arguments_local = None;
 
         let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
         self.body.params.push(fr);
@@ -802,6 +809,19 @@ impl<'a> Builder<'a> {
             self.bind_pattern(&rest.rest.argument, v, &ty, repr)?;
         }
 
+        if sig.reads_arguments {
+            let mut parameters = Vec::new();
+            for (i, ty) in sig.params.iter().enumerate() {
+                let value = self.into_temp(RValue::Load(Place::Field {
+                    base: fr, index: (i + shift) as u32, owner: FieldOwner::Frame(frame),
+                }), ty.clone(), sig.param_repr[i]);
+                parameters.push(value.local().expect("a frame argument is materialised"));
+            }
+            let count = self.into_temp(RValue::Load(Place::Field {
+                base: fr, index: (sig.params.len() + shift) as u32, owner: FieldOwner::Frame(frame),
+            }), Ty::Num, Repr::Int);
+            self.materialize_arguments(&parameters, sig.rest, count.local().expect("a frame count is materialised"))?;
+        }
         self.scoped(&fbody.statements)?;
         self.terminate(Term::Return(None));
         self.this_local = None;
@@ -913,6 +933,11 @@ impl<'a> Builder<'a> {
                 self.body.params.push(l);
                 args.push(l);
             }
+            if sig.takes_argc() {
+                let count = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+                self.body.params.push(count);
+                args.push(count);
+            }
             let entry = self.fresh();
             self.reachable.clear();
             self.start_entry(entry);
@@ -953,7 +978,7 @@ impl<'a> Builder<'a> {
                     Operand::Const(Const::FnRef(format!("{name}.body"))),
                     fr,
                     Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
-                    Operand::Const(Const::ElemOps(held)),
+                    Operand::Const(Const::ValueOps(held)),
                 ],
                 out_ty.clone(),
                 Repr::F64,
@@ -972,7 +997,7 @@ impl<'a> Builder<'a> {
     /// a local and none of them can move.
     /// A value with the default put in where it arrived absent.
     ///
-    /// The coroutine half of `lambda_defaults`, which runs before the binding
+    /// The coroutine half of `parameter_defaults`, which runs before the binding
     /// rather than after it and so works on the incoming value rather than on
     /// a local. The test folds away where the type admits no absence, and then
     /// nothing is emitted at all.
@@ -983,7 +1008,7 @@ impl<'a> Builder<'a> {
         ty: &Ty,
         repr: Repr,
     ) -> R<Operand> {
-        let absent = self.is_nullish(v.clone(), ty);
+        let absent = self.is_undefined(v.clone(), ty);
         if matches!(absent, Operand::Const(Const::Bool(false))) {
             return Ok(v);
         }
@@ -1000,34 +1025,24 @@ impl<'a> Builder<'a> {
         Ok(Operand::Copy(Place::Local(out)))
     }
 
-    /// The defaults a lambda's parameters were written with.
-    ///
-    /// A named function reads a count the call site appends and fills in from
-    /// there. A closure's ABI has no count in it, so this asks the value: a
-    /// parameter that arrived `undefined` is one the default is for, which is
-    /// what JavaScript means by a default and not merely what an omitted
-    /// argument produces. `f(1)` and `f(1, undefined)` therefore answer the
-    /// same thing here, as they do in node.
-    ///
-    /// The test folds away where the parameter's type admits no absence, which
-    /// is every lambda whose default is unreachable.
-    fn lambda_defaults(
+    pub(in crate::build) fn parameter_defaults(
         &mut self,
-        lam: &crate::infer::Lambda,
         params: &'a FormalParameters<'a>,
+        tys: &[Ty],
+        reprs: &[Repr],
     ) -> R<()> {
         for (i, p) in params.items.iter().enumerate() {
             let Some(init) = &p.initializer else { continue };
             let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
             let Some(sym) = self.sym_of(id) else { continue };
             let Some(&l) = self.vars.get(&sym) else { continue };
-            let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
-            let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            let ty = tys.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = reprs.get(i).copied().unwrap_or(Repr::F64);
             let boxed = self.body.locals[l as usize].boxed;
             let place = if boxed { Place::Cell(l) } else { Place::Local(l) };
             let held =
                 self.into_temp(RValue::Use(Operand::Copy(place.clone())), ty.clone(), repr);
-            let absent = self.is_nullish(held, &ty);
+            let absent = self.is_undefined(held, &ty);
             if matches!(absent, Operand::Const(Const::Bool(false))) {
                 continue;
             }
@@ -1159,7 +1174,7 @@ impl<'a> Builder<'a> {
                 (func, env_shape)
             }
         };
-        (RValue::Closure { func, env: vec![inner], env_shape, kind: ClosureKind::Adapter }, want.clone(), wr)
+        (RValue::Closure { func, env: vec![inner], env_shape, kind: ClosureKind::Adapter, function_kind: crate::ty::FunctionKind::NonConstructor }, want.clone(), wr)
     }
 
     /// One value read across the boundary the adapter is.
@@ -1240,7 +1255,7 @@ impl<'a> Builder<'a> {
         let join = self.fresh();
         self.terminate(Term::If { cond: has, then: present, else_: missing });
         self.start(missing);
-        if required {
+        if required && !matches!(want.inner(), Ty::Unknown | Ty::Void | Ty::Undef) {
             let refuse = self.rt_call("ts_fn_missing_arg", vec![], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(refuse));
         }

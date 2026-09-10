@@ -3,7 +3,180 @@
 use super::super::*;
 use super::Cx;
 
+pub fn set_prototype<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let target = cx.call.arguments[0].as_expression().expect("checked prototype target");
+    let parent = cx.call.arguments[1].as_expression().expect("checked prototype value");
+    let (rv, ty, repr) = b.expr(target)?;
+    let target = b.materialise(rv, ty.clone(), repr);
+    let target = b.snapshot(target, &ty, repr, b.rest_impure(std::iter::once(Some(parent))));
+    let (rv, parent_ty, pr) = b.expr(parent)?;
+    let parent = b.materialise(rv, parent_ty.clone(), pr);
+    let function = if matches!(ty.inner(), Ty::Fn(_)) {
+        target.clone()
+    } else {
+        let (rv, from, r) = b.convert(RValue::Use(target.clone()), ty.clone(), repr, &Ty::Unknown, Repr::F64);
+        let (rv, from, r) = b.checked_narrow(rv, from, r, &Ty::Fn(Box::new(crate::ty::FnTy::any_fn())))?;
+        b.materialise(rv, from, r)
+    };
+    b.set_function_prototype(function, parent, &parent_ty)?;
+    Ok((RValue::Use(target), ty, repr))
+}
+
 impl<'a> Builder<'a> {
+    fn set_function_prototype(&mut self, function: Operand, parent: Operand, ty: &Ty) -> R<()> {
+        if matches!(ty.inner(), Ty::Unknown) {
+            let setter = self.dynamic_prototype_setter()?;
+            let call = RValue::Call { func: Callee::Static(setter), args: vec![function, parent] };
+            self.emit(StmtKind::Eval(call));
+            return Ok(());
+        }
+        let getter = match ty.inner() {
+            Ty::Null => Operand::Const(Const::Undef),
+            Ty::Fn(_) => {
+                self.used_rt.insert("ts_function_property_get");
+                Operand::Const(Const::Global("ts_function_property_get"))
+            }
+            _ => Operand::Const(Const::FnRef(self.property_getter(ty)?)),
+        };
+        let has = if *ty == Ty::Null { Operand::Const(Const::Undef) }
+            else { Operand::Const(Const::FnRef(self.property_has_getter(ty, true)?)) };
+        let parent = if *ty == Ty::Null { Operand::Const(Const::Undef) } else { parent };
+        let ops = if *ty == Ty::Null { Operand::Const(Const::Undef) }
+            else { Operand::Const(Const::ElemOps(ty.clone())) };
+        let call = self.rt_call("ts_function_property_set_prototype", vec![function, parent, ops, getter, has], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        Ok(())
+    }
+
+    fn dynamic_prototype_setter(&mut self) -> R<String> {
+        if let Some(name) = &self.prototype_setter { return Ok(name.clone()); }
+        let name = "ts.prototype.set".to_string();
+        self.prototype_setter = Some(name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        let function = self.body.new_local(Ty::Fn(Box::new(crate::ty::FnTy::any_fn())), Repr::F64, None);
+        let parent = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.extend([function, parent]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let function = Operand::Copy(Place::Local(function));
+        let parent = Operand::Copy(Place::Local(parent));
+        let mut types = vec![Ty::Null, Ty::Dict(Box::new(Ty::Unknown))];
+        types.extend(self.a.described.iter().filter(|ty| matches!(ty, Ty::Shape(_) | Ty::Fn(_))).cloned());
+        let built = (|| -> R<()> {
+            for ty in types {
+                let (rv, test_ty, repr) = self.instance_value_test(parent.clone(), &Ty::Unknown, &ty)?;
+                let cond = self.materialise(rv, test_ty, repr);
+                let found = self.fresh();
+                let next = self.fresh();
+                self.terminate(Term::If { cond, then: found, else_: next });
+                self.start(found);
+                if matches!(ty, Ty::Dict(_)) {
+                    let read = self.sum_get(&Ty::Unknown, &ty, parent.clone());
+                    let value = self.into_temp(read, ty.clone(), Repr::F64);
+                    self.used_rt.insert("ts_map_property_get");
+                    let has = Operand::Const(Const::FnRef(self.property_has_getter(&ty, true)?));
+                    let call = self.rt_call("ts_function_property_set_prototype", vec![function.clone(), value,
+                        Operand::Const(Const::ElemOps(ty)), Operand::Const(Const::Global("ts_map_property_get")), has], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(call));
+                } else {
+                    let value = self.tagged_member_read(&Ty::Unknown, &ty, parent.clone(), Repr::F64);
+                    self.set_function_prototype(function.clone(), value, &ty)?;
+                }
+                self.terminate(Term::Return(None));
+                self.start(next);
+            }
+            let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(invalid));
+            self.terminate(Term::Unreachable);
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    pub(in crate::build) fn property_getter(&mut self, prototype: &Ty) -> R<String> {
+        self.property_adapter(prototype, None)
+    }
+
+    pub(in crate::build) fn property_has_getter(&mut self, prototype: &Ty, inherited: bool) -> R<String> {
+        self.property_adapter(prototype, Some(inherited))
+    }
+
+    fn property_adapter(&mut self, prototype: &Ty, presence: Option<bool>) -> R<String> {
+        let cache_key = (prototype.clone(), presence);
+        if let Some(name) = self.property_getters.get(&cache_key) { return Ok(name.clone()); }
+        let name = format!("ts.property.get.{}", self.property_getters.len());
+        self.property_getters.insert(cache_key, name.clone());
+        let saved = self.swap_out();
+        // C prototype callbacks and witness slots share an i64 result ABI.
+        let (result_ty, result_repr) = if presence.is_some() { (Ty::Num, Repr::Int) } else { (Ty::Unknown, Repr::F64) };
+        self.body = Body::new(name.clone(), (result_ty, result_repr));
+        let receiver = self.body.new_local(prototype.clone(), Repr::F64, None);
+        let key = self.body.new_local(Ty::Str, Repr::F64, None);
+        self.body.params.extend([receiver, key]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let receiver = Operand::Copy(Place::Local(receiver));
+        let key = Operand::Copy(Place::Local(key));
+        let built = (|| -> R<()> {
+            if let Some(inherited) = presence {
+                let rv = self.object_has_property(receiver, prototype, key, inherited)?;
+                let cond = self.materialise(rv, Ty::Bool, Repr::Int);
+                let found = self.fresh();
+                let missing = self.fresh();
+                self.terminate(Term::If { cond, then: found, else_: missing });
+                self.start(found);
+                self.terminate(Term::Return(Some(Operand::Const(Const::Int(1)))));
+                self.start(missing);
+                self.terminate(Term::Return(Some(Operand::Const(Const::Int(0)))));
+                return Ok(());
+            }
+            match prototype.inner() {
+                Ty::Iface(view) => {
+                    let rv = self.view_index_get(receiver, *view, key);
+                    let result = self.materialise(rv, Ty::Unknown, Repr::F64);
+                    self.terminate(Term::Return(Some(result)));
+                }
+                Ty::Dict(value) => {
+                    let held = (**value).clone().opt();
+                    let rv = self.dict_get(receiver, key, value, held.clone(), Repr::F64);
+                    let (rv, ty, repr) = self.convert(rv, held, Repr::F64, &Ty::Unknown, Repr::F64);
+                    let result = self.materialise(rv, ty, repr);
+                    self.terminate(Term::Return(Some(result)));
+                }
+                Ty::Shape(shape) => {
+                    let fields = self.a.shapes[*shape as usize].fields.clone();
+                    for field in fields {
+                        let name = Operand::Const(Const::Str(self.intern(&field.name)));
+                        let test = self.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
+                        let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                        let found = self.fresh();
+                        let next = self.fresh();
+                        self.terminate(Term::If { cond, then: found, else_: next });
+                        self.start(found);
+                        let (rv, ty, repr) = self.member_value(receiver.clone(), prototype, &field.name, &field.ty)?;
+                        let (rv, ty, repr) = self.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
+                        let result = self.materialise(rv, ty, repr);
+                        self.terminate(Term::Return(Some(result)));
+                        self.start(next);
+                    }
+                    self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                }
+                _ => return err(self.file, self.span, "this prototype needs a dynamic property lookup adapter"),
+            }
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
     /// `Object.keys`, `Object.values` and `Object.entries` over a structural
     /// object are settled at compile time: the layout is fixed, so the answer
     /// is the fields in layout order. Over a Map they are the runtime's
@@ -18,8 +191,8 @@ impl<'a> Builder<'a> {
         if prop == "hasOwn" {
             return self.object_has_own(c, ty, repr);
         }
-        // The same list under the other name; see the note in `src/api/object.rs`.
-        let prop = if prop == "getOwnPropertyNames" { "keys" } else { prop };
+        let own_names = prop == "getOwnPropertyNames";
+        let prop = if own_names { "keys" } else { prop };
         let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return err(self.file, c.span, format!("`Object.{prop}` takes one argument"));
         };
@@ -36,7 +209,7 @@ impl<'a> Builder<'a> {
                         _ => Ty::Void,
                     };
                     self.runtime_array(&e, prop, c.span)?;
-                    let helper = if prop == "keys" { "ts_map_keys" } else { "ts_map_values" };
+                    let helper = if own_names { "ts_map_own_names" } else if prop == "keys" { "ts_map_keys" } else { "ts_map_values" };
                     self.rt_call(helper, vec![o], ty.clone(), repr)
                 }
                 "entries" => self.map_entries(o, &Ty::Str, &v, c.span)?,
@@ -230,13 +403,155 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// `Object.hasOwn(o, k)`.
-    ///
-    /// Three answers, and which one depends on what the layout can say. A
-    /// record is a table and answers at run time. A layout that records which
-    /// of its properties were written answers from that word. Everything else
-    /// is decided here: the field list is fixed, so a name written out is a
-    /// constant and a name computed is a search of a constant list.
+    pub(in crate::build) fn object_has_property(
+        &mut self,
+        object: Operand,
+        ty: &Ty,
+        key: Operand,
+        inherited: bool,
+    ) -> R<RValue> {
+        if let Ty::Iface(view) = ty.inner() {
+            return Ok(self.view_index_has(object, *view, key, inherited));
+        }
+        if matches!(ty.inner(), Ty::Union(_) | Ty::Sum(_)) {
+            return self.union_has_property(object, ty, key, inherited);
+        }
+        let out = self.temp(Ty::Bool, Repr::Int);
+        let join = self.fresh();
+        let fallback = self.fresh();
+        let prototype = match ty.inner() {
+            Ty::Fn(_) => {
+                if !inherited {
+                    return Ok(self.rt_call("ts_function_property_has", vec![object, key], Ty::Bool, Repr::Int));
+                }
+                let rv = self.rt_call("ts_function_property_query", vec![object, key.clone()], Ty::Num, Repr::Int);
+                let answer = self.into_temp(rv, Ty::Num, Repr::Int);
+                let cond = self.into_temp(RValue::Binary(BinOp::Ge, answer.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                let known = self.fresh();
+                self.terminate(Term::If { cond, then: known, else_: fallback });
+                self.start(known);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Binary(BinOp::Ne, answer, Operand::Const(Const::Int(0)))));
+                self.terminate(Term::Goto(join));
+                self.start(fallback);
+                Operand::Const(Const::Bool(true))
+            }
+            Ty::Dict(_) => {
+                let slot_rv = self.rt_call_args("ts_map_slot", vec![object.clone(), Operand::Const(Const::F64(0)), key.clone()]);
+                self.used_rt.insert("ts_map_slot");
+                let slot = self.into_temp(slot_rv, Ty::Undef, Repr::F64);
+                let cond = self.into_temp(RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                let found = self.fresh();
+                self.terminate(Term::If { cond, then: found, else_: fallback });
+                self.start(found);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                self.terminate(Term::Goto(join));
+                self.start(fallback);
+                if inherited {
+                    let rv = self.rt_call("ts_map_is_null_proto", vec![object], Ty::Bool, Repr::Int);
+                    let null_proto = self.into_temp(rv, Ty::Bool, Repr::Int);
+                    self.into_temp(RValue::Binary(BinOp::Eq, null_proto, Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int)
+                } else {
+                    Operand::Const(Const::Bool(false))
+                }
+            }
+            Ty::Shape(idx) => {
+                let shape = self.a.shapes[*idx as usize].clone();
+                if shape.fields.len() > 32 && shape.fields.iter().any(crate::infer::Field::may_be_absent) {
+                    return err(self.file, self.span, "property presence tracking needs more than one word for this layout");
+                }
+                if shape.fields.iter().any(|field| field.name.starts_with("@@")) {
+                    return err(self.file, self.span, "property presence on symbol-keyed layouts needs separate string and symbol key metadata");
+                }
+                let Some(base) = object.local() else {
+                    return err(self.file, self.span, "property checks need an object local");
+                };
+                for (i, field) in shape.fields.iter().enumerate() {
+                    let name = Operand::Const(Const::Str(self.intern(&field.name)));
+                    let rv = self.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
+                    let cond = self.into_temp(rv, Ty::Bool, Repr::Int);
+                    let found = self.fresh();
+                    let next = self.fresh();
+                    self.terminate(Term::If { cond, then: found, else_: next });
+                    self.start(found);
+                    let present = self.is_present(base, &FieldOwner::Shape(*idx), i as u32)
+                        .unwrap_or(Operand::Const(Const::Bool(true)));
+                    let own = self.fresh();
+                    self.terminate(Term::If { cond: present, then: own, else_: fallback });
+                    self.start(own);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                    self.terminate(Term::Goto(join));
+                    self.start(next);
+                }
+                self.terminate(Term::Goto(fallback));
+                self.start(fallback);
+                Operand::Const(Const::Bool(inherited && !shape.null_proto))
+            }
+            _ => return err(self.file, self.span, "this object needs a property presence adapter"),
+        };
+        let mut present = Operand::Const(Const::Bool(false));
+        if inherited {
+            let function = matches!(ty.inner(), Ty::Fn(_));
+            let extras: &[&str] = if function { &["name", "length", "caller", "arguments"] } else { &[] };
+            for name in std::iter::once("constructor").chain(extras.iter().copied()).chain(crate::api::all()
+                .filter(|m| m.surface == "Object.prototype" || (function && m.surface == "Function.prototype")).map(|m| m.name))
+            {
+                let name = Operand::Const(Const::Str(self.intern(name)));
+                let rv = self.rt_call("ts_str_eq", vec![key.clone(), name], Ty::Bool, Repr::Int);
+                let matches = self.into_temp(rv, Ty::Bool, Repr::Int);
+                present = self.into_temp(RValue::Binary(BinOp::BitOr, present, matches), Ty::Bool, Repr::Int);
+            }
+            present = self.into_temp(RValue::Binary(BinOp::BitAnd, prototype, present), Ty::Bool, Repr::Int);
+        }
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(present)));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    }
+
+    fn union_has_property(&mut self, object: Operand, ty: &Ty, key: Operand, inherited: bool) -> R<RValue> {
+        let (selector, members): (_, Vec<(i64, Ty)>) = match ty.inner() {
+            Ty::Union(id) => {
+                let members = self.a.unions[*id as usize].members.iter().map(|(_, owner)| {
+                    let ty = match owner {
+                        FieldOwner::Shape(id) => Ty::Shape(*id),
+                        FieldOwner::Class(name) => Ty::Class(name.clone()),
+                        _ => unreachable!("union member is an object layout"),
+                    };
+                    (i64::from(self.a.layout_id(owner).expect("union member layout")), ty)
+                }).collect();
+                (RValue::UnionIndex(object.clone()), members)
+            }
+            Ty::Sum(_) => {
+                let members = self.a.tagged_slots(ty.inner()).expect("tagged union slots").into_iter()
+                    .map(|(member, _, tag)| (i64::from(tag), member)).collect();
+                (RValue::SumTag(object.clone()), members)
+            }
+            _ => unreachable!("union property query"),
+        };
+        let selector = self.into_temp(selector, Ty::Num, Repr::Int);
+        let out = self.temp(Ty::Bool, Repr::Int);
+        let join = self.fresh();
+        for (tag, member) in members {
+            let cond = self.into_temp(RValue::Binary(BinOp::Eq, selector.clone(), Operand::Const(Const::Int(tag))), Ty::Bool, Repr::Int);
+            let found = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond, then: found, else_: next });
+            self.start(found);
+            let receiver = if matches!(ty.inner(), Ty::Sum(_)) {
+                self.tagged_member_read(ty.inner(), &member, object.clone(), Repr::F64)
+            } else {
+                self.into_temp(RValue::Use(object.clone()), member.clone(), Repr::F64)
+            };
+            let rv = self.object_has_property(receiver, &member, key.clone(), inherited)?;
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        self.terminate(Term::Unreachable);
+        self.start(join);
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    }
+
     fn object_has_own(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -251,77 +566,11 @@ impl<'a> Builder<'a> {
         };
         let (rv, at, ar) = self.expr(oe)?;
         let o = self.materialise(rv, at.clone(), ar);
-        if let Ty::Dict(_) = at.inner() {
-            let (krv, kt, kr) = self.expr_as(ke, &Ty::Str, Repr::F64)?;
-            let key = self.materialise(krv, kt, kr);
-            let (kn, ks) = self.map_key(key, &Ty::Str);
-            let slot = self.into_temp(
-                self.rt_call_args("ts_map_slot", vec![o, kn, ks]),
-                Ty::Undef,
-                Repr::F64,
-            );
-            self.used_rt.insert("ts_map_slot");
-            return Ok((
-                RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef)),
-                Ty::Bool,
-                Repr::Int,
-            ));
-        }
-        let Ty::Shape(idx) = at.inner().clone() else {
-            return err(
-                self.file,
-                c.span,
-                format!("`Object.hasOwn` over {at} is not supported yet in the MIR builder"),
-            );
-        };
-        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
-            return err(self.file, c.span, "unknown object layout");
-        };
-        let owner = FieldOwner::Shape(idx);
-        // A name written out picks the field here, and the only thing left to
-        // ask is whether this object was given one.
-        if let Expression::StringLiteral(lit) = ke {
-            let Some(i) = shape.fields.iter().position(|f| f.name == lit.value.as_str()) else {
-                return Ok((
-                    RValue::Use(Operand::Const(Const::Bool(false))),
-                    Ty::Bool,
-                    Repr::Int,
-                ));
-            };
-            let Some(base) = o.local() else {
-                return err(self.file, c.span, "this object is not supported yet in the MIR builder");
-            };
-            return match self.is_present(base, &owner, i as u32) {
-                Some(cond) => Ok((RValue::Use(cond), Ty::Bool, Repr::Int)),
-                None => Ok((
-                    RValue::Use(Operand::Const(Const::Bool(true))),
-                    Ty::Bool,
-                    Repr::Int,
-                )),
-            };
-        }
-        // A computed name is the same question asked of the list `Object.keys`
-        // answers, which is where the enumeration order and the presence word
-        // are already handled. The object was evaluated once, above, and the
-        // list is built from that value rather than from the expression again.
-        if shape.key_conflict {
-            return err(
-                self.file,
-                c.span,
-                "`Object.hasOwn` needs one property order, and this layout was written with more than one",
-            );
-        }
-        let order: Vec<usize> = shape
-            .keys
-            .iter()
-            .filter_map(|k| shape.fields.iter().position(|f| &f.name == k))
-            .collect();
-        let list_ty = Ty::Array(Box::new(Ty::Str));
-        let list = self.shape_keys(&o, idx, &order, &shape, list_ty.clone(), c.span)?;
-        let list = self.materialise(list, list_ty, Repr::F64);
+        let o = self.snapshot(o, &at, ar, self.rest_impure(std::iter::once(Some(ke))));
         let (krv, kt, kr) = self.expr_as(ke, &Ty::Str, Repr::F64)?;
         let key = self.materialise(krv, kt, kr);
-        let rv = self.rt_call("ts_str_array_has", vec![list, key], Ty::Bool, Repr::Int);
+        self.require_property_receiver(o.clone());
+        let rv = self.object_has_property(o, &at, key, false)?;
         let _ = (ty, repr);
         Ok((rv, Ty::Bool, Repr::Int))
     }
@@ -612,7 +861,7 @@ impl<'a> Builder<'a> {
                 ));
                 Ok(())
             };
-            let optional = f.ty.nullish().is_some_and(|n| n.undef);
+            let optional = f.may_be_absent();
             let cond = optional.then(|| self.is_present(sbase, sowner, j as u32)).flatten();
             match cond {
                 None => store(self)?,

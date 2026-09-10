@@ -1042,6 +1042,9 @@ pub enum Const {
     /// walker. The emitter resolves it, because for a class or an object the
     /// release is a function it emits itself.
     ElemOps(Ty),
+    /// Promise storage must distinguish types even when their ownership
+    /// operations are identical, such as numbers and booleans.
+    ValueOps(Ty),
     /// The address of the function that structured-clones a value of this
     /// type, which the emitter writes for the same reason it writes a release:
     /// the walk is the layout's fields and their types, and it is the only
@@ -1057,8 +1060,7 @@ pub enum Const {
     /// asks: an `unknown` holding an array knows only that it is one, so the
     /// array itself has to say what its slots mean. An element type that owns
     /// nothing still gets a table for that, carrying neither `dup` nor `drop`,
-    /// and a promise or a stream that was handed the same table would call
-    /// through the null it holds.
+    /// rather than omitting the table as `ElemOps` does.
     AnyOps(Ty),
     /// Where a `bigint` literal's value is kept, by the index of the string
     /// its digits interned to.
@@ -1095,6 +1097,8 @@ pub enum Const {
 /// emitter.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum DescAsk {
+    Exact(crate::ty::Ty),
+    ArrayBufferView,
     /// `x instanceof C`, which a subclass of `C` also answers.
     Class(String),
     /// `x instanceof ArrayBuffer`, where the name is a builtin type rather
@@ -1163,7 +1167,7 @@ pub enum RValue {
     Load(Place),
     Len(Operand),
     /// Allocating a closure: the environment plus the code pointer.
-    Closure { func: String, env: Vec<Operand>, env_shape: u32, kind: ClosureKind },
+    Closure { func: String, env: Vec<Operand>, env_shape: u32, kind: ClosureKind, function_kind: crate::ty::FunctionKind },
     /// A cell for a captured, assigned variable.
     NewCell(Operand),
     /// Widening a number or a boolean into `T | null`. There is no spare bit
@@ -1469,6 +1473,7 @@ impl Term {
 /// is left is everything the allocator hands out.
 pub fn rc_managed(ty: &Ty) -> bool {
     match ty {
+        Ty::Indexed { object, .. } => rc_managed(object),
         // An addon's object is a `TsNapiObj`, which carries a count like
         // anything else the allocator hands out.
         Ty::Addon(_) => true,
@@ -1487,6 +1492,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Union(_)
         | Ty::Sum(_)
         | Ty::Unknown
+        | Ty::Any
         // The box is sixteen bytes of the allocator's, holding the value it
         // describes, so letting go of it is letting go of that too.
         | Ty::Described
@@ -1726,6 +1732,7 @@ impl std::fmt::Display for Const {
             Const::FnRef(n) => write!(f, "fn {n}"),
             Const::Global(n) => write!(f, "@{n}"),
             Const::ElemOps(t) => write!(f, "@eops({t})"),
+            Const::ValueOps(t) => write!(f, "@vops({t})"),
             Const::CloneOf(t) => write!(f, "@clone({t})"),
             Const::ShareOf(t) => write!(f, "@share({t})"),
             Const::AnyOps(t) => write!(f, "@anyops({t})"),
@@ -1765,6 +1772,8 @@ impl std::fmt::Display for RValue {
             RValue::SumNew { tag, value, .. } => write!(f, "sum {tag} <- {value}"),
             RValue::DescIs { value, ask, .. } => match ask {
                 DescAsk::Class(c) => write!(f, "{value} describes {c}"),
+                DescAsk::Exact(t) => write!(f, "{value} describes exactly {t}"),
+                DescAsk::ArrayBufferView => write!(f, "{value} describes an ArrayBuffer view"),
                 DescAsk::Builtin(t) => write!(f, "{value} describes a {t}"),
                 DescAsk::Word(w) => write!(f, "{value} describes a {w}"),
             },

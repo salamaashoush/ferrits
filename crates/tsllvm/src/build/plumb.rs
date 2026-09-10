@@ -33,12 +33,18 @@ impl<'a> Builder<'a> {
             unwind_entry: Vec::new(),
             ins_max_array: 100,
             fn_thunks: std::collections::BTreeSet::new(),
+            property_getters: HashMap::default(),
+            described_inspectors: HashMap::default(),
+            boxed_iterators: HashMap::default(),
+            collection_queries: HashMap::default(),
+            prototype_setter: None,
             constructor_thunks: std::collections::BTreeSet::new(),
             class_envs: HashMap::default(),
             discard: false,
             bound_envs: HashMap::default(),
             bound_thunks: std::collections::BTreeSet::new(),
             fn_adapters: HashMap::default(),
+            dynamic_calls: HashMap::default(),
             arguments_local: None,
             witnesses: std::collections::BTreeMap::new(),
             erased_views: std::collections::BTreeSet::new(),
@@ -189,11 +195,10 @@ impl<'a> Builder<'a> {
     /// Resolve a known field and evaluate its index exactly once. A literal
     /// type fixes the offset, but calls that produce that key still run.
     pub(in crate::build) fn evaluated_index_key(&mut self, index: &'a Expression<'a>) -> R<Option<String>> {
-        let id = index.node_id();
-        let key = self.a.scoped_index_key.get(&(self.scope, id))
-            .filter(|_| self.scope != 0)
-            .or_else(|| self.a.index_key.get(&id))
-            .cloned();
+        let key = match self.a.index_plan(self.scope, index.node_id()) {
+            Some(crate::infer::IndexKey::Named(key)) => Some(key.clone()),
+            _ => None,
+        };
         if key.is_some() {
             let (rv, ty, repr) = self.expr(index)?;
             self.materialise(rv, ty, repr);
@@ -637,9 +642,10 @@ impl<'a> Builder<'a> {
         }
         let b = self.body.new_block();
         if self.body.coroutine.is_some() {
-            self.used_rt.insert("ts_task_reject_current");
+            let reject = crate::coro::rejection_helper(&self.body);
+            self.used_rt.insert(reject);
             let rv = RValue::Call {
-                func: Callee::Runtime("ts_task_reject_current"),
+                func: Callee::Runtime(reject),
                 args: Vec::new(),
             };
             let blk = &mut self.body.blocks[b as usize];

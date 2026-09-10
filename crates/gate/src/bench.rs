@@ -62,6 +62,8 @@ OPTIONS
     --against NAME      compare to a baseline (default: `last`, when there is one)
     --threshold PCT     flag a case whose instructions moved more than this (default 1)
     --fail              exit 1 when a case regressed past the threshold
+    --gate              require a fixed baseline, complete counters and matching results;
+                        also fail if native time relative to Bun regresses by over 10%
     --no-perf           milliseconds only
     --list              the suites and what each holds
     --json PATH         write the table as JSON as well
@@ -79,6 +81,7 @@ struct Opts {
     against: Option<String>,
     threshold: f64,
     fail: bool,
+    gate: bool,
     perf: bool,
     list: bool,
     json: Option<PathBuf>,
@@ -94,6 +97,7 @@ fn parse(args: &[String]) -> Opts {
         against: None,
         threshold: 1.0,
         fail: false,
+        gate: false,
         perf: true,
         list: false,
         json: None,
@@ -111,6 +115,7 @@ fn parse(args: &[String]) -> Opts {
             "--against" => o.against = Some(value(&mut it, a)),
             "--threshold" => o.threshold = value(&mut it, a).parse().unwrap_or_else(|_| crate::fatal("--threshold needs a number")),
             "--fail" => o.fail = true,
+            "--gate" => { o.gate = true; o.fail = true; }
             "--no-perf" => o.perf = false,
             "--list" => o.list = true,
             "--json" => o.json = Some(PathBuf::from(value(&mut it, a))),
@@ -118,6 +123,13 @@ fn parse(args: &[String]) -> Opts {
             s if s.starts_with('-') => crate::fatal(&format!("unknown option {s}; `gate bench --help`")),
             s => o.wanted.push(s.to_string()),
         }
+    }
+    if o.runs == 0 || !o.threshold.is_finite() || o.threshold < 0.0 {
+        crate::fatal("rounds must be positive and the regression threshold must be finite and nonnegative");
+    }
+    if o.gate && (o.against.is_none() || !o.perf || o.runs < 3 || o.save.is_some()
+        || ["tsllvm", "node", "bun"].iter().any(|name| !o.engines.iter().any(|e| e == name))) {
+        crate::fatal("--gate requires --against, perf, at least three rounds, tsllvm/node/bun, and no --save");
     }
     o
 }
@@ -177,6 +189,7 @@ struct Sample {
     instructions: Vec<u64>,
     cycles: Vec<u64>,
     check: Option<String>,
+    input: u64,
 }
 
 impl Sample {
@@ -234,18 +247,39 @@ fn parse_output(out: &Output, cases: &[String]) -> (Vec<(String, f64)>, Option<S
     (times, last)
 }
 
+fn benchmark_cpu() -> Option<&'static (PathBuf, String)> {
+    static CPU: std::sync::OnceLock<Option<(PathBuf, String)>> = std::sync::OnceLock::new();
+    CPU.get_or_init(|| {
+        let taskset = crate::ctx::which("taskset")?;
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let allowed = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+        let mut cpus = Vec::new();
+        'ranges: for range in allowed.trim().split(',') {
+            let (first, last) = range.split_once('-').unwrap_or((range, range));
+            for cpu in first.parse::<usize>().ok()?..=last.parse::<usize>().ok()? {
+                cpus.push(cpu.to_string());
+                if cpus.len() == 2 { break 'ranges; }
+            }
+        }
+        (cpus.len() == 2).then(|| (taskset, cpus.join(",")))
+    }).as_ref()
+}
+
 /// Runs an engine once, under `perf stat` where asked, and reads its
 /// numbers off. perf's own lines are on stderr, which is kept apart.
 fn run_once(ctx: &Ctx, engine: &Engine, stdin: Option<&[u8]>, perf: bool) -> (Output, Option<(u64, u64)>) {
-    let mut cmd;
     let counting = perf && engine.counted && ctx.perf.is_some();
+    let Some((program, rest)) = engine.argv.split_first() else { return (Output::default(), None) };
+    let program = if counting { ctx.perf.as_deref().unwrap_or(Path::new("perf")) } else { Path::new(program) };
+    let mut cmd = if let Some((taskset, cpu)) = benchmark_cpu() {
+        let mut cmd = command(taskset);
+        cmd.args(["-c", cpu]).arg(program);
+        cmd
+    } else { command(program) };
     if counting {
-        cmd = command(ctx.perf.as_deref().unwrap_or(Path::new("perf")));
         cmd.args(["stat", "-x;", "-e", "instructions:u", "-e", "cycles:u", "--"]);
         cmd.args(&engine.argv);
     } else {
-        let Some((p, rest)) = engine.argv.split_first() else { return (Output::default(), None) };
-        cmd = command(p);
         cmd.args(rest);
     }
     cmd.current_dir(&ctx.root);
@@ -406,8 +440,16 @@ fn measure_suite(ctx: &Ctx, suite: &Suite, o: &Opts, filter: &[String], table: &
                     continue;
                 }
                 let (times, last) = parse_output(&out, &suite.cases);
+                if times.is_empty() || last.is_none() || times.iter().any(|(_, ms)| !ms.is_finite() || *ms < 0.0) {
+                    problems.push(format!("{case_name}: {} did not report valid timings and a checksum", e.name));
+                    continue;
+                }
                 for (name, ms) in times {
                     let s = samples.entry(name).or_default().entry(e.name.clone()).or_default();
+                    if s.check.is_some() && s.check != last {
+                        problems.push(format!("{case_name}: {} changed its checksum between rounds", e.name));
+                    }
+                    s.input = crate::cache::hash_bytes(format!("{:016x}:{flags:?}:{args:?}", p.closure).as_bytes());
                     s.ms.push(ms);
                     // Instructions are the process's, so a program that
                     // times several things gets them on a row of its own.
@@ -470,6 +512,10 @@ fn to_json(ctx: &Ctx, table: &Table) -> serde_json::Value {
                     "min_ms": s.min_ms(),
                     "instructions": s.min_instructions(),
                     "cycles": s.cycles.iter().copied().min(),
+                    "samples": s.ms.len(),
+                    "counted_samples": s.instructions.len(),
+                    "input": format!("{:016x}", s.input),
+                    "checksum": s.check,
                 }),
             );
         }
@@ -478,6 +524,9 @@ fn to_json(ctx: &Ctx, table: &Table) -> serde_json::Value {
     let load = std::fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()));
     serde_json::json!({
         "commit": git_head(ctx),
+        "architecture": std::env::consts::ARCH,
+        "affinity": benchmark_cpu().map(|_| "two_cpus"),
+        "cpu": benchmark_cpu().map(|(_, cpu)| cpu),
         "load": load,
         "compiler": format!("{:016x}", ctx.compiler_id),
         "node": ctx.node.tool.version,
@@ -497,8 +546,84 @@ fn save_baseline(ctx: &Ctx, name: &str, doc: &serde_json::Value) {
 }
 
 fn load_baseline(ctx: &Ctx, name: &str) -> Option<serde_json::Value> {
-    let path = baseline_dir(ctx).join(format!("{name}.json"));
+    let path = if name.ends_with(".json") { ctx.root.join(name) }
+        else { baseline_dir(ctx).join(format!("{name}.json")) };
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+fn performance_failures(
+    current: &serde_json::Value,
+    baseline: &serde_json::Value,
+    rounds: usize,
+    threshold: f64,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if current["affinity"] != "two_cpus" || current["affinity"] != baseline["affinity"] {
+        failures.push("performance measurements require the same CPU affinity policy as the baseline".into());
+    }
+    if current["architecture"].as_str().is_none()
+        || current["architecture"] != baseline["architecture"]
+    {
+        failures.push("performance baseline architecture does not match".into());
+    }
+    let (Some(cases), Some(before)) = (current["cases"].as_object(), baseline["cases"].as_object()) else {
+        failures.push("performance cases are missing".into());
+        return failures;
+    };
+    if cases.is_empty() { failures.push("no performance cases were measured".into()); }
+    for name in before.keys() {
+        if !cases.contains_key(name) { failures.push(format!("{name}: baseline case was not measured")); }
+    }
+    for (name, engines) in cases {
+        let Some(previous) = before.get(name) else {
+            failures.push(format!("{name}: no reviewed baseline"));
+            continue;
+        };
+        let mine = &engines["tsllvm"];
+        let old = &previous["tsllvm"];
+        if mine["input"].as_str().is_none() || mine["input"] != old["input"] {
+            failures.push(format!("{name}: benchmark source, dependencies or build arguments changed"));
+        }
+        for engine in ["tsllvm", "node", "bun"] {
+            let sample = &engines[engine];
+            if sample["samples"].as_u64() != Some(rounds as u64)
+                || sample["ms"].as_f64().is_none_or(|v| !v.is_finite() || v <= 0.0)
+            {
+                failures.push(format!("{name}: incomplete {engine} timing samples"));
+            }
+            if sample["checksum"].as_str().is_none()
+                || sample["checksum"] != engines["node"]["checksum"]
+                || sample["checksum"] != old["checksum"]
+            {
+                failures.push(format!("{name}: {engine} checksum disagrees"));
+            }
+        }
+        let instructions = mine["instructions"].as_u64().filter(|n| *n > 0);
+        let old_instructions = old["instructions"].as_u64().filter(|n| *n > 0);
+        if mine["counted_samples"].as_u64() != Some(rounds as u64) {
+            failures.push(format!("{name}: incomplete native performance counters"));
+        }
+        match (instructions, old_instructions) {
+            (Some(now), Some(was)) if now as f64 > was as f64 * (1.0 + threshold / 100.0) => {
+                failures.push(format!("{name}: native instructions {} (limit +{threshold}%)", delta(now as f64, was as f64)));
+            }
+            (Some(_), Some(_)) => {}
+            _ => failures.push(format!("{name}: native instruction baseline or measurement is missing")),
+        }
+        let ratio = |value: &serde_json::Value| -> Option<f64> {
+            let native = value["tsllvm"]["ms"].as_f64()?;
+            let bun = value["bun"]["ms"].as_f64()?;
+            (native.is_finite() && bun.is_finite() && native > 0.0 && bun > 0.0).then_some(native / bun)
+        };
+        match (ratio(engines), ratio(previous)) {
+            (Some(now), Some(was)) if now > was * 1.10 => {
+                failures.push(format!("{name}: native time relative to Bun {} (limit +10%)", delta(now, was)));
+            }
+            (Some(_), Some(_)) => {}
+            _ => failures.push(format!("{name}: native/Bun timing baseline or measurement is missing")),
+        }
+    }
+    failures
 }
 
 fn fmt_ms(v: Option<f64>) -> String {
@@ -526,8 +651,28 @@ fn delta(now: f64, before: f64) -> String {
     format!("{pct:+.1}%")
 }
 
+pub fn checks(_ctx: &Ctx) -> Vec<crate::sched::Check> {
+    vec![crate::sched::Check::new("performance", "core", |ctx| {
+        let baseline = format!("benchmarks/core/baseline.{}.json", std::env::consts::ARCH);
+        let args = ["core".to_string(), "--gate".into(), "--against".into(), baseline];
+        if main(ctx, &args) {
+            crate::sched::Outcome::Pass("core instruction counts and native/Bun timing ratios stayed within their limits".into())
+        } else {
+            crate::sched::Outcome::Fail("core performance gate failed; see the benchmark report".into())
+        }
+    }).exclusive()]
+}
+
 pub fn main(ctx: &Ctx, args: &[String]) -> bool {
     let o = parse(args);
+    if o.gate && (ctx.perf.is_none() || ctx.bun.is_none() || benchmark_cpu().is_none()) {
+        eprintln!("performance gate requires perf counters, Bun and taskset with two allowed CPUs; missing measurements cannot pass");
+        return false;
+    }
+    if o.gate && o.against.as_deref().and_then(|name| load_baseline(ctx, name)).is_none() {
+        eprintln!("performance gate baseline is missing or invalid; create and review an explicit baseline first");
+        return false;
+    }
     let suites = load_suites(ctx);
     if o.list {
         for s in &suites {
@@ -586,11 +731,19 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
         for p in &problems {
             eprintln!("{p}");
         }
-        return ok && problems.is_empty();
+        return !o.gate && ok && problems.is_empty();
     }
 
     let against_name = o.against.clone().or_else(|| load_baseline(ctx, "last").map(|_| "last".to_string()));
     let against = against_name.as_deref().and_then(|n| load_baseline(ctx, n));
+    let doc = to_json(ctx, &table);
+    if o.gate {
+        if let Some(baseline) = &against {
+            problems.extend(performance_failures(&doc, baseline, o.runs, o.threshold));
+        } else {
+            problems.push("the performance baseline disappeared during measurement".into());
+        }
+    }
     let mut regressed = 0;
     let mut improved = 0;
 
@@ -613,6 +766,8 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
     for e in &engines {
         let _ = write!(out, " {:>10}", e);
     }
+    let compare_bun = engines.iter().any(|e| e == "bun") && engines.iter().any(|e| e == "tsllvm");
+    if compare_bun { let _ = write!(out, " {:>8}", "bun/ts"); }
     let _ = write!(out, " {:>6}", "noise");
     let has_perf = table.values().any(|by| by.values().any(|s| !s.instructions.is_empty()));
     if has_perf {
@@ -637,9 +792,16 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
     for (case, by) in &table {
         let _ = write!(out, "{case:<28}");
         for e in &engines {
-            let _ = write!(out, " {:>10}", fmt_ms(by.get(e).and_then(Sample::min_ms)));
+            let _ = write!(out, " {:>10}", fmt_ms(by.get(e).and_then(Sample::median_ms)));
         }
         let mine = by.get("tsllvm");
+        if compare_bun {
+            let ratio = match (mine.and_then(Sample::median_ms), by.get("bun").and_then(Sample::median_ms)) {
+                (Some(native), Some(bun)) if native > 0.0 => format!("{:.2}x", bun / native),
+                _ => "-".into(),
+            };
+            let _ = write!(out, " {ratio:>8}");
+        }
         let _ = write!(out, " {:>6}", mine.map_or("-".to_string(), Sample::noise));
         if has_perf {
             let _ = write!(out, " {:>9}", fmt_instr(mine.and_then(Sample::min_instructions)));
@@ -663,7 +825,7 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
         if let Some(b) = &against {
             let before = b.get("cases").and_then(|c| c.get(case)).and_then(|c| c.get("tsllvm"));
             let bi = before.and_then(|t| t.get("instructions")).and_then(|v| v.as_u64());
-            let bms = before.and_then(|t| t.get("min_ms")).and_then(|v| v.as_f64());
+            let bms = before.and_then(|t| t.get("ms")).and_then(|v| v.as_f64());
             let di = match (mine.and_then(Sample::min_instructions), bi) {
                 (Some(n), Some(p)) if p > 0 => {
                     let pct = (n as f64 - p as f64) / p as f64 * 100.0;
@@ -676,7 +838,7 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
                 }
                 _ => "-".into(),
             };
-            let dm = match (mine.and_then(Sample::min_ms), bms) {
+            let dm = match (mine.and_then(Sample::median_ms), bms) {
                 (Some(n), Some(p)) => delta(n, p),
                 _ => "-".into(),
             };
@@ -687,7 +849,7 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "milliseconds are the inner loop's own, the least of {} rounds interleaved across engines; instr is the fewest instructions retired in user mode",
+        "milliseconds are the inner loop's own, the median of {} rounds interleaved across engines; instr is the fewest instructions retired in user mode",
         o.runs
     );
     if let Some(w) = &with_engine {
@@ -711,8 +873,7 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
     }
     drop(out);
 
-    let doc = to_json(ctx, &table);
-    save_baseline(ctx, "last", &doc);
+    if !o.gate { save_baseline(ctx, "last", &doc); }
     if let Some(name) = &o.save {
         save_baseline(ctx, name, &doc);
         eprintln!("saved as baseline `{name}` under {}", baseline_dir(ctx).display());
@@ -721,4 +882,59 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
         let _ = std::fs::write(p, serde_json::to_string_pretty(&doc).unwrap_or_default());
     }
     ok && problems.is_empty() && !(o.fail && regressed > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::performance_failures;
+    use serde_json::{Value, json};
+
+    fn measured() -> Value {
+        let sample = json!({"ms": 12.0, "instructions": 1000000,
+            "samples": 5, "counted_samples": 5, "input": "fixture",
+            "checksum": "checksum:42"});
+        json!({"architecture": "x86_64", "affinity": "two_cpus", "cases": {"core/map": {
+            "tsllvm": sample, "node": sample, "bun": sample
+        }}})
+    }
+
+    #[test]
+    fn performance_gate_accepts_unchanged_measurements() {
+        let baseline = measured();
+        assert!(performance_failures(&baseline, &baseline, 5, 1.0).is_empty());
+    }
+
+    #[test]
+    fn performance_gate_rejects_instruction_and_relative_time_regressions() {
+        let baseline = measured();
+        let mut current = baseline.clone();
+        current["cases"]["core/map"]["tsllvm"]["instructions"] = json!(1020000);
+        assert!(performance_failures(&current, &baseline, 5, 1.0).iter().any(|s| s.contains("native instructions")));
+        current = baseline.clone();
+        current["cases"]["core/map"]["tsllvm"]["ms"] = json!(15.0);
+        assert!(performance_failures(&current, &baseline, 5, 1.0).iter().any(|s| s.contains("relative to Bun")));
+    }
+
+    #[test]
+    fn performance_gate_rejects_missing_data_and_changed_results() {
+        let baseline = measured();
+        for field in ["samples", "counted_samples", "instructions", "input", "checksum", "ms"] {
+            let mut current = baseline.clone();
+            current["cases"]["core/map"]["tsllvm"].as_object_mut().unwrap().remove(field);
+            assert!(!performance_failures(&current, &baseline, 5, 1.0).is_empty(), "missing {field}");
+        }
+        let mut current = baseline.clone();
+        current["cases"]["core/map"]["bun"]["checksum"] = json!("checksum:41");
+        assert!(!performance_failures(&current, &baseline, 5, 1.0).is_empty());
+        current = baseline.clone();
+        current["cases"] = json!({});
+        assert!(!performance_failures(&current, &baseline, 5, 1.0).is_empty());
+        assert!(!performance_failures(&baseline, &current, 5, 1.0).is_empty());
+        current = baseline.clone();
+        current["architecture"] = json!("aarch64");
+        assert!(!performance_failures(&current, &baseline, 5, 1.0).is_empty());
+        current = baseline.clone();
+        current["affinity"] = Value::Null;
+        assert!(!performance_failures(&current, &baseline, 5, 1.0).is_empty());
+    }
 }

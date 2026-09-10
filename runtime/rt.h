@@ -534,6 +534,7 @@ enum {
   TSI_ANY_BOOL,
   TSI_ANY_ARR,
   TSI_ANY_REC,
+  TSI_ANY_OPT_NUM,
 };
 
 typedef struct TsElemOps {
@@ -805,8 +806,10 @@ typedef struct {
   // Non-owning canonical identity for calling-convention adapters. The
   // environment retains the original closure. NULL means this closure itself.
   void *identity;
-  // Lazily allocated own properties, shared through canonical identity.
+  // Lazy property and prototype storage, shared through canonical identity.
   void *properties;
+  // -1 has no default prototype; -2 is a generator without an own constructor.
+  int64_t prototype_desc;
 } TsClosureRef;
 
 void *ts_closure_identity(void *p);

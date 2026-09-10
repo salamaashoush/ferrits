@@ -12,8 +12,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 
 uint32_t tsi_hash_bytes_for_test(const char *p, int64_t n);
+uint32_t tsi_hash_number(double value);
 
 static int fails;
 
@@ -38,6 +40,22 @@ int main(void) {
   want("alpha", 0xeb53db05u);
   want("configPath", 0x5ea64429u);
   want("the quick brown fox jumps over the lazy dog", 0x71faf079u);
+  unsigned char buckets[2048] = {0};
+  int occupied = 0;
+  for (int i = 0; i < 1024; i++) {
+    uint32_t bucket = tsi_hash_number((double)i) & 2047;
+    if (!buckets[bucket]) occupied++;
+    buckets[bucket] = 1;
+  }
+  if (occupied < 700) {
+    printf("numeric hash: 1024 keys occupy only %d of 2048 buckets\n", occupied);
+    fails++;
+  }
+  if (tsi_hash_number(0.0) != tsi_hash_number(-0.0)) fails++;
+  uint64_t nan_bits = UINT64_C(0x7ff8000000000042);
+  double other_nan;
+  memcpy(&other_nan, &nan_bits, sizeof other_nan);
+  if (tsi_hash_number((double)NAN) != tsi_hash_number(other_nan)) fails++;
   if (fails) {
     printf("hash: %d vector(s) disagree\n", fails);
     return 1;

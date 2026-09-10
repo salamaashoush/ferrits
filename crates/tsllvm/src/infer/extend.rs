@@ -992,23 +992,7 @@ impl<'a> Infer<'a> {
         let save = self.file;
         self.file = decl_file;
         self.type_params.push(binds);
-        let mut ptypes = params.map(|p| self.param_types(p)).unwrap_or_default();
-        // `tag(prefix?: string)` declared, `function (prefix = "#")` written:
-        // the declaration says the caller may leave it out and the default
-        // says the body always has one, so inside the body it is a `string`.
-        // That is what an overload signature and its implementation already
-        // do, the implementation's own parameter list being what `collect_fns`
-        // reads there; here the two lists are in different files and this is
-        // the join. What the caller may pass is unchanged, and `min_args`
-        // still comes from the declaration.
-        for (i, p) in body.func.params.items.iter().enumerate() {
-            if p.initializer.is_some()
-                && let Some(t) = ptypes.get_mut(i)
-            {
-                *t = t.inner().clone();
-            }
-        }
-        let ptypes = ptypes;
+        let ptypes = params.map(|p| self.param_types(p)).unwrap_or_default();
         let rty = match ret {
             Some(a) => self.resolve(&a.type_annotation),
             None => Ty::Void,
@@ -1047,6 +1031,8 @@ impl<'a> Infer<'a> {
         self.a.fns.insert(
             fkey.clone(),
             FnSig {
+                function_kind: if is_generator { crate::ty::FunctionKind::Generator } else { crate::ty::FunctionKind::NonConstructor },
+                reads_arguments: false,
                 min_args: params.map(super::decl::required_args).unwrap_or(0),
                 rest: params.is_some_and(|p| p.rest.is_some()),
                 is_async,
@@ -1209,6 +1195,8 @@ impl<'a> Infer<'a> {
         self.a.fns.insert(
             fkey.clone(),
             FnSig {
+                function_kind: if is_generator { crate::ty::FunctionKind::Generator } else { crate::ty::FunctionKind::NonConstructor },
+                reads_arguments: false,
                 min_args: count,
                 rest: false,
                 is_async,

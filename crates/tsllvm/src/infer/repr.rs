@@ -4,6 +4,10 @@
 use super::*;
 
 impl<'a> Infer<'a> {
+    fn repr_receiver(&self, node: NodeId) -> Option<Ty> {
+        self.ty_at_opt(node).map(|ty| ty.inner().clone())
+    }
+
     /// How an element of `T[]` is held under the current assumptions.
     fn elem_r(&self, elem: &Ty) -> Repr {
         if self.force_f64 { Repr::F64 } else { self.a.elem_repr(elem) }
@@ -1231,7 +1235,7 @@ impl<'a> Infer<'a> {
                 sig.map(|s| s.ret_repr).unwrap_or(Repr::F64)
             }
             Expression::PrivateFieldExpression(p) => {
-                let obj_ty = self.ty_at_opt(p.object.node_id());
+                let obj_ty = self.repr_receiver(p.object.node_id());
                 self.rp_expr(&p.object);
                 let name = format!("#{}", p.field.name);
                 match obj_ty {
@@ -1385,7 +1389,7 @@ impl<'a> Infer<'a> {
                 {
                     return Repr::F64;
                 }
-                let obj_ty = self.ty_at_opt(m.object.node_id());
+                let obj_ty = self.repr_receiver(m.object.node_id());
                 self.rp_expr(&m.object);
                 // Only where the type has a length of its own. A class may
                 // declare a `length` getter and it is an ordinary member:
@@ -1423,6 +1427,16 @@ impl<'a> Infer<'a> {
                 self.rp_expr(&m.object);
                 self.rp_expr(&m.expression);
                 let t = self.ty_at_opt(e.node_id()).unwrap_or(Ty::Num);
+                if t == Ty::Num {
+                    let receiver = self.repr_receiver(m.object.node_id());
+                    match self.a.index_plan(self.scope, m.expression.node_id()) {
+                        Some(IndexKey::Named(name)) => return self.member_repr(receiver.as_ref(), name),
+                        Some(IndexKey::Set(names)) => return names.iter().fold(Repr::Int, |repr, name| {
+                            repr.join(self.member_repr(receiver.as_ref(), name))
+                        }),
+                        None => {}
+                    }
+                }
                 // A typed array's element comes back in the representation its
                 // width reads back as, not the one the whole program settled
                 // on for a `number` element: there is no `i64` holding what a
@@ -1579,6 +1593,17 @@ impl<'a> Infer<'a> {
     /// walking leaves the arguments with no recorded representation, and an
     /// absent entry reads back as `Int`: `isNaN(Number("zz"))` then held the
     /// NaN as an integer, which is 0, and answered false.
+    fn rp_parameter_argument(&mut self, e: &'a Expression<'a>, index: usize, params: &[Ty], rest: bool) -> Repr {
+        let repr = self.rp_expr(e);
+        if rest && index >= params.len() - 1 && repr == Repr::F64
+            && matches!(params.last(), Some(Ty::Array(elem)) if elem.is_num())
+            && self.ty_at_opt(e.node_id()).is_some_and(|ty| ty.is_num())
+        {
+            self.demote_elem();
+        }
+        repr
+    }
+
     fn rp_args(&mut self, c: &'a CallExpression<'a>) -> Repr {
         // An immediately-invoked function is a body nothing else reaches:
         // nothing names it, so it is not walked as a declaration, and it is
@@ -1593,15 +1618,34 @@ impl<'a> Infer<'a> {
         ) {
             self.rp_expr(callee);
         }
-        for arg in &c.arguments {
+        let signature = self.ty_at_opt(c.callee.node_id()).and_then(|ty| match ty.inner() {
+            Ty::Fn(sig) => Some((sig.params.clone(), sig.rest)),
+            _ => None,
+        });
+        let dynamic = self.ty_at_opt(c.callee.node_id()).is_some_and(|ty| {
+            ty == Ty::Any || matches!(ty.inner(), Ty::Fn(sig) if sig.any)
+        });
+        for (index, arg) in c.arguments.iter().enumerate() {
             if let Some(e) = arg.as_expression() {
-                self.rp_expr(e);
+                let repr = if let Some((params, rest)) = &signature {
+                    self.rp_parameter_argument(e, index, params, *rest)
+                } else { self.rp_expr(e) };
+                if dynamic
+                    && self.ty_at_opt(e.node_id()).is_some_and(|ty| {
+                        matches!(ty.inner(), Ty::Any | Ty::Unknown) || (ty.is_num() && repr == Repr::F64)
+                    })
+                {
+                    self.demote_elem();
+                }
             }
         }
         Repr::F64
     }
 
     fn rp_call(&mut self, c: &'a CallExpression<'a>) -> Repr {
+        if self.ty_at_opt(c.callee.node_id()).is_some_and(|ty| ty == Ty::Any) {
+            return self.rp_args(c);
+        }
         // A C function held in a local, which is what `const addi =
         // functions.addi` makes and what a loop calling one wants: the address
         // is then a register rather than a field the call has to be reloaded
@@ -1632,7 +1676,7 @@ impl<'a> Infer<'a> {
                 if let Some(sig) = sig {
                     for (i, arg) in c.arguments.iter().enumerate() {
                         let Some(e) = arg.as_expression() else { continue };
-                        let r = self.rp_expr(e);
+                        let r = self.rp_parameter_argument(e, i, &sig.params, sig.rest);
                         if r == Repr::F64
                             && i < sig.param_repr.len()
                             && sig.param_repr[i] != Repr::F64
@@ -1817,7 +1861,7 @@ impl<'a> Infer<'a> {
                 };
                 return self.rp_named_call(&key, c);
             }
-            let obj_ty = self.ty_at_opt(m.object.node_id());
+            let obj_ty = self.repr_receiver(m.object.node_id());
             self.rp_expr(&m.object);
             // A member the program added, which is a top-level function under
             // a key `ext_instances` holds, so it goes through the same
@@ -1961,7 +2005,7 @@ impl<'a> Infer<'a> {
             let Some(sig) = sig else { return self.rp_args(c) };
             for (i, arg) in c.arguments.iter().enumerate() {
                 let Some(e) = arg.as_expression() else { continue };
-                let r = self.rp_expr(e);
+                let r = self.rp_parameter_argument(e, i, &sig.params, sig.rest);
                 if r == Repr::F64 && i < sig.param_repr.len() && sig.param_repr[i] != Repr::F64
                     && let Some(s) =
                         self.a.classes.get_mut(&cname).and_then(|ci| ci.methods.get_mut(&prop))
@@ -1997,7 +2041,7 @@ impl<'a> Infer<'a> {
                     self.rp_expr(&m.object);
                     for (i, arg) in c.arguments.iter().enumerate() {
                         let Some(e) = arg.as_expression() else { continue };
-                        let r = self.rp_expr(e);
+                        let r = self.rp_parameter_argument(e, i, &sig.params, sig.rest);
                         if r == Repr::F64
                             && i < sig.param_repr.len()
                             && sig.param_repr[i] != Repr::F64
@@ -2033,12 +2077,10 @@ impl<'a> Infer<'a> {
     /// fixpoint across a call.
     fn rp_named_call(&mut self, name: &str, c: &'a CallExpression<'a>) -> Repr {
         let sig = self.a.fns[name].clone();
-        // Everything past the fixed parameters goes into the rest array, whose
-        // elements are held as doubles whatever the arguments were.
         let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
         for (i, arg) in c.arguments.iter().enumerate() {
             let Some(e) = arg.as_expression() else { continue };
-            let r = self.rp_expr(e);
+            let r = self.rp_parameter_argument(e, i, &sig.params, sig.rest);
             // A wasm export's parameters are the module's own types and the
             // wrapper is already written for them, so a double argument is
             // converted at the call site rather than moving the signature.
@@ -2060,7 +2102,7 @@ impl<'a> Infer<'a> {
                 None => Repr::F64,
             },
             AssignmentTarget::PrivateFieldExpression(p) => {
-                let obj_ty = self.ty_at_opt(p.object.node_id());
+                let obj_ty = self.repr_receiver(p.object.node_id());
                 let name = format!("#{}", p.field.name);
                 match obj_ty {
                     Some(Ty::Class(c)) => self
@@ -2081,7 +2123,7 @@ impl<'a> Infer<'a> {
                         .map(|(_, f)| f.repr)
                         .unwrap_or(Repr::F64);
                 }
-                let obj_ty = self.ty_at_opt(m.object.node_id());
+                let obj_ty = self.repr_receiver(m.object.node_id());
                 match obj_ty {
                     Some(Ty::Class(c)) => self
                         .a
@@ -2107,7 +2149,7 @@ impl<'a> Infer<'a> {
                 None => Repr::F64,
             },
             SimpleAssignmentTarget::StaticMemberExpression(m) => {
-                let obj_ty = self.ty_at_opt(m.object.node_id());
+                let obj_ty = self.repr_receiver(m.object.node_id());
                 match obj_ty {
                     Some(Ty::Class(c)) => self
                         .a
@@ -2139,7 +2181,7 @@ impl<'a> Infer<'a> {
                 }
             }
             AssignmentTarget::PrivateFieldExpression(p) => {
-                let obj_ty = self.ty_at_opt(p.object.node_id());
+                let obj_ty = self.repr_receiver(p.object.node_id());
                 if let Some(Ty::Class(c)) = obj_ty {
                     let name = format!("#{}", p.field.name);
                     self.demote_field(&c, &name, Repr::F64);
@@ -2158,7 +2200,7 @@ impl<'a> Infer<'a> {
                     }
                     return;
                 }
-                let obj_ty = self.ty_at_opt(m.object.node_id());
+                let obj_ty = self.repr_receiver(m.object.node_id());
                 match obj_ty {
                     Some(Ty::Class(c)) => {
                         let f = m.property.name.as_str().to_string();
@@ -2172,7 +2214,7 @@ impl<'a> Infer<'a> {
                 }
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
-                let obj_ty = self.ty_at_opt(m.object.node_id());
+                let obj_ty = self.repr_receiver(m.object.node_id());
                 if let Some(Ty::Array(el)) = obj_ty.as_ref().map(|t| t.inner())
                     && el.is_num()
                 {

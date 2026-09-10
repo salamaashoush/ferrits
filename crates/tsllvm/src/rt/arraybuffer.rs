@@ -34,7 +34,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_bytes_byte_length", "i64", &["ptr"], Flag::NOUNWIND),
     rt("ts_bytes_per_element", "i64", &["ptr"], Flag::NOUNWIND),
     rt("ts_bytes_subarray", "ptr", &["ptr", "double", "double"], Flag::NOUNWIND),
-    rt("ts_buffer_is_view", "i32", &["ptr"], Flag::NOUNWIND),
     // An offset outside the view is a `RangeError` here where an indexed read
     // of a typed array answers `undefined`, so both of these throw.
     rt("ts_view_get", "double", &["ptr", "double", "i64", "i32"], Flag::NONE),

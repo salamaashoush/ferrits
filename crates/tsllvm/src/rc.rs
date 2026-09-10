@@ -869,7 +869,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_env_borrows(body);
     mark_frozen_element_borrows(body, slots);
     mark_element_borrows(body);
-    mark_retag_borrows(body);
+    mark_sum_borrows(body);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     // A body that owns nothing counted usually has nothing to do, and skipping
     // it is most of what makes this pass cheap. It is not enough on its own: a
@@ -1063,7 +1063,9 @@ fn split_shared_pads(body: &mut Body) {
 /// arrives held by the caller for the whole call, and an assignment is what
 /// would end that. `borrows` then keeps it alive across every read of the
 /// re-tag, exactly as it does for a pointer into a container.
-fn mark_retag_borrows(body: &mut Body) {
+/// A payload read can borrow from the same root: the tagged box owns its
+/// payload, and neither extracting nor re-tagging it replaces that reference.
+fn mark_sum_borrows(body: &mut Body) {
     if body.params.is_empty() {
         return;
     }
@@ -1099,7 +1101,8 @@ fn mark_retag_borrows(body: &mut Body) {
             let from = match rv {
                 // The initialiser, which holds nothing and so ends no borrow.
                 RValue::Use(Operand::Const(Const::Undef)) => continue,
-                RValue::SumRetag { value: o, .. } | RValue::Use(o) => o.local(),
+                RValue::SumRetag { value: o, .. } | RValue::SumGet { value: o, .. }
+                    | RValue::Use(o) => o.local(),
                 _ => None,
             };
             let next = match from {
@@ -1117,6 +1120,7 @@ fn mark_retag_borrows(body: &mut Body) {
 
     // A chain of them is one borrow of the root: the builder puts the re-tag in
     // a temporary and the narrowed name reads that.
+    let mut group = HashMap::default();
     for l in 0..body.locals.len() as LocalId {
         if !counted(body, l) || body.locals[l as usize].boxed {
             continue;
@@ -1141,19 +1145,30 @@ fn mark_retag_borrows(body: &mut Body) {
             continue;
         }
         let Some(root) = root else { continue };
-        if !retags_somewhere(body, l, root) {
+        if !sum_view_somewhere(body, l, root) {
             continue;
         }
-        body.locals[l as usize].borrowed = true;
-        body.locals[l as usize].borrows = Some(root);
+        group.insert(l, root);
+    }
+    loop {
+        let borrowing = group.keys().copied().collect();
+        let kept = retained_locals(body, &borrowing);
+        let before = group.len();
+        group.retain(|local, _| !kept.contains(local));
+        if group.len() == before { break; }
+    }
+    for (local, root) in group {
+        body.locals[local as usize].borrowed = true;
+        body.locals[local as usize].borrows = Some(root);
     }
 }
 
-/// Whether the chain from this local to that root passes through a re-tag.
-fn retags_somewhere(body: &Body, from: LocalId, root: LocalId) -> bool {
+/// Whether the chain extracts or re-tags a payload held by the root.
+fn sum_view_somewhere(body: &Body, from: LocalId, root: LocalId) -> bool {
     for b in &body.blocks {
         for st in &b.stmts {
-            let StmtKind::Assign(Place::Local(t), RValue::SumRetag { value: o, .. }) = &st.kind
+            let StmtKind::Assign(Place::Local(t),
+                RValue::SumRetag { value: o, .. } | RValue::SumGet { value: o, .. }) = &st.kind
             else {
                 continue;
             };
@@ -3070,16 +3085,22 @@ fn mark_frozen_element_borrows(body: &mut Body, slots: &Slots) {
 /// The same shape as `mark_global_borrows` one rung over, and sound for the
 /// same reason: the container outlives every read. There a module binding holds
 /// its value for the whole run; here the closure holds the environment for the
-/// whole call, and `Body::env_borrowed` is the lowering's promise that nothing
-/// the body can reach names the closure. Only `lower::parallel` makes that
-/// promise, so only its kernels' callbacks are walked.
+/// whole call. Ordinary closure callers keep the closure alive across the
+/// call, including reentrant calls that replace its external references.
+/// Coroutine frames have a different lifetime; their lowering must make the
+/// explicit `Body::env_borrowed` promise before this pass can borrow them.
 ///
 /// Without it a `parFor` capturing an array ran `ts_array_dup` on one header
 /// from every slice at once, which is the non-atomic increment the whole
 /// counting design rests on not being shared. `--tsan` is what found it and is
 /// what holds this.
 fn mark_env_borrows(body: &mut Body) {
-    if !body.env_borrowed {
+    if !body.env_borrowed && (body.env_shape.is_none() || body.coroutine.is_some() || body.is_async) {
+        return;
+    }
+    if body.blocks.iter().any(|block| block.stmts.iter().any(|stmt| {
+        matches!(&stmt.kind, StmtKind::Assign(Place::Field { owner: FieldOwner::Env(_), .. }, _))
+    })) {
         return;
     }
     let n = body.locals.len();
@@ -3116,13 +3137,9 @@ fn mark_env_borrows(body: &mut Body) {
         }
     }
 
-    // A cell is in, where `mark_global_borrows` leaves it out, and the reason
-    // is the promise `env_borrowed` carries. A cell is the location the frame
-    // and the closure share, so borrowing one is only safe while nothing
-    // writes through it, and `lower::parallel::thread_safe` refuses a body
-    // that does: a slice writing a shared cell is the race this is all about,
-    // and it is a compile error naming the variable. What is left is the read,
-    // and the closure holds the cell for as long as the call runs.
+    // The environment owns the cell itself. Writing the value inside a cell
+    // does not replace that reference, so the cell can be borrowed even when
+    // another closure changes its contents during this call.
     //
     // Leaving it out was not an option. A captured *parameter* lives in a cell
     // whether the body writes it or not, so `parFor(0, n, (i) => { out[i] = f

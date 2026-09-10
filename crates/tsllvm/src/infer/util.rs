@@ -22,6 +22,7 @@ fn max_errors() -> usize {
 impl<'a> Infer<'a> {
     pub(super) fn err(&mut self, span: Span, msg: impl Into<String>) {
         if self.quiet {
+            self.quiet_errors += 1;
             return;
         }
         // A declaration file is read whole and reached in part. What one of its
@@ -292,6 +293,10 @@ impl<'a> Infer<'a> {
 
     /// Record which field a computed index reaches. See `Analysis::index_key`.
     pub(super) fn set_index_key(&mut self, node: NodeId, key: String) {
+        self.record_index_key(node, IndexKey::Named(key));
+    }
+
+    pub(super) fn record_index_key(&mut self, node: NodeId, key: IndexKey) {
         if self.scope == 0 {
             self.a.index_key.insert(node, key);
         } else {

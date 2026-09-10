@@ -27,7 +27,7 @@ use crate::ty::Ty;
 
 /// Properties outside a function's dynamic own-property store.
 pub(crate) fn function_property_needs_descriptor(name: &str) -> bool {
-    matches!(name, "name" | "length" | "prototype" | "caller" | "arguments"
+    matches!(name, "name" | "length" | "caller" | "arguments"
         | "constructor" | "__proto__" | "__defineGetter__" | "__defineSetter__"
         | "__lookupGetter__" | "__lookupSetter__")
         || find("Function.prototype", name).is_some()
@@ -240,6 +240,8 @@ pub trait Ret {
     fn written_opt(&self, n: usize, key: &str) -> Option<String>;
     /// The fields of a structural layout. `Object.entries` is why this exists.
     fn fields_of(&self, shape: u32) -> Vec<crate::infer::Field>;
+    fn uses_view(&self, _shape: u32) -> bool { false }
+    fn require_dynamic_prototypes(&self) {}
     /// Check a conversion required by the runtime representation, recording
     /// described values when the target is `unknown`.
     fn compatible(&self, got: &Ty, want: &Ty) -> bool { got.assignable_to(want) }
@@ -370,6 +372,7 @@ pub struct Member {
     /// What a callback argument is hinted with, where the declared parameters
     /// cannot say it. See [`ParamsFrom`]. Most members have nothing here.
     pub params_from: Option<ParamsFrom>,
+    pub tuple_args: &'static [usize],
     pub lower: Lower,
 }
 
@@ -771,7 +774,7 @@ macro_rules! members {
             $(
                 $(#[$meta:meta])*
                 $kind:ident $name:ident ( $($ptype:tt),* ) -> $ret:tt
-                    $(hint $hint:ident)? $(from $from:ident)? = $lower:expr ;
+                    $(tuples [$($tuple:literal),*])? $(hint $hint:ident)? $(from $from:ident)? = $lower:expr ;
             )*
         }
     )*) => {
@@ -789,6 +792,7 @@ macro_rules! members {
                     is_setter: is_setter(stringify!($kind)),
                     ret_from: members!(@from $($from)?),
                     params_from: members!(@hint $($hint)?),
+                    tuple_args: &[$($($tuple),*)?],
                     lower: $lower,
                 },
             )*)*
@@ -1141,7 +1145,7 @@ pub fn library_under(module: &str) -> Option<String> {
     libs::library_under(module)
 }
 
-fn all() -> impl Iterator<Item = &'static Member> {
+pub(crate) fn all() -> impl Iterator<Item = &'static Member> {
     TABLES.iter().flat_map(|t| t.iter())
 }
 
@@ -1565,6 +1569,9 @@ fn on_surface(recv: &Ty, name: &str, half: Half) -> Option<&'static Member> {
 }
 
 pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
+    if matches!(recv.inner(), Ty::Tuple(_)) && name == "join" {
+        return on_surface(&Ty::Array(Box::new(Ty::Unknown)), name, Half::Callable);
+    }
     on_surface(recv, name, Half::Callable)
 }
 

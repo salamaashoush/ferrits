@@ -6,6 +6,11 @@ use super::*;
 impl<'a> Builder<'a> {
     /// Lower an expression, returning its rvalue and the type it produced.
     pub(in crate::build) fn expr(&mut self, e: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
+        let (rv, ty, repr) = self.expr_inner(e)?;
+        Ok((rv, if ty == Ty::Any { Ty::Unknown } else { ty }, repr))
+    }
+
+    fn expr_inner(&mut self, e: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
         self.span = e.span();
         if let Some(class) = self.class_value(e) {
             return self.constructor_value(&class, e.span());
@@ -97,6 +102,12 @@ impl<'a> Builder<'a> {
             // asking would be a wrong load.
             Expression::TSAsExpression(t) => {
                 let want = self.node_ty_opt(e.node_id());
+                if let (Some(want), Expression::CallExpression(call)) = (&want, &t.expression)
+                    && !matches!(want, Ty::Void | Ty::Never | Ty::Any)
+                    && let Some(result) = self.direct_dynamic_call(call, want)?
+                {
+                    return Ok(result);
+                }
                 let (rv, got, r) = self.expr(&t.expression)?;
                 match want {
                     Some(w)
@@ -307,9 +318,7 @@ impl<'a> Builder<'a> {
                     }
                     None => Operand::Const(Const::Undef),
                 };
-                let next = self.fresh();
-                self.terminate(Term::Yield { value, ret: next });
-                self.start(next);
+                self.suspend_yield(value)?;
                 Ok((RValue::Use(Operand::Const(Const::Undef)), ty, Repr::F64))
             }
             Expression::AwaitExpression(aw) => {
@@ -321,6 +330,27 @@ impl<'a> Builder<'a> {
                 let repr = self.node_repr(node);
                 let (rv, pt, pr) = self.expr(&aw.argument)?;
                 let p = self.materialise(rv, pt.clone(), pr);
+                if matches!(pt.inner(), Ty::Unknown) {
+                    let promise = Ty::Promise(Box::new(Ty::Unknown));
+                    let output = self.temp(promise.clone(), Repr::F64);
+                    let (test, tt, tr) = self.instance_value_test(p.clone(), &pt, &promise)?;
+                    let cond = self.materialise(test, tt, tr);
+                    let yes = self.fresh();
+                    let no = self.fresh();
+                    let join = self.fresh();
+                    self.terminate(Term::If { cond, then: yes, else_: no });
+                    self.start(yes);
+                    let (rv, _, _) = self.checked_narrow(RValue::Use(p.clone()), pt.clone(), pr, &promise)?;
+                    self.emit(StmtKind::Assign(Place::Local(output), rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(no);
+                    let rv = self.resolved_promise(p, pt, pr, promise, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(output), rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    let (rv, got, r) = self.await_value(Operand::Copy(Place::Local(output)), Ty::Unknown, Repr::F64)?;
+                    return Ok(self.convert(rv, got, r, &ty, repr));
+                }
                 // `await undefined` is `undefined`. A promise that may not be
                 // there is the absence first: handing the null pointer to
                 // `ts_await` read a promise that was never allocated, which is
@@ -375,29 +405,9 @@ impl<'a> Builder<'a> {
                         self.resolved_promise(p, pt, pr, held.clone(), Repr::F64);
                     self.materialise(rv, held, Repr::F64)
                 };
-                // A terminator, because `coro.rs` splits the body here: the
-                // half after the `await` becomes a resume target. Awaiting a
-                // rejected promise throws, so it carries an unwind edge like
-                // any other call that can.
-                let dest = self.temp(Ty::Num, Repr::Int);
-                let next = self.fresh();
-                let unwind = self.unwind_target();
-                self.terminate(Term::Await {
-                    promise: p,
-                    dest: Some(Place::Local(dest)),
-                    ret: next,
-                    unwind,
-                });
-                self.start(next);
-                let bits = Operand::Copy(Place::Local(dest));
-                // `await Promise.reject(e)` has no value type: it throws.
-                // There is nothing to unpack and no slot to unpack it into.
-                if matches!(ty, Ty::Void | Ty::Never) {
-                    return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
-                }
-                let v = self.into_temp(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64);
-                Ok(self.convert(RValue::Use(v), ty.clone(), Repr::F64, &ty, repr))
+                self.await_value(p, ty, repr)
             }
+
             Expression::ArrowFunctionExpression(f) => {
                 let body = match &f.body {
                     ArrowFunctionBody::FunctionBody(b) => LamBody::Block(b),
@@ -444,11 +454,53 @@ impl<'a> Builder<'a> {
         want: &Ty,
         wr: Repr,
     ) -> (RValue, Ty, Repr) {
+        if ty == Ty::Any || *want == Ty::Any {
+            let source = if ty == Ty::Any { Ty::Unknown } else { ty };
+            let target = if *want == Ty::Any { &Ty::Unknown } else { want };
+            let (rv, got, repr) = self.convert(rv, source, repr, target, wr);
+            return (rv, if *want == Ty::Any { Ty::Any } else { got }, repr);
+        }
         if matches!(want, Ty::Void | Ty::Never) || (ty == *want && repr == wr) {
             return (rv, ty, repr);
         }
+        if ty == Ty::Void && *want == Ty::Unknown {
+            self.emit(StmtKind::Eval(rv));
+            return self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, want, wr);
+        }
+        if is_opt_num(&ty) && matches!(want, Ty::Null | Ty::Undef) {
+            self.materialise(rv, ty, repr);
+            let value = if *want == Ty::Null { Const::Null } else { Const::Undef };
+            return (RValue::Use(Operand::Const(value)), want.clone(), wr);
+        }
+        let rv = if matches!(ty.inner(), Ty::Dict(_)) && *want == Ty::Unknown {
+            let value = self.materialise(rv, ty.clone(), repr);
+            match self.property_getter(ty.inner()) {
+                Ok(getter) => {
+                    let call = self.rt_call("ts_map_set_property_get",
+                        vec![value.clone(), Operand::Const(Const::FnRef(getter))], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(call));
+                }
+                Err(error) => self.refusals.push(error),
+            }
+            RValue::Use(value)
+        } else { rv };
+        let rv = if matches!(ty.inner(), Ty::Map(..) | Ty::Set(_)) && *want == Ty::Unknown {
+            let value = self.materialise(rv, ty.clone(), repr);
+            match self.collection_query(ty.inner()) {
+                Ok(query) => {
+                    let call = self.rt_call("ts_map_set_query", vec![value.clone(),
+                        Operand::Const(Const::FnRef(query))], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(call));
+                }
+                Err(error) => self.refusals.push(error),
+            }
+            RValue::Use(value)
+        } else { rv };
+        if matches!((&ty, want), (Ty::Promise(_), Ty::Promise(_))) {
+            return (rv, want.clone(), wr);
+        }
         if let Ty::Iface(shape) = ty.inner()
-            && matches!(want.inner(), Ty::Unknown | Ty::Class(_))
+            && (*want.inner() == Ty::Unknown || (crate::ty::boxable(want.inner()) && !matches!(want.inner(), Ty::Iface(_))))
         {
             self.erase_view(*shape);
             let value = self.materialise(rv, ty, repr);
@@ -529,6 +581,12 @@ impl<'a> Builder<'a> {
             let (src, dst) = ((**src).clone(), (**dst).clone());
             return self.fn_adapter(rv, src, dst, want, wr);
         }
+        if let (Ty::Tuple(from), Ty::Tuple(to)) = (&ty, want)
+            && from.as_slice() != to.as_slice()
+        {
+            self.refuse("tuple views with different element storage need read and write adapters");
+            return (rv, ty, repr);
+        }
         // A discriminated union into something that is not one: which
         // member is there is the layout number in the header, so this is a
         // switch over it and each arm converts the member it holds.
@@ -562,7 +620,10 @@ impl<'a> Builder<'a> {
         // was then read as whatever the branch had proved it was.
         if tagged(want.inner()) || tagged(ty.inner()) {
             let (w, g) = (want.inner().clone(), ty.inner().clone());
-            if tagged(&g) && want.is_opt() && !tagged(&w) {
+            if tagged(&g) && w == Ty::Undef {
+                return (rv, want.clone(), wr);
+            }
+            if tagged(&g) && matches!(want, Ty::Opt(..)) && !tagged(&w) {
                 return self.narrow_tagged_option(rv, ty, repr, want, wr);
             }
             // Two tagged types whose members agree are the same value: the tag
@@ -731,6 +792,10 @@ impl<'a> Builder<'a> {
             // way `any` lets a program write it, the test is made here and
             // the program stops on the value that fails it, on the same
             // terms `x as T` does.
+            if let Ty::Iface(shape) = want {
+                let value = self.materialise(rv, ty, repr);
+                return self.unbox_interface(value, &g, *shape, wr);
+            }
             if g == Ty::Unknown && !self.guarded && !self.narrowing_proved(&ty, want) {
                 let v = self.materialise(rv, ty.clone(), repr);
                 self.narrow_guard(&v, &ty, want);
@@ -981,6 +1046,51 @@ impl<'a> Builder<'a> {
     /// costs and in the order they are given, so `unknown` and the `object`
     /// beside it hand their box different numbers. A test written with one
     /// answers false for every value of the other.
+    fn unbox_interface(&mut self, value: Operand, of: &Ty, shape: u32, repr: Repr) -> (RValue, Ty, Repr) {
+        let want = Ty::Iface(shape);
+        let sources: Vec<Ty> = {
+            let boxed = std::cell::RefCell::default();
+            let assuming = std::cell::RefCell::default();
+            let widened = std::cell::RefCell::default();
+            let viewed = std::cell::RefCell::default();
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false };
+            let mut sources = self.a.tagged_members(of).unwrap_or_default();
+            if sources.contains(&Ty::Described) { sources.extend(self.a.described.iter().cloned()); }
+            sources.retain(|source| *source != Ty::Described && relation.satisfies_view(source, shape));
+            sources.sort();
+            sources.dedup();
+            sources
+        };
+        let out = self.temp(want.clone(), repr);
+        let join = self.fresh();
+        for source in sources {
+            let is = if self.a.slot_of(of, &source).is_some() {
+                self.narrow_test(&value, of, &source).unwrap_or(Operand::Const(Const::Bool(false)))
+            } else {
+                self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source.clone()), tag: self.desc_tag(of) }, Ty::Bool, Repr::Int)
+            };
+            let adapt = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond: is, then: adapt, else_: next });
+            self.start(adapt);
+            let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
+            let (rv, _, _) = if source == want {
+                (RValue::Use(got), want.clone(), repr)
+            } else {
+                self.witness(RValue::Use(got), source, Repr::F64, shape, &want, repr)
+            };
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        (RValue::Use(Operand::Copy(Place::Local(out))), want, repr)
+    }
+
     fn unbox_function(&mut self, value: Operand, of: &Ty, target: &crate::ty::FnTy, repr: Repr) -> (RValue, Ty, Repr) {
         let want = Ty::Fn(Box::new(target.clone()));
         let sources: Vec<Ty> = {
@@ -1003,7 +1113,7 @@ impl<'a> Builder<'a> {
         for source in sources {
             let Ty::Fn(signature) = &source else { continue };
             let tag = self.desc_tag(of);
-            let matches = self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::builtin(source.clone()), tag }, Ty::Bool, Repr::Int);
+            let matches = self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source.clone()), tag }, Ty::Bool, Repr::Int);
             let adapt = self.fresh();
             let next = self.fresh();
             self.terminate(Term::If { cond: matches, then: adapt, else_: next });
@@ -1063,6 +1173,7 @@ impl<'a> Builder<'a> {
         members
             .iter()
             .find(|m| *m == ty)
+            .or_else(|| members.iter().find(|m| matches!(m, Ty::Indexed { .. }) && m.inner() == ty.inner()))
             .or_else(|| members.iter().find(|m| ty.assignable_to(m)))
             // The subtyping the checker has and `assignable_to` does not,
             // because it needs the program's class table: a `Buffer` under the
@@ -1143,6 +1254,9 @@ impl<'a> Builder<'a> {
         want: &Ty,
     ) -> R<(RValue, Ty, Repr)> {
         let v = self.materialise(rv, got.clone(), r);
+        if matches!(want, Ty::Iface(_)) && self.a.tagged_members(got.inner()).is_some() {
+            return Ok(self.convert(RValue::Use(v), got, r, want, Repr::F64));
+        }
         if !self.narrow_guard(&v, &got, want) {
             return Ok((RValue::Use(v), got, r));
         }
@@ -1160,13 +1274,23 @@ impl<'a> Builder<'a> {
     /// described box, which stands for every object type, the id of the
     /// type it was boxed as. Whether there was anything to test.
     pub(in crate::build) fn narrow_guard(&mut self, v: &Operand, got: &Ty, want: &Ty) -> bool {
+        let Some(ok) = self.narrow_test(v, got, want) else { return false };
+        let good = self.fresh();
+        let bad = self.fresh();
+        self.terminate(Term::If { cond: ok, then: good, else_: bad });
+        self.start(bad);
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Goto(good));
+        self.start(good);
+        true
+    }
+
+    pub(in crate::build) fn narrow_test(&mut self, v: &Operand, got: &Ty, want: &Ty) -> Option<Operand> {
+        if matches!(want, Ty::Any | Ty::Unknown) { return None; }
         let of = got.inner().clone();
-        let Some(member) = self.tagged_member_for(&of, want.inner()) else {
-            return false;
-        };
-        let Some((_, tag)) = self.a.slot_of(&of, &member) else {
-            return false;
-        };
+        let member = self.tagged_member_for(&of, want.inner())?;
+        let (_, tag) = self.a.slot_of(&of, &member)?;
         let seen = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
         let mut ok = self.into_temp(
             RValue::Binary(BinOp::Eq, seen, Operand::Const(Const::Int(i64::from(tag)))),
@@ -1201,15 +1325,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        let good = self.fresh();
-        let bad = self.fresh();
-        self.terminate(Term::If { cond: ok, then: good, else_: bad });
-        self.start(bad);
-        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-        self.emit(StmtKind::Eval(refuse));
-        self.terminate(Term::Goto(good));
-        self.start(good);
-        true
+        Some(ok)
     }
 
     /// `convert` with the guard already made.
@@ -1282,23 +1398,8 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<Operand> {
         let _ = span;
-        let dest = self.temp(Ty::Num, Repr::Int);
-        let next = self.fresh();
-        let unwind = self.unwind_target();
-        self.terminate(Term::Await {
-            promise: p,
-            dest: Some(Place::Local(dest)),
-            ret: next,
-            unwind,
-        });
-        self.start(next);
-        if matches!(ty, Ty::Void | Ty::Never) {
-            return Ok(Operand::Const(Const::Undef));
-        }
-        let bits = Operand::Copy(Place::Local(dest));
-        let v = self.into_temp(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64);
-        let (rv, t, r) = self.convert(RValue::Use(v), ty.clone(), Repr::F64, ty, repr);
-        Ok(self.materialise(rv, t, r))
+        let (rv, ty, repr) = self.await_value(p, ty.clone(), repr)?;
+        Ok(self.materialise(rv, ty, repr))
     }
 
     /// The object a value crosses into a structural type as.
@@ -1567,7 +1668,7 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> RValue {
-        let ops = Operand::Const(Const::ElemOps(vt.clone()));
+        let ops = Operand::Const(Const::ValueOps(vt.clone()));
         if vt.ll() == "ptr" {
             self.used_rt.insert("ts_promise_resolved_obj");
             return self.rt_call("ts_promise_resolved_obj", vec![o, ops], ty, repr);
@@ -1633,7 +1734,7 @@ impl<'a> Builder<'a> {
         let next = self.fresh();
         let unwind = self.unwind_target();
         self.terminate(Term::Await {
-            promise: p,
+            promise: p.clone(),
             dest: Some(Place::Local(dest)),
             ret: next,
             unwind,
@@ -1646,8 +1747,79 @@ impl<'a> Builder<'a> {
         if matches!(ty, Ty::Void | Ty::Never) {
             return Ok((RValue::Use(Operand::Const(Const::Undef)), ty, repr));
         }
-        let v = self.into_temp(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64);
-        Ok(self.convert(RValue::Use(v), ty.clone(), Repr::F64, &ty, repr))
+        let value = self.unpack_promise_value(p, bits, &ty, repr)?;
+        Ok((RValue::Use(value), ty, repr))
+    }
+
+    pub(in crate::build) fn unpack_promise_value(
+        &mut self, promise: Operand, bits: Operand, ty: &Ty, repr: Repr,
+    ) -> R<Operand> {
+        self.unpack_producer_value(crate::infer::ValueProducer::Promise, promise, bits, ty, repr)
+    }
+
+    pub(in crate::build) fn unpack_generator_value(
+        &mut self, generator: Operand, bits: Operand, ty: &Ty, repr: Repr,
+    ) -> R<Operand> {
+        self.unpack_producer_value(crate::infer::ValueProducer::Generator, generator, bits, ty, repr)
+    }
+
+    fn unpack_producer_value(
+        &mut self, kind: crate::infer::ValueProducer, producer: Operand, bits: Operand, ty: &Ty, repr: Repr,
+    ) -> R<Operand> {
+        let views = self.a.value_views.borrow();
+        let mut sources = std::collections::BTreeSet::from([ty.clone()]);
+        loop {
+            let before = sources.len();
+            for (producer, from, to) in views.iter() {
+                if *producer == kind && sources.contains(to) { sources.insert(from.clone()); }
+            }
+            if sources.len() == before { break; }
+        }
+        drop(views);
+        sources.remove(ty);
+        sources.remove(&Ty::Never);
+        if sources.is_empty() {
+            let value = self.into_temp(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64);
+            let (rv, t, r) = self.convert(RValue::Use(value), ty.clone(), Repr::F64, ty, repr);
+            return Ok(self.materialise(rv, t, r));
+        }
+        let getter = match kind {
+            crate::infer::ValueProducer::Promise => "ts_promise_value_ops",
+            crate::infer::ValueProducer::Generator => "ts_gen_value_ops",
+        };
+        let ops = self.rt_call(getter, vec![producer], Ty::Undef, Repr::F64);
+        let ops = self.into_temp(ops, Ty::Undef, Repr::F64);
+        let result = self.temp(ty.clone(), repr);
+        let done = self.fresh();
+        for source in sources {
+            if let (Ty::Tuple(from), Ty::Tuple(to)) = (&source, ty)
+                && from.as_slice() != to.as_slice()
+            {
+                return err(self.file, self.span, "tuple views with different element storage need read and write adapters");
+            }
+            let matches = self.into_temp(RValue::Binary(BinOp::Eq, ops.clone(),
+                Operand::Const(Const::ValueOps(source.clone()))), Ty::Bool, Repr::Int);
+            let convert = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond: matches, then: convert, else_: next });
+            self.start(convert);
+            let (value, source) = if source == Ty::Void {
+                (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef)
+            } else {
+                (RValue::FromBits(bits.clone(), source.clone()), source)
+            };
+            let (value, from, r) = self.convert(value, source, Repr::F64, &Ty::Unknown, Repr::F64);
+            let (value, from, r) = self.checked_narrow(value, from, r, ty)?;
+            let (value, _, _) = self.convert(value, from, r, ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(result), value));
+            self.terminate(Term::Goto(done));
+            self.start(next);
+        }
+        let (value, _, _) = self.convert(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64, ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(result), value));
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok(Operand::Copy(Place::Local(result)))
     }
 
     pub(in crate::build) fn materialise(&mut self, rv: RValue, ty: Ty, repr: Repr) -> Operand {
@@ -2082,31 +2254,18 @@ impl<'a> Builder<'a> {
             ));
         }
 
-        // `k in m` is a slot lookup on a map and a constant on a layout, where
-        // the property either has an offset or does not exist at all.
         if b.operator == BinaryOperator::In {
+            let (krv, kt, kr) = self.expr(&b.left)?;
+            let key = self.materialise(krv, kt.clone(), kr);
+            let impure = self.rest_impure(std::iter::once(Some(&b.right)));
+            let key = self.snapshot(key, &kt, kr, impure);
             let (orv, ot, or_) = self.expr(&b.right)?;
             let subject = self.materialise(orv, ot.clone(), or_);
-            // A record's keys are only known at run time, so this is the slot
-            // lookup rather than a constant, and the key need not be a
-            // literal.
-            if matches!(ot.inner(), Ty::Dict(_)) {
-                let (krv, kt, kr) = self.expr_as(&b.left, &Ty::Str, Repr::F64)?;
-                let k = self.materialise(krv, kt, kr);
-                let slot = self.into_temp(
-                    self.rt_call_args(
-                        "ts_map_slot",
-                        vec![subject, Operand::Const(Const::F64(0)), k],
-                    ),
-                    Ty::Undef,
-                    Repr::F64,
-                );
-                self.used_rt.insert("ts_map_slot");
-                return Ok((
-                    RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef)),
-                    Ty::Bool,
-                    Repr::Int,
-                ));
+            if self.a.has_property_adapter(&ot) {
+                self.require_property_receiver(subject.clone());
+                let key = self.to_string_op(key, &kt, kr, b.left.span())?;
+                let rv = self.object_has_property(subject, &ot, key, true)?;
+                return Ok((rv, Ty::Bool, Repr::Int));
             }
             let name = match &b.left {
                 Expression::StringLiteral(s) => s.value.as_str().to_string(),
@@ -2337,6 +2496,13 @@ impl<'a> Builder<'a> {
             && (matches!(lt.inner(), Ty::Iface(_)) || matches!(rt.inner(), Ty::Iface(_))
                 || (matches!(lt.inner(), Ty::Fn(_)) && matches!(rt.inner(), Ty::Fn(_))))
         {
+            if self.a.tagged_members(lt.inner()).is_some() || self.a.tagged_members(rt.inner()).is_some() {
+                let (left, lt, lr) = self.convert(RValue::Use(l), lt, lr, &Ty::Unknown, Repr::F64);
+                let l = self.materialise(left, lt.clone(), lr);
+                let (right, rt, rr) = self.convert(RValue::Use(r), rt, rr, &Ty::Unknown, Repr::F64);
+                let r = self.materialise(right, rt.clone(), rr);
+                return Ok(self.sum_eq((l, lt), (r, rt), op == BinOp::Eq));
+            }
             let l = self.reference_identity(l, &lt);
             let r = self.reference_identity(r, &rt);
             return Ok((RValue::Binary(op, l, r), Ty::Bool, Repr::Int));
@@ -3249,8 +3415,16 @@ impl<'a> Builder<'a> {
     /// and `null` is a distinct singleton address, so a type that can be either
     /// has to be tested against both.
     pub(in crate::build) fn is_nullish(&mut self, o: Operand, ty: &Ty) -> Operand {
+        self.is_absent(o, ty, crate::ty::Nullish { null: true, undef: true })
+    }
+
+    pub(in crate::build) fn is_undefined(&mut self, o: Operand, ty: &Ty) -> Operand {
+        self.is_absent(o, ty, crate::ty::Nullish::UNDEF)
+    }
+
+    fn is_absent(&mut self, o: Operand, ty: &Ty, requested: crate::ty::Nullish) -> Operand {
         let nullish = match ty {
-            Ty::Unknown | Ty::Null | Ty::Undef => Some(crate::ty::Nullish { null: true, undef: true }),
+            Ty::Any | Ty::Unknown | Ty::Null | Ty::Undef => Some(crate::ty::Nullish { null: true, undef: true }),
             Ty::Sum(_) => self.a.tagged_members(ty).map(|members| crate::ty::Nullish {
                 null: members.contains(&Ty::Null),
                 undef: members.contains(&Ty::Undef),
@@ -3261,7 +3435,7 @@ impl<'a> Builder<'a> {
             // Nothing about this type can be nullish, so the test is constant.
             return Operand::Const(Const::Bool(false));
         };
-        self.nullish_test(o, n)
+        self.nullish_test(o, crate::ty::Nullish { null: n.null && requested.null, undef: n.undef && requested.undef })
     }
 
     /// Test the requested runtime sentinels without interpreting a placeholder
