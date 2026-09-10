@@ -161,17 +161,17 @@ typed entry, `ts_map_slot_int` and its siblings in `runtime/collections.c`, is
 the probe loop with that kind's hash and comparison written in and no test of
 `key_kind`, small enough that the link-time pass puts it at the call site. A
 number the program holds as an `i64` reaches the table as one; a store takes
-the same route through `ts_map_set_int` and its siblings. The general entry
-and `ts_map_slot_number` are what a `Map<any, any>`, which is what
-`instanceof` narrows an `unknown` to, still goes through, because the table
-behind that type may be of any kind; a map whose type names either half was
-built with exactly those operations and nothing narrower ever stands in for
-one, which the checker's refusal of `Map<number, number>` where
-`Map<any, number>` is wanted is what guarantees.
+the same route through `ts_map_set_int` and its siblings. A `Map<any, any>`,
+which is what `instanceof` narrows an `unknown` to, still goes through the
+general entry and `ts_map_slot_number`, because the table behind that type may
+be of any kind. A map whose type names either half was built with exactly
+those operations, and nothing narrower ever stands in for one: the checker
+refuses a `Map<number, number>` where a `Map<any, number>` is wanted, and that
+refusal is the guarantee.
 
 **The number hash is one multiply.** An integral key hashes as the integer,
 which is what an `i64` key is without a conversion, and anything else as its
-bits with one NaN; the mix is a fold and a multiply read from the top of the
+bits with one NaN. The mix is a fold and a multiply read from the top of the
 product, since the low bits of `k * C` depend only on the low bits of `k`.
 The multiply-fold over eight bytes it replaced was twenty instructions
 including two 128-bit products. `runtime/tests/hash_test.c` holds the
@@ -183,15 +183,15 @@ key as a cell under the sum's tag for numbers, and a lookup used to build the
 cell it would have held, a cell allocated and freed per lookup. The number the
 cell holds is copied into the entry beside it when it is added, so a probe by
 a bare number compares the entry's own word under the tag, exactly as the
-number-keyed probe does, and the tag is a constant at the call where the type
-is a sum and found from the operations table without a loop where it is not.
+number-keyed probe does. The tag is a constant at the call where the type is
+a sum, and found from the operations table without a loop where it is not.
 
 **A lookup whose answer is consumed where it is read costs no count.** Two
-rules in [refcount.md](refcount.md): a call to a lookup helper does not end an
+rules in [refcount.md](refcount.md). A call to a lookup helper does not end an
 element borrow, so `m.get(keys[i])` neither increments nor releases the string
-the array holds, and a value read out of a slot and narrowed in place borrows
-the table, so `m.get(k) as number` on a `Map<K, any>` reads the number out of
-the cell with no count on the cell.
+the array holds. A value read out of a slot and narrowed in place borrows the
+table, so `m.get(k) as number` on a `Map<K, any>` reads the number out of the
+cell with no count on the cell.
 
 **`m.get(k) ?? d` tests the slot.** Lowered apart, the lookup answers
 `T | undefined` as a number's spare NaN and `??` tests for it, which the
@@ -466,8 +466,8 @@ written in. So is a static, which has no receiver either.
 **An object literal is an answer built on the spot too.** `return { first,
 second }` is a shape rather than a class, and the storage-taking variant
 builds it into the caller's frame field by field, with the presence word
-written after them; only a literal written out in full, since a spread or
-an accessor is not a literal that stores one field at a time. The frame
+written after them. Only a literal written out in full qualifies, since a
+spread or an accessor is not a literal that stores one field at a time. The frame
 storage is `RValue::Object { on_stack: true }`, zeroed, on the same terms as
 a frame object of a class. `benchmarks/core/generic_helpers.ts` is that
 shape, and it was 6.7 ms against bun's 2.7 for an object read twice and

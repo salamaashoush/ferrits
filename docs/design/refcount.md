@@ -257,7 +257,7 @@ keeps a reference keeps it by storing through a slot, which is a store the test
 sees and refuses. That is the shape a hot loop has, where `xs[i].m()` was
 paying an increment and a decrement a turn for a reference the array held
 throughout. A call to a helper the runtime table marks `READONLY` does not end
-the run: such a helper is a lookup, `ts_map_slot_str` and its siblings, which
+the run. Such a helper is a lookup, `ts_map_slot_str` and its siblings: it
 reads what it is handed, keeps none of it, answers nothing that is one of its
 arguments and writes nothing a program can reach, so it can neither take the
 element away nor hold on to it. `m.get(keys[i])` was the shape that paid for
@@ -270,12 +270,13 @@ holds and takes the number out of it; the value is the table's for as long as
 nothing touches the table, and a narrowing touches nothing. The seed is a load
 through an interior pointer whose `borrows` names the container, and
 `rc::mark_slot_borrows` makes the group of locals the value moves into a
-borrow of that container when every assignment into the group is the seed, a
-move within it or a null; every read of it keeps nothing, which is the field
-reads and questions `borrow_use_is_safe` allows plus the tag, payload and
-identity questions a narrowing asks; and no statement the value is live across
-calls anything but a lookup or a throwing helper, stores through a cell or a
-global, or reassigns the container. Marking the group `borrows` is what keeps
+borrow of that container under three conditions. Every assignment into the
+group is the seed, a move within it or a null. Every read of it keeps nothing,
+which is the field reads and questions `borrow_use_is_safe` allows plus the
+tag, payload and identity questions a narrowing asks. And no statement the
+value is live across calls anything but a lookup or a throwing helper, stores
+through a cell or a global, or reassigns the container. Marking the group
+`borrows` is what keeps
 the container alive across every read, as it does for the slot itself. It is
 computed over liveness rather than reachability because the container is
 usually a module binding reloaded at the top of the loop, which reachability
