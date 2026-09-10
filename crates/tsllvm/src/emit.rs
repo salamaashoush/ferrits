@@ -5225,7 +5225,7 @@ impl<'a> Emitter<'a> {
         let Some(global) = b.locals[base as usize].frozen_of.as_deref() else {
             return self.elem_ptr(arr, idx, ll);
         };
-        debug_assert!(self.frozen_payloads.contains(global), "a frozen payload read before the binding");
+        assert!(self.frozen_payloads.contains(global), "a frozen payload is read before the binding it belongs to");
         let data = self.t();
         self.line(format!("{data} = load ptr, ptr {}, !nonnull !{MD_EMPTY}", frozen_payload_slot(global)));
         let p = self.t();
