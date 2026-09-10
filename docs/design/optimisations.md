@@ -28,9 +28,9 @@ lets `getelementptr` fold the index arithmetic into the addressing mode, and
 lets LLVM's induction-variable machinery recognise the loop at all.
 
 `crates/tsllvm/src/infer/repr.rs` decides this with a demotion fixpoint. Every
-`number`-typed variable, parameter, return value and field starts optimistic at
-`Repr::Int`. Anything that can produce a non-integral value demotes its
-destination to `Repr::F64`:
+`number`-typed variable, parameter, return value and class field starts
+optimistic at `Repr::Int`. Anything that can produce a non-integral value
+demotes its destination to `Repr::F64`:
 
 | construct | result |
 |---|---|
@@ -119,6 +119,21 @@ where truncating would answer `a[0] = 0.5; a[0]` with `0`. `runtime_array`
 beside it refuses to hand back an array the runtime filled with doubles while
 the program holds its elements as integers. Anything new that writes a payload
 or snapshots one goes through those two.
+
+**A structural layout's number fields are doubles**, whatever the fixpoint
+found for them. `finish_layouts` in `crates/tsllvm/src/infer/decl.rs` sets
+every field of every `Shape` to `F64` after the fixpoint, so the fixpoint's
+answer for an object literal, an interface or a record is thrown away. Two
+things hold it there. The runtime fills some shapes itself, `process.cpuUsage`
+and `memoryUsage` among them, and writes doubles at the offsets the layout
+gives, with the lowerings that read those fields written against `F64`; and
+two layouts related by the prefix rule share their leading fields' offsets,
+so the shared fields would have to agree. Neither is a wall: the first is a
+set of shapes the api table and the `Custom` lowerings could name, and the
+second a join across the pairs the relation records. Until that is done, a
+loop over records with number fields converts on every read and write, which
+is what `cvttsd2si` on a field load in a profile is; a class with the same
+fields keeps its integers.
 
 **The closure ABI is doubles and cannot change.** A function value carries no
 representation in its type, so two closures reaching one indirect call have to
