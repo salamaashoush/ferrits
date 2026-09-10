@@ -105,11 +105,12 @@ Any one of these costs every array its integer payload.
 - `Object.values` over a layout with a number field.
 
 When a benchmark is unexpectedly slow, count the remainders first:
-`tsllvm build --emit llvm-ir --unchecked-index f.ts | grep -c frem`. An `frem`
-is a `%` on doubles; the same expression over integer elements is an `srem`.
+`tsllvm build --emit llvm-ir --unchecked-index f.ts | grep -c ts_num_rem`. A
+call to `ts_num_rem` is a `%` on doubles, `fmod` behind a whole-number fast
+path; the same expression over integer elements is an `srem`.
 `tests/conformance/int_arrays.ts` is the file that must keep its integer
 payload, and `float_arrays.ts` is where each cause above is pinned against a
-real engine. If a change makes `int_arrays.ts` emit an `frem`, something
+real engine. If a change makes `int_arrays.ts` emit a `ts_num_rem`, something
 started demoting that should not.
 
 **A missed demotion is a wrong answer, not a slow one.** Two guards make it a

@@ -6363,7 +6363,12 @@ impl<'a> Emitter<'a> {
             (BinOp::Div, false) => format!("sdiv i64 {a}, {c}"),
             (BinOp::Div, true) => format!("fdiv {ff}double {a}, {c}"),
             (BinOp::Rem, false) => format!("srem i64 {a}, {c}"),
-            (BinOp::Rem, true) => format!("frem {ff}double {a}, {c}"),
+            // `frem` is a call to `fmod` on every target, and the helper is
+            // the same call with the whole-number case answered first.
+            (BinOp::Rem, true) => {
+                self.rt_used("ts_num_rem");
+                format!("call double @ts_num_rem(double {a}, double {c})")
+            }
             (BinOp::BitAnd, _) if all == "i1" => format!("and i1 {a}, {c}"),
             (BinOp::BitOr, _) if all == "i1" => format!("or i1 {a}, {c}"),
             (BinOp::BitXor, _) if all == "i1" => format!("xor i1 {a}, {c}"),

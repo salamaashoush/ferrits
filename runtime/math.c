@@ -247,6 +247,25 @@ double ts_math_random(void) {
   return d - 1.0;
 }
 
+// `a % b`, which for doubles is `fmod`: a routine of a hundred cycles that
+// answers every case, where nearly every `%` a program writes is over two
+// whole numbers, `i % 2` and `seconds % 86400`, and the machine's remainder
+// answers those in a few. Both operands whole and within a word take that
+// path, and a divisor written in the source is then a multiply once this is
+// inlined. The sign is the dividend's, as `fmod`'s is, and a zero result
+// keeps it too: `-4 % 2` is `-0`. A remainder of two doubles is exact as a
+// double, being a multiple of the smaller's unit and below the divisor.
+double ts_num_rem(double a, double b) {
+  if (fabs(a) < 0x1p63 && fabs(b) < 0x1p63) {
+    int64_t x = (int64_t)a, y = (int64_t)b;
+    if ((double)x == a && (double)y == b && y != 0) {
+      int64_t r = x % y;
+      return r ? (double)r : copysign(0.0, a);
+    }
+  }
+  return fmod(a, b);
+}
+
 // `Object.is` over two numbers, which is `===` everywhere but the two places
 // the specification calls SameValue and StrictEquals apart: NaN is the same
 // value as itself and +0 is not the same value as -0. Both are one bit pattern
