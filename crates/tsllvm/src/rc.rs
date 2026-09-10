@@ -3088,6 +3088,90 @@ struct Frozen {
     nonnull: bool,
 }
 
+/// Whether a body may read a module-level binding once, at entry, and hold
+/// the value for every read after.
+///
+/// A stable binding holds one value for the whole run once its initialiser
+/// has stored it, and nothing but the initialiser can run while that store
+/// is still ahead of it: `main` and a worker's top level are not re-entered.
+/// So in any other body the value at entry is the value at every read. Not
+/// the initialiser, then, whose store is somewhere inside it, and not a
+/// coroutine, whose entry is not one point: `f(); const g = [1]` with an
+/// `await` inside `f` reads `g` after the store, and a read hoisted to where
+/// `f` began would answer null.
+fn loads_globals_once(body: &Body) -> bool {
+    !(body.is_entry
+        || body.is_worker
+        || body.is_teardown
+        || body.is_async
+        || body.is_generator
+        || body.coroutine.is_some())
+}
+
+/// Every read of a stable binding in a body, as one load in the entry block
+/// and a copy at each place the read was.
+///
+/// What it buys is in LLVM: a load inside a loop that also holds a call is
+/// reloaded every turn, since the call may have stored to the binding as far
+/// as the optimiser can tell, and the array's payload pointer behind it is
+/// reloaded with it. Loaded once, the binding is one value in every loop of
+/// the body, and `apply_frozen_facts` can then hand the emitter the payload
+/// beside it. On `benchmarks/core/closure_calls.ts` that is two loads off a
+/// turn of seventeen instructions.
+pub fn hoist_stable_loads(body: &mut Body, slots: &Slots) -> usize {
+    if !loads_globals_once(body) {
+        return 0;
+    }
+    // Which bindings are read, and the type and representation the first
+    // read answers into, which every read of one binding shares.
+    let mut hoisted: Vec<(String, LocalId)> = Vec::new();
+    let mut by_name: HashMap<String, LocalId> = HashMap::default();
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), RValue::Load(Place::Global(g))) = &st.kind else {
+                continue;
+            };
+            let d = &body.locals[*l as usize];
+            if d.boxed || d.cell || by_name.contains_key(g) || !slots.stable_global(g) {
+                continue;
+            }
+            hoisted.push((g.clone(), *l));
+            by_name.insert(g.clone(), *l);
+        }
+    }
+    if hoisted.is_empty() {
+        return 0;
+    }
+    let mut at_entry = Vec::with_capacity(hoisted.len());
+    for (g, like) in &hoisted {
+        let (ty, repr) = (body.locals[*like as usize].ty.clone(), body.locals[*like as usize].repr);
+        let h = body.new_temp(ty, repr);
+        by_name.insert(g.clone(), h);
+        at_entry.push((g.clone(), h));
+    }
+    let mut replaced = 0;
+    for blk in &mut body.blocks {
+        for st in &mut blk.stmts {
+            let StmtKind::Assign(Place::Local(l), RValue::Load(Place::Global(g))) = &st.kind else {
+                continue;
+            };
+            let d = &body.locals[*l as usize];
+            if d.boxed || d.cell {
+                continue;
+            }
+            let Some(&h) = by_name.get(g) else { continue };
+            st.kind = StmtKind::Assign(Place::Local(*l), RValue::Use(Operand::Copy(Place::Local(h))));
+            replaced += 1;
+        }
+    }
+    let entry = &mut body.blocks[ENTRY as usize];
+    let span = entry.stmts.first().map(|st| st.span).unwrap_or_default();
+    for (i, (g, h)) in at_entry.into_iter().enumerate() {
+        entry.stmts.insert(i, Stmt::new(StmtKind::Assign(Place::Local(h), RValue::Load(Place::Global(g))), span));
+    }
+    replaced
+}
+
 /// The two things a frozen binding lets the code around it stop doing: check
 /// the length of the array, and test an element for null.
 ///
@@ -3118,12 +3202,21 @@ pub fn apply_frozen_facts(body: &mut Body, slots: &Slots) -> usize {
     }
     let facts: HashMap<LocalId, Frozen> =
         container.iter().map(|(l, g)| (*l, slots.frozen_facts(g))).collect();
+    let container: Vec<(LocalId, String)> =
+        container.into_iter().map(|(l, g)| (l, g.to_string())).collect();
 
     let mut done = 0;
     for (l, f) in &facts {
         if f.nonnull {
             body.locals[*l as usize].nonnull_elems = true;
             done += 1;
+        }
+    }
+    // The payload pointer is read beside the binding where the binding is
+    // read once, which `hoist_stable_loads` has arranged for this body.
+    if loads_globals_once(body) {
+        for (l, g) in container {
+            body.locals[l as usize].frozen_of = Some(g);
         }
     }
     for b in 0..body.blocks.len() {

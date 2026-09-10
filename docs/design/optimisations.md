@@ -722,6 +722,48 @@ initialiser, off any cycle, and a local that reads one borrows it rather than
 counting it. A worker's top level counts as an initialiser for this, which is
 the 1,244M to 837M above.
 
+**A stable binding is read once per body.** A loop that reads one and also
+makes a call reloaded it every turn, the call being free to have stored to
+it as far as LLVM can tell, and reloaded the array's payload pointer behind
+it. `rc::hoist_stable_loads` puts the one load in the entry block and a copy
+where each read was, which holds because nothing but the initialiser can
+run while the initialiser's store is still ahead: `main` and a worker's top
+level are never re-entered. Not the initialiser itself, then, and not a
+coroutine, whose entry is not one point; `f(); const g = [1]` with an
+`await` inside `f` reads `g` after the store, and a read hoisted to where
+`f` began would answer null. `tests/conformance/global_reads_across_init.ts`
+is that program, with a generator beside it. Where the binding is frozen as
+well, `apply_frozen_facts` marks every local naming it and the emitter keeps
+the payload pointer in a slot of the body's own, written beside the read at
+entry, so an index through the array is one load off it rather than two off
+a header. `benchmarks/core/closure_calls.ts` retires 454.7M instructions
+against 482.7M for it, and `any_calls.ts` 123.1M against 132.7M.
+
+Neither is something LLVM's own metadata could have said. `!invariant.load`
+promises the location holds one value at every point it is dereferenceable,
+and a binding's slot holds null until its store; `llvm.invariant.start` is
+read by LICM through the pointer's own use list, which it declines to walk
+for a global. So the fact is applied where it is known, in the MIR.
+
+**The fallback of a call through `any` is cold.** The thunk such a call goes
+through tests each function type the program boxes and calls it directly,
+and hands anything else to a body that adapts or throws. With that body an
+ordinary callee, the register allocator of a loop around the call spilled
+the loop's accumulator across every path, so `sum +=` was a store and a
+reload a turn; `Body::cold` names it and the spill sits behind the cold call
+alone. `any_calls.ts` went from 2.7 ms to 1.9 on the attribute alone,
+against bun's 1.9, and to 1.5 with the read above.
+
+**Loop alignment is a lottery, and is not a lever.** The 3.6 ms
+`closure_calls.ts` measured against bun's 3.3 before the read above was
+placement: the same seventeen instructions run in 98.7M cycles with the loop
+aligned to a 64-byte line and 127.5M straddling one. Aligning every loop
+moves the straddle rather than removing it, `any_calls.ts` losing 16% under
+either 32 or 64 while `closure_calls.ts` gained 29% under 64 and nothing
+under 32, so no build flag is set for it. Fewer instructions and a shorter
+chain are what hold up; `perf stat -e cycles,instructions` on a pinned core
+is how the two are told apart.
+
 ## Rope strings
 
 `s = s + "x"` in a loop is quadratic with flat strings, because every step

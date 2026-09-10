@@ -196,6 +196,7 @@ impl Body {
             on_stack: false,
             borrowed: false,
             nonnull_elems: false,
+            frozen_of: None,
             cell: false,
         });
         id
@@ -216,6 +217,7 @@ impl Body {
             on_stack: false,
             borrowed: false,
             nonnull_elems: false,
+            frozen_of: None,
             cell: false,
         });
         id
@@ -862,6 +864,14 @@ pub struct LocalDecl {
     /// compiles to fold. Only `rc::apply_frozen_facts` sets it, and only for a
     /// module-level binding whose contents the whole program cannot change.
     pub nonnull_elems: bool,
+    /// The frozen module-level binding whose array this local names, in a
+    /// body that reads the binding once at entry. The emitter loads the
+    /// payload pointer beside that read and every index through the local
+    /// goes through it, rather than through a header that a call in the
+    /// loop could have replaced as far as LLVM can tell. Only
+    /// `rc::apply_frozen_facts` sets it, and only where `rc::hoist_stable_loads`
+    /// put the read at entry.
+    pub frozen_of: Option<String>,
     /// The local holds a heap cell: a variable a closure captured and something
     /// assigns to, so the frame and every closure share one location. `boxed`
     /// alone does not say this, because a slot a runtime helper handed back is

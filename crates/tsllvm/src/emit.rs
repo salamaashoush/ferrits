@@ -199,6 +199,10 @@ pub struct Emitter<'a> {
     /// belong in the entry block: an `alloca` inside a loop grows the stack
     /// every turn, and a million-iteration loop overflows it.
     frame_allocas: Vec<String>,
+    /// The frozen bindings whose payload pointer this body holds in a slot of
+    /// its own, written beside the one read of the binding at entry: the
+    /// name of each, which is the slot's.
+    frozen_payloads: HashSet<String>,
     /// Element types whose `TsElemOps` constant has been asked for.
     eops: std::collections::BTreeMap<String, Ty>,
     value_ops: std::collections::BTreeMap<Ty, String>,
@@ -267,6 +271,11 @@ pub struct Emitter<'a> {
 }
 
 /// LLVM name for a local's slot.
+/// The stack slot a body keeps a frozen binding's payload pointer in.
+fn frozen_payload_slot(global: &str) -> String {
+    format!("%\"payload.{global}\"")
+}
+
 fn slot(l: LocalId) -> String {
     format!("%l{l}")
 }
@@ -346,6 +355,7 @@ impl<'a> Emitter<'a> {
             intl_slots: std::collections::BTreeSet::new(),
             rt_eops_used: std::collections::BTreeSet::new(),
             frame_allocas: Vec::new(),
+            frozen_payloads: HashSet::default(),
             eops: std::collections::BTreeMap::new(),
             value_ops: std::collections::BTreeMap::new(),
             global_ll: HashMap::default(),
@@ -1029,6 +1039,7 @@ impl<'a> Emitter<'a> {
     fn function(&mut self, b: &Body) -> String {
         self.body.clear();
         self.frame_allocas.clear();
+        self.frozen_payloads.clear();
         self.tmp = 0;
 
         let params: Vec<String> = if b.is_entry {
@@ -1416,6 +1427,11 @@ impl<'a> Emitter<'a> {
                     );
                     let v = self.coerce(&v, &ll, &want);
                     self.store(b, place, &v, &want);
+                    if let (Place::Local(l), RValue::Load(Place::Global(g))) = (place, rv)
+                        && b.locals[*l as usize].frozen_of.as_deref() == Some(g.as_str())
+                    {
+                        self.keep_frozen_payload(g, &v);
+                    }
                 }
             }
             StmtKind::Eval(rv) => {
@@ -5128,7 +5144,7 @@ impl<'a> Emitter<'a> {
                 let (idx, ill) = self.operand(b, index);
                 let idx = self.to_i64(&idx, &ill);
                 let sll = self.elem_store_ll(b, *base);
-                let p = self.elem_ptr(&arr, &idx, sll);
+                let p = self.elem_ptr_of(b, *base, &arr, &idx, sll);
                 let tag = self.elem_tbaa(b, *base);
                 let v = self.narrow(v, ll, sll, self.elem_prim(b, *base));
                 self.line(format!("store {sll} {v}, ptr {p}{tag}"));
@@ -5171,6 +5187,14 @@ impl<'a> Emitter<'a> {
     /// i64 elem_size, ptr eops }`: the length and the payload pointer are the
     /// two hot fields and they are adjacent, at 8 and 16.
     fn elem_ptr(&mut self, arr: &str, idx: &str, ll: &str) -> String {
+        let data = self.payload_ptr(arr);
+        let p = self.t();
+        self.line(format!("{p} = getelementptr inbounds {ll}, ptr {data}, i64 {idx}"));
+        p
+    }
+
+    /// An array's payload pointer, read out of its header.
+    fn payload_ptr(&mut self, arr: &str) -> String {
         let dp = self.t();
         self.line(format!("{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"));
         let tag = self.tbaa("ts.array.header");
@@ -5178,6 +5202,32 @@ impl<'a> Emitter<'a> {
         // The payload is never null: an empty array still has a buffer, which
         // is what lets the bounds check fold rather than testing the pointer.
         self.line(format!("{data} = load ptr, ptr {dp}{tag}, !nonnull !{MD_EMPTY}"));
+        data
+    }
+
+    /// The payload pointer of a frozen binding's array, kept in a slot of the
+    /// body's own from the one read of the binding at entry. A frozen array
+    /// is never grown, so its payload never moves; read out of the header at
+    /// every index it was reloaded on every turn of a loop with a call in it,
+    /// the call being free to have replaced it as far as LLVM knows.
+    fn keep_frozen_payload(&mut self, global: &str, arr: &str) {
+        let slot = frozen_payload_slot(global);
+        if self.frozen_payloads.insert(global.to_string()) {
+            self.frame_allocas.push(format!("{slot} = alloca ptr"));
+        }
+        let data = self.payload_ptr(arr);
+        self.line(format!("store ptr {data}, ptr {slot}"));
+    }
+
+    /// The element pointer for an index through a local, which for one that
+    /// names a frozen binding's array is off the payload the body kept.
+    fn elem_ptr_of(&mut self, b: &Body, base: LocalId, arr: &str, idx: &str, ll: &str) -> String {
+        let Some(global) = b.locals[base as usize].frozen_of.as_deref() else {
+            return self.elem_ptr(arr, idx, ll);
+        };
+        debug_assert!(self.frozen_payloads.contains(global), "a frozen payload read before the binding");
+        let data = self.t();
+        self.line(format!("{data} = load ptr, ptr {}, !nonnull !{MD_EMPTY}", frozen_payload_slot(global)));
         let p = self.t();
         self.line(format!("{p} = getelementptr inbounds {ll}, ptr {data}, i64 {idx}"));
         p
@@ -6022,7 +6072,7 @@ impl<'a> Emitter<'a> {
                 let idx = self.to_i64(&idx, &ill);
                 let ll = self.elem_ll(b, *base);
                 let sll = self.elem_store_ll(b, *base);
-                let ep = self.elem_ptr(&arr, &idx, sll);
+                let ep = self.elem_ptr_of(b, *base, &arr, &idx, sll);
                 let tag = self.elem_tbaa(b, *base);
                 // A frozen binding's array holds what its literal put there,
                 // so an element out of one is never null and the test `a[i]!`

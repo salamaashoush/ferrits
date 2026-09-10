@@ -198,6 +198,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     }
     let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &all);
     for body in &mut all {
+        rc::hoist_stable_loads(body, &slots);
         rc::apply_frozen_facts(body, &slots);
         rc::insert(body, &slots);
         rc::finish_unwind_edges(body);
@@ -652,7 +653,9 @@ fn build_via_mir(
         }
         // The same order and for the same reason: a bounds check this folds
         // away takes an arm with it, and the counting pass reads the graph
-        // that is left rather than one with a branch nothing reaches.
+        // that is left rather than one with a branch nothing reaches. The
+        // hoist comes first, so the facts are marked on the read at entry.
+        rc::hoist_stable_loads(body, &slots);
         rc::apply_frozen_facts(body, &slots);
         let r = rc::insert(body, &slots);
         // Which unwind edges earned a landing pad is only answerable once the
