@@ -826,6 +826,27 @@ freed block, so a borrow that outlived its element traps rather than reading
 rubbish, and `tests/conformance/element_borrows.ts` is six ways of taking the
 element away, compiled with the poison on.
 
+## A capture nothing writes is a copy
+
+A variable a closure captures lives in a heap cell the closure and the frame
+share, because an assignment on either side has to be seen by the other. The
+test used to be whether the binding was *declared* mutable, so every `let` and
+every parameter went into a cell, and `offset(value)` returning
+`n => n + value` allocated a cell per closure and read `value` two loads deep
+on every call. The test is now whether anything in the file writes the binding
+after its declaration, `symbol_is_mutated` in oxc's scoping, which a `const`,
+a `let` nobody reassigns and a parameter nobody reassigns all answer no to; a
+capture inside the binding's own initialiser still takes a cell, the closure
+being made before the value exists. `benchmarks/core/closure_calls.ts` went
+from 3.6 ms to 2.6 against bun's 3.3, and
+`tests/conformance/closure_captures.ts` pins both halves, the copies and the
+shared cells.
+
+The representation pass had a hole beside it: a call whose callee is itself a
+call, `offset(0.25)(1)`, had the inner call's arguments visited by nothing, so
+`0.25` was built as the integer zero. `rp_args` now walks any callee that is
+an expression, the same fixture holding the answer.
+
 ## Bump allocation, on pages the kernel can translate cheaply
 
 Object allocation has no business calling `malloc`: it is a pointer bump inside
