@@ -143,6 +143,13 @@ pub struct Body {
     /// ran the same non-atomic increment on one header, which is what `--tsan`
     /// reported.
     pub env_borrowed: bool,
+    /// The body is the slow path of a dispatch and is emitted `cold`: what
+    /// that buys is in the caller, whose register allocator then keeps the
+    /// fast path's values in registers and spills them around this call
+    /// alone. The `.fallback` of a call through `any` is one, and with the
+    /// spill in the loop instead of behind it `benchmarks/core/any_calls.ts`
+    /// ran 2.7 ms against bun's 1.9; with it there, 1.9.
+    pub cold: bool,
     /// Where a call that is not inside any `try` unwinds to: one block per
     /// body, holding nothing but a `Resume`, created the first time something
     /// needs it. Whether it earns a landing pad is not knowable until `rc.rs`
@@ -172,6 +179,7 @@ impl Body {
             is_worker: false,
             is_teardown: false,
             env_borrowed: false,
+            cold: false,
             fallback_pad: None,
         }
     }

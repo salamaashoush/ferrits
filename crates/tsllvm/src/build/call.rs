@@ -1492,7 +1492,9 @@ impl<'a> Builder<'a> {
         let rv = self.closure_call_n(Callee::Closure(callee), args,
             Operand::Copy(Place::Local(count)), Ty::Unknown, Repr::F64);
         let (rv, ty, repr) = self.checked_narrow(rv, Ty::Unknown, Repr::F64, &input.ret)?;
-        Ok(self.finish_adapter_body(rv, ty, repr, &input.ret))
+        let mut body = self.finish_adapter_body(rv, ty, repr, &input.ret);
+        body.cold = true;
+        Ok(body)
     }
 
     /// `console.log(a, b)` becomes a begin, one call per argument typed by what

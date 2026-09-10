@@ -1290,11 +1290,12 @@ impl<'a> Emitter<'a> {
         // too: `nounwind` there is what lets LLVM delete a caller's unwind
         // edge, and the pad it deletes is where the releases live.
         let unwinds = self.has_pads || self.unwinding.contains(b.name.trim_start_matches('@'));
-        let (attrs, eh) = match (unwinds, self.has_pads) {
+        let (group, eh) = match (unwinds, self.has_pads) {
             (false, _) => ("#0", ""),
             (true, false) => ("#1", ""),
             (true, true) => ("#1", " personality ptr @tsi_personality"),
         };
+        let attrs = if b.cold { format!("cold {group}") } else { group.to_string() };
         if self.has_pads {
             self.personality_used = true;
         }
