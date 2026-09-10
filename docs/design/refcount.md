@@ -169,10 +169,12 @@ instead: one static constant per element type, holding that type's dup and
 drop, where the element keeps its count for the collector, and how two elements
 under a sum tag compare. That is what keeps `Map.keys()`, which hands back the
 map's own keys, from being released by an array that never took a reference to
-them, and it is why `for (const k of m.keys())` is safe when the loop reads the
-map for the last time while building the snapshot: the array owns its elements
-rather than borrowing them. A closure carries the same thing for its
-environment, because a function type says nothing about what a lambda captured.
+them, and it is why `const ks = [...m.keys()]` is safe when that read is the
+map's last: the array owns its elements rather than borrowing them. A
+`for...of` over the map itself never builds the array; it walks the entries in
+place and keeps the map for the walk, as [optimisations.md](optimisations.md)
+says. A closure carries the same thing for its environment, because a function
+type says nothing about what a lambda captured.
 
 Everything the compiler lays out gets a release the emitter writes from the
 layout, `ts.drop.C.<class>`, `ts.drop.S.<shape>`, `ts.drop.Env.<n>` and so on,

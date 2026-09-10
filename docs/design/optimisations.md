@@ -99,7 +99,9 @@ Any one of these costs every array its integer payload.
   rather than written at the call site, since nothing can see its body.
 - A literal past 2^53, where a double no longer names every integer.
 - Snapshotting a `Map`, a `Set` or an iterator that holds numbers, because the
-  runtime fills those arrays from raw eight-byte slots.
+  runtime fills those arrays from raw eight-byte slots. A `for...of` or a
+  `forEach` over a table is not a snapshot, as the next section says, so a
+  program that only walks its sets keeps its integer arrays.
 - `Object.values` over a layout with a number field.
 
 When a benchmark is unexpectedly slow, count the remainders first:
@@ -226,6 +228,63 @@ bound by the cache rather than the instructions: a thousand strings each in
 its own block, an index of sixteen kilobytes and entries of thirty-two, and
 every lookup touching all three. A hash carried in the index word and a
 narrower entry are the two things that would move it.
+
+## A table is walked in place
+
+`for (const [k, v] of m)` used to be three arrays: the keys, the values, and a
+tuple built per entry to destructure, with every key taken twice on the way.
+`for (const v of m.values())` was a snapshot and an iterator object over it,
+and `forEach` was two snapshots and a loop. Each of those walked a copy, which
+is also why an entry added during the walk was not visited: node visits it,
+and the difference was written up as a divergence in `contract.md`.
+
+The walk is now over the entries where they lie. `ts_map_walk_next` answers
+the next live position at or after the one the loop carries, and
+`ts_map_walk_kn`, `ts_map_walk_ks` and `ts_map_walk_val` are the three fields
+of the entry there, each an interior pointer borrowing the table exactly as a
+lookup's slot does. So what the body reads is a slot borrow: a body that only
+asks questions of the key keeps no count on it, and a body that calls
+anything else takes one. That is the same rule `m.get(k) as number` is under,
+and the reason string questions such as `length`, `indexOf` and `startsWith`
+now carry `READONLY` in the runtime table. The position rather than a pointer
+is what the loop carries, so a `set` that grows the table between two turns
+is a reload and an entry appended during the walk is reached, and
+`ts_map_walk_open` and `ts_map_walk_close` bracket the loop so a `delete`
+inside it tombstones rather than compacts. The close is a cleanup, which is
+what makes a `return` from the body run it, and a pad after the body runs it
+for a throw.
+
+`for...of` over a `Map` or a `Set`, over `keys()`, `values()` or `entries()`
+of one, the two `forEach`s, and the pair array `Object.entries`, `[...m]` and
+a spread of `entries()` build all go through one emitter, `walk_table` in
+`crates/tsllvm/src/build/lower/collection.rs`, with the binding, the callback
+or the push as its body. The predicate that says a loop is one of these,
+`api::map::walked`, is read by the representation pass too: a walked table
+demotes nothing, because nothing is snapshotted, and what the loop binds is
+the double the table holds. That is also what fixed `for (const x of set)`
+over a `Set<number>` holding `0.5`, which bound an integer and read `0`; the
+snapshot demoted the array element and left the binding alone. `for await`
+keeps the snapshot, a walk that suspends being a different program from the
+one node runs if another turn mutates the table meanwhile.
+
+A view that is kept rather than walked, `const it = m.entries()`, is a cursor
+over the same entries: `ts_map_iter_keys` and `ts_map_iter_values` are the
+runtime's map cursor with a callback the builder writes once per table type
+and view, `ts.iter.view.<n>`, which builds the typed element out of the
+entry's three fields. The cursor counts what it has handed out, so a chain
+that stops early, `it.take(2)`, seeks it back to the entry that many live
+ones in, and a cursor that has run out stays done when the table grows,
+which is node's rule. The same callback shape under `ts_map_iter` is what a
+table inside an `unknown` was already walked with.
+
+Measured by instructions retired on a program walking a twenty-thousand entry
+map and set a hundred times each way, `w_mapiter` in the scratchpad, whole
+process, bun's own start-up subtracted:
+
+| | before | after | bun |
+|---|---|---|---|
+| instructions | 708 M | 356 M | 1,260 M |
+| allocations, 500 turns of the leak probe | 45,508 | 12,508 | |
 
 ## Bounds-check elimination
 

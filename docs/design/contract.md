@@ -158,8 +158,6 @@ the answer.
   chain stored and walked later has already run its callbacks. `flatMap` is a
   loop per element, so a `take` after it stops the walk where node stops the
   callbacks.
-- An entry added to a collection while it is being walked is not visited,
-  `for...of` and `forEach` both reading a snapshot.
 - A `WeakMap` and a `WeakSet` retain their keys. Nothing a program can ask
   differs, a weak table having no `size` and no iteration; what differs is what
   is kept. `WeakRef` and `FinalizationRegistry` are refused rather than
