@@ -17,8 +17,11 @@
 // Everything below works on those and knows nothing about signs; the signed
 // operations are a layer on top, which is what keeps the borrow in one place.
 
+// The header comes from the bump allocator's size classes, as a string's
+// does: a value made and dropped per operation is a pop and a push there,
+// where `malloc` and `free` were a third of `benchmarks/micro/bigintdiv.ts`.
 static TsBigInt *make(int32_t nlimbs) {
-  TsBigInt *b = tsi_xalloc_uninit_k(sizeof(TsBigInt), TS_K_OBJECT);
+  TsBigInt *b = tsi_bump_k(sizeof(TsBigInt), TS_K_OBJECT);
   b->rc = 1;
   b->kind = TS_OBJ_BIGINT;
   b->sign = 0;
@@ -65,11 +68,10 @@ void ts_bigint_drop(TsBigInt *b) {
     tsi_stat_release((size_t)b->alloc * sizeof(uint32_t));
     free(b->limbs);
   }
-  tsi_stat_release(sizeof(TsBigInt));
 #ifdef TS_RC_CHECK
   memset(b, TS_POISON, sizeof(TsBigInt));
 #endif
-  free(b);
+  tsi_bump_free(b, sizeof(TsBigInt));
 }
 
 TS_ELEM_OPS(ts_elem_bigint, TsBigInt, ts_bigint_dup, ts_bigint_drop);
@@ -151,6 +153,24 @@ static TsBigInt *from_u64_mag(uint64_t v) {
   return b;
 }
 
+static int mag_u128(const uint32_t *m, int32_t n, unsigned __int128 *out) {
+  if (n > 4) return 0;
+  unsigned __int128 v = 0;
+  for (int32_t i = n - 1; i >= 0; i--) v = (v << 32) | m[i];
+  *out = v;
+  return 1;
+}
+
+static TsBigInt *from_u128_mag(unsigned __int128 v) {
+  TsBigInt *b = make(4);
+  for (int32_t i = 0; i < 4; i++) {
+    b->limbs[i] = (uint32_t)v;
+    v >>= 32;
+  }
+  trim(b);
+  return b;
+}
+
 // Division, in three shapes: both sides in a machine word, a divisor of one
 // limb, and the general case.
 //
@@ -168,6 +188,19 @@ static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t
   if (mag_u64(a, an, &x) && mag_u64(b, bn, &y)) {
     if (quot) *quot = from_u64_mag(x / y);
     if (rem) *rem = from_u64_mag(x % y);
+    return;
+  }
+  // A dividend in two words over a divisor in one, which is what a product
+  // of two word-sized values reduced by a word-sized modulus is, and the
+  // shape `benchmarks/micro/bigintdiv.ts` runs three hundred thousand times.
+  // The compiler's own 128-bit division is one `div` where the quotient
+  // fits a word, against the general path's normalisation, two estimated
+  // digits and their corrections.
+  unsigned __int128 wide;
+  if (mag_u128(a, an, &wide) && mag_u64(b, bn, &y)) {
+    unsigned __int128 q = wide / y;
+    if (quot) *quot = from_u128_mag(q);
+    if (rem) *rem = from_u64_mag((uint64_t)(wide - q * y));
     return;
   }
   // A divisor of one limb, whatever the dividend: the same digit-by-digit
@@ -212,8 +245,16 @@ static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t
   int32_t m = an - bn;
   int shift = 0;
   for (uint32_t top = b[n - 1]; (top & 0x80000000u) == 0; top <<= 1) shift++;
-  uint32_t *u = tsi_xalloc_k((size_t)(an + 1) * sizeof(uint32_t), TS_K_MISC);
-  uint32_t *v = tsi_xalloc_k((size_t)n * sizeof(uint32_t), TS_K_MISC);
+  // Both are written in full before either is read, and a division of a
+  // few limbs, which is every division a program's arithmetic makes, keeps
+  // them in the frame: with the header they were three allocations and
+  // three frees per `%`, a third of `benchmarks/micro/bigintdiv.ts`.
+  enum { FRAME_LIMBS = 16 };
+  uint32_t uframe[FRAME_LIMBS], vframe[FRAME_LIMBS];
+  uint32_t *u = an + 1 <= FRAME_LIMBS ? uframe
+              : tsi_bump_k((size_t)(an + 1) * sizeof(uint32_t), TS_K_MISC);
+  uint32_t *v = n <= FRAME_LIMBS ? vframe
+              : tsi_bump_k((size_t)n * sizeof(uint32_t), TS_K_MISC);
   if (shift == 0) {
     memcpy(u, a, (size_t)an * sizeof(uint32_t));
     u[an] = 0;
@@ -229,7 +270,9 @@ static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t
     }
     v[0] = b[0] << shift;
   }
-  TsBigInt *q = make(m + 1);
+  // The quotient is built only where it is wanted: `%` wants the remainder
+  // alone, and a digit nobody reads is not stored.
+  TsBigInt *q = quot ? make(m + 1) : NULL;
   for (int32_t j = m; j >= 0; j--) {
     uint64_t num = ((uint64_t)u[j + n] << 32) | u[j + n - 1];
     uint64_t qhat = num / v[n - 1];
@@ -269,34 +312,26 @@ static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t
       }
       u[j + n] = (uint32_t)((uint64_t)u[j + n] + c);
     }
-    q->limbs[j] = (uint32_t)qhat;
+    if (q) q->limbs[j] = (uint32_t)qhat;
   }
-  TsBigInt *r = make(n);
-  if (shift == 0) {
+  TsBigInt *r = rem ? make(n) : NULL;
+  if (r && shift == 0) {
     memcpy(r->limbs, u, (size_t)n * sizeof(uint32_t));
-  } else {
+  } else if (r) {
     for (int32_t i = 0; i < n - 1; i++) {
       r->limbs[i] = (u[i] >> shift) | (u[i + 1] << (32 - shift));
     }
     r->limbs[n - 1] = u[n - 1] >> shift;
   }
-  tsi_stat_release((size_t)(an + 1) * sizeof(uint32_t));
-  free(u);
-  tsi_stat_release((size_t)n * sizeof(uint32_t));
-  free(v);
-  trim(q);
-  trim(r);
-  // The general path builds both because the algorithm needs both; only the
-  // handing over is optional.
-  if (quot) {
+  if (u != uframe) tsi_bump_free(u, (size_t)(an + 1) * sizeof(uint32_t));
+  if (v != vframe) tsi_bump_free(v, (size_t)n * sizeof(uint32_t));
+  if (q) {
+    trim(q);
     *quot = q;
-  } else {
-    ts_bigint_drop(q);
   }
-  if (rem) {
+  if (r) {
+    trim(r);
     *rem = r;
-  } else {
-    ts_bigint_drop(r);
   }
 }
 
