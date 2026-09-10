@@ -537,7 +537,7 @@ impl<'a> Builder<'a> {
         self.start(bad);
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
-        self.terminate(Term::Goto(good));
+        self.terminate(Term::Unreachable);
         self.start(good);
         let read = self.tagged_member_read(&of, member, held, Repr::F64);
         Some((read, member.clone()))

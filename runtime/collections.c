@@ -779,10 +779,19 @@ uint32_t tsi_hash_bytes(const char *p, int64_t n) {
 }
 
 // A string's hash, cached in the string itself.
-static uint32_t str_hash(TsString *ks) {
-  // Once per string rather than once per lookup. A literal arrives with the
-  // answer already in it and is never written to, which matters: it is in
-  // read-only memory.
+//
+// Once per string rather than once per lookup. A literal arrives with the
+// answer already in it and is never written to, which matters: it is in
+// read-only memory. The fill is out of line so that a lookup by a string is
+// a load and a test at the call site, which is what lets the typed probe
+// below inline.
+__attribute__((noinline, cold)) static uint32_t str_hash_fill(TsString *ks) {
+  uint32_t h = tsi_hash_bytes(ts_str_flatten(ks), ks->len);
+  ks->hash = (int32_t)h;
+  return h;
+}
+
+static inline uint32_t str_hash(TsString *ks) {
   if (ks->hash) {
 #ifdef TS_RC_CHECK
     // A cached hash that is not the hash of these bytes puts the key in the
@@ -796,9 +805,7 @@ static uint32_t str_hash(TsString *ks) {
 #endif
     return (uint32_t)ks->hash;
   }
-  uint32_t h = tsi_hash_bytes(ts_str_flatten(ks), ks->len);
-  ks->hash = (int32_t)h;
-  return h;
+  return str_hash_fill(ks);
 }
 
 // An object is its address: two of them are the same key when they are the
@@ -810,12 +817,57 @@ static uint32_t addr_hash(const void *p) {
   return h ? h : 1;
 }
 
+// A number key's hash, over the value's canonical form.
+//
+// An integral value that an int64 holds is hashed as that integer, so a key
+// the compiler carries as an `i64` hashes without a conversion and a `-0`
+// hashes as `0`. Anything else, a fraction, an infinity or a NaN, is hashed
+// as its bits, with every NaN read as the one quiet NaN. The two forms never
+// meet: a key is integral or it is not.
+//
+// The mixing is one multiply, which for a table's index has to be read from
+// the top of the product rather than the bottom: the low bits of `k * C`
+// depend only on the low bits of `k`, so a key with none set below the
+// thirty-second bit would land every key in one bucket. Folding the high
+// half down first is what makes such a key spread, and the top half of the
+// product is what the table indexes by. Measured against the multiply-fold
+// over the bytes it replaced, a lookup keyed by a small integer went from
+// twenty instructions of hashing to four.
+static inline uint32_t hash_word(uint64_t w) {
+  w ^= w >> 32;
+  return (uint32_t)((w * UINT64_C(0x9E3779B97F4A7C15)) >> 32);
+}
+
+// Whether an int64 is the integer the double made from it is, which is every
+// value in fifty-three bits and nothing past them.
+static inline int fits_double(int64_t k) {
+  return ((int64_t)((uint64_t)k << 11) >> 11) == k;
+}
+
 uint32_t tsi_hash_number(double kn) {
-  double d = kn == 0 ? 0 : kn;  // -0 and 0 are the same key
+  if (kn >= -0x1p63 && kn < 0x1p63) {
+    int64_t k = (int64_t)kn;
+    if ((double)k == kn) return hash_word((uint64_t)k);
+  }
   uint64_t bits;
-  memcpy(&bits, &d, 8);
-  if (isnan(d)) bits = UINT64_C(0x7ff8000000000000);
-  return tsi_hash_bytes((const char *)&bits, sizeof bits);
+  memcpy(&bits, &kn, sizeof bits);
+  if (kn != kn) bits = UINT64_C(0x7ff8000000000000);
+  return hash_word(bits);
+}
+
+// The same answer for a key the compiler holds as an `i64`. Past fifty-three
+// bits the double the table compares against has rounded, and the hash has to
+// be the hash of what the table holds. That case is out of line so the other
+// stays four instructions: written as one expression, the optimiser merged
+// the two into the double's range test and put a conversion and two compares
+// on every integer key.
+__attribute__((noinline, cold)) static uint32_t hash_rounded(int64_t k) {
+  return tsi_hash_number((double)k);
+}
+
+static inline uint32_t hash_int(int64_t k) {
+  if (__builtin_expect(!fits_double(k), 0)) return hash_rounded(k);
+  return hash_word((uint64_t)k);
 }
 
 // A tagged key, hashed by what its slot holds rather than by where the
@@ -963,15 +1015,22 @@ static void map_compact(TsMap *m) {
   m->used = w;
 }
 
-static MapEntry *map_find_entry(TsMap *m, double kn, TsString *ks) {
-  uint32_t h = map_hash(m, kn, ks);
-  uint64_t slot = h & (uint64_t)(m->index_cap - 1);
+// The index never names a dead entry: a delete zeroes its slot and rebuilds
+// the index, a clear zeroes the whole of it, and a rebuild skips what is not
+// live. So a probe reads the entry's hash and its key and nothing else.
+static MapEntry *map_find_hashed(TsMap *m, uint32_t h, double kn, TsString *ks) {
+  uint64_t mask = (uint64_t)(m->index_cap - 1);
+  uint64_t slot = h & mask;
   while (m->index[slot]) {
     MapEntry *e = &m->entries[m->index[slot] - 1];
-    if (e->live && e->hash == h && map_eq(m, e, kn, ks)) return e;
-    slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
+    if (e->hash == h && map_eq(m, e, kn, ks)) return e;
+    slot = (slot + 1) & mask;
   }
   return NULL;
+}
+
+static MapEntry *map_find_entry(TsMap *m, double kn, TsString *ks) {
+  return map_find_hashed(m, map_hash(m, kn, ks), kn, ks);
 }
 
 uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks) {
@@ -979,33 +1038,329 @@ uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks) {
   return entry ? &entry->val : NULL;
 }
 
-uint64_t *ts_map_slot_number(TsMap *m, double key) {
-  if (m->key_kind == 0) return ts_map_slot(m, key, NULL);
-  int64_t slots = map_sum(m);
-  for (uintptr_t tag = 0; tag < 8; tag++) {
-    if (TSI_SUM_KIND(slots, tag) != TSI_SUM_NUM) continue;
-    // Lookup never retains the probe, and numeric equality reads only its payload.
-    _Alignas(8) double probe = key;
-    return ts_map_slot(m, 0, (TsString *)((uintptr_t)&probe | tag));
+// The probes a table keyed by one kind takes, which the compiler calls where
+// the key's type is known. Each is the loop above with the kind's own hash
+// and comparison written in, small enough that the link-time pass puts it at
+// the call site: `benchmarks/core/map_typed.ts` is one of these per turn, and
+// through the general entry it was a call, a second call for the hash and two
+// kind tests, at three times bun's time; inline it is under bun's.
+//
+// A number compares by value with one exception, `NaN` being the same key as
+// itself, and `nan` says whether the probe is one so the test costs nothing
+// where the key came in as an integer.
+static inline MapEntry *map_find_num(TsMap *m, uint32_t h, double kn, int nan) {
+  uint64_t mask = (uint64_t)(m->index_cap - 1);
+  uint64_t slot = h & mask;
+  while (m->index[slot]) {
+    MapEntry *e = &m->entries[m->index[slot] - 1];
+    if (e->hash == h && (e->kn == kn || (nan && e->kn != e->kn))) return e;
+    slot = (slot + 1) & mask;
   }
   return NULL;
 }
 
-uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
-  if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->any == TSI_ANY_OPT_NUM
-      && (uint64_t)(uintptr_t)ks == UINT64_C(0x8000000000000000)) ks = NULL;
-  uint64_t *found = ts_map_slot(m, kn, ks);
-  if (found) {
-    // The entry keeps its original key, and the caller is about to overwrite
-    // the value through this slot, so the one already there is let go here.
-    if (m->vops && m->vops->drop) {
-      void *v;
-      memcpy(&v, found, 8);
-      m->vops->drop(v);
-      *found = 0;
-    }
-    return found;
+// Two keys whose hashes agree, compared by their bytes. Out of line because
+// what a probe by a string wants inline is the identity test in front of it,
+// which is what `m.get(keys[i])` hits every time; a key spelled twice pays
+// this call and the `memcmp` it makes either way.
+__attribute__((noinline)) static int str_key_eq(TsString *a, TsString *b) {
+  return a->len == b->len && memcmp(tsi_bytes(a), tsi_bytes(b), (size_t)a->len) == 0;
+}
+
+// A table keyed by strings never holds `undefined`, a store of one being a
+// read through null, so a probe by one finds nothing.
+static inline MapEntry *map_find_str(TsMap *m, uint32_t h, TsString *ks) {
+  uint64_t mask = (uint64_t)(m->index_cap - 1);
+  uint64_t slot = h & mask;
+  while (m->index[slot]) {
+    MapEntry *e = &m->entries[m->index[slot] - 1];
+    if (e->hash == h && (e->ks == ks || str_key_eq(e->ks, ks))) return e;
+    slot = (slot + 1) & mask;
   }
+  return NULL;
+}
+
+#ifdef TS_RC_CHECK
+static void map_want_kind(TsMap *m, int32_t key_kind) {
+  if (m->key_kind != key_kind)
+    rc_fail("a typed map operation reached a table keyed by another kind", m);
+}
+#else
+#define map_want_kind(m, key_kind) ((void)0)
+#endif
+
+uint64_t *ts_map_slot_int(TsMap *m, int64_t key) {
+  map_want_kind(m, TS_MAP_KEY_NUM);
+  MapEntry *entry = map_find_num(m, hash_int(key), (double)key, 0);
+  return entry ? &entry->val : NULL;
+}
+
+uint64_t *ts_map_slot_f64(TsMap *m, double key) {
+  map_want_kind(m, TS_MAP_KEY_NUM);
+  MapEntry *entry = map_find_num(m, tsi_hash_number(key), key, key != key);
+  return entry ? &entry->val : NULL;
+}
+
+uint64_t *ts_map_slot_str(TsMap *m, TsString *key) {
+  map_want_kind(m, TS_MAP_KEY_STR);
+  if (!key) return NULL;
+  MapEntry *entry = map_find_str(m, str_hash(key), key);
+  return entry ? &entry->val : NULL;
+}
+
+// A table keyed by a sum holds a number as a cell under the sum's tag for
+// numbers, and a string as its pointer under the tag for strings. A probe by
+// either compares what the slot holds, so the key the table would hold is
+// never built: `m.get(5)` on a `Map<any, V>` used to allocate a cell for the
+// probe and free it after, per lookup.
+//
+// The tag is found without a loop: the table is a nibble per tag, so the
+// nibbles equal to the kind are the zero nibbles of the table xor the kind
+// spread across every nibble, and the lowest zero nibble is a count of
+// trailing zeros away. Tag zero is the absent values and is masked off.
+static int sum_tag_of(int64_t slots, int kind) {
+  uint32_t nibbles = (uint32_t)slots ^ (0x11111111u * (uint32_t)kind);
+  uint32_t zero = ~nibbles & (nibbles - 0x11111111u) & 0x88888880u;
+  return zero ? (int)(__builtin_ctz(zero) / 4) : -1;
+}
+
+// The number a sum-keyed entry holds is copied into `kn` when it is added,
+// so a probe by a number compares the entry's own word rather than reading
+// the cell the key points at, exactly as the number-keyed probe does.
+static inline MapEntry *map_find_sum_num(TsMap *m, uint32_t h, double kn, int nan, uintptr_t tag) {
+  uint64_t mask = (uint64_t)(m->index_cap - 1);
+  uint64_t slot = h & mask;
+  while (m->index[slot]) {
+    MapEntry *e = &m->entries[m->index[slot] - 1];
+    if (e->hash == h && ((uintptr_t)e->ks & 7) == tag && (e->kn == kn || (nan && e->kn != e->kn)))
+      return e;
+    slot = (slot + 1) & mask;
+  }
+  return NULL;
+}
+
+static inline MapEntry *map_find_sum_str(TsMap *m, uint32_t h, TsString *ks, uintptr_t tag) {
+  uint64_t mask = (uint64_t)(m->index_cap - 1);
+  uint64_t slot = h & mask;
+  while (m->index[slot]) {
+    MapEntry *e = &m->entries[m->index[slot] - 1];
+    uintptr_t w = (uintptr_t)e->ks;
+    if (e->hash == h && (w & 7) == tag) {
+      TsString *held = (TsString *)(w & ~(uintptr_t)7);
+      if (held == ks || str_key_eq(held, ks)) return e;
+    }
+    slot = (slot + 1) & mask;
+  }
+  return NULL;
+}
+
+// The slot a number or a string has in a table of any key kind, for a lookup
+// through a type that does not say which: a `Map<any, any>` an `instanceof`
+// narrowed an `unknown` to. A table keyed by the other primitive holds no
+// such key, one keyed by objects compares by identity and so holds none
+// either, and one keyed by a sum is probed under the member's tag.
+// Out of line: a lookup through a type that does not say the kind is nearly
+// always on a table keyed by numbers, and this half carries the calls that
+// would keep the optimiser from lifting the table's shape out of the loop
+// around the other.
+__attribute__((noinline)) static uint64_t *map_slot_sum_num(TsMap *m, uint32_t h, double kn, int nan) {
+  if (m->key_kind == TS_MAP_KEY_STR || !m->kops) return NULL;
+  if (m->kops->any == TSI_ANY_OPT_NUM) {
+    uint64_t bits;
+    memcpy(&bits, &kn, sizeof bits);
+    if (kn == 0) bits = 0;
+    TsString *ks = (TsString *)(uintptr_t)bits;
+    MapEntry *e = map_find_entry(m, 0, ks);
+    return e ? &e->val : NULL;
+  }
+  int tag = sum_tag_of(m->kops->sum, TSI_SUM_NUM);
+  if (tag < 0) return NULL;
+  MapEntry *e = map_find_sum_num(m, h, kn, nan, (uintptr_t)tag);
+  return e ? &e->val : NULL;
+}
+
+uint64_t *ts_map_slot_number(TsMap *m, double key) {
+  if (m->key_kind == TS_MAP_KEY_NUM) return ts_map_slot_f64(m, key);
+  return map_slot_sum_num(m, tsi_hash_number(key), key, key != key);
+}
+
+// The same probes for a table the compiler knows is keyed by a sum, under
+// the tag that sum holds the member's kind at: `Map<any, V>` and
+// `Map<string | number, V>` are built with the sum's own operations and
+// nothing narrower ever stands in for one, so the tag is a constant at the
+// call and neither the kind nor the table is asked.
+uint64_t *ts_map_slot_sum_int(TsMap *m, int64_t key, int64_t tag) {
+  map_want_kind(m, TS_MAP_KEY_OBJ);
+  MapEntry *e = map_find_sum_num(m, hash_int(key), (double)key, 0, (uintptr_t)tag);
+  return e ? &e->val : NULL;
+}
+
+uint64_t *ts_map_slot_sum_f64(TsMap *m, double key, int64_t tag) {
+  map_want_kind(m, TS_MAP_KEY_OBJ);
+  MapEntry *e = map_find_sum_num(m, tsi_hash_number(key), key, key != key, (uintptr_t)tag);
+  return e ? &e->val : NULL;
+}
+
+uint64_t *ts_map_slot_sum_str(TsMap *m, TsString *key, int64_t tag) {
+  map_want_kind(m, TS_MAP_KEY_OBJ);
+  if (!key) return NULL;
+  MapEntry *e = map_find_sum_str(m, str_hash(key), key, (uintptr_t)tag);
+  return e ? &e->val : NULL;
+}
+
+uint64_t *ts_map_slot_integer(TsMap *m, int64_t key) {
+  if (m->key_kind == TS_MAP_KEY_NUM) return ts_map_slot_int(m, key);
+  return map_slot_sum_num(m, hash_int(key), (double)key, 0);
+}
+
+uint64_t *ts_map_slot_string(TsMap *m, TsString *key) {
+  if (m->key_kind == TS_MAP_KEY_STR) return ts_map_slot_str(m, key);
+  if (m->key_kind == TS_MAP_KEY_NUM || !m->kops || !key) return NULL;
+  if (m->kops->any == TSI_ANY_OPT_NUM) return NULL;
+  int tag = sum_tag_of(m->kops->sum, TSI_SUM_STR);
+  if (tag < 0) return NULL;
+  MapEntry *e = map_find_sum_str(m, str_hash(key), key, (uintptr_t)tag);
+  return e ? &e->val : NULL;
+}
+
+// What a slot holds, read as `number | undefined` under whatever the table's
+// values are, or `TS_MAP_NOT_A_NUMBER` where the slot holds something that is
+// not a number and not an absence, which is what a narrowing throws on. The
+// answer is a third spare NaN beside the two an optional number uses, for the
+// same reason those are: a program's arithmetic never makes one.
+//
+// A table's number values are always a double's bits, whichever of the two
+// number tables its values were declared with, because every store converts
+// first; an array's payload is not, which is why `ts_array_unknown_next`
+// reads the two apart and this does not.
+//
+// The two number tables are asked first and as a pair, because a table read
+// through `unknown` is nearly always one of them, and a compare is what a
+// loop can carry where a switch is a jump through a table.
+uint64_t ts_map_slot_read_number(TsMap *m, const uint64_t *slot) {
+  uint64_t bits = *slot;
+  const TsElemOps *ops = m->vops;
+  int32_t any = ops ? ops->any : TSI_ANY_NONE;
+  if (__builtin_expect(any == TSI_ANY_F64 || any == TSI_ANY_INT, 1)) return bits;
+  if (any == TSI_ANY_OPT_NUM) return bits;
+  if (any == TSI_ANY_UNKNOWN) {
+    uintptr_t w = (uintptr_t)bits;
+    if (!w) return TS_OPT_NUM_UNDEF;
+    if ((const void *)w == tsi_null) return TS_OPT_NUM_NULL;
+    if (TSI_SUM_KIND(ops->sum, w & 7) != TSI_SUM_NUM) return TS_MAP_NOT_A_NUMBER;
+    uint64_t held;
+    memcpy(&held, (const void *)(w & ~(uintptr_t)7), sizeof held);
+    return held;
+  }
+  if (any == TSI_ANY_BOOL) return TS_MAP_NOT_A_NUMBER;
+  // A pointer, whose absences are the null pointer and the null block.
+  if (!bits) return TS_OPT_NUM_UNDEF;
+  if ((const void *)(uintptr_t)bits == tsi_null) return TS_OPT_NUM_NULL;
+  return TS_MAP_NOT_A_NUMBER;
+}
+
+// The same question for `string | undefined`, in two halves: whether the slot
+// holds one or an absence, and the string, with a reference of its own the
+// way a helper's answer always has one.
+int32_t ts_map_slot_holds_string(TsMap *m, const uint64_t *slot) {
+  uint64_t bits = *slot;
+  uintptr_t w = (uintptr_t)bits;
+  const TsElemOps *ops = m->vops;
+  switch (ops ? ops->any : TSI_ANY_NONE) {
+    case TSI_ANY_STR: return 1;
+    case TSI_ANY_UNKNOWN:
+      return !w || (const void *)w == tsi_null || TSI_SUM_KIND(ops->sum, w & 7) == TSI_SUM_STR;
+    case TSI_ANY_OPT_NUM:
+      return bits == TS_OPT_NUM_UNDEF || bits == TS_OPT_NUM_NULL;
+    case TSI_ANY_F64:
+    case TSI_ANY_INT:
+    case TSI_ANY_BOOL:
+      return 0;
+    default:
+      return !w || (const void *)w == tsi_null;
+  }
+}
+
+TsString *ts_map_slot_read_string(TsMap *m, const uint64_t *slot) {
+  uint64_t bits = *slot;
+  uintptr_t w = (uintptr_t)bits;
+  switch (m->vops ? m->vops->any : TSI_ANY_NONE) {
+    case TSI_ANY_OPT_NUM:
+      return bits == TS_OPT_NUM_NULL ? (TsString *)tsi_null : NULL;
+    case TSI_ANY_UNKNOWN:
+      if (w && (const void *)w != tsi_null) w &= ~(uintptr_t)7;
+      break;
+    default: break;
+  }
+  TsString *s = (TsString *)w;
+  if (s && (const void *)s != tsi_null) ts_str_dup(s);
+  return s;
+}
+
+// Whether a slot of this table can be read back as an `unknown` without the
+// table's own query: every kind an `unknown` has a shape for. A class or a
+// narrower sum has none, and the query the compiler wrote for the table's
+// type is what converts those.
+int32_t ts_map_values_boxable(TsMap *m) {
+  const TsElemOps *ops = m->vops;
+  switch (ops ? ops->any : TSI_ANY_NONE) {
+    case TSI_ANY_UNKNOWN: case TSI_ANY_OPT_NUM: case TSI_ANY_F64: case TSI_ANY_INT:
+    case TSI_ANY_BOOL: case TSI_ANY_STR: case TSI_ANY_ARR: case TSI_ANY_REC:
+      return 1;
+    default: return 0;
+  }
+}
+
+// A slot's value as an `unknown`, for a lookup through a type that does not
+// say what the values are; `ts_map_values_boxable` has said the table's can
+// be. The answer belongs to the caller: a cell for a number, and a reference
+// taken on anything counted.
+uint64_t ts_map_slot_unknown(TsMap *m, const uint64_t *slot) {
+  uint64_t bits = *slot;
+  const TsElemOps *ops = m->vops;
+  void *value = (void *)(uintptr_t)bits;
+  int kind;
+  switch (ops->any) {
+    case TSI_ANY_UNKNOWN:
+      if (ops->dup) ops->dup(value);
+      return bits;
+    case TSI_ANY_OPT_NUM:
+      if (bits == TS_OPT_NUM_UNDEF) return 0;
+      if (bits == TS_OPT_NUM_NULL) return (uint64_t)(uintptr_t)tsi_null;
+      [[fallthrough]];
+    case TSI_ANY_F64:
+    case TSI_ANY_INT:
+      value = ts_alloc_raw(8, TS_OBJ_PLAIN);
+      memcpy(value, &bits, sizeof bits);
+      return (uint64_t)(uintptr_t)tsi_unknown(value, TSI_UNK_NUM);
+    case TSI_ANY_BOOL:
+      return (uint64_t)(uintptr_t)(bits ? tsi_unknown_true : tsi_unknown_false);
+    case TSI_ANY_STR: kind = TSI_UNK_STR; break;
+    case TSI_ANY_ARR: kind = TSI_UNK_ARR; break;
+    case TSI_ANY_REC: kind = TSI_UNK_REC; break;
+    default: trap("a map's values have no unknown shape");
+  }
+  if (!value || value == tsi_null) return bits;
+  if (ops->dup) ops->dup(value);
+  return (uint64_t)(uintptr_t)tsi_unknown(value, kind);
+}
+
+// The entry keeps its original key, and the caller is about to overwrite the
+// value through this slot, so the one already there is let go here.
+static uint64_t *map_replace(TsMap *m, MapEntry *e) {
+  if (m->vops && m->vops->drop) {
+    void *v;
+    memcpy(&v, &e->val, 8);
+    m->vops->drop(v);
+    e->val = 0;
+  }
+  return &e->val;
+}
+
+// Room for one more entry. Out of line for the same reason `grow_to` is: a
+// store whose common path is a compare and a bump inlines into the program
+// only while the growth it carries does not count against it.
+__attribute__((noinline, cold)) static void map_grow(TsMap *m) {
   if (m->used == m->cap) {
     if (!m->iterators) map_compact(m);
     if (m->used * 2 > m->cap) {
@@ -1024,12 +1379,25 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
     map_reindex(m, m->index_cap);
   }
   if ((m->len + 1) * 4 > m->index_cap * 3) map_reindex(m, m->index_cap * 2);
-  uint32_t h = map_hash(m, kn, ks);
+}
+
+// A new entry under a hash already computed, taking the key's reference.
+static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
+  if (m->used == m->cap || (m->len + 1) * 4 > m->index_cap * 3) map_grow(m);
   if (m->key_kind == TS_MAP_KEY_STR) ts_str_dup(ks);
   else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->dup) m->kops->dup(ks);
   MapEntry *e = &m->entries[m->used];
-  e->kn = kn;
+  // `set` and `add` both normalise `-0` to `+0`, so the key a program reads
+  // back is what node answers; the hash already treated them as one key.
+  e->kn = kn == 0 ? 0 : kn;
   e->ks = ks;
+  // A sum holding a number keeps the number beside the cell, for the probe
+  // by a bare number to compare against.
+  if (m->key_kind == TS_MAP_KEY_OBJ && ks && m->kops) {
+    uintptr_t w = (uintptr_t)ks;
+    if (m->kops->any != TSI_ANY_OPT_NUM && TSI_SUM_KIND(m->kops->sum, w & 7) == TSI_SUM_NUM)
+      memcpy(&e->kn, (const void *)(w & ~(uintptr_t)7), sizeof e->kn);
+  }
   e->val = 0;
   e->hash = h;
   e->live = 1;
@@ -1042,16 +1410,58 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
   return &e->val;
 }
 
+uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
+  if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->any == TSI_ANY_OPT_NUM
+      && (uint64_t)(uintptr_t)ks == UINT64_C(0x8000000000000000)) ks = NULL;
+  uint32_t h = map_hash(m, kn, ks);
+  MapEntry *found = map_find_hashed(m, h, kn, ks);
+  return found ? map_replace(m, found) : map_append(m, h, kn, ks);
+}
+
 void tsi_map_set_enumerable(TsMap *m, TsString *key, int enumerable) {
   MapEntry *entry = map_find_entry(m, 0, key);
   if (entry) entry->enumerable = enumerable != 0;
 }
 
-void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits) {
+// The value's reference is taken before the old one is let go, so
+// `m.set(k, m.get(k))` hands the slot the reference it already held.
+static inline void map_value_dup(TsMap *m, uint64_t bits) {
   void *value;
   memcpy(&value, &bits, sizeof value);
   if (m->vops && m->vops->dup) m->vops->dup(value);
+}
+
+void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits) {
+  map_value_dup(m, bits);
   uint64_t *slot = ts_map_insert(m, kn, ks);
+  *slot = bits;
+}
+
+void ts_map_set_int(TsMap *m, int64_t key, uint64_t bits) {
+  map_want_kind(m, TS_MAP_KEY_NUM);
+  map_value_dup(m, bits);
+  uint32_t h = hash_int(key);
+  double kn = (double)key;
+  MapEntry *found = map_find_num(m, h, kn, 0);
+  uint64_t *slot = found ? map_replace(m, found) : map_append(m, h, kn, NULL);
+  *slot = bits;
+}
+
+void ts_map_set_f64(TsMap *m, double key, uint64_t bits) {
+  map_want_kind(m, TS_MAP_KEY_NUM);
+  map_value_dup(m, bits);
+  uint32_t h = tsi_hash_number(key);
+  MapEntry *found = map_find_num(m, h, key, key != key);
+  uint64_t *slot = found ? map_replace(m, found) : map_append(m, h, key, NULL);
+  *slot = bits;
+}
+
+void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
+  map_want_kind(m, TS_MAP_KEY_STR);
+  map_value_dup(m, bits);
+  uint32_t h = str_hash(key);
+  MapEntry *found = map_find_str(m, h, key);
+  uint64_t *slot = found ? map_replace(m, found) : map_append(m, h, 0, key);
   *slot = bits;
 }
 
@@ -1188,6 +1598,11 @@ void *ts_map_query(TsMap *m, void *key, int64_t operation,
 int32_t ts_map_matches(TsMap *m, int32_t key_kind,
                        const TsElemOps *kops, const TsElemOps *vops) {
   return m->key_kind == key_kind && m->kops == kops && m->vops == vops;
+}
+
+// Whether the table's values are exactly this type's, so a slot reads as one.
+int32_t ts_map_values_are(TsMap *m, const TsElemOps *vops) {
+  return m->vops == vops;
 }
 
 void *ts_map_property_get(void *value, TsString *name) {

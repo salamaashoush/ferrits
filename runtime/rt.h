@@ -372,6 +372,9 @@ typedef struct TsString {
 // one of these has to say so in `crates/tsllvm/src/rt/`, where the return type is `double`.
 #define TS_OPT_NUM_UNDEF 0x7FF8000000000011ull
 #define TS_OPT_NUM_NULL 0x7FF8000000000012ull
+// What `ts_map_slot_read_number` answers for a slot holding neither a number
+// nor an absence: the next spare NaN, which `crates/tsllvm/src/ty.rs` names too.
+#define TS_MAP_NOT_A_NUMBER 0x7FF8000000000013ull
 
 static inline double tsi_opt_num_absent(void) {
   double d;

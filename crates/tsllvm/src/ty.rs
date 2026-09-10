@@ -2961,6 +2961,9 @@ pub fn describable(elem: &Ty) -> bool {
 /// compared with itself, which is the whole point and also the trap.
 pub const OPT_NUM_UNDEF: u64 = 0x7FF8_0000_0000_0011;
 pub const OPT_NUM_NULL: u64 = 0x7FF8_0000_0000_0012;
+/// The third, which `ts_map_slot_read_number` answers for a slot that holds
+/// neither a number nor an absence. `runtime/rt.h` names it beside the two.
+pub const MAP_NOT_A_NUMBER: u64 = 0x7FF8_0000_0000_0013;
 
 /// Whether `T | null` has to put `T` on the heap to make room for the absence.
 ///

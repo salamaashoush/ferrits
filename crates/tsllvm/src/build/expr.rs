@@ -108,6 +108,11 @@ impl<'a> Builder<'a> {
                 {
                     return Ok(result);
                 }
+                if let (Some(want), Expression::CallExpression(call)) = (&want, &t.expression)
+                    && let Some(result) = self.dynamic_map_narrow(call, want)?
+                {
+                    return Ok(result);
+                }
                 let (rv, got, r) = self.expr(&t.expression)?;
                 match want {
                     Some(w)
@@ -1085,8 +1090,7 @@ impl<'a> Builder<'a> {
         }
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
-        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
-        self.terminate(Term::Goto(join));
+        self.terminate(Term::Unreachable);
         self.start(join);
         (RValue::Use(Operand::Copy(Place::Local(out))), want, repr)
     }
@@ -1168,7 +1172,7 @@ impl<'a> Builder<'a> {
         self.a.slot_of(of, &Ty::Described).map_or(0, |(_, t)| t)
     }
 
-    fn tagged_member_for(&self, of: &Ty, ty: &Ty) -> Option<Ty> {
+    pub(in crate::build) fn tagged_member_for(&self, of: &Ty, ty: &Ty) -> Option<Ty> {
         let members = self.a.tagged_members(of)?;
         members
             .iter()
@@ -1281,7 +1285,7 @@ impl<'a> Builder<'a> {
         self.start(bad);
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
-        self.terminate(Term::Goto(good));
+        self.terminate(Term::Unreachable);
         self.start(good);
         true
     }
@@ -1329,7 +1333,7 @@ impl<'a> Builder<'a> {
     }
 
     /// `convert` with the guard already made.
-    fn convert_unguarded(&mut self, rv: RValue, ty: Ty, repr: Repr, want: &Ty, wr: Repr) -> (RValue, Ty, Repr) {
+    pub(in crate::build) fn convert_unguarded(&mut self, rv: RValue, ty: Ty, repr: Repr, want: &Ty, wr: Repr) -> (RValue, Ty, Repr) {
         let was = std::mem::replace(&mut self.guarded, true);
         let out = self.convert(rv, ty, repr, want, wr);
         self.guarded = was;
@@ -1961,10 +1965,25 @@ impl<'a> Builder<'a> {
         // declaration has. Reading `number | undefined` as `number` after the
         // undefined case is excluded has to read the box, so the narrowed type
         // is what the read produces.
+        //
+        // A binding nothing ever writes holds what its initialiser or its
+        // argument made it, so what the checker proved at the test that
+        // narrowed it still holds at this read, and the read takes the value
+        // without asking the tag again. A binding written anywhere keeps the
+        // test: an assignment inside a callback between the test and the read
+        // is what the checker does not see, and the test is what stops that
+        // being a wrong load. Inside a loop over a `Map<any, any>` narrowed
+        // from an `unknown` the test was six instructions and a branch per
+        // turn, and the reason the table's shape could not be lifted out.
         let node = id.node_id();
         match self.node_ty_opt(node) {
             Some(narrowed) if narrowed != ty && !self.no_narrow => {
                 let wr = self.node_repr_opt(node).unwrap_or(repr);
+                let settled = self.sem().scoping().get_reference(id.reference_id()).symbol_id()
+                    .is_some_and(|s| !self.sem().scoping().symbol_is_mutated(s));
+                if settled {
+                    return Ok(self.convert_unguarded(rv, ty, repr, &narrowed, wr));
+                }
                 Ok(self.convert(rv, ty, repr, &narrowed, wr))
             }
             _ => Ok((rv, ty, repr)),
@@ -3363,6 +3382,11 @@ impl<'a> Builder<'a> {
         let node = node_id_of_logical(l);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+        if l.operator == LogicalOperator::Coalesce
+            && let Some(result) = self.lookup_or(&l.left, &l.right, &ty, repr)?
+        {
+            return Ok(result);
+        }
         let out = self.temp(ty.clone(), repr);
 
         let rhs = self.fresh();

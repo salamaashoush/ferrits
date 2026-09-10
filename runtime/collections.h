@@ -35,6 +35,7 @@ void *ts_map_query(TsMap *m, void *key, int64_t operation,
                    void *(*fallback)(void *, void *, int64_t));
 int32_t ts_map_matches(TsMap *m, int32_t key_kind,
                        const TsElemOps *kops, const TsElemOps *vops);
+int32_t ts_map_values_are(TsMap *m, const TsElemOps *vops);
 void tsi_map_persist(TsMap *m);
 // Whether this table stands for an object made without a prototype, which
 // `console.log` prints in front of it. Set by `querystring.parse` and read by
@@ -46,10 +47,30 @@ int32_t ts_map_is_null_proto(const TsMap *m);
 // entry nor releases the value that is there, which is what a caller that
 // wants to combine the two rather than replace one needs.
 uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks);
+// The same, for a table the compiler knows the key kind of: a number as an
+// integer or a double, or a string. Each is the general probe with the kind's
+// hash and comparison written in and no test of `key_kind`, which is what lets
+// the link-time pass put the lookup at the call site.
+uint64_t *ts_map_slot_int(TsMap *m, int64_t key);
+uint64_t *ts_map_slot_f64(TsMap *m, double key);
+uint64_t *ts_map_slot_str(TsMap *m, TsString *key);
 uint64_t *ts_map_slot_number(TsMap *m, double key);
+uint64_t *ts_map_slot_integer(TsMap *m, int64_t key);
+uint64_t *ts_map_slot_sum_int(TsMap *m, int64_t key, int64_t tag);
+uint64_t *ts_map_slot_sum_f64(TsMap *m, double key, int64_t tag);
+uint64_t *ts_map_slot_sum_str(TsMap *m, TsString *key, int64_t tag);
+uint64_t *ts_map_slot_string(TsMap *m, TsString *key);
+uint64_t ts_map_slot_read_number(TsMap *m, const uint64_t *slot);
+int32_t ts_map_slot_holds_string(TsMap *m, const uint64_t *slot);
+TsString *ts_map_slot_read_string(TsMap *m, const uint64_t *slot);
+int32_t ts_map_values_boxable(TsMap *m);
+uint64_t ts_map_slot_unknown(TsMap *m, const uint64_t *slot);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
 // Borrow a value, retaining it before releasing the previous entry.
 void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits);
+void ts_map_set_int(TsMap *m, int64_t key, uint64_t bits);
+void ts_map_set_f64(TsMap *m, double key, uint64_t bits);
+void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits);
 // Removing an entry, which releases the key and the value through the tables
 // the map was made with. A `Set` of objects is keyed by the pointer, so this
 // is how a socket leaves `wss.clients`.

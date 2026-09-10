@@ -436,8 +436,8 @@ impl<'a> Builder<'a> {
                 Operand::Const(Const::Bool(true))
             }
             Ty::Dict(_) => {
-                let slot_rv = self.rt_call_args("ts_map_slot", vec![object.clone(), Operand::Const(Const::F64(0)), key.clone()]);
-                self.used_rt.insert("ts_map_slot");
+                let slot_rv = self.rt_call_args("ts_map_slot_str", vec![object.clone(), key.clone()]);
+                self.used_rt.insert("ts_map_slot_str");
                 let slot = self.into_temp(slot_rv, Ty::Undef, Repr::F64);
                 let cond = self.into_temp(RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
                 let found = self.fresh();
