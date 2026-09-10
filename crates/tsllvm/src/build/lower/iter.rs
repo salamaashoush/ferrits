@@ -281,7 +281,7 @@ impl<'a> Builder<'a> {
                 }
             })
             .collect();
-        Ok((RValue::Object { shape: idx, fields, present: u32::MAX, spread: Vec::new() }, ty, Repr::F64))
+        Ok((RValue::Object { shape: idx, fields, present: u32::MAX, spread: Vec::new(), on_stack: false }, ty, Repr::F64))
     }
 
     /// `it.next()` on an async generator: `Promise<{ value, done }>`.
@@ -443,7 +443,7 @@ impl<'a> Builder<'a> {
                 }
             })
             .collect();
-        let obj = self.into_temp(RValue::Object { shape: shape_idx, fields, present: u32::MAX, spread: Vec::new() }, result.clone(), Repr::F64);
+        let obj = self.into_temp(RValue::Object { shape: shape_idx, fields, present: u32::MAX, spread: Vec::new(), on_stack: false }, result.clone(), Repr::F64);
         self.terminate(Term::Return(Some(obj)));
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
@@ -509,7 +509,7 @@ impl<'a> Builder<'a> {
                 }
             })
             .collect();
-        Ok((RValue::Object { shape: idx, fields, present: u32::MAX, spread: Vec::new() }, ty, Repr::F64))
+        Ok((RValue::Object { shape: idx, fields, present: u32::MAX, spread: Vec::new(), on_stack: false }, ty, Repr::F64))
     }
 }
 
@@ -813,7 +813,7 @@ pub fn zip<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             // that ran out is what stops the walk rather than what leaves a
             // hole.
             let present = if items.len() >= 32 { u32::MAX } else { (1u32 << items.len()) - 1 };
-            RValue::Object { shape: *i, fields: items, present, spread: Vec::new() }
+            RValue::Object { shape: *i, fields: items, present, spread: Vec::new(), on_stack: false }
         },
         other => {
             return err(b.file, cx.span, format!("a zipped step is not a `{other}`"));

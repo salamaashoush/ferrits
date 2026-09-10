@@ -532,9 +532,20 @@ impl<'a> Builder<'a> {
                 Some(g) => g.body().map(|b| self.build_one(&sig, g.params(), b, g.span())),
                 None => None,
             };
+            // The storage-taking variant, where a caller was found to want
+            // one, exactly as a function without type parameters gets it.
+            let built_out = match found {
+                Some(g) if self.a.out_bodies.contains(&sig.ll_name) => {
+                    g.body().map(|b| self.build_one_out(&sig, g.params(), b, g.span()))
+                }
+                _ => None,
+            };
             self.file = save_file;
             self.scope = save_scope;
             if let Some(r) = built {
+                out.push(r?);
+            }
+            if let Some(r) = built_out {
                 out.push(r?);
             }
             // An `async` or generator instance needs its spawner too, which
@@ -1006,10 +1017,11 @@ impl<'a> Builder<'a> {
 
         self.ret_slot_optional = optional;
         if out {
-            let Ty::Class(d) = sig.ret.inner().clone() else {
-                return err(self.file, span, "an out-parameter body must answer with a class");
-            };
-            let slot = self.body.new_local(Ty::Class(d), Repr::F64, Some("out".into()));
+            let storage = sig.ret.inner().clone();
+            if !matches!(storage, Ty::Class(_) | Ty::Shape(_)) {
+                return err(self.file, span, "an out-parameter body must answer with a class or a layout");
+            }
+            let slot = self.body.new_local(storage, Repr::F64, Some("out".into()));
             self.body.params.push(slot);
             self.ret_slot = Some(slot);
         }
@@ -1158,10 +1170,11 @@ impl<'a> Builder<'a> {
 
         self.ret_slot_optional = optional;
         if out {
-            let Ty::Class(d) = sig.ret.inner().clone() else {
-                return err(self.file, span, "an out-parameter body must answer with a class");
-            };
-            let slot = self.body.new_local(Ty::Class(d), Repr::F64, Some("out".into()));
+            let storage = sig.ret.inner().clone();
+            if !matches!(storage, Ty::Class(_) | Ty::Shape(_)) {
+                return err(self.file, span, "an out-parameter body must answer with a class or a layout");
+            }
+            let slot = self.body.new_local(storage, Repr::F64, Some("out".into()));
             self.body.params.push(slot);
             self.ret_slot = Some(slot);
         }

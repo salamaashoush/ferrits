@@ -5682,11 +5682,22 @@ impl<'a> Emitter<'a> {
                 self.line(format!("store i64 {len}, ptr {p}"));
                 (obj, "ptr".into())
             }
-            RValue::Object { shape, fields, present, spread } => {
+            RValue::Object { shape, fields, present, spread, on_stack } => {
                 let size = self.a.shapes.get(*shape as usize).map(|s| s.size).unwrap_or(8);
-                self.rt_used("ts_alloc");
                 let obj = self.t();
-                self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                if *on_stack {
+                    // The frame's, on the same terms as a frame object of a
+                    // class: eight header bytes zeroed once in the entry
+                    // block, which read as persistent.
+                    let raw = self.t();
+                    let ty = format!("{{ [8 x i8], %S.{shape} }}");
+                    self.frame_allocas.push(format!("{raw} = alloca {ty}, align 16"));
+                    self.frame_allocas.push(format!("store [8 x i8] zeroinitializer, ptr {raw}"));
+                    self.line(format!("{obj} = getelementptr inbounds {ty}, ptr {raw}, i32 0, i32 1"));
+                } else {
+                    self.rt_used("ts_alloc");
+                    self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                }
                 if let Some(k) = self.kind_word(&FieldOwner::Shape(*shape)) {
                     let kp = self.t();
                     self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));

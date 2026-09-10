@@ -20,14 +20,15 @@ struct Escapes {
     /// `...rest` packs what it is given into an array, and a body this pass
     /// declined to read says nothing at all.
     keeps: Vec<bool>,
-    /// The class every `return` in this body builds on the spot.
+    /// The layout every `return` in this body builds on the spot: a class
+    /// through `new`, or a shape through an object literal.
     ///
     /// Such a body has nothing to say about where the object lives: it cannot
     /// put one in its own frame, that frame being gone before the caller reads
     /// it, and nothing else in the body ever sees it. So the storage is the
     /// caller's, and `a.add(b)` costs an allocation only where the caller
     /// needed one anyway.
-    fresh: Option<String>,
+    fresh: Option<Ty>,
     /// The bodies this one's answers come from, where a `return` hands on what
     /// another call built. Each needs its own storage-taking variant, or this
     /// one has nothing to write into what it was given.
@@ -129,7 +130,7 @@ impl<'a> Visit<'a> for Mentions<'_, 'a> {
 struct FreshCheck<'x, 'a> {
     inf: &'x Infer<'a>,
     sums: &'x Summaries,
-    want: &'x str,
+    want: &'x Ty,
     /// The declared answer admits `undefined`, so a `return undefined` is one
     /// of the shapes rather than the end of the question.
     optional: bool,
@@ -145,12 +146,25 @@ impl<'a> FreshCheck<'_, 'a> {
     fn answers_fresh(&mut self, e: &Expression<'a>) -> bool {
         match e {
             Expression::NewExpression(n) => {
-                self.inf.new_class_name(n).as_deref() == Some(self.want)
+                matches!(self.want, Ty::Class(d) if self.inf.new_class_name(n).as_deref() == Some(d))
+            }
+            // A literal written out in full, each property a name and a
+            // value: a spread, a computed key or an accessor is a literal the
+            // caller's storage cannot be built into one field at a time.
+            Expression::ObjectExpression(o) => {
+                matches!(self.want, Ty::Shape(_))
+                    && self.inf.ty_at(o.node_id()).inner() == self.want
+                    && o.properties.iter().all(|p| match p {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            !p.computed && !p.method && p.kind == PropertyKind::Init
+                        }
+                        ObjectPropertyKind::SpreadProperty(_) => false,
+                    })
             }
             Expression::CallExpression(c) => {
                 let Some(key) = self.inf.callee_key(c) else { return false };
                 let Some(sum) = self.sums.get(&key) else { return false };
-                if sum.fresh.as_deref() != Some(self.want) {
+                if sum.fresh.as_ref() != Some(self.want) {
                     return false;
                 }
                 // A body that may answer with nothing cannot stand in for one
@@ -210,6 +224,10 @@ struct Callable<'a> {
     file: FileId,
     func: &'a Function<'a>,
     ret: Ty,
+    /// The type scope the body is read under: an instantiation of a generic
+    /// function is the declaration's body under the scope the checker typed
+    /// that instantiation in, and is a callable of its own under its own key.
+    scope: u32,
 }
 
 /// What reading one body's `return`s found: the class its answers are built
@@ -217,7 +235,7 @@ struct Callable<'a> {
 /// with nothing at all.
 #[derive(Default)]
 struct Fresh {
-    class: Option<String>,
+    storage: Option<Ty>,
     delegates: Vec<String>,
     optional: bool,
 }
@@ -235,9 +253,9 @@ enum Scope<'a> {
 enum Site {
     /// The `new` that built it.
     New(NodeId),
-    /// The call that built one and handed it back, the body that did, and
-    /// whether that body may answer with nothing.
-    Call(NodeId, String, String, bool),
+    /// The call that built one and handed it back, the body that did, the
+    /// layout of the storage, and whether that body may answer with nothing.
+    Call(NodeId, String, Ty, bool),
     /// The call whose rest array the callee neither keeps nor resizes.
     Rest(NodeId),
 }
@@ -381,10 +399,10 @@ impl<'a> Infer<'a> {
             Site::New(node) => {
                 self.a.stack_new.insert(node);
             }
-            Site::Call(node, func, class, optional) => {
+            Site::Call(node, func, storage, optional) => {
                 self.a
                     .stack_call
-                    .insert(node, StackCall { func: func.clone(), class, optional });
+                    .insert(node, StackCall { func: func.clone(), storage, optional });
                 self.need_out_body(func, sums);
             }
             Site::Rest(node) => {
@@ -448,8 +466,11 @@ impl<'a> Infer<'a> {
                     continue;
                 }
                 self.file = c.file;
+                let saved_scope = std::mem::replace(&mut self.scope, c.scope);
                 let e = self.body_escapes(c.func, &sums);
-                round.push((i, e, self.body_fresh(c.func, &c.ret, &sums)));
+                let fresh = self.body_fresh(c.func, &c.ret, &sums);
+                self.scope = saved_scope;
+                round.push((i, e, fresh));
             }
             let mut changed = false;
             for (i, e, fresh) in round {
@@ -467,9 +488,9 @@ impl<'a> Infer<'a> {
                         changed = true;
                     }
                 }
-                if fresh.class.is_some() {
+                if fresh.storage.is_some() {
                     changed |= cur.fresh.is_none();
-                    cur.fresh = fresh.class;
+                    cur.fresh = fresh.storage;
                     cur.delegates = fresh.delegates;
                     cur.fresh_opt = fresh.optional;
                 }
@@ -494,7 +515,30 @@ impl<'a> Infer<'a> {
     /// their own under a name this does not have, so a summary filed under the
     /// declaration's name would be read by a call that runs different code.
     fn collect_callables(&self, program: &'a Program<'a>, out: &mut Vec<Callable<'a>>) {
-        for stmt in crate::loader::top_level(&program.body) {
+        let top = crate::loader::top_level(&program.body);
+        // An instantiation is the declaration's body under the scope it was
+        // typed in, filed under the key the call sites resolve to, so a call
+        // to `pair<number>` reads what that body does with numbers.
+        for inst in &self.a.instances {
+            if inst.file != self.file {
+                continue;
+            }
+            let Some(f) = top.iter().filter_map(|t| t.as_fn()).find(|f| f.node_id() == inst.node) else {
+                continue;
+            };
+            if f.body.is_none() {
+                continue;
+            }
+            let Some(sig) = self.a.fns.get(&inst.key) else { continue };
+            out.push(Callable {
+                key: sig.ll_name.clone(),
+                file: self.file,
+                func: f,
+                ret: sig.ret.clone(),
+                scope: inst.scope,
+            });
+        }
+        for stmt in top {
             match stmt {
                 crate::loader::Top::Fn(f) => {
                     if f.type_parameters.is_some() || f.body.is_none() {
@@ -507,6 +551,7 @@ impl<'a> Infer<'a> {
                         file: self.file,
                         func: f,
                         ret: sig.ret.clone(),
+                        scope: self.scope,
                     });
                 }
                 // A generic arrow is a generic function, and the sentence
@@ -545,6 +590,7 @@ impl<'a> Infer<'a> {
                                 file: self.file,
                                 func: &m.value,
                                 ret: sig.ret.clone(),
+                                scope: self.scope,
                             });
                             continue;
                         }
@@ -565,6 +611,7 @@ impl<'a> Infer<'a> {
                             file: self.file,
                             func: &m.value,
                             ret: sig.ret.clone(),
+                            scope: self.scope,
                         });
                     }
                 }
@@ -591,47 +638,59 @@ impl<'a> Infer<'a> {
         if suspends(f) {
             return none;
         }
-        let (d, optional) = match ret {
-            Ty::Class(d) => (d, false),
+        let (storage, optional) = match ret {
+            Ty::Class(_) | Ty::Shape(_) => (ret.clone(), false),
             // `T | undefined` and nothing else: `| null` would need the caller
             // to know which absence it was handed, and one absent answer is
             // what the shape is for.
             Ty::Opt(inner, n) if n.undef && !n.null => match &**inner {
-                Ty::Class(d) => (d, true),
+                Ty::Class(_) | Ty::Shape(_) => ((**inner).clone(), true),
                 _ => return none,
             },
             _ => return none,
         };
-        let Some(info) = self.a.classes.get(d) else { return none };
-        // A class in a hierarchy is released through its vtable, and that path
-        // ends in `ts_free` on the block. Handing a caller's frame slot to it
-        // is a double free, which is what lifting this line produced: the TUI
-        // golden scenes died in `free(): double free detected in tcache 2`
-        // before any of them drew a frame. The receiver of such a call may
-        // still stay in the frame; it is the storage for the *answer* that
-        // cannot, because only the answer is released as an object.
-        if info.polymorphic || info.is_abstract || !info.has_ctor {
-            return none;
-        }
+        let counted_fields: Vec<Ty> = match &storage {
+            Ty::Class(d) => {
+                let Some(info) = self.a.classes.get(d) else { return none };
+                // A class in a hierarchy is released through its vtable, and
+                // that path ends in `ts_free` on the block. Handing a caller's
+                // frame slot to it is a double free, which is what lifting
+                // this line produced: the TUI golden scenes died in `free():
+                // double free detected in tcache 2` before any of them drew a
+                // frame. The receiver of such a call may still stay in the
+                // frame; it is the storage for the *answer* that cannot,
+                // because only the answer is released as an object.
+                if info.polymorphic || info.is_abstract || !info.has_ctor {
+                    return none;
+                }
+                info.fields.iter().map(|f| f.ty.clone()).collect()
+            }
+            Ty::Shape(i) => {
+                let Some(shape) = self.a.shapes.get(*i as usize) else { return none };
+                shape.fields.iter().map(|f| f.ty.clone()).collect()
+            }
+            _ => return none,
+        };
         // See `Escapes::fresh_opt`: an answer that may be absent is a local
         // that is sometimes an object, and the release walk reads fields out
         // of a frame object without asking whether it is there.
-        if optional && info.fields.iter().any(|f| crate::mir::rc_managed(&f.ty)) {
+        if optional && counted_fields.iter().any(crate::mir::rc_managed) {
             return none;
         }
         let Some(body) = f.body.as_ref() else { return none };
         let mut v = FreshCheck {
             inf: self,
             sums,
-            want: d,
+            want: &storage,
             optional,
             ok: true,
             seen: 0,
             delegates: Vec::new(),
         };
         v.visit_function_body(body);
-        if v.ok && v.seen > 0 {
-            Fresh { class: Some(d.clone()), delegates: v.delegates, optional }
+        let (ok, seen, delegates) = (v.ok, v.seen, v.delegates);
+        if ok && seen > 0 {
+            Fresh { storage: Some(storage), delegates, optional }
         } else {
             none
         }
@@ -1134,8 +1193,8 @@ impl<'a> Infer<'a> {
     fn fresh_call_site(&self, c: &'a CallExpression<'a>, sums: &Summaries) -> Option<Site> {
         let key = self.callee_key(c)?;
         let sum = sums.get(&key)?;
-        let class = sum.fresh.clone()?;
-        Some(Site::Call(c.node_id(), key, class, sum.fresh_opt))
+        let storage = sum.fresh.clone()?;
+        Some(Site::Call(c.node_id(), key, storage, sum.fresh_opt))
     }
 
     /// The body a call names, where one name reaches one body.
@@ -1143,6 +1202,11 @@ impl<'a> Infer<'a> {
     /// A polymorphic receiver is not that: which override runs is the object's
     /// answer and not the type's, so a class in a hierarchy is left alone.
     fn callee_key(&self, c: &CallExpression<'a>) -> Option<String> {
+        // A call to a generic function reaches the instantiation the checker
+        // picked, which is a body under a key of its own.
+        if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())) {
+            return self.a.fns.get(key).map(|sig| sig.ll_name.clone());
+        }
         match &c.callee {
             Expression::Identifier(id) => {
                 let shadowed =

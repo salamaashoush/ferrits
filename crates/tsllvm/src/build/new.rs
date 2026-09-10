@@ -1744,26 +1744,42 @@ impl<'a> Builder<'a> {
         ty: &Ty,
         span: Span,
     ) -> R<()> {
-        let Ty::Class(cname) = ty.inner().clone() else {
-            return err(self.file, span, "a result slot has to be a class");
-        };
-        let Some(info) = self.a.classes.get(&cname).cloned() else {
-            return err(self.file, span, format!("`{cname}` has no layout"));
+        let (owner, fields): (FieldOwner, Vec<(Ty, Repr)>) = match ty.inner().clone() {
+            Ty::Class(cname) => {
+                let Some(info) = self.a.classes.get(&cname).cloned() else {
+                    return err(self.file, span, format!("`{cname}` has no layout"));
+                };
+                (FieldOwner::Class(cname), info.fields.iter().map(|f| (f.ty.clone(), f.repr)).collect())
+            }
+            Ty::Shape(idx) => {
+                let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+                    return err(self.file, span, "unknown object layout");
+                };
+                (FieldOwner::Shape(idx), shape.fields.iter().map(|f| (f.ty.clone(), f.repr)).collect())
+            }
+            _ => return err(self.file, span, "a result slot has to be a class or a layout"),
         };
         let Some(base) = src.local() else {
             return err(self.file, span, "this answer is not supported yet in the MIR builder");
         };
-        let owner = FieldOwner::Class(cname);
-        for (i, f) in info.fields.iter().enumerate() {
+        for (i, (fty, frepr)) in fields.iter().enumerate() {
             let load = self.into_temp(
                 RValue::Load(Place::Field { base, index: i as u32, owner: owner.clone() }),
-                f.ty.clone(),
-                f.repr,
+                fty.clone(),
+                *frepr,
             );
             self.emit(StmtKind::Assign(
                 Place::Field { base: slot, index: i as u32, owner: owner.clone() },
                 RValue::Use(load),
             ));
+        }
+        if let Some(at) = self.presence_of(&owner) {
+            let bits = self.into_temp(
+                RValue::Load(Place::Field { base, index: at, owner: owner.clone() }),
+                Ty::Num,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Assign(Place::Field { base: slot, index: at, owner }, RValue::Use(bits)));
         }
         Ok(())
     }

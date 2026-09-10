@@ -1204,7 +1204,7 @@ impl<'a> Builder<'a> {
             shape: ok_shape,
             fields: ok_fields.into_iter().map(|(_, o)| o).collect(),
             present: u32::MAX,
-            spread: Vec::new(),
+            spread: Vec::new(), on_stack: false
         };
         let made = self.into_temp(built, Ty::Shape(ok_shape), Repr::F64);
         self.emit(StmtKind::Assign(
@@ -1231,7 +1231,7 @@ impl<'a> Builder<'a> {
             shape: bad_shape,
             fields: bad_fields.into_iter().map(|(_, o)| o).collect(),
             present: u32::MAX,
-            spread: Vec::new(),
+            spread: Vec::new(), on_stack: false
         };
         let made = self.into_temp(built, Ty::Shape(bad_shape), Repr::F64);
         self.emit(StmtKind::Assign(
@@ -1354,7 +1354,7 @@ impl<'a> Builder<'a> {
                         shape,
                         fields: fields.into_iter().map(|(_, o)| o).collect(),
                         present: u32::MAX,
-                        spread: Vec::new(),
+                        spread: Vec::new(), on_stack: false
                     }
                 }
                 "any" => {

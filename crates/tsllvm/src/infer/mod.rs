@@ -316,8 +316,8 @@ pub struct StackCall {
     /// after it. Kept whole so the builder can check it against the callee it
     /// resolved for itself and decline where the two disagree.
     pub func: String,
-    /// The class of the storage the caller supplies.
-    pub class: String,
+    /// The layout of the storage the caller supplies: a class or a shape.
+    pub storage: Ty,
     /// The callee may answer with nothing, so it says whether it wrote and the
     /// caller ends up holding either the storage or `undefined`.
     pub optional: bool,

@@ -821,7 +821,7 @@ impl<'a> Builder<'a> {
             .enumerate()
             .map(|(i, v)| v.unwrap_or_else(|| zero_of(&out.fields[i].ty, out.fields[i].repr)))
             .collect();
-        Ok((RValue::Object { shape: oi, fields, present: written, spread }, ty, Repr::F64))
+        Ok((RValue::Object { shape: oi, fields, present: written, spread, on_stack: false }, ty, Repr::F64))
     }
 
     /// One source written into the target, property by property.

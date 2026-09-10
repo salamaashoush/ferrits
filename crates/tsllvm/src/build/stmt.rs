@@ -2235,6 +2235,11 @@ impl<'a> Builder<'a> {
                 self.set_wrote(flag, true);
                 Ok(())
             }
+            Expression::ObjectExpression(o) => {
+                self.object_into(slot, o)?;
+                self.set_wrote(flag, true);
+                Ok(())
+            }
             Expression::ParenthesizedExpression(p) => self.return_into(slot, &p.expression, flag),
             Expression::TSAsExpression(p) => self.return_into(slot, &p.expression, flag),
             Expression::TSSatisfiesExpression(p) => self.return_into(slot, &p.expression, flag),

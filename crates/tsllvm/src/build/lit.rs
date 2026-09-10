@@ -97,6 +97,38 @@ impl<'a> Builder<'a> {
         self.object_lit_at(o, idx, ty)
     }
 
+    /// The literal built into storage the caller handed over, field by field,
+    /// which is what a body whose every `return` is a literal does with the
+    /// slot it was given. The literal is lowered as it always is and its
+    /// fields stored rather than allocated for; escape analysis admits only a
+    /// literal written out in full, so there is no spread word to carry.
+    pub(in crate::build) fn object_into(&mut self, slot: LocalId, o: &'a ObjectExpression<'a>) -> R<()> {
+        let Ty::Shape(idx) = self.body.ty_of(slot).clone() else {
+            return err(self.file, o.span, "a result slot for a literal has to be a layout");
+        };
+        let (rv, _, _) = self.object_lit_at(o, idx, Ty::Shape(idx))?;
+        let RValue::Object { fields, present, spread, .. } = rv else {
+            return err(self.file, o.span, "this literal cannot be built into the caller's storage");
+        };
+        if !spread.is_empty() {
+            return err(self.file, o.span, "a literal with a spread cannot be built into the caller's storage");
+        }
+        let owner = FieldOwner::Shape(idx);
+        for (i, value) in fields.into_iter().enumerate() {
+            self.emit(StmtKind::Assign(
+                Place::Field { base: slot, index: i as u32, owner: owner.clone() },
+                RValue::Use(value),
+            ));
+        }
+        if let Some(at) = self.presence_of(&owner) {
+            self.emit(StmtKind::Assign(
+                Place::Field { base: slot, index: at, owner },
+                RValue::Use(Operand::Const(Const::Int(i64::from(present)))),
+            ));
+        }
+        Ok(())
+    }
+
     /// The literal built at one layout, whatever type the node answers.
     fn object_lit_at(&mut self, o: &'a ObjectExpression<'a>, idx: u32, ty: Ty) -> R<(RValue, Ty, Repr)> {
         let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
@@ -210,7 +242,7 @@ impl<'a> Builder<'a> {
                 None => zero_of(&shape.fields[i].ty, shape.fields[i].repr),
             });
         }
-        Ok((RValue::Object { shape: idx, fields, present: written, spread }, ty, Repr::F64))
+        Ok((RValue::Object { shape: idx, fields, present: written, spread, on_stack: false }, ty, Repr::F64))
     }
 
     /// One field carried over by a spread, or by `Object.assign`.

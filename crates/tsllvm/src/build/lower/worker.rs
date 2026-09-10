@@ -151,7 +151,7 @@ pub fn receive<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let got = b.materialise(got, ret.clone(), Repr::F64);
     let got = b.coerce(got, ret, Repr::F64, rr);
     let rec = b.into_temp(
-        RValue::Object { shape, fields: vec![got], present: 1, spread: Vec::new() },
+        RValue::Object { shape, fields: vec![got], present: 1, spread: Vec::new(), on_stack: false },
         Ty::Shape(shape),
         Repr::F64,
     );

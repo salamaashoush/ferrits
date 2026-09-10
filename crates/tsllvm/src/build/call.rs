@@ -3577,12 +3577,9 @@ impl<'a> Builder<'a> {
         if resolved.trim_start_matches('@') != sc.func.trim_start_matches('@') {
             return Ok(None);
         }
-        let ty = Ty::Class(sc.class.clone());
-        let slot = self.into_temp(
-            RValue::New { class: sc.class, args: Vec::new(), on_stack: true, ctor: false },
-            ty.clone(),
-            Repr::F64,
-        );
+        let ty = sc.storage.clone();
+        let Some(storage) = self.frame_storage(&ty) else { return Ok(None) };
+        let slot = self.into_temp(storage, ty.clone(), Repr::F64);
         let wrote = self.call_out(resolved, &slot, args, sc.optional);
         let Some(wrote) = wrote else { return Ok(Some(RValue::Use(slot))) };
         // The callee may have written nothing, and what the caller holds then
@@ -3605,6 +3602,25 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok(Some(RValue::Use(Operand::Copy(Place::Local(answer)))))
+    }
+
+    /// Frame storage for an answer of this layout, zeroed, for the callee to
+    /// build into: a class through `new` with no constructor run, a shape as
+    /// a literal with every field its zero and nothing present yet.
+    fn frame_storage(&self, ty: &Ty) -> Option<RValue> {
+        match ty {
+            Ty::Class(class) => Some(RValue::New {
+                class: class.clone(), args: Vec::new(), on_stack: true, ctor: false,
+            }),
+            Ty::Shape(idx) => {
+                let shape = self.a.shapes.get(*idx as usize)?;
+                let fields = shape.fields.iter().map(|f| zero_of(&f.ty, f.repr)).collect();
+                Some(RValue::Object {
+                    shape: *idx, fields, present: 0, spread: Vec::new(), on_stack: true,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The call that hands a body storage for its answer. Where that body may

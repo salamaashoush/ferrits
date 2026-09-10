@@ -1435,7 +1435,7 @@ pub fn resolved_options<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
         });
     }
     let present = if shape.fields.len() >= 32 { u32::MAX } else { (1u32 << shape.fields.len()) - 1 };
-    Ok((RValue::Object { shape: idx, fields: items, present, spread: Vec::new() }, out, Repr::F64))
+    Ok((RValue::Object { shape: idx, fields: items, present, spread: Vec::new(), on_stack: false }, out, Repr::F64))
 }
 
 /// `new Intl.Segmenter(locales, { granularity })`.

@@ -1152,6 +1152,10 @@ pub enum RValue {
     Object {
         shape: u32,
         fields: Vec<Operand>,
+        /// The storage for a call's answer that escape analysis kept in the
+        /// caller's frame, filled by the callee: an `alloca` with a count
+        /// that reads as persistent, exactly as `New` places one.
+        on_stack: bool,
         /// Which fields this literal wrote, one bit each, for a layout that
         /// records that. `infer::tracks_presence` says which layouts do and
         /// why; one that does not never reads this.
@@ -1767,8 +1771,9 @@ impl std::fmt::Display for RValue {
             RValue::Array { items, on_stack, .. } => {
                 write!(f, "{}[{}]", if *on_stack { "frame " } else { "" }, join(items))
             }
-            RValue::Object { shape, fields, present, .. } => {
-                write!(f, "shape#{shape} {{{}}} present {present:#x}", join(fields))
+            RValue::Object { shape, fields, present, on_stack, .. } => {
+                let frame = if *on_stack { "frame " } else { "" };
+                write!(f, "{frame}shape#{shape} {{{}}} present {present:#x}", join(fields))
             }
             RValue::UnionTag { value, union } => write!(f, "tag#{union}({value})"),
             RValue::UnionIndex(value) => write!(f, "layout {value}"),

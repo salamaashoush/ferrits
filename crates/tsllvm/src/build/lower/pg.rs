@@ -613,7 +613,7 @@ pub fn copy<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         return err(b.file, cx.span, "`copy` answers a record");
     };
     Ok((
-        RValue::Object { shape: *shape, fields: vec![count], present: 0b1, spread: Vec::new() },
+        RValue::Object { shape: *shape, fields: vec![count], present: 0b1, spread: Vec::new(), on_stack: false },
         out,
         Repr::F64,
     ))
@@ -1198,7 +1198,7 @@ fn read_row<'a>(
             }
             let present = if fields.len() >= 32 { u32::MAX } else { (1u32 << fields.len()) - 1 };
             Ok(b.into_temp(
-                RValue::Object { shape: *shape, fields: items, present, spread: Vec::new() },
+                RValue::Object { shape: *shape, fields: items, present, spread: Vec::new(), on_stack: false },
                 row.clone(),
                 Repr::F64,
             ))
@@ -1383,7 +1383,7 @@ pub fn run_many<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         return err(b.file, cx.span, "`runMany` answers a record");
     };
     Ok((
-        RValue::Object { shape: *shape, fields: vec![changes], present: 0b1, spread: Vec::new() },
+        RValue::Object { shape: *shape, fields: vec![changes], present: 0b1, spread: Vec::new(), on_stack: false },
         out,
         Repr::F64,
     ))
@@ -1414,7 +1414,7 @@ pub fn run<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         return err(b.file, cx.span, "`run` answers a record");
     };
     Ok((
-        RValue::Object { shape: *shape, fields: vec![changes], present: 0b1, spread: Vec::new() },
+        RValue::Object { shape: *shape, fields: vec![changes], present: 0b1, spread: Vec::new(), on_stack: false },
         ty,
         Repr::F64,
     ))
