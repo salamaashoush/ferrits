@@ -1926,20 +1926,14 @@ impl<'a> Infer<'a> {
                     }
                 }
                 if el.is_num() {
-                    match prop.as_str() {
-                        // Every one of these puts its argument into the
-                        // payload, or compares it against one.
-                        "push" | "unshift" | "fill" | "includes" | "indexOf"
-                        | "lastIndexOf" => {
-                            if args_repr.contains(&Repr::F64) {
-                                self.demote_elem();
-                            }
-                        }
-                        // A comparator reads two elements through a closure
-                        // whose ABI is doubles, and `ts_array_sort` hands it
-                        // the raw payload rather than a widened copy.
-                        "sort" if !c.arguments.is_empty() => self.demote_elem(),
-                        _ => {}
+                    // Every one of these puts its argument into the payload,
+                    // or compares it against one.
+                    let stores = matches!(
+                        prop.as_str(),
+                        "push" | "unshift" | "fill" | "includes" | "indexOf" | "lastIndexOf"
+                    );
+                    if stores && args_repr.contains(&Repr::F64) {
+                        self.demote_elem();
                     }
                 }
                 // `map` fills a fresh payload with whatever the callback

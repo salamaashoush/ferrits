@@ -607,16 +607,104 @@ static int cmp_default(const void *x, const void *y) {
   }
 }
 
+// An integer payload crosses the closure ABI as the doubles it takes, so a
+// program whose arrays hold integers keeps them through a sort.
 static int cmp_closure(const void *x, const void *y) {
   double r;
   if (sort_kind == K_F64) {
     double (*f)(void *, double, double, int64_t) = (double (*)(void *, double, double, int64_t))sort_cmp.code;
     r = f(sort_cmp.env, *(const double *)x, *(const double *)y, 2);
+  } else if (sort_kind == K_I64) {
+    double (*f)(void *, double, double, int64_t) = (double (*)(void *, double, double, int64_t))sort_cmp.code;
+    r = f(sort_cmp.env, (double)*(const int64_t *)x, (double)*(const int64_t *)y, 2);
   } else {
     double (*f)(void *, void *, void *, int64_t) = (double (*)(void *, void *, void *, int64_t))sort_cmp.code;
     r = f(sort_cmp.env, *(void *const *)x, *(void *const *)y, 2);
   }
   return r < 0 ? -1 : (r > 0 ? 1 : 0);
+}
+
+// `sort` with a comparator the compiler wrote at the call, which is nearly
+// every comparator: `(a, b) => a.score - b.score` is a lambda whose code the
+// emitter names, so the call site hands the address of that code beside the
+// closure it built for the environment. Through `qsort` the comparator was a
+// call through a pointer inside a call through a pointer, at nine
+// nanoseconds a comparison; here the sort is inlined into the call site,
+// the comparator is then a call to a known function, and LLVM inlines that
+// too. `code` is null where the comparator is a value rather than a lambda,
+// and the closure's own code is called instead.
+//
+// A bottom-up merge over runs an insertion sort has already ordered, which
+// is the stable sort the standard requires and what both engines do. An
+// element is eight bytes for every kind but a boolean, whose one-byte
+// payload takes the general sort above.
+typedef double (*TsCmpF64)(void *, double, double, int64_t);
+typedef double (*TsCmpPtr)(void *, void *, void *, int64_t);
+
+static inline int sort_after(int32_t kind, void *env, void *code, uint64_t a, uint64_t b) {
+  double r;
+  if (kind == K_F64) {
+    double x, y;
+    memcpy(&x, &a, sizeof x);
+    memcpy(&y, &b, sizeof y);
+    r = ((TsCmpF64)code)(env, x, y, 2);
+  } else if (kind == K_I64) {
+    r = ((TsCmpF64)code)(env, (double)(int64_t)a, (double)(int64_t)b, 2);
+  } else {
+    r = ((TsCmpPtr)code)(env, (void *)(uintptr_t)a, (void *)(uintptr_t)b, 2);
+  }
+  // A comparator answering NaN or nothing orders the pair as equal.
+  return r > 0;
+}
+
+enum { TS_SORT_RUN = 16, TS_SORT_FRAME = 256 };
+
+__attribute__((always_inline)) void ts_array_sort_by(TsArray *a, void *closure, int32_t kind,
+                                                     void *code) {
+  int64_t n = a->len;
+  if (n < 2) return;
+  TsClosureRef *c = closure;
+  void *env = c->env;
+  if (!code) code = c->code;
+  // The payload is the allocator's and so eight-byte aligned, which the cast
+  // through `void` says without the warning a `char` pointer draws.
+  void *payload = a->data;
+  uint64_t *v = payload;
+  for (int64_t lo = 0; lo < n; lo += TS_SORT_RUN) {
+    int64_t hi = lo + TS_SORT_RUN < n ? lo + TS_SORT_RUN : n;
+    for (int64_t i = lo + 1; i < hi; i++) {
+      uint64_t x = v[i];
+      int64_t j = i;
+      while (j > lo && sort_after(kind, env, code, v[j - 1], x)) {
+        v[j] = v[j - 1];
+        j--;
+      }
+      v[j] = x;
+    }
+  }
+  if (n <= TS_SORT_RUN) return;
+  uint64_t frame[TS_SORT_FRAME];
+  uint64_t *scratch = n <= TS_SORT_FRAME ? frame
+                    : tsi_bump_k((size_t)n * sizeof(uint64_t), TS_K_MISC);
+  uint64_t *src = v, *dst = scratch;
+  for (int64_t width = TS_SORT_RUN; width < n; width *= 2) {
+    for (int64_t lo = 0; lo < n; lo += 2 * width) {
+      int64_t mid = lo + width < n ? lo + width : n;
+      int64_t hi = lo + 2 * width < n ? lo + 2 * width : n;
+      int64_t i = lo, j = mid, k = lo;
+      while (i < mid && j < hi) {
+        if (sort_after(kind, env, code, src[i], src[j])) dst[k++] = src[j++];
+        else dst[k++] = src[i++];
+      }
+      while (i < mid) dst[k++] = src[i++];
+      while (j < hi) dst[k++] = src[j++];
+    }
+    uint64_t *t = src;
+    src = dst;
+    dst = t;
+  }
+  if (src != v) memcpy(v, src, (size_t)n * sizeof(uint64_t));
+  if (scratch != frame) tsi_bump_free(scratch, (size_t)n * sizeof(uint64_t));
 }
 
 // `inner` is the element kind of what the elements themselves hold, for an

@@ -687,6 +687,32 @@ impl<'a> Builder<'a> {
                     None => Operand::Const(Const::Undef),
                 };
                 let kind = crate::rt::elem_kind(elem, elem_repr == Repr::Int);
+                // A comparator written at the call is a lambda whose code the
+                // emitter names, and a sort handed that name inlines it: the
+                // merge sort is inlined here and the comparison becomes a
+                // direct call. A boolean payload is a byte, which that sort
+                // does not take.
+                let written = c.arguments.first().and_then(|a| a.as_expression()).and_then(|e| {
+                    let node = match e.without_parentheses() {
+                        Expression::ArrowFunctionExpression(f) if !f.r#async => f.node_id(),
+                        Expression::FunctionExpression(f) if !f.r#async && !f.generator => f.node_id(),
+                        _ => return None,
+                    };
+                    self.a.lambdas.get(&(self.scope, node)).map(|lam| lam.ll_name.clone())
+                });
+                if let Some(name) = written
+                    && !elem.is_bool()
+                {
+                    let code = Operand::Const(Const::FnRef(name.trim_start_matches('@').to_string()));
+                    let rv = self.rt_call(
+                        "ts_array_sort_by",
+                        vec![recv.clone(), cmp, Operand::Const(Const::Int(kind as i64)), code],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok((RValue::Use(recv), ty, repr));
+                }
                 // What the elements themselves hold, for an array of arrays.
                 // A sort with no comparator orders by the string each element
                 // converts to, and for an array that is its own elements
