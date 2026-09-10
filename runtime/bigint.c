@@ -88,56 +88,6 @@ static int mag_cmp(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn)
   return 0;
 }
 
-static TsBigInt *mag_add(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn) {
-  int32_t n = (an > bn ? an : bn) + 1;
-  TsBigInt *r = make(n);
-  uint64_t carry = 0;
-  for (int32_t i = 0; i < n; i++) {
-    uint64_t v = carry;
-    if (i < an) v += a[i];
-    if (i < bn) v += b[i];
-    r->limbs[i] = (uint32_t)v;
-    carry = v >> 32;
-  }
-  trim(r);
-  return r;
-}
-
-// `a` must be at least `b`, which every caller checks with `mag_cmp` first.
-static TsBigInt *mag_sub(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn) {
-  TsBigInt *r = make(an);
-  int64_t borrow = 0;
-  for (int32_t i = 0; i < an; i++) {
-    int64_t v = (int64_t)a[i] - borrow - (i < bn ? (int64_t)b[i] : 0);
-    if (v < 0) {
-      v += (int64_t)1 << 32;
-      borrow = 1;
-    } else {
-      borrow = 0;
-    }
-    r->limbs[i] = (uint32_t)v;
-  }
-  trim(r);
-  return r;
-}
-
-static TsBigInt *mag_mul(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn) {
-  if (an == 0 || bn == 0) return make(0);
-  TsBigInt *r = make(an + bn);
-  memset(r->limbs, 0, (size_t)(an + bn) * sizeof(uint32_t));
-  for (int32_t i = 0; i < an; i++) {
-    uint64_t carry = 0;
-    for (int32_t j = 0; j < bn; j++) {
-      uint64_t v = (uint64_t)a[i] * b[j] + r->limbs[i + j] + carry;
-      r->limbs[i + j] = (uint32_t)v;
-      carry = v >> 32;
-    }
-    r->limbs[i + bn] = (uint32_t)carry;
-  }
-  trim(r);
-  return r;
-}
-
 // The value where it fits a machine word, which is nearly every one a program
 // writes: two limbs is sixty-four bits.
 static int mag_u64(const uint32_t *m, int32_t n, uint64_t *out) {
@@ -173,6 +123,70 @@ static TsBigInt *from_u128_mag(unsigned __int128 v) {
   }
   trim(b);
   return b;
+}
+
+// Each of the three takes the word-sized case first, which is nearly every
+// value a program holds: an epoch in nanoseconds is sixty-one bits, and the
+// limb loops below cost `benchmarks/micro/temporal.ts` a fifth of its time
+// adding and multiplying two limbs by one.
+static TsBigInt *mag_add(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn) {
+  uint64_t x, y;
+  if (mag_u64(a, an, &x) && mag_u64(b, bn, &y)) {
+    return from_u128_mag((unsigned __int128)x + y);
+  }
+  int32_t n = (an > bn ? an : bn) + 1;
+  TsBigInt *r = make(n);
+  uint64_t carry = 0;
+  for (int32_t i = 0; i < n; i++) {
+    uint64_t v = carry;
+    if (i < an) v += a[i];
+    if (i < bn) v += b[i];
+    r->limbs[i] = (uint32_t)v;
+    carry = v >> 32;
+  }
+  trim(r);
+  return r;
+}
+
+// `a` must be at least `b`, which every caller checks with `mag_cmp` first.
+static TsBigInt *mag_sub(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn) {
+  uint64_t x, y;
+  if (mag_u64(a, an, &x) && mag_u64(b, bn, &y)) return from_u64_mag(x - y);
+  TsBigInt *r = make(an);
+  int64_t borrow = 0;
+  for (int32_t i = 0; i < an; i++) {
+    int64_t v = (int64_t)a[i] - borrow - (i < bn ? (int64_t)b[i] : 0);
+    if (v < 0) {
+      v += (int64_t)1 << 32;
+      borrow = 1;
+    } else {
+      borrow = 0;
+    }
+    r->limbs[i] = (uint32_t)v;
+  }
+  trim(r);
+  return r;
+}
+
+static TsBigInt *mag_mul(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn) {
+  uint64_t x, y;
+  if (mag_u64(a, an, &x) && mag_u64(b, bn, &y)) {
+    return from_u128_mag((unsigned __int128)x * y);
+  }
+  if (an == 0 || bn == 0) return make(0);
+  TsBigInt *r = make(an + bn);
+  memset(r->limbs, 0, (size_t)(an + bn) * sizeof(uint32_t));
+  for (int32_t i = 0; i < an; i++) {
+    uint64_t carry = 0;
+    for (int32_t j = 0; j < bn; j++) {
+      uint64_t v = (uint64_t)a[i] * b[j] + r->limbs[i + j] + carry;
+      r->limbs[i + j] = (uint32_t)v;
+      carry = v >> 32;
+    }
+    r->limbs[i + bn] = (uint32_t)carry;
+  }
+  trim(r);
+  return r;
 }
 
 // Division, in three shapes: both sides in a machine word, a divisor of one
