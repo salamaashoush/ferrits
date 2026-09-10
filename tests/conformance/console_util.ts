@@ -1,3 +1,4 @@
+// engine-lacks: wasi the errno numbering `util.getSystemErrorMap` walks, which is wasi-libc's own and not Linux's
 // bun-diverges: bun has its own `util.inspect` and its own console formatting,
 // so the object and array lines differ throughout, and its `console.dir` of a
 // string is unquoted. `tests/conformance/inspect.ts` records the same

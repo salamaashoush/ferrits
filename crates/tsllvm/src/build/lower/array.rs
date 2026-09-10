@@ -36,7 +36,7 @@ impl<'a> Builder<'a> {
             let mapped = self.materialise(mrv, mapped_ty, repr);
             let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
             let out_repr = self.elem_r(&out_elem);
-            let (size, _) = out_elem.layout(out_repr);
+            let (size, _) = out_elem.layout(out_repr, self.a.target);
             let rv = self.rt_call(
                 "ts_array_flat",
                 vec![
@@ -254,7 +254,7 @@ impl<'a> Builder<'a> {
                 };
                 let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
                 let out_repr = self.elem_r(&out_elem);
-                let (size, _) = out_elem.layout(out_repr);
+                let (size, _) = out_elem.layout(out_repr, self.a.target);
                 let rv = self.rt_call(
                     "ts_array_flat",
                     vec![
@@ -388,7 +388,7 @@ impl<'a> Builder<'a> {
                 let num_repr = self.elem_r(&Ty::Num);
                 let idx_ty = Ty::Array(Box::new(Ty::Num));
                 let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
-                let (size, _) = Ty::Num.layout(num_repr);
+                let (size, _) = Ty::Num.layout(num_repr, self.a.target);
                 let seed = self.rt_call(
                     "ts_array_new",
                     vec![
@@ -451,7 +451,7 @@ impl<'a> Builder<'a> {
                 let seed = self.rt_call(
                     "ts_array_new",
                     vec![
-                        Operand::Const(Const::Int(8)),
+                        Operand::Const(Const::Int(self.a.target.ptr_bytes as i64)),
                         len.clone(),
                         elem_ops_operand(&pair),
                     ],
@@ -926,7 +926,7 @@ impl<'a> Builder<'a> {
                 };
                 let size = match out_prim {
                     Some(p) => p.size(),
-                    None => out_elem.layout(out_repr).0 as i64,
+                    None => out_elem.layout(out_repr, self.a.target).0 as i64,
                 };
                 // A payload of raw bytes releases nothing, which is what
                 // `Ty::Num` spells here: a `BigInt64Array` holds eight bytes
@@ -1506,7 +1506,7 @@ impl<'a> Builder<'a> {
         });
 
         let elem_repr = self.elem_r(elem);
-        let (size, _) = elem.layout(elem_repr);
+        let (size, _) = elem.layout(elem_repr, self.a.target);
         let made = self.rt_call(
             "ts_array_new",
             vec![

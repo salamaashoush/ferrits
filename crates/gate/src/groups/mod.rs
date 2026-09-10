@@ -16,3 +16,4 @@ pub mod tsc;
 pub mod tui;
 pub mod types;
 pub mod verify;
+pub mod wasm;

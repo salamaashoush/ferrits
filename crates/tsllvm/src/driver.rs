@@ -89,6 +89,14 @@ pub struct Options {
     pub target: Option<String>,
 }
 
+impl Options {
+    /// What the compiler's own layouts and the emitter need to know about the
+    /// platform, which is less than the triple says.
+    pub fn target(&self) -> crate::target::Target {
+        crate::target::Target::of(self.target.as_deref())
+    }
+}
+
 /// The module the emitter wrote for a program, and what the link needs to
 /// know about the program beyond it.
 pub struct Module {
@@ -155,7 +163,11 @@ pub fn analyze(graph: &loader::Graph<'_>, opts: &Options) -> infer::Analysis {
     let t = std::time::Instant::now();
     let mut analysis = match infer::analyze(
         graph,
-        infer::Options { strict_f64: opts.strict_f64, unchecked_index: opts.unchecked_index },
+        infer::Options {
+            strict_f64: opts.strict_f64,
+            unchecked_index: opts.unchecked_index,
+            target: opts.target(),
+        },
     ) {
         Ok(a) => a,
         Err(errs) => {
@@ -237,10 +249,11 @@ pub fn module(
 
 /// Where a build goes. `run` builds into a cache directory so repeated runs do
 /// not litter the source tree.
-pub fn exe_path(input: &Path, output: Option<&Path>, run: bool) -> PathBuf {
+pub fn exe_path(input: &Path, output: Option<&Path>, run: bool, wasm: bool) -> PathBuf {
+    let ext = if wasm { "wasm" } else { "" };
     match (output, run) {
         (Some(o), _) => o.to_path_buf(),
-        (None, false) => input.with_extension(""),
+        (None, false) => input.with_extension(ext),
         (None, true) => {
             let mut p = cache_root().join("run");
             let _ = std::fs::create_dir_all(&p);
@@ -249,6 +262,9 @@ pub fn exe_path(input: &Path, output: Option<&Path>, run: bool) -> PathBuf {
             // and unswept they were 1,282 binaries and 549 MB.
             sweep_paced(&p, std::time::Duration::from_secs(24 * 3600));
             p.push(input.file_stem().unwrap_or_default());
+            if wasm {
+                p.set_extension(ext);
+            }
             p
         }
     }
@@ -300,6 +316,13 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         fail(&format!(
             "--target {t}: `tsllvm:gfx` needs that platform's X11 or Cocoa headers, which no compiler bundles"
         ));
+    }
+    // The same, for everything a WebAssembly build leaves out: said by the
+    // surface's name while the program is still the subject.
+    if tc.wasm
+        && let Some(why) = wasm_refusal(ir)
+    {
+        fail(&format!("--target {}: {why}", crate::toolchain::WASM_TRIPLE));
     }
 
     let dir = scratch_dir();
@@ -407,8 +430,16 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // The locale data this program reaches, sliced to it and compiled beside
     // its own object rather than shared. `NEXT-ICU.md` has the two axes; this
     // is the one worth 31.6 MB.
-    if let Some(o) = icu_data_object(&dir, ir, &module.icu, &opts.icu, opt, tc) {
+    if !tc.wasm
+        && let Some(o) = icu_data_object(&dir, ir, &module.icu, &opts.icu, opt, tc)
+    {
         objects.push(o);
+    }
+    if tc.wasm {
+        let strip = !(sanitize || opts.rc_check || debug_symbols);
+        link_wasm(&WasmLink { objects: &objects, runtime: &runtime, asm_flags: &asm_flags, ldflags_user: &ldflags_user, strip }, tc, exe);
+        drop_scratch(&dir);
+        return;
     }
 
     let mut cc = tc.command(false);
@@ -535,14 +566,128 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
 }
 
 /// Runs a linked program with its arguments and exits with its status.
+///
+/// A `.wasm` runs under wasmtime with what a native build would see of the
+/// machine handed in: the working directory, `/tmp`, and the zone database
+/// with the machine's own zone named, since wasi-libc answers UTC for a
+/// module told nothing. The arguments after it are the program's.
 pub fn run(exe: &Path, args: &[String]) -> ! {
     let path = if exe.is_absolute() { exe.to_path_buf() } else { PathBuf::from(".").join(exe) };
-    let code = Command::new(path)
-        .args(args)
-        .status()
-        .map(|s| s.code().unwrap_or(1))
-        .unwrap_or(1);
+    let mut cmd = if path.extension().is_some_and(|e| e == "wasm") {
+        let Some(wasmtime) = crate::toolchain::wasmtime() else {
+            fail("running a WebAssembly build needs wasmtime, on the path or under ~/.wasmtime/bin");
+        };
+        let mut c = Command::new(wasmtime);
+        c.arg("run").arg("--dir=.");
+        for dir in ["/tmp", "/usr/share/zoneinfo"] {
+            if Path::new(dir).is_dir() {
+                c.arg(format!("--dir={dir}"));
+            }
+        }
+        if let Some(zone) = crate::toolchain::host_zone() {
+            c.arg(format!("--env=TZ={zone}"));
+        }
+        c.arg(&path);
+        c
+    } else {
+        Command::new(path)
+    };
+    let code = cmd.args(args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
     std::process::exit(code);
+}
+
+/// The link of a WebAssembly build, which shares the program's objects and
+/// the runtime archive with the native one and nothing after them.
+///
+/// wasm-ld strips unreached sections without being asked and knows none of
+/// the ELF flags, so the line is shorter. What it needs that the other does
+/// not: the two backend options again, because LTO runs the backend over
+/// the whole program here and a module half in each exception form does not
+/// link; the emulation libraries wasi-libc keeps beside itself; `setjmp`,
+/// libunwind for the exception tag, and libc++ for `ada`, which the C driver
+/// does not add on its own; and a stack the size node gives a program,
+/// because wasm-ld's default is sixty-four kilobytes and a recursion a few
+/// hundred deep is a trap rather than an answer.
+struct WasmLink<'a> {
+    objects: &'a [PathBuf],
+    runtime: &'a [PathBuf],
+    asm_flags: &'a [String],
+    ldflags_user: &'a [String],
+    strip: bool,
+}
+
+fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, exe: &Path) {
+    let mut cc = tc.command(false);
+    // The compile flags, less the `-mllvm` pairs, which the link has no
+    // backend run to hand them to and warns about; `WASM_LINK_FEATURES` is
+    // the same two options in the spelling the linker takes.
+    let mut skip = false;
+    let flags = link.asm_flags.iter().filter(|f| {
+        if skip {
+            skip = false;
+            return false;
+        }
+        if *f == "-mllvm" {
+            skip = true;
+            return false;
+        }
+        true
+    });
+    cc.args(flags);
+    cc.args(crate::toolchain::WASM_LINK_FEATURES);
+    let status = cc
+        .args(link.objects)
+        .args(link.runtime)
+        .args(crate::toolchain::WASM_LIBS)
+        .args(["-lc++", "-lc++abi"])
+        .arg("-Wl,-z,stack-size=8388608")
+        .args(if link.strip { &["-Wl,--strip-all"][..] } else { &[][..] })
+        .args(link.ldflags_user)
+        .arg("-o")
+        .arg(exe)
+        .status();
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(_) => fail("clang failed to link the module"),
+        Err(e) => fail(&format!("could not run clang: {e}")),
+    }
+}
+
+/// Why a program cannot be a WebAssembly build, if it reaches a helper of a
+/// unit `WASM_ABSENT` leaves out, by the first such helper's unit.
+///
+/// The helpers are read off the unit's own source: a line at column zero
+/// naming a `ts_` function with its parameter list is a definition, since a
+/// call is indented and a declaration lives in a header. That is the one
+/// place the two are joined, and joining them by the table would need each
+/// row to say which unit defines it, which nothing else wants to know.
+fn wasm_refusal(ir: &str) -> Option<String> {
+    let root = crate::runtime_dir();
+    let mut absent: Vec<(String, &'static str)> = Vec::new();
+    for (unit, why) in crate::runtime::units::WASM_ABSENT {
+        let Ok(text) = std::fs::read_to_string(root.join(unit)) else { continue };
+        for line in text.lines() {
+            let Some(c) = line.chars().next() else { continue };
+            if c.is_whitespace() || c == '#' || c == '/' || c == '}' {
+                continue;
+            }
+            let Some(at) = line.find("ts_") else { continue };
+            let name: String = line[at..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            if line[at + name.len()..].starts_with('(') && !line.starts_with("static") {
+                absent.push((name, why));
+            }
+        }
+    }
+    for line in ir.lines() {
+        let Some(rest) = line.strip_prefix("declare ") else { continue };
+        let Some(at) = rest.find(" @ts_") else { continue };
+        let name: String =
+            rest[at + 2..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if let Some((_, why)) = absent.iter().find(|(n, _)| *n == name) {
+            return Some((*why).to_string());
+        }
+    }
+    None
 }
 
 /// Prints what representation selection decided, one line per `number`.

@@ -1447,6 +1447,9 @@ pub struct Analysis {
     /// gave a value, by the name a program reads it under.
     pub ext_globals: HashMap<String, ExtGlobal>,
     pub unchecked_index: bool,
+    /// What the program is being built for. Every byte count the compiler
+    /// computes of its own reads the pointer width from here.
+    pub target: crate::target::Target,
     /// Layout index for each tuple type that appears in the program.
     pub tuple_shape: HashMap<Vec<Ty>, u32>,
     /// Structural object layouts, indexed by `Ty::Shape`.
@@ -3178,6 +3181,9 @@ impl Effects {
 pub struct Options {
     pub strict_f64: bool,
     pub unchecked_index: bool,
+    /// What the program is being built for, which decides how wide a pointer
+    /// is in every layout the checker settles.
+    pub target: crate::target::Target,
 }
 
 /// Type check the program, and again if it turns out to box.
@@ -3608,6 +3614,7 @@ fn analyze_once<'a>(
     // syntactic, and it has to run first because whether `a[i]` has type `T`
     // or `T | undefined` depends on it.
     inf.a.unchecked_index = opts.unchecked_index;
+    inf.a.target = opts.target;
     inf.each_file(|inf, p| inf.bce_pass(p));
 
     // Pass A: type every expression, bind variable types, report type errors.

@@ -16,6 +16,8 @@ extern const TsElemOps *tsi_error_ops;
 void tsi_print_error(const char *what, void *exc);
 void *tsi_error_alloc(void);
 [[noreturn]] void ts_throw(void *exc, const TsElemOps *ops);
+[[noreturn]] void ts_exc_rethrow(void *hdr);
+[[noreturn]] void ts_exc_uncaught(void *hdr);
 
 // Throws the program's own `Error` carrying this message, which is how the
 // runtime reports a failure a `try` is meant to catch. The layout comes from

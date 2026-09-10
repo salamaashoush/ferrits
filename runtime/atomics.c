@@ -304,6 +304,21 @@ TsString *ts_atomics_wait(TsArray *a, double index, double value, double timeout
     pthread_mutex_unlock(&wait_buckets[b].lock);
     return ts_str_new_lit("not-equal");
   }
+#ifdef __wasi__
+  // One thread, so nothing can notify: a wait with a deadline sleeps it out
+  // and answers what a waiter nobody woke answers, and one without is the
+  // hang it would be under node with no other thread to wake it.
+  pthread_mutex_unlock(&wait_buckets[b].lock);
+  if (!isfinite(ms)) {
+    struct timespec forever = {3600, 0};
+    for (;;) nanosleep(&forever, NULL);
+  }
+  struct timespec rest;
+  rest.tv_sec = (time_t)trunc(ms / 1000.0);
+  rest.tv_nsec = (long)((ms - trunc(ms / 1000.0) * 1000.0) * 1e6);
+  nanosleep(&rest, NULL);
+  return ts_str_new_lit("timed-out");
+#endif
   TsWaiter self = {p, 0, wait_buckets[b].head};
   wait_buckets[b].head = &self;
   int timed_out = 0;

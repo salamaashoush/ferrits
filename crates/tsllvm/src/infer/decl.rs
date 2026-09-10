@@ -8756,7 +8756,7 @@ impl<'a> Infer<'a> {
             let mut size = 0u64;
             let mut al = 1u64;
             for f in &sh.fields {
-                let (fs, fa) = f.ty.layout(f.repr);
+                let (fs, fa) = f.ty.layout(f.repr, a.target);
                 size = size.div_ceil(fa) * fa + fs;
                 al = al.max(fa);
             }
@@ -8768,10 +8768,11 @@ impl<'a> Infer<'a> {
         }
         for name in a.class_order.clone() {
             let c = a.classes.get_mut(&name).unwrap();
-            let mut size: u64 = if c.polymorphic { 8 } else { 0 };
-            let mut max_align: u64 = if c.polymorphic { 8 } else { 1 };
+            let vtable = if c.polymorphic { a.target.ptr_bytes } else { 0 };
+            let mut size: u64 = vtable;
+            let mut max_align: u64 = vtable.max(1);
             for f in &c.fields {
-                let (s, al) = f.ty.layout(f.repr);
+                let (s, al) = f.ty.layout(f.repr, a.target);
                 size = size.div_ceil(al) * al + s;
                 max_align = max_align.max(al);
             }

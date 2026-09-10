@@ -1105,7 +1105,7 @@ impl<'a> Builder<'a> {
                                 let rv = self.rt_call(
                                     "ts_array_new",
                                     vec![
-                                        Operand::Const(Const::Int(8)),
+                                        Operand::Const(Const::Int(elem.layout(Repr::F64, self.a.target).0 as i64)),
                                         len,
                                         Operand::Const(Const::AnyOps((*elem).clone())),
                                     ],
@@ -1153,7 +1153,7 @@ impl<'a> Builder<'a> {
                                 let elem = p.elem_ty();
                                 self.runtime_array(&elem, "Array.from", m.span)?;
                                 let er = self.elem_r(&elem);
-                                let (size, _) = elem.layout(er);
+                                let (size, _) = elem.layout(er, self.a.target);
                                 let seed = self.rt_call(
                                     "ts_array_new",
                                     vec![
@@ -1556,7 +1556,7 @@ impl<'a> Builder<'a> {
         };
         let out_elem = *out_elem;
         let out_repr = self.elem_r(&out_elem);
-        let (size, _) = out_elem.layout(out_repr);
+        let (size, _) = out_elem.layout(out_repr, self.a.target);
         let (crv, ct, cr) = self.expr(cb)?;
         let cb_ret = match ct.inner() {
             Ty::Fn(f) => f.ret.clone(),
@@ -1771,7 +1771,12 @@ impl<'a> Builder<'a> {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                     return err(self.file, c.span, format!("`{name}` needs a callback"));
                 };
-                let (crv, ct, cr) = self.expr(e)?;
+                // Converted to the signature the table declares, `() => void`,
+                // so a callback of another shape goes behind an adapter: the
+                // loop calls it as `(env, count)` and a `resolve` handed
+                // straight in is `(env, value, count)`.
+                let want = sig.params.first().cloned().unwrap_or(Ty::Unknown);
+                let (crv, ct, cr) = self.expr_as(e, &want, Repr::F64)?;
                 let cb = self.materialise(crv, ct, cr);
                 // A microtask is not a timer of zero milliseconds. It goes on
                 // the queue a promise reaction goes on, which node drains

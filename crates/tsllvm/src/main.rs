@@ -91,12 +91,15 @@ struct BuildOptions {
     #[usage(long, help_heading = "Optimisation")]
     fast_math: bool,
 
-    /// Build for another platform; needs zig on the path
+    /// Build for another platform: a Linux triple, or `wasm32-wasip1`
     ///
-    /// zig carries that platform's headers and libc, and clang carries
-    /// neither. `<arch>-linux-gnu` or `<arch>-linux-musl`; pin the glibc
-    /// where the machine it will run on is older, as in
-    /// `aarch64-linux-gnu.2.39`. Any other triple is refused by name.
+    /// `<arch>-linux-gnu` or `<arch>-linux-musl` needs zig on the path,
+    /// which carries that platform's headers and libc where clang carries
+    /// neither; pin the glibc where the machine it will run on is older, as
+    /// in `aarch64-linux-gnu.2.39`. `wasm32-wasip1` needs wasi-sdk, found
+    /// through `WASI_SDK_PATH`, and writes a `.wasm` that runs under
+    /// wasmtime, node's `node:wasi` or a browser shim. Any other triple is
+    /// refused by name.
     #[usage(long, value_name = "TRIPLE", help_heading = "Optimisation")]
     target: Option<String>,
 
@@ -243,7 +246,7 @@ impl Run for Build {
             return;
         }
         let module = driver::module(&graph, &analysis, &self.file, &opts);
-        let exe = driver::exe_path(&self.file, self.output.as_deref(), false);
+        let exe = driver::exe_path(&self.file, self.output.as_deref(), false, tc.wasm);
         driver::link(&module, &opts, &tc, &exe);
         eprintln!("wrote {}", exe.display());
     }
@@ -277,7 +280,7 @@ impl Run for RunProgram {
         let graph = driver::load(&self.file, &allocator);
         let analysis = driver::analyze(&graph, &opts);
         let module = driver::module(&graph, &analysis, &self.file, &opts);
-        let exe = driver::exe_path(&self.file, None, true);
+        let exe = driver::exe_path(&self.file, None, true, tc.wasm);
         driver::link(&module, &opts, &tc, &exe);
         driver::run(&exe, &self.args);
     }

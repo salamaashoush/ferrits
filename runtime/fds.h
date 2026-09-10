@@ -17,7 +17,11 @@
 #include "buf.h"
 
 #include <pthread.h>
+// WASI has no terminal: a descriptor there is a file or a pipe the host
+// handed in, `isatty` answers no, and there is no mode to save.
+#ifndef __wasi__
 #include <termios.h>
+#endif
 
 // Open here rather than behind a pointer because `console.log` appends to it
 // several times a line, and a call across a translation unit for four bytes
@@ -34,7 +38,9 @@ typedef struct TsStdio {
   // that turned it on has to put it back: a program that exits without doing so
   // leaves a shell that echoes nothing.
   int32_t raw;
+#ifndef __wasi__
   struct termios saved;
+#endif
   TsBuf buf;
   // Held around a write. A worker and the main thread share the three
   // standard streams, and a line from each is two `write` calls on one

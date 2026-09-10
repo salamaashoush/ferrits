@@ -124,6 +124,16 @@ because clang carries one platform's headers and libc. So a target selects
 x86_64 machine, C++ and all. Pin the glibc where the machine it will run on is
 older than this one.
 
+`--target wasm32-wasip1` builds a WebAssembly module instead, a WASI preview 1
+command that runs under wasmtime, node's `node:wasi`, a browser shim, or a
+program this compiler built by importing it. It selects wasi-sdk rather than
+zig, found through `WASI_SDK_PATH`; `docs/design/wasm.md` has why, what the
+runtime carries there, and what it costs, which is within fifteen percent of
+native on compute and under half of node on every core benchmark. `tsllvm run` under
+that target runs the module with wasmtime, and `just wasm` is the gate that
+holds every example and every conformance fixture to node's output both under
+wasmtime and hosted by the compiler's own WebAssembly reader.
+
 `<arch>-linux-gnu` and `<arch>-linux-musl` are built; a musl binary is static
 and runs wherever the architecture does. macOS is refused by name because the
 raylib units want that SDK's frameworks, which no compiler bundles, and Windows
@@ -823,6 +833,12 @@ Against node, the call boundary is eleven times faster and a one-shot run
 twice; a hot loop is a tie, which is the honest answer, since an optimiser and
 a warm JIT reach the same code. `benchmarks/micro/wasm.ts` is the measurement
 and `benchmarks/micro/wasm.mjs` beside it is the engines' half.
+
+The other direction is `--target wasm32-wasip1`, above, and the reader is
+what tests it: the gate imports every module the target builds into a native
+program and holds that to node too. Running the compiler's own output through
+its own reader found three faults the hand-written fixtures had not, all
+fixed; `docs/design/wasm.md` names them.
 
 ## instanceof
 

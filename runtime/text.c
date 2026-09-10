@@ -2374,10 +2374,9 @@ static void env_put(TsMap *m, const char *kp, size_t kn, TsString *value) {
     return;
   }
   // A name assigned twice keeps the later value, which is node's answer.
-  TsString *had = NULL;
-  memcpy(&had, slot, 8);
+  TsString *had = tsi_word_ptr(*slot);
   if (had) ts_str_drop(had);
-  memcpy(slot, &value, 8);
+  *slot = tsi_ptr_word(value);
   ts_str_drop(key);
 }
 

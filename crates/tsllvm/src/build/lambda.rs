@@ -112,7 +112,7 @@ impl<'a> Builder<'a> {
 
         let ret = if let Some(frame) = frame {
             let saved = self.swap_out();
-            let spawner = self.build_lambda_spawner(&lam, frame);
+            let spawner = self.build_lambda_spawner(&lam, frame, env_shape);
             self.swap_in(saved);
             self.extra.push(spawner?);
             Ty::Promise(Box::new(lam.ret.clone()))
@@ -350,12 +350,17 @@ impl<'a> Builder<'a> {
     ///
     /// The same shape `spawner_for` builds for a named `async function`, with
     /// the environment taking slot zero the way a method's receiver does.
-    fn build_lambda_spawner(&mut self, lam: &crate::infer::Lambda, frame: u32) -> R<Body> {
+    fn build_lambda_spawner(&mut self, lam: &crate::infer::Lambda, frame: u32, env_shape: u32) -> R<Body> {
         let out = Ty::Promise(Box::new(lam.ret.clone()));
         self.body = Body::new(
             lam.ll_name.trim_start_matches('@').to_string(),
             (out.clone(), Repr::F64),
         );
+        // A closure's entry, so it is declared under the closure ABI: the
+        // environment, the parameters, and the count the caller wrote. It
+        // was declared without the count once, and a native call never
+        // noticed; a WebAssembly `call_indirect` did.
+        self.body.env_shape = Some(env_shape);
         self.vars.clear();
         let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
         self.body.params.push(env);

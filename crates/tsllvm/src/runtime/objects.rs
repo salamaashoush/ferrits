@@ -2,7 +2,6 @@
 //! flags, keyed on everything that reaches the compiler, and reused after that.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use super::pack::{runtime_dir, vendor_include};
 use super::units::{runtime_units, Unit, ICU_DATA_UNIT};
@@ -219,7 +218,7 @@ pub fn runtime_objects(
         .map(|u| if u.vendored { vendor_dir.join(&u.obj) } else { own_dir.join(&u.obj) })
         .collect();
     let staged_archive = staging.join(RUNTIME_ARCHIVE);
-    let status = Command::new("ar").arg("rcs").arg(&staged_archive).args(&objects).status();
+    let status = tc.archiver().arg("rcs").arg(&staged_archive).args(&objects).status();
     match status {
         Ok(s) if s.success() => {}
         Ok(_) => fail("ar failed to archive the runtime"),

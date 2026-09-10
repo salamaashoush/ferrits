@@ -465,11 +465,20 @@ target keeps clang; `crates/tsllvm/src/toolchain.rs` is the selection. It is
 not the default and is not faster: measured on the same module at `-O1`,
 clang 22 assembles it in 249 ms and zig's clang 21 in 330, so without
 `--target` nothing changes and the gates measure the faster of the two.
+`wasm32-wasip1` is the one target that does not go through zig, and
+[wasm.md](wasm.md) is why.
 
 Two drivers, because `zig cc` has no C++ standard library headers: `ada.cpp`
 fails on `#include <memory>` under it, `zig c++` is the one that has them, and
 a unit's suffix picks the driver. Under a target the C++ library is libc++,
 which zig carries for every platform, rather than the machine's libstdc++.
+
+And `wasm32-wasip1`, which selects neither: wasi-sdk's clang, for the two
+reasons about exceptions [wasm.md](wasm.md) gives under *The target*, and
+the output is a `.wasm` that runs under wasmtime, node's `node:wasi`, a
+browser shim, or this compiler's own reader. `tsllvm run` under that
+target runs it with wasmtime. Everything below this paragraph is about the
+Linux triples.
 
 What is built is `<arch>-linux-gnu` and `<arch>-linux-musl`. A musl binary is
 static and runs wherever the architecture does. Pin the glibc in a GNU triple
@@ -549,7 +558,10 @@ against node running the same files. `tui` is the terminal's golden escape
 streams, and `tui-update` rewrites them. `types` is each type-system construct
 against `tsc`. `unit` is every `#[test]` in the workspace. `values` checks that
 value-style code allocates nothing, and `verify` that every benchmark is
-byte-identical to node.
+byte-identical to node. `wasm` is every example and conformance fixture
+built for `wasm32-wasip1`, run under wasmtime and again hosted by the
+compiler's own WebAssembly reader, held to node both times; it skips with a
+sentence where wasmtime or wasi-sdk is missing.
 
 `check` is the inner loop, every check with programs built `-O1`, and `ready`
 is what a commit needs, the same with programs built `--release`. Both are
@@ -564,7 +576,7 @@ exit against bun and node; `soak`, the API under sustained load; and
 
 ## What is left
 
-`--target` builds Linux and nothing else. A macOS target waits on the raylib
+`--target` builds Linux and WebAssembly and nothing else. A macOS target waits on the raylib
 units, which want that SDK's frameworks, and a Windows target on a win32 arm
 behind the poller and behind `statx` and `arc4random_buf`; neither is planned
 against this area alone. `tsllvm:gfx` under any target is refused for the same

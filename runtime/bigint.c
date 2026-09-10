@@ -63,17 +63,26 @@ static void trim(TsBigInt *b) {
 // Sixty-two rather than sixty-three so that a sum, a difference or a shift
 // by one of two inline values fits an `int64_t` before it is tested, and so
 // that the low-bit tag leaves the value its sign.
-#define TS_BIG_INLINE_MAX (((int64_t)1 << 62) - 1)
-#define TS_BIG_INLINE_MIN (-((int64_t)1 << 62))
+//
+// Two fewer than the pointer has, because the word is the pointer: sixty-two
+// where a pointer is eight bytes, thirty where it is four. A value past that
+// takes the limbs, and every rule below is written against the width rather
+// than the number.
+#define TS_BIG_INLINE_BITS ((int)sizeof(void *) * 8 - 2)
+#define TS_BIG_INLINE_MAX (((int64_t)1 << TS_BIG_INLINE_BITS) - 1)
+#define TS_BIG_INLINE_MIN (-((int64_t)1 << TS_BIG_INLINE_BITS))
 
 static inline int is_inline(const TsBigInt *b) { return ((uintptr_t)b & 1u) != 0; }
 
+// An arithmetic shift of the signed word, so the sign survives whatever the
+// width; through `uintptr_t` a negative value on a four-byte pointer lost
+// its top half.
 static inline int64_t inline_value(const TsBigInt *b) {
-  return (int64_t)(uintptr_t)b >> 1;
+  return (int64_t)((intptr_t)b >> 1);
 }
 
 static inline TsBigInt *make_inline(int64_t v) {
-  return (TsBigInt *)(uintptr_t)(((uint64_t)v << 1) | 1u);
+  return (TsBigInt *)(uintptr_t)(((uintptr_t)(intptr_t)v << 1) | 1u);
 }
 
 static inline int fits_inline(__int128 v) {
@@ -713,9 +722,13 @@ TsBigInt *ts_bigint_from_f64(double v) {
   // `i64` and the shift is what the exponent says.
   int e = 0;
   double m = frexp(v < 0 ? -v : v, &e);
+  // The mantissa is fifty-three bits, which is a word where a word is
+  // sixty-two and the limbs where it is thirty: `unpack` answers whichever
+  // it was handed, so the shift reads it through what comes back.
   TsBigInt mant;
-  unpack(ts_bigint_from_i64((int64_t)ldexp(m, 53)), &mant);
-  TsBigInt *r = shl_bits(&mant, e - 53);
+  TsBigInt *whole = ts_bigint_from_i64((int64_t)ldexp(m, 53));
+  TsBigInt *r = shl_bits(unpack(whole, &mant), e - 53);
+  ts_bigint_drop(whole);
   r->sign = v < 0 ? -1 : 1;
   return r;
 }

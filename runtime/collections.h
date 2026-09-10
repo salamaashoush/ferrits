@@ -112,6 +112,8 @@ TsMap *tsi_map_dense_copy(const TsMap *m);
 // one runtime object.
 TsMap *ts_dict_from_map(TsMap *m);
 void tsi_map_put_entry(TsMap *m, int64_t i, void *ks, void *val);
+void tsi_map_put_key(TsMap *m, int64_t i, void *ks);
+uint64_t tsi_map_word(const TsMap *m, int64_t i);
 // One release of a key, through whichever pair the key kind names. What
 // `runtime/clone.c` needs it for is that `ts_map_insert` takes a reference of
 // its own, so the copy the walk made is one reference too many.
@@ -144,9 +146,9 @@ TsIter *ts_iter_new(TsArray *a);
 // hand the callback a reference to the value it owns; `ts_map_iter_keys`
 // takes none, its callback reading the key alone. The first builds an
 // `unknown`, the other two the typed element.
-TsIter *ts_map_iter(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements);
-TsIter *ts_map_iter_values(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements);
-TsIter *ts_map_iter_keys(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements);
+TsIter *ts_map_iter(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements);
+TsIter *ts_map_iter_values(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements);
+TsIter *ts_map_iter_keys(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);
 

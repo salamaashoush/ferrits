@@ -363,6 +363,13 @@ pub fn runtime_units(
             !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
         });
     }
+    // And a WebAssembly build leaves out every unit that needs what WASI
+    // preview 1 has not got, which `WASM_ABSENT` lists by unit with the
+    // reason; `driver::link` refuses a program that reaches one by the name
+    // of the surface, before anything is compiled.
+    if tc.wasm {
+        units.retain(|u| !wasm_absent(&u.name));
+    }
 
     // Source-location macros and debug paths must agree when an unchanged
     // partition is reused from a different extraction of the runtime pack.
@@ -372,6 +379,75 @@ pub fn runtime_units(
     }
     units
 }
+
+/// Whether a unit is left out of a WebAssembly build.
+pub fn wasm_absent(name: &str) -> bool {
+    if WASM_ABSENT.iter().any(|(u, _)| *u == name) {
+        return true;
+    }
+    WASM_ABSENT_VENDOR.iter().any(|dir| name.starts_with(dir))
+}
+
+/// The runtime units a WebAssembly build leaves out, each with why.
+///
+/// `driver::link` reads the reason back to a program: an `import` of one
+/// of these under `--target wasm32-wasip1` is refused by name rather than
+/// left to the linker, which would say it as a page of undefined symbols.
+///
+/// WASI preview 1 has files, clocks, random bytes, arguments, the
+/// environment and standard streams, and a socket only where the host
+/// handed one in already accepted. It has no `connect`, no `listen`, no
+/// `fork`, no signals, no terminal and no threads. So everything below is
+/// one of those, or a library that is.
+pub const WASM_ABSENT: &[(&str, &str)] = &[
+    ("net.c", "`node:net`: WASI preview 1 has no `connect` and no `listen`"),
+    ("dgram.c", "`node:dgram`: WASI preview 1 has no UDP socket"),
+    ("dns.c", "`node:dns`: WASI preview 1 has no resolver and no socket to ask one"),
+    ("tls.c", "`node:tls`: there is no socket for it to be a transform on"),
+    ("http.c", "`node:http`: WASI preview 1 has no `listen`"),
+    ("httpc.c", "`fetch`: WASI preview 1 has no `connect`"),
+    ("http2.c", "`node:http2`: WASI preview 1 has no socket"),
+    ("ws.c", "`WebSocket`: WASI preview 1 has no socket"),
+    ("sse.c", "server-sent events: WASI preview 1 has no socket"),
+    ("eventsource.c", "`EventSource`: WASI preview 1 has no socket"),
+    ("pg.c", "`tsllvm:sql`: WASI preview 1 has no socket"),
+    ("sqlite.c", "`node:sqlite`: not built for WebAssembly yet"),
+    ("child.c", "`node:child_process`: WASI has no `fork` and no `posix_spawn`"),
+    ("pty.c", "a pseudo-terminal: WASI has no terminal"),
+    ("tui.c", "`tsllvm:tui`: WASI has no terminal to put in raw mode"),
+    ("worker.c", "`node:worker_threads`: this build carries no threads"),
+    ("parallel.c", "`tsllvm:parallel`: this build carries no threads"),
+    ("ffi.c", "`node:ffi`: a WebAssembly module opens no shared library"),
+    ("napi.c", "a Node-API addon: it is native code, and this build is not"),
+    ("napi_todo.c", "a Node-API addon: it is native code, and this build is not"),
+    ("napi_async.c", "a Node-API addon: it is native code, and this build is not"),
+    ("wasm.c", "a WebAssembly module inside a WebAssembly build: not built yet"),
+    ("wasi.c", "`node:wasi` inside a WebAssembly build: not built yet"),
+    ("intl.c", "`Intl`: ICU is not built for WebAssembly yet"),
+    ("crypto.c", "`node:crypto`: BoringSSL is not built for WebAssembly yet"),
+    ("subtle.c", "`crypto.subtle`: BoringSSL is not built for WebAssembly yet"),
+    ("gfx.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_core.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_shapes.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_textures.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_text.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_models.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_audio.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_gl.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_gui.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+];
+
+/// The vendored directories that go with them.
+pub const WASM_ABSENT_VENDOR: &[&str] = &[
+    "vendor/boringssl/",
+    "vendor/icu/",
+    "vendor/nghttp2/",
+    "vendor/sqlite/",
+    "vendor/raylib/",
+    "vendor/raygui/",
+    "vendor/termbox2/",
+    "vendor/picohttpparser/",
+];
 
 pub(super) fn source_prefix_map(root: &Path) -> String {
     format!("-ffile-prefix-map={}=/tsllvm/runtime", root.display())

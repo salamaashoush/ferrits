@@ -39,6 +39,12 @@ just = "latest"
 #                           there is no `opt` to verify with.
 #   docker                  `just linux` builds the runtime in a container.
 #                           Without one the Linux half of the gate is skipped.
+#   wasi-sdk and wasmtime   `--target wasm32-wasip1` builds with wasi-sdk's
+#                           clang, found through `WASI_SDK_PATH`, `/opt/wasi-sdk`
+#                           or a `wasi-sdk*` unpacked under `~/.local/share`;
+#                           `just wasm` runs what it built under wasmtime, from
+#                           the path or `~/.wasmtime/bin`. Without either the
+#                           `wasm` group is skipped.
 #   tsc and @types/node     `bun install`, which the gate also needs. Without
 #                           the types tsc stops at TS2688, reports nothing
 #                           about the file, and that counts as a pass.

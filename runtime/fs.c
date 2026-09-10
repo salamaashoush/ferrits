@@ -46,6 +46,62 @@
 #endif
 #include <unistd.h>
 
+#ifdef __wasi__
+// What WASI preview 1 has not got, answered the way a filesystem that does
+// not support the operation answers: there is no ownership to change, and
+// there is no `mkdtemp`, so one is made here from the bytes `getentropy`
+// gives, the way libc's is.
+static int chown(const char *path, uid_t uid, gid_t gid) {
+  (void)path;
+  (void)uid;
+  (void)gid;
+  errno = ENOTSUP;
+  return -1;
+}
+static int lchown(const char *path, uid_t uid, gid_t gid) { return chown(path, uid, gid); }
+static int fchown(int fd, uid_t uid, gid_t gid) {
+  (void)fd;
+  (void)uid;
+  (void)gid;
+  errno = ENOTSUP;
+  return -1;
+}
+// A WASI file has no mode to set: wasi-libc declares `chmod` and answers
+// `ENOSYS`. Here one is accepted and changes nothing, which is what node
+// does on the other platform without one, and a `stat` after it reports
+// what the host reports.
+static int wasi_chmod(const char *path, mode_t mode) {
+  (void)path;
+  (void)mode;
+  return 0;
+}
+static int wasi_fchmod(int fd, mode_t mode) {
+  (void)fd;
+  (void)mode;
+  return 0;
+}
+#define chmod wasi_chmod
+#define fchmod wasi_fchmod
+static char *mkdtemp(char *tpl) {
+  size_t n = strlen(tpl);
+  if (n < 6 || strcmp(tpl + n - 6, "XXXXXX") != 0) {
+    errno = EINVAL;
+    return NULL;
+  }
+  static const char alphabet[] =
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  for (int attempt = 0; attempt < 100; attempt++) {
+    unsigned char r[6];
+    if (getentropy(r, sizeof r) != 0) return NULL;
+    for (size_t i = 0; i < 6; i++) tpl[n - 6 + i] = alphabet[r[i] % 62];
+    if (mkdir(tpl, 0700) == 0) return tpl;
+    if (errno != EEXIST) return NULL;
+  }
+  errno = EEXIST;
+  return NULL;
+}
+#endif
+
 // ------------------------------------------------------------ error text
 //
 // The text of an error a program can print is node's, and node's is libuv's
@@ -126,12 +182,18 @@ static const UvError uv_errors[] = {
     {EILSEQ, "EILSEQ", "illegal byte sequence"},
     {EPROTOTYPE, "EPROTOTYPE", "protocol wrong type for socket"},
     {ENOPROTOOPT, "ENOPROTOOPT", "protocol not available"},
+#ifdef ESOCKTNOSUPPORT
     {ESOCKTNOSUPPORT, "ESOCKTNOSUPPORT", "socket type not supported"},
+#endif
     {ENOTSUP, "ENOTSUP", "operation not supported on socket"},
     {ENETDOWN, "ENETDOWN", "network is down"},
     {EISCONN, "EISCONN", "socket is already connected"},
+#ifdef ESHUTDOWN
     {ESHUTDOWN, "ESHUTDOWN", "cannot send after transport endpoint shutdown"},
+#endif
+#ifdef EHOSTDOWN
     {EHOSTDOWN, "EHOSTDOWN", "host is down"},
+#endif
 #ifdef EUNATCH
     {EUNATCH, "EUNATCH", "protocol driver not attached"},
 #endif
@@ -257,13 +319,13 @@ TsMap *ts_uv_error_map(void) {
   for (size_t i = 0; i < sizeof uv_errors / sizeof *uv_errors; i++) {
     // The pair the map owns: the array arrives with one reference and the
     // slot takes it, so nothing here drops one.
-    TsArray *pair = ts_array_new(8, 2, &ts_elem_str);
+    TsArray *pair = ts_array_new(TS_PTR, 2, &ts_elem_str);
     ((TsString **)(void *)pair->data)[0] = ts_str_new_lit(uv_errors[i].code);
     ((TsString **)(void *)pair->data)[1] = ts_str_new_lit(uv_errors[i].text);
     *ts_map_insert(m, (double)-uv_errors[i].err, NULL) = (uint64_t)(uintptr_t)pair;
   }
   for (size_t i = 0; i < sizeof uv_own / sizeof *uv_own; i++) {
-    TsArray *pair = ts_array_new(8, 2, &ts_elem_str);
+    TsArray *pair = ts_array_new(TS_PTR, 2, &ts_elem_str);
     ((TsString **)(void *)pair->data)[0] = ts_str_new_lit(uv_own[i].code);
     ((TsString **)(void *)pair->data)[1] = ts_str_new_lit(uv_own[i].text);
     *ts_map_insert(m, (double)uv_own[i].value, NULL) = (uint64_t)(uintptr_t)pair;
@@ -2091,7 +2153,7 @@ static void fh_write_run(TsWork *w) {
   // An append writes where the file ends now; a write puts the bytes where the
   // handle is and leaves whatever follows, which is what node does with a
   // descriptor rather than a path.
-  if (f->append && lseek(f->descriptor, 0, SEEK_END) < 0) {
+  if (f->append && (lseek)(f->descriptor, 0, SEEK_END) < 0) {
     fs_fail(f, "write", FS_BARE);
     return;
   }
@@ -2366,7 +2428,7 @@ void ts_load_env_file(TsString *path) {
     ts_str_dup(key);
     ts_str_dup((TsString *)value);
     uint64_t *slot = ts_map_insert(env, 0, key);
-    if (slot) memcpy(slot, &value, 8);
+    if (slot) *slot = tsi_ptr_word(value);
     else ts_str_drop((TsString *)value);
     ts_str_drop(key);
   }
@@ -3075,19 +3137,19 @@ static int walk_dir(const char *root, int recursive, DirList *out) {
 // The two things a walk is answered as. Both are counted, so both are built on
 // the thread that may build one.
 static TsArray *dirlist_names(const DirList *l) {
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   for (size_t i = 0; i < l->n; i++) {
     TsString *s = ts_str_new_lit(l->at[i].rel);
-    memcpy(ts_array_push_slot(out), &s, 8);
+    ts_store_ptr(ts_array_push_slot(out), s);
   }
   return out;
 }
 
 static TsArray *dirlist_dirents(const DirList *l) {
-  TsArray *out = ts_array_new(8, 0, &ts_elem_dirent);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_dirent);
   for (size_t i = 0; i < l->n; i++) {
     TsDirent *d = dirent_new(l->at[i].name, l->at[i].parent, l->at[i].mode);
-    memcpy(ts_array_push_slot(out), &d, 8);
+    ts_store_ptr(ts_array_push_slot(out), d);
   }
   return out;
 }
@@ -3468,8 +3530,8 @@ TsArray *ts_glob(TsString *pattern, TsString *cwd, int32_t types,
   }
   int absolute = pat[0] == '/';
 
-  TsArray *out = types ? ts_array_new(8, 0, &ts_elem_dirent)
-                       : ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = types ? ts_array_new(TS_PTR, 0, &ts_elem_dirent)
+                       : ts_array_new(TS_PTR, 0, &ts_elem_str);
 
   GlobDir *queue = calloc(1, sizeof *queue);
   size_t qn = 0, qcap = 1, at = 0;
@@ -3485,7 +3547,7 @@ TsArray *ts_glob(TsString *pattern, TsString *cwd, int32_t types,
     for (int i = 0; i < kept && !types; i++) {
       if (queue[0].st[i] & (1ull << pats[i].nseg)) {
         TsString *str = ts_str_new_lit(absolute ? here : ".");
-        memcpy(ts_array_push_slot(out), &str, 8);
+        ts_store_ptr(ts_array_push_slot(out), str);
         break;
       }
     }
@@ -3561,17 +3623,17 @@ TsArray *ts_glob(TsString *pattern, TsString *cwd, int32_t types,
         if (!only_dirs || is_dir) {
           if (types) {
             TsDirent *de = dirent_new(names[e].name, d->path, mode);
-            memcpy(ts_array_push_slot(out), &de, 8);
+            ts_store_ptr(ts_array_push_slot(out), de);
           } else if (absolute) {
             char full[4096];
             snprintf(full, sizeof full, "%s/%s", here, rel);
             TsString *str = ts_str_new_lit(full);
-            memcpy(ts_array_push_slot(out), &str, 8);
+            ts_store_ptr(ts_array_push_slot(out), str);
           } else {
             // The relative path is already the answer, so it is not copied
             // into a second buffer first.
             TsString *str = ts_str_new_lit(rel);
-            memcpy(ts_array_push_slot(out), &str, 8);
+            ts_store_ptr(ts_array_push_slot(out), str);
           }
         }
       }
@@ -3700,26 +3762,51 @@ static void rm_tree(const char *path) {
     if (unlink(path) != 0) FS_FAIL("unlink", path);
     return;
   }
+  // The names are read out first and the handle given up before anything is
+  // removed, so a deep tree holds one descriptor at a time rather than one
+  // per level, and the listing is never resumed through a cookie after the
+  // directory changed under it. `telldir` and `seekdir` around each child
+  // did that, and a WASI host answers a resumed listing with what it likes.
   DIR *d = opendir(path);
   if (!d) FS_FAIL("scandir", path);
+  size_t n = 0, cap = 0;
+  char **names = NULL;
   struct dirent *e;
   while ((e = readdir(d))) {
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    char child[4096];
-    if (snprintf(child, sizeof child, "%s/%s", path, e->d_name) >= (int)sizeof child) {
-      closedir(d);
-      fs_throw(ENAMETOOLONG, "unlink", FS_ONE_PATH, path, NULL);
+    if (n == cap) {
+      cap = cap ? cap * 2 : 16;
+      char **grown = realloc(names, cap * sizeof *names);
+      if (!grown) {
+        closedir(d);
+        for (size_t i = 0; i < n; i++) free(names[i]);
+        free(names);
+        fs_throw(ENOMEM, "scandir", FS_ONE_PATH, path, NULL);
+      }
+      names = grown;
     }
-    // The directory handle is given up before recursing: a deep tree would
-    // otherwise hold one descriptor per level open at once.
-    long pos = telldir(d);
-    closedir(d);
-    rm_tree(child);
-    d = opendir(path);
-    if (!d) FS_FAIL("scandir", path);
-    seekdir(d, pos);
+    names[n] = strdup(e->d_name);
+    if (!names[n]) {
+      closedir(d);
+      for (size_t i = 0; i < n; i++) free(names[i]);
+      free(names);
+      fs_throw(ENOMEM, "scandir", FS_ONE_PATH, path, NULL);
+    }
+    n++;
   }
   closedir(d);
+  for (size_t i = 0; i < n; i++) {
+    char child[4096];
+    int fits = snprintf(child, sizeof child, "%s/%s", path, names[i]) < (int)sizeof child;
+    if (!fits) {
+      for (size_t k = i; k < n; k++) free(names[k]);
+      free(names);
+      fs_throw(ENAMETOOLONG, "unlink", FS_ONE_PATH, path, NULL);
+    }
+    free(names[i]);
+    rm_tree(child);
+  }
+  free(names);
   if (rmdir(path) != 0) FS_FAIL("rmdir", path);
 }
 

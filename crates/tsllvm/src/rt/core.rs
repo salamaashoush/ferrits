@@ -61,6 +61,13 @@ pub(super) static MEMBERS: &[Rt] = &[
     // deleting this one takes every cleanup pad in the program with it.
     rt("ts_throw", "void", &["ptr", "ptr"], Flag::NORETURN),
     rt("ts_exc_release", "void", &["ptr"], Flag::NOUNWIND),
+    // The two a WebAssembly build's pads call and no other does. A pad there
+    // catches outright rather than continuing an unwind, so a frame that
+    // only cleaned up raises the same object again, and the entry's own pad
+    // is where an uncaught throw is reported from, `ts_throw` having no way
+    // to learn there was no handler.
+    rt("ts_exc_rethrow", "void", &["ptr"], Flag::NORETURN),
+    rt("ts_exc_uncaught", "void", &["ptr"], f3(Flag::NORETURN, Flag::NOUNWIND, Flag::COLD)),
     rt("ts_task_reject_current", "void", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_err_begin", "void", &[], Flag::NOUNWIND),
     rt("ts_err_end", "void", &[], Flag::NOUNWIND),
@@ -83,7 +90,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_closure_identity", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_function_property_set", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_require_property_receiver", "void", &["ptr"], Flag::NONE),
-    rt("ts_function_property_get", "ptr", &["ptr", "ptr"], Flag::UNKNOWN),
+    rt("ts_function_property_get", "ptr", &["ptr", "ptr", "i64"], Flag::UNKNOWN),
     rt("ts_function_property_has", "i32", &["ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_function_property_query", "i32", &["ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_function_property_prototype_child", "ptr", &["ptr"], Flag::NOUNWIND),

@@ -30,9 +30,19 @@ pub struct Toolchain {
     /// library headers, so `ada.cpp` fails on `#include <memory>` under it and
     /// `zig c++` is what has them.
     pub cxx: Vec<String>,
+    /// The archiver the runtime's objects go through. `ar` for every object
+    /// this machine's linker reads; a WebAssembly archive needs the symbol
+    /// index only `llvm-ar` can write for its members.
+    pub ar: Vec<String>,
     /// The triple a build asked for, where it asked for one.
     pub target: Option<String>,
+    /// A WebAssembly build, which is `wasm32-wasip1` under wasi-sdk.
+    pub wasm: bool,
 }
+
+/// The triple a WebAssembly build is for, in the spelling wasi-sdk's clang
+/// takes. `wasm32-wasi` is the older name of the same thing and is accepted.
+pub const WASM_TRIPLE: &str = "wasm32-wasip1";
 
 impl Toolchain {
     /// The driver for a target, or the host's clang where there is none.
@@ -43,8 +53,11 @@ impl Toolchain {
     pub fn select(target: Option<String>) -> Toolchain {
         let Some(t) = target else {
             let cc = vec![clang()];
-            return Toolchain { cxx: cc.clone(), cc, target: None };
+            return Toolchain { cxx: cc.clone(), cc, ar: vec!["ar".into()], target: None, wasm: false };
         };
+        if crate::target::is_wasm(&t) {
+            return Toolchain::wasm(&t);
+        }
         // Only what has been built and run. `NEXT-CLI.md` and `README.md`
         // carry what each of the others is missing; the messages here say it
         // where a person asking for one will read it.
@@ -66,7 +79,52 @@ impl Toolchain {
         Toolchain {
             cc: vec!["zig".into(), "cc".into()],
             cxx: vec!["zig".into(), "c++".into()],
+            ar: vec!["ar".into()],
             target: Some(t),
+            wasm: false,
+        }
+    }
+
+    /// The toolchain for a WebAssembly build, which is wasi-sdk's clang and
+    /// nothing else.
+    ///
+    /// Not zig, though zig knows the triple, for two reasons that are both
+    /// about exceptions. A program here catches through the exception
+    /// handling proposal in its standardised form, `try_table` and `exnref`,
+    /// which is the only form wasmtime runs; the backend still writes the
+    /// legacy form unless told otherwise, and the telling is an LLVM option
+    /// that has to reach the link as well as the compile under LTO, which
+    /// zig's linker does not take. And zig's clang 21 puts the exception tag
+    /// in the debug string section when a unit both throws and catches, and
+    /// then refuses its own object. wasi-sdk carries a libc with `setjmp`
+    /// built over the same proposal, a libunwind that defines the tag once,
+    /// and a libc++ built to throw; the four are what `json.c`, `ts_throw`
+    /// and `ada` need between them.
+    ///
+    /// Found through `WASI_SDK_PATH`, which is the variable wasi-sdk's own
+    /// documentation names, then the two places it is usually unpacked.
+    pub fn wasm(t: &str) -> Toolchain {
+        let is_spelling = t == WASM_TRIPLE || t == "wasm32-wasi" || t == "wasm32-unknown-wasi";
+        if !is_spelling {
+            fail(&format!(
+                "--target {t}: the WebAssembly target this compiler builds is `{WASM_TRIPLE}`; threads, \
+                 preview 2 and the component model are not built"
+            ));
+        }
+        let Some(sdk) = wasi_sdk() else {
+            fail(&format!(
+                "--target {t} needs wasi-sdk, which carries clang, wasm-ld, a libc for WebAssembly and \
+                 the exception-handling half of it: unpack a release from \
+                 https://github.com/WebAssembly/wasi-sdk/releases and point `WASI_SDK_PATH` at it"
+            ));
+        };
+        let bin = |name: &str| sdk.join("bin").join(name).display().to_string();
+        Toolchain {
+            cc: vec![bin("clang")],
+            cxx: vec![bin("clang++")],
+            ar: vec![bin("llvm-ar")],
+            target: Some(WASM_TRIPLE.to_string()),
+            wasm: true,
         }
     }
 
@@ -101,6 +159,10 @@ impl Toolchain {
     /// FMA, so this was already the difference between the two on one.
     pub fn arch_flags(&self, user: &[String]) -> Vec<String> {
         let mut out = vec!["-ffp-contract=off".to_string()];
+        if self.wasm {
+            out.extend(WASM_FEATURES.iter().map(|f| (*f).to_string()));
+            return out;
+        }
         let x86_64 = match &self.target {
             Some(t) => t.starts_with("x86_64"),
             None => cfg!(target_arch = "x86_64"),
@@ -121,6 +183,13 @@ impl Toolchain {
         if let Some(t) = &self.target {
             c.arg("-target").arg(t);
         }
+        c
+    }
+
+    /// The archiver, with its arguments in front.
+    pub fn archiver(&self) -> Command {
+        let mut c = Command::new(&self.ar[0]);
+        c.args(&self.ar[1..]);
         c
     }
 
@@ -145,6 +214,117 @@ impl Toolchain {
         }
         self.target.hash(h);
     }
+}
+
+/// What every WebAssembly unit and the program's own module are compiled
+/// with, on top of the flags a native build takes.
+///
+/// The proposals that are in every engine a program here could run on, and
+/// none that is not. SIMD, since every browser and every runtime has had it
+/// for years and the vector proposal is what makes a loop over doubles the
+/// same speed it is natively. Tail calls, for the same reason a native build
+/// gets them for nothing. Exception handling, because a `throw` here is one
+/// and the standardised `exnref` form of it is what wasmtime runs, so the
+/// backend is told to write that rather than the legacy form it still
+/// defaults to. Bulk memory, sign extension, non-trapping conversions,
+/// mutable globals, multiple values and reference types are the backend's
+/// own baseline. Not relaxed SIMD, whose point is that an engine may answer
+/// either of two results; not threads, which a browser tab runs none of and
+/// which the counting is not written for; not memory64, which is slower
+/// where it runs at all and which no WASI host speaks yet.
+///
+/// The two `-mllvm` options are the same two again at the link, where LTO
+/// runs the backend a second time over the whole program: `driver::link`
+/// puts them there, since a flag the compile saw and the link did not is a
+/// module half in each form.
+pub const WASM_FEATURES: &[&str] = &[
+    "-msimd128",
+    "-mtail-call",
+    "-mexception-handling",
+    "-fwasm-exceptions",
+    "-mllvm",
+    "-wasm-use-legacy-eh=false",
+    "-mllvm",
+    "-wasm-enable-sjlj",
+    // What wasi-libc declares only when asked: `signal`, `getpid` and the
+    // process clocks `clock` and `getrusage` read. Each is an emulation
+    // over what preview 1 has, and each has a library to link beside it,
+    // which `WASM_LIBS` names.
+    "-D_WASI_EMULATED_SIGNAL",
+    "-D_WASI_EMULATED_PROCESS_CLOCKS",
+    "-D_WASI_EMULATED_GETPID",
+];
+
+/// What a WebAssembly link takes after the runtime's archive.
+pub const WASM_LIBS: &[&str] = &[
+    "-lwasi-emulated-signal",
+    "-lwasi-emulated-process-clocks",
+    "-lwasi-emulated-getpid",
+    // `setjmp` over the exception proposal, for `json.c`.
+    "-lsetjmp",
+    // The one definition of the exception tag a `throw` names.
+    "-lunwind",
+];
+
+/// The same options as the linker takes them, for the LTO backend, which
+/// is a fresh LLVM that saw none of the compile's.
+///
+/// `-wasm-enable-eh` is the one `-fwasm-exceptions` implied at the compile
+/// and nothing implies here. Without it the backend has exceptions off,
+/// lowers every `invoke` as a call and deletes every pad behind it, and the
+/// link still succeeds: what came out ran every `try` as if it were not
+/// there, and only under LTO.
+pub const WASM_LINK_FEATURES: &[&str] = &[
+    "-Wl,-mllvm,-wasm-enable-eh",
+    "-Wl,-mllvm,-wasm-use-legacy-eh=false",
+    "-Wl,-mllvm,-wasm-enable-sjlj",
+    "-Wl,-mllvm,-exception-model=wasm",
+];
+
+/// Where wasi-sdk is, if it is anywhere this compiler looks.
+pub fn wasi_sdk() -> Option<PathBuf> {
+    let has_clang = |p: &Path| p.join("bin").join("clang").is_file();
+    if let Some(p) = std::env::var_os("WASI_SDK_PATH") {
+        let p = PathBuf::from(p);
+        return has_clang(&p).then_some(p);
+    }
+    let opt = PathBuf::from("/opt/wasi-sdk");
+    if has_clang(&opt) {
+        return Some(opt);
+    }
+    // The newest unpacked beside the user's other tools, by name, which
+    // sorts by version for the names the releases have.
+    let home = std::env::var_os("HOME")?;
+    let share = PathBuf::from(home).join(".local").join("share");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&share)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("wasi-sdk"))
+                && has_clang(p)
+        })
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+/// wasmtime, on the path or where its own installer puts it.
+pub fn wasmtime() -> Option<PathBuf> {
+    which(Path::new("wasmtime")).or_else(|| {
+        let home = std::env::var_os("HOME")?;
+        let p = PathBuf::from(home).join(".wasmtime").join("bin").join("wasmtime");
+        p.is_file().then_some(p)
+    })
+}
+
+/// The zone this machine keeps local time in, as `/etc/localtime` names it,
+/// for a WASI host that has to be told.
+pub fn host_zone() -> Option<String> {
+    let target = std::fs::read_link("/etc/localtime").ok()?;
+    let s = target.to_string_lossy();
+    let (_, zone) = s.split_once("zoneinfo/")?;
+    Some(zone.to_string())
 }
 
 /// Where a program actually is, resolved the way the shell resolves it.

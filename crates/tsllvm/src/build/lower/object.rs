@@ -117,7 +117,11 @@ impl<'a> Builder<'a> {
         self.body = Body::new(name.clone(), (result_ty, result_repr));
         let receiver = self.body.new_local(prototype.clone(), Repr::F64, None);
         let key = self.body.new_local(Ty::Str, Repr::F64, None);
-        self.body.params.extend([receiver, key]);
+        // The count a witness slot's caller passes, and the C prototype
+        // chain passes as one: `TsPropertyGet` in `rt.h` is the signature
+        // both call this at, and on WebAssembly the call is held to it.
+        let count = self.body.new_local(Ty::Num, Repr::Int, None);
+        self.body.params.extend([receiver, key, count]);
         let entry = self.fresh();
         self.start_entry(entry);
         let receiver = Operand::Copy(Place::Local(receiver));

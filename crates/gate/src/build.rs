@@ -45,7 +45,14 @@ pub fn flags_for(ctx: &Ctx, flags: &[&str]) -> Vec<String> {
 }
 
 fn build_key(ctx: &Ctx, program: &Program, flags: &[String]) -> Key {
-    Key::of(&("build", ctx.compiler_id, &ctx.clang.version, program.closure, flags))
+    // A WebAssembly build goes through wasi-sdk's clang rather than this
+    // machine's, so that is the toolchain its key names.
+    let wasm = flags.iter().any(|f| f.starts_with("wasm32"));
+    let toolchain = match (&ctx.wasi_sdk, wasm) {
+        (Some(sdk), true) => &sdk.version,
+        _ => &ctx.clang.version,
+    };
+    Key::of(&("build", ctx.compiler_id, toolchain, program.closure, flags))
 }
 
 /// Compiles the program, or returns the compiler's message.
@@ -109,11 +116,16 @@ pub struct RunSpec<'a> {
     pub env: &'a [(String, String)],
     pub cwd: Option<&'a Path>,
     pub timeout: Duration,
+    /// The command the binary is handed to rather than run as, with its
+    /// own arguments: an engine for a WebAssembly build. Empty for a
+    /// native one. The binary goes after it, then `args`, which the engine
+    /// hands to the program as they are.
+    pub launcher: &'a [String],
 }
 
 impl Default for RunSpec<'_> {
     fn default() -> Self {
-        RunSpec { args: &[], stdin: None, env: &[], cwd: None, timeout: Duration::from_secs(60) }
+        RunSpec { args: &[], stdin: None, env: &[], cwd: None, timeout: Duration::from_secs(60), launcher: &[] }
     }
 }
 
@@ -126,7 +138,7 @@ impl Default for RunSpec<'_> {
 /// builds of `file_streams.ts` running at once found each other's
 /// directory half made. Different programs still run together.
 pub fn run(ctx: &Ctx, program: &Program, art: &Artifact, spec: &RunSpec<'_>) -> Output {
-    let key = Key::of(&("run", art.hash, spec.args, spec.stdin, spec.env, spec.cwd.map(Path::to_path_buf)));
+    let key = Key::of(&("run", art.hash, spec.args, spec.stdin, spec.env, spec.cwd.map(Path::to_path_buf), spec.launcher));
     if ctx.use_cache
         && let Some(bytes) = ctx.cache.get("run", key)
         && let Some(o) = decode_output(&bytes)
@@ -136,7 +148,14 @@ pub fn run(ctx: &Ctx, program: &Program, art: &Artifact, spec: &RunSpec<'_>) -> 
     }
     Stats::bump(&ctx.stats.runs);
     let _one_at_a_time = ctx.program_lock(&program.path);
-    let mut cmd = crate::proc::command(&art.exe);
+    let mut cmd = match spec.launcher.split_first() {
+        Some((engine, engine_args)) => {
+            let mut c = crate::proc::command(engine);
+            c.args(engine_args).arg(&art.exe);
+            c
+        }
+        None => crate::proc::command(&art.exe),
+    };
     cmd.current_dir(spec.cwd.unwrap_or(&ctx.root)).args(spec.args);
     for (k, v) in spec.env {
         cmd.env(k, v);

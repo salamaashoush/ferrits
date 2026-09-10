@@ -568,9 +568,8 @@ static int32_t deep(void *av, void *bv, int32_t strict, int depth) {
       TsArray *x = a, *y = b;
       if (x->len != y->len) return 0;
       for (int64_t i = 0; i < x->len; i++) {
-        void *ex, *ey;
-        memcpy(&ex, x->data + i * 8, sizeof ex);
-        memcpy(&ey, y->data + i * 8, sizeof ey);
+        void *ex = ts_load_ptr(x->data + i * TS_PTR);
+        void *ey = ts_load_ptr(y->data + i * TS_PTR);
         if (!deep(ex, ey, strict, depth + 1)) return 0;
       }
       return 1;
@@ -594,9 +593,7 @@ static int32_t deep(void *av, void *bv, int32_t strict, int depth) {
         // not the same answer.
         uint64_t *slot = ts_map_slot(b, 0, key);
         if (!slot) return 0;
-        void *other;
-        memcpy(&other, slot, sizeof other);
-        if (!deep(val, other, strict, depth + 1)) return 0;
+        if (!deep(val, tsi_word_ptr(*slot), strict, depth + 1)) return 0;
       }
       int64_t bslots = tsi_map_slots(b);
       int64_t bseen = 0;

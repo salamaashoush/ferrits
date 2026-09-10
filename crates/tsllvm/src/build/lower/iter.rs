@@ -186,7 +186,10 @@ impl<'a> Builder<'a> {
         let name = format!("ts.iter.boxed.pair.{}", self.boxed_iterators.len());
         self.boxed_iterators.insert(ty.clone(), name.clone());
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        // Answered as the word's bits, as every box callback is: see
+        // `map_view_callback`.
+        self.body = Body::new(name.clone(), (Ty::Num, Repr::Int));
+        self.body.returns_bits = true;
         let number = self.body.new_local(Ty::Num, Repr::F64, None);
         let optional_number = matches!(&key, Ty::Opt(inner, _) if inner.is_num());
         let pointer = self.body.new_local(if key.is_num() || key.is_bool() || optional_number { Ty::Undef } else { key.clone() }, Repr::F64, None);
@@ -196,11 +199,10 @@ impl<'a> Builder<'a> {
         self.start_entry(entry);
         let (key_value, repr) = if key.is_bool() {
             (self.truthy(Operand::Copy(Place::Local(number)), &Ty::Num), Repr::Int)
-        } else if optional_number {
-            let bits = self.into_temp(RValue::ToBits(Operand::Copy(Place::Local(pointer))), Ty::Num, Repr::Int);
-            (self.into_temp(RValue::FromBits(bits, key.clone()), key.clone(), Repr::F64), Repr::F64)
         } else {
-            (Operand::Copy(Place::Local(if key.is_num() { number } else { pointer })), Repr::F64)
+            // An optional number is the double in the number half, as a
+            // number is: `map_key` in `collection.rs` puts it there.
+            (Operand::Copy(Place::Local(if key.is_num() || optional_number { number } else { pointer })), Repr::F64)
         };
         let (rv, _, _) = self.convert(RValue::Use(key_value), key, repr, &Ty::Unknown, Repr::F64);
         let key_value = self.into_temp(rv, Ty::Unknown, Repr::F64);
@@ -242,7 +244,7 @@ impl<'a> Builder<'a> {
             Walk::Entries => Ty::tuple(vec![kty.clone(), vty.clone()]),
         };
         let keys_only = is_set || walk == Walk::Keys;
-        let callback = self.map_view_callback(cty, walk, &kty, &vty, is_set, &elem, span)?;
+        let callback = self.map_view_callback(cty, walk, &kty, &vty, is_set, span)?;
         let helper = if keys_only { "ts_map_iter_keys" } else { "ts_map_iter_values" };
         let out = Ty::Iter(Box::new(elem.clone()));
         let rv = self.rt_call(
@@ -255,19 +257,21 @@ impl<'a> Builder<'a> {
     }
 
     fn map_view_callback(
-        &mut self, cty: &Ty, walk: Walk, kty: &Ty, vty: &Ty, is_set: bool, elem: &Ty, span: Span,
+        &mut self, cty: &Ty, walk: Walk, kty: &Ty, vty: &Ty, is_set: bool, span: Span,
     ) -> R<String> {
         if let Some(name) = self.view_callbacks.get(&(cty.clone(), walk)) {
             return Ok(name.clone());
         }
         let name = format!("ts.iter.view.{}", self.view_callbacks.len());
         self.view_callbacks.insert((cty.clone(), walk), name.clone());
-        // A number or a boolean goes back as its bits in an integer register;
-        // anything else is a pointer.
-        let as_bits = matches!(elem.ll_repr(Repr::F64), "double" | "i1");
-        let ret = if as_bits { (Ty::Num, Repr::Int) } else { (elem.clone(), Repr::F64) };
+        // The element goes back as the bits of the word the cursor keeps: a
+        // number's or a boolean's as themselves, a pointer's as its address.
+        // One signature whatever the element, because the cursor calls
+        // every callback through one pointer type and a WebAssembly
+        // `call_indirect` holds the callee to it.
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), ret);
+        self.body = Body::new(name.clone(), (Ty::Num, Repr::Int));
+        self.body.returns_bits = true;
         let number = self.body.new_local(Ty::Num, Repr::F64, None);
         let optional_number = matches!(kty, Ty::Opt(inner, _) if inner.is_num());
         let pointer_ty = if kty.is_num() || kty.is_bool() || optional_number { Ty::Undef } else { kty.clone() };
@@ -280,11 +284,8 @@ impl<'a> Builder<'a> {
             let key = |b: &mut Self| -> Operand {
                 if kty.is_bool() {
                     b.truthy(Operand::Copy(Place::Local(number)), &Ty::Num)
-                } else if optional_number {
-                    let raw = b.into_temp(RValue::ToBits(Operand::Copy(Place::Local(pointer))), Ty::Num, Repr::Int);
-                    b.into_temp(RValue::FromBits(raw, kty.clone()), kty.clone(), Repr::F64)
                 } else {
-                    Operand::Copy(Place::Local(if kty.is_num() { number } else { pointer }))
+                    Operand::Copy(Place::Local(if kty.is_num() || optional_number { number } else { pointer }))
                 }
             };
             let value = |b: &mut Self| -> Operand {
@@ -302,12 +303,7 @@ impl<'a> Builder<'a> {
                     self.table_pair(k, kty, v, vty, span)?.0
                 }
             };
-            let out = if as_bits {
-                self.into_temp(RValue::ToBits(element), Ty::Num, Repr::Int)
-            } else {
-                element
-            };
-            self.terminate(Term::Return(Some(out)));
+            self.terminate(Term::Return(Some(element)));
             Ok(())
         })();
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
@@ -715,7 +711,7 @@ pub fn concat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         Some(o) => o,
         None => {
             let er = b.elem_r(elem_of(&arr));
-            let (size, _) = elem_of(&arr).layout(er);
+            let (size, _) = elem_of(&arr).layout(er, b.a.target);
             let rv = b.rt_call(
                 "ts_array_new",
                 vec![
@@ -858,7 +854,7 @@ pub fn zip<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let arr_ty = Ty::Array(Box::new(step.inner().clone()));
     b.runtime_array(step.inner(), "zipping", cx.span)?;
     let out = b.temp(arr_ty.clone(), Repr::F64);
-    let (size, _) = step.inner().layout(Repr::F64);
+    let (size, _) = step.inner().layout(Repr::F64, b.a.target);
     let seed = b.rt_call(
         "ts_array_new",
         vec![

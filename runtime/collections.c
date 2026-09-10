@@ -236,7 +236,7 @@ TS_ELEM_OPS_ANY(ts_elem_str, TsString, ts_str_dup, ts_str_drop, TSI_ANY_STR);
 int32_t ts_str_array_has(TsArray *a, TsString *s) {
   if (!a || !s) return 0;
   for (int64_t i = 0; i < a->len; i++) {
-    TsString *e = ts_load_ptr(a->data + i * 8);
+    TsString *e = ts_load_ptr(a->data + i * TS_PTR);
     if (e && ts_str_eq(e, s)) return 1;
   }
   return 0;
@@ -668,8 +668,26 @@ __attribute__((always_inline)) void ts_array_sort_by(TsArray *a, void *closure, 
   if (!code) code = c->code;
   // The payload is the allocator's and so eight-byte aligned, which the cast
   // through `void` says without the warning a `char` pointer draws.
+  //
+  // Sorted as words whatever the element: a pointer element is four bytes
+  // where a pointer is, so the payload is widened into the scratch first and
+  // written back narrowed. On the target every element is eight bytes the
+  // widening is the copy the merge already makes.
+  int64_t esz = a->elem_size;
   void *payload = a->data;
+  uint64_t frame[TS_SORT_FRAME];
+  int64_t words = esz == 8 ? n : 2 * n;
+  uint64_t *scratch = words <= TS_SORT_FRAME ? frame
+                    : tsi_bump_k((size_t)words * sizeof(uint64_t), TS_K_MISC);
   uint64_t *v = payload;
+  if (esz != 8) {
+    v = scratch + n;
+    for (int64_t i = 0; i < n; i++) {
+      uint64_t w = 0;
+      memcpy(&w, (const char *)payload + i * esz, (size_t)esz);
+      v[i] = w;
+    }
+  }
   for (int64_t lo = 0; lo < n; lo += TS_SORT_RUN) {
     int64_t hi = lo + TS_SORT_RUN < n ? lo + TS_SORT_RUN : n;
     for (int64_t i = lo + 1; i < hi; i++) {
@@ -682,10 +700,6 @@ __attribute__((always_inline)) void ts_array_sort_by(TsArray *a, void *closure, 
       v[j] = x;
     }
   }
-  if (n <= TS_SORT_RUN) return;
-  uint64_t frame[TS_SORT_FRAME];
-  uint64_t *scratch = n <= TS_SORT_FRAME ? frame
-                    : tsi_bump_k((size_t)n * sizeof(uint64_t), TS_K_MISC);
   uint64_t *src = v, *dst = scratch;
   for (int64_t width = TS_SORT_RUN; width < n; width *= 2) {
     for (int64_t lo = 0; lo < n; lo += 2 * width) {
@@ -703,8 +717,12 @@ __attribute__((always_inline)) void ts_array_sort_by(TsArray *a, void *closure, 
     src = dst;
     dst = t;
   }
-  if (src != v) memcpy(v, src, (size_t)n * sizeof(uint64_t));
-  if (scratch != frame) tsi_bump_free(scratch, (size_t)n * sizeof(uint64_t));
+  if (esz != 8) {
+    for (int64_t i = 0; i < n; i++) memcpy((char *)payload + i * esz, &src[i], (size_t)esz);
+  } else if (src != v) {
+    memcpy(v, src, (size_t)n * sizeof(uint64_t));
+  }
+  if (scratch != frame) tsi_bump_free(scratch, (size_t)words * sizeof(uint64_t));
 }
 
 // `inner` is the element kind of what the elements themselves hold, for an
@@ -778,7 +796,7 @@ typedef struct TsMap {
   int64_t index_cap;
   const TsElemOps *kops;
   const TsElemOps *vops;
-  void *(*property_get)(void *, TsString *);
+  TsPropertyGet property_get;
   void *(*query)(void *, void *, int64_t);
   int64_t iterators;
   MapEntry inline_entries[TS_MAP_INLINE];
@@ -788,11 +806,7 @@ typedef struct TsMap {
 static void map_release_entry(TsMap *m, MapEntry *e) {
   if (m->key_kind == TS_MAP_KEY_STR) ts_str_drop(e->ks);
   else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->drop) m->kops->drop(e->ks);
-  if (m->vops && m->vops->drop) {
-    void *v;
-    memcpy(&v, &e->val, 8);
-    m->vops->drop(v);
-  }
+  if (m->vops && m->vops->drop) m->vops->drop(ts_load_ptr((const char *)&e->val));
 }
 
 // The hash a table looks a string up by.
@@ -1001,12 +1015,14 @@ static int64_t map_sum(const TsMap *m) {
 static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
   if (m->key_kind == TS_MAP_KEY_STR) return str_hash(ks);
   if (m->key_kind == TS_MAP_KEY_OBJ) {
+    // An optional number is a double with two NaNs spoken for, and it
+    // travels in the number half of the pair: a pointer is where the
+    // sixty-four bits do not fit on every target.
     if (m->kops && m->kops->any == TSI_ANY_OPT_NUM) {
-      uint64_t bits = (uint64_t)(uintptr_t)ks;
+      uint64_t bits;
+      memcpy(&bits, &kn, sizeof bits);
       if (bits == TS_OPT_NUM_UNDEF || bits == TS_OPT_NUM_NULL) return (uint32_t)bits;
-      double number;
-      memcpy(&number, &bits, sizeof number);
-      return tsi_hash_number(number);
+      return tsi_hash_number(kn);
     }
     if (m->kops == &ts_elem_closure) return addr_hash(ts_closure_identity(ks));
     // A `bigint` key is its value, as a number's is: `m.get(5n + 5n)` finds
@@ -1022,13 +1038,12 @@ static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
   if (m->key_kind == TS_MAP_KEY_STR) return ts_str_eq(e->ks, ks);
   if (m->key_kind == TS_MAP_KEY_OBJ) {
     if (m->kops && m->kops->any == TSI_ANY_OPT_NUM) {
-      uint64_t a = (uint64_t)(uintptr_t)e->ks, b = (uint64_t)(uintptr_t)ks;
+      uint64_t a, b;
+      memcpy(&a, &e->kn, sizeof a);
+      memcpy(&b, &kn, sizeof b);
       if (a == b) return 1;
       if (a == TS_OPT_NUM_UNDEF || a == TS_OPT_NUM_NULL || b == TS_OPT_NUM_UNDEF || b == TS_OPT_NUM_NULL) return 0;
-      double x, y;
-      memcpy(&x, &a, sizeof x);
-      memcpy(&y, &b, sizeof y);
-      return x == y || (isnan(x) && isnan(y));
+      return e->kn == kn || (isnan(e->kn) && isnan(kn));
     }
     if (m->kops == &ts_elem_closure)
       return ts_closure_identity(e->ks) == ts_closure_identity(ks);
@@ -1264,11 +1279,7 @@ static inline MapEntry *map_find_sum_str(TsMap *m, uint32_t h, TsString *ks, uin
 __attribute__((noinline, pure)) static uint64_t *map_slot_sum_num(TsMap *m, uint32_t h, double kn, int nan) {
   if (m->key_kind == TS_MAP_KEY_STR || !m->kops) return NULL;
   if (m->kops->any == TSI_ANY_OPT_NUM) {
-    uint64_t bits;
-    memcpy(&bits, &kn, sizeof bits);
-    if (kn == 0) bits = 0;
-    TsString *ks = (TsString *)(uintptr_t)bits;
-    MapEntry *e = map_find_entry(m, 0, ks);
+    MapEntry *e = map_find_entry(m, kn, NULL);
     return e ? &e->val : NULL;
   }
   int tag = sum_tag_of(m->kops->sum, TSI_SUM_NUM);
@@ -1447,9 +1458,7 @@ uint64_t ts_map_slot_unknown(TsMap *m, const uint64_t *slot) {
 // value through this slot, so the one already there is let go here.
 static uint64_t *map_replace(TsMap *m, MapEntry *e) {
   if (m->vops && m->vops->drop) {
-    void *v;
-    memcpy(&v, &e->val, 8);
-    m->vops->drop(v);
+    m->vops->drop(ts_load_ptr((const char *)&e->val));
     e->val = 0;
   }
   return &e->val;
@@ -1509,8 +1518,6 @@ static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
 }
 
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
-  if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->any == TSI_ANY_OPT_NUM
-      && (uint64_t)(uintptr_t)ks == UINT64_C(0x8000000000000000)) ks = NULL;
   uint32_t h = map_hash(m, kn, ks);
   MapEntry *found = map_find_hashed(m, h, kn, ks);
   return found ? map_replace(m, found) : map_append(m, h, kn, ks);
@@ -1680,7 +1687,7 @@ TS_ELEM_OPS_CHILD(ts_elem_map, TsMap, ts_map_dup, ts_map_drop,
 // holds `unknown`s. `TsMap` is opaque everywhere else and stays so.
 const TsElemOps *tsi_map_vops(const TsMap *m) { return m->vops; }
 
-void ts_map_set_property_get(TsMap *m, void *(*get)(void *, TsString *)) {
+void ts_map_set_property_get(TsMap *m, TsPropertyGet get) {
   if (m) m->property_get = get;
 }
 
@@ -1703,9 +1710,10 @@ int32_t ts_map_values_are(TsMap *m, const TsElemOps *vops) {
   return m->vops == vops;
 }
 
-void *ts_map_property_get(void *value, TsString *name) {
+void *ts_map_property_get(void *value, TsString *name, int64_t argc) {
+  (void)argc;
   TsMap *m = value;
-  if (m->property_get) return m->property_get(m, name);
+  if (m->property_get) return m->property_get(m, name, 1);
   uint64_t *slot = ts_map_slot(m, 0, name);
   if (!slot) return NULL;
   tsi_unknown_record_check(m);
@@ -1852,8 +1860,16 @@ TsMap *ts_dict_from_map(TsMap *m) {
 void tsi_map_put_entry(TsMap *m, int64_t i, void *ks, void *val) {
   MapEntry *e = &m->entries[i];
   e->ks = ks;
-  memcpy(&e->val, &val, sizeof val);
+  e->val = tsi_ptr_word(val);
 }
+
+// The key alone, for a copy whose value is not a pointer and was carried
+// over as the word it is.
+void tsi_map_put_key(TsMap *m, int64_t i, void *ks) { m->entries[i].ks = ks; }
+
+// The value as the word the slot holds, which is a number's bits or a
+// pointer, for a copy that must not know which.
+uint64_t tsi_map_word(const TsMap *m, int64_t i) { return m->entries[i].val; }
 
 void tsi_map_key_drop(TsMap *m, void *k) {
   if (m->key_kind == TS_MAP_KEY_STR) ts_str_drop(k);
@@ -1864,12 +1880,13 @@ static TsArray *map_keys(TsMap *m, int all) {
   const TsElemOps *kops = m->key_kind == TS_MAP_KEY_STR ? &ts_elem_str
                         : m->key_kind == TS_MAP_KEY_OBJ ? m->kops
                                                         : NULL;
-  TsArray *a = ts_array_new(8, 0, kops);
+  TsArray *a = ts_array_new(tsi_elem_width(kops), 0, kops);
   for (int64_t i = 0; i < m->used; i++) {
     if (!m->entries[i].live || (!all && !m->entries[i].enumerable)) continue;
     void *slot = ts_array_push_slot(a);
-    if (m->key_kind != TS_MAP_KEY_NUM) memcpy(slot, &m->entries[i].ks, 8);
-    else memcpy(slot, &m->entries[i].kn, 8);
+    if (m->key_kind == TS_MAP_KEY_NUM || (kops && kops->any == TSI_ANY_OPT_NUM))
+      memcpy(slot, &m->entries[i].kn, 8);
+    else ts_store_ptr(slot, m->entries[i].ks);
   }
   array_retain_all(a);
   return a;
@@ -1879,10 +1896,14 @@ TsArray *ts_map_keys(TsMap *m) { return map_keys(m, 0); }
 TsArray *ts_map_own_names(TsMap *m) { return map_keys(m, 1); }
 
 TsArray *ts_map_values(TsMap *m) {
-  TsArray *a = ts_array_new(8, 0, m->vops);
+  // At the width the compiled code reads the element back at, which for a
+  // boolean is one byte: the low byte of the word, this being little-endian
+  // everywhere this runs.
+  int64_t width = tsi_elem_width(m->vops);
+  TsArray *a = ts_array_new(width, 0, m->vops);
   for (int64_t i = 0; i < m->used; i++) {
     if (!m->entries[i].live || !m->entries[i].enumerable) continue;
-    memcpy(ts_array_push_slot(a), &m->entries[i].val, 8);
+    memcpy(ts_array_push_slot(a), &m->entries[i].val, (size_t)width);
   }
   array_retain_all(a);
   return a;
@@ -1918,7 +1939,7 @@ static TsArray *ts_str_units(TsString *s);
 TsArray *ts_str_split(TsString *s, TsString *sep, double limit) {
   const char *d = ts_str_flatten(s);
   int64_t cap = limit < 0 || isnan(limit) ? INT64_MAX : (int64_t)limit;
-  if (cap == 0) return ts_array_new(8, 0, &ts_elem_str);
+  if (cap == 0) return ts_array_new(TS_PTR, 0, &ts_elem_str);
   if (sep->len == 0) {
     TsArray *units = ts_str_units(s);
     if (units->len > cap) units->len = cap;
@@ -1926,20 +1947,20 @@ TsArray *ts_str_split(TsString *s, TsString *sep, double limit) {
   }
   const char *sd = ts_str_flatten(sep);
 
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   int64_t start = 0;
   for (int64_t i = 0; i + sep->len <= s->len;) {
     if (out->len >= cap) return out;
     int64_t at = tsi_find_sub(d, s->len, sd, sep->len, i);
     if (at < 0) break;
     TsString *piece = tsi_str_sub(s, start, at);
-    memcpy(ts_array_push_slot(out), &piece, 8);
+    ts_store_ptr(ts_array_push_slot(out), piece);
     i = at + sep->len;
     start = i;
   }
   if (out->len >= cap) return out;
   TsString *last = tsi_str_sub(s, start, s->len);
-  memcpy(ts_array_push_slot(out), &last, 8);
+  ts_store_ptr(ts_array_push_slot(out), last);
   return out;
 }
 
@@ -2296,7 +2317,10 @@ typedef struct {
   // left, and the cursor answers that by rewinding to the entry that many
   // live ones in.
   int64_t yielded;
-  void *(*box)(double, void *, uint64_t);
+  // Answers the element as the word the cursor keeps, a pointer's bits or
+  // a number's, so that one signature serves every element type on every
+  // target: a `call_indirect` checks it.
+  uint64_t (*box)(double, void *, uint64_t);
   int32_t values;
 } TsMapCursor;
 
@@ -2315,7 +2339,7 @@ static int32_t map_cursor_next(void *state, int64_t position, uint64_t *value) {
     if (!entry->live) continue;
     if (cursor->values && map->vops && map->vops->dup)
       map->vops->dup((void *)(uintptr_t)entry->val);
-    *value = (uint64_t)(uintptr_t)cursor->box(entry->kn, entry->ks, entry->val);
+    *value = cursor->box(entry->kn, entry->ks, entry->val);
     cursor->yielded++;
     return 1;
   }
@@ -2332,7 +2356,7 @@ static const TsIterSource map_cursor_source = {
   sizeof(TsMapCursor), 1, map_cursor_next, map_cursor_drop, NULL
 };
 
-static TsIter *map_iter(TsMap *map, void *(*box)(double, void *, uint64_t),
+static TsIter *map_iter(TsMap *map, uint64_t (*box)(double, void *, uint64_t),
                         const TsElemOps *elements, int32_t values) {
   TsIter *iterator = tsi_iter_source_new(&map_cursor_source, elements);
   TsMapCursor *cursor = tsi_iter_source_state(iterator);
@@ -2342,15 +2366,15 @@ static TsIter *map_iter(TsMap *map, void *(*box)(double, void *, uint64_t),
   return iterator;
 }
 
-TsIter *ts_map_iter(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements) {
+TsIter *ts_map_iter(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements) {
   return map_iter(map, box, elements, 1);
 }
 
-TsIter *ts_map_iter_values(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements) {
+TsIter *ts_map_iter_values(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements) {
   return map_iter(map, box, elements, 1);
 }
 
-TsIter *ts_map_iter_keys(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements) {
+TsIter *ts_map_iter_keys(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements) {
   return map_iter(map, box, elements, 0);
 }
 
@@ -2417,13 +2441,16 @@ void *ts_iter_next_slot(TsIter *it);
 
 TsArray *ts_iter_rest(TsIter *it) {
   if (it->source) {
-    TsArray *out = ts_array_new(sizeof(uint64_t), 0, it->elements);
+    // At the element's own width: a cursor keeps a word, and the array the
+    // compiled code reads has the stride its type says.
+    int64_t width = tsi_elem_width(it->elements);
+    TsArray *out = ts_array_new(width, 0, it->elements);
     void *slot;
     while ((slot = ts_iter_next_slot(it))) {
       uint64_t value;
       memcpy(&value, slot, sizeof(value));
-      if (it->elements && it->elements->dup) it->elements->dup((void *)(uintptr_t)value);
-      memcpy(ts_array_push_slot(out), &value, sizeof(value));
+      if (it->elements && it->elements->dup) it->elements->dup(tsi_word_ptr(value));
+      memcpy(ts_array_push_slot(out), &value, (size_t)width);
     }
     return out;
   }
@@ -2518,7 +2545,7 @@ void ts_array_adopt(TsArray *dst, TsArray *src) {
 TsArray *ts_str_units(TsString *s) {
   ts_str_flatten(s);
   // One entry per UTF-16 code unit, and `u16len` already counted them.
-  TsArray *out = ts_array_new(8, s->u16len, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, s->u16len, &ts_elem_str);
   out->len = 0;
   const char *d = s->data;
   for (int64_t i = 0; i < s->len;) {
@@ -2535,11 +2562,11 @@ TsArray *ts_str_units(TsString *s) {
         buf[n] = 0;
         TsString *c = tsi_str_alloc(buf, n);
         c->u16len = 1;  // a surrogate half is one code unit
-        memcpy(ts_array_push_slot(out), &c, 8);
+        ts_store_ptr(ts_array_push_slot(out), c);
       }
     } else {
       TsString *c = tsi_str_sub(s, i, i + adv);
-      memcpy(ts_array_push_slot(out), &c, 8);
+      ts_store_ptr(ts_array_push_slot(out), c);
     }
     i += adv;
   }
@@ -2550,13 +2577,13 @@ TsArray *ts_str_units(TsString *s) {
 /// `for...of` over it yields.
 TsArray *ts_str_chars(TsString *s) {
   ts_str_flatten(s);
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   const char *d = s->data;
   for (int64_t i = 0; i < s->len;) {
     int adv = utf8_adv((unsigned char)d[i]);
     if (i + adv > s->len) adv = 1;
     TsString *c = tsi_str_sub(s, i, i + adv);
-    memcpy(ts_array_push_slot(out), &c, 8);
+    ts_store_ptr(ts_array_push_slot(out), c);
     i += adv;
   }
   return out;

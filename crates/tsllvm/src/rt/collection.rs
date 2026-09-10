@@ -28,7 +28,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_matches", "i32", &["ptr", "i32", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_map_values_are", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_set_property_get", "void", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_map_property_get", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_map_property_get", "ptr", &["ptr", "ptr", "i64"], Flag::NONE),
     rt("ts_map_set_value", "void", &["ptr", "double", "ptr", "i64"], Flag::NOUNWIND),
     rt("ts_map_set_int", "void", &["ptr", "i64", "i64"], Flag::NOUNWIND),
     rt("ts_map_set_f64", "void", &["ptr", "double", "i64"], Flag::NOUNWIND),

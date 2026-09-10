@@ -226,7 +226,7 @@ static Segs segs_of(TsString *a, TsString *b, TsString *c) {
 static Segs segs_of_array(TsArray *parts) {
   Segs g = {{0}, {0}, 0};
   int64_t n = parts ? parts->len : 0;
-  for (int64_t i = 0; i < n; i++) segs_add(&g, ts_load_ptr(parts->data + i * 8));
+  for (int64_t i = 0; i < n; i++) segs_add(&g, ts_load_ptr(parts->data + i * TS_PTR));
   return g;
 }
 

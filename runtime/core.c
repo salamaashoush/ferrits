@@ -404,7 +404,11 @@ static void raw_free(void *p, size_t n) {
 // rather than at whatever runs into it later. The payload does not move, so
 // nothing else has to know. `just rc` runs every program this way.
 #ifdef TS_RC_CHECK
+// WASI has no `backtrace`; the engine prints one of its own when the
+// `abort` below traps, which is where the report ends either way.
+#ifndef __wasi__
 #include <execinfo.h>
+#endif
 static void tag_size(void *raw, size_t n, enum TsAllocKind k, const char *file, int line) {
   ts_store_ptr((char *)raw, (void *)n);
   ts_store_ptr((char *)raw + TS_GRAIN, (void *)(size_t)k);
@@ -422,9 +426,11 @@ static void check_size(void *raw, size_t n) {
           "being freed as %zu\n",
           (void *)((char *)raw + TS_SIZE_TAG), was, k < TS_K__N ? ts_kind_name[k] : "?",
           file ? file : "?", line, n);
+#ifndef __wasi__
   void *fr[16];
   int nf = backtrace(fr, 16);
   backtrace_symbols_fd(fr, nf, 2);
+#endif
   fflush(stderr);
   abort();
 }
@@ -926,8 +932,8 @@ typedef struct {
   TsMap *own;
   void *value;
   const TsElemOps *ops;
-  void *(*get)(void *, TsString *);
-  int64_t (*has)(void *, TsString *);
+  TsPropertyGet get;
+  TsPropertyHas has;
   int32_t prototype_set;
 } ObjectProperties;
 
@@ -1109,7 +1115,8 @@ static void function_property_initialize(TsClosureRef *closure, TsString *name) 
   ts_map_drop(prototype);
 }
 
-void *ts_function_property_get(void *value, TsString *name) {
+void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
+  (void)argc;
   TsClosureRef *closure = function_property_receiver(value);
   for (;;) {
     function_property_initialize(closure, name);
@@ -1127,7 +1134,7 @@ void *ts_function_property_get(void *value, TsString *name) {
       closure = prototype->value;
       continue;
     }
-    return prototype && prototype->get ? prototype->get(prototype->value, name) : NULL;
+    return prototype && prototype->get ? prototype->get(prototype->value, name, 1) : NULL;
   }
 }
 
@@ -1152,14 +1159,13 @@ int32_t ts_function_property_query(void *value, TsString *name) {
       closure = prototype->value;
       continue;
     }
-    return prototype->has && prototype->has(prototype->value, name) != 0;
+    return prototype->has && prototype->has(prototype->value, name, 1) != 0;
   }
 }
 
 void ts_function_property_set_prototype(void *value, void *parent,
-                                       const TsElemOps *ops,
-                                       void *(*get)(void *, TsString *),
-                                       int64_t (*has)(void *, TsString *)) {
+                                       const TsElemOps *ops, TsPropertyGet get,
+                                       TsPropertyHas has) {
   TsClosureRef *closure = function_property_receiver(value);
   if (get == ts_function_property_get) {
     parent = ts_closure_identity(parent);

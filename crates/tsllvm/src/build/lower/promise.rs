@@ -776,7 +776,7 @@ impl<'a> Builder<'a> {
         let errs_rv = self.rt_call(
             "ts_array_new",
             vec![
-                Operand::Const(Const::Int(8)),
+                Operand::Const(Const::Int(self.a.target.ptr_bytes as i64)),
                 n.clone(),
                 Operand::Const(Const::AnyOps(Ty::Class("Error".into()))),
             ],
@@ -1103,11 +1103,11 @@ impl<'a> Builder<'a> {
         let n = self.into_temp(RValue::Len(ps), Ty::Num, Repr::Int);
         let arr_ty = Ty::Array(Box::new(elem.clone()));
         // `ts_array_new` takes the element size first, not a capacity. Every
-        // element here is a pointer to a member layout, so eight bytes.
+        // element here is a pointer to a member layout.
         let out_rv = self.rt_call(
             "ts_array_new",
             vec![
-                Operand::Const(Const::Int(8)),
+                Operand::Const(Const::Int(elem.layout(Repr::F64, self.a.target).0 as i64)),
                 n.clone(),
                 Operand::Const(Const::AnyOps(elem.clone())),
             ],

@@ -464,13 +464,13 @@ void *ts_params_get(TsParams *p, TsString *k) {
 }
 
 TsArray *ts_params_get_all(TsParams *p, TsString *k) {
-  if (!p) return ts_array_new(8, 0, &ts_elem_str);
+  if (!p) return ts_array_new(TS_PTR, 0, &ts_elem_str);
   ada_strings all =
       ada_search_params_get_all(p->p, k ? tsi_cstr(k) : "", k ? (size_t)k->len : 0);
   size_t n = ada_strings_size(all);
-  TsArray *out = ts_array_new(8, (int64_t)n, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, (int64_t)n, &ts_elem_str);
   for (size_t i = 0; i < n; i++) {
-    ts_store_ptr(out->data + i * 8, str_of_ada(ada_strings_get(all, i)));
+    ts_store_ptr(out->data + i * (size_t)TS_PTR, str_of_ada(ada_strings_get(all, i)));
   }
   ada_free_strings(all);
   return out;
@@ -507,24 +507,24 @@ TsString *ts_params_to_string(TsParams *p) {
 // `entries()` are the two arrays zipped where the layout is known, which is
 // the same answer `map.entries()` already gets.
 TsArray *ts_params_keys(TsParams *p) {
-  if (!p) return ts_array_new(8, 0, &ts_elem_str);
+  if (!p) return ts_array_new(TS_PTR, 0, &ts_elem_str);
   ada_url_search_params_keys_iter it = ada_search_params_get_keys(p->p);
   size_t n = ada_search_params_size(p->p);
-  TsArray *out = ts_array_new(8, (int64_t)n, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, (int64_t)n, &ts_elem_str);
   for (size_t i = 0; i < n && ada_search_params_keys_iter_has_next(it); i++) {
-    ts_store_ptr(out->data + i * 8, str_of_ada(ada_search_params_keys_iter_next(it)));
+    ts_store_ptr(out->data + i * (size_t)TS_PTR, str_of_ada(ada_search_params_keys_iter_next(it)));
   }
   ada_free_search_params_keys_iter(it);
   return out;
 }
 
 TsArray *ts_params_values(TsParams *p) {
-  if (!p) return ts_array_new(8, 0, &ts_elem_str);
+  if (!p) return ts_array_new(TS_PTR, 0, &ts_elem_str);
   ada_url_search_params_values_iter it = ada_search_params_get_values(p->p);
   size_t n = ada_search_params_size(p->p);
-  TsArray *out = ts_array_new(8, (int64_t)n, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, (int64_t)n, &ts_elem_str);
   for (size_t i = 0; i < n && ada_search_params_values_iter_has_next(it); i++) {
-    ts_store_ptr(out->data + i * 8, str_of_ada(ada_search_params_values_iter_next(it)));
+    ts_store_ptr(out->data + i * (size_t)TS_PTR, str_of_ada(ada_search_params_values_iter_next(it)));
   }
   ada_free_search_params_values_iter(it);
   return out;

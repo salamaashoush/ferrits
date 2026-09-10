@@ -50,6 +50,7 @@ const GROUPS: &[Group] = &[
     Group { name: "tsan", doc: "every threaded example under the thread sanitiser", in_check: true, build: groups::sanitize::tsan_checks },
     Group { name: "tui", doc: "golden escape streams, grapheme widths, every TERM", in_check: true, build: groups::tui::checks },
     Group { name: "verify", doc: "every benchmark byte-identical to node", in_check: true, build: groups::verify::checks },
+    Group { name: "wasm", doc: "every program as a WebAssembly build under wasmtime and hosted by its own runtime, against node", in_check: true, build: groups::wasm::checks },
     Group { name: "performance", doc: "core patterns against fixed instruction and native/Bun timing baselines", in_check: false, build: bench::checks },
     Group { name: "pg", doc: "what postgres refuses about a program, decided while compiling", in_check: true, build: groups::scripts::pg },
     Group { name: "gfx", doc: "the pixel-free half of the graphics gate", in_check: true, build: groups::scripts::gfx },

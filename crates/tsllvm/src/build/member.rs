@@ -491,7 +491,12 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn function_property_get(&mut self, function: Operand, name: &str, ty: &Ty, repr: Repr) -> (RValue, Ty, Repr) {
         self.check_function_property_storage(name);
         let name = Operand::Const(Const::Str(self.intern(name)));
-        let value = self.rt_call("ts_function_property_get", vec![function, name], Ty::Unknown, Repr::F64);
+        let value = self.rt_call(
+            "ts_function_property_get",
+            vec![function, name, Operand::Const(Const::Int(1))],
+            Ty::Unknown,
+            Repr::F64,
+        );
         self.convert(value, Ty::Unknown, Repr::F64, ty, repr)
     }
 

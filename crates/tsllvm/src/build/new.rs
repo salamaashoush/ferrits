@@ -1497,7 +1497,7 @@ impl<'a> Builder<'a> {
             // here is allocate `len` zeroed slots, and zero is the same eight
             // bytes whether the program holds its numbers as doubles or as
             // integers.
-            let (size, _) = elem.layout(elem_repr);
+            let (size, _) = elem.layout(elem_repr, self.a.target);
             let len = match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let (lrv, lty, lrepr) = self.expr(e)?;

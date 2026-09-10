@@ -134,8 +134,8 @@ static int is_value_wrapper(const TsCounted *h) {
 
 static const TsElemOps *wrapped_ops(const TsCounted *h) {
   if ((h->kind & TS_KIND_MASK) == TS_OBJ_IFACE) {
-    void *const *table = ts_load_ptr((const char *)h + TS_HDR + 8);
-    return table[0];
+    const TsIface *w = (const TsIface *)(const void *)((const char *)h + TS_HDR);
+    return w->vt[0];
   }
   if (!tsi_desc_ops || !&tsi_desc_count) return NULL;
   int64_t id;
@@ -272,7 +272,11 @@ static void free_block(TsCounted *h) {
     return;
   }
   if (is_value_wrapper(h)) {
-    ts_free((char *)h + TS_HDR, 16);
+    // A described box is an id and the value, sixteen bytes on every
+    // target; a witness is two pointers, which is what the emitter
+    // allocated it as and is not sixteen where a pointer is four.
+    int64_t size = (h->kind & TS_KIND_MASK) == TS_OBJ_IFACE ? (int64_t)sizeof(TsIface) : 16;
+    ts_free((char *)h + TS_HDR, size);
     return;
   }
   if (is_map(h)) {

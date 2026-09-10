@@ -11,7 +11,9 @@
 #include "text.h"
 
 #include <errno.h>
+#ifndef __wasi__
 #include <pwd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,9 +21,34 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
+#ifdef __wasi__
+// WASI has no scheduler and no load to report: a process is at the
+// priority it was given, which is the zero node calls normal, and asking
+// for another is refused as a platform without one refuses it.
+#define PRIO_PROCESS 0
+static int getloadavg(double *a, int n) {
+  (void)a;
+  (void)n;
+  return -1;
+}
+static int getpriority(int which, id_t who) {
+  (void)which;
+  (void)who;
+  return 0;
+}
+static int setpriority(int which, id_t who, int prio) {
+  (void)which;
+  (void)who;
+  (void)prio;
+  errno = ENOSYS;
+  return -1;
+}
+#endif
+
 #if defined(__APPLE__)
 #include <mach/mach_host.h>
 #include <sys/sysctl.h>
+#elif defined(__wasi__)
 #else
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
@@ -65,6 +92,10 @@ TsString *ts_os_arch(void) {
   return once(&slot, "riscv64");
 #elif defined(__loongarch64)
   return once(&slot, "loong64");
+#elif defined(__wasm32__)
+  // What node answers under a WebAssembly host is its own machine's; a
+  // program compiled to WebAssembly has no other name for where it runs.
+  return once(&slot, "wasm32");
 #else
 #error "unknown architecture: node's name for it has to be written down here"
 #endif
@@ -120,10 +151,12 @@ TsString *ts_os_hostname(void) {
 TsString *ts_os_homedir(void) {
   const char *h = getenv("HOME");
   if (h && *h) return ts_str_new_lit(h);
+#ifndef __wasi__
   struct passwd pw, *out = NULL;
   char buf[4096];
   if (getpwuid_r(getuid(), &pw, buf, sizeof buf, &out) == 0 && out && out->pw_dir)
     return ts_str_new_lit(out->pw_dir);
+#endif
   return ts_str_new_lit("");
 }
 
@@ -177,9 +210,13 @@ double ts_os_totalmem(void) {
 #else
   uint64_t v = meminfo("MemTotal:");
   if (v) return (double)v;
+#if defined(__wasi__)
+  return 0;
+#else
   struct sysinfo si;
   if (sysinfo(&si)) return 0;
   return (double)si.totalram * (double)si.mem_unit;
+#endif
 #endif
 }
 
@@ -194,9 +231,13 @@ double ts_os_freemem(void) {
 #else
   uint64_t v = meminfo("MemAvailable:");
   if (v) return (double)v;
+#if defined(__wasi__)
+  return 0;
+#else
   struct sysinfo si;
   if (sysinfo(&si)) return 0;
   return (double)si.freeram * (double)si.mem_unit;
+#endif
 #endif
 }
 
@@ -363,7 +404,7 @@ static double cpu_speed(int i) {
 
 TsArray *ts_os_cpus(const TsElemOps *ops, const TsElemOps *times_ops) {
   (void)times_ops;
-  TsArray *out = ts_array_new(8, 0, ops);
+  TsArray *out = ts_array_new(TS_PTR, 0, ops);
 #if defined(__APPLE__)
   long n = sysconf(_SC_NPROCESSORS_ONLN);
   for (long i = 0; i < (n > 0 ? n : 1); i++) {
@@ -372,7 +413,7 @@ TsArray *ts_os_cpus(const TsElemOps *ops, const TsElemOps *times_ops) {
     c->model = ts_str_new_lit("unknown");
     c->speed = 0;
     c->times = t;
-    memcpy(ts_array_push_slot(out), &c, 8);
+    ts_store_ptr(ts_array_push_slot(out), c);
   }
   return out;
 #else
@@ -407,7 +448,7 @@ TsArray *ts_os_cpus(const TsElemOps *ops, const TsElemOps *times_ops) {
     c->model = ts_str_new_lit(model);
     c->speed = cpu_speed(i);
     c->times = t;
-    memcpy(ts_array_push_slot(out), &c, 8);
+    ts_store_ptr(ts_array_push_slot(out), c);
     i++;
   }
   fclose(f);
@@ -420,6 +461,11 @@ TsArray *ts_os_cpus(const TsElemOps *ops, const TsElemOps *times_ops) {
 // and node answers them from two places.
 TsRecUserInfo *ts_os_user_info(const TsElemOps *ops) {
   (void)ops;
+#ifdef __wasi__
+  // WASI has no users: no `getuid`, no password database. node under a
+  // WASI host has no `os` at all, so there is no answer to match.
+  tsi_throw_named("SystemError", "user info is unavailable");
+#else
   struct passwd pw, *got = NULL;
   char buf[4096];
   if (getpwuid_r(getuid(), &pw, buf, sizeof buf, &got) != 0 || !got)
@@ -433,4 +479,5 @@ TsRecUserInfo *ts_os_user_info(const TsElemOps *ops) {
   // `string | null` is one slot and the release leaves a null alone.
   r->shell = got->pw_shell ? ts_str_new_lit(got->pw_shell) : NULL;
   return r;
+#endif
 }

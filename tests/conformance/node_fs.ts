@@ -1,3 +1,4 @@
+// engine-lacks: wasi file modes, which a `stat` there answers without permission bits
 // bun-diverges: bun's `readdirSync` hands back the order the filesystem kept
 // the names in; node sorts them with `strcmp`, which is what libuv's `scandir`
 // does, and so does this. The line that differs is the `readdirSync` one.

@@ -35,7 +35,11 @@ struct TsQueue {
 // race that `--rc-check` cannot see. Carry plain bytes across and build the
 // counted value in `done`.
 struct TsWork {
-  void (*run)(TsWork *w);
+  // Eight-aligned whatever a pointer is, because every piece of work is the
+  // first member of a struct holding an `int64_t` or a `double`, and the cast
+  // from the work back to its struct has to be to something at least as
+  // aligned; on wasm32 four pointers alone would not be.
+  _Alignas(8) void (*run)(TsWork *w);
   void (*done)(TsWork *w);
   TsQueue *home;
   TsWork *next;

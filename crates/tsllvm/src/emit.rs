@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::infer::Analysis;
+use crate::target::Target;
 use crate::mir::*;
 use crate::rt;
 use crate::ty::{Repr, Ty};
@@ -71,6 +72,38 @@ const TS_OBJ_ARRAY: u32 = 0x41;
 /// The bytes a compiler-laid-out value's count sits behind its pointer, which
 /// is the runtime's `TS_HDR`.
 const TS_HDR: i64 = 8;
+
+/// The bytes and alignment of one scalar the emitter writes into a layout of
+/// its own, under the target. `ptr` is the one that differs between them.
+fn ll_layout(ll: &str, t: Target) -> (u64, u64) {
+    match ll {
+        "double" | "i64" => (8, 8),
+        "i32" | "float" => (4, 4),
+        "i16" => (2, 2),
+        "i1" | "i8" => (1, 1),
+        "ptr" => (t.ptr_bytes, t.ptr_bytes),
+        other => unreachable!("no layout for an `{other}` field"),
+    }
+}
+
+/// Where each field of a `type {{ ... }}` of these scalars sits and how big
+/// the whole is, which is the rule LLVM lays a struct out by: each field at
+/// the next multiple of its alignment, the whole padded to the largest. Every
+/// byte count the emitter hands the runtime about a layout it wrote comes
+/// from here, so the two cannot disagree about where a field is on a target
+/// where a pointer is not eight bytes.
+fn struct_layout(fields: impl IntoIterator<Item = (u64, u64)>) -> (Vec<u64>, u64) {
+    let mut offsets = Vec::new();
+    let mut size = 0u64;
+    let mut align = 1u64;
+    for (s, a) in fields {
+        size = size.div_ceil(a) * a;
+        offsets.push(size);
+        size += s;
+        align = align.max(a);
+    }
+    (offsets, (size.div_ceil(align) * align).max(1))
+}
 
 pub struct Emitter<'a> {
     a: &'a Analysis,
@@ -278,6 +311,19 @@ fn frozen_payload_slot(global: &str) -> String {
 
 fn slot(l: LocalId) -> String {
     format!("%l{l}")
+}
+
+/// The type a parameter is declared with. A `void` one is the pointer an
+/// `undefined` is, `(x: void) => ...` being a function a program may write
+/// and call with one; `void` is a type only in result position.
+fn param_ll(d: &LocalDecl, r: Repr) -> &'static str {
+    if d.boxed {
+        return "ptr";
+    }
+    match d.ty {
+        Ty::Void => "ptr",
+        _ => d.ty.ll_repr(r),
+    }
 }
 
 fn label(b: BlockId) -> String {
@@ -972,7 +1018,17 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(m, "{d}");
         }
         if self.personality_used {
-            m.push_str("\ndeclare i32 @tsi_personality(...)\n");
+            if self.a.target.wasm {
+                // The backend recognises this name and no other as the
+                // WebAssembly exception model. Every pad here is a catch-all,
+                // and for one of those the backend never calls the routine,
+                // so nothing has to define it: `eh9.wasm` in the design
+                // document links against libunwind alone.
+                m.push_str("\ndeclare i32 @__gxx_wasm_personality_v0(...)\n");
+                m.push_str("declare ptr @llvm.wasm.get.exception(token)\n");
+            } else {
+                m.push_str("\ndeclare i32 @tsi_personality(...)\n");
+            }
         }
         // What a `throw` whose handler is in the same frame writes instead of
         // raising. `runtime/except.c` owns both and `ts_throw` sets the same
@@ -1059,7 +1115,7 @@ impl<'a> Emitter<'a> {
                     } else if d.ty.is_num() {
                         "double"
                     } else {
-                        d.ty.ll_repr(b.repr_of(p))
+                        param_ll(d, b.repr_of(p))
                     };
                     format!("{ll} %arg{p}")
                 })
@@ -1068,14 +1124,20 @@ impl<'a> Emitter<'a> {
             // answers for every closure: a call site hands over the count it
             // wrote, and a body that has no `arguments` and no default simply
             // does not look.
-            if b.argc.is_none() {
+            //
+            // Not on a coroutine's body. That is entered by the scheduler
+            // with its frame and nothing else, `t->resume(t->frame)` in
+            // `async.c`, and its count went into the frame with its
+            // arguments. A native call ignores the parameter nobody passed;
+            // a WebAssembly `call_indirect` traps on it.
+            if b.argc.is_none() && b.coroutine.is_none() {
                 ps.push("i64 %arg.count".into());
             }
             ps
         } else {
             b.params
                 .iter()
-                .map(|&p| format!("{} %arg{p}", b.locals[p as usize].ty.ll_repr(b.repr_of(p))))
+                .map(|&p| format!("{} %arg{p}", param_ll(&b.locals[p as usize], b.repr_of(p))))
                 .collect()
         };
         let ret_ll = if b.is_entry {
@@ -1104,6 +1166,10 @@ impl<'a> Emitter<'a> {
         }
         for &p in &b.params {
             let d = &b.locals[p as usize];
+            // A `void` parameter has no slot to store into: see `load_place`.
+            if d.ty == Ty::Void && !d.boxed {
+                continue;
+            }
             let held = if d.boxed { "ptr" } else { d.ty.ll_repr(b.repr_of(p)) };
             let given = if b.env_shape.is_some() {
                 if p == 0 {
@@ -1301,10 +1367,15 @@ impl<'a> Emitter<'a> {
         // too: `nounwind` there is what lets LLVM delete a caller's unwind
         // edge, and the pad it deletes is where the releases live.
         let unwinds = self.has_pads || self.unwinding.contains(b.name.trim_start_matches('@'));
+        let personality = if self.a.target.wasm {
+            " personality ptr @__gxx_wasm_personality_v0"
+        } else {
+            " personality ptr @tsi_personality"
+        };
         let (group, eh) = match (unwinds, self.has_pads) {
             (false, _) => ("#0", ""),
             (true, false) => ("#1", ""),
-            (true, true) => ("#1", " personality ptr @tsi_personality"),
+            (true, true) => ("#1", personality),
         };
         let attrs = if b.cold { format!("cold {group}") } else { group.to_string() };
         if self.has_pads {
@@ -1313,10 +1384,40 @@ impl<'a> Emitter<'a> {
         if unwinds {
             self.unwind_attr_used = true;
         }
+        if b.is_entry && self.a.target.wasm {
+            return self.wasm_entry(&entry, &body, &attrs, eh);
+        }
         format!(
             "\ndefine {ret_ll} @{}({}) {attrs}{eh} {{\nentry:\n{entry}{body}}}\n",
             b.name,
             params.join(", ")
+        )
+    }
+
+    /// The program's entry under WebAssembly: the body the MIR built, under
+    /// a name of its own, and the function wasi-libc's `_start` calls
+    /// around it.
+    ///
+    /// Two things the other model gets for nothing have to be written here.
+    /// wasi-libc calls a `main` that takes arguments `__main_argc_argv`,
+    /// which is what the linker looks for. And a throw nothing catches has
+    /// nowhere to report itself: `ts_throw` on a native target learns there
+    /// was no handler when `_Unwind_RaiseException` returns, and a wasm
+    /// `throw` with no handler is a trap the engine reports in its own
+    /// words, so the wrapper is the one catch-all every program has and
+    /// `ts_exc_uncaught` prints what node prints and exits 1.
+    fn wasm_entry(&mut self, entry: &str, body: &str, attrs: &str, eh: &str) -> String {
+        self.personality_used = true;
+        self.unwind_attr_used = true;
+        self.rt_used("ts_exc_uncaught");
+        format!(
+            "\ndefine internal i32 @ts.program(i32 %argc, ptr %argvp) {attrs}{eh} {{\nentry:\n{entry}{body}}}\n\
+             \ndefine i32 @__main_argc_argv(i32 %argc, ptr %argvp) #1 personality ptr @__gxx_wasm_personality_v0 {{\n\
+             entry:\n  %r = invoke i32 @ts.program(i32 %argc, ptr %argvp) to label %ok unwind label %pad\n\
+             ok:\n  ret i32 %r\n\
+             pad:\n  %cs = catchswitch within none [label %catch] unwind to caller\n\
+             catch:\n  %cp = catchpad within %cs [ptr null]\n  %exc = call ptr @llvm.wasm.get.exception(token %cp)\n  catchret from %cp to label %report\n\
+             report:\n  call void @ts_exc_uncaught(ptr %exc)\n  unreachable\n}}\n"
         )
     }
 
@@ -1380,11 +1481,22 @@ impl<'a> Emitter<'a> {
     /// is: it takes everything, so no type ever has to be matched and there is
     /// no LSDA to read.
     fn landing_pad(&mut self, b: &Body, id: BlockId) {
-        let lp = self.t();
-        let clause = if crate::mir::pad_catches(b, id) { "catch ptr null" } else { "cleanup" };
-        self.line(format!("{lp} = landingpad {{ ptr, i32 }} {clause}"));
-        self.line(format!("store {{ ptr, i32 }} {lp}, ptr {EH_SLOT}"));
-        if clause == "cleanup" {
+        let catches = crate::mir::pad_catches(b, id);
+        let exc = if self.a.target.wasm {
+            self.wasm_pad(id)
+        } else {
+            let lp = self.t();
+            let clause = if catches { "catch ptr null" } else { "cleanup" };
+            self.line(format!("{lp} = landingpad {{ ptr, i32 }} {clause}"));
+            self.line(format!("store {{ ptr, i32 }} {lp}, ptr {EH_SLOT}"));
+            if !catches {
+                return;
+            }
+            let exc = self.t();
+            self.line(format!("{exc} = extractvalue {{ ptr, i32 }} {lp}, 0"));
+            exc
+        };
+        if !catches {
             return;
         }
         // The handler owns the exception from here. Freeing it now, rather
@@ -1393,10 +1505,40 @@ impl<'a> Emitter<'a> {
         // libc++abi calls `std::terminate` when a second foreign exception
         // arrives while one is still marked as being handled.
         // `runtime/probes/nested_foreign_catch.sh` measures it.
-        let exc = self.t();
-        self.line(format!("{exc} = extractvalue {{ ptr, i32 }} {lp}, 0"));
         self.rt_used("ts_exc_release");
         self.line(format!("call void @ts_exc_release(ptr {exc})"));
+    }
+
+    /// The WebAssembly shape of a pad, which is the same pad under the
+    /// backend's other exception model.
+    ///
+    /// The wasm backend has no `landingpad`: an unwind edge lands on a
+    /// `catchswitch`, whose one handler is a `catchpad` that takes
+    /// everything, and the exception object comes from an intrinsic rather
+    /// than from the pad's value. The handler leaves the funclet at once
+    /// through `catchret`, so the rest of the block, the releases and the
+    /// handler body, is ordinary code outside any funclet and needs no
+    /// operand bundle on its calls. What that costs is the `resume`: a frame
+    /// that only released what it held raises the same object again through
+    /// `ts_exc_rethrow` rather than continuing an unwind already in
+    /// progress, and a throw past three cleanup frames is four throws. The
+    /// pair stored in the slot is the same one the other model stores, so
+    /// nothing after this line differs between the two.
+    fn wasm_pad(&mut self, id: BlockId) -> String {
+        let l = label(id);
+        let cs = self.t();
+        self.line(format!("{cs} = catchswitch within none [label %{l}.catch] unwind to caller"));
+        let _ = writeln!(self.body, "{l}.catch:");
+        let cp = self.t();
+        self.line(format!("{cp} = catchpad within {cs} [ptr null]"));
+        let exc = self.t();
+        self.line(format!("{exc} = call ptr @llvm.wasm.get.exception(token {cp})"));
+        let pair = self.t();
+        self.line(format!("{pair} = insertvalue {{ ptr, i32 }} {{ ptr null, i32 1 }}, ptr {exc}, 0"));
+        self.line(format!("store {{ ptr, i32 }} {pair}, ptr {EH_SLOT}"));
+        self.line(format!("catchret from {cp} to label %{l}.pad"));
+        let _ = writeln!(self.body, "{l}.pad:");
+        exc
     }
 
     // -------------------------------------------------------- statements
@@ -1549,7 +1691,7 @@ impl<'a> Emitter<'a> {
             out.push_str("make:\n  br label %missing\n");
         } else {
             let _ = write!(out, "make:\n  %table = phi ptr {}\n", phis.join(", "));
-            out.push_str("  call void @ts_obj_dup(ptr %p)\n  %w = call ptr @ts_alloc(i64 16)\n  store ptr %p, ptr %w\n");
+            let _ = write!(out, "  call void @ts_obj_dup(ptr %p)\n  %w = call ptr @ts_alloc(i64 {})\n  store ptr %p, ptr %w\n", self.iface_size());
             out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  store ptr %table, ptr %tp\n");
             let _ = write!(out, "  %wk = getelementptr inbounds i8, ptr %w, i64 -4\n  store i32 {}, ptr %wk\n  ret ptr %w\n", TS_OBJ_IFACE | (view << 8));
         }
@@ -1899,8 +2041,9 @@ impl<'a> Emitter<'a> {
         if info.fields.first().map(|f| (f.name.as_str(), &f.ty)) != Some(("message", &Ty::Str)) {
             return (0, 0, 0, "null".into(), "null".into());
         }
-        let bias = u64::from(self.field_bias(&FieldOwner::Class("Error".into())));
-        let off = 8 * bias;
+        let offsets = self.class_offsets(&info);
+        let bias = self.field_bias(&FieldOwner::Class("Error".into())) as usize;
+        let off = offsets[bias];
         // A program that declared its own `Error` need not have a `name`, and
         // an offset of zero says so: nothing else can be there, because the
         // message is.
@@ -1908,7 +2051,7 @@ impl<'a> Emitter<'a> {
             .fields
             .iter()
             .position(|f| f.name == "name" && f.ty == Ty::Str)
-            .map_or(0, |i| 8 * (bias + i as u64));
+            .map_or(0, |i| offsets[bias + i]);
         let vt = if info.polymorphic { "@vt.Error".to_string() } else { "null".into() };
         let ops = self.elem_ops_symbol(&Ty::Class("Error".into()));
         (off, name_off, info.size, vt, ops)
@@ -2497,7 +2640,7 @@ impl<'a> Emitter<'a> {
                 let elem = (**elem).clone();
                 let er = self.a.elem_repr(&elem);
                 let ll = elem.ll_repr(er);
-                let (size, _) = elem.layout(er);
+                let (size, _) = elem.layout(er, self.a.target);
                 self.rt_used("ts_napi_array_len");
                 self.rt_used("ts_napi_index");
                 self.rt_used("ts_array_new");
@@ -3464,7 +3607,7 @@ impl<'a> Emitter<'a> {
     fn cancel_layout(&mut self) -> Option<(u64, u64, String, String)> {
         let info = self.a.classes.get("CancellationError").cloned()?;
         let owner = FieldOwner::Class("CancellationError".into());
-        let off = 8 * u64::from(self.field_bias(&owner));
+        let off = self.class_offsets(&info)[self.field_bias(&owner) as usize];
         let vt = if info.polymorphic { "@vt.CancellationError".to_string() } else { "null".into() };
         let ops = self.elem_ops_symbol(&Ty::Class("CancellationError".into()));
         Some((off, info.size, vt, ops))
@@ -4733,7 +4876,7 @@ impl<'a> Emitter<'a> {
                 None => (Vec::new(), 8),
             },
             FieldOwner::Tuple(i) => match self.a.shapes.get(*i as usize) {
-                Some(sh) => (pick(&sh.fields), ((sh.fields.len() + 1) * 8) as u64),
+                Some(sh) => (pick(&sh.fields), self.layout_size(owner)),
                 None => (Vec::new(), 8),
             },
             FieldOwner::Shape(i) => {
@@ -4755,7 +4898,7 @@ impl<'a> Emitter<'a> {
                             .collect()
                     })
                     .unwrap_or_default();
-                (fields, (fs.map_or(1, |f| f.len().max(1)) * 8) as u64)
+                (fields, self.layout_size(owner))
             }
             // A parked coroutine's frame owns everything it spilled, so
             // dropping the task releases them. Returning no fields here is
@@ -4771,11 +4914,11 @@ impl<'a> Emitter<'a> {
                             .collect()
                     })
                     .unwrap_or_default();
-                (fields, (fs.map_or(1, |f| f.len().max(1)) * 8) as u64)
+                (fields, self.layout_size(owner))
             }
             // The runtime's closure layout has explicit tracing and release
             // code rather than a structural field list.
-            FieldOwner::Closure => (Vec::new(), 48),
+            FieldOwner::Closure => (Vec::new(), self.layout_size(owner)),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
             FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
@@ -5289,6 +5432,51 @@ impl<'a> Emitter<'a> {
 
     /// A class in a hierarchy keeps its vtable pointer in field zero, so every
     /// declared field sits one slot further along.
+    /// The byte offset of every field of a class's `%C.` type, the vtable
+    /// pointer first where the class has one.
+    fn class_offsets(&self, info: &crate::infer::ClassInfo) -> Vec<u64> {
+        let t = self.a.target;
+        let vt = info.polymorphic.then(|| ll_layout("ptr", t));
+        let fields = info.fields.iter().map(|f| ll_layout(f.ty.ll_repr(f.repr), t));
+        struct_layout(vt.into_iter().chain(fields)).0
+    }
+
+    /// `TsIface`, two pointers: the value and its table.
+    fn iface_size(&self) -> u64 {
+        let t = self.a.target;
+        struct_layout([ll_layout("ptr", t), ll_layout("ptr", t)]).1
+    }
+
+    /// How many bytes a layout the emitter itself writes the type of takes,
+    /// which is what its allocation asks for and what its trace row carries.
+    fn layout_size(&self, owner: &FieldOwner) -> u64 {
+        let t = self.a.target;
+        let of = |lls: Vec<&str>| struct_layout(lls.into_iter().map(|ll| ll_layout(ll, t))).1;
+        match owner {
+            FieldOwner::Class(c) => self.a.classes.get(c).map_or(8, |info| info.size),
+            FieldOwner::Shape(i) => self.a.shapes.get(*i as usize).map_or(8, |sh| sh.size),
+            // The tuple's fields and the length word after them, as
+            // `tuple_layouts` spells the type.
+            FieldOwner::Tuple(i) => match self.a.shapes.get(*i as usize) {
+                Some(sh) => of(sh.fields.iter().map(|f| f.ty.ll_repr(f.repr)).chain(["i64"]).collect()),
+                None => 8,
+            },
+            FieldOwner::Env(i) => match self.envs.get(*i as usize) {
+                Some(fs) if !fs.is_empty() => of(fs.iter().map(|f| f.ll).collect()),
+                _ => 8,
+            },
+            FieldOwner::Frame(i) => match self.frames.get(*i as usize) {
+                Some(fs) if !fs.is_empty() => of(fs.iter().map(|f| f.ll).collect()),
+                _ => 8,
+            },
+            // `TsClosure`: five pointers and the prototype word.
+            FieldOwner::Closure => of(vec!["ptr", "ptr", "ptr", "ptr", "ptr", "i64"]),
+            FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
+                unreachable!("a union has no field layout")
+            }
+        }
+    }
+
     fn field_bias(&self, owner: &FieldOwner) -> u32 {
         match owner {
             FieldOwner::Class(c) => {
@@ -5593,7 +5781,7 @@ impl<'a> Emitter<'a> {
                 }
                 self.rt_used("ts_alloc");
                 let envp = self.t();
-                let n = env.len().max(1) * 8;
+                let n = self.layout_size(&FieldOwner::Env(*env_shape));
                 self.line(format!("{envp} = call ptr @ts_alloc(i64 {n})"));
                 if let Some(k) = self.kind_word(&FieldOwner::Env(*env_shape)) {
                     let kp = self.t();
@@ -5611,7 +5799,8 @@ impl<'a> Emitter<'a> {
                     self.line(format!("store {want} {v}, ptr {p}"));
                 }
                 let clo = self.t();
-                self.line(format!("{clo} = call ptr @ts_alloc(i64 48)"));
+                let clo_size = self.layout_size(&FieldOwner::Closure);
+                self.line(format!("{clo} = call ptr @ts_alloc(i64 {clo_size})"));
                 // What tells the collector this block is one it may walk, and
                 // what tells `ts_closure_drop` to offer it rather than free
                 // it. A closure the runtime builds carries neither, which is
@@ -5669,7 +5858,8 @@ impl<'a> Emitter<'a> {
                 let (v, _) = self.operand(b, value);
                 self.rt_used("ts_alloc");
                 let w = self.t();
-                self.line(format!("{w} = call ptr @ts_alloc(i64 16)"));
+                let iface_size = self.iface_size();
+                self.line(format!("{w} = call ptr @ts_alloc(i64 {iface_size})"));
                 self.line(format!("store ptr {v}, ptr {w}"));
                 let tp = self.t();
                 self.line(format!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
@@ -5716,7 +5906,7 @@ impl<'a> Emitter<'a> {
                 (t, "ptr".into())
             }
             RValue::Tuple { shape, items, length } => {
-                let size = ((items.len() + 1) * 8) as u64;
+                let size = self.layout_size(&FieldOwner::Tuple(*shape));
                 self.rt_used("ts_alloc");
                 let obj = self.t();
                 self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
@@ -6060,6 +6250,12 @@ impl<'a> Emitter<'a> {
     fn load_place(&mut self, b: &Body, p: &Place) -> (String, String) {
         match p {
             Place::Local(l) => {
+                // A `void` local has no slot and no value: read, it is the
+                // `undefined` a `(x: void) => ...` is handed, which is what
+                // an adapter passes along for a parameter of that type.
+                if b.locals[*l as usize].ty == Ty::Void && !b.locals[*l as usize].boxed {
+                    return ("null".into(), "ptr".into());
+                }
                 let ll = if b.locals[*l as usize].boxed {
                     "ptr"
                 } else {
@@ -6182,6 +6378,28 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// A value as the sixty-four bits a container keeps it as, whatever it
+    /// is: a double's own, a pointer's address, a boolean widened.
+    ///
+    /// The only other thing a body returns is a number the fixpoint chose to
+    /// hold as an integer, and the bits are read back as a double. Packing
+    /// the integer itself made `return x * 2` arrive as its own bit pattern:
+    /// 6 came out as 3e-323.
+    fn to_bits(&mut self, v: &str, ll: &str) -> String {
+        let bits = self.t();
+        match ll {
+            "double" => self.line(format!("{bits} = bitcast double {v} to i64")),
+            "ptr" => self.line(format!("{bits} = ptrtoint ptr {v} to i64")),
+            "i1" => self.line(format!("{bits} = zext i1 {v} to i64")),
+            _ => {
+                let d = self.t();
+                self.line(format!("{d} = sitofp i64 {v} to double"));
+                self.line(format!("{bits} = bitcast double {d} to i64"));
+            }
+        }
+        bits
+    }
+
     fn to_i64(&mut self, v: &str, ll: &str) -> String {
         if ll == "i64" {
             return v.to_string();
@@ -6245,9 +6463,7 @@ impl<'a> Emitter<'a> {
                 }
                 sym
             }
-            Const::FrameSize(i) => {
-                (self.frames.get(*i as usize).map_or(1, |f| f.len().max(1)) * 8).to_string()
-            }
+            Const::FrameSize(i) => self.layout_size(&FieldOwner::Frame(*i)).to_string(),
         }
     }
 
@@ -6444,7 +6660,7 @@ impl<'a> Emitter<'a> {
         on_stack: bool,
     ) -> (String, String) {
         let ll = elem.ll_repr(elem_repr);
-        let (size, _) = elem.layout(elem_repr);
+        let (size, _) = elem.layout(elem_repr, self.a.target);
         let eops = self.any_ops_symbol(elem);
         let arr = self.t();
         let data = self.t();
@@ -6990,22 +7206,7 @@ impl<'a> Emitter<'a> {
                 let (v, ll) = self.operand(b, o);
                 self.rt_used("ts_task_resolve");
                 // The promise carries the value as raw bits, whatever it is.
-                let bits = self.t();
-                match ll.as_str() {
-                    "double" => self.line(format!("{bits} = bitcast double {v} to i64")),
-                    "ptr" => self.line(format!("{bits} = ptrtoint ptr {v} to i64")),
-                    "i1" => self.line(format!("{bits} = zext i1 {v} to i64")),
-                    // The only other thing a body returns is a number the
-                    // fixpoint chose to hold as an integer, and the bits are
-                    // read back as a double. Packing the integer itself made
-                    // `return x * 2` arrive as its own bit pattern: 6 came out
-                    // as 3e-323.
-                    _ => {
-                        let d = self.t();
-                        self.line(format!("{d} = sitofp i64 {v} to double"));
-                        self.line(format!("{bits} = bitcast double {d} to i64"));
-                    }
-                }
+                let bits = self.to_bits(&v, &ll);
                 self.line(format!("call void @ts_task_resolve(i64 {bits})"));
                 self.line("ret void");
             }
@@ -7041,6 +7242,11 @@ impl<'a> Emitter<'a> {
             // the void call, so the builder returns it.
             Term::Return(Some(_)) if !b.is_entry && matches!(b.ret.0, Ty::Void | Ty::Never) => {
                 self.line("ret void");
+            }
+            Term::Return(Some(o)) if b.returns_bits => {
+                let (v, ll) = self.operand(b, o);
+                let bits = self.to_bits(&v, &ll);
+                self.line(format!("ret i64 {bits}"));
             }
             Term::Return(Some(o)) => {
                 let (v, ll) = self.operand(b, o);
@@ -7147,7 +7353,18 @@ impl<'a> Emitter<'a> {
             Term::Resume => {
                 let r = self.t();
                 self.line(format!("{r} = load {{ ptr, i32 }}, ptr {EH_SLOT}"));
-                self.line(format!("resume {{ ptr, i32 }} {r}"));
+                if self.a.target.wasm {
+                    // There is no unwind in progress to continue: the pad
+                    // caught the exception outright, so this raises the
+                    // same object again. `wasm_pad` is why.
+                    let e = self.t();
+                    self.line(format!("{e} = extractvalue {{ ptr, i32 }} {r}, 0"));
+                    self.rt_used("ts_exc_rethrow");
+                    self.line(format!("call void @ts_exc_rethrow(ptr {e})"));
+                    self.line("unreachable");
+                } else {
+                    self.line(format!("resume {{ ptr, i32 }} {r}"));
+                }
             }
             Term::Call { func, args, dest, ret, unwind } => {
                 let want = dest.as_ref().and_then(|d| place_ty(b, d));

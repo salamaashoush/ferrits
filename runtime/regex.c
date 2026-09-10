@@ -237,7 +237,7 @@ TsString *ts_re_replace(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups, Ts
 }
 
 TsArray *ts_re_split(TsString *s, void *fn, TsRegExp *rx) {
-  TsArray *parts = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *parts = ts_array_new(TS_PTR, 0, &ts_elem_str);
   if (!s) return parts;
   const char *d = ts_str_flatten(s);
   int64_t len = s->len;
@@ -285,7 +285,7 @@ TsArray *ts_re_match(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups) {
   ngroups = re_groups(rx, ngroups);
   int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
   if (re_run(fn, rx, s, d, 0, caps) < 0) return tsi_null;
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   for (int g = 0; g <= ngroups; g++) {
     TsString **slot = ts_array_push_slot(out);
     int64_t a = caps[2 * g], b = caps[2 * g + 1];
@@ -329,13 +329,13 @@ static TsArray *build_match(TsString *s, const int64_t *caps, int32_t ngroups,
   m->a.kind = TS_OBJ_ARRAY;
   m->a.len = ngroups + 1;
   m->a.cap = ngroups + 1;
-  m->a.elem_size = 8;
+  m->a.elem_size = TS_PTR;
   m->a.eops = &ts_elem_str;
-  m->a.data = tsi_xalloc_k((size_t)(m->a.cap * 8), TS_K_ARRAY_DATA);
+  m->a.data = tsi_xalloc_k((size_t)(m->a.cap * TS_PTR), TS_K_ARRAY_DATA);
   for (int32_t g = 0; g <= ngroups; g++) {
     int64_t x = caps[2 * g], y = caps[2 * g + 1];
     TsString *piece = x < 0 ? NULL : tsi_str_sub(s, x, y);
-    memcpy(m->a.data + g * 8, &piece, 8);
+    ts_store_ptr(m->a.data + g * TS_PTR, piece);
   }
   m->index = tsi_str_u16_at(s, caps[0]);
   ts_str_dup(s);
@@ -368,10 +368,10 @@ void *ts_match_groups(TsArray *a) {
       char *kb = tsi_bump_k(n + 1, TS_K_STR_DATA);
       memcpy(kb, p, n + 1);
       TsString *key = tsi_str_known(kb, (int64_t)n, (int64_t)n);
-      TsString *val = ts_load_ptr(a->data + i * 8);
+      TsString *val = ts_load_ptr(a->data + i * TS_PTR);
       if (val) ts_str_dup(val);
       uint64_t *slot = ts_map_insert(g, 0, key);
-      memcpy(slot, &val, 8);
+      *slot = tsi_ptr_word(val);
       ts_str_drop(key);
     }
     p += n + 1;
@@ -405,7 +405,7 @@ TsArray *ts_re_exec(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups,
 TsIter *ts_re_match_iter(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups,
                          TsString *namestr) {
   const char *names = namestr ? ts_str_flatten(namestr) : NULL;
-  TsArray *out = ts_array_new(8, 0, &ts_elem_match);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_match);
   if (s) {
     const char *d = ts_str_flatten(s);
     int64_t len = s->len;
@@ -417,7 +417,7 @@ TsIter *ts_re_match_iter(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups,
       int64_t start = re_run(fn, rx, s, d, at, caps);
       if (start < 0) break;
       TsArray *one = build_match(s, caps, ngroups, names);
-      memcpy(ts_array_push_slot(out), &one, 8);
+      ts_store_ptr(ts_array_push_slot(out), one);
       at = after(d, len, start, caps[1]);
     }
   }
@@ -452,7 +452,7 @@ void ts_match_drop(TsArray *a) {
 #endif
   if (--a->rc > 0) return;
   TsMatch *m = (TsMatch *)(void *)a;
-  for (int64_t i = 0; i < a->len; i++) ts_str_drop(ts_load_ptr(a->data + i * 8));
+  for (int64_t i = 0; i < a->len; i++) ts_str_drop(ts_load_ptr(a->data + i * TS_PTR));
   tsi_stat_release((size_t)(a->cap * a->elem_size));
 #ifdef TS_RC_CHECK
   memset(a->data, TS_POISON, (size_t)(a->cap * a->elem_size));
@@ -476,7 +476,7 @@ TsArray *ts_re_match_all(TsString *s, void *fn, TsRegExp *rx) {
   const char *d = ts_str_flatten(s);
   int64_t len = s->len;
   int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   int64_t at = 0;
   int any = 0;
   while (at <= len) {

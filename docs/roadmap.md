@@ -139,6 +139,16 @@ internal-looking export node lists, so `node:zlib`'s 358 are mostly the
 `constants` namespace and `node:http2`'s 316 mostly its settings and error
 codes.
 
+The counts are the native build's. `--target wasm32-wasip1` carries the
+language and the standard library whole, `node:fs`, `node:path`, `node:os`,
+streams, timers and `node:zlib`, and refuses by name what WASI preview 1
+has no syscall for: sockets and everything over them, processes, threads,
+signals and a terminal, and for now `Intl`, `node:crypto` and `node:sqlite`,
+whose libraries are not yet in that build ([design/wasm.md](design/wasm.md)).
+`just wasm` holds every example and conformance fixture the target builds
+to node's output, twice: under wasmtime, and imported back into a native
+program by the compiler's own WebAssembly reader.
+
 ## ECMAScript
 
 ES2027 is cumulative, so the seven proposals ES2026 added are part of it. The
@@ -270,7 +280,8 @@ Each is a compile error naming itself today.
    the polymorphic stack after unreachable code
    ([design/wasm.md](design/wasm.md)). The sharpest edge in the compiler,
    because an invalid module may today translate to something undefined
-   rather than refuse.
+   rather than refuse. Under the target, `Intl`, `node:crypto` and
+   `node:sqlite`, each a unit list and a library's own WASI flags away.
 4. **Reference counting's third transformation**, reuse, and owned parameters
    at the remaining sites, so a tail call whose argument is counted stops
    blowing the stack ([design/refcount.md](design/refcount.md),

@@ -1,5 +1,12 @@
 # WebAssembly
 
+Two directions, and this document is both. A `.wasm` a program imports is
+compiled into the program, which is the first half below. A program is
+compiled *to* a `.wasm` with `--target wasm32-wasip1`, which is the second,
+under [The target](#the-target). The two meet in the gate: every program the
+target builds is run under wasmtime and, again, imported by a native program
+of this compiler's own, so the second half is what tests the first.
+
 `import * as m from "./add.wasm"` reads the module and compiles it. The bytes
 are on disk when `tsllvm build` runs, so everything an engine discovers at run
 time is known. The type section says what every export takes and answers,
@@ -180,11 +187,196 @@ a wasm module being somebody else's bytes deciding where this program writes.
 bun runs none of these, not implementing the WebAssembly ESM integration, and
 every fixture says so with `bun-diverges`.
 
+## The target
+
+`tsllvm build --target wasm32-wasip1 app.ts` writes `app.wasm`, a WASI
+preview 1 command module: `_start`, one exported memory, imports from
+`wasi_snapshot_preview1` and nothing else. It runs under wasmtime, wasmer and
+any other preview 1 host, under node through `node:wasi`, in a browser
+through a preview 1 shim, and under this compiler's own runtime by importing
+it. `tsllvm run --target wasm32-wasip1 app.ts` runs it under wasmtime with
+the working directory, `/tmp` and the zone database preopened and the
+machine's zone in `TZ`, which is what a native build sees of the same
+machine. `wasm32-wasi` is accepted as the same triple.
+
+### Which toolchain, and why not zig
+
+The Linux triples select `zig cc` ([cli.md](cli.md)); this one selects
+wasi-sdk's clang, found through `WASI_SDK_PATH`, `/opt/wasi-sdk`, or a
+`wasi-sdk*` unpacked under `~/.local/share`, and refuses by name without
+one. zig knows the triple and was measured first, and two things about
+exceptions ruled it out. A program here catches through the exception
+handling proposal in its standardised form, `try_table` and `exnref`, which
+is the only form wasmtime runs and the form this compiler's own reader
+takes. The LLVM backend still writes the legacy form unless told
+`-wasm-use-legacy-eh=false`. Under LTO that option has to reach the link as
+well as the compile, and zig's linker does not take it. And zig's clang 21
+puts the exception tag's definition into the debug string section when a
+unit both throws and catches and then refuses its own object. wasi-sdk 34
+carries clang 23, a libc with `setjmp` built over the same proposal for
+`json.c`'s bail-out, a libunwind that defines the tag once, and a libc++
+built to throw for `ada`. `toolchain::WASM_FEATURES` is the flag set:
+SIMD, tail calls and the exception proposal on, and nothing an engine may
+answer two ways, so relaxed SIMD, threads and memory64 are off.
+
+### A pointer is four bytes, and everything that followed
+
+The emitted module is neutral: `ptr` is laid out by the backend and `i64`
+is eight bytes everywhere. What is not neutral is every byte count the
+compiler computes of its own, and there were more of those than the code
+admitted. `Ty::layout` takes the target and answers four for a pointer
+where a pointer is four. `finish_layouts` and the emitter's
+`struct_layout` derive a class's size, a field's offset, a tuple's, an
+environment's and a coroutine frame's from it. The offsets handed to the
+runtime through `ts_set_error_layout` come from the same rule, so the two
+sides cannot disagree about where `message` sits.
+
+The runtime had the same assumption in prose: "an element is eight bytes",
+"a word is a pointer". Every array of pointers it built, `split`, `keys`,
+`entries`, `Promise.all`'s answers and a dozen more, was built at stride
+eight, which the compiled code on wasm32 reads at stride four.
+`tsi_elem_width` answers a runtime-built array's stride from its element
+operations, and `TS_PTR`, `ts_load_ptr` and `ts_store_ptr` are the stride
+and the copies where the element is a pointer. That sweep found two
+divergences the native build had been carrying: a `Map<string, boolean>`
+snapshot read a byte where the runtime had written a word, so
+`console.log` of such a map printed the third value wrong, and an
+`AsyncLocalStorage<number>` stored its number through a `void *`. Both are
+fixed at the source, and `tsi_elem_width` is what stops the first coming
+back. A `bigint` that fits the word is `sizeof(void *) * 8 - 2` bits wide,
+thirty here, and a `Map` keyed by `number | undefined` keeps the key in the
+number half of its entry, where sixty-four bits fit on every target.
+
+### A call is held to its type
+
+A native call passes arguments in registers and a body that reads fewer of
+them, or answers something the caller ignores, is the ordinary calling
+convention. WebAssembly's `call_indirect` checks the callee's type against
+the call's and traps on any difference, which is the property that makes
+the table safe and also what turned four conventions here into traps.
+`fn_abi_same` is strict on this target: a callback declaring fewer
+parameters than the slot passes goes behind the adapter every other
+mismatch already goes behind, which keeps its identity through
+`TsClosureRef.identity`. A coroutine's body takes its frame and nothing
+else, since the scheduler enters it with nothing else, and an async
+lambda's spawner is declared under the closure ABI it is called by. The
+iterator box callbacks answer the bits of a word, with `Body::returns_bits`
+handing the value over owned, because the cursor calls every one through
+one pointer type. A property getter takes the count a witness slot's
+caller passes, and `TsPropertyGet` in `rt.h` is that signature for the C
+side too. `ts_resolve_void` takes the argument every `(value: void) =>
+void` is passed. Each of these was a native miscompile in waiting; a
+`call_indirect` is what made them observable.
+
+### Exceptions
+
+`ts_throw` raises with the `throw` instruction, under the tag libunwind
+defines, and the emitter's pads are the funclet form the backend wants. An
+unwind edge lands on a `catchswitch` whose one `catchpad` takes everything,
+and the exception object comes from `llvm.wasm.get.exception`. The handler
+leaves the funclet at once through `catchret`, so the releases and the
+handler body after it are ordinary code outside any funclet and carry no
+operand bundle. The personality named is `__gxx_wasm_personality_v0`,
+because the backend recognises that name and no other, and it is never
+called, a catch-all needing no selection. What the shape costs is the
+`resume`: a pad that only released what its frame held raises the same
+object again through `ts_exc_rethrow`, and a throw past three cleanup
+frames is four throws. A throw nothing catches is a trap the engine would
+report in its own words, so the entry is `ts.program` inside a
+`__main_argc_argv` that carries the one catch-all every program has and
+hands what it caught to `ts_exc_uncaught`, which prints what node prints
+and exits 1.
+
+### The runtime under WASI
+
+Preview 1 has files, clocks, random bytes, arguments, the environment and
+the standard streams, and a socket only where the host handed one in
+already accepted. It has no `connect`, no `listen`, no `fork`, no signals,
+no terminal and no threads. So the runtime's archive for the target leaves
+out the units that need one of those, and `WASM_ABSENT` in
+`runtime/units.rs` is the list with the reason for each. `driver::link`
+refuses a program that reaches a helper of one by the surface's name before
+anything is compiled. The refused surfaces are `node:net`, `node:http`,
+`fetch`, `node:worker_threads`, `tsllvm:parallel`, `node:child_process`,
+`node:sqlite`, `node:crypto`, `Intl`, `node:ffi`, an addon, `tsllvm:tui`,
+`tsllvm:gfx`, and a `.wasm` inside a `.wasm`. What stays is the language, the strings, the collections,
+`JSON`, `Date` and `Temporal`, `node:fs` in full, `node:path`, `node:os`,
+`node:readline`, streams, timers, promises, `node:zlib`, `URL` and
+`Buffer`.
+
+Three things the loop needed. The poller is a third backend in `poll.c`
+over `poll_oneoff`, with the interest table in the file because one
+process is one thread and one loop, and a wake is a flag for the same
+reason. The thread pool runs each piece of work at submit and posts its
+completion for the loop's next turn, which is the order node gives a
+callback. And wasi-libc's `localtime_r` answers UTC whatever `TZ` says, so
+`date.c` reads the TZif file `TZ` names under `/usr/share/zoneinfo` itself
+when the host hands that directory in. `chmod` is accepted and changes
+nothing, there being no mode to set, which is what node does on the other
+platform without one.
+
+### What it costs
+
+`benchmarks/core` at `--release`, each the best of three, wall clock
+including the engine's start, which is 2.3 ms under wasmtime and 20 under
+node:
+
+```
+                    native   wasmtime   node    wasm/native   wasm/node
+arithmetic           17 ms      20 ms   42 ms      1.14x        0.46x
+class_dispatch      125 ms     133 ms  353 ms      1.06x        0.38x
+map_string_keys      18 ms      32 ms   57 ms      1.77x        0.56x
+closure_calls         8 ms      20 ms   35 ms      2.51x        0.56x
+array_reads           6 ms      15 ms   34 ms      2.57x        0.45x
+allocation_rc         5 ms      13 ms   38 ms      2.47x        0.34x
+promise_await         2 ms       6 ms   36 ms      3.53x        0.16x
+object_fields         3 ms      12 ms   29 ms      3.88x        0.42x
+```
+
+Compute is within fifteen percent of native. The allocation-heavy rows are two to
+four times native, which is the difference between LLVM's code and
+Cranelift's over the same bump allocator plus the bounds check on every
+load, and every row is under half of node. A hello world is 54 KB and a
+program with classes, a map, a throw and `JSON.stringify` is 80.
+
+### How it is held
+
+`just wasm` is the `wasm` group. Every example and every conformance
+fixture is built for the target, run under wasmtime with the working
+directory, `/tmp` and the zone database preopened, and held to node's
+output and exit status. Then the same module runs again, imported by a
+native program the gate writes beside it and started through `node:wasi`,
+which is this compiler's own reader running this compiler's own output. A
+program the target refuses passes with the refusal as its note, since the
+refusal is the contract. `engine-lacks: wasi` marks the five fixtures
+whose observable belongs to the machine: errno numbering, file modes, a
+symlink to an absolute path, `statfs`, and `os.platform()`. The group
+skips with a sentence where wasmtime or wasi-sdk is missing.
+
+Running the compiler's output through its own reader found three faults
+in the reader that its own fixtures had not. A body reaching its `throw`
+through a `return_call` kept `nounwind`, and LLVM deleted the `try_table`
+above it. A local of `exnref` type was zeroed with an integer. And a
+descriptor subscription to `poll_oneoff` was refused rather than answered,
+which is what a guest reading its standard input needs. All three are
+fixed, and the second half of this group is what holds them.
+
 ## What is left
 
-Validation beyond operand types: stack height, the arity a branch carries,
-whether a `br` target's types match, and the polymorphic stack after
-unreachable code. A module invalid in one of those ways may still be
+Under the target, in the order they are worth doing. `Intl` over ICU,
+which compiles for wasm32 and is a matter of the unit list and the data
+object. `node:crypto` over BoringSSL, which wants its generic C paths and
+`getentropy`. `node:sqlite` with the amalgamation's WASI flags. A
+`wasm-opt` pass after the link where binaryen is on the path, which is
+worth measuring before it is on by default. Threads over
+`wasm32-wasip1-threads` once the counting is written for a shared memory.
+A browser build of `tsllvm:gfx`, which is raylib's own web platform under
+Emscripten and a different host from WASI. A `.wasm` inside a `.wasm`
+build is refused, the reader's IR being the native personality's shape.
+
+Under the reader, validation beyond operand types: stack height, the
+arity a branch carries, whether a `br` target's types match, and the
+polymorphic stack after unreachable code. A module invalid in one of those ways may still be
 translated, and what comes out is undefined rather than refused. The emitter
 already walks the operand stack with a type on every value and a height per
 block, so what it needs is the branch-arity check at `br`, `br_if` and

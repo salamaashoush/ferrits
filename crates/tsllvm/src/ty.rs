@@ -1609,14 +1609,23 @@ impl Ty {
         }
     }
 
-    pub fn layout(&self, r: Repr) -> (u64, u64) {
+    /// The size and alignment of a value held in a field or an element.
+    ///
+    /// A number is eight bytes under either representation and an optional
+    /// number is a double with two NaNs spoken for, so both are eight; a
+    /// boolean is a byte. Everything else is a pointer, which is what `ll`
+    /// answers for it, and how wide a pointer is belongs to the target: the
+    /// same class is sixteen bytes on x86-64 and twelve on wasm32, and the
+    /// runtime is compiled for the same target, so the two agree.
+    pub fn layout(&self, r: Repr, t: crate::target::Target) -> (u64, u64) {
         match self {
             Ty::Bool | Ty::BoolLit(_) => (1, 1),
             Ty::Void | Ty::Never => (0, 1),
             Ty::Num | Ty::NumSet(_) => match r {
                 Repr::Int | Repr::F64 => (8, 8),
             },
-            _ => (8, 8),
+            Ty::Opt(inner, _) if **inner == Ty::Num => (8, 8),
+            _ => (t.ptr_bytes, t.ptr_bytes),
         }
     }
 
@@ -2282,14 +2291,14 @@ pub fn same_but_receiver(a: &Ty, b: &Ty) -> Option<Ty> {
 /// an `unknown` is a pointer. And whether the pointer is tagged, a cell
 /// carrying its member in the low bits reading as an object of that member's
 /// type otherwise, which is the same width and not the same value.
-pub fn abi_same(a: &Ty, b: &Ty) -> bool {
+pub fn abi_same(a: &Ty, b: &Ty, t: crate::target::Target) -> bool {
     // An interface pointer names a witness carrying data and a dispatch
     // table, whereas a class pointer names the instance itself.
     if matches!(a.inner(), Ty::Iface(_)) || matches!(b.inner(), Ty::Iface(_)) {
         return a == b;
     }
     if let (Ty::Fn(a), Ty::Fn(b)) = (a.inner(), b.inner()) {
-        return fn_abi_same(a, b);
+        return fn_abi_same(a, b, t);
     }
     let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
     if tagged(a) || tagged(b) {
@@ -2306,7 +2315,15 @@ pub fn abi_same(a: &Ty, b: &Ty) -> bool {
 ///
 /// The arity and the rest have to agree, a call site passing what the slot
 /// declares, and every parameter and the return have to be the same word.
-pub fn fn_abi_same(a: &FnTy, b: &FnTy) -> bool {
+///
+/// On WebAssembly the two have to be the same signature outright. A native
+/// call passes its arguments in registers and a body that reads fewer of
+/// them, or leaves an answer nobody reads, is the ordinary calling
+/// convention; a `call_indirect` checks the callee's type against the
+/// call's and traps on any difference. So there a body declaring fewer
+/// parameters than the slot passes goes behind an adapter, which keeps its
+/// identity through `TsClosureRef.identity` the way every adapter does.
+pub fn fn_abi_same(a: &FnTy, b: &FnTy, t: crate::target::Target) -> bool {
     // A body may declare fewer parameters than the slot passes and the extra
     // ones are simply ignored, which is what a JavaScript callback does and
     // what the calling convention already gives: `t.addEventListener("z", f)`
@@ -2316,7 +2333,7 @@ pub fn fn_abi_same(a: &FnTy, b: &FnTy) -> bool {
     // Not where either packs a rest. There the array sits at a position both
     // sides have to agree about, and a value one short of it takes an element
     // where the whole array was meant.
-    let widths = if a.rest || b.rest {
+    let widths = if a.rest || b.rest || t.wasm {
         a.params.len() == b.params.len()
     } else {
         a.params.len() <= b.params.len()
@@ -2330,13 +2347,13 @@ pub fn fn_abi_same(a: &FnTy, b: &FnTy) -> bool {
         && a.rest == b.rest
         && rest_layout
         && widths
-        && a.params.iter().zip(&b.params).all(|(x, y)| abi_same(x, y))
+        && a.params.iter().zip(&b.params).all(|(x, y)| abi_same(x, y, t))
         // A slot that reads nothing takes a body that answers something: the
         // value is left in the register and the caller never looks. That is
         // most callbacks written as an expression, `(c) => heard.push(c.size)`
         // in a `(curr, prev) => void` position being one, and wrapping it
         // would cost `unwatchFile` the identity it compares.
-        && (matches!(b.ret, Ty::Void | Ty::Never) || abi_same(&a.ret, &b.ret))
+        && ((matches!(b.ret, Ty::Void | Ty::Never) && !t.wasm) || abi_same(&a.ret, &b.ret, t))
 }
 
 /// A builtin object type: a counted runtime pointer carrying no type of its

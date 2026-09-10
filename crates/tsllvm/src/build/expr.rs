@@ -581,7 +581,7 @@ impl<'a> Builder<'a> {
         // the function it is given with the one `add` was, and a second
         // adapter over one listener is not the first.
         if let (Ty::Fn(src), Ty::Fn(dst)) = (&ty, want)
-            && !crate::ty::fn_abi_same(src, dst)
+            && !crate::ty::fn_abi_same(src, dst, self.a.target)
         {
             let (src, dst) = ((**src).clone(), (**dst).clone());
             return self.fn_adapter(rv, src, dst, want, wr);
@@ -1154,7 +1154,7 @@ impl<'a> Builder<'a> {
             let viewed = std::cell::RefCell::default();
             let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false };
             self.a.described.iter().filter(|source| {
-                matches!(source, Ty::Fn(signature) if !crate::ty::fn_abi_same(signature, target))
+                matches!(source, Ty::Fn(signature) if !crate::ty::fn_abi_same(signature, target, self.a.target))
                     && relation.compatible(source, &want)
             }).cloned().collect()
         };

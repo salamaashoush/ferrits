@@ -1,3 +1,4 @@
+// engine-lacks: wasi `statfs`, there being no filesystem statistics in preview 1
 // bun-diverges: bun names a different syscall in two of these messages, and
 // node is the reference. `realpath` of a missing path reports `lstat` there
 // and `realpath` here, and `truncate` reports `truncate` there and `open`

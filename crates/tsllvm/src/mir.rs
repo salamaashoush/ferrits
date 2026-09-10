@@ -82,6 +82,14 @@ pub struct Body {
     pub argc: Option<LocalId>,
     pub blocks: Vec<Block>,
     pub ret: (Ty, Repr),
+    /// The body answers the bits of whatever it returns, in an `i64`: a
+    /// double's, a pointer's, a boolean's. For a callback the runtime calls
+    /// through one pointer type whatever the element, the way an iterator's
+    /// cursor does. The `Return` still hands the value over owned, which is
+    /// what makes this a flag on the body rather than a `ToBits` at the
+    /// return: that reads the value without taking it, and the release pass
+    /// would release it behind the runtime's back.
+    pub returns_bits: bool,
     /// The body runs as a coroutine, so a return resolves a promise instead of
     /// returning, and every parked point is a place a value can be held.
     pub is_async: bool,
@@ -168,6 +176,7 @@ impl Body {
             params: Vec::new(),
             blocks: Vec::new(),
             ret,
+            returns_bits: false,
             is_async: false,
             is_generator: false,
             yields: None,

@@ -377,7 +377,10 @@ struct TsAlsFrame {
   // The storage's generation when this frame was made. A `disable()` moves the
   // storage on and leaves every frame behind it unreadable.
   int32_t generation;
-  void *value;
+  // The store as a word: a pointer's bits, or a `number`'s own with no
+  // operations beside it. A word rather than a pointer because a double is
+  // sixty-four bits on every target and a pointer is not.
+  uint64_t value;
   const TsElemOps *ops;
 };
 
@@ -979,7 +982,7 @@ static void als_frame_dup(TsAlsFrame *f) {
 
 static void als_frame_drop(TsAlsFrame *f) {
   while (f && --f->rc == 0) {
-    if (f->ops && f->ops->drop) f->ops->drop(f->value);
+    if (f->ops && f->ops->drop) f->ops->drop(tsi_word_ptr(f->value));
     TsAlsFrame *prev = f->prev;
     ts_free(f, (int64_t)sizeof(TsAlsFrame));
     f = prev;
@@ -1017,9 +1020,9 @@ void tsi_als_restore(TsAlsFrame *was) { cur_loop()->als_cur = was; }
 // which is what `ts_map_insert` does with a key and for the same reason: the
 // argument at the call is a value the program still holds, and the release
 // pass has already placed a drop for it.
-void *ts_als_enter(void *als, void *value, const TsElemOps *ops) {
+static void *als_enter_word(void *als, uint64_t value, const TsElemOps *ops) {
   TsLoop *lp = cur_loop();
-  if (ops && ops->dup) ops->dup(value);
+  if (ops && ops->dup) ops->dup(tsi_word_ptr(value));
   TsAlsFrame *f = ts_alloc((int64_t)sizeof(TsAlsFrame));
   f->rc = 1;
   f->kind = TS_OBJ_ALSFRAME;
@@ -1036,6 +1039,10 @@ void *ts_als_enter(void *als, void *value, const TsElemOps *ops) {
   void *was = lp->als_cur;
   lp->als_cur = f;
   return was;
+}
+
+void *ts_als_enter(void *als, void *value, const TsElemOps *ops) {
+  return als_enter_word(als, tsi_ptr_word(value), ops);
 }
 
 // The other half, given what `ts_als_enter` answered. What it drops is the
@@ -1057,15 +1064,16 @@ void *ts_als_get(void *als) {
   for (TsAlsFrame *f = cur_loop()->als_cur; f; f = f->prev) {
     if (f->als != als) continue;
     if (a && f->generation != a->generation) continue;
-    if (f->ops && f->ops->dup) f->ops->dup(f->value);
-    return f->value;
+    void *value = tsi_word_ptr(f->value);
+    if (f->ops && f->ops->dup) f->ops->dup(value);
+    return value;
   }
   return NULL;
 }
 
 // The same, for a store that is a `number`.
 //
-// A frame's value is a `void *` and a double is the same eight bytes, so the
+// A frame's value is a word and a double is the same eight bytes, so the
 // bits go in the slot with null operations: nothing counts a number and
 // nothing here ever dereferences a value. `AsyncLocalStorage<number>` is an
 // ordinary node program and refusing it was a divergence rather than a limit.
@@ -1075,11 +1083,9 @@ void *ts_als_get(void *als) {
 // which it found, and `absent` is the caller's own encoding of `undefined` for
 // a `number`.
 void *ts_als_enter_num(void *als, double v) {
-  union {
-    double d;
-    void *p;
-  } u = { .d = v };
-  return ts_als_enter(als, u.p, NULL);
+  uint64_t bits;
+  memcpy(&bits, &v, sizeof bits);
+  return als_enter_word(als, bits, NULL);
 }
 
 void ts_als_enter_with_num(void *als, double v) { (void)ts_als_enter_num(als, v); }
@@ -1089,11 +1095,9 @@ double ts_als_get_num(void *als, double absent) {
   for (TsAlsFrame *f = cur_loop()->als_cur; f; f = f->prev) {
     if (f->als != als) continue;
     if (a && f->generation != a->generation) continue;
-    union {
-      double d;
-      void *p;
-    } u = { .p = f->value };
-    return u.d;
+    double d;
+    memcpy(&d, &f->value, sizeof d);
+    return d;
   }
   return absent;
 }
@@ -1764,28 +1768,32 @@ int tsi_loop_watch(int fd, int was, int mask, void *tag) {
 // the loop is what knows the list.
 static void tag_dup(void *t) {
   switch (((const TsCounted *)t)->kind) {
+#if TS_HAS_SOCKETS
     case TS_OBJ_HTTP: ts_http_dup(t); break;
     case TS_OBJ_UDP: ts_udp_dup(t); break;
     case TS_OBJ_DNSQ: tsi_dnsq_dup(t); break;
-    case TS_OBJ_READLINE: ts_readline_dup(t); break;
-    case TS_OBJ_PIPE_SRC: tsi_pipe_source_dup(t); break;
     // A postgres connection that is listening, which the loop reads for
     // notifications nobody asked for. `runtime/pg.c` says why it is a
     // connection of its own.
     case TS_OBJ_PG: ts_pg_dup(t); break;
     default: ts_watch_dup(t); break;
+#endif
+    case TS_OBJ_READLINE: ts_readline_dup(t); break;
+    case TS_OBJ_PIPE_SRC: tsi_pipe_source_dup(t); break;
   }
 }
 
 static void tag_drop(void *t) {
   switch (((const TsCounted *)t)->kind) {
+#if TS_HAS_SOCKETS
     case TS_OBJ_HTTP: ts_http_drop(t); break;
     case TS_OBJ_UDP: ts_udp_drop(t); break;
     case TS_OBJ_DNSQ: tsi_dnsq_drop(t); break;
-    case TS_OBJ_READLINE: ts_readline_drop(t); break;
-    case TS_OBJ_PIPE_SRC: tsi_pipe_source_drop(t); break;
     case TS_OBJ_PG: ts_pg_drop(t); break;
     default: ts_watch_drop(t); break;
+#endif
+    case TS_OBJ_READLINE: ts_readline_drop(t); break;
+    case TS_OBJ_PIPE_SRC: tsi_pipe_source_drop(t); break;
   }
 }
 
@@ -1796,17 +1804,19 @@ static void deliver(TsPollEvent *evs, int n) {
   for (int i = 0; i < n; i++) {
     if (!evs[i].tag) continue;
     switch (((const TsCounted *)evs[i].tag)->kind) {
+#if TS_HAS_SOCKETS
       case TS_OBJ_HTTP: tsi_http_event(evs[i].tag, evs[i].what, evs[i].err); break;
       case TS_OBJ_UDP: tsi_udp_event(evs[i].tag, evs[i].what, evs[i].err); break;
       case TS_OBJ_DNSQ: tsi_dns_event(evs[i].tag, evs[i].what, evs[i].err); break;
-      case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
-      case TS_OBJ_PIPE_SRC: tsi_pipe_source_ready(evs[i].tag, evs[i].what); break;
       case TS_OBJ_PG: tsi_pg_event(evs[i].tag, evs[i].what, evs[i].err); break;
       // The reaper's tag is persistent, so `tag_dup` and `tag_drop` need no
       // case for it: both answer nothing for a persistent object before they
       // look at the kind. Do not add one thinking it was forgotten.
       case TS_OBJ_CHILD_WAIT: tsi_child_reap(evs[i].tag, evs[i].what); break;
       default: tsi_watch_event(evs[i].tag, evs[i].what, evs[i].err); break;
+#endif
+      case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
+      case TS_OBJ_PIPE_SRC: tsi_pipe_source_ready(evs[i].tag, evs[i].what); break;
     }
   }
   for (int i = 0; i < n; i++) {
@@ -1973,7 +1983,9 @@ static void pump_once(int block) {
     // sleep. Answers to one batch therefore leave in one `send` whether the
     // handlers parked or not, and a handler that turns out to be slow costs
     // the answers ahead of it nothing.
+#if TS_HAS_SOCKETS
     tsi_http_flush_held();
+#endif
     // An event never resumes a task from here: a handler settles a promise,
     // which pushes its waiters onto the ready queue and returns. That is what
     // keeps one task per pump and so puts the microtask drain between two
@@ -2210,7 +2222,7 @@ static TsGroupWait *group_new(TsArray *ps, int32_t kind, const TsElemOps *out_op
 static void group_arm(TsGroupWait *g) {
   TsArray *ps = g->inputs;
   for (int64_t i = 0; i < ps->len; i++) {
-    TsPromise *p = ts_load_ptr(ps->data + i * 8);
+    TsPromise *p = ts_load_ptr(ps->data + i * TS_PTR);
     p->handled = 1;
     if (p->state) {
       group_note(g, p, p->state);
@@ -2246,9 +2258,10 @@ static void group_finish(void *ctx) {
     if (g->bad) {
       bad = g->bad;
     } else {
-      TsArray *vals = ts_array_new(8, ps->len, g->vops);
+      int64_t width = tsi_elem_width(g->vops);
+      TsArray *vals = ts_array_new(width, ps->len, g->vops);
       for (int64_t i = 0; i < ps->len; i++) {
-        TsPromise *p = ts_load_ptr(ps->data + i * 8);
+        TsPromise *p = ts_load_ptr(ps->data + i * TS_PTR);
         if (g->all_store) {
           g->all_store(p, vals, i);
           continue;
@@ -2256,11 +2269,10 @@ static void group_finish(void *ctx) {
         // Handed over with a reference already taken, and that reference is
         // the one the array keeps.
         uint64_t v = ts_promise_take_value(p);
-        memcpy(vals->data + i * 8, &v, 8);
+        memcpy(vals->data + i * width, &v, (size_t)width);
       }
       void *result = g->all_finish ? g->all_finish(vals) : vals;
-      uint64_t bits;
-      memcpy(&bits, &result, 8);
+      uint64_t bits = tsi_ptr_word(result);
       // The promise takes its own, so the one `ts_array_new` handed over is
       // this frame's to release.
       promise_own_value(out, bits);
@@ -2288,7 +2300,7 @@ static void group_finish(void *ctx) {
   if (g->kind == TS_GROUP_FIRST_OK) {
     int64_t at = -1;
     for (int64_t i = 0; i < ps->len; i++) {
-      if ((TsPromise *)ts_load_ptr(ps->data + i * 8) == g->good) {
+      if ((TsPromise *)ts_load_ptr(ps->data + i * TS_PTR) == g->good) {
         at = i;
         break;
       }
@@ -2313,7 +2325,7 @@ static void group_free(void *ctx) {
   TsGroupWait *g = ctx;
   TsArray *ps = g->inputs;
   for (int64_t i = 0; i < ps->len; i++) {
-    TsPromise *p = ts_load_ptr(ps->data + i * 8);
+    TsPromise *p = ts_load_ptr(ps->data + i * TS_PTR);
     for (TsGroupReg **pp = &p->groups; *pp;) {
       if ((*pp)->g == g) *pp = (*pp)->next;
       else pp = &(*pp)->next;
@@ -2364,7 +2376,7 @@ int64_t ts_promise_any_wait(TsArray *ps) {
   }
   int64_t at = -1;
   for (int64_t i = 0; i < ps->len; i++) {
-    if ((TsPromise *)ts_load_ptr(ps->data + i * 8) == g->good) {
+    if ((TsPromise *)ts_load_ptr(ps->data + i * TS_PTR) == g->good) {
       at = i;
       break;
     }
@@ -2403,7 +2415,7 @@ TsPromise *ts_promise_all(TsArray *ps, const TsElemOps *value_ops,
   // row of doubles.
   const TsElemOps *vops = NULL;
   for (int64_t i = 0; i < ps->len && !vops; i++) {
-    vops = ((TsPromise *)ts_load_ptr(ps->data + i * 8))->value_ops;
+    vops = ((TsPromise *)ts_load_ptr(ps->data + i * TS_PTR))->value_ops;
   }
   TsGroupWait *g = group_new(ps, TS_GROUP_ALL, result_ops, 1);
   g->vops = store ? value_ops : vops;
@@ -2427,8 +2439,7 @@ void ts_resolve_f64(void *env, double v, int64_t argc) {
 }
 void ts_resolve_ptr(void *env, void *v, int64_t argc) {
   (void)argc;
-  uint64_t bits;
-  memcpy(&bits, &v, 8);
+  uint64_t bits = tsi_ptr_word(v);
   TsPromise *p = env;
   if (!p->state) promise_own_value(p, bits);
   ts_promise_resolve(p, bits);
@@ -2442,7 +2453,13 @@ void ts_resolve_bool(void *env, int32_t v, int64_t argc) {
   (void)argc;
   ts_promise_resolve((TsPromise *)env, v ? 1u : 0u);
 }
-void ts_resolve_void(void *env, int64_t argc) {
+// The value is the word every call to a `(value: void) => void` passes for
+// its one parameter, null where nothing was written, and is not read. It is
+// in the signature because the closure's callers pass it: a native call
+// would leave it in a register nobody looked at, and a WebAssembly
+// `call_indirect` refuses a callee whose type leaves it out.
+void ts_resolve_void(void *env, void *value, int64_t argc) {
+  (void)value;
   (void)argc;
   ts_promise_resolve((TsPromise *)env, 0);
 }
@@ -3560,10 +3577,11 @@ TsArray *ts_group_collect(TsGroup *g) {
   // ones: the array holds what each child answered with. Getting that wrong is
   // an array that releases its contents as promises, which is the mistake
   // `Promise.all` made and `tests/leaks/rejection_and_all.ts` pins.
-  TsArray *out = ts_array_new(8, g->nkids, g->value_ops);
+  int64_t width = tsi_elem_width(g->value_ops);
+  TsArray *out = ts_array_new(width, g->nkids, g->value_ops);
   for (int32_t i = 0; i < g->nkids; i++) {
     uint64_t v = ts_promise_take_value(g->kids[i]);
-    memcpy(out->data + (size_t)i * 8, &v, sizeof v);
+    memcpy(out->data + (size_t)i * (size_t)width, &v, (size_t)width);
   }
   return out;
 }

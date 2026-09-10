@@ -26,6 +26,7 @@ mod relation;
 pub mod rt;
 pub mod runtime;
 pub mod shard;
+pub mod target;
 pub mod testrun;
 pub mod toolchain;
 pub mod ty;

@@ -297,6 +297,30 @@ static inline void ts_store_ptr(char *at, void *v) {
   memcpy(at, &v, sizeof v);
 }
 
+// The width of an element the compiler laid out, which is a pointer for
+// everything but a number and a boolean. The runtime builds an array of its
+// own where a snapshot or a split answers one, and it has to build it at the
+// stride the compiled code will read it at: eight bytes for a pointer was
+// right on every target this ran on until wasm32, and it was never right for
+// a boolean, whose element is a byte.
+#define TS_PTR ((int64_t)sizeof(void *))
+
+// Whether this build carries the units a socket, a child process or a
+// postgres connection lives in. WASI preview 1 has none of the three, so a
+// WebAssembly build leaves those units out (`WASM_ABSENT` in the compiler
+// lists them), and what the loop routes to them is behind this.
+#if defined(__wasi__)
+#define TS_HAS_SOCKETS 0
+#else
+#define TS_HAS_SOCKETS 1
+#endif
+
+// A pointer as the word a map's value slot holds, and back. The slot is
+// sixty-four bits whatever a pointer is, so a pointer written as itself
+// leaves the high half as it was; written as a word it does not.
+static inline uint64_t tsi_ptr_word(const void *p) { return (uint64_t)(uintptr_t)p; }
+static inline void *tsi_word_ptr(uint64_t w) { return (void *)(uintptr_t)w; }
+
 // A flat string owns the buffer `data` points at, and that buffer came from
 // the allocator as writable. The field is `const` because a literal's bytes
 // live in read-only memory and nothing may write through it; only the owning
@@ -577,6 +601,19 @@ typedef struct TsElemOps {
   int64_t desc;
 } TsElemOps;
 
+// How wide an element counted by these operations is. `NULL` is a bare
+// number, which is how a runtime-built array of doubles says so.
+static inline int64_t tsi_elem_width(const TsElemOps *ops) {
+  if (!ops) return 8;
+  switch (ops->any) {
+    case TSI_ANY_F64:
+    case TSI_ANY_INT:
+    case TSI_ANY_OPT_NUM: return 8;
+    case TSI_ANY_BOOL: return 1;
+    default: return TS_PTR;
+  }
+}
+
 // How two values held under one tag are compared. `ty::sum_kinds` writes the
 // table and this reads it; the two halves are the same list in the same order.
 enum {
@@ -712,8 +749,19 @@ void tsi_sort_f64_by(double *a, double *tmp, int64_t n, TsOrder ord, void *ctx);
 // One binary16 either way, which is the pair every width above gets from a
 // cast and this one cannot: `_Float16` is a C23 type the compiler may not
 // have, and `Math.f16round` already carries the fallback for the same reason.
+// Whether `_Float16` is a type whose conversions the target rounds
+// correctly. The wasm32 backend has the type and, with the half-precision
+// proposal off, a conversion that rounds to a float on the way, so
+// `Math.f16round(0.1)` came back as `0.1f`; the bit arithmetic below is
+// exact, so that target takes it.
+#if defined(__FLT16_MAX__) && !defined(__STDC_NO_FLOAT16__) && !defined(__wasm__)
+#define TS_HAS_FLOAT16 1
+#else
+#define TS_HAS_FLOAT16 0
+#endif
+
 static inline double tsi_f16_load(uint16_t bits) {
-#if defined(__FLT16_MAX__) && !defined(__STDC_NO_FLOAT16__)
+#if TS_HAS_FLOAT16
   _Float16 h;
   memcpy(&h, &bits, sizeof h);
   return (double)h;
@@ -751,7 +799,7 @@ static inline double tsi_f16_load(uint16_t bits) {
 double ts_math_f16round(double x);
 
 static inline uint16_t tsi_f16_store(double v) {
-#if defined(__FLT16_MAX__) && !defined(__STDC_NO_FLOAT16__)
+#if TS_HAS_FLOAT16
   _Float16 h = (_Float16)v;
   uint16_t bits;
   memcpy(&bits, &h, sizeof bits);
@@ -1018,6 +1066,14 @@ void *ts_closure_new(void *code, void *env);
 //
 // Slot zero holds the element operations for `data`; slot one returns its canonical
 // identity; slot two returns an owned unknown through the receiver adapter.
+// A property read or presence test through a prototype, as a witness slot
+// and as the C callbacks a function's prototype chain keeps: the receiver,
+// the key, and the count a slot call passes, which is one. One signature
+// for both callers because a WebAssembly `call_indirect` holds a callee to
+// the type it is called at, and the same entry is called both ways.
+typedef void *(*TsPropertyGet)(void *, TsString *, int64_t);
+typedef int64_t (*TsPropertyHas)(void *, TsString *, int64_t);
+
 // Member entries begin at three (mir::WitnessTable::HEADER_SLOTS).
 // The identity operation borrows the receiver and the returned pointer.
 typedef struct TsIface {

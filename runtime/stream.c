@@ -1725,14 +1725,14 @@ TsArray *ts_stream_tee(TsStream *s) {
   t->source = s;
   t->chunk_ops = s->chunk_ops;
   ts_stream_dup(s);
-  TsArray *out = ts_array_new(8, 2, &ts_elem_stream);
+  TsArray *out = ts_array_new(TS_PTR, 2, &ts_elem_stream);
   for (int i = 0; i < 2; i++) {
     t->side[i].tee = t;
     t->side[i].which = i;
     TsStream *b = tsi_stream_new_of(&t->side[i], &tee_source, 1, s->chunk_ops);
     tsi_stream_hold(b, &t->side[i], tee_side_release);
     t->branch[i] = b;
-    ts_store_ptr(out->data + (size_t)i * 8, b);
+    ts_store_ptr(out->data + (size_t)i * (size_t)TS_PTR, b);
   }
   return out;
 }

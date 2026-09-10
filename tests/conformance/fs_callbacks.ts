@@ -1,3 +1,4 @@
+// engine-lacks: wasi a symlink to an absolute path, which the sandbox refuses as a way out of it
 // bun-diverges: bun hands `symlink`'s callback `undefined` where node and
 // every other one of these hand it `null`, and a program comparing against
 // either can tell.

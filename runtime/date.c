@@ -162,6 +162,126 @@ static int64_t floor_mod(int64_t a, int64_t b) { return a - floor_div(a, b) * b;
 // difference between that and the UTC breakdown of the same instant is the
 // offset. `tm_gmtoff` says it directly on both platforms this targets, and the
 // subtraction is the fallback for a libc that does not have the field.
+#ifdef __wasi__
+// wasi-libc's `localtime_r` answers UTC whatever `TZ` says: it carries
+// musl's calendar and none of its zone file reader. So the zone is read
+// here, from the TZif file `TZ` names under the zone directory, when the
+// host has handed that directory in; a program run without either is in
+// UTC, which is what node under a host with no zone answers too.
+//
+// The reader is the version 2 block of the file, sixty-four bit transition
+// times, and it keeps the transitions and each one's offset. The footer's
+// POSIX rule for instants past the last transition is not read: a table
+// built this decade carries transitions to 2037, and past that the last
+// offset holds, which is a wrong answer for a summer date in 2040 and the
+// same wrong answer the version 1 readers gave.
+#include <stdio.h>
+#include <stdlib.h>
+
+static struct {
+  int loaded;
+  int64_t n;
+  int64_t *at;
+  int32_t *off;
+  int32_t first;
+} wasi_zone;
+
+static uint32_t be32(const unsigned char *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static int64_t be64(const unsigned char *p) {
+  return (int64_t)(((uint64_t)be32(p) << 32) | be32(p + 4));
+}
+
+static void wasi_zone_load(void) {
+  wasi_zone.loaded = 1;
+  const char *tz = getenv("TZ");
+  if (!tz || !*tz) return;
+  if (*tz == ':') tz++;
+  char path[512];
+  if (*tz == '/') snprintf(path, sizeof path, "%s", tz);
+  else snprintf(path, sizeof path, "/usr/share/zoneinfo/%s", tz);
+  FILE *f = fopen(path, "rb");
+  if (!f) return;
+  unsigned char *buf = NULL;
+  size_t len = 0, cap = 0;
+  for (;;) {
+    if (len == cap) {
+      cap = cap ? cap * 2 : 8192;
+      unsigned char *grown = realloc(buf, cap);
+      if (!grown) {
+        free(buf);
+        fclose(f);
+        return;
+      }
+      buf = grown;
+    }
+    size_t got = fread(buf + len, 1, cap - len, f);
+    if (got == 0) break;
+    len += got;
+  }
+  fclose(f);
+  // Two headers: the version 1 block is skipped by the counts in its own
+  // header, and the version 2 block after it is the one read.
+  const unsigned char *p = buf;
+  const unsigned char *end = buf + len;
+  for (int block = 0; block < 2; block++) {
+    if (end - p < 44 || memcmp(p, "TZif", 4) != 0) break;
+    int wide = block == 1;
+    int64_t isutc = be32(p + 20), isstd = be32(p + 24), leap = be32(p + 28);
+    int64_t times = be32(p + 32), types = be32(p + 36), chars = be32(p + 40);
+    const unsigned char *body = p + 44;
+    int64_t tsize = wide ? 8 : 4;
+    int64_t need = times * tsize + times + types * 6 + chars + leap * (tsize + 4) + isstd + isutc;
+    if (end - body < need) break;
+    if (!wide) {
+      p = body + need;
+      continue;
+    }
+    int64_t *at = malloc(sizeof(int64_t) * (size_t)(times ? times : 1));
+    int32_t *off = malloc(sizeof(int32_t) * (size_t)(times ? times : 1));
+    if (!at || !off) {
+      free(at);
+      free(off);
+      break;
+    }
+    const unsigned char *idx = body + times * 8;
+    const unsigned char *info = idx + times;
+    for (int64_t i = 0; i < times; i++) {
+      at[i] = be64(body + i * 8);
+      int64_t k = idx[i] < types ? idx[i] : 0;
+      off[i] = (int32_t)be32(info + k * 6);
+    }
+    // The offset before the first transition is the first standard-time
+    // type's, which is how the reference reader picks it.
+    wasi_zone.first = 0;
+    for (int64_t k = 0; k < types; k++) {
+      if (info[k * 6 + 4] == 0) {
+        wasi_zone.first = (int32_t)be32(info + k * 6);
+        break;
+      }
+    }
+    wasi_zone.n = times;
+    wasi_zone.at = at;
+    wasi_zone.off = off;
+    break;
+  }
+  free(buf);
+}
+
+static int64_t os_offset(int64_t epoch_s) {
+  if (!wasi_zone.loaded) wasi_zone_load();
+  if (wasi_zone.n == 0) return wasi_zone.loaded ? wasi_zone.first : 0;
+  int64_t lo = 0, hi = wasi_zone.n;
+  while (lo < hi) {
+    int64_t mid = lo + (hi - lo) / 2;
+    if (wasi_zone.at[mid] <= epoch_s) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo == 0 ? wasi_zone.first : wasi_zone.off[lo - 1];
+}
+#else
 static int64_t os_offset(int64_t epoch_s) {
   time_t t = (time_t)epoch_s;
   // Outside what the zone table covers there is nothing to look up, so the
@@ -172,6 +292,7 @@ static int64_t os_offset(int64_t epoch_s) {
   if (!localtime_r(&t, &local)) return 0;
   return local.tm_gmtoff;
 }
+#endif
 
 // A cache of intervals over which the offset is known not to change.
 //

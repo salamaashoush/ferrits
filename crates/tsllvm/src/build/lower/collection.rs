@@ -223,11 +223,15 @@ impl<'a> Builder<'a> {
     /// number key is the double in `kn`, and every other kind is the word in
     /// `ks`, which is the key as the program holds it.
     fn walk_key(&mut self, recv: &Operand, at: Operand, kty: &Ty) -> Operand {
-        if key_kind(kty) == 0 {
-            let slot = self.slot_temp(Ty::Num, Repr::F64, recv);
+        // An optional number's table is keyed by objects for the table's
+        // purposes, and its key is still the double in `kn`: see `map_key`.
+        let optional_number = matches!(kty, Ty::Opt(inner, _) if inner.is_num());
+        if key_kind(kty) == 0 || optional_number {
+            let read_as = if optional_number { kty.clone() } else { Ty::Num };
+            let slot = self.slot_temp(read_as.clone(), Repr::F64, recv);
             let call = self.rt_call("ts_map_walk_kn", vec![recv.clone(), at], Ty::Num, Repr::Int);
             self.emit(StmtKind::Assign(Place::Local(slot), call));
-            let k = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::F64);
+            let k = self.into_temp(RValue::Load(Place::Cell(slot)), read_as, Repr::F64);
             if kty.is_bool() {
                 return self.into_temp(
                     RValue::Binary(BinOp::Ne, k, Operand::Const(Const::F64(0f64.to_bits()))),
@@ -455,7 +459,7 @@ impl<'a> Builder<'a> {
         let out = self.temp(arr_ty.clone(), Repr::F64);
         let seed = self.rt_call(
             "ts_array_new",
-            vec![Operand::Const(Const::Int(8)), Operand::Const(Const::Int(0)), elem_ops_operand(&pair)],
+            vec![Operand::Const(Const::Int(self.a.target.ptr_bytes as i64)), Operand::Const(Const::Int(0)), elem_ops_operand(&pair)],
             arr_ty,
             Repr::F64,
         );
@@ -527,7 +531,7 @@ impl<'a> Builder<'a> {
         let seed = self.rt_call(
             "ts_array_new",
             vec![
-                Operand::Const(Const::Int(8)),
+                Operand::Const(Const::Int(self.a.target.ptr_bytes as i64)),
                 len.clone(),
                 elem_ops_operand(&pair),
             ],
@@ -1450,10 +1454,11 @@ impl<'a> Builder<'a> {
         if kty.is_bool() {
             return MapKey::F64(self.bool_to_number(o, Repr::F64));
         }
+        // An optional number is a double with two NaNs spoken for, and it
+        // goes in the number half of the pair as the double it is: the
+        // pointer half is not sixty-four bits on every target.
         if matches!(kty, Ty::Opt(inner, _) if inner.is_num()) {
-            let bits = self.into_temp(RValue::ToBits(o), Ty::Num, Repr::Int);
-            let pointer = self.into_temp(RValue::FromBits(bits, Ty::Undef), Ty::Undef, Repr::F64);
-            return MapKey::Any { kn: Operand::Const(Const::F64(0)), ks: pointer };
+            return MapKey::Any { kn: o, ks: Operand::Const(Const::Undef) };
         }
         if matches!(kty, Ty::Num | Ty::NumSet(_)) {
             return match self.operand_repr(&o) {

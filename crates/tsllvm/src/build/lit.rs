@@ -429,7 +429,7 @@ impl<'a> Builder<'a> {
         // With a spread the length is not known until it is run, so the array
         // is grown as it goes.
         let out = self.temp(ty.clone(), Repr::F64);
-        let (size, _) = elem.layout(elem_repr);
+        let (size, _) = elem.layout(elem_repr, self.a.target);
         let seed = self.rt_call(
             "ts_array_new",
             vec![
@@ -817,7 +817,7 @@ impl<'a> Builder<'a> {
         let made = self.rt_call(
             "ts_array_new",
             vec![
-                Operand::Const(Const::Int(8)),
+                Operand::Const(Const::Int(Ty::Str.layout(Repr::F64, self.a.target).0 as i64)),
                 len,
                 Operand::Const(Const::ElemOps(Ty::Str)),
             ],

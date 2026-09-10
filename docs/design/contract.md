@@ -249,6 +249,24 @@ the answer.
 node's does not, the specification leaving it open and matching node meaning
 no constant folding of float arithmetic.
 
+**Under `--target wasm32-wasip1`**, where the machine the program describes is
+the host's and a module has none of it ([wasm.md](wasm.md)):
+
+- `os.platform()` is `wasi`, `os.arch()` is `wasm32`, and the release,
+  hostname, home directory, load and memory figures are empty or zero.
+- `chmod` and its siblings are accepted and change nothing, there being no
+  mode to set; a `stat` answers a mode without permission bits.
+- `util.getSystemErrorMap` walks wasi-libc's errno numbering, not Linux's, so
+  the names are the same and the numbers are not.
+- A symlink to an absolute path is refused by the sandbox with `EPERM`, and
+  `statfs` with `ENOSYS`.
+- Local time is UTC unless `TZ` names a zone and the host has handed
+  `/usr/share/zoneinfo` in; the gate does both.
+- `process.getuid()` and its three siblings answer zero, and the setters
+  throw `ENOSYS`.
+- `Atomics.wait` with a timeout sleeps it out and answers `timed-out`, there
+  being no second thread to notify it.
+
 ## Invariants a contributor keeps
 
 Each of these produced a wrong answer, a leak or a double free rather than an

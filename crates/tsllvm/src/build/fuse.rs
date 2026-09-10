@@ -106,7 +106,7 @@ impl<'a> Builder<'a> {
         match &sink {
             Sink::Collect => {
                 let out_elem = crate::api::elem_of(&ty);
-                let (size, _) = out_elem.layout(self.elem_r(&out_elem));
+                let (size, _) = out_elem.layout(self.elem_r(&out_elem), self.a.target);
                 let rv = self.rt_call(
                     "ts_array_new",
                     vec![

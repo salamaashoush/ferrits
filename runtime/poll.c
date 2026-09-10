@@ -42,15 +42,153 @@ static int poll_sleep(double now, double deadline) {
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) \
     || defined(__NetBSD__)
 #define TS_POLL_KQUEUE 1
+#define TS_POLL_WASI 0
 #include <sys/event.h>
+#elif defined(__wasi__)
+#define TS_POLL_KQUEUE 0
+#define TS_POLL_WASI 1
+#include <poll.h>
 #else
 #define TS_POLL_KQUEUE 0
+#define TS_POLL_WASI 0
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #endif
 
 
-#if TS_POLL_KQUEUE
+#if TS_POLL_WASI
+
+// WASI preview 1 has one wait, `poll_oneoff`, over descriptors and clocks,
+// and wasi-libc spells it `poll`. There is no registration to keep on the
+// host's side, so the interest table lives here: one process is one thread
+// and one loop, which is what lets it be a file-scope array rather than a
+// field of the poller `poll.h` fixes the shape of. A wake is a flag for the
+// same reason. The only thing that could set one is this thread, between two
+// waits, so the next wait answering at once is the whole of it.
+
+#define TS_WASI_WATCHES 256
+
+static struct {
+  int fd;
+  int mask;
+  void *tag;
+} wasi_watch[TS_WASI_WATCHES];
+static int wasi_watches;
+static int wasi_woken;
+
+int tsi_poll_ensure(TsPoll *p) {
+  p->opened = 1;
+  p->fd = -1;
+  p->wake_fd = -1;
+  return 1;
+}
+
+void tsi_poll_close(TsPoll *p) {
+  p->opened = 0;
+  wasi_watches = 0;
+}
+
+static int wasi_find(int fd) {
+  for (int i = 0; i < wasi_watches; i++) {
+    if (wasi_watch[i].fd == fd) return i;
+  }
+  return -1;
+}
+
+int tsi_poll_set(TsPoll *p, int fd, int was, int mask, void *tag) {
+  if (was == mask) return 1;
+  if (!mask && !p->opened) return 1;
+  if (!tsi_poll_ensure(p)) return 0;
+  int at = wasi_find(fd);
+  if (!mask) {
+    if (at >= 0) {
+      wasi_watch[at] = wasi_watch[--wasi_watches];
+      if (p->watched > 0) p->watched--;
+    }
+    return 1;
+  }
+  if (at < 0) {
+    if (wasi_watches == TS_WASI_WATCHES) {
+      errno = ENOMEM;
+      return 0;
+    }
+    at = wasi_watches++;
+    wasi_watch[at].fd = fd;
+    p->watched++;
+  }
+  wasi_watch[at].mask = mask;
+  wasi_watch[at].tag = tag;
+  return 1;
+}
+
+int tsi_poll_add(TsPoll *p, int fd, int mask, void *tag) {
+  return tsi_poll_set(p, fd, 0, mask, tag);
+}
+
+int tsi_poll_del(TsPoll *p, int fd, int mask) {
+  return tsi_poll_set(p, fd, mask, 0, NULL);
+}
+
+int tsi_poll_wake(TsPoll *p) {
+  if (!p->opened) return 0;
+  wasi_woken = 1;
+  return 1;
+}
+
+int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max) {
+  if (max <= 0) return 0;
+  if (wasi_woken) {
+    wasi_woken = 0;
+    out[0].tag = NULL;
+    out[0].what = TS_EV_WAKE;
+    out[0].err = 0;
+    out[0].avail = -1;
+    return 1;
+  }
+  double now = poll_now_ms();
+  double deadline = timeout_ms < 0 ? -1 : now + timeout_ms;
+  if (!p->opened || wasi_watches == 0) {
+    return poll_sleep(now, deadline);
+  }
+  struct pollfd fds[TS_WASI_WATCHES];
+  for (int i = 0; i < wasi_watches; i++) {
+    fds[i].fd = wasi_watch[i].fd;
+    fds[i].events = (short)((wasi_watch[i].mask & TS_POLL_READ ? POLLIN : 0)
+                            | (wasi_watch[i].mask & TS_POLL_WRITE ? POLLOUT : 0));
+    fds[i].revents = 0;
+  }
+  for (;;) {
+    int ms = -1;
+    if (deadline >= 0) {
+      double left = deadline - poll_now_ms();
+      if (left < 0) left = 0;
+      double up = left + 0.999999;
+      ms = up >= 2147483647.0 ? 2147483647 : (int)up;
+    }
+    int n = poll(fds, (nfds_t)wasi_watches, ms);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return 0;
+    }
+    int got = 0;
+    for (int i = 0; i < wasi_watches && got < max; i++) {
+      if (!fds[i].revents) continue;
+      int what = 0;
+      if (fds[i].revents & POLLIN) what |= TS_EV_READ;
+      if (fds[i].revents & POLLOUT) what |= TS_EV_WRITE;
+      if (fds[i].revents & POLLHUP) what |= TS_EV_EOF;
+      if (fds[i].revents & (POLLERR | POLLNVAL)) what |= TS_EV_ERROR;
+      out[got].tag = wasi_watch[i].tag;
+      out[got].what = what;
+      out[got].err = 0;
+      out[got].avail = -1;
+      got++;
+    }
+    return got;
+  }
+}
+
+#elif TS_POLL_KQUEUE
 
 // The identifier EVFILT_USER is registered under. Nothing else uses that
 // filter, so it cannot collide with a descriptor.
