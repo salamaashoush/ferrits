@@ -1753,28 +1753,69 @@ fn reads_confined(
 /// an aggregate, returning it, throwing it, or copying it into a local that
 /// might do any of those.
 ///
+/// A parameter the body writes is not one of these either. A borrowed local
+/// emits no counting at all, so an owned value assigned into one, `p = p +
+/// "x"`, was held by nothing and released by nobody: 128 bytes a turn, which
+/// `tests/leaks/reassigned_parameter.ts` holds flat. Counted, the write
+/// releases what the parameter held and the exit releases what it wrote.
+///
 /// Every counted parameter was incremented on entry before this. On
 /// `09_method_calls`, ten million calls to a one-line method, that was 15 ms
 /// against 0.
 fn mark_borrowed_params(body: &mut Body) {
-    let params = body.params.clone();
-    if params.is_empty() {
+    if body.params.is_empty() {
         return;
     }
-    let retained = retained_locals(body, &HashSet::default());
-    for p in params {
-        if !retained.contains(&p) {
-            body.locals[p as usize].borrowed = true;
+    let written = written_locals(body);
+    let seeds: HashSet<LocalId> =
+        body.params.iter().copied().filter(|p| !written.contains(p)).collect();
+    let defs = copy_defs(body);
+    // A copy of a parameter the body only reads is the parameter's borrow
+    // under another name, exactly as a copy of a stable binding's read is.
+    let eligible = |l: LocalId| -> bool {
+        let d = &body.locals[l as usize];
+        !d.borrowed && !d.boxed && !d.cell && !d.on_stack
+    };
+    let group = close_borrow_group(body, &defs, seeds, eligible);
+    for l in group {
+        body.locals[l as usize].borrowed = true;
+    }
+}
+
+/// The locals a body assigns anywhere, by a statement or by a call answering
+/// into one.
+fn written_locals(body: &Body) -> HashSet<LocalId> {
+    let mut out: HashSet<LocalId> = HashSet::default();
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if let StmtKind::Assign(Place::Local(l), _) = &st.kind {
+                out.insert(*l);
+            }
+        }
+        if let Term::Call { dest: Some(Place::Local(l)), .. }
+        | Term::Await { dest: Some(Place::Local(l)), .. } = &blk.term
+        {
+            out.insert(*l);
         }
     }
+    out
 }
 
 /// The locals this body keeps a value of past the statement that read it.
 ///
 /// Storing into a container, building an aggregate, boxing, returning and
-/// throwing all outlive the read, and so does a copy into a local that might
-/// do any of those. Everything else is a borrow: a call holds its arguments
-/// for the length of the call and the caller holds them across it.
+/// throwing all outlive the read, and so does a copy into a local that does
+/// any of those. Everything else is a borrow: a call holds its arguments for
+/// the length of the call and the caller holds them across it.
+///
+/// A copy keeps its source only where the copy is itself kept, which is a
+/// fixed point over the copies. A copy into a counted local takes a reference
+/// of its own where it is made, so what the copy goes on to do is paid for
+/// there and says nothing about the source. Reading every copy as a keep put
+/// an increment and a release of two strings on every call of a function
+/// whose only keep was the message of the error it throws on its cold path,
+/// `whole` in `lib/global/temporal/duration.ts`, and that function is called
+/// once per field of every duration the library takes.
 ///
 /// `borrowing` is the set being considered for a borrow of its own, and a copy
 /// into one of those keeps nothing: it is the same borrow under another name,
@@ -1782,6 +1823,9 @@ fn mark_borrowed_params(body: &mut Body) {
 /// empty set, a parameter arriving borrowed already.
 fn retained_locals(body: &Body, borrowing: &HashSet<LocalId>) -> HashSet<LocalId> {
     let mut retained: HashSet<LocalId> = HashSet::default();
+    // Each copy `w = o` between locals, to be followed once the direct keeps
+    // are known.
+    let mut copies: Vec<(LocalId, LocalId)> = Vec::new();
     let note = |o: &Operand, retained: &mut HashSet<LocalId>| {
         if let Some(l) = o.local() {
             retained.insert(l);
@@ -1800,8 +1844,10 @@ fn retained_locals(body: &Body, borrowing: &HashSet<LocalId>) -> HashSet<LocalId
                     // The base of a field or an index is inspected, not kept.
                     // What is stored *into* one is.
                     match rv {
-                        // A local copy could go anywhere, so it counts.
-                        RValue::Use(o) => note(o, &mut retained),
+                        RValue::Use(o) => match (place, o.local()) {
+                            (Place::Local(w), Some(from)) => copies.push((*w, from)),
+                            _ => note(o, &mut retained),
+                        },
                         RValue::Load(Place::Local(l)) => {
                             retained.insert(*l);
                         }
@@ -1849,6 +1895,15 @@ fn retained_locals(body: &Body, borrowing: &HashSet<LocalId>) -> HashSet<LocalId
         }
         if let Term::Return(Some(o)) | Term::Throw { value: o, .. } = &b.term {
             note(o, &mut retained);
+        }
+    }
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (to, from) in &copies {
+            if retained.contains(to) && retained.insert(*from) {
+                grew = true;
+            }
         }
     }
     retained
@@ -3502,51 +3557,20 @@ fn mark_env_borrows(body: &mut Body) {
 }
 
 fn mark_global_borrows(body: &mut Body, slots: &Slots) {
-    let n = body.locals.len();
-    // Every definition of each local, as either the global it reads, a copy of
-    // another local, or something else.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Def<'a> {
-        Global(&'a str),
-        Copy(LocalId),
-        Undef,
-        Other,
-    }
-    let mut defs: Vec<Vec<Def>> = vec![Vec::new(); n];
-    for blk in &body.blocks {
-        for st in &blk.stmts {
-            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
-            defs[*l as usize].push(match rv {
-                RValue::Load(Place::Global(g)) => Def::Global(g.as_str()),
-                RValue::Use(Operand::Const(Const::Undef)) => Def::Undef,
-                RValue::Use(o) => match o.place() {
-                    Some(Place::Local(m)) => Def::Copy(*m),
-                    _ => Def::Other,
-                },
-                _ => Def::Other,
-            });
-        }
-        if let Term::Call { dest: Some(Place::Local(l)), .. }
-        | Term::Await { dest: Some(Place::Local(l)), .. } = &blk.term
-        {
-            defs[*l as usize].push(Def::Other);
-        }
-    }
-
+    let defs = copy_defs(body);
     let eligible = |l: LocalId| -> bool {
         let d = &body.locals[l as usize];
         !d.borrowed && !d.boxed && !d.cell && !d.on_stack && !body.params.contains(&l)
     };
-
-    let mut group: HashSet<LocalId> = HashSet::default();
-    for l in 0..n as LocalId {
+    let mut seeds: HashSet<LocalId> = HashSet::default();
+    for l in 0..body.locals.len() as LocalId {
         if !eligible(l) || defs[l as usize].is_empty() {
             continue;
         }
         let mut names: Option<&str> = None;
         let ok = defs[l as usize].iter().all(|d| match d {
-            Def::Undef => true,
-            Def::Global(g) => match names {
+            CopyDef::Undef => true,
+            CopyDef::Global(g) => match names {
                 Some(seen) => seen == *g,
                 None => {
                     names = Some(g);
@@ -3556,25 +3580,77 @@ fn mark_global_borrows(body: &mut Body, slots: &Slots) {
             _ => false,
         });
         if ok && names.is_some_and(|g| slots.stable_global(g)) {
-            group.insert(l);
+            seeds.insert(l);
         }
     }
-    if group.is_empty() {
-        return;
+    let group = close_borrow_group(body, &defs, seeds, eligible);
+    for l in group {
+        body.locals[l as usize].borrowed = true;
     }
+}
 
-    // A local whose every definition is a copy of one already in the group is
-    // the same borrow under another name.
+/// What each local is assigned from, for the passes that follow a borrow
+/// through the copies of it: the global it reads, another local it copies,
+/// the null a counted local starts as, or something else.
+#[derive(Clone, Copy, PartialEq)]
+enum CopyDef<'a> {
+    Global(&'a str),
+    Copy(LocalId),
+    Undef,
+    Other,
+}
+
+fn copy_defs(body: &Body) -> Vec<Vec<CopyDef<'_>>> {
+    let mut defs: Vec<Vec<CopyDef>> = vec![Vec::new(); body.locals.len()];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            defs[*l as usize].push(match rv {
+                RValue::Load(Place::Global(g)) => CopyDef::Global(g.as_str()),
+                RValue::Use(Operand::Const(Const::Undef)) => CopyDef::Undef,
+                RValue::Use(o) => match o.place() {
+                    Some(Place::Local(m)) => CopyDef::Copy(*m),
+                    _ => CopyDef::Other,
+                },
+                _ => CopyDef::Other,
+            });
+        }
+        if let Term::Call { dest: Some(Place::Local(l)), .. }
+        | Term::Await { dest: Some(Place::Local(l)), .. } = &blk.term
+        {
+            defs[*l as usize].push(CopyDef::Other);
+        }
+    }
+    defs
+}
+
+/// The borrow a set of seeds is, under every other name the body gives it:
+/// a local whose every definition is a copy of one already in the group, or
+/// the null a counted local starts as, is the same borrow. Then anything the
+/// body keeps rather than reads comes out, and takes with it whatever was in
+/// only because it was copied there, since a borrow that outlives the call
+/// is the one thing this cannot allow.
+fn close_borrow_group(
+    body: &Body,
+    defs: &[Vec<CopyDef<'_>>],
+    seeds: HashSet<LocalId>,
+    eligible: impl Fn(LocalId) -> bool,
+) -> HashSet<LocalId> {
+    let mut group = seeds;
+    if group.is_empty() {
+        return group;
+    }
+    let n = body.locals.len() as LocalId;
     let mut changed = true;
     while changed {
         changed = false;
-        for l in 0..n as LocalId {
+        for l in 0..n {
             if group.contains(&l) || !eligible(l) || defs[l as usize].is_empty() {
                 continue;
             }
             let joins = defs[l as usize].iter().all(|d| match d {
-                Def::Undef => true,
-                Def::Copy(m) => group.contains(m),
+                CopyDef::Undef => true,
+                CopyDef::Copy(m) => group.contains(m),
                 _ => false,
             });
             if joins {
@@ -3583,24 +3659,17 @@ fn mark_global_borrows(body: &mut Body, slots: &Slots) {
             }
         }
     }
-
-    // Anything kept comes out, and takes with it whatever was only in because
-    // it was copied there.
     loop {
         let kept = retained_locals(body, &group);
         let bad: Vec<LocalId> = group.iter().copied().filter(|l| kept.contains(l)).collect();
         if bad.is_empty() {
-            break;
+            return group;
         }
         for l in bad {
             group.remove(&l);
         }
         if group.is_empty() {
-            return;
+            return group;
         }
-    }
-
-    for l in group {
-        body.locals[l as usize].borrowed = true;
     }
 }

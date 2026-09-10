@@ -220,14 +220,28 @@ one sentence.
 its own release lands where the call returns, so the callee needs no reference
 unless it keeps the value somewhere that outlives the call. Keeping it means a
 container store, an aggregate element, a box, a `return`, a `throw`, or a copy
-into a local that might do any of those. `rc::mark_borrowed_params` asks
+into a local that does any of those. `rc::mark_borrowed_params` asks
 `retained_locals` that question, and every counted parameter not in the answer
 is borrowed. Before this every counted parameter was incremented on entry and
 released on the way out, and on `benchmarks/suite/09_method_calls.ts`, ten
-million calls to a one-line method, that was 15 ms against 0. The last clause
-is what makes the rule conservative: a copy into a local is how almost
-everything is written, and following the copy to see whether *it* is retained
-needs a fixed point over the call graph that is not built.
+million calls to a one-line method, that was 15 ms against 0.
+
+A copy keeps its source only where the copy is itself kept, which is a fixed
+point over the copies in the body. A copy into a counted local takes a
+reference of its own where it is made, so whatever the copy goes on to do is
+paid for there. Reading every copy as a keep counted two strings on every
+call of `whole` in `lib/global/temporal/duration.ts`, whose only keep is the
+message of the error it throws on its cold path, and the library calls it
+once per field of every duration it takes; the increments now sit on the
+throw arms alone. The copies of a parameter the body only reads are the same
+borrow under other names, joined by `close_borrow_group` exactly as a stable
+binding's copies are below.
+
+A parameter the body writes is not borrowed at all. A borrowed local emits no
+counting, so an owned value assigned into one, `p = p + "x"`, was held by
+nothing and released by nobody: 128 bytes a turn, which
+`tests/leaks/reassigned_parameter.ts` holds flat. Counted, the write releases
+what the parameter held and the exit releases what it wrote.
 
 **A frame object is not counted at all.** A local every one of whose values the
 escape analysis kept in the frame is marked `on_stack`; the mark is
