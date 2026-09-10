@@ -33,7 +33,7 @@ pub fn segments<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         args
     } else {
         vec![b.into_temp(
-            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: args },
+            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: args, on_stack: false },
             Ty::Array(Box::new(Ty::Str)),
             Repr::F64,
         )]

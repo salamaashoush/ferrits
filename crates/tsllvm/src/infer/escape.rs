@@ -41,6 +41,12 @@ struct Escapes {
     /// out of. Where there are no fields to release the question does not
     /// arise, and a geometry answer that may be absent is exactly that shape.
     fresh_opt: bool,
+    /// The body's `...rest` array outlives the call or changes size: it is
+    /// kept the way any argument is, written through a member, which is what
+    /// grows it, or read through `arguments`. A body with no rest parameter
+    /// answers `true` too, there being no array to place. What is false here
+    /// is what lets a caller pack the array in its own frame.
+    rest_escapes: bool,
 }
 
 impl Escapes {
@@ -53,6 +59,7 @@ impl Escapes {
             fresh: None,
             delegates: Vec::new(),
             fresh_opt: false,
+            rest_escapes: true,
         }
     }
 
@@ -73,6 +80,11 @@ struct Scan<'s> {
     cands: &'s HashMap<SymbolId, Site>,
     sums: &'s Summaries,
     escaped: HashSet<SymbolId>,
+    /// The candidates that are arrays, which is the rest parameter under the
+    /// summary pass. A write through a member of one is an escape: `push`
+    /// and a store past the end grow the payload, and a payload in a frame
+    /// cannot grow.
+    arrays: HashSet<SymbolId>,
     /// `this` reached somewhere that outlives the frame. Only the summary pass
     /// asks, the receiver being one of the references in question there.
     this: bool,
@@ -226,6 +238,8 @@ enum Site {
     /// The call that built one and handed it back, the body that did, and
     /// whether that body may answer with nothing.
     Call(NodeId, String, String, bool),
+    /// The call whose rest array the callee neither keeps nor resizes.
+    Rest(NodeId),
 }
 
 impl<'a> Infer<'a> {
@@ -319,6 +333,7 @@ impl<'a> Infer<'a> {
             cands: &cands,
             sums,
             escaped: HashSet::default(),
+            arrays: HashSet::default(),
             this: false,
             unnamed: Some(Vec::new()),
         };
@@ -337,6 +352,7 @@ impl<'a> Infer<'a> {
             cands: &cands,
             sums,
             escaped: HashSet::default(),
+            arrays: HashSet::default(),
             this: false,
             unnamed: Some(Vec::new()),
         };
@@ -370,6 +386,9 @@ impl<'a> Infer<'a> {
                     .stack_call
                     .insert(node, StackCall { func: func.clone(), class, optional });
                 self.need_out_body(func, sums);
+            }
+            Site::Rest(node) => {
+                self.a.stack_rest.insert(node);
             }
         }
     }
@@ -453,6 +472,10 @@ impl<'a> Infer<'a> {
                     cur.fresh = fresh.class;
                     cur.delegates = fresh.delegates;
                     cur.fresh_opt = fresh.optional;
+                }
+                if e.rest_escapes && !cur.rest_escapes {
+                    cur.rest_escapes = true;
+                    changed = true;
                 }
             }
             if !changed {
@@ -637,10 +660,23 @@ impl<'a> Infer<'a> {
             }
             slots.push(sym);
         }
+        // The rest array is a candidate of its own: what the caller wants to
+        // know is whether the body keeps or resizes the array, which is the
+        // same walk with member writes counted as escapes.
+        let rest_sym = f.params.rest.as_ref().and_then(|r| match &r.rest.argument {
+            BindingPattern::BindingIdentifier(id) => self.binding_sym(id),
+            _ => None,
+        });
+        let mut arrays: HashSet<SymbolId> = HashSet::default();
+        if let Some(s) = rest_sym {
+            cands.insert(s, Site::New(NodeId::DUMMY));
+            arrays.insert(s);
+        }
         let mut sc = Scan {
             cands: &cands,
             sums,
             escaped: HashSet::default(),
+            arrays,
             this: false,
             unnamed: None,
         };
@@ -650,6 +686,12 @@ impl<'a> Infer<'a> {
         // A rest parameter is an array built out of what it was handed, so
         // everything from there on is kept whatever the body then does.
         let rest = f.params.rest.is_some();
+        // `arguments` reads the rest array back through a route this walk
+        // does not model.
+        let rest_escapes = match rest_sym {
+            Some(s) => sc.escaped.contains(&s) || uses_arguments(body),
+            None => true,
+        };
         Escapes {
             keeps_this: sc.this,
             keeps: slots
@@ -662,6 +704,7 @@ impl<'a> Infer<'a> {
             fresh: None,
             delegates: Vec::new(),
             fresh_opt: false,
+            rest_escapes,
         }
     }
 
@@ -832,8 +875,11 @@ impl<'a> Infer<'a> {
                 }
                 self.scan_escapes(&f.body, sc);
             }
+            // A walk over an array is an index loop that keeps nothing;
+            // anything else is an iterator handed the value.
             Statement::ForOfStatement(f) => {
-                self.esc_expr(&f.right, sc, true);
+                let array = matches!(self.ty_at(f.right.node_id()).inner(), Ty::Array(_));
+                self.esc_expr(&f.right, sc, !array);
                 self.esc_left(&f.left, sc);
                 self.scan_escapes(&f.body, sc);
             }
@@ -879,9 +925,11 @@ impl<'a> Infer<'a> {
             Expression::AssignmentExpression(a) => {
                 match &a.left {
                     AssignmentTarget::StaticMemberExpression(m) => {
+                        self.esc_array_write(&m.object, sc);
                         self.esc_static_member(m, sc, true)
                     }
                     AssignmentTarget::ComputedMemberExpression(m) => {
+                        self.esc_array_write(&m.object, sc);
                         self.esc_computed_member(m, sc)
                     }
                     AssignmentTarget::AssignmentTargetIdentifier(_) => {}
@@ -919,7 +967,11 @@ impl<'a> Infer<'a> {
             // `typeof p`, `!p` and `void p` each read the reference and answer
             // with something that is not it.
             Expression::UnaryExpression(u) => self.esc_expr(&u.argument, sc, false),
-            Expression::UpdateExpression(_) => {}
+            Expression::UpdateExpression(u) => match &u.argument {
+                SimpleAssignmentTarget::StaticMemberExpression(m) => self.esc_array_write(&m.object, sc),
+                SimpleAssignmentTarget::ComputedMemberExpression(m) => self.esc_array_write(&m.object, sc),
+                _ => {}
+            },
             Expression::SequenceExpression(s) => {
                 let last = s.expressions.len().saturating_sub(1);
                 for (i, x) in s.expressions.iter().enumerate() {
@@ -985,6 +1037,21 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// A write through a member of an array candidate: an index past the end
+    /// or `length` grows or shrinks the payload, which a payload in a frame
+    /// cannot do, so the array has left.
+    fn esc_array_write(&self, object: &'a Expression<'a>, sc: &mut Scan) {
+        if sc.arrays.is_empty() {
+            return;
+        }
+        if let Expression::Identifier(id) = object.without_parentheses()
+            && let Some(s) = self.sym_of(id)
+            && sc.arrays.contains(&s)
+        {
+            sc.escaped.insert(s);
+        }
+    }
+
     /// `p.x` consumes `p` safely: the value that flows on is the field, not the
     /// object. A getter is not that, being a call that is handed the receiver,
     /// and the field a setter stands for does not exist.
@@ -1018,6 +1085,15 @@ impl<'a> Infer<'a> {
     /// one is answered the way a call to nothing in particular is.
     fn esc_call_parts(&self, c: &'a CallExpression<'a>, sc: &mut Scan) {
         let sum = self.call_summary(c, sc.sums);
+        // The rest array this call packs is the callee's to read and nothing
+        // more, so it can be the caller's frame. A spread makes the count a
+        // runtime value, which is not an array a frame can hold.
+        if !sum.rest_escapes
+            && c.arguments.iter().all(|a| a.as_expression().is_some())
+            && let Some(u) = &mut sc.unnamed
+        {
+            u.push(Site::Rest(c.node_id()));
+        }
         match &c.callee {
             Expression::StaticMemberExpression(m) => {
                 self.esc_expr(&m.object, sc, sum.keeps_this)
@@ -1168,6 +1244,22 @@ impl<'a> Infer<'a> {
         }
         sums.get(&sig.ll_name).is_none_or(|e| e.keeps_this)
     }
+}
+
+/// Whether a body reads `arguments`, anywhere in it: an arrow inside reads the
+/// enclosing function's, so nesting is not a boundary here.
+fn uses_arguments(body: &FunctionBody<'_>) -> bool {
+    struct Finder(bool);
+    impl<'a> Visit<'a> for Finder {
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            if it.name == "arguments" {
+                self.0 = true;
+            }
+        }
+    }
+    let mut f = Finder(false);
+    f.visit_function_body(body);
+    f.0
 }
 
 /// Whether a body is re-entered after suspending, in which case its locals are

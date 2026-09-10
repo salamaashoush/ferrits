@@ -23,7 +23,7 @@ pub fn window_size<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)>
         items.push(b.materialise(rv, t, r));
     }
     Ok((
-        RValue::Array { elem: Ty::Num, elem_repr, items },
+        RValue::Array { elem: Ty::Num, elem_repr, items, on_stack: false },
         Ty::Array(Box::new(Ty::Num)),
         Repr::F64,
     ))

@@ -66,7 +66,7 @@ pub fn prepare<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let items: Vec<Operand> =
         names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
     let list = b.into_temp(
-        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
         Ty::Array(Box::new(Ty::Str)),
         Repr::F64,
     );
@@ -597,7 +597,7 @@ pub fn all<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let bigints = bigint_flag(b, &stmt);
     let ty = cx.ty.clone();
     let rows = b.into_temp(
-        RValue::Array { elem: row.clone(), elem_repr: Repr::F64, items: Vec::new() },
+        RValue::Array { elem: row.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
         ty.clone(),
         Repr::F64,
     );

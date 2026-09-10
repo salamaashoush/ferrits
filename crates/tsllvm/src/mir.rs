@@ -1143,8 +1143,12 @@ pub enum RValue {
     /// edge: a constructor runs the program's own code and can throw, and a
     /// `new` inside a `try` has to be caught by it.
     New { class: String, args: Vec<Operand>, on_stack: bool, ctor: bool },
-    /// An array literal or a `new Array`-shaped construction.
-    Array { elem: Ty, elem_repr: Repr, items: Vec<Operand> },
+    /// An array literal or a `new Array`-shaped construction. `on_stack` is
+    /// the rest array packed for a call whose callee keeps it in no way and
+    /// never resizes it, which escape analysis proved: the header and the
+    /// payload are then the caller's frame, and its count reads as
+    /// persistent so nothing counts or frees it.
+    Array { elem: Ty, elem_repr: Repr, items: Vec<Operand>, on_stack: bool },
     Object {
         shape: u32,
         fields: Vec<Operand>,
@@ -1760,7 +1764,9 @@ impl std::fmt::Display for RValue {
                 let where_ = if *on_stack { "stack " } else { "" };
                 write!(f, "{where_}new {class}({})", join(args))
             }
-            RValue::Array { items, .. } => write!(f, "[{}]", join(items)),
+            RValue::Array { items, on_stack, .. } => {
+                write!(f, "{}[{}]", if *on_stack { "frame " } else { "" }, join(items))
+            }
             RValue::Object { shape, fields, present, .. } => {
                 write!(f, "shape#{shape} {{{}}} present {present:#x}", join(fields))
             }

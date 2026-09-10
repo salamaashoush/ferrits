@@ -161,7 +161,7 @@ impl<'a> Builder<'a> {
             };
             let rest_repr = self.elem_r(rest_elem);
             let rest = self.into_temp(
-                RValue::Array { elem: (**rest_elem).clone(), elem_repr: rest_repr, items: Vec::new() },
+                RValue::Array { elem: (**rest_elem).clone(), elem_repr: rest_repr, items: Vec::new(), on_stack: false },
                 sig.params[fixed].clone(), Repr::F64,
             );
             self.walk_array_value_from(held, &elem, self.elem_r(&elem), fixed, |b, value, got, repr| {
@@ -219,7 +219,7 @@ impl<'a> Builder<'a> {
             items.push(self.materialise(rv, t, r));
         }
         let made = self.into_temp(
-            RValue::Array { elem: (*elem).clone(), elem_repr: Repr::F64, items },
+            RValue::Array { elem: (*elem).clone(), elem_repr: Repr::F64, items, on_stack: false },
             Ty::Array(elem),
             Repr::F64,
         );

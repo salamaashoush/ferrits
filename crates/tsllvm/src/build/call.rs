@@ -29,15 +29,19 @@ struct ArgumentPack<'s> {
     dynamic: Option<(LocalId, Vec<LocalId>)>,
     // Inclusive bounds on reachable positions; MAX represents an unbounded array.
     positions: (usize, usize),
+    /// Escape analysis proved the callee neither keeps nor resizes the rest
+    /// array, so it may be the frame's rather than the heap's.
+    frame: bool,
 }
 
 impl<'s> ArgumentPack<'s> {
-    fn new(params: &'s [Ty], reprs: &'s [Repr], rest: bool) -> Self {
+    fn new(params: &'s [Ty], reprs: &'s [Repr], rest: bool, frame: bool) -> Self {
         Self {
             params, reprs, rest: rest.then(|| params.last()).flatten().map(Ty::inner),
             fixed: params.len() - usize::from(rest), index: 0,
             count: Operand::Const(Const::Int(0)),
             out: Vec::new(), items: Vec::new(), array: None, dynamic: None, positions: (0, 0),
+            frame,
         }
     }
 
@@ -134,7 +138,7 @@ impl<'s> ArgumentPack<'s> {
         let array = b.into_temp(
             RValue::Array {
                 elem: elem.clone(), elem_repr: b.elem_r(elem),
-                items: std::mem::take(&mut self.items),
+                items: std::mem::take(&mut self.items), on_stack: false
             },
             Ty::Array(Box::new(elem.clone())), Repr::F64,
         );
@@ -207,7 +211,23 @@ impl<'s> ArgumentPack<'s> {
                 b.into_temp(RValue::Tuple { shape, items: self.items, length }, rest.clone(), Repr::F64)
             }
             Ty::Array(elem) => {
-                let array = self.array(b, elem);
+                // The array is the frame's only where it is built here from
+                // the written arguments, whole: a spread has already made it
+                // on the heap and pushed into it. Its elements have to be
+                // uncounted, since nothing releases what a frame array holds.
+                let array = if self.frame && self.array.is_none() && self.dynamic.is_none()
+                    && !crate::rc::runtime_counts(elem)
+                {
+                    b.into_temp(
+                        RValue::Array {
+                            elem: (**elem).clone(), elem_repr: b.elem_r(elem),
+                            items: std::mem::take(&mut self.items), on_stack: true,
+                        },
+                        Ty::Array(elem.clone()), Repr::F64,
+                    )
+                } else {
+                    self.array(b, elem)
+                };
                 let length = b.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
                 if self.dynamic.is_none() {
                     self.count = b.into_temp(RValue::Binary(BinOp::Add, length,
@@ -427,7 +447,8 @@ impl<'a> Builder<'a> {
     /// packed into the rest array, which is the same array JavaScript builds
     /// for a rest parameter.
     fn args_for(&mut self, c: &'a CallExpression<'a>, sig: &FnSig) -> R<Vec<Operand>> {
-        let packed = self.lower_arguments(&c.arguments, c.span, &sig.params, &sig.param_repr, sig.rest)?;
+        let frame = self.a.stack_rest.contains(&c.node_id());
+        let packed = self.lower_arguments(&c.arguments, c.span, &sig.params, &sig.param_repr, sig.rest, frame)?;
         Ok(self.named_arguments(packed, sig))
     }
 
@@ -447,8 +468,9 @@ impl<'a> Builder<'a> {
         params: &[Ty],
         reprs: &[Repr],
         rest: bool,
+        frame: bool,
     ) -> R<PackedArguments> {
-        let mut pack = ArgumentPack::new(params, reprs, rest);
+        let mut pack = ArgumentPack::new(params, reprs, rest, frame);
         for (i, arg) in arguments.iter().enumerate() {
             let later = self.rest_impure(arguments[i + 1..].iter().map(|a| a.as_expression()));
             if let Argument::SpreadElement(sp) = arg {
@@ -1010,7 +1032,7 @@ impl<'a> Builder<'a> {
                             items.push(self.snapshot(o, &t, r, later));
                         }
                         return Ok((
-                            RValue::Array { elem, elem_repr, items },
+                            RValue::Array { elem, elem_repr, items, on_stack: false },
                             ty,
                             Repr::F64,
                         ));
@@ -1835,7 +1857,7 @@ impl<'a> Builder<'a> {
         }
         let arr_ty = Ty::Array(Box::new(Ty::Str));
         let strings = self.into_temp(
-            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
             arr_ty,
             Repr::F64,
         );
@@ -1867,7 +1889,7 @@ impl<'a> Builder<'a> {
             let elem_repr = self.elem_r(&elem);
             let arr_ty = Ty::Array(Box::new(elem.clone()));
             let rest = self.into_temp(
-                RValue::Array { elem, elem_repr, items: packed },
+                RValue::Array { elem, elem_repr, items: packed, on_stack: false },
                 arr_ty,
                 Repr::F64,
             );
@@ -1888,7 +1910,7 @@ impl<'a> Builder<'a> {
         f: &crate::ty::FnTy,
     ) -> R<(Vec<Operand>, Operand)> {
         let reprs = vec![Repr::F64; f.params.len()];
-        let packed = self.lower_arguments(&c.arguments, c.span, &f.params, &reprs, f.rest)?;
+        let packed = self.lower_arguments(&c.arguments, c.span, &f.params, &reprs, f.rest, false)?;
         let mut args = packed.values;
         self.pad_closure_args(&mut args, &f.params);
         // An entry taking a receiver takes it first. A call that has none,
@@ -1988,13 +2010,13 @@ impl<'a> Builder<'a> {
         let (rrv, rty, rr) = self.expr(first)?;
         let recv = self.materialise(rrv, rty, rr);
         let packed = if how == "call" {
-            self.lower_arguments(&c.arguments[1..], c.span, &sig.params, &sig.param_repr, sig.rest)?
+            self.lower_arguments(&c.arguments[1..], c.span, &sig.params, &sig.param_repr, sig.rest, false)?
         } else {
             let Some(list) = c.arguments.get(1).and_then(|a| a.as_expression()) else { return Ok(None) };
             let (rv, ty, repr) = self.expr(list)?;
             let tuple = self.materialise(rv, ty.clone(), repr);
             let Ty::Tuple(items) = ty.inner() else { return Ok(None) };
-            let mut pack = ArgumentPack::new(&sig.params, &sig.param_repr, sig.rest);
+            let mut pack = ArgumentPack::new(&sig.params, &sig.param_repr, sig.rest, false);
             pack.spread_tuple(self, tuple, items, c.span)?;
             pack.finish(self, c.span)?
         };
@@ -2319,7 +2341,7 @@ impl<'a> Builder<'a> {
                 crate::api::Arg::RestFrom(i) => {
                     let items: Vec<Operand> = supplied.iter().skip(*i).cloned().collect();
                     self.into_temp(
-                        RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items },
+                        RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items, on_stack: false },
                         Ty::Array(Box::new(Ty::Num)),
                         Repr::F64,
                     )
@@ -2481,7 +2503,7 @@ impl<'a> Builder<'a> {
                     RValue::Array {
                         elem: Ty::Str,
                         elem_repr: Repr::F64,
-                        items: args,
+                        items: args, on_stack: false
                     },
                     Ty::Array(Box::new(Ty::Str)),
                     Repr::F64,

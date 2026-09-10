@@ -238,7 +238,7 @@ pub fn template<'a>(
     execute(b, &stmt, t.span)?;
 
     let rows = b.into_temp(
-        RValue::Array { elem: (*row).clone(), elem_repr: Repr::F64, items: Vec::new() },
+        RValue::Array { elem: (*row).clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
         rows_ty.clone(),
         Repr::F64,
     );
@@ -1106,12 +1106,12 @@ fn pin_columns<'a>(b: &mut Builder<'a>, stmt: &Operand, row: &Ty) -> R<()> {
         kinds.push(Operand::Const(Const::F64((tag as f64).to_bits())));
     }
     let names = b.into_temp(
-        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: names },
+        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: names, on_stack: false },
         Ty::Array(Box::new(Ty::Str)),
         Repr::F64,
     );
     let kinds = b.into_temp(
-        RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items: kinds },
+        RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items: kinds, on_stack: false },
         Ty::Array(Box::new(Ty::Num)),
         Repr::F64,
     );
@@ -1475,7 +1475,7 @@ pub fn values<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         return err(b.file, cx.span, "this tuple type has no layout");
     };
     let rows = b.into_temp(
-        RValue::Array { elem: (*elem).clone(), elem_repr: Repr::F64, items: Vec::new() },
+        RValue::Array { elem: (*elem).clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
         ty.clone(),
         Repr::F64,
     );
@@ -1516,7 +1516,7 @@ pub fn all<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (stmt, row) = stmt_of(b, &cx)?;
     let ty = cx.ty.clone();
     let rows = b.into_temp(
-        RValue::Array { elem: row.clone(), elem_repr: Repr::F64, items: Vec::new() },
+        RValue::Array { elem: row.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
         ty.clone(),
         Repr::F64,
     );

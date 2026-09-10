@@ -645,7 +645,7 @@ impl<'a> Builder<'a> {
         if let Some(rest) = &pattern.rest {
             let ty = Ty::Array(Box::new(elem.clone()));
             let repr = self.elem_r(elem);
-            let out = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: vec![] }, ty.clone(), Repr::F64);
+            let out = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: vec![], on_stack: false }, ty.clone(), Repr::F64);
             let head = self.fresh();
             let yielded = self.fresh();
             let end = self.fresh();
@@ -1196,7 +1196,7 @@ impl<'a> Builder<'a> {
                 self.exact_impl(cname, &member).unwrap_or_else(|| sig.ll_name.clone()),
             ),
         };
-        let packed = self.lower_arguments(&[], self.span, &sig.params, &sig.param_repr, sig.rest)?;
+        let packed = self.lower_arguments(&[], self.span, &sig.params, &sig.param_repr, sig.rest, false)?;
         let mut args = self.named_arguments(packed, &sig);
         args.insert(0, subject.clone());
         let rv = self.call_with(func, args, out.clone(), Repr::F64);
@@ -1837,7 +1837,7 @@ impl<'a> Builder<'a> {
             .collect();
         let arr_ty = Ty::Array(Box::new(Ty::Str));
         let keys = self.into_temp(
-            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
             arr_ty,
             Repr::F64,
         );

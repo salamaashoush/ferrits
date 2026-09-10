@@ -312,7 +312,7 @@ pub fn static_from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)>
         let n = cx.call.arguments.len();
         let items = b.args_as(cx.call, &vec![Ty::Num; n], &vec![Repr::F64; n])?;
         b.into_temp(
-            RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items },
+            RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items, on_stack: false },
             Ty::Array(Box::new(Ty::Num)),
             Repr::F64,
         )

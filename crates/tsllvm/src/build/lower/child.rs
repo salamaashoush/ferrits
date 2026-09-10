@@ -132,7 +132,7 @@ pub fn exec_file_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Rep
             b.materialise(rv, t, r)
         }
         None => {
-            let rv = RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: Vec::new() };
+            let rv = RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: Vec::new(), on_stack: false };
             b.into_temp(rv, want, Repr::F64)
         }
     };

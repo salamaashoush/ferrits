@@ -19,7 +19,7 @@ impl<'a> Builder<'a> {
         &mut self, parameters: &[LocalId], rest: bool, argc: LocalId,
     ) -> R<()> {
         let made = self.into_temp(
-            RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: Vec::new() },
+            RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
             Ty::Array(Box::new(Ty::Unknown)), Repr::F64,
         );
         let arr = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
@@ -1298,7 +1298,7 @@ impl<'a> Builder<'a> {
         let Ty::Array(elem) = want else { unreachable!("a checked rest is a tuple or array") };
         let elem_repr = self.elem_r(elem);
         let array = self.into_temp(RValue::Array {
-            elem: (**elem).clone(), elem_repr, items: Vec::new(),
+            elem: (**elem).clone(), elem_repr, items: Vec::new(), on_stack: false
         }, want.clone(), Repr::F64);
         // Fixed slots and a tuple rest have statically known positions. A
         // count test avoids adding omitted optional arguments to the array.

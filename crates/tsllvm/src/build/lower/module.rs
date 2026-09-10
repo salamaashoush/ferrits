@@ -59,7 +59,7 @@ fn list_of<'a>(b: &mut Builder<'a>, names: &[String]) -> Operand {
     let items: Vec<Operand> =
         names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
     b.into_temp(
-        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
         Ty::Array(Box::new(Ty::Str)),
         Repr::F64,
     )

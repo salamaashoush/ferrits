@@ -1323,7 +1323,7 @@ pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             None => Operand::Const(Const::Str(b.intern(","))),
         };
         let texts = b.into_temp(RValue::Array {
-            elem: Ty::Str, elem_repr: Repr::F64, items: Vec::new(),
+            elem: Ty::Str, elem_repr: Repr::F64, items: Vec::new(), on_stack: false
         }, Ty::Array(Box::new(Ty::Str)), Repr::F64);
         b.walk_tuple(&recv, items, |b, _, ty, load| {
             let value = b.materialise(load, ty.clone(), Repr::F64);

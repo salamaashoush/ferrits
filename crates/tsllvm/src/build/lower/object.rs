@@ -293,7 +293,7 @@ impl<'a> Builder<'a> {
                 let owner = FieldOwner::Shape(idx);
                 if self.presence_of(&owner).is_some() {
                     let arr = self.into_temp(
-                        RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items: vec![] },
+                        RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items: vec![], on_stack: false },
                         ty.clone(),
                         Repr::F64,
                     );
@@ -330,7 +330,7 @@ impl<'a> Builder<'a> {
                         self.convert(load, f.ty.clone(), f.repr, &elem, Repr::F64);
                     items.push(self.materialise(conv, elem.clone(), Repr::F64));
                 }
-                Ok((RValue::Array { elem, elem_repr: Repr::F64, items }, ty, Repr::F64))
+                Ok((RValue::Array { elem, elem_repr: Repr::F64, items, on_stack: false }, ty, Repr::F64))
             }
             "entries" => {
                 let Ty::Tuple(parts) = elem.inner().clone() else {
@@ -345,7 +345,7 @@ impl<'a> Builder<'a> {
                 let owner = FieldOwner::Shape(idx);
                 if self.presence_of(&owner).is_some() {
                     let arr = self.into_temp(
-                        RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items: vec![] },
+                        RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items: vec![], on_stack: false },
                         ty.clone(),
                         Repr::F64,
                     );
@@ -394,7 +394,7 @@ impl<'a> Builder<'a> {
                     );
                     items.push(pair);
                 }
-                Ok((RValue::Array { elem, elem_repr: Repr::F64, items }, ty, Repr::F64))
+                Ok((RValue::Array { elem, elem_repr: Repr::F64, items, on_stack: false }, ty, Repr::F64))
             }
             other => err(self.file, 
                 c.span,
@@ -596,7 +596,7 @@ impl<'a> Builder<'a> {
                 return err(self.file, span, "this object is not supported yet in the MIR builder");
             };
             let arr = self.into_temp(
-                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: vec![] },
+                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: vec![], on_stack: false },
                 ty,
                 Repr::F64,
             );
@@ -619,7 +619,7 @@ impl<'a> Builder<'a> {
             let s = self.intern(&shape.fields[i].name);
             items.push(Operand::Const(Const::Str(s)));
         }
-        Ok(RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items })
+        Ok(RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false })
     }
 
     /// `Object.assign(target, ...sources)`, in whichever of its two forms the

@@ -421,7 +421,7 @@ impl<'a> Builder<'a> {
             let impure = self.rest_impure(n.arguments.iter().map(|a| a.as_expression()));
             let ctor = self.snapshot(ctor, &ty, repr, impure);
             let reprs = vec![Repr::F64; sig.params.len()];
-            let packed = self.lower_arguments(&n.arguments, n.span, &sig.params, &reprs, sig.rest)?;
+            let packed = self.lower_arguments(&n.arguments, n.span, &sig.params, &reprs, sig.rest, false)?;
             let mut args = packed.values;
             self.pad_closure_args(&mut args, &sig.params);
             let count = packed.count;
@@ -1688,7 +1688,7 @@ impl<'a> Builder<'a> {
         n: &'a NewExpression<'a>,
     ) -> R<Vec<Operand>> {
         let params = info.ctor.clone().unwrap_or_default();
-        let packed = self.lower_arguments(&n.arguments, n.span, &params, &info.ctor_repr, false)?;
+        let packed = self.lower_arguments(&n.arguments, n.span, &params, &info.ctor_repr, false, false)?;
         let mut args = packed.values;
         // A caller that left optional arguments off still has to pass slots for
         // them, plus the count, so the constructor can apply its defaults.

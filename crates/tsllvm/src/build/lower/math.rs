@@ -86,7 +86,7 @@ impl<'a> Builder<'a> {
                             RValue::Array {
                                 elem: Ty::Num,
                                 elem_repr: Repr::F64,
-                                items: args,
+                                items: args, on_stack: false
                             },
                             Ty::Array(Box::new(Ty::Num)),
                             Repr::F64,

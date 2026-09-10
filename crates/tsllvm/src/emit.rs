@@ -65,6 +65,9 @@ const TRUE_VALUE: &str =
 const TS_OBJ_PLAIN: u32 = 0x4F;
 const TS_OBJ_IFACE: u32 = 0x9B;
 const TS_OBJ_DESC: u32 = 0x9A;
+/// The kind an array header carries, `TS_OBJ_ARRAY` in `runtime/rt.h`, for
+/// the one array the emitter lays out itself: a rest array kept in the frame.
+const TS_OBJ_ARRAY: u32 = 0x41;
 /// The bytes a compiler-laid-out value's count sits behind its pointer, which
 /// is the runtime's `TS_HDR`.
 const TS_HDR: i64 = 8;
@@ -5510,8 +5513,8 @@ impl<'a> Emitter<'a> {
             RValue::ConcatN(xs) => self.concat_n(b, xs, "ts_str_concat_n"),
             RValue::AppendN(xs) => self.concat_n(b, xs, "ts_str_append_n"),
             RValue::Call { func, args } => self.call(b, func, args, want),
-            RValue::Array { elem, elem_repr, items } => {
-                self.array(b, elem, *elem_repr, items)
+            RValue::Array { elem, elem_repr, items, on_stack } => {
+                self.array(b, elem, *elem_repr, items, *on_stack)
             }
             RValue::New { class, args, on_stack, ctor } => {
                 self.new_object(b, class, args, *on_stack, *ctor)
@@ -6353,31 +6356,56 @@ impl<'a> Emitter<'a> {
         elem: &Ty,
         elem_repr: Repr,
         items: &[Operand],
+        on_stack: bool,
     ) -> (String, String) {
         let ll = elem.ll_repr(elem_repr);
         let (size, _) = elem.layout(elem_repr);
-        self.rt_used("ts_array_new");
-        let arr = self.t();
         let eops = self.any_ops_symbol(elem);
-        self.line(format!(
-            "{arr} = call ptr @ts_array_new(i64 {size}, i64 {}, ptr {eops})",
-            items.len()
-        ));
-        if !items.is_empty() {
-            let dp = self.t();
-            self.line(format!(
-                "{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"
-            ));
-            let data = self.t();
-            self.line(format!("{data} = load ptr, ptr {dp}"));
-            for (i, it) in items.iter().enumerate() {
-                let (v, _) = self.operand(b, it);
-                let p = self.t();
-                self.line(format!(
-                    "{p} = getelementptr inbounds {ll}, ptr {data}, i64 {i}"
+        let arr = self.t();
+        let data = self.t();
+        if on_stack {
+            // Escape analysis proved the array does not outlive the call it is
+            // packed for, so the header and the payload are the frame's. The
+            // header is written once, in the entry block: a count of zero
+            // reads as persistent, so nothing counts it and nothing frees it,
+            // and every other field is a constant of the site. Only the
+            // elements are written here, because they change per turn.
+            let n = items.len().max(1);
+            self.frame_allocas.push(format!("{arr} = alloca %TsArray, align 16"));
+            self.frame_allocas.push(format!("{data} = alloca [{n} x {ll}], align 16"));
+            let fields = [
+                "i32 0".to_string(), format!("i32 {TS_OBJ_ARRAY}"), format!("i64 {}", items.len()),
+                format!("i64 {}", items.len()), format!("i64 {size}"), format!("ptr {data}"),
+                format!("ptr {eops}"), "ptr null".to_string(),
+            ];
+            for (i, field) in fields.iter().enumerate() {
+                let at = self.t();
+                self.frame_allocas.push(format!(
+                    "{at} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 {i}"
                 ));
-                self.line(format!("store {ll} {v}, ptr {p}"));
+                self.frame_allocas.push(format!("store {field}, ptr {at}"));
             }
+        } else {
+            self.rt_used("ts_array_new");
+            self.line(format!(
+                "{arr} = call ptr @ts_array_new(i64 {size}, i64 {}, ptr {eops})",
+                items.len()
+            ));
+            if !items.is_empty() {
+                let dp = self.t();
+                self.line(format!(
+                    "{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"
+                ));
+                self.line(format!("{data} = load ptr, ptr {dp}"));
+            }
+        }
+        for (i, it) in items.iter().enumerate() {
+            let (v, _) = self.operand(b, it);
+            let p = self.t();
+            self.line(format!(
+                "{p} = getelementptr inbounds {ll}, ptr {data}, i64 {i}"
+            ));
+            self.line(format!("store {ll} {v}, ptr {p}"));
         }
         (arr, "ptr".into())
     }

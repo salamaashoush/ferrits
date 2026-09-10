@@ -50,7 +50,7 @@ impl<'a> Builder<'a> {
     fn promise_tuple_inputs(&mut self, source: Operand, items: &crate::ty::TupleTy) -> R<Operand> {
         let promise = Ty::Promise(Box::new(Ty::Unknown));
         let array = Ty::Array(Box::new(promise.clone()));
-        let output = self.into_temp(RValue::Array { elem: promise.clone(), elem_repr: Repr::F64, items: Vec::new() }, array, Repr::F64);
+        let output = self.into_temp(RValue::Array { elem: promise.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false }, array, Repr::F64);
         let length = self.tuple_length(&source, items);
         let source_ty = Ty::Tuple(items.clone());
         for index in 0..items.len() {

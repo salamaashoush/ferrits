@@ -38,7 +38,7 @@ impl<'a> Builder<'a> {
 
     pub(in crate::build) fn tuple_array(&mut self, value: &Operand, items: &crate::ty::TupleTy, elem: &Ty) -> R<Operand> {
         let repr = self.elem_r(elem);
-        let array = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new() },
+        let array = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new(), on_stack: false },
             Ty::Array(Box::new(elem.clone())), Repr::F64);
         self.walk_tuple(value, items, |b, _, ty, load| {
             let (rv, ty, repr) = b.convert(load, ty.clone(), Repr::F64, elem, repr);
@@ -317,7 +317,7 @@ impl<'a> Builder<'a> {
                     self.rest_impure(a.elements[seen + 1..].iter().map(|x| x.as_expression()));
                 items.push(self.snapshot(o, &t, r, later));
             }
-            return Ok((RValue::Array { elem: (*elem).clone(), elem_repr, items }, ty, Repr::F64));
+            return Ok((RValue::Array { elem: (*elem).clone(), elem_repr, items, on_stack: false }, ty, Repr::F64));
         }
 
         // With a spread the length is not known until it is run, so the array

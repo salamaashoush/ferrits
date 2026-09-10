@@ -902,7 +902,7 @@ impl<'a> Builder<'a> {
                 .collect();
             let arr_ty = Ty::Array(Box::new(Ty::Str));
             let table = self.into_temp(
-                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
                 arr_ty.clone(),
                 Repr::F64,
             );

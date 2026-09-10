@@ -208,7 +208,7 @@ impl<'a> Builder<'a> {
             let (rv, _, _) = self.convert(rv, value, Repr::F64, &Ty::Unknown, Repr::F64);
             let value = self.into_temp(rv, Ty::Unknown, Repr::F64);
             let arr = Ty::Array(Box::new(Ty::Unknown));
-            let rv = RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: vec![key_value, value] };
+            let rv = RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: vec![key_value, value], on_stack: false };
             let (rv, _, _) = self.convert(rv, arr, Repr::F64, &Ty::Unknown, Repr::F64);
             self.into_temp(rv, Ty::Unknown, Repr::F64)
         } else { key_value };
