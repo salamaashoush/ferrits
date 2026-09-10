@@ -498,6 +498,23 @@ an `alloca` does not survive the suspension that reads it back, so
 `const p = new C(41)` before an `await` stays on the heap
 ([concurrency.md](concurrency.md)).
 
+**A rest array the callee only reads is the caller's frame.** `...rest` packs
+what a call is handed into an array, and `add(i, undefined, 1.25, 2.5)` built
+one on the heap per call for a body that reads it once:
+`benchmarks/core/rest_arguments.ts` was 15.8 ms against bun's 8.7. The rest
+parameter is a candidate of the summary walk like any other argument, with
+one more way out: a write through a member, an index store, an update or a
+method call, because `push` and a store past the end grow a payload and a
+payload in a frame cannot grow. A body that reads `arguments`, or suspends,
+keeps its array on the heap too. Where the callee's summary says the array
+neither leaves nor changes, the call is in `Analysis::stack_rest` and the
+pack writes `RValue::Array { on_stack: true }`: the header and the payload are
+`alloca`s, the header written once in the entry block with a count of zero,
+which reads as persistent, so nothing counts or frees it. Only an array of
+uncounted elements, since nothing releases what a frame array holds; a
+`...names: string[]` stays on the heap. With the array in the frame the
+callee inlines and the loop over two elements unrolls, and the row is 1.0 ms.
+
 `benchmarks/values/written.ts` is all of that in one loop, and it runs in the
 same 4 ms as the arithmetic with no objects in it, against 42 ms under node.
 `benchmarks/values/` is the three programs beside it: the chain, the same
@@ -971,9 +988,10 @@ under names the summary is not filed under. A member that is overridden, where
 which body runs is the object's answer rather than the type's; a member with
 one implementation is called directly here for the same reason `exact_impl`
 calls it directly ([classes.md](classes.md)). A class in a hierarchy as the
-storage for an answer. A `...rest`, which packs what it is handed into an
-array. And partial escape analysis, which is the stronger answer for the value
-stored away on one path and read on the others.
+storage for an answer. A `...rest` of counted elements, or one handed on to a
+method, where the number case is in the frame above. And partial escape
+analysis, which is the stronger answer for the value stored away on one path
+and read on the others.
 
 **The array of values.** An array whose elements are objects, held inline
 rather than as pointers. `benchmarks/objects/` measures what the layout is
