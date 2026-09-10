@@ -47,6 +47,7 @@ pub fn row_of(r: &mut dyn Ret, sql: Option<&str>) -> Ty {
     let fields = names
         .into_iter()
         .map(|name| crate::infer::Field {
+            optional: false,
             name,
             ty: cell.clone(),
             repr: crate::ty::Repr::F64,
@@ -411,6 +412,7 @@ fn values_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// instead.
 fn changes_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Shape(r.intern_shape(vec![crate::infer::Field {
+        optional: false,
         name: "changes".to_string(),
         ty: Ty::Num,
         repr: crate::ty::Repr::F64,
@@ -420,6 +422,7 @@ fn changes_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// What `copy` answers: the rows postgres said it took.
 fn copied(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Shape(r.intern_shape(vec![crate::infer::Field {
+        optional: false,
         name: "changes".to_string(),
         ty: Ty::Num,
         repr: crate::ty::Repr::F64,

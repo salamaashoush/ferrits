@@ -53,6 +53,7 @@ fn receive_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let carried = crate::api::sent_to(&port);
     let repr = if matches!(carried, Ty::Bool) { crate::ty::Repr::Int } else { crate::ty::Repr::F64 };
     let shape = r.intern_shape(vec![crate::infer::Field {
+        optional: false,
         name: "message".into(),
         ty: carried,
         repr,

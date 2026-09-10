@@ -4,6 +4,87 @@ use super::super::*;
 use super::Cx;
 
 impl<'a> Builder<'a> {
+    pub(in crate::build) fn collection_query(&mut self, collection: &Ty) -> R<String> {
+        if let Some(name) = self.collection_queries.get(collection) { return Ok(name.clone()); }
+        let name = format!("ts.collection.query.{}", self.collection_queries.len());
+        self.collection_queries.insert(collection.clone(), name.clone());
+        let (key_ty, value_ty) = match collection {
+            Ty::Map(key, value) => ((**key).clone(), (**value).clone()),
+            Ty::Set(key) => ((**key).clone(), Ty::Void),
+            _ => unreachable!(),
+        };
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        let receiver = self.body.new_local(collection.clone(), Repr::F64, None);
+        let key = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let operation = self.body.new_local(Ty::Num, Repr::Int, None);
+        self.body.params.extend([receiver, key, operation]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let receiver = Operand::Copy(Place::Local(receiver));
+        let key = Operand::Copy(Place::Local(key));
+        let operation = Operand::Copy(Place::Local(operation));
+        {
+            if let Some(cond) = self.narrow_test(&key, &Ty::Unknown, &key_ty) {
+                let hit = self.fresh();
+                let miss = self.fresh();
+                self.terminate(Term::If { cond, then: hit, else_: miss });
+                self.start(miss);
+                let get = self.into_temp(RValue::Binary(BinOp::Eq, operation.clone(),
+                    Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                let absent = self.fresh();
+                let no = self.fresh();
+                self.terminate(Term::If { cond: get, then: absent, else_: no });
+                self.start(absent);
+                self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                self.start(no);
+                let (rv, ty, repr) = self.convert(RValue::Use(Operand::Const(Const::Bool(false))),
+                    Ty::Bool, Repr::Int, &Ty::Unknown, Repr::F64);
+                let value = self.materialise(rv, ty, repr);
+                self.terminate(Term::Return(Some(value)));
+                self.start(hit);
+            }
+            let (rv, ty, repr) = self.convert(RValue::Use(key), Ty::Unknown, Repr::F64, &key_ty, Repr::F64);
+            let key = self.materialise(rv, ty, repr);
+            let (kn, ks) = self.map_key(key, &key_ty);
+            let deleting = self.into_temp(RValue::Binary(BinOp::Eq, operation.clone(),
+                Operand::Const(Const::Int(2))), Ty::Bool, Repr::Int);
+            let delete = self.fresh();
+            let read = self.fresh();
+            self.terminate(Term::If { cond: deleting, then: delete, else_: read });
+            self.start(delete);
+            let deleted = self.collection_lookup("delete", receiver.clone(), (kn.clone(), ks.clone()),
+                &value_ty, (&Ty::Bool, Repr::Int));
+            let (rv, ty, repr) = self.convert(deleted, Ty::Bool, Repr::Int, &Ty::Unknown, Repr::F64);
+            let value = self.materialise(rv, ty, repr);
+            self.terminate(Term::Return(Some(value)));
+            self.start(read);
+            if value_ty != Ty::Void {
+                let get = self.into_temp(RValue::Binary(BinOp::Eq, operation,
+                    Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                let value = self.fresh();
+                let has = self.fresh();
+                self.terminate(Term::If { cond: get, then: value, else_: has });
+                self.start(value);
+                let held = value_ty.clone().opt();
+                let rv = self.collection_lookup("get", receiver.clone(), (kn.clone(), ks.clone()),
+                    &value_ty, (&held, Repr::F64));
+                let (rv, ty, repr) = self.convert(rv, held, Repr::F64, &Ty::Unknown, Repr::F64);
+                let value = self.materialise(rv, ty, repr);
+                self.terminate(Term::Return(Some(value)));
+                self.start(has);
+            }
+            let rv = self.collection_lookup("has", receiver, (kn, ks), &value_ty, (&Ty::Bool, Repr::Int));
+            let (rv, ty, repr) = self.convert(rv, Ty::Bool, Repr::Int, &Ty::Unknown, Repr::F64);
+            let value = self.materialise(rv, ty, repr);
+            self.terminate(Term::Return(Some(value)));
+        }
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        self.extra.push(body);
+        Ok(name)
+    }
+
     /// `forEach`, over the snapshots `entries` and `for...of` already walk.
     ///
     /// A set's callback is handed its element twice, a map's the value and
@@ -506,11 +587,17 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> RValue {
+        let call = self.rt_call("ts_map_slot", vec![recv.clone(), kn, ks], Ty::Num, Repr::Int);
+        self.map_read_slot(recv, call, vty, ty, repr)
+    }
+
+    fn map_read_slot(
+        &mut self, recv: Operand, call: RValue, vty: &Ty, ty: Ty, repr: Repr,
+    ) -> RValue {
         let held = crate::rc::runtime_counts(vty);
         let (slot_ty, slot_repr) =
             if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
         let slot = self.slot_temp(slot_ty, slot_repr, &recv);
-        let call = self.rt_call("ts_map_slot", vec![recv, kn, ks], Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(Place::Local(slot), call));
         let out = self.temp(ty.clone(), repr);
         let found = self.into_temp(
@@ -650,6 +737,49 @@ impl<'a> Builder<'a> {
             _ => return err(self.file, span, "not a collection"),
         };
         let is_set = matches!(base, Ty::Set(_));
+        if matches!(kty, Ty::Any | Ty::Unknown) && matches!(prop, "get" | "has" | "delete") {
+            let Some(key) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(self.file, span, format!("`{prop}` needs a key"));
+            };
+            let (rv, kt, kr) = self.expr(key)?;
+            let key = self.materialise(rv, kt.clone(), kr);
+            let matches = self.rt_call("ts_map_matches", vec![recv.clone(),
+                Operand::Const(Const::Int(2)), elem_ops_operand(&kty),
+                elem_ops_operand(if is_set { &Ty::Void } else { &vty })], Ty::Bool, Repr::Int);
+            let matches = self.materialise(matches, Ty::Bool, Repr::Int);
+            let direct = self.fresh();
+            let adapt = self.fresh();
+            let join = self.fresh();
+            let out = self.temp(ty.clone(), repr);
+            self.terminate(Term::If { cond: matches, then: direct, else_: adapt });
+            self.start(direct);
+            let rv = if prop == "get" && matches!(kt, Ty::Num | Ty::NumSet(_)) {
+                let (rv, nt, nr) = self.convert(RValue::Use(key.clone()), kt.clone(), kr, &Ty::Num, Repr::F64);
+                let number = self.materialise(rv, nt, nr);
+                let call = self.rt_call("ts_map_slot_number", vec![recv.clone(), number], Ty::Num, Repr::Int);
+                self.map_read_slot(recv.clone(), call, &vty, ty.clone(), repr)
+            } else {
+                let (rv, bt, br) = self.convert(RValue::Use(key.clone()), kt.clone(), kr, &Ty::Unknown, Repr::F64);
+                let boxed = self.materialise(rv, bt, br);
+                let (kn, ks) = self.map_key(boxed, &kty);
+                self.collection_lookup(prop, recv.clone(), (kn, ks), &vty, (&ty, repr))
+            };
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(adapt);
+            let (rv, bt, br) = self.convert(RValue::Use(key), kt, kr, &Ty::Unknown, Repr::F64);
+            let key = self.materialise(rv, bt, br);
+            let fallback = self.collection_query(base)?;
+            let operation = match prop { "get" => 0, "has" => 1, _ => 2 };
+            let rv = self.rt_call("ts_map_query", vec![recv, key,
+                Operand::Const(Const::Int(operation)), Operand::Const(Const::FnRef(fallback))],
+                Ty::Unknown, Repr::F64);
+            let (rv, _, _) = self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
+        }
 
         // Only the members whose first argument is a key. `forEach`'s is a
         // function, and building it here as well as in its own arm defined the
@@ -684,27 +814,11 @@ impl<'a> Builder<'a> {
                 self.map_store(recv.clone(), kn, ks, value);
                 Ok((RValue::Use(recv), ty, repr))
             }
-            "has" => {
+            "get" | "has" | "delete" => {
                 let Some((kn, ks)) = key else {
-                    return err(self.file, span, "`has` needs a key");
+                    return err(self.file, span, format!("`{prop}` needs a key"));
                 };
-                let slot = self.into_temp(
-                    self.rt_call_args("ts_map_slot", vec![recv, kn, ks]),
-                    Ty::Undef,
-                    Repr::F64,
-                );
-                self.used_rt.insert("ts_map_slot");
-                Ok((
-                    RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef)),
-                    Ty::Bool,
-                    Repr::Int,
-                ))
-            }
-            "get" => {
-                let Some((kn, ks)) = key else {
-                    return err(self.file, span, "`get` needs a key");
-                };
-                Ok((self.map_read(recv, kn, ks, &vty, ty.clone(), repr), ty, repr))
+                Ok((self.collection_lookup(prop, recv, (kn, ks), &vty, (&ty, repr)), ty, repr))
             }
             "getOrInsert" | "getOrInsertComputed" => {
                 let Some((kn, ks)) = key else {
@@ -744,13 +858,6 @@ impl<'a> Builder<'a> {
                     recv, (kn, ks), key_arg, &vty, made, computed, ty.clone(), repr,
                 );
                 Ok((out, ty, repr))
-            }
-            "delete" => {
-                let Some((kn, ks)) = key else {
-                    return err(self.file, span, "`delete` needs a key");
-                };
-                let rv = self.rt_call("ts_map_delete", vec![recv, kn, ks], Ty::Bool, Repr::Int);
-                Ok((rv, Ty::Bool, Repr::Int))
             }
             "forEach" => {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
@@ -803,10 +910,26 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_iter_new", vec![arr], ty.clone(), repr);
                 Ok((rv, ty, repr))
             }
-            other => err(self.file, 
+            other => err(self.file,
                 span,
                 format!("`{other}` on a collection is not supported yet in the MIR builder"),
             ),
+        }
+    }
+
+    fn collection_lookup(
+        &mut self, prop: &str, recv: Operand, (kn, ks): (Operand, Operand),
+        value: &Ty, (ty, repr): (&Ty, Repr),
+    ) -> RValue {
+        match prop {
+            "get" => self.map_read(recv, kn, ks, value, ty.clone(), repr),
+            "has" => {
+                let rv = self.rt_call("ts_map_slot", vec![recv, kn, ks], Ty::Undef, Repr::F64);
+                let slot = self.materialise(rv, Ty::Undef, Repr::F64);
+                RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef))
+            }
+            "delete" => self.rt_call("ts_map_delete", vec![recv, kn, ks], Ty::Bool, Repr::Int),
+            _ => unreachable!("a collection query is get, has or delete"),
         }
     }
 
@@ -820,7 +943,15 @@ impl<'a> Builder<'a> {
     /// number instead produced a `sitofp` of a pointer, which is IR that does
     /// not verify.
     pub(in crate::build) fn map_key(&mut self, o: Operand, kty: &Ty) -> (Operand, Operand) {
-        if matches!(kty, Ty::Num | Ty::NumSet(_) | Ty::Bool) {
+        if kty.is_bool() {
+            return (self.bool_to_number(o, Repr::F64), Operand::Const(Const::Undef));
+        }
+        if matches!(kty, Ty::Opt(inner, _) if inner.is_num()) {
+            let bits = self.into_temp(RValue::ToBits(o), Ty::Num, Repr::Int);
+            let pointer = self.into_temp(RValue::FromBits(bits, Ty::Undef), Ty::Undef, Repr::F64);
+            return (Operand::Const(Const::F64(0)), pointer);
+        }
+        if matches!(kty, Ty::Num | Ty::NumSet(_)) {
             let held = self.operand_repr(&o);
             let n = self.coerce(o, Ty::Num, held, Repr::F64);
             return (n, Operand::Const(Const::Undef));

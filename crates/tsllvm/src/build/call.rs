@@ -211,7 +211,7 @@ impl<'s> ArgumentPack<'s> {
                 let length = b.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
                 if self.dynamic.is_none() {
                     self.count = b.into_temp(RValue::Binary(BinOp::Add, length,
-                        Operand::Const(Const::Int(self.fixed as i64))), Ty::Num, Repr::Int);
+                        Operand::Const(Const::Int(self.fixed.min(self.index) as i64))), Ty::Num, Repr::Int);
                 }
                 array
             },
@@ -431,9 +431,9 @@ impl<'a> Builder<'a> {
         Ok(self.named_arguments(packed, sig))
     }
 
-    fn named_arguments(&mut self, packed: PackedArguments, sig: &FnSig) -> Vec<Operand> {
+    pub(in crate::build) fn named_arguments(&mut self, packed: PackedArguments, sig: &FnSig) -> Vec<Operand> {
         let mut args = packed.values;
-        if !sig.rest && sig.params.len() > sig.min_args {
+        if sig.takes_argc() {
             self.pad_argument_slots(&mut args, &sig.params, &sig.param_repr);
             args.push(packed.count);
         }
@@ -493,7 +493,9 @@ impl<'a> Builder<'a> {
                 }
                 pack.add_count(self, Operand::Const(Const::Int(1)));
                 if let Some((want, wr)) = pack.expected(self) {
-                    let (rv, ty, repr) = self.expr_as(e, &want, wr)?;
+                    let (rv, ty, repr) = if pack.index >= pack.fixed && matches!(pack.rest, Some(Ty::Array(_))) {
+                        self.elem_as(e, &want, wr)?
+                    } else { self.expr_as(e, &want, wr)? };
                     let value = self.materialise(rv, ty.clone(), repr);
                     let value = self.snapshot(value, &ty, repr, later);
                     pack.push(self, value);
@@ -714,6 +716,8 @@ impl<'a> Builder<'a> {
         // or any other index it could settle. `key_names` is that answer, so
         // the two halves cannot spell the slot differently.
         if let Expression::ComputedMemberExpression(m) = &c.callee
+            && !(matches!(self.node_ty(m.object.node_id()).inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::Arguments)
+                && self.node_ty(m.expression.node_id()).is_num())
             && let Some(name) = crate::infer::well_known_symbol_of(&m.expression)
                 .map(str::to_string)
                 .or_else(|| self.a.key_names.get(&m.expression.node_id()).cloned())
@@ -779,6 +783,7 @@ impl<'a> Builder<'a> {
             // its line says. This used to answer `util_type_is` for every
             // nested surface there was, so `path.posix.join` was `false`.
             if matches!(&m.object, Expression::StaticMemberExpression(_))
+                && self.global_name(&m.object).is_none()
                 && let Some(nested) = self.namespace_of(&m.object)
             {
                 return self.module_call(Dep::Builtin(nested), &prop, c, ty, repr);
@@ -814,391 +819,376 @@ impl<'a> Builder<'a> {
                 };
                 return self.call_free(&sig, c, ty, repr);
             }
-            if let Expression::Identifier(obj) = &m.object {
-                // A name the table knows as a surface reaches it whether it
-                // came from the global or from `import { Buffer } from
-                // "node:buffer"`, which binds no value and so would otherwise
-                // shadow the global with a symbol holding nothing.
-                let as_ns = match self.sym_of_ref(obj) {
-                    Some(s) => self.a.ns_imports.get(&s).cloned(),
-                    // A global the program declared has no symbol either, and
-                    // it is a value rather than a surface: `registry.push(m)`
-                    // is a method call on what the slot holds, not a member of
-                    // something the table names.
-                    None if self.a.ext_globals.contains_key(obj.name.as_str()) => None,
-                    None => Some(obj.name.as_str().to_string()),
-                };
-                if let Some(as_ns) = as_ns {
-                    // A static the program added, before the table's own arms
-                    // for the same reason the checker reads it there: each of
-                    // those is a `match` on the name ending in a refusal, and
-                    // an extension is on none of them.
-                    let sext = self
-                        .a
-                        .ext_at(self.scope, c.node_id())
-                        .or_else(|| self.a.static_extension(&as_ns, &prop))
-                        .cloned();
-                    if let Some(sig) = sext {
-                        let args = self.args_for(c, &sig)?;
-                        let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
+            if let Some(as_ns) = self.global_name(&m.object) {
+                // A static the program added, before the table's own arms
+                // for the same reason the checker reads it there: each of
+                // those is a `match` on the name ending in a refusal, and
+                // an extension is on none of them.
+                let sext = self
+                    .a
+                    .ext_at(self.scope, c.node_id())
+                    .or_else(|| self.a.static_extension(&as_ns, &prop))
+                    .cloned();
+                if let Some(sig) = sext {
+                    let args = self.args_for(c, &sig)?;
+                    let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
+                    return Ok((rv, ty, repr));
+                }
+                match as_ns.as_str() {
+                    // Every `console` member, reached the same way whether
+                    // it came from the global or from `node:console`.
+                    "console" if crate::api::find("console", &prop).is_some() => {
+                        return self.console_member(&prop, c, m.span);
+                    }
+                    // `now` is the clock read straight, and every
+                    // other `Date` static is whatever the table says.
+                    "Date" => {
+                        let Some(entry) = crate::api::find("Date", &prop) else {
+                            return err(self.file, m.span, format!("`Date.{prop}` is not a member of `Date`"));
+                        };
+                        let crate::api::Lower::Rt(helper, spec) = entry.lower else {
+                            if matches!(entry.lower, crate::api::Lower::Custom(_)) {
+                                return self.static_table_call(c, "Date", &prop, ty, repr);
+                            }
+                            return err(self.file, m.span, format!("`Date.{prop}` is declared but not implemented yet"));
+                        };
+                        let Some(rt) = crate::rt::find(helper) else {
+                            return err(self.file, m.span, format!("the runtime has no `{helper}`"));
+                        };
+                        let sig = entry.sig(&Ty::Void);
+                        let given = c.arguments.len();
+                        let supplied = self.args_as(
+                            c,
+                            &sig.params,
+                            &vec![Repr::F64; sig.params.len()],
+                        )?;
+                        let what = ("Date", prop.as_str());
+                        let args = self.table_args(
+                            spec, &supplied, given, None, None, c.span, what, &sig.ret,
+                        )?;
+                        let ret = sig.ret.clone();
+                        let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
+                        return Ok((rv, ret, Repr::F64));
+                    }
+                    // The two ways to ask a URL without a `try`. Both take
+                    // the same pair of arguments the constructor does, and
+                    // `parse` answers the program's own null rather than
+                    // throwing.
+                    "URL" if prop == "canParse" || prop == "parse" => {
+                        let mut args = Vec::new();
+                        for i in 0..2 {
+                            args.push(
+                                match c.arguments.get(i).and_then(|a| a.as_expression()) {
+                                    Some(e) => {
+                                        let (rv, at, ar) = self.expr(e)?;
+                                        self.materialise(rv, at, ar)
+                                    }
+                                    None => Operand::Const(Const::Undef),
+                                },
+                            );
+                        }
+                        let helper = if prop == "canParse" {
+                            "ts_url_can_parse"
+                        } else {
+                            "ts_url_parse"
+                        };
+                        let rv = self.rt_call(helper, args, ty.clone(), repr);
                         return Ok((rv, ty, repr));
                     }
-                    match as_ns.as_str() {
-                        // Every `console` member, reached the same way whether
-                        // it came from the global or from `node:console`.
-                        "console" if crate::api::find("console", &prop).is_some() => {
-                            return self.console_member(&prop, c, m.span);
-                        }
-                        // `now` is the clock read straight, and every
-                        // other `Date` static is whatever the table says.
-                        "Date" => {
-                            let Some(entry) = crate::api::find("Date", &prop) else {
-                                return err(self.file, m.span, format!("`Date.{prop}` is not a member of `Date`"));
-                            };
-                            let crate::api::Lower::Rt(helper, spec) = entry.lower else {
-                                if matches!(entry.lower, crate::api::Lower::Custom(_)) {
-                                    return self.static_table_call(c, "Date", &prop, ty, repr);
+                    // The layout is the compiler's, so what this lowers
+                    // to is a flat sequence of appends: no enumeration, no
+                    // document built first, and no dispatch per value.
+                    // Both read the table for arity and lowering, so a
+                    // member joins by being declared rather than by
+                    // growing a case here.
+                    // A tagged value carries which shape it is, so this
+                    // is one compare. Anything else settles it at compile
+                    // time, and the argument is still evaluated because
+                    // `Array.isArray(f())` calls `f`.
+                    // `===` everywhere but the two places the
+                    // specification calls SameValue and StrictEquals
+                    // apart, and both of them are about numbers: NaN is
+                    // the same value as itself and +0 is not the same
+                    // value as -0. Every other type answers the comparison
+                    // it already had.
+                    "Object" if prop == "is" => {
+                        let Some(a) = c.arguments.first().and_then(|x| x.as_expression())
+                        else {
+                            return err(self.file, m.span, "`Object.is` takes two arguments");
+                        };
+                        let Some(b) = c.arguments.get(1).and_then(|x| x.as_expression())
+                        else {
+                            return err(self.file, m.span, "`Object.is` takes two arguments");
+                        };
+                        let want = self.node_ty(a.node_id()).inner().clone();
+                        // Both sides as doubles where either is a number,
+                        // and not through whatever representation the
+                        // operands happened to have: the integer form has
+                        // no negative zero, so `Object.is(0, -0)` would
+                        // have compared 0 against 0 and answered `true`.
+                        let (arv, at, ar) = if want.is_num() {
+                            self.expr_as(a, &Ty::Num, Repr::F64)?
+                        } else {
+                            self.expr(a)?
+                        };
+                        let ao = self.materialise(arv, at, ar);
+                        let (brv, bt, br) = if want.is_num() {
+                            self.expr_as(b, &Ty::Num, Repr::F64)?
+                        } else {
+                            self.expr_as(b, &want, ar)?
+                        };
+                        let bo = self.materialise(brv, bt, br);
+                        let rv = if want.is_num() {
+                            self.rt_call("ts_num_same_value", vec![ao, bo], Ty::Bool, Repr::Int)
+                        } else if want == Ty::Str {
+                            self.rt_call("ts_str_eq", vec![ao, bo], Ty::Bool, Repr::Int)
+                        } else {
+                            RValue::Binary(BinOp::Eq, ao, bo)
+                        };
+                        return Ok((rv, Ty::Bool, Repr::Int));
+                    }
+                    "Array" if prop == "isArray" => {
+                        let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
+                        else {
+                            return err(self.file, m.span, "`Array.isArray` takes one argument");
+                        };
+                        let (rv, at, ar) = self.expr(e)?;
+                        let o = self.materialise(rv, at.clone(), ar);
+                        if self.a.tagged_members(at.inner()).is_some() {
+                            let tag =
+                                self.into_temp(RValue::SumTag(o), Ty::Num, Repr::Int);
+                            // A tagged type has at most one array
+                            // member, because two would be two shapes a
+                            // narrowing could not tell apart.
+                            let members =
+                                self.a.tagged_members(at.inner()).unwrap_or_default();
+                            let of = at.inner().clone();
+                            let want = members
+                                .iter()
+                                .find(|t| matches!(t, Ty::Array(_)))
+                                .and_then(|t| self.a.slot_of(&of, t))
+                                .map(|(_, t)| t);
+                            let rv = match want {
+                                Some(w) => RValue::Binary(
+                                    BinOp::Eq,
+                                    tag,
+                                    Operand::Const(Const::Int(i64::from(w))),
+                                ),
+                                None => {
+                                    RValue::Use(Operand::Const(Const::Bool(false)))
                                 }
-                                return err(self.file, m.span, format!("`Date.{prop}` is declared but not implemented yet"));
-                            };
-                            let Some(rt) = crate::rt::find(helper) else {
-                                return err(self.file, m.span, format!("the runtime has no `{helper}`"));
-                            };
-                            let sig = entry.sig(&Ty::Void);
-                            let given = c.arguments.len();
-                            let supplied = self.args_as(
-                                c,
-                                &sig.params,
-                                &vec![Repr::F64; sig.params.len()],
-                            )?;
-                            let what = ("Date", prop.as_str());
-                            let args = self.table_args(
-                                spec, &supplied, given, None, None, c.span, what, &sig.ret,
-                            )?;
-                            let ret = sig.ret.clone();
-                            let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
-                            return Ok((rv, ret, Repr::F64));
-                        }
-                        // The two ways to ask a URL without a `try`. Both take
-                        // the same pair of arguments the constructor does, and
-                        // `parse` answers the program's own null rather than
-                        // throwing.
-                        "URL" if prop == "canParse" || prop == "parse" => {
-                            let mut args = Vec::new();
-                            for i in 0..2 {
-                                args.push(
-                                    match c.arguments.get(i).and_then(|a| a.as_expression()) {
-                                        Some(e) => {
-                                            let (rv, at, ar) = self.expr(e)?;
-                                            self.materialise(rv, at, ar)
-                                        }
-                                        None => Operand::Const(Const::Undef),
-                                    },
-                                );
-                            }
-                            let helper = if prop == "canParse" {
-                                "ts_url_can_parse"
-                            } else {
-                                "ts_url_parse"
-                            };
-                            let rv = self.rt_call(helper, args, ty.clone(), repr);
-                            return Ok((rv, ty, repr));
-                        }
-                        // The layout is the compiler's, so what this lowers
-                        // to is a flat sequence of appends: no enumeration, no
-                        // document built first, and no dispatch per value.
-                        // Both read the table for arity and lowering, so a
-                        // member joins by being declared rather than by
-                        // growing a case here.
-                        // A tagged value carries which shape it is, so this
-                        // is one compare. Anything else settles it at compile
-                        // time, and the argument is still evaluated because
-                        // `Array.isArray(f())` calls `f`.
-                        // `===` everywhere but the two places the
-                        // specification calls SameValue and StrictEquals
-                        // apart, and both of them are about numbers: NaN is
-                        // the same value as itself and +0 is not the same
-                        // value as -0. Every other type answers the comparison
-                        // it already had.
-                        "Object" if prop == "is" => {
-                            let Some(a) = c.arguments.first().and_then(|x| x.as_expression())
-                            else {
-                                return err(self.file, m.span, "`Object.is` takes two arguments");
-                            };
-                            let Some(b) = c.arguments.get(1).and_then(|x| x.as_expression())
-                            else {
-                                return err(self.file, m.span, "`Object.is` takes two arguments");
-                            };
-                            let want = self.node_ty(a.node_id()).inner().clone();
-                            // Both sides as doubles where either is a number,
-                            // and not through whatever representation the
-                            // operands happened to have: the integer form has
-                            // no negative zero, so `Object.is(0, -0)` would
-                            // have compared 0 against 0 and answered `true`.
-                            let (arv, at, ar) = if want.is_num() {
-                                self.expr_as(a, &Ty::Num, Repr::F64)?
-                            } else {
-                                self.expr(a)?
-                            };
-                            let ao = self.materialise(arv, at, ar);
-                            let (brv, bt, br) = if want.is_num() {
-                                self.expr_as(b, &Ty::Num, Repr::F64)?
-                            } else {
-                                self.expr_as(b, &want, ar)?
-                            };
-                            let bo = self.materialise(brv, bt, br);
-                            let rv = if want.is_num() {
-                                self.rt_call("ts_num_same_value", vec![ao, bo], Ty::Bool, Repr::Int)
-                            } else if want == Ty::Str {
-                                self.rt_call("ts_str_eq", vec![ao, bo], Ty::Bool, Repr::Int)
-                            } else {
-                                RValue::Binary(BinOp::Eq, ao, bo)
                             };
                             return Ok((rv, Ty::Bool, Repr::Int));
                         }
-                        "Array" if prop == "isArray" => {
-                            let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
-                            else {
-                                return err(self.file, m.span, "`Array.isArray` takes one argument");
+                        let yes = matches!(at.inner(), Ty::Array(_));
+                        return Ok((
+                            RValue::Use(Operand::Const(Const::Bool(yes))),
+                            Ty::Bool,
+                            Repr::Int,
+                        ));
+                    }
+                    "Array" if prop == "of" => {
+                        let Some(elem) = ty.inner().clone().into_elem() else {
+                            return err(self.file, m.span, "`Array.of` here has no element type");
+                        };
+                        let elem_repr = self.elem_r(&elem);
+                        let mut items = Vec::new();
+                        for a in &c.arguments {
+                            let Some(e) = a.as_expression() else {
+                                return err(self.file, m.span, "spreading into `Array.of` is not supported");
                             };
-                            let (rv, at, ar) = self.expr(e)?;
-                            let o = self.materialise(rv, at.clone(), ar);
-                            if self.a.tagged_members(at.inner()).is_some() {
-                                let tag =
-                                    self.into_temp(RValue::SumTag(o), Ty::Num, Repr::Int);
-                                // A tagged type has at most one array
-                                // member, because two would be two shapes a
-                                // narrowing could not tell apart.
-                                let members =
-                                    self.a.tagged_members(at.inner()).unwrap_or_default();
-                                let of = at.inner().clone();
-                                let want = members
-                                    .iter()
-                                    .find(|t| matches!(t, Ty::Array(_)))
-                                    .and_then(|t| self.a.slot_of(&of, t))
-                                    .map(|(_, t)| t);
-                                let rv = match want {
-                                    Some(w) => RValue::Binary(
-                                        BinOp::Eq,
-                                        tag,
-                                        Operand::Const(Const::Int(i64::from(w))),
-                                    ),
-                                    None => {
-                                        RValue::Use(Operand::Const(Const::Bool(false)))
-                                    }
-                                };
-                                return Ok((rv, Ty::Bool, Repr::Int));
-                            }
-                            let yes = matches!(at.inner(), Ty::Array(_));
-                            return Ok((
-                                RValue::Use(Operand::Const(Const::Bool(yes))),
-                                Ty::Bool,
-                                Repr::Int,
-                            ));
+                            let (rv, t, r) = self.elem_as(e, &elem, elem_repr)?;
+                            let o = self.materialise(rv, t.clone(), r);
+                            // The same snapshot an array literal takes: an
+                            // element whose source a later argument could
+                            // change is copied here rather than read again
+                            // once the array holds it.
+                            let seen = items.len();
+                            let later = self.rest_impure(
+                                c.arguments[seen + 1..].iter().map(|x| x.as_expression()),
+                            );
+                            items.push(self.snapshot(o, &t, r, later));
                         }
-                        "Array" if prop == "of" => {
-                            let Some(elem) = ty.inner().clone().into_elem() else {
-                                return err(self.file, m.span, "`Array.of` here has no element type");
-                            };
-                            let elem_repr = self.elem_r(&elem);
-                            let mut items = Vec::new();
-                            for a in &c.arguments {
-                                let Some(e) = a.as_expression() else {
-                                    return err(self.file, m.span, "spreading into `Array.of` is not supported");
-                                };
-                                let (rv, t, r) = self.elem_as(e, &elem, elem_repr)?;
-                                let o = self.materialise(rv, t.clone(), r);
-                                // The same snapshot an array literal takes: an
-                                // element whose source a later argument could
-                                // change is copied here rather than read again
-                                // once the array holds it.
-                                let seen = items.len();
-                                let later = self.rest_impure(
-                                    c.arguments[seen + 1..].iter().map(|x| x.as_expression()),
-                                );
-                                items.push(self.snapshot(o, &t, r, later));
-                            }
-                            return Ok((
-                                RValue::Array { elem, elem_repr, items },
-                                ty,
-                                Repr::F64,
-                            ));
-                        }
-                        "Array" if prop == "from" => {
-                            let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
-                            else {
-                                return err(self.file, m.span, "`Array.from` takes one argument");
-                            };
-                            // The map, which node applies per element with the
-                            // index beside it. Read by neither half of this
-                            // compiler before, so it was silently dropped.
-                            let mapper = c.arguments.get(1).and_then(|a| a.as_expression());
-                            // `Array.from({ length: n })`, whose argument is a
-                            // length rather than something to read values out
-                            // of. The object never exists at run time: only
-                            // the field is read, so what is emitted is the
-                            // same allocation `new Array<T>(n)` is, and the
-                            // payload arrives zeroed. `tests/divergent/
-                            // array_holes.ts` records what that means for a
-                            // slot nothing wrote.
-                            if let Some(Ty::Shape(i)) = self.node_ty_opt(e.node_id()).as_ref().map(Ty::inner) {
-                                let shape = self.a.shapes[*i as usize].clone();
-                                if shape.fields.len() == 1 && shape.fields[0].name == "length" {
-                                    let Ty::Array(elem) = ty.inner().clone() else {
-                                        return err(
-                                            self.file,
-                                            m.span,
-                                            "`Array.from` over a length answers an array",
-                                        );
-                                    };
-                                    let len = match e {
-                                        Expression::ObjectExpression(o) => {
-                                            let mut found = None;
-                                            for p in &o.properties {
-                                                let ObjectPropertyKind::ObjectProperty(p) = p
-                                                else {
-                                                    continue;
-                                                };
-                                                if p.key.static_name().as_deref() != Some("length")
-                                                {
-                                                    continue;
-                                                }
-                                                let (rv, t, r) =
-                                                    self.expr_as(&p.value, &Ty::Num, Repr::Int)?;
-                                                found = Some(self.materialise(rv, t, r));
-                                            }
-                                            found
-                                        }
-                                        _ => None,
-                                    };
-                                    let Some(len) = len else {
-                                        return err(
-                                            self.file,
-                                            m.span,
-                                            "`Array.from` needs its length written out at the call",
-                                        );
-                                    };
-                                    let len = self.to_int(len);
-                                    if let Some(cb) = mapper {
-                                        // Nothing to read the values out of,
-                                        // so the callback is handed the
-                                        // `undefined` node hands it and the
-                                        // index, which is what makes this
-                                        // idiom a range.
-                                        return self.array_from_map(
-                                            None, len, cb, &ty, m.span,
-                                        );
-                                    }
-                                    let rv = self.rt_call(
-                                        "ts_array_new",
-                                        vec![
-                                            Operand::Const(Const::Int(8)),
-                                            len,
-                                            Operand::Const(Const::AnyOps((*elem).clone())),
-                                        ],
-                                        ty.clone(),
-                                        repr,
-                                    );
-                                    return Ok((rv, ty, repr));
-                                }
-                            }
-                            let (rv, at, ar) = self.expr(e)?;
-                            let o = self.materialise(rv, at.clone(), ar);
-                            // The source array the map reads, which for a
-                            // mapped call is the *source's* element type and
-                            // not the answer's.
-                            let src_ty = match at.inner() {
-                                Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => {
-                                    Ty::Array(Box::new((**x).clone()))
-                                }
-                                Ty::Str => Ty::Array(Box::new(Ty::Str)),
-                                Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
-                                _ => ty.clone(),
-                            };
-                            let built = if mapper.is_some() { &src_ty } else { &ty };
-                            let ty = built.clone();
-                            let rv = match at.inner() {
-                                Ty::Str => self.rt_call("ts_str_chars", vec![o], ty.clone(), repr),
-                                Ty::Array(_) => RValue::Use(o),
-                                Ty::Iter(el) => {
-                                    self.runtime_array(el, "Array.from", m.span)?;
-                                    self.rt_call("ts_iter_rest", vec![o], ty.clone(), repr)
-                                }
-                                // The same dense snapshot `for...of` over a
-                                // set walks and `values()` builds, which is
-                                // the whole of what a set has to hand over.
-                                Ty::Set(el) => {
-                                    self.runtime_array(el, "Array.from", m.span)?;
-                                    self.rt_call("ts_map_keys", vec![o], ty.clone(), repr)
-                                }
-                                // A typed array's payload is its width and an
-                                // ordinary array's is a `number`, so this is a
-                                // copy element by element rather than a
-                                // snapshot: the load widens where the store
-                                // does not.
-                                Ty::TypedArray(p) => {
-                                    let elem = p.elem_ty();
-                                    self.runtime_array(&elem, "Array.from", m.span)?;
-                                    let er = self.elem_r(&elem);
-                                    let (size, _) = elem.layout(er);
-                                    let seed = self.rt_call(
-                                        "ts_array_new",
-                                        vec![
-                                            Operand::Const(Const::Int(size as i64)),
-                                            Operand::Const(Const::Int(0)),
-                                            elem_ops_operand(&elem),
-                                        ],
-                                        ty.clone(),
-                                        Repr::F64,
-                                    );
-                                    let out = self.into_temp(seed, ty.clone(), Repr::F64);
-                                    let Some(dst) = out.local() else {
-                                        return err(
-                                            self.file,
-                                            m.span,
-                                            "`Array.from` needs its answer in a local",
-                                        );
-                                    };
-                                    self.append_all(dst, o, &elem, er, m.span)?;
-                                    RValue::Use(out)
-                                }
-                                other => {
-                                    return err(self.file, 
+                        return Ok((
+                            RValue::Array { elem, elem_repr, items },
+                            ty,
+                            Repr::F64,
+                        ));
+                    }
+                    "Array" if prop == "from" => {
+                        let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
+                        else {
+                            return err(self.file, m.span, "`Array.from` takes one argument");
+                        };
+                        // The map, which node applies per element with the
+                        // index beside it. Read by neither half of this
+                        // compiler before, so it was silently dropped.
+                        let mapper = c.arguments.get(1).and_then(|a| a.as_expression());
+                        // `Array.from({ length: n })`, whose argument is a
+                        // length rather than something to read values out
+                        // of. The object never exists at run time: only
+                        // the field is read, so what is emitted is the
+                        // same allocation `new Array<T>(n)` is, and the
+                        // payload arrives zeroed. `tests/divergent/
+                        // array_holes.ts` records what that means for a
+                        // slot nothing wrote.
+                        if let Some(Ty::Shape(i)) = self.node_ty_opt(e.node_id()).as_ref().map(Ty::inner) {
+                            let shape = self.a.shapes[*i as usize].clone();
+                            if shape.fields.len() == 1 && shape.fields[0].name == "length" {
+                                let Ty::Array(elem) = ty.inner().clone() else {
+                                    return err(
+                                        self.file,
                                         m.span,
-                                        format!("`Array.from` over {other} is not supported yet in the MIR builder"),
-                                    )
+                                        "`Array.from` over a length answers an array",
+                                    );
+                                };
+                                let len = match e {
+                                    Expression::ObjectExpression(o) => {
+                                        let mut found = None;
+                                        for p in &o.properties {
+                                            let ObjectPropertyKind::ObjectProperty(p) = p
+                                            else {
+                                                continue;
+                                            };
+                                            if p.key.static_name().as_deref() != Some("length")
+                                            {
+                                                continue;
+                                            }
+                                            let (rv, t, r) =
+                                                self.expr_as(&p.value, &Ty::Num, Repr::Int)?;
+                                            found = Some(self.materialise(rv, t, r));
+                                        }
+                                        found
+                                    }
+                                    _ => None,
+                                };
+                                let Some(len) = len else {
+                                    return err(
+                                        self.file,
+                                        m.span,
+                                        "`Array.from` needs its length written out at the call",
+                                    );
+                                };
+                                let len = self.to_int(len);
+                                if let Some(cb) = mapper {
+                                    // Nothing to read the values out of,
+                                    // so the callback is handed the
+                                    // `undefined` node hands it and the
+                                    // index, which is what makes this
+                                    // idiom a range.
+                                    return self.array_from_map(
+                                        None, len, cb, &ty, m.span,
+                                    );
                                 }
-                            };
-                            if let Some(cb) = mapper {
-                                let src = self.into_temp(rv, ty.clone(), repr);
-                                let len = self.into_temp(
-                                    RValue::Len(src.clone()),
-                                    Ty::Num,
-                                    Repr::Int,
+                                let rv = self.rt_call(
+                                    "ts_array_new",
+                                    vec![
+                                        Operand::Const(Const::Int(8)),
+                                        len,
+                                        Operand::Const(Const::AnyOps((*elem).clone())),
+                                    ],
+                                    ty.clone(),
+                                    repr,
                                 );
-                                let out_ty = self.node_ty(c.node_id());
-                                return self.array_from_map(
-                                    Some((src, ty)),
-                                    len,
-                                    cb,
-                                    &out_ty,
-                                    m.span,
-                                );
+                                return Ok((rv, ty, repr));
                             }
-                            return Ok((rv, ty, repr));
                         }
-                        // Any static the table names. `Object`, `Promise`,
-                        // `JSON` and `Date.now` were a case each here; a
-                        // surface joins this by being declared now.
-                        other if crate::api::has_surface(other) => {
-                            return self.static_table_call(c, other, &prop, ty, repr)
-                        }
-                        other => {
-                            return err(self.file, 
+                        let (rv, at, ar) = self.expr(e)?;
+                        let o = self.materialise(rv, at.clone(), ar);
+                        // The source array the map reads, which for a
+                        // mapped call is the *source's* element type and
+                        // not the answer's.
+                        let src_ty = match at.inner() {
+                            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => {
+                                Ty::Array(Box::new((**x).clone()))
+                            }
+                            Ty::Str => Ty::Array(Box::new(Ty::Str)),
+                            Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
+                            _ => ty.clone(),
+                        };
+                        let built = if mapper.is_some() { &src_ty } else { &ty };
+                        let ty = built.clone();
+                        let rv = match at.inner() {
+                            Ty::Str => self.rt_call("ts_str_chars", vec![o], ty.clone(), repr),
+                            Ty::Array(_) => RValue::Use(o),
+                            Ty::Iter(el) => {
+                                self.runtime_array(el, "Array.from", m.span)?;
+                                self.rt_call("ts_iter_rest", vec![o], ty.clone(), repr)
+                            }
+                            // The same dense snapshot `for...of` over a
+                            // set walks and `values()` builds, which is
+                            // the whole of what a set has to hand over.
+                            Ty::Set(el) => {
+                                self.runtime_array(el, "Array.from", m.span)?;
+                                self.rt_call("ts_map_keys", vec![o], ty.clone(), repr)
+                            }
+                            // A typed array's payload is its width and an
+                            // ordinary array's is a `number`, so this is a
+                            // copy element by element rather than a
+                            // snapshot: the load widens where the store
+                            // does not.
+                            Ty::TypedArray(p) => {
+                                let elem = p.elem_ty();
+                                self.runtime_array(&elem, "Array.from", m.span)?;
+                                let er = self.elem_r(&elem);
+                                let (size, _) = elem.layout(er);
+                                let seed = self.rt_call(
+                                    "ts_array_new",
+                                    vec![
+                                        Operand::Const(Const::Int(size as i64)),
+                                        Operand::Const(Const::Int(0)),
+                                        elem_ops_operand(&elem),
+                                    ],
+                                    ty.clone(),
+                                    Repr::F64,
+                                );
+                                let out = self.into_temp(seed, ty.clone(), Repr::F64);
+                                let Some(dst) = out.local() else {
+                                    return err(
+                                        self.file,
+                                        m.span,
+                                        "`Array.from` needs its answer in a local",
+                                    );
+                                };
+                                self.append_all(dst, o, &elem, er, m.span)?;
+                                RValue::Use(out)
+                            }
+                            other => {
+                                return err(self.file,
+                                    m.span,
+                                    format!("`Array.from` over {other} is not supported yet in the MIR builder"),
+                                )
+                            }
+                        };
+                        if let Some(cb) = mapper {
+                            let src = self.into_temp(rv, ty.clone(), repr);
+                            let len = self.into_temp(
+                                RValue::Len(src.clone()),
+                                Ty::Num,
+                                Repr::Int,
+                            );
+                            let out_ty = self.node_ty(c.node_id());
+                            return self.array_from_map(
+                                Some((src, ty)),
+                                len,
+                                cb,
+                                &out_ty,
                                 m.span,
-                                format!("`{other}.{prop}` is not supported yet in the MIR builder"),
-                            )
+                            );
                         }
+                        return Ok((rv, ty, repr));
+                    }
+                    // Any static the table names. `Object`, `Promise`,
+                    // `JSON` and `Date.now` were a case each here; a
+                    // surface joins this by being declared now.
+                    other if crate::api::has_surface(other) => {
+                        return self.static_table_call(c, other, &prop, ty, repr)
+                    }
+                    other => {
+                        return err(self.file,
+                            m.span,
+                            format!("`{other}.{prop}` is not supported yet in the MIR builder"),
+                        )
                     }
                 }
             }
@@ -1265,7 +1255,7 @@ impl<'a> Builder<'a> {
                     let (args, count) = self.closure_args(c, &f)?;
                     let rv = self
                         .closure_call_n(Callee::Closure(held), args, count, f.ret.clone(), Repr::F64);
-                    return self.narrowed_call(c, rv, f.ret.clone());
+                    return self.narrowed_call(c, rv, f.ret.clone(), Repr::F64);
                 }
                 if matches!(self.body.ty_of(l).inner(), Ty::Fn(_)) {
                     let Ty::Fn(f) = self.body.ty_of(l).inner().clone() else { unreachable!() };
@@ -1284,7 +1274,7 @@ impl<'a> Builder<'a> {
                     let callee = Callee::Closure(held);
                     let (args, count) = self.closure_args(c, &f)?;
                     let rv = self.closure_call_n(callee, args, count, f.ret.clone(), Repr::F64);
-                    return self.narrowed_call(c, rv, f.ret.clone());
+                    return self.narrowed_call(c, rv, f.ret.clone(), Repr::F64);
                 }
             }
             if !shadowed {
@@ -1308,7 +1298,7 @@ impl<'a> Builder<'a> {
     /// The answer of a call through an overload-set value, read down to the
     /// signature the call matched.
     ///
-    /// A closure is one value with one entry, so what the entry declares is
+    /// An overloaded function has one entry, so what the entry declares is
     /// the widest of the set and the value it built is one member of that.
     /// Which member is what the call site matched, and the checker recorded
     /// it: the read is the tag test `checked_narrow` makes, so a value that
@@ -1318,19 +1308,20 @@ impl<'a> Builder<'a> {
         c: &'a CallExpression<'a>,
         rv: RValue,
         ret: Ty,
+        repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
         let Some(want) = self.a.narrow_call.get(&(self.scope, c.node_id())).cloned() else {
-            return Ok((rv, ret, Repr::F64));
+            return Ok((rv, ret, repr));
         };
         if want == ret {
-            return Ok((rv, ret, Repr::F64));
+            return Ok((rv, ret, repr));
         }
         if matches!(ret.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))
             && matches!(want.inner(), Ty::Iface(_))
         {
-            return Ok(self.convert(rv, ret, Repr::F64, &want, Repr::F64));
+            return Ok(self.convert(rv, ret, repr, &want, Repr::F64));
         }
-        let (rv, ty, r) = self.checked_narrow(rv, ret, Repr::F64, &want)?;
+        let (rv, ty, r) = self.checked_narrow(rv, ret, repr, &want)?;
         Ok((rv, ty, r))
     }
 
@@ -1340,15 +1331,25 @@ impl<'a> Builder<'a> {
     /// the callee is the ordinary expression it is written as and the call is
     /// the indirect one a closure in a variable already gets.
     fn value_call(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
-        if let Ty::Fn(f) = self.node_ty(c.callee.node_id()).inner().clone() {
+        if let Some(result) = self.direct_dynamic_call(c, &Ty::Unknown)? {
+            return Ok(result);
+        }
+        let callee = self.node_ty(c.callee.node_id());
+        let dynamic = callee == Ty::Any;
+        let signature = if dynamic { Ty::Fn(Box::new(crate::ty::FnTy::any_fn())) } else { callee };
+        if let Ty::Fn(f) = signature.inner().clone() {
             let (rv, t, r) = self.expr(&c.callee)?;
+            let (rv, t, r) = if dynamic || matches!(t.inner(), Ty::Unknown | Ty::Sum(_)) {
+                self.checked_narrow(rv, t, r, &signature)?
+            } else { (rv, t, r) };
             let held = self.materialise(rv, t.clone(), r);
             let impure = self.rest_impure(c.arguments.iter().map(|a| a.as_expression()));
             let held = self.snapshot(held, &t, r, impure);
             let (args, count) = self.closure_args(c, &f)?;
             let rv =
                 self.closure_call_n(Callee::Closure(held), args, count, f.ret.clone(), Repr::F64);
-            return self.narrowed_call(c, rv, f.ret.clone());
+            if dynamic { return Ok((rv, Ty::Any, Repr::F64)); }
+            return self.narrowed_call(c, rv, f.ret.clone(), Repr::F64);
         }
         // A C function, reached the same way and lowered to one `call` with the
         // C types its signature named. The address is a field read like any
@@ -1360,6 +1361,116 @@ impl<'a> Builder<'a> {
             return crate::build::lower::ffi::call(self, c, ptr, &sig, c.span);
         }
         err(self.file, c.span, "this call form is not supported yet in the MIR builder")
+    }
+
+    pub(in crate::build) fn direct_dynamic_call(
+        &mut self, c: &'a CallExpression<'a>, want: &Ty,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        if c.optional || self.node_ty(c.callee.node_id()) != Ty::Any
+            || c.arguments.iter().any(|arg| arg.as_expression().is_none())
+        {
+            return Ok(None);
+        }
+        let params: Vec<Ty> = c.arguments.iter().map(|arg| {
+            let ty = self.node_ty(arg.as_expression().expect("fixed argument").node_id()).widen_lits();
+            if ty == Ty::Any { Ty::Unknown } else { ty }
+        }).collect();
+        let signature = crate::ty::FnTy::new(params, want.clone());
+        let sources: Vec<crate::ty::FnTy> = self.a.described.iter().filter_map(|ty| {
+            let Ty::Fn(source) = ty else { return None };
+            (!source.rest && !source.construct && source.this_param.is_none()
+                && source.params.len() <= signature.params.len()
+                && source.params == signature.params[..source.params.len()]
+                && (source.ret == *want || *want == Ty::Unknown))
+                .then(|| (**source).clone())
+        }).collect();
+        if sources.is_empty() { return Ok(None); }
+        let (rv, ty, repr) = self.expr(&c.callee)?;
+        let held = self.materialise(rv, ty.clone(), repr);
+        let impure = self.rest_impure(c.arguments.iter().map(|arg| arg.as_expression()));
+        let held = self.snapshot(held, &ty, repr, impure);
+        let mut args = vec![held];
+        for (i, arg) in c.arguments.iter().enumerate() {
+            let e = arg.as_expression().expect("fixed argument");
+            let ty = &signature.params[i];
+            let (rv, _, _) = self.expr_as(e, ty, Repr::F64)?;
+            let value = self.materialise(rv, ty.clone(), Repr::F64);
+            let impure = self.rest_impure(c.arguments.iter().skip(i + 1).map(|arg| arg.as_expression()));
+            args.push(self.snapshot(value, ty, Repr::F64, impure));
+        }
+        args.push(Operand::Const(Const::Int(c.arguments.len() as i64)));
+        let name = match self.dynamic_calls.get(&signature) {
+            Some(name) => name.clone(),
+            None => {
+                let name = format!("ts.dynamic.call.{}", self.dynamic_calls.len());
+                self.dynamic_calls.insert(signature.clone(), name.clone());
+                let saved = self.swap_out();
+                let built = self.dynamic_call_body(&name, &signature, &sources);
+                self.swap_in(saved);
+                self.extra.push(built?);
+                name
+            }
+        };
+        Ok(Some((self.user_call(name, args, want.clone(), Repr::F64), want.clone(), Repr::F64)))
+    }
+
+    fn dynamic_call_body(
+        &mut self, name: &str, input: &crate::ty::FnTy, sources: &[crate::ty::FnTy],
+    ) -> R<Body> {
+        let fallback = format!("{name}.fallback");
+        let built = self.dynamic_call_fallback(&fallback, input)?;
+        self.extra.push(built);
+        let (receiver, taken, count) = self.start_adapter_body(name, input, Ty::Unknown, None);
+        let receiver = Operand::Copy(Place::Local(receiver));
+        let out = self.temp(input.ret.clone(), Repr::F64);
+        let join = self.fresh();
+        for source in sources {
+            let source_ty = Ty::Fn(Box::new(source.clone()));
+            let matches = self.into_temp(RValue::DescIs {
+                value: receiver.clone(), ask: crate::mir::DescAsk::Exact(source_ty.clone()),
+                tag: self.desc_tag(&Ty::Unknown),
+            }, Ty::Bool, Repr::Int);
+            let call = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond: matches, then: call, else_: next });
+            self.start(call);
+            let callee = self.tagged_member_read(&Ty::Unknown, &source_ty, receiver.clone(), Repr::F64);
+            let args = taken.iter().take(source.params.len()).map(|id| Operand::Copy(Place::Local(*id))).collect();
+            let rv = self.closure_call_n(Callee::Closure(callee), args,
+                Operand::Copy(Place::Local(count)), source.ret.clone(), Repr::F64);
+            let rv = if matches!(source.ret, Ty::Void | Ty::Never) {
+                self.emit(StmtKind::Eval(rv));
+                RValue::Use(Operand::Const(Const::Undef))
+            } else {
+                self.convert(rv, source.ret.clone(), Repr::F64, &input.ret, Repr::F64).0
+            };
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        let mut args = vec![receiver];
+        args.extend(taken.iter().map(|local| Operand::Copy(Place::Local(*local))));
+        args.push(Operand::Copy(Place::Local(count)));
+        let rv = self.user_call(fallback, args, input.ret.clone(), Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(self.finish_adapter_body(RValue::Use(Operand::Copy(Place::Local(out))),
+            input.ret.clone(), Repr::F64, &input.ret))
+    }
+
+    fn dynamic_call_fallback(&mut self, name: &str, input: &crate::ty::FnTy) -> R<Body> {
+        let (receiver, taken, count) = self.start_adapter_body(name, input, Ty::Unknown, None);
+        let arguments = super::lambda::AdapterInput { sig: input, taken: &taken, count };
+        let any = crate::ty::FnTy::any_fn();
+        let (rv, ty, repr) = self.checked_narrow(RValue::Use(Operand::Copy(Place::Local(receiver))),
+            Ty::Unknown, Repr::F64, &Ty::Fn(Box::new(any.clone())))?;
+        let callee = self.materialise(rv, ty, repr);
+        let args = self.adapter_arguments(&arguments, &any, &[]);
+        let rv = self.closure_call_n(Callee::Closure(callee), args,
+            Operand::Copy(Place::Local(count)), Ty::Unknown, Repr::F64);
+        let (rv, ty, repr) = self.checked_narrow(rv, Ty::Unknown, Repr::F64, &input.ret)?;
+        Ok(self.finish_adapter_body(rv, ty, repr, &input.ret))
     }
 
     /// `console.log(a, b)` becomes a begin, one call per argument typed by what
@@ -1830,20 +1941,15 @@ impl<'a> Builder<'a> {
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
         let args = self.args_for(c, sig)?;
-        // An async generator is the exception: what the call answers with is
-        // the state machine, not a promise of the body's return type, and the
-        // analysis already recorded that.
-        let ret = if sig.is_async && !sig.is_generator {
-            Ty::Promise(Box::new(sig.ret.clone()))
-        } else {
-            ty
-        };
+        let ret = sig.call_result();
+        let actual_repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
         let func = Callee::Static(sig.ll_name.clone());
         if let Some(rv) = self.call_into_frame(c, &func, &args)? {
-            return Ok((rv, ret, repr));
+            return self.narrowed_call(c, rv, ret, actual_repr);
         }
-        let rv = self.user_call(sig.ll_name.clone(), args, ret.clone(), repr);
-        Ok((rv, ret, repr))
+        let rv = self.user_call(sig.ll_name.clone(), args, ret.clone(), actual_repr);
+        let (rv, got, got_repr) = self.narrowed_call(c, rv, ret, actual_repr)?;
+        Ok(self.convert(rv, got, got_repr, &ty, repr))
     }
 
     /// A named function used as a value. A closure's ABI takes an environment
@@ -1960,7 +2066,7 @@ impl<'a> Builder<'a> {
         }
         let out = Ty::Fn(Box::new(sig.as_value()));
         Ok(Some((
-            RValue::Closure { func, env: vec![looked_up, value], env_shape, kind: ClosureKind::Fresh },
+            RValue::Closure { func, env: vec![looked_up, value], env_shape, kind: ClosureKind::Fresh, function_kind: crate::ty::FunctionKind::NonConstructor },
             out,
             Repr::F64,
         )))
@@ -2011,7 +2117,7 @@ impl<'a> Builder<'a> {
             }
         };
         (
-            RValue::Closure { func: format!("ts.{key}.thunk"), env: Vec::new(), env_shape, kind: ClosureKind::Static },
+            RValue::Closure { func: format!("ts.{key}.thunk"), env: Vec::new(), env_shape, kind: ClosureKind::Static, function_kind: sig.function_kind },
             ty,
             Repr::F64,
         )
@@ -2843,7 +2949,12 @@ impl<'a> Builder<'a> {
         }
     }
 
+    pub(in crate::build) fn global_name(&self, e: &'a Expression<'a>) -> Option<String> {
+        self.a.global_name(e, |id| self.sym_of_ref(id))
+    }
+
     pub(in crate::build) fn namespace_of(&self, e: &'a Expression<'a>) -> Option<&'static str> {
+        if let Some(surface) = Analysis::global_surface(e, |root| self.sym_of_ref(root).is_none()) { return Some(surface); }
         if let Some(Dep::Builtin(m)) = self.module_of(e) {
             return Some(m);
         }
@@ -3380,7 +3491,7 @@ impl<'a> Builder<'a> {
             self.with_receiver(&mut args, &sig, recv.clone(), &base);
             let rv =
                 self.closure_call_n(Callee::Closure(held), args, count, sig.ret.clone(), Repr::F64);
-            let (rv, t, r) = self.narrowed_call(c, rv, sig.ret.clone())?;
+            let (rv, t, r) = self.narrowed_call(c, rv, sig.ret.clone(), Repr::F64)?;
             let (rv, _, _) = self.convert(rv, t, r, ty, repr);
             return Ok(Some(rv));
         }
@@ -3400,7 +3511,7 @@ impl<'a> Builder<'a> {
         let (mut args, count) = self.closure_args(c, &sig)?;
         self.with_receiver(&mut args, &sig, recv.clone(), &base);
         let rv = self.closure_call_n(Callee::Closure(held), args, count, sig.ret.clone(), Repr::F64);
-        let (rv, t, r) = self.narrowed_call(c, rv, sig.ret.clone())?;
+        let (rv, t, r) = self.narrowed_call(c, rv, sig.ret.clone(), Repr::F64)?;
         // The caller asked for a type of its own, which for a field call is
         // what the checker recorded on the node; where the narrowing already
         // answered it there is nothing left to do.

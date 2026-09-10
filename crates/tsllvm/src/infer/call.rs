@@ -101,6 +101,10 @@ pub fn written_name(e: &Expression<'_>) -> Option<String> {
 }
 
 impl crate::api::Ret for RetCtx<'_, '_> {
+    fn require_dynamic_prototypes(&self) { self.inf.a.dynamic_prototypes.set(true); }
+    fn uses_view(&self, shape: u32) -> bool {
+        self.inf.a.viewed.contains(&shape) || self.inf.viewed.borrow().contains(&shape)
+    }
     fn compatible(&self, got: &Ty, want: &Ty) -> bool { self.inf.compatible(got, want) }
     fn args(&self) -> &[Ty] {
         &self.args
@@ -166,6 +170,7 @@ impl crate::api::Ret for RetCtx<'_, '_> {
             .entries
             .iter()
             .map(|(name, v)| Field {
+                optional: false,
                 name: name.clone(),
                 ty: v.ty(),
                 // A record laid out by the emitter and written by it too, so
@@ -186,8 +191,8 @@ impl<'a> Infer<'a> {
     /// native generators currently carry no distinct return-value type.
     fn native_step_type(&mut self, value: &Ty) -> Ty {
         Ty::Shape(self.intern_shape(vec![
-            Field { name: "value".into(), ty: value.clone().opt(), repr: Repr::F64 },
-            Field { name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
+            Field { optional: false, name: "value".into(), ty: value.clone().opt(), repr: Repr::F64 },
+            Field { optional: false, name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
         ]))
     }
 
@@ -406,6 +411,7 @@ impl<'a> Infer<'a> {
         let fields = sigs
             .into_iter()
             .map(|s| Field {
+                optional: false,
                 name: s.symbol.clone(),
                 ty: Ty::Foreign(Box::new(s)),
                 repr: Repr::F64,
@@ -717,6 +723,7 @@ impl<'a> Infer<'a> {
         let fields = sigs
             .into_iter()
             .map(|s| Field {
+                optional: false,
                 name: s.symbol.clone(),
                 ty: Ty::Foreign(Box::new(s)),
                 repr: Repr::F64,
@@ -724,8 +731,8 @@ impl<'a> Infer<'a> {
             .collect();
         let functions = Ty::Shape(self.intern_shape(fields));
         Ty::Shape(self.intern_shape(vec![
-            Field { name: "lib".into(), ty: Ty::Library, repr: Repr::F64 },
-            Field { name: "functions".into(), ty: functions, repr: Repr::F64 },
+            Field { optional: false, name: "lib".into(), ty: Ty::Library, repr: Repr::F64 },
+            Field { optional: false, name: "functions".into(), ty: functions, repr: Repr::F64 },
         ]))
     }
 
@@ -909,6 +916,10 @@ impl<'a> Infer<'a> {
         let entries = Self::init_hint(want);
         if self.compatible(got, &entries) {
             return;
+        }
+        if let Ty::Array(source) = got.inner() {
+            let element = match &entries { Ty::Array(element) => element.as_ref(), _ => &entries };
+            if self.compatible(source, element) { return; }
         }
         self.err(span, format!("a `{}` is built from a `{entries}`, and this is a `{}`", self.a.show(want), self.a.show(got)));
     }
@@ -1905,8 +1916,8 @@ impl<'a> Infer<'a> {
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let got = self.tc_expr(e, None);
-                    if got.inner() != &Ty::ArrayBuffer {
-                        self.err(e.span(), format!("`new DataView` takes an `ArrayBuffer`; this is a {}", self.a.show(&got)));
+                    if !self.a.is_array_buffer_like(&got) {
+                        self.err(e.span(), format!("`new DataView` takes an `ArrayBufferLike`; this is a {}", self.a.show(&got)));
                     }
                 }
                 None => self.err(n.span, "`new DataView` needs an `ArrayBuffer`"),
@@ -3244,7 +3255,7 @@ impl<'a> Infer<'a> {
                 Some(e) => {
                     let got = self.tc_expr(e, None);
                     match got.inner() {
-                        Ty::ArrayBuffer | Ty::SharedArrayBuffer => {
+                        _ if self.a.is_array_buffer_like(&got) => {
                             // The offset and the length, each optional and
                             // each meaning something different when left off:
                             // no offset is zero and no length is a view that
@@ -3659,7 +3670,7 @@ impl<'a> Infer<'a> {
         }
         let fields: Vec<Field> = named
             .into_iter()
-            .map(|(name, ty)| Field { name, ty, repr: Repr::Int })
+            .map(|(name, ty)| Field { optional: false, name, ty, repr: Repr::Int })
             .collect();
         Ty::Iter(Box::new(Ty::Shape(self.intern_shape(fields))))
     }
@@ -3847,7 +3858,10 @@ impl<'a> Infer<'a> {
                 .cloned();
             let prev =
                 std::mem::replace(&mut self.this_dropped, drops_this && args.is_empty());
+            let tuple = m.tuple_args.contains(&args.len()).then_some(e.node_id());
+            let previous_tuple = std::mem::replace(&mut self.tuple_context, tuple);
             let t = self.tc_expr(e, hint.as_ref());
+            self.tuple_context = previous_tuple;
             self.this_dropped = prev;
             args.push(t);
         }
@@ -4127,6 +4141,7 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
+        self.call_predicates.remove(&(self.scope, c.node_id()));
         // A call to an identity is its argument: `Analysis::identity_calls`.
         if let Some(arg) = self.identity_call(c) {
             self.a.identity_calls.insert((self.scope, c.node_id()));
@@ -4289,6 +4304,7 @@ impl<'a> Infer<'a> {
             // walked rather than one level of it matched: `os.constants` holds
             // namespaces of its own.
             if matches!(&m.object, Expression::StaticMemberExpression(_))
+                && self.global_name(&m.object).is_none()
                 && let Some(nested) = self.namespace_of(&m.object)
             {
                 return self.tc_surface_call(nested, &prop, c, m.span);
@@ -5526,23 +5542,19 @@ impl<'a> Infer<'a> {
                 return self.tc_sig_call(c, &sig, &what);
             }
             if let Some(methods) = self.a.union_methods(&recv, &prop) {
-                let mut first = methods[0].1.clone();
-                if methods.iter().any(|(_, sig)| sig.params != first.params || sig.rest != first.rest) {
-                    self.err(m.span, "calling union methods with different parameter lists is not supported yet");
-                    return Ty::Error;
-                }
-                first.min_args = methods.iter().map(|(_, sig)| sig.min_args).max().unwrap_or(first.min_args);
-                for (member, _) in &methods {
+                let mut results = Vec::new();
+                for (member, sig) in &methods {
                     let Ty::Class(class) = member else { unreachable!("union_methods returns classes") };
                     self.check_overload_set(c, &prop, &format!("{class}.{prop}"));
+                    results.push(self.tc_sig_call(c, sig, &prop));
                 }
-                let result = self.tc_sig_call(c, &first, &prop);
-                if methods.iter().all(|(_, sig)| self.inferred_call_result(sig) == result) {
-                    return if make_opt { result.opt() } else { result };
+                if let Some(first) = results.first()
+                    && results.iter().all(|result| result == first)
+                {
+                    return if make_opt { first.clone().opt() } else { first.clone() };
                 }
                 let mut returns = UnionParts::default();
-                for (_, sig) in methods {
-                    let result = self.inferred_call_result(&sig);
+                for result in results {
                     self.collect_member(result, &mut returns);
                 }
                 let out = self.assemble_union(c.span, returns);
@@ -5731,22 +5743,22 @@ impl<'a> Infer<'a> {
                 // way a type argument picks a body. `runMain` is not generic
                 // and still takes a `CommandDef` whose `args` is whatever the
                 // call declared.
-                if let Some(key) = self.specialise_plain(c, &name, &sig)
-                    && let Some(sig) = self.a.fns.get(&key).cloned()
+                let sig = if let Some(key) = self.specialise_plain(c, &name, &sig)
+                    && let Some(specialised) = self.a.fns.get(&key).cloned()
                 {
                     self.a.call_target.insert((self.scope, c.node_id()), key);
-                    let what = format!("`{name}`");
-                    return self.tc_sig_call(c, &sig, &what);
-                }
+                    specialised
+                } else { sig };
                 let what = format!("`{name}`");
-                self.check_overloads(c, &name);
-                // An overload whose signature is narrower than the body's gets
-                // a body of its own, compiled against what it promises.
-                if let Some(key) = self.specialise_overload(c, &name, &sig)
-                    && let Some(sig) = self.a.fns.get(&key).cloned()
-                {
-                    self.a.call_target.insert((self.scope, c.node_id()), key);
-                    return self.tc_sig_call(c, &sig, &what);
+                if let Some(picked) = self.check_overloads(c, &name) {
+                    self.tc_arguments_with_abi(&c.arguments, c.span,
+                        ArgumentTypes { params: &picked.params, min_args: picked.min_args, rest: picked.rest },
+                        Some(ArgumentTypes { params: &sig.params, min_args: sig.min_args, rest: sig.rest }), &what);
+                    let ret = self.inferred_call_result(&sig);
+                    if picked.ret != ret {
+                        self.record_narrow_result(c.node_id(), c.span, &ret, &picked.ret);
+                    }
+                    return picked.ret;
                 }
                 return self.tc_sig_call(c, &sig, &what);
             }
@@ -5814,7 +5826,7 @@ impl<'a> Infer<'a> {
                 if let Some(ci) = self.a.classes.get_mut(&class) {
                     match ci.proto.iter_mut().find(|g| g.name == f.name) {
                         Some(g) => g.ty = f.ty.clone(),
-                        None => ci.proto.push(Field { name: f.name.clone(), ty: f.ty.clone(), repr: Repr::F64 }),
+                        None => ci.proto.push(Field { optional: false, name: f.name.clone(), ty: f.ty.clone(), repr: Repr::F64 }),
                     }
                 }
                 if !names.contains(&f.name) {
@@ -5880,6 +5892,11 @@ impl<'a> Infer<'a> {
     /// and the first thing a module member reaching for one needs.
     fn tc_value_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
         let callee = self.tc_expr(&c.callee, None);
+        if callee == Ty::Any {
+            let function = crate::ty::FnTy::any_fn();
+            self.tc_call_args_rest(c, &function.params, function.min_args, function.rest, "this function");
+            return Ty::Any;
+        }
         if let Some(t) = self.curried_call(c, &callee, hint) {
             return t;
         }
@@ -5958,10 +5975,14 @@ impl<'a> Infer<'a> {
                     instantiated = Some(inst);
                 }
                 Ok(i) => {
-                    matched = i
-                        .and_then(|(i, _)| self.a.fn_sets.get(set as usize)?.get(i))
-                        .map(|o| o.ret.clone())
-                        .filter(|r| *r != ft.ret);
+                    if let Some(overload) = i
+                        .and_then(|(i, _)| self.a.fn_sets.get(set as usize)?.get(i)).cloned()
+                    {
+                        matched = Some(overload.ret).filter(|ret| *ret != ft.ret);
+                        if let Some(predicate) = overload.predicate {
+                            self.call_predicates.insert((self.scope, c.node_id()), predicate);
+                        }
+                    }
                 }
             }
         }
@@ -5972,6 +5993,9 @@ impl<'a> Infer<'a> {
         // a `string` where a `string[]` was wanted.
         match &instantiated {
             Some(inst) => {
+                if let Some(predicate) = &inst.predicate {
+                    self.call_predicates.insert((self.scope, c.node_id()), predicate.clone());
+                }
                 self.tc_call_args_rest(c, &inst.params, inst.min_args, inst.rest, "this function")
             }
             None => self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, "this function"),
@@ -6005,6 +6029,7 @@ impl<'a> Infer<'a> {
         generic: Option<(&'a CallExpression<'a>, u32, Option<&Ty>)>,
     ) -> (Option<(usize, Option<crate::infer::Instantiated>)>, Vec<Ty>) {
         let quiet = std::mem::replace(&mut self.quiet, true);
+        let previous_errors = self.quiet_errors;
         let mut shown: Vec<Ty> = Vec::new();
         let mut hit = None;
         for (i, o) in overloads.iter().enumerate() {
@@ -6035,12 +6060,14 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let wants: Vec<Option<Ty>> = (0..args.len()).map(|j| o.argument_type(j)).collect();
+            let errors = self.quiet_errors;
             let got: Vec<Ty> = args
                 .iter()
                 .zip(&wants)
                 .map(|(e, want)| self.tc_expr(e, want.as_ref()))
                 .collect();
-            if wants.iter().zip(&got).all(|(w, g)| w.as_ref().is_some_and(|w| self.compatible(g, w))) {
+            if self.quiet_errors == errors
+                && wants.iter().zip(&got).all(|(w, g)| w.as_ref().is_some_and(|w| self.compatible(g, w))) {
                 hit = Some((i, None));
                 shown = got;
                 break;
@@ -6056,6 +6083,7 @@ impl<'a> Infer<'a> {
             shown = args.iter().map(|e| self.tc_expr(e, None)).collect();
         }
         self.quiet = quiet;
+        self.quiet_errors = previous_errors;
         (hit, shown)
     }
 
@@ -6115,7 +6143,7 @@ impl<'a> Infer<'a> {
             g2.params.extend(member.params.iter().cloned());
             let mut full = outer_args.clone();
             full.extend(inner_args);
-            let Some(k2) = self.instantiate_fn(&g2, full, &[], None) else { continue };
+            let Some(k2) = self.instantiate_fn(&g2, full, &[]) else { continue };
             let Some(sig2) = self.a.fns.get(&k2).cloned() else { continue };
             let Ty::Fn(concrete) = sig2.ret.inner().clone() else { continue };
             // The member the call bound is concrete in the new instance's
@@ -6203,6 +6231,7 @@ impl<'a> Infer<'a> {
                 Some(t) => self.resolve(t),
                 None => Ty::Void,
             };
+            let predicate = self.predicate_type(member.decl.ret, member.formal);
             self.type_params.pop();
             self.file = save;
             // A literal is a fresh value and is built at whatever layout its
@@ -6248,6 +6277,7 @@ impl<'a> Infer<'a> {
                 rest: member.decl.rest.is_some(),
                 params,
                 ret,
+                predicate,
             })
         });
         self.errors.truncate(before);
@@ -6257,7 +6287,7 @@ impl<'a> Infer<'a> {
 
     /// A call against the signatures an overload set declares.
     ///
-    /// The implementation still governs what runs and what the call answers:
+    /// The implementation still governs what runs and its storage layout:
     /// its parameter list is the union of theirs, so a call one of these
     /// accepts is one it accepts too. What this adds is the other direction,
     /// which is the whole reason a program writes overloads: the
@@ -6268,26 +6298,29 @@ impl<'a> Infer<'a> {
     /// Quiet, and reported once against the call rather than per signature: a
     /// failed match is not a type error inside an argument, it is the absence
     /// of a signature for the argument list as a whole.
-    fn check_overloads(&mut self, c: &'a CallExpression<'a>, name: &str) {
-        let Some(key) = self.fn_key(name).cloned() else { return };
-        self.check_overload_set(c, name, &key);
+    fn check_overloads(&mut self, c: &'a CallExpression<'a>, name: &str) -> Option<Overload> {
+        let key = self.fn_key(name)?.clone();
+        self.matching_overload_set(c, name, &key)
     }
 
     /// The same check for a member, whose overload set is filed under
     /// `Class.member`: a method's signatures say which calls it accepts
     /// exactly as a function's do.
     pub(super) fn check_overload_set(
-        &mut self,
-        c: &'a CallExpression<'a>,
-        name: &str,
-        key: &str,
+        &mut self, c: &'a CallExpression<'a>, name: &str, key: &str,
     ) {
-        let Some(overloads) = self.a.overloads.get(key).cloned() else { return };
-        let Some(flat) = self.flat_args(c) else { return };
+        let _ = self.matching_overload_set(c, name, key);
+    }
+
+    fn matching_overload_set(
+        &mut self, c: &'a CallExpression<'a>, name: &str, key: &str,
+    ) -> Option<Overload> {
+        let overloads = self.a.overloads.get(key)?.clone();
+        let flat = self.flat_args(c)?;
         // A spread stands for however many arguments it holds, so there is no
         // count here to match a signature against.
         if flat.iter().any(|f| matches!(f, Flat::Rest(..))) {
-            return;
+            return None;
         }
         let args: Vec<&'a Expression<'a>> = flat
             .iter()
@@ -6297,11 +6330,14 @@ impl<'a> Infer<'a> {
             })
             .collect();
         if args.len() != flat.len() {
-            return;
+            return None;
         }
         let (fits, got) = self.overload_fit(&args, &overloads, None);
-        if fits.is_some() {
-            return;
+        if let Some((index, _)) = fits {
+            if let Some(predicate) = &overloads[index].predicate {
+                self.call_predicates.insert((self.scope, c.node_id()), predicate.clone());
+            }
+            return Some(overloads[index].clone());
         }
         let shapes: Vec<String> = overloads
             .iter()
@@ -6320,6 +6356,7 @@ impl<'a> Infer<'a> {
                 shapes.join(" and ")
             ),
         );
+        None
     }
 
     /// Whether a call matches one of the signatures a function type declares.
@@ -6418,6 +6455,13 @@ impl<'a> Infer<'a> {
         sig: ArgumentTypes<'_>,
         what: &str,
     ) {
+        self.tc_arguments_with_abi(arguments, span, sig, None, what);
+    }
+
+    fn tc_arguments_with_abi(
+        &mut self, arguments: &'a oxc_allocator::Vec<'a, Argument<'a>>, span: Span,
+        sig: ArgumentTypes<'_>, abi: Option<ArgumentTypes<'_>>, what: &str,
+    ) {
         let fixed = sig.fixed_count();
         let Some(flat) = self.flat_arguments(arguments, span) else { return };
         let unknown_len = flat.iter().any(|f| matches!(f, Flat::Rest(..)));
@@ -6434,35 +6478,27 @@ impl<'a> Infer<'a> {
         }
         for (i, arg) in flat.iter().enumerate() {
             let want = sig.argument_type(i).cloned();
-            match arg {
-                Flat::Expr(e) => match want {
-                    Some(w) => {
-                        let got = self.tc_expr(e, Some(&w));
-                        self.check_assign(e.span(), &got, &w);
-                    }
-                    None => {
-                        self.tc_expr(e, None);
-                    }
-                },
-                Flat::Spread(span, t) => {
-                    if let Some(w) = want {
-                        self.check_assign(*span, t, &w);
-                    }
+            let got = match arg {
+                Flat::Expr(e) => {
+                    let got = self.tc_expr(e, want.as_ref());
+                    if let Some(want) = &want { self.check_assign(e.span(), &got, want); }
+                    got
                 }
-                // tsc's own rule, and the reason for it is the same here: a
-                // call passes a fixed number of arguments, so a spread whose
-                // length is not known can only be the one a rest parameter
-                // collects.
-                Flat::Rest(span, t, _) => {
+                Flat::Spread(span, ty) => {
+                    if let Some(want) = &want { self.check_assign(*span, ty, want); }
+                    ty.clone()
+                }
+                Flat::Rest(span, ty, _) => {
                     if !sig.rest || i < fixed {
-                        self.err(
-                            *span,
-                            "a spread argument must either have a tuple type or be passed to a rest parameter",
-                        );
-                    } else if let Some(w) = want {
-                        self.check_assign(*span, t, &w);
+                        self.err(*span, "a spread argument must either have a tuple type or be passed to a rest parameter");
+                    } else if let Some(want) = &want {
+                        self.check_assign(*span, ty, want);
                     }
+                    ty.clone()
                 }
+            };
+            if let Some(expected) = abi.as_ref().and_then(|abi| abi.argument_type(i)) {
+                self.compatible(&got, expected);
             }
         }
     }

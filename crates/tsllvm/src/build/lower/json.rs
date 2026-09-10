@@ -270,7 +270,7 @@ impl<'a> Builder<'a> {
             // `unknown`'s six shapes under `unknown`'s own tags, so the loop
             // with the explicit stack walks it unchanged. What it is not is
             // `unknown`, and the described box is the whole of the difference.
-            Ty::Unknown => {
+            Ty::Unknown | Ty::Any => {
                 let call = self.rt_call("ts_json_unknown", vec![w.clone(), v], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(call));
                 return Ok(());

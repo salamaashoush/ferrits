@@ -4,6 +4,49 @@
 use super::super::*;
 use super::Cx;
 
+pub fn is_view<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`ArrayBuffer.isView` needs a value");
+    };
+    let (rv, ty, repr) = b.expr(e)?;
+    let value = b.into_temp(rv, ty.clone(), repr);
+    let answer = b.array_buffer_view_test(value, &ty);
+    Ok((RValue::Use(answer), Ty::Bool, Repr::Int))
+}
+
+impl Builder<'_> {
+    pub(in crate::build) fn array_buffer_view_test(&mut self, value: Operand, ty: &Ty) -> Operand {
+        if matches!(ty.inner(), Ty::Iface(_)) {
+            let (rv, ty, repr) = self.convert(RValue::Use(value), ty.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            let value = self.into_temp(rv, ty.clone(), repr);
+            return self.array_buffer_view_test(value, &ty);
+        }
+        let Some(slots) = self.a.tagged_slots(ty.inner()) else {
+            if !matches!(ty.inner(), Ty::TypedArray(_) | Ty::DataView) {
+                return Operand::Const(Const::Bool(false));
+            }
+            return if ty.is_opt() {
+                let absent = self.is_nullish(value, ty);
+                self.into_temp(RValue::Unary(UnOp::Not, absent), Ty::Bool, Repr::Int)
+            } else { Operand::Const(Const::Bool(true)) };
+        };
+        let mut answer = Operand::Const(Const::Bool(false));
+        for (member, _, tag) in slots {
+            let test = match member {
+                Ty::Described => RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::ArrayBufferView, tag },
+                Ty::TypedArray(_) | Ty::DataView => {
+                    let seen = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
+                    RValue::Binary(BinOp::Eq, seen, Operand::Const(Const::Int(i64::from(tag))))
+                }
+                _ => continue,
+            };
+            let test = self.into_temp(test, Ty::Bool, Repr::Int);
+            answer = self.into_temp(RValue::Binary(BinOp::BitOr, answer, test), Ty::Bool, Repr::Int);
+        }
+        answer
+    }
+}
+
 /// `Buffer.isBuffer(x)`.
 ///
 /// A `Buffer` and a `Uint8Array` are one object at run time: the same

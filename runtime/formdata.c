@@ -196,7 +196,7 @@ static void form_cursor_drop(void *state) {
 }
 
 static const TsIterSource form_source = {
-  sizeof(FormCursor), 0, form_step, form_cursor_drop
+  sizeof(FormCursor), 0, form_step, form_cursor_drop, NULL
 };
 
 TsIter *ts_formdata_iter(TsFormData *form, int32_t mode,

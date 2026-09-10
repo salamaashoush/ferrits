@@ -53,6 +53,7 @@ impl<'a> Builder<'a> {
     /// null print as themselves, and anything else is read out of the option
     /// first, which for a number means reading the box.
     fn log_one(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
+        if *ty == Ty::Any { return self.log_one(o, &Ty::Unknown, repr); }
         // `void` prints as `undefined`, which is what it is at run time: the
         // result of a call that answers nothing is the same value node prints
         // for it. `console.log(f())` over a `void` function was refused where
@@ -145,13 +146,8 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Switch { scrutinee: tag, arms, default });
             for (b, m) in plan {
                 self.start(b);
-                // The seventh member stands for every type outside the other
-                // six, so there is no one shape to print it as. See the walk
-                // inside a container, which refuses the same way.
                 if m == Ty::Described {
-                    let refuse =
-                        self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
-                    self.emit(StmtKind::Eval(refuse));
+                    self.inspect_described(o.clone(), &of, None)?;
                     self.terminate(Term::Goto(join));
                     continue;
                 }
@@ -224,6 +220,7 @@ impl<'a> Builder<'a> {
     /// left with is the part nothing static can answer, which is how wide each
     /// rendered child came out.
     pub(in crate::build) fn ins_one(&mut self, o: Operand, ty: &Ty, repr: Repr, depth: u32) -> R<()> {
+        if *ty == Ty::Any { return self.ins_one(o, &Ty::Unknown, repr, depth); }
         let call0 = |b: &mut Self, name: &'static str| {
             let rv = b.rt_call(name, vec![], Ty::Void, Repr::Int);
             b.emit(StmtKind::Eval(rv));
@@ -682,14 +679,8 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Switch { scrutinee: tag, arms, default });
                 for (b, m) in plan {
                     self.start(b);
-                    // The seventh member stands for every type outside the
-                    // other six, so there is no one shape to print it as. The
-                    // switch over the box's id is what this wants and is not
-                    // built, so it stops by name here.
                     if m == Ty::Described {
-                        let refuse =
-                            self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
-                        self.emit(StmtKind::Eval(refuse));
+                        self.inspect_described(o.clone(), &of, Some(depth))?;
                         self.terminate(Term::Goto(join));
                         continue;
                     }
@@ -792,6 +783,54 @@ impl<'a> Builder<'a> {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn inspect_described(&mut self, value: Operand, source: &Ty, depth: Option<u32>) -> R<()> {
+        let key = (source.clone(), depth);
+        let name = if let Some(name) = self.described_inspectors.get(&key) { name.clone() } else {
+            let name = format!("ts.inspect.described.{}", self.described_inspectors.len());
+            self.described_inspectors.insert(key, name.clone());
+            let saved = self.swap_out();
+            self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+            let input = self.body.new_local(source.clone(), Repr::F64, None);
+            self.body.params.push(input);
+            let entry = self.fresh();
+            self.start_entry(entry);
+            let built = self.inspect_described_body(Operand::Copy(Place::Local(input)), source, depth);
+            self.terminate(Term::Return(None));
+            let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.swap_in(saved);
+            built?;
+            self.extra.push(body);
+            name
+        };
+        self.emit(StmtKind::Eval(RValue::Call { func: Callee::Static(name), args: vec![value] }));
+        Ok(())
+    }
+
+    fn inspect_described_body(&mut self, value: Operand, source: &Ty, depth: Option<u32>) -> R<()> {
+        let join = self.fresh();
+        for ty in self.a.described.clone().into_iter().filter(|ty| matches!(ty, Ty::Tuple(_))) {
+            let test = RValue::DescIs {
+                value: value.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag: self.desc_tag(source),
+            };
+            let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+            let found = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond, then: found, else_: next });
+            self.start(found);
+            let raw = RValue::SumGet { value: value.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
+            let raw = self.into_temp(raw, ty.clone(), Repr::F64);
+            if let Some(depth) = depth { self.ins_one(raw, &ty, Repr::F64, depth)?; }
+            else { self.log_one(raw, &ty, Repr::F64)?; }
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Goto(join));
+        self.start(join);
         Ok(())
     }
 
@@ -1680,4 +1719,3 @@ pub fn bound_member<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
     b.emit(StmtKind::Eval(back));
     Ok(out)
 }
-

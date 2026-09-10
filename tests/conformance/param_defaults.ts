@@ -1,8 +1,5 @@
-// A default is what a parameter has instead of the absence, and the absence
-// has to survive the call to be tested for. A lambda carries it in its ABI
-// type, which only the contextual hint used to supply; a named function and a
-// method carry a count instead. Either way the slot has to be wide enough for
-// what the default holds, which is what truncated a fraction to nothing.
+// A defaulted parameter carries undefined through the ABI separately from
+// zero, and its numeric representation must preserve fractional defaults.
 
 const outer = 10;
 

@@ -4,6 +4,221 @@ use super::super::*;
 use super::Cx;
 
 impl<'a> Builder<'a> {
+    pub(in crate::build) fn boxed_iterator(&mut self, value: Operand) -> R<Operand> {
+        let result = Ty::Iter(Box::new(Ty::Any));
+        let name = if let Some(name) = self.boxed_iterators.get(&Ty::Unknown) { name.clone() } else {
+            let name = "ts.iter.boxed.from".to_string();
+            self.boxed_iterators.insert(Ty::Unknown, name.clone());
+            let saved = self.swap_out();
+            self.body = Body::new(name.clone(), (result.clone(), Repr::F64));
+            let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
+            self.body.params.push(input);
+            let entry = self.fresh();
+            self.start_entry(entry);
+            let built = self.boxed_iterator_body(Operand::Copy(Place::Local(input)));
+            let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.swap_in(saved);
+            built?;
+            self.extra.push(body);
+            name
+        };
+        Ok(self.into_temp(RValue::Call { func: Callee::Static(name), args: vec![value] }, result, Repr::F64))
+    }
+
+    fn boxed_iterator_body(&mut self, value: Operand) -> R<()> {
+        let mut types = vec![Ty::Str, Ty::Array(Box::new(Ty::Unknown))];
+        types.extend(self.a.described.iter().filter(|ty| matches!(ty,
+            Ty::Tuple(_) | Ty::Gen(_) | Ty::Iter(_) | Ty::Map(..) | Ty::Set(_) | Ty::Class(_) | Ty::TypedArray(_)
+        )).cloned());
+        for ty in types {
+            if let Ty::Class(name) = &ty {
+                let iterable = self.a.classes.get(name).is_some_and(|class|
+                    class.methods.contains_key(crate::infer::ITERATOR));
+                if !iterable { continue; }
+            }
+            let direct = matches!(ty, Ty::Str | Ty::Array(_));
+            let test = if direct {
+                let (_, tag) = self.a.slot_of(&Ty::Unknown, &ty).expect("unknown iterable tag");
+                let tag_value = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
+                RValue::Binary(BinOp::Eq, tag_value, Operand::Const(Const::Int(i64::from(tag))))
+            } else {
+                RValue::DescIs { value: value.clone(), ask: DescAsk::Exact(ty.clone()), tag: self.desc_tag(&Ty::Unknown) }
+            };
+            let test = self.into_temp(test, Ty::Bool, Repr::Int);
+            let found = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond: test, then: found, else_: next });
+            self.start(found);
+            let slot = if direct { self.a.slot_of(&Ty::Unknown, &ty).unwrap().0 } else { crate::ty::SumSlot::Desc };
+            let raw = self.into_temp(RValue::SumGet { value: value.clone(), ty: ty.clone(), slot }, ty.clone(), Repr::F64);
+            let (raw, ty) = match ty {
+                Ty::Str => {
+                    let ty = Ty::Array(Box::new(Ty::Str));
+                    let rv = self.rt_call("ts_str_chars", vec![raw], ty.clone(), Repr::F64);
+                    (self.into_temp(rv, ty.clone(), Repr::F64), ty)
+                }
+                Ty::Class(name) => {
+                    let Some((iterator, _, ty)) = self.iteration_method(&raw, &name, false)? else {
+                        return err(self.file, self.span, format!("boxed iteration over `{name}` needs an iterator method"));
+                    };
+                    (iterator, ty)
+                }
+                ty => (raw, ty),
+            };
+            if matches!(ty, Ty::Map(..) | Ty::Set(_)) {
+                let callback = self.boxed_map_callback(&ty)?;
+                let result = Ty::Iter(Box::new(Ty::Any));
+                let rv = self.rt_call("ts_map_iter", vec![raw, Operand::Const(Const::FnRef(callback)),
+                    Operand::Const(Const::ValueOps(Ty::Unknown))], result.clone(), Repr::F64);
+                let out = self.into_temp(rv, result, Repr::F64);
+                self.terminate(Term::Return(Some(out)));
+                self.start(next);
+                continue;
+            }
+            let callback = self.boxed_iterator_callback(&ty)?;
+            let close = match ty {
+                Ty::Gen(_) => Some("ts_gen_close"),
+                Ty::Iter(_) => Some("ts_iter_close"),
+                _ => None,
+            };
+            let close = if let Some(close) = close {
+                self.used_rt.insert(close);
+                Operand::Const(Const::FnRef(close.into()))
+            } else { Operand::Const(Const::Undef) };
+            let result = Ty::Iter(Box::new(Ty::Any));
+            let rv = self.rt_call("ts_iter_adapt", vec![raw, Operand::Const(Const::ValueOps(ty)),
+                Operand::Const(Const::FnRef(callback)), close, Operand::Const(Const::ValueOps(Ty::Unknown))], result.clone(), Repr::F64);
+            let out = self.into_temp(rv, result, Repr::F64);
+            self.terminate(Term::Return(Some(out)));
+            self.start(next);
+        }
+        let rv = self.rt_call("ts_not_iterable", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.terminate(Term::Unreachable);
+        Ok(())
+    }
+
+    fn boxed_iterator_callback(&mut self, ty: &Ty) -> R<String> {
+        if matches!(ty, Ty::Array(_)) {
+            self.used_rt.insert("ts_array_unknown_next");
+            return Ok("ts_array_unknown_next".into());
+        }
+        if let Some(name) = self.boxed_iterators.get(ty) { return Ok(name.clone()); }
+        let name = format!("ts.iter.boxed.next.{}", self.boxed_iterators.len());
+        self.boxed_iterators.insert(ty.clone(), name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Num, Repr::Int));
+        let source = self.body.new_local(ty.clone(), Repr::F64, None);
+        let position = self.body.new_local(Ty::Num, Repr::Int, None);
+        let output = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.locals[output as usize].boxed = true;
+        self.body.params.extend([source, position, output]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = self.boxed_iterator_next(Operand::Copy(Place::Local(source)), ty,
+            Operand::Copy(Place::Local(position)), output);
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    fn boxed_iterator_next(&mut self, source: Operand, ty: &Ty, position: Operand, output: LocalId) -> R<()> {
+        use crate::build::stmt::SyncIterator;
+        let done = self.fresh();
+        match ty {
+            Ty::TypedArray(kind) => {
+                let length = self.into_temp(RValue::Len(source.clone()), Ty::Num, Repr::Int);
+                let inside = self.into_temp(RValue::Binary(BinOp::Lt, position.clone(), length), Ty::Bool, Repr::Int);
+                let present = self.fresh();
+                self.terminate(Term::If { cond: inside, then: present, else_: done });
+                self.start(present);
+                let load = RValue::Load(Place::Index { base: source.local().expect("iterator source"), index: Box::new(position) });
+                let (rv, elem, repr) = self.elem_after_load(*kind, load);
+                let value = self.materialise(rv, elem.clone(), repr);
+                let value = self.coerce(value, elem.clone(), repr, Repr::F64);
+                self.boxed_iterator_store(output, value, elem);
+            }
+            Ty::Gen(elem) | Ty::Iter(elem) => {
+                let yielded = self.fresh();
+                let kind = if matches!(ty, Ty::Gen(_)) { SyncIterator::Generator } else { SyncIterator::Iterator };
+                let value = self.sync_iteration_step(source, elem, kind, yielded, done)?;
+                self.boxed_iterator_store(output, value, (**elem).clone());
+            }
+            Ty::Tuple(items) => {
+                let length = self.tuple_length(&source, items);
+                let inside = self.into_temp(RValue::Binary(BinOp::Lt, position.clone(), length), Ty::Bool, Repr::Int);
+                let present = self.fresh();
+                self.terminate(Term::If { cond: inside, then: present, else_: done });
+                self.start(present);
+                let mut arms = Vec::new();
+                for index in 0..items.len() { arms.push((Const::Int(index as i64), self.fresh())); }
+                self.terminate(Term::Switch { scrutinee: position, arms: arms.clone(), default: done });
+                for (index, (_, block)) in arms.into_iter().enumerate() {
+                    self.start(block);
+                    let (rv, ty, repr) = self.element_of(source.clone(), ty, index, self.span)?;
+                    let value = self.materialise(rv, ty.clone(), repr);
+                    self.boxed_iterator_store(output, value, ty);
+                }
+            }
+            _ => return err(self.file, self.span, format!("boxed iteration over `{ty}` is not built")),
+        }
+        self.start(done);
+        self.terminate(Term::Return(Some(Operand::Const(Const::Int(0)))));
+        Ok(())
+    }
+
+    fn boxed_iterator_store(&mut self, output: LocalId, value: Operand, ty: Ty) {
+        let (rv, _, _) = self.convert(RValue::Use(value), ty, Repr::F64, &Ty::Unknown, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Cell(output), rv));
+        self.terminate(Term::Return(Some(Operand::Const(Const::Int(1)))));
+    }
+
+    fn boxed_map_callback(&mut self, ty: &Ty) -> R<String> {
+        if let Some(name) = self.boxed_iterators.get(ty) { return Ok(name.clone()); }
+        let (key, value) = match ty {
+            Ty::Map(key, value) => ((**key).clone(), Some((**value).clone())),
+            Ty::Set(key) => ((**key).clone(), None),
+            _ => unreachable!("map iterator callback"),
+        };
+        let name = format!("ts.iter.boxed.pair.{}", self.boxed_iterators.len());
+        self.boxed_iterators.insert(ty.clone(), name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        let number = self.body.new_local(Ty::Num, Repr::F64, None);
+        let optional_number = matches!(&key, Ty::Opt(inner, _) if inner.is_num());
+        let pointer = self.body.new_local(if key.is_num() || key.is_bool() || optional_number { Ty::Undef } else { key.clone() }, Repr::F64, None);
+        let bits = self.body.new_local(Ty::Num, Repr::Int, None);
+        self.body.params.extend([number, pointer, bits]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let (key_value, repr) = if key.is_bool() {
+            (self.truthy(Operand::Copy(Place::Local(number)), &Ty::Num), Repr::Int)
+        } else if optional_number {
+            let bits = self.into_temp(RValue::ToBits(Operand::Copy(Place::Local(pointer))), Ty::Num, Repr::Int);
+            (self.into_temp(RValue::FromBits(bits, key.clone()), key.clone(), Repr::F64), Repr::F64)
+        } else {
+            (Operand::Copy(Place::Local(if key.is_num() { number } else { pointer })), Repr::F64)
+        };
+        let (rv, _, _) = self.convert(RValue::Use(key_value), key, repr, &Ty::Unknown, Repr::F64);
+        let key_value = self.into_temp(rv, Ty::Unknown, Repr::F64);
+        let result = if let Some(value) = value {
+            let rv = RValue::FromBits(Operand::Copy(Place::Local(bits)), value.clone());
+            let (rv, _, _) = self.convert(rv, value, Repr::F64, &Ty::Unknown, Repr::F64);
+            let value = self.into_temp(rv, Ty::Unknown, Repr::F64);
+            let arr = Ty::Array(Box::new(Ty::Unknown));
+            let rv = RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: vec![key_value, value] };
+            let (rv, _, _) = self.convert(rv, arr, Repr::F64, &Ty::Unknown, Repr::F64);
+            self.into_temp(rv, Ty::Unknown, Repr::F64)
+        } else { key_value };
+        self.terminate(Term::Return(Some(result)));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        self.extra.push(body);
+        Ok(name)
+    }
+
     /// `it.next()` yields `{ done, value }`. The runtime hands back the slot
     /// the cursor sits on, or null once it has run out, so which of the two it
     /// is decides both fields.
@@ -37,12 +252,12 @@ impl<'a> Builder<'a> {
 
         self.start(some);
         let bits = self.into_temp(
-            self.rt_call_args("ts_gen_value", vec![recv]),
+            self.rt_call_args("ts_gen_value", vec![recv.clone()]),
             Ty::Num,
             Repr::Int,
         );
         self.used_rt.insert("ts_gen_value");
-        let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        let raw = self.unpack_generator_value(recv, bits, &elem, Repr::F64)?;
         let (conv, _, _) = self.convert(RValue::Use(raw), elem, Repr::F64, &vty, Repr::F64);
         self.emit(StmtKind::Assign(Place::Local(value), conv));
         self.terminate(Term::Goto(join));
@@ -134,7 +349,7 @@ impl<'a> Builder<'a> {
                 Operand::Const(Const::FnRef(format!("{name}.body"))),
                 fr,
                 Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
-                Operand::Const(Const::ElemOps(result)),
+                Operand::Const(Const::ValueOps(result)),
                 src,
             ],
             ty.clone(),
@@ -204,11 +419,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: done.clone(), then: fin, else_: some });
 
         self.start(some);
-        let raw = self.into_temp(
-            RValue::FromBits(Operand::Copy(Place::Local(bits)), elem.clone()),
-            elem.clone(),
-            Repr::F64,
-        );
+        let raw = self.unpack_promise_value(Operand::Copy(Place::Local(p)), Operand::Copy(Place::Local(bits)), elem, Repr::F64)?;
         let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &vty, Repr::F64);
         self.emit(StmtKind::Assign(Place::Local(value), conv));
         self.terminate(Term::Goto(join));

@@ -336,7 +336,7 @@ impl<'a> Infer<'a> {
             } else {
                 ty
             };
-            fields.push(Field { name: c.name.clone(), ty, repr: Repr::F64 });
+            fields.push(Field { optional: false, name: c.name.clone(), ty, repr: Repr::F64 });
             cells.push(c.cell);
         }
         Some(Ty::Shape(self.intern_sql_row(fields, cells)))

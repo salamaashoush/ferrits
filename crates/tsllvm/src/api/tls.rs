@@ -353,7 +353,7 @@ fn peer_cert_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     }
     let fields = CERT_FIELDS
         .iter()
-        .map(|(n, f)| Field { name: (*n).into(), ty: f.ty(), repr: Repr::F64 })
+        .map(|(n, f)| Field { optional: false, name: (*n).into(), ty: f.ty(), repr: Repr::F64 })
         .collect();
     Ok(Ty::Shape(r.intern_shape(fields)))
 }

@@ -49,6 +49,25 @@ pub enum LamBody<'a> {
     Expr(&'a Expression<'a>),
 }
 
+impl LamBody<'_> {
+    pub(super) fn reads_arguments(&self) -> bool {
+        struct Reads(bool);
+        impl<'a> Visit<'a> for Reads {
+            fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+                self.0 |= id.name == "arguments";
+            }
+            fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+            fn visit_class(&mut self, _: &Class<'a>) {}
+        }
+        let mut reads = Reads(false);
+        match self {
+            Self::Block(body) => reads.visit_function_body(body),
+            Self::Expr(expression) => reads.visit_expression(expression),
+        }
+        reads.0
+    }
+}
+
 /// Whether a lambda body mentions `this`.
 ///
 /// A nested arrow inside it counts, because that one takes `this` from here
@@ -419,14 +438,13 @@ impl<'a> Infer<'a> {
         ret_ann: Option<&'a TSTypeAnnotation<'a>>,
         is_async: bool,
         hint: Option<&Ty>,
-        // `is_arrow`: an arrow takes `arguments` from where it is written
-        // rather than from how it is called, so it binds none of its own.
-        is_arrow: bool,
+        function_kind: crate::ty::FunctionKind,
         // The receiver the body takes, for a method in an object literal or
         // a `function(this: T)`: what `this` is inside, passed by every call
         // rather than captured from the frame around.
         this_param: Option<Ty>,
     ) -> Ty {
+        let is_arrow = function_kind == crate::ty::FunctionKind::Arrow;
         // Contextual typing: `xs.map(x => x * 2)` gets `x: number` from the
         // signature of `map`, so the annotation is optional in the common case.
         let hint_fn = match hint.map(|h| h.inner()) {
@@ -534,9 +552,6 @@ impl<'a> Infer<'a> {
         // parameters on a `function` had always worked. This is `param_types`'
         // rest arm, said for a lambda.
         if let Some(rest) = &params.rest {
-            if params.items.iter().any(|p| p.initializer.is_some()) {
-                self.err(params.span, crate::infer::decl::REST_AFTER_DEFAULT);
-            }
             let t = match &rest.type_annotation {
                 Some(a) => self.resolve(&a.type_annotation),
                 None => match hint_fn.as_ref().and_then(|f| f.params.get(ptys.len())) {
@@ -581,7 +596,7 @@ impl<'a> Infer<'a> {
             // trusted, which is what Effect's factories need of the closure
             // each returns.
             Some(a) => match (self.resolve(&a.type_annotation), hint_fn.as_ref()) {
-                (Ty::Unknown, Some(f))
+                (Ty::Unknown | Ty::Any, Some(f))
                     if !self.type_params.is_empty() && f.ret != Ty::Unknown && f.ret != Ty::Never =>
                 {
                     Some(f.ret.clone())
@@ -655,11 +670,16 @@ impl<'a> Infer<'a> {
 
         let n = self.lambda_n;
         self.lambda_n += 1;
+        let names = body.reads_arguments();
+        let reads_arguments = !is_arrow && names;
+        let min = crate::infer::decl::type_min_args(params, ptys.len());
+        let rest = super::argument_tail(&mut ptys, params.rest.is_some(), reads_arguments);
         let np = ptys.len();
         let scope = self.scope;
         self.a.lambdas.insert(
             (scope, node),
             Lambda {
+                function_kind,
                 ll_name: format!("@lambda.{n}"),
                 params: ptys.clone(),
                 param_repr: vec![Repr::F64; np],
@@ -671,8 +691,8 @@ impl<'a> Infer<'a> {
                 is_async,
                 // The same two the type below carries, so the builder reads
                 // them rather than working them out from `params` again.
-                rest: params.rest.is_some(),
-                min_args: crate::infer::decl::type_min_args(params, np),
+                rest,
+                min_args: min,
                 // Both set below, once the body is known to name it.
                 reads_arguments: false,
                 captures_arguments: false,
@@ -680,12 +700,6 @@ impl<'a> Infer<'a> {
             },
         );
 
-        // `arguments` is built from the parameters this body declares, so a
-        // body that never names it pays nothing. The test is over the source
-        // the body spans, which over-approximates only into a body that has
-        // the word in a comment or a string.
-        let names = self.body_names_arguments(&body);
-        let reads_arguments = !is_arrow && names;
         // An arrow has no `arguments` of its own and reads the enclosing
         // function's, so the value rides in a slot after the receiver exactly
         // as `this` does. The chain works one level at a time: an arrow inside
@@ -696,7 +710,8 @@ impl<'a> Infer<'a> {
         if let Some(l) = self.lam_mut(node) {
             l.captures_arguments = captures_arguments;
         }
-        self.binds_arguments.push(reads_arguments || captures_arguments);
+        self.enter_arguments(reads_arguments, &ptys, rest, params.span);
+        *self.binds_arguments.last_mut().unwrap() |= captures_arguments;
         if let Some(l) = self.lam_mut(node) {
             l.reads_arguments = reads_arguments;
         }
@@ -761,31 +776,8 @@ impl<'a> Infer<'a> {
         // apart. A named function has read this since `collect_fns`; a lambda
         // answered `params.len()`, so `f()` on `(n: number = 5) => n * 2` was
         // refused for taking too few.
-        let min = crate::infer::decl::type_min_args(params, ptys.len());
-        let rest = params.rest.is_some();
         let mut fty = crate::ty::FnTy::with_rest(ptys, outer_ret, min, rest);
         fty.this_param = this_param.map(Box::new);
         Ty::Fn(Box::new(fty))
-    }
-}
-
-
-impl<'a> Infer<'a> {
-    /// Whether the body's own source names `arguments`.
-    ///
-    /// A syntactic question, asked once where the signature is collected: what
-    /// `arguments` costs is an array built on entry, and a body that does not
-    /// name it should pay nothing. Over the source the body spans rather than
-    /// over its statements, because the walk would have to know which nested
-    /// `function` rebinds it and the answer only ever costs an array nobody
-    /// reads.
-    fn body_names_arguments(&self, body: &LamBody<'a>) -> bool {
-        let span = match body {
-            LamBody::Block(b) => b.span,
-            LamBody::Expr(e) => e.span(),
-        };
-        let src = &self.graph.unit(self.file).source;
-        let (a, b) = (span.start as usize, span.end as usize);
-        src.get(a..b).is_some_and(|s| s.contains("arguments"))
     }
 }

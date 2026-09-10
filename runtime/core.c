@@ -920,6 +920,41 @@ void ts_free(void *p, int64_t size) {
 // marked takes either: a release that did not reach zero is the only way a
 // cycle running through a captured environment becomes garbage, and a block
 // the collector may be holding goes back through it rather than here.
+typedef struct {
+  TsMap *own;
+  void *value;
+  const TsElemOps *ops;
+  void *(*get)(void *, TsString *);
+  int64_t (*has)(void *, TsString *);
+  int32_t prototype_set;
+} ObjectProperties;
+
+static void function_properties_drop(TsClosureRef *closure, int cyclic) {
+  ObjectProperties *prototype = closure->properties;
+  if (!prototype) return;
+  closure->properties = NULL;
+  if (!cyclic || !tsi_traceable((TsCounted *)prototype->own)) ts_map_drop(prototype->own);
+  if (prototype->ops && prototype->ops->drop &&
+      (!cyclic || !tsi_traceable(tsi_child_of(prototype->value, prototype->ops->child))))
+    prototype->ops->drop(prototype->value);
+  ts_free(prototype, sizeof(*prototype));
+}
+
+void *ts_function_property_prototype_child(void *value) {
+  ObjectProperties *prototype = ((TsClosureRef *)value)->properties;
+  return prototype && prototype->ops
+      ? tsi_child_of(prototype->value, prototype->ops->child) : NULL;
+}
+
+void *ts_function_property_map_child(void *value) {
+  ObjectProperties *properties = ((TsClosureRef *)value)->properties;
+  return properties ? properties->own : NULL;
+}
+
+void ts_function_property_release_white(void *value) {
+  function_properties_drop(value, 1);
+}
+
 void ts_closure_drop(void *p) {
   if (!p) return;
   int traced = ((uint32_t)ts_header(p)->kind & TS_TRACED) != 0;
@@ -929,7 +964,7 @@ void ts_closure_drop(void *p) {
   }
   TsClosureRef *c = p;
   if (c->edrop) c->edrop(c->env);
-  ts_map_drop(c->properties);
+  function_properties_drop(c, 0);
   if (traced) tsi_cycle_free(tsi_child_of(p, TS_CHILD_OBJECT));
   else ts_free(p, (int64_t)sizeof(TsClosureRef));
 }
@@ -993,6 +1028,7 @@ void *ts_closure_new(void *code, void *env) {
   c->edrop = NULL;
   c->identity = NULL;
   c->properties = NULL;
+  c->prototype_desc = -1;
   return c;
 }
 
@@ -1013,9 +1049,7 @@ void tsi_function_properties_finish(void) {
   while (function_properties_roots) {
     FunctionPropertiesRoot *root = function_properties_roots;
     function_properties_roots = root->next;
-    TsMap *properties = root->closure->properties;
-    root->closure->properties = NULL;
-    ts_map_drop(properties);
+    function_properties_drop(root->closure, 0);
     ts_free(root, sizeof(*root));
   }
   tsi_collect_cycles();
@@ -1031,11 +1065,11 @@ static TsClosureRef *function_property_receiver(void *value) {
   return ts_closure_identity(value);
 }
 
-void ts_function_property_set(void *value, TsString *name, void *property,
-                              const TsElemOps *ops) {
-  TsClosureRef *closure = function_property_receiver(value);
+static TsMap *function_property_map(TsClosureRef *closure, const TsElemOps *ops) {
   if (!closure->properties) {
-    closure->properties = ts_map_new(1, &ts_elem_str, ops);
+    ObjectProperties *properties = ts_alloc(sizeof(*properties));
+    properties->own = ts_map_new(1, &ts_elem_str, ops);
+    closure->properties = properties;
     // Static function values live for the thread. Their properties still own
     // references and must be released when that thread finishes.
     if (ts_header(closure)->rc == 0) {
@@ -1046,25 +1080,103 @@ void ts_function_property_set(void *value, TsString *name, void *property,
       function_properties_roots = root;
     }
   }
-  ts_map_set_value(closure->properties, 0, name, (uint64_t)(uintptr_t)property);
+  return ((ObjectProperties *)closure->properties)->own;
+}
+
+void ts_function_property_set(void *value, TsString *name, void *property,
+                              const TsElemOps *ops) {
+  TsClosureRef *closure = function_property_receiver(value);
+  ts_map_set_value(function_property_map(closure, ops), 0, name, (uint64_t)(uintptr_t)property);
+}
+
+static void function_property_initialize(TsClosureRef *closure, TsString *name) {
+  if (closure->prototype_desc == -1 || name->len != 9 ||
+      memcmp(ts_str_flatten(name), "prototype", 9) != 0 ||
+      (closure->properties && ts_map_slot(((ObjectProperties *)closure->properties)->own, 0, name))) return;
+  TsMap *prototype = ts_map_new(1, &ts_elem_str, tsi_unknown_ops);
+  if (closure->prototype_desc >= 0) {
+    TsString *key = ts_str_new_lit("constructor");
+    ts_obj_dup(closure);
+    void *constructor = tsi_unknown_desc(closure, closure->prototype_desc);
+    ts_map_set_value(prototype, 0, key, (uint64_t)(uintptr_t)constructor);
+    tsi_map_set_enumerable(prototype, key, 0);
+    tsi_unknown_ops->drop(constructor);
+    ts_str_drop(key);
+  }
+  ts_function_property_set(closure, name, tsi_unknown(prototype, TSI_UNK_REC), tsi_unknown_ops);
+  ts_map_drop(prototype);
 }
 
 void *ts_function_property_get(void *value, TsString *name) {
   TsClosureRef *closure = function_property_receiver(value);
-  TsMap *properties = closure->properties;
-  if (!properties) return NULL;
-  uint64_t *slot = ts_map_slot(properties, 0, name);
-  if (!slot) return NULL;
-  void *property;
-  memcpy(&property, slot, sizeof(property));
-  const TsElemOps *ops = tsi_map_vops(properties);
-  if (ops && ops->dup) ops->dup(property);
-  return property;
+  for (;;) {
+    function_property_initialize(closure, name);
+    TsMap *properties = ts_function_property_map_child(closure);
+    uint64_t *slot = properties ? ts_map_slot(properties, 0, name) : NULL;
+    if (slot) {
+      void *property;
+      memcpy(&property, slot, sizeof(property));
+      const TsElemOps *ops = tsi_map_vops(properties);
+      if (ops && ops->dup) ops->dup(property);
+      return property;
+    }
+    ObjectProperties *prototype = closure->properties;
+    if (prototype && prototype->get == ts_function_property_get) {
+      closure = prototype->value;
+      continue;
+    }
+    return prototype && prototype->get ? prototype->get(prototype->value, name) : NULL;
+  }
 }
 
 int32_t ts_function_property_has(void *value, TsString *name) {
   TsClosureRef *closure = function_property_receiver(value);
-  return closure->properties && ts_map_slot(closure->properties, 0, name) != NULL;
+  const char *key = ts_str_flatten(name);
+  if ((name->len == 4 && memcmp(key, "name", 4) == 0) ||
+      (name->len == 6 && memcmp(key, "length", 6) == 0) ||
+      (closure->prototype_desc != -1 && name->len == 9 && memcmp(key, "prototype", 9) == 0))
+    return 1;
+  TsMap *properties = ts_function_property_map_child(closure);
+  return properties && ts_map_slot(properties, 0, name) != NULL;
+}
+
+int32_t ts_function_property_query(void *value, TsString *name) {
+  TsClosureRef *closure = function_property_receiver(value);
+  for (;;) {
+    if (ts_function_property_has(closure, name)) return 1;
+    ObjectProperties *prototype = closure->properties;
+    if (!prototype || !prototype->prototype_set) return -1;
+    if (prototype->get == ts_function_property_get) {
+      closure = prototype->value;
+      continue;
+    }
+    return prototype->has && prototype->has(prototype->value, name) != 0;
+  }
+}
+
+void ts_function_property_set_prototype(void *value, void *parent,
+                                       const TsElemOps *ops,
+                                       void *(*get)(void *, TsString *),
+                                       int64_t (*has)(void *, TsString *)) {
+  TsClosureRef *closure = function_property_receiver(value);
+  if (get == ts_function_property_get) {
+    parent = ts_closure_identity(parent);
+    TsClosureRef *current = parent;
+    while (current) {
+      if (current == closure) tsi_throw_named("TypeError", "cyclic prototype value");
+      ObjectProperties *prototype = current->properties;
+      current = prototype && prototype->get == ts_function_property_get ? prototype->value : NULL;
+    }
+  }
+  function_property_map(closure, tsi_unknown_ops);
+  if (parent && ops && ops->dup) ops->dup(parent);
+  ObjectProperties *prototype = closure->properties;
+  if (prototype->ops && prototype->ops->drop) prototype->ops->drop(prototype->value);
+  prototype->value = parent;
+  prototype->ops = ops;
+  prototype->get = get;
+  prototype->has = has;
+  prototype->prototype_set = 1;
 }
 
 void ts_check_initialized(void *value, TsString *message) {

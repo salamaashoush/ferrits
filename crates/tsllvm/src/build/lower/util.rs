@@ -1,17 +1,18 @@
-//! `util.types`, every one of which the checker decides.
+//! `util.types` predicates.
 
 use super::super::*;
 use super::Cx;
 
 
-/// A `util.types` predicate. The type is known here, so the call is a constant
-/// and there is nothing left of it at run time; the argument is still
-/// evaluated, because it may have done something.
 pub fn type_is<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let at = match cx.call.arguments.first().and_then(|a| a.as_expression()) {
         Some(e) => {
             let (rv, t, r) = b.expr(e)?;
-            let _ = b.materialise(rv, t.clone(), r);
+            let value = b.into_temp(rv, t.clone(), r);
+            if cx.name() == "isArrayBufferView" {
+                let answer = b.array_buffer_view_test(value, &t);
+                return Ok((RValue::Use(answer), Ty::Bool, Repr::Int));
+            }
             t
         }
         None => Ty::Undef,

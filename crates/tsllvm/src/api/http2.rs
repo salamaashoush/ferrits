@@ -110,7 +110,7 @@ fn default_settings_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     use crate::ty::Repr;
     let fields = SETTINGS
         .iter()
-        .map(|s| Field { name: s.name.into(), ty: s.ty(), repr: Repr::F64 })
+        .map(|s| Field { optional: false, name: s.name.into(), ty: s.ty(), repr: Repr::F64 })
         .collect();
     Ok(Ty::Shape(r.intern_shape(fields)))
 }

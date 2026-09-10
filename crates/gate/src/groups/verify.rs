@@ -16,6 +16,7 @@ pub const GROUP: &str = "verify";
 pub fn checks(ctx: &Ctx) -> Vec<Check> {
     ts_files(&ctx.root.join("benchmarks/suite"))
         .into_iter()
+        .chain(ts_files(&ctx.root.join("benchmarks/core")))
         .map(|path| {
             let p = Program::load(&ctx.root, &path);
             Check::new(GROUP, p.stem(), move |ctx| identical(ctx, &p))
@@ -33,6 +34,9 @@ fn identical(ctx: &Ctx, p: &Program) -> Outcome {
         return Outcome::Fail(format!("timed out after {}s", ctx.timeout.as_secs()));
     }
     let theirs = oracle::node(ctx, p, &p.path, None, &[]);
+    if !mine.ok() || !theirs.ok() {
+        return Outcome::Fail(format!("benchmark exited {}, node exited {}", mine.shell_status(), theirs.shell_status()));
+    }
     let a = super::conformance::after_first_line(&mine.stdout);
     let b = super::conformance::after_first_line(&theirs.stdout);
     if a != b {

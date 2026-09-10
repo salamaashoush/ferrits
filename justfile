@@ -176,6 +176,11 @@ bench *ARGS:
     cargo gate bench {{ARGS}}
 
 [group("measure")]
+[doc("Core language performance regression gate")]
+performance *ARGS:
+    cargo gate ready performance {{ARGS}}
+
+[group("measure")]
 [doc("What one frame costs; needs a quiet machine to mean anything")]
 tui-bench:
     ./benchmarks/tui/bench.sh

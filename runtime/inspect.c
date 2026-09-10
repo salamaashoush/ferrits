@@ -280,7 +280,7 @@ void ts_ins_null_proto_layout(void) {
 }
 
 void ts_ins_null_proto(TsMap *m) {
-  if (m && tsi_map_is_null_proto(m)) ts_ins_null_proto_layout();
+  if (m && ts_map_is_null_proto(m)) ts_ins_null_proto_layout();
 }
 
 void ts_ins_key(TsString *s) {

@@ -1228,21 +1228,33 @@ impl<'a> Builder<'a> {
     /// the counting is the one `rc.rs` already inserts for a store.
     pub(in crate::build) fn walk_array_source(
         &mut self, src: &'a Expression<'a>, span: Span,
-        mut visit: impl FnMut(&mut Self, Operand, &Ty, Repr) -> R<()>,
+        visit: impl FnMut(&mut Self, Operand, &Ty, Repr) -> R<()>,
     ) -> R<()> {
         let (rv, sty, sr) = self.expr(src)?;
         let Some(selem) = sty.inner().clone().into_elem() else {
             return err(self.file, span, "a spread of this is not an array");
         };
         let from = self.materialise(rv, sty, sr);
-        let Some(base) = from.local() else {
-            return err(self.file, span, "this spread needs its array in a local");
-        };
         let selem_repr = self.elem_r(&selem);
+        self.walk_array_value(from, &selem, selem_repr, visit)
+    }
+
+    pub(in crate::build) fn walk_array_value(
+        &mut self, from: Operand, selem: &Ty, selem_repr: Repr,
+        visit: impl FnMut(&mut Self, Operand, &Ty, Repr) -> R<()>,
+    ) -> R<()> {
+        self.walk_array_value_from(from, selem, selem_repr, 0, visit)
+    }
+
+    pub(in crate::build) fn walk_array_value_from(
+        &mut self, from: Operand, selem: &Ty, selem_repr: Repr, start: usize,
+        mut visit: impl FnMut(&mut Self, Operand, &Ty, Repr) -> R<()>,
+    ) -> R<()> {
+        let base = from.local().expect("an array walk has a materialised source");
         let idx = self.body.new_temp(Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(
             Place::Local(idx),
-            RValue::Use(Operand::Const(Const::Int(0))),
+            RValue::Use(Operand::Const(Const::Int(start as i64))),
         ));
         let head = self.fresh();
         let body_b = self.fresh();
@@ -1267,7 +1279,7 @@ impl<'a> Builder<'a> {
             selem.clone(),
             selem_repr,
         );
-        visit(self, item, &selem, selem_repr)?;
+        visit(self, item, selem, selem_repr)?;
         self.emit(StmtKind::Assign(
             Place::Local(idx),
             RValue::Binary(
@@ -1302,6 +1314,26 @@ impl<'a> Builder<'a> {
 /// copies of that preamble.
 pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
+    if let Ty::Tuple(items) = &cx.recv_ty {
+        let sep = match cx.call.arguments.first().and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let (rv, ty, repr) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+                b.materialise(rv, ty, repr)
+            }
+            None => Operand::Const(Const::Str(b.intern(","))),
+        };
+        let texts = b.into_temp(RValue::Array {
+            elem: Ty::Str, elem_repr: Repr::F64, items: Vec::new(),
+        }, Ty::Array(Box::new(Ty::Str)), Repr::F64);
+        b.walk_tuple(&recv, items, |b, _, ty, load| {
+            let value = b.materialise(load, ty.clone(), Repr::F64);
+            let text = b.join_element(value, ty, Repr::F64, cx.span)?;
+            b.push_array(&texts, text, &Ty::Str, Repr::F64);
+            Ok(())
+        })?;
+        let out = b.join_op(texts, &Ty::Str, Repr::F64, sep, cx.span)?;
+        return Ok((RValue::Use(out), cx.ty, cx.repr));
+    }
     let elem = crate::api::elem_of(&cx.recv_ty);
     b.array_method(cx.name(), recv, &elem, cx.call, cx.ty, cx.repr, cx.span)
 }
@@ -1388,7 +1420,7 @@ impl<'a> Builder<'a> {
                 Operand::Const(Const::FnRef(format!("{name}.body"))),
                 fr,
                 Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
-                Operand::Const(Const::ElemOps(out_ty)),
+                Operand::Const(Const::ValueOps(out_ty)),
             ],
             cx.ty.clone(),
             Repr::F64,

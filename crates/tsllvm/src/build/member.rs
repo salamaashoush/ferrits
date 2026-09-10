@@ -62,6 +62,7 @@ impl<'a> Builder<'a> {
         let node = c.node_id();
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+
         let out = self.temp(ty.clone(), repr);
         let bail = self.fresh();
         let join = self.fresh();
@@ -327,8 +328,9 @@ impl<'a> Builder<'a> {
                 let g = Analysis::static_global(&owner, prop);
                 return Ok((RValue::Load(Place::Global(g)), f.ty, f.repr));
             }
-            if let Some(sig) = self.a.static_method(&c, prop) {
-                let key = sig.ll_name.trim_start_matches('@').to_string();
+            if let Some(key) = self.a.static_key(&c, prop)
+                && let Some(sig) = self.a.fns.get(&key).cloned()
+            {
                 return Ok(self.fn_as_value(&key, &sig));
             }
             return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));
@@ -343,7 +345,7 @@ impl<'a> Builder<'a> {
         if let Some(module) = self.module_of(&m.object) {
             return self.module_property(module, prop, m.span, m.node_id());
         }
-        if let Some(ns) = self.namespace_of(&m.object) {
+        if self.global_name(&m.object).is_none() && let Some(ns) = self.namespace_of(&m.object) {
             return self.module_property(Dep::Builtin(ns), prop, m.span, m.node_id());
         }
         // `d.name` on a record is `d["name"]`: the key is written rather than
@@ -365,22 +367,15 @@ impl<'a> Builder<'a> {
         // `Int32Array.BYTES_PER_ELEMENT` is. Reached through the same path a
         // module's property is, because a static surface and a module differ
         // only in whether a program may import one.
-        if let Expression::Identifier(obj) = &m.object {
-            let global = match self.sym_of_ref(obj) {
-                Some(s) => self.a.ns_imports.get(&s).cloned(),
-                None => Some(obj.name.as_str().to_string()),
-            };
-            if let Some(g) = global
-                && crate::api::property(&g, prop).is_some()
-                && let Some(surface) = crate::api::surface_name(&g)
-            {
-                return self.module_property(Dep::Builtin(surface), prop, m.span, m.node_id());
-            }
+        if let Some(global) = self.global_name(&m.object)
+            && crate::api::property(&global, prop).is_some()
+            && let Some(surface) = crate::api::surface_name(&global)
+        {
+            return self.module_property(Dep::Builtin(surface), prop, m.span, m.node_id());
         }
         // Math.PI and friends are constants read as properties, not calls.
-        if let Expression::Identifier(obj) = &m.object
-            && self.sym_of_ref(obj).is_none()
-            && let Some(k) = numeric_constant(obj.name.as_str(), prop)
+        if let Some(global) = self.global_name(&m.object)
+            && let Some(k) = numeric_constant(&global, prop)
         {
             let node = m.node_id();
             let repr = self.node_repr(node);
@@ -487,7 +482,7 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(check));
     }
 
-    fn check_function_property_storage(&mut self, name: &str) {
+    pub(in crate::build) fn check_function_property_storage(&mut self, name: &str) {
         if crate::api::function_property_needs_descriptor(name) {
             self.refuse("intrinsic function properties require their property descriptors");
         }
@@ -543,6 +538,61 @@ impl<'a> Builder<'a> {
         Ok(Some((RValue::Load(Place::Field { base, index: index as u32, owner }), field.ty, field.repr)))
     }
 
+    pub(in crate::build) fn builtin_property_value(
+        &mut self, o: Operand, base: Ty, m: &'static crate::api::Member,
+        ty: &Ty, repr: Repr, span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let what = (m.surface, m.name);
+        match m.lower {
+            crate::api::Lower::Rt(name, spec) => {
+                let Some(rt) = crate::rt::find(name) else {
+                    return err(self.file, span, format!("the runtime has no `{name}`"));
+                };
+                let out = (m.ret)(&base);
+                let args =
+                    self.table_args(spec, &[], 0, Some(&o), Some(&base), span, what, &out)?;
+                let out_repr = if rt.ret == "i64" { Repr::Int } else { Repr::F64 };
+                let rv = self.rt_call(rt.name, args, out.clone(), out_repr);
+                Ok(self.convert(rv, out, out_repr, ty, repr))
+            }
+            // A property whose answer is settled while compiling, which
+            // `SharedArrayBuffer.growable` is: nothing here can make a
+            // growable one, so the read is the value. The receiver has
+            // already been evaluated, so a side effect in it still
+            // happens; what is dropped is only the load.
+            crate::api::Lower::Const(l) => {
+                let out = (m.ret)(&base);
+                let got =
+                    if matches!(l, crate::api::Lit::Int(_)) { Repr::Int } else { Repr::F64 };
+                let c = self.lit(l);
+                Ok(self.convert(
+                    RValue::Use(Operand::Const(c)),
+                    out,
+                    got,
+                    ty,
+                    repr,
+                ))
+            }
+            // A property the compiler builds rather than reads, which
+            // `MessageEvent.data` is: the value comes out from under one
+            // of three tags and choosing between them is control flow.
+            crate::api::Lower::CustomProp(f) => {
+                let (rv, got, gr) = f(self, Some((o, base)), span)?;
+                Ok(self.convert(rv, got, gr, ty, repr))
+            }
+            l @ (crate::api::Lower::Todo | crate::api::Lower::Refused(_)) => {
+                err(self.file, span, l.unbuilt(what.0, what.1).unwrap())
+            }
+            _ => {
+                err(
+                    self.file,
+                    span,
+                    format!("`{}.{}` needs a lowering the table cannot spell", what.0, what.1),
+                )
+            }
+        }
+    }
+
     pub(in crate::build) fn member_on(
         &mut self,
         recv: (Operand, Ty, Repr),
@@ -559,7 +609,7 @@ impl<'a> Builder<'a> {
         // arm for it: `p.length` was "not supported yet in the MIR builder" on
         // a value that is a string.
         let base = ot.inner().widen_lits();
-        if matches!(&base, Ty::Fn(signature) if self.a.cast_reads.contains(&node) || signature.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())) {
+        if matches!(&base, Ty::Fn(signature) if prop == "prototype" || self.a.cast_reads.contains(&node) || signature.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())) {
             return Ok(self.function_property_get(o, prop, &ty, repr));
         }
 
@@ -599,55 +649,7 @@ impl<'a> Builder<'a> {
             return Ok((rv, out, sig.ret_repr));
         }
         if let Some(m) = crate::api::property_on(&base, prop) {
-            let what = (m.surface, m.name);
-            match m.lower {
-                crate::api::Lower::Rt(name, spec) => {
-                    let Some(rt) = crate::rt::find(name) else {
-                        return err(self.file, span, format!("the runtime has no `{name}`"));
-                    };
-                    let out = (m.ret)(&base);
-                    let args =
-                        self.table_args(spec, &[], 0, Some(&o), Some(&base), span, what, &out)?;
-                    let out_repr = if rt.ret == "i64" { Repr::Int } else { Repr::F64 };
-                    let rv = self.rt_call(rt.name, args, out.clone(), out_repr);
-                    return Ok(self.convert(rv, out, out_repr, &ty, repr));
-                }
-                // A property whose answer is settled while compiling, which
-                // `SharedArrayBuffer.growable` is: nothing here can make a
-                // growable one, so the read is the value. The receiver has
-                // already been evaluated, so a side effect in it still
-                // happens; what is dropped is only the load.
-                crate::api::Lower::Const(l) => {
-                    let out = (m.ret)(&base);
-                    let got =
-                        if matches!(l, crate::api::Lit::Int(_)) { Repr::Int } else { Repr::F64 };
-                    let c = self.lit(l);
-                    return Ok(self.convert(
-                        RValue::Use(Operand::Const(c)),
-                        out,
-                        got,
-                        &ty,
-                        repr,
-                    ));
-                }
-                // A property the compiler builds rather than reads, which
-                // `MessageEvent.data` is: the value comes out from under one
-                // of three tags and choosing between them is control flow.
-                crate::api::Lower::CustomProp(f) => {
-                    let (rv, got, gr) = f(self, Some((o, base)), span)?;
-                    return Ok(self.convert(rv, got, gr, &ty, repr));
-                }
-                l @ (crate::api::Lower::Todo | crate::api::Lower::Refused(_)) => {
-                    return err(self.file, span, l.unbuilt(what.0, what.1).unwrap())
-                }
-                _ => {
-                    return err(
-                        self.file,
-                        span,
-                        format!("`{}.{}` needs a lowering the table cannot spell", what.0, what.1),
-                    )
-                }
-            }
+            return self.builtin_property_value(o, base, m, &ty, repr, span);
         }
 
         if matches!(base, Ty::Controller | Ty::Signal) {
@@ -932,6 +934,25 @@ impl<'a> Builder<'a> {
         let o = self.snapshot(o, &ot, _or, impure);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+        if matches!(ot, Ty::Indexed { .. }) {
+            let declared = match self.a.index_plan(self.scope, index.node_id()) {
+                Some(crate::infer::IndexKey::Named(name)) => self.a.data_member(ot.inner(), name).is_some(),
+                Some(crate::infer::IndexKey::Set(_)) => true,
+                None => false,
+            };
+            if !declared {
+                let (rv, kt, kr) = self.expr(index)?;
+                let key = self.materialise(rv, kt.clone(), kr);
+                let key = self.to_string_op(key, &kt, kr, index.span())?;
+                let rv = if let Ty::Iface(view) = ot.inner() {
+                    self.view_index_get(o, *view, key)
+                } else {
+                    let getter = self.property_getter(&ot)?;
+                    RValue::Call { func: Callee::Static(getter), args: vec![o, key] }
+                };
+                return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
+            }
+        }
         // A union whose members are all arrays, which the checker types as the
         // element they agree on. Which member the cell holds does not change
         // the read: an array and a `RegExpMatchArray` are the same `TsArray`,
@@ -1043,6 +1064,31 @@ impl<'a> Builder<'a> {
         // `get<T, K extends keyof T>(o, k)`, where the index is a parameter
         // and the literal is what this instantiation settled `K` on.
         if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Fn(_)) {
+            if let Some(crate::infer::IndexKey::Set(names)) = self.a.index_plan(self.scope, index.node_id()).cloned() {
+                let (rv, kt, kr) = self.expr(index)?;
+                let key = self.materialise(rv, kt, kr);
+                let output = self.temp(ty.clone(), repr);
+                let join = self.fresh();
+                for name in names {
+                    let literal = self.intern(&name);
+                    let test = self.rt_call("ts_str_eq", vec![key.clone(), Operand::Const(Const::Str(literal))], Ty::Bool, Repr::Int);
+                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                    let found = self.fresh();
+                    let next = self.fresh();
+                    self.terminate(Term::If { cond, then: found, else_: next });
+                    self.start(found);
+                    let (rv, got, r) = self.member_on((o.clone(), ot.clone(), _or), &name, node, span)?;
+                    let (rv, _, _) = self.convert(rv, got, r, &ty, repr);
+                    self.emit(StmtKind::Assign(Place::Local(output), rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(next);
+                }
+                let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(invalid));
+                self.terminate(Term::Unreachable);
+                self.start(join);
+                return Ok((RValue::Use(Operand::Copy(Place::Local(output))), ty, repr));
+            }
             let Some(name) = self.evaluated_index_key(index)? else {
                 return err(
                     self.file,
@@ -1121,7 +1167,7 @@ impl<'a> Builder<'a> {
                 // going outside traps. Under noUncheckedIndexedAccess it is
                 // `T | undefined` and going outside yields undefined, which
                 // means the read itself is a branch.
-                if !ty.is_opt() || self.proved_in_range(node) {
+                if (!ty.is_opt() && !matches!(ty, Ty::Unknown | Ty::Any)) || self.proved_in_range(node) {
                     self.bounds_check(o, idx.clone(), node, whole);
                     let load = RValue::Load(Place::Index { base: l, index: Box::new(idx) });
                     let (load, elem_ty, er) = match ot.inner() {

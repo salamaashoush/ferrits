@@ -70,9 +70,6 @@ members! {
         fn values(_) -> _ from values_ty = Lower::Custom(crate::build::lower::object::statik);
         fn entries(_) -> _ from entries_ty = Lower::Custom(crate::build::lower::object::statik);
 
-        // Every own property of an object here is enumerable, there being no
-        // way in this subset to define one that is not, so this and `keys`
-        // answer the same list.
         fn getOwnPropertyNames(_) -> _ from keys_ty =
             Lower::Custom(crate::build::lower::object::statik);
 
@@ -108,8 +105,7 @@ members! {
         // them ask.
         fn freeze(Str) -> Str = Lower::Refused(FREEZE);
         fn isFrozen(Str) -> Bool = Lower::Refused(FREEZE);
-        // An object has no prototype to read, to set, or to leave off.
-        fn setPrototypeOf(Str, Str) -> Str = Lower::Refused(PROTO);
+        fn setPrototypeOf(_, _) -> _ from set_prototype_ty = Lower::Custom(crate::build::lower::object::set_prototype);
         fn getPrototypeOf(Str) -> Str = Lower::Refused(PROTO);
         fn create(Str) -> Str = Lower::Refused(PROTO);
         // Node's answer is an object with a null prototype, which
@@ -154,6 +150,31 @@ const DESCRIPTOR: &str = "every property of a layout here is a writable, \
                           enumerable, configurable data property, so a \
                           descriptor has nothing to say and nothing to change";
 
+fn set_prototype_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let [target, prototype] = r.args() else { return Err("`Object.setPrototypeOf` needs two arguments".into()) };
+    let result = target.clone();
+    if prototype.is_opt() && *prototype != Ty::Null {
+        return Err("a nullable prototype needs null and undefined dispatch".into());
+    }
+    if !matches!(target.inner(), Ty::Fn(_) | Ty::Iface(_) | Ty::Unknown)
+        && !matches!(target.inner(), Ty::Shape(shape) if r.uses_view(*shape))
+    {
+        return Err("setting this object's prototype needs dynamic object storage".into());
+    }
+    match prototype.inner() {
+        Ty::Shape(shape) => {
+            for field in r.fields_of(*shape) { r.compatible(&field.ty, &Ty::Unknown); }
+        }
+        Ty::Dict(value) => { r.compatible(value, &Ty::Unknown); }
+        Ty::Fn(_) | Ty::Null => {}
+        Ty::Unknown => r.require_dynamic_prototypes(),
+        _ => return Err("this prototype needs a dynamic property lookup adapter".into()),
+    }
+    r.compatible(prototype, &Ty::Unknown);
+    r.compatible(target, &Ty::Unknown);
+    Ok(result)
+}
+
 /// The layout the argument is, or the message saying it is not one.
 fn shape_of(r: &dyn Ret, what: &str) -> Result<Vec<crate::infer::Field>, String> {
     let Some(t) = r.args().first() else {
@@ -193,7 +214,7 @@ fn one_field_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
 
 fn has_own_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     match r.args().first().map(Ty::inner) {
-        Some(Ty::Shape(_) | Ty::Dict(_)) => Ok(Ty::Bool),
+        Some(Ty::Shape(_) | Ty::Iface(_) | Ty::Dict(_) | Ty::Fn(_) | Ty::Union(_) | Ty::Sum(_)) => Ok(Ty::Bool),
         // A `Map` is not an object with those keys as properties, and node
         // answers `false` for every one of them. Refusing says so; answering
         // would be the wrong half of a divergence nobody would look for.

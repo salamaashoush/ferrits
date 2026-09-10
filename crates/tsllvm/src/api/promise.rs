@@ -9,7 +9,7 @@ use super::*;
 
 members! {
     "Promise" {
-        fn all(_) -> _ from all_ty = Lower::Custom(crate::build::lower::promise::statik);
+        fn all(_) -> _ tuples [0] from all_ty = Lower::Custom(crate::build::lower::promise::statik);
         fn race(_) -> _ from race_ty = Lower::Custom(crate::build::lower::promise::statik);
         fn any(_) -> _ from any_ty = Lower::Custom(crate::build::lower::promise::statik);
         fn allSettled(_) -> _ from all_settled_ty = Lower::Custom(crate::build::lower::promise::statik);
@@ -73,6 +73,18 @@ fn element(r: &dyn Ret, what: &str) -> Result<Ty, String> {
 }
 
 fn all_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    if let Some(Ty::Tuple(items)) = r.args().first().map(Ty::inner) {
+        let mut values = crate::ty::TupleTy::default();
+        for (index, item) in items.iter().enumerate() {
+            let value = match item.inner() { Ty::Promise(value) => (**value).clone(), _ => item.clone() };
+            let promise = Ty::Promise(Box::new(value.clone()));
+            if !r.compatible(&promise, &Ty::Promise(Box::new(Ty::Unknown))) {
+                return Err(format!("`Promise.all` cannot retain a `{value}` result"));
+            }
+            values.push(if value == Ty::Void { Ty::Undef } else { value }, items.is_optional(index));
+        }
+        return Ok(Ty::Promise(Box::new(Ty::Tuple(values))));
+    }
     let e = element(r, "all")?;
     Ok(Ty::Promise(Box::new(Ty::Array(Box::new(e)))))
 }
@@ -119,9 +131,9 @@ fn with_resolvers_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let resolve = Ty::Fn(Box::new(FnTy::new(vec![t.clone()], Ty::Void)));
     let reject = Ty::Fn(Box::new(FnTy::new(vec![Ty::Class("Error".into())], Ty::Void)));
     let fields = vec![
-        Field { name: "promise".into(), ty: Ty::Promise(Box::new(t)), repr: Repr::F64 },
-        Field { name: "reject".into(), ty: reject, repr: Repr::F64 },
-        Field { name: "resolve".into(), ty: resolve, repr: Repr::F64 },
+        Field { optional: false, name: "promise".into(), ty: Ty::Promise(Box::new(t)), repr: Repr::F64 },
+        Field { optional: false, name: "reject".into(), ty: reject, repr: Repr::F64 },
+        Field { optional: false, name: "resolve".into(), ty: resolve, repr: Repr::F64 },
     ];
     Ok(Ty::Shape(r.intern_shape(fields)))
 }

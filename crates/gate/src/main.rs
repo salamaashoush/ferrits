@@ -50,6 +50,7 @@ const GROUPS: &[Group] = &[
     Group { name: "tsan", doc: "every threaded example under the thread sanitiser", in_check: true, build: groups::sanitize::tsan_checks },
     Group { name: "tui", doc: "golden escape streams, grapheme widths, every TERM", in_check: true, build: groups::tui::checks },
     Group { name: "verify", doc: "every benchmark byte-identical to node", in_check: true, build: groups::verify::checks },
+    Group { name: "performance", doc: "core patterns against fixed instruction and native/Bun timing baselines", in_check: false, build: bench::checks },
     Group { name: "pg", doc: "what postgres refuses about a program, decided while compiling", in_check: true, build: groups::scripts::pg },
     Group { name: "gfx", doc: "the pixel-free half of the graphics gate", in_check: true, build: groups::scripts::gfx },
     Group { name: "values", doc: "value-style code allocates nothing", in_check: true, build: groups::scripts::values },
@@ -137,6 +138,10 @@ fn parse(argv: &[String]) -> Args {
             "--no-cache" => a.use_cache = false,
             "--no-build" => a.build = false,
             "--timeout" => a.timeout = Duration::from_secs(value(&mut it, arg).parse().unwrap_or_else(|_| fatal("--timeout needs seconds"))),
+            "--json" if a.command == "bench" => {
+                a.rest.push(arg.clone());
+                a.rest.push(value(&mut it, arg));
+            }
             "--json" => a.json = Some(PathBuf::from(value(&mut it, arg))),
             "--junit" => a.junit = Some(PathBuf::from(value(&mut it, arg))),
             "--profile" => {
@@ -222,7 +227,7 @@ fn main() {
     );
 
     if args.command == "bench" {
-        let ok = bench::main(&ctx, &args.rest);
+        let ok = sched::exclusively(&ctx, || bench::main(&ctx, &args.rest));
         std::process::exit(i32::from(!ok));
     }
     if args.command == "tui-update" {

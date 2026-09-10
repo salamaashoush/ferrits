@@ -101,12 +101,13 @@ pub fn elem_kind(t: &crate::ty::Ty, int_repr: bool) -> i32 {
 pub fn any_kind(t: &crate::ty::Ty, int_repr: bool) -> i32 {
     use crate::ty::Ty;
     match t {
+        Ty::Opt(inner, _) if inner.is_num() => 8,
         // A value that may be absent is a pointer either side: the null
         // pointer is `undefined` and the singleton is `null`, and both have
         // the tag zero the encoding gives them. An optional number is a spare
         // NaN instead, which no tag can be read out of.
         Ty::Opt(inner, _) if inner.is_ptr() => any_kind(inner, int_repr),
-        Ty::Unknown => 1,
+        Ty::Unknown | Ty::Any => 1,
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 2,
         Ty::Num | Ty::NumSet(_) => {
             if int_repr {

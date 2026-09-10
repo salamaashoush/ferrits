@@ -40,3 +40,26 @@ class Label {
 }
 const put = new Label("top").put.bind(new Label("top"));
 console.log(put(4, "em"), put(5, "px"));
+
+console.log(greet("Salama", undefined, 2), scaled(3, undefined));
+console.log(new Box2(3, undefined).area(), joined("x", undefined));
+
+function nullable(value: number | null = 1.25): number | null { return value; }
+const nullableArrow = (value: number | null = 2.5): number | null => value;
+console.log(nullable(), nullable(undefined), nullable(null), nullableArrow(null));
+
+function beforeRequired(first: number = 1.25, second: number): number { return first + second; }
+console.log(beforeRequired(undefined, 2.5), beforeRequired(3.5, 2.5));
+
+function defaultWithRest(first: number = 1.25, ...rest: number[]): void {
+  console.log(first, rest.length, arguments.length, arguments[0]);
+}
+defaultWithRest();
+defaultWithRest(undefined, 2.5, 3.5);
+
+function sumRest(first: number, second: number = 0.25, ...rest: number[]): number {
+  let result = first + second;
+  for (const value of rest) result += value;
+  return result;
+}
+console.log(sumRest(0, undefined, 1.25, 2.5));

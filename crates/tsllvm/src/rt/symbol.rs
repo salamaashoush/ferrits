@@ -11,6 +11,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_symbol_new", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
     // `Symbol.for(key)`, the one place two symbols are the same one.
     rt("ts_symbol_for", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_symbol_well_known", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_symbol_key_for", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_symbol_description", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_symbol_has_description", "i32", &["ptr"], Flag::NOUNWIND),

@@ -115,6 +115,7 @@ pub fn seal(body: &mut Body) {
     if body.coroutine.is_none() {
         return;
     }
+    let reject = rejection_helper(body);
     for b in 0..body.blocks.len() {
         if !matches!(body.blocks[b].term, Term::Resume) {
             continue;
@@ -124,13 +125,18 @@ pub fn seal(body: &mut Body) {
         blk.catches = true;
         blk.stmts.push(Stmt::new(
             StmtKind::Eval(RValue::Call {
-                func: Callee::Runtime("ts_task_reject_current"),
+                func: Callee::Runtime(reject),
                 args: Vec::new(),
             }),
             span,
         ));
         blk.term = Term::Return(None);
     }
+}
+
+pub fn rejection_helper(body: &Body) -> &'static str {
+    if body.is_generator && !body.is_async { "ts_gen_reject_current" }
+    else { "ts_task_reject_current" }
 }
 
 /// Where this body's frame is and how to reach it.

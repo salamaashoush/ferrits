@@ -31,11 +31,17 @@ pub struct Check {
     pub group: &'static str,
     pub name: String,
     pub body: Body,
+    pub exclusive: bool,
 }
 
 impl Check {
     pub fn new(group: &'static str, name: impl Into<String>, body: impl Fn(&Ctx) -> Outcome + Send + Sync + 'static) -> Check {
-        Check { group, name: name.into(), body: Box::new(body) }
+        Check { group, name: name.into(), body: Box::new(body), exclusive: false }
+    }
+
+    pub fn exclusive(mut self) -> Self {
+        self.exclusive = true;
+        self
     }
 
     pub fn id(&self) -> String {
@@ -73,8 +79,8 @@ pub fn run_all(ctx: &Ctx, mut checks: Vec<Check>) -> Vec<Result> {
     let started = Instant::now();
 
     // The bodies are moved out so the pool borrows a slice of them.
-    let bodies: Vec<(&'static str, String, Body)> =
-        checks.drain(..).map(|c| (c.group, c.name, c.body)).collect();
+    let bodies: Vec<(&'static str, String, Body, bool)> =
+        checks.drain(..).map(|c| (c.group, c.name, c.body, c.exclusive)).collect();
 
     let slots = Slots::open(ctx);
     std::thread::scope(|s| {
@@ -86,8 +92,8 @@ pub fn run_all(ctx: &Ctx, mut checks: Vec<Check>) -> Vec<Result> {
                         break;
                     }
                     let idx = order[i];
-                    let (group, name, body) = &bodies[idx];
-                    let slot = slots.take();
+                    let (group, name, body, exclusive) = &bodies[idx];
+                    let slot = if *exclusive { slots.take_all() } else { vec![slots.take()] };
                     let t = Instant::now();
                     let outcome = body(ctx);
                     let elapsed = t.elapsed();
@@ -135,6 +141,11 @@ struct Slots {
 /// A held slot; dropping the file releases the lock.
 struct Slot(#[expect(dead_code, reason = "held for the lock alone")] Option<std::fs::File>);
 
+pub fn exclusively<T>(ctx: &Ctx, body: impl FnOnce() -> T) -> T {
+    let _slots = Slots::open(ctx).take_all();
+    body()
+}
+
 impl Slots {
     fn open(ctx: &Ctx) -> Slots {
         let n = match std::env::var("TSLLVM_GATE_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -162,6 +173,15 @@ impl Slots {
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(100));
         }
+    }
+
+    fn take_all(&self) -> Vec<Slot> {
+        self.files.iter().map(|path| {
+            let file = std::fs::File::create(path)
+                .unwrap_or_else(|e| crate::fatal(&format!("performance slot {}: {e}", path.display())));
+            file.lock().unwrap_or_else(|e| crate::fatal(&format!("performance slot lock: {e}")));
+            Slot(Some(file))
+        }).collect()
     }
 }
 
@@ -487,4 +507,39 @@ pub fn write_junit(results: &[Result], path: &std::path::Path) {
 
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Slots;
+    use std::sync::mpsc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn exclusive_measurement_waits_for_workers_and_holds_every_slot() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("tsllvm-performance-lock-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let files = vec![root.join("0"), root.join("1")];
+        let slots = Slots { files: files.clone() };
+        let worker = slots.take();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            tx.send(slots.take_all()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(rx.recv_timeout(Duration::from_millis(20)), Err(mpsc::RecvTimeoutError::Timeout)));
+        drop(worker);
+        let held = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        for path in &files {
+            let file = std::fs::File::open(path).unwrap();
+            assert!(file.try_lock().is_err());
+        }
+        drop(held);
+        thread.join().unwrap();
+        for path in files { std::fs::remove_file(path).unwrap(); }
+        std::fs::remove_dir(root).unwrap();
+    }
 }

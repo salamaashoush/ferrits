@@ -4,9 +4,15 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-enum SyncIterator {
+pub(in crate::build) enum SyncIterator {
     Generator,
     Iterator,
+}
+
+impl SyncIterator {
+    fn close(self) -> &'static str {
+        match self { Self::Generator => "ts_gen_close", Self::Iterator => "ts_iter_close" }
+    }
 }
 
 impl<'a> Builder<'a> {
@@ -157,7 +163,8 @@ impl<'a> Builder<'a> {
                 };
                 let (rv, t, r) = self.expr(init)?;
                 let src = self.materialise(rv, t.clone(), r);
-                self.bind_pattern(&d.id, src, &t, r)?;
+                let pattern_ty = if self.node_ty(init.node_id()) == Ty::Any { Ty::Any } else { t };
+                self.bind_pattern(&d.id, src, &pattern_ty, r)?;
                 continue;
             };
             let Some(sym) = self.sym_of(id) else { continue };
@@ -468,6 +475,15 @@ impl<'a> Builder<'a> {
                 Ok(())
             }
             BindingPattern::ArrayPattern(a) => {
+                if *src_ty == Ty::Any {
+                    let iterator = self.boxed_iterator(src)?;
+                    return self.bind_iterator_pattern(a, iterator, &Ty::Any, SyncIterator::Iterator);
+                }
+                match src_ty.inner() {
+                    Ty::Gen(elem) => return self.bind_iterator_pattern(a, src, elem, SyncIterator::Generator),
+                    Ty::Iter(elem) => return self.bind_iterator_pattern(a, src, elem, SyncIterator::Iterator),
+                    _ => {}
+                }
                 for (i, el) in a.elements.iter().enumerate() {
                     let Some(el) = el else { continue };
                     let (rv, ety, er) = self.element_of(src.clone(), src_ty, i, a.span)?;
@@ -519,7 +535,7 @@ impl<'a> Builder<'a> {
             }
             BindingPattern::AssignmentPattern(p) => {
                 // `{ x = 1 }` takes the default when the field is undefined.
-                let is_missing = self.is_nullish(src.clone(), src_ty);
+                let is_missing = self.is_undefined(src.clone(), src_ty);
                 let out = self.temp(src_ty.clone(), src_repr);
                 self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(src)));
                 let use_default = self.fresh();
@@ -593,6 +609,65 @@ impl<'a> Builder<'a> {
                 format!("destructuring {other} is not supported yet in the MIR builder"),
             ),
         }
+    }
+
+    fn bind_iterator_pattern(
+        &mut self, pattern: &'a ArrayPattern<'a>, subject: Operand, elem: &Ty, kind: SyncIterator,
+    ) -> R<()> {
+        let done = self.temp(Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(done), RValue::Use(Operand::Const(Const::Bool(false)))));
+        let close_pad = self.fresh();
+        self.body.blocks[close_pad as usize].catches = true;
+        for binding in &pattern.elements {
+            let ty = elem.clone().opt();
+            let value = self.temp(ty.clone(), Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(value), RValue::Use(Operand::Const(Const::Undef))));
+            let step = self.fresh();
+            let yielded = self.fresh();
+            let exhausted = self.fresh();
+            let join = self.fresh();
+            self.terminate(Term::If { cond: Operand::Copy(Place::Local(done)), then: join, else_: step });
+            self.start(step);
+            let raw = self.sync_iteration_step(subject.clone(), elem, kind, yielded, exhausted)?;
+            let (rv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &ty, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(value), rv));
+            self.terminate(Term::Goto(join));
+            self.start(exhausted);
+            self.emit(StmtKind::Assign(Place::Local(done), RValue::Use(Operand::Const(Const::Bool(true)))));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            if let Some(binding) = binding {
+                self.unwind.push(close_pad);
+                self.bind_pattern(binding, Operand::Copy(Place::Local(value)), &ty, Repr::F64)?;
+                self.unwind.pop();
+            }
+        }
+        if let Some(rest) = &pattern.rest {
+            let ty = Ty::Array(Box::new(elem.clone()));
+            let repr = self.elem_r(elem);
+            let out = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: vec![] }, ty.clone(), Repr::F64);
+            let head = self.fresh();
+            let yielded = self.fresh();
+            let end = self.fresh();
+            self.terminate(Term::If { cond: Operand::Copy(Place::Local(done)), then: end, else_: head });
+            self.start(head);
+            let raw = self.sync_iteration_step(subject.clone(), elem, kind, yielded, end)?;
+            let (rv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, elem, repr);
+            let value = self.materialise(rv, elem.clone(), repr);
+            self.push_array(&out, value, elem, repr);
+            self.terminate(Term::Goto(head));
+            self.start(end);
+            self.bind_pattern(&rest.argument, out, &ty, Repr::F64)?;
+        } else {
+            let call = self.rt_call(kind.close(), vec![subject.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+        }
+        let end = self.fresh();
+        self.terminate(Term::Goto(end));
+        self.start(close_pad);
+        self.close_iterator_on_throw(subject, kind.close())?;
+        self.start(end);
+        Ok(())
     }
 
     /// One positional element, for an array or tuple destructuring binding.
@@ -1012,7 +1087,7 @@ impl<'a> Builder<'a> {
         self.unwind.push(catch_b);
         let depth = self.cleanups.len();
         if let Some(f) = &t.finalizer {
-            self.cleanups.push(Cleanup::Finally(f));
+            self.cleanups.push(Cleanup::Finally { block: f, unwind_depth: self.unwind.len() - 1 });
         }
         self.scoped(&t.block.body)?;
         // Falling off the end owes the same work every other exit does.
@@ -1026,7 +1101,7 @@ impl<'a> Builder<'a> {
         self.start(catch_b);
         let catch_depth = self.cleanups.len();
         if let Some(f) = &t.finalizer {
-            self.cleanups.push(Cleanup::Finally(f));
+            self.cleanups.push(Cleanup::Finally { block: f, unwind_depth: self.unwind.len() });
         }
         if let Some(handler) = &t.handler {
             if let Some(param) = &handler.param {
@@ -1090,73 +1165,66 @@ impl<'a> Builder<'a> {
     /// an iterator: the length is read once per turn and the element is loaded
     /// directly, which is what lets the bounds check fall away.
     /// `for (const v of gen())`, one `next()` per turn.
-    /// The generator a value of the program's own is walked by, where it
+    /// The iterator a value of the program's own is walked by, where it
     /// declared one, and what it hands over.
     ///
     /// `for...of` and a spread both come here, so a class is iterable in one
     /// place rather than two. `want_async` picks the member the way the loop
     /// asked for it: `for await` reads `[Symbol.asyncIterator]` where there is
     /// one and the sync member otherwise, awaiting each value as node does.
-    /// The flag that comes back says which was found, because that decides
-    /// which loop steps it.
-    pub(in crate::build) fn iteration_generator(
+    /// The result type determines which loop steps it.
+    pub(in crate::build) fn iteration_method(
         &mut self,
         subject: &Operand,
         cname: &str,
         want_async: bool,
-    ) -> R<Option<(Operand, Ty, bool)>> {
+    ) -> R<Option<(Operand, Ty, Ty)>> {
         let pick = |me: &Self, name: &str, is_async: bool| {
-            me.a
-                .classes
-                .get(cname)
-                .and_then(|ci| ci.methods.get(name))
-                .filter(|sig| sig.is_generator && sig.is_async == is_async)
-                .map(|sig| (name.to_string(), sig.clone()))
+            me.a.iterator_method(cname, is_async)
+                .map(|(sig, elem)| (name.to_string(), sig.clone(), elem))
         };
         let found = want_async
             .then(|| pick(self, crate::infer::ASYNC_ITERATOR, true))
             .flatten()
             .or_else(|| pick(self, crate::infer::ITERATOR, false));
-        let Some((name, sig)) = found else { return Ok(None) };
+        let Some((name, sig, elem)) = found else { return Ok(None) };
         let member = crate::infer::VSlot::Method(name);
-        let elem = sig.yields.clone();
-        let out = if sig.is_async {
-            Ty::AsyncGen(Box::new(elem.clone()))
-        } else {
-            Ty::Gen(Box::new(elem.clone()))
-        };
+        let out = sig.call_result();
         let func = match self.virtual_slot(cname, &member) {
             Some(slot) => Callee::Virtual { recv: subject.clone(), class: cname.to_string(), slot },
             None => Callee::Static(
                 self.exact_impl(cname, &member).unwrap_or_else(|| sig.ll_name.clone()),
             ),
         };
-        let rv = self.call_with(func, vec![subject.clone()], out.clone(), Repr::F64);
-        let held = self.materialise(rv, out, Repr::F64);
-        Ok(Some((held, elem, sig.is_async)))
+        let packed = self.lower_arguments(&[], self.span, &sig.params, &sig.param_repr, sig.rest)?;
+        let mut args = self.named_arguments(packed, &sig);
+        args.insert(0, subject.clone());
+        let rv = self.call_with(func, args, out.clone(), Repr::F64);
+        let held = self.materialise(rv, out.clone(), Repr::F64);
+        Ok(Some((held, elem, out)))
     }
 
     /// Advance a synchronous producer, branch on completion, and load the
     /// yielded value only on the successful edge.
-    fn sync_iteration_step(
+    pub(in crate::build) fn sync_iteration_step(
         &mut self, subject: Operand, elem: &Ty, kind: SyncIterator,
         yielded: BlockId, end: BlockId,
-    ) -> Operand {
+    ) -> R<Operand> {
         match kind {
             SyncIterator::Generator => {
                 let call = self.rt_call("ts_gen_next", vec![subject.clone()], Ty::Bool, Repr::Int);
                 let got = self.into_temp(call, Ty::Bool, Repr::Int);
                 self.terminate(Term::If { cond: got, then: yielded, else_: end });
                 self.start(yielded);
-                let call = self.rt_call("ts_gen_value", vec![subject], Ty::Num, Repr::Int);
+                let call = self.rt_call("ts_gen_value", vec![subject.clone()], Ty::Num, Repr::Int);
                 let bits = self.into_temp(call, Ty::Num, Repr::Int);
-                self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64)
+                self.unpack_generator_value(subject, bits, elem, Repr::F64)
             }
             SyncIterator::Iterator => {
                 let (slot, done) = self.iterator_step(subject, elem);
                 self.terminate(Term::If { cond: done, then: end, else_: yielded });
                 self.start(yielded);
-                self.into_temp(RValue::Load(Place::Cell(slot)), elem.clone(), Repr::F64)
+                Ok(self.into_temp(RValue::Load(Place::Cell(slot)), elem.clone(), Repr::F64))
             }
         }
     }
@@ -1175,7 +1243,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let raw = self.sync_iteration_step(subject, &elem, kind, body_b, end);
+        let raw = self.sync_iteration_step(subject.clone(), &elem, kind, body_b, end)?;
         let er = self.elem_r(&elem);
         let v = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &elem, er);
         let v = self.materialise(v.0, elem.clone(), er);
@@ -1188,14 +1256,46 @@ impl<'a> Builder<'a> {
         } else {
             (v, elem, er)
         };
+        let close_pad = self.fresh();
+        self.body.blocks[close_pad as usize].catches = true;
+        self.unwind.push(close_pad);
         self.bind_pattern(&d.id, v, &elem, er)?;
 
+        let cleanup_depth = self.cleanups.len();
+        self.cleanups.push(Cleanup::Iterator { value: subject.clone(), close: kind.close() });
         self.loops.push(LoopTargets { brk: end, cont: Some(head), finally_depth: self.cleanups.len() });
         self.stmt(&s.body)?;
         self.loops.pop();
         self.terminate(Term::Goto(head));
+        self.unwind.pop();
+        self.start(close_pad);
+        self.close_iterator_on_throw(subject, kind.close())?;
 
         self.start(end);
+        self.run_cleanups(cleanup_depth)?;
+        self.cleanups.truncate(cleanup_depth);
+        Ok(())
+    }
+
+    fn close_iterator_on_throw(&mut self, subject: Operand, close: &'static str) -> R<()> {
+        let call = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
+        let error = self.into_temp(call, Ty::Unknown, Repr::F64);
+        let ignore = self.fresh();
+        let rethrow = self.fresh();
+        self.body.blocks[ignore as usize].catches = true;
+        self.unwind.push(ignore);
+        let call = self.rt_call(close, vec![subject], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.unwind.pop();
+        self.terminate(Term::Goto(rethrow));
+        self.start(ignore);
+        let call = self.rt_call("ts_discard_exc", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.terminate(Term::Goto(rethrow));
+        self.start(rethrow);
+        let error = self.owned(RValue::Use(error), Ty::Unknown, Repr::F64);
+        let unwind = self.catch_target();
+        self.terminate(Term::Throw { value: error, unwind });
         Ok(())
     }
 
@@ -1297,7 +1397,7 @@ impl<'a> Builder<'a> {
         self.start(head);
         let (p, bits) = self.agen_step(subject.clone(), &elem, s.span, step.next)?;
         let done = self.into_temp(
-            self.rt_call_args(step.done, vec![p]),
+            self.rt_call_args(step.done, vec![p.clone()]),
             Ty::Bool,
             Repr::Int,
         );
@@ -1306,7 +1406,7 @@ impl<'a> Builder<'a> {
 
         self.start(body_b);
         let er = self.elem_r(&elem);
-        let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
+        let raw = self.unpack_promise_value(p, bits, &elem, Repr::F64)?;
         let v = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &elem, er);
         let v = self.materialise(v.0, elem.clone(), er);
         self.bind_pattern(&d.id, v, &elem, er)?;
@@ -1436,7 +1536,7 @@ impl<'a> Builder<'a> {
             index: Box::new(Operand::Copy(Place::Local(idx))),
         });
         let v = self.into_temp(load, elem.clone(), er);
-        self.hand_over(v, elem, er);
+        self.hand_over(v, elem, er)?;
         self.emit(StmtKind::Assign(
             Place::Local(idx),
             RValue::Binary(
@@ -1458,8 +1558,10 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let v = self.sync_iteration_step(subject, &elem, kind, body_b, exit);
-        self.hand_over(v, elem, Repr::F64);
+        let v = self.sync_iteration_step(subject.clone(), &elem, kind, body_b, exit)?;
+        let value = self.yield_operand(v, elem.clone(), Repr::F64);
+        let delegate = matches!(kind, SyncIterator::Generator).then_some((subject, elem));
+        self.suspend_yield_from(value, delegate)?;
         self.terminate(Term::Goto(head));
 
         self.start(exit);
@@ -1475,7 +1577,7 @@ impl<'a> Builder<'a> {
         self.start(head);
         let (p, bits) = self.agen_step(subject, &elem, span, "ts_agen_step")?;
         let done = self.into_temp(
-            self.rt_call_args("ts_agen_step_done", vec![p]),
+            self.rt_call_args("ts_agen_step_done", vec![p.clone()]),
             Ty::Bool,
             Repr::Int,
         );
@@ -1483,8 +1585,8 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: done, then: exit, else_: body_b });
 
         self.start(body_b);
-        let v = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
-        self.hand_over(v, elem, Repr::F64);
+        let v = self.unpack_promise_value(p, bits, &elem, Repr::F64)?;
+        self.hand_over(v, elem, Repr::F64)?;
         self.terminate(Term::Goto(head));
 
         self.start(exit);
@@ -1496,7 +1598,12 @@ impl<'a> Builder<'a> {
     /// one's element being its own and not necessarily the same: `yield* ["a"]`
     /// in a `Generator<string | Uint8Array>` hands over a member of the sum.
     /// Then to a double, because that is how a generator carries a value.
-    fn hand_over(&mut self, v: Operand, ty: Ty, repr: Repr) {
+    fn hand_over(&mut self, v: Operand, ty: Ty, repr: Repr) -> R<()> {
+        let value = self.yield_operand(v, ty, repr);
+        self.suspend_yield(value)
+    }
+
+    fn yield_operand(&mut self, v: Operand, ty: Ty, repr: Repr) -> Operand {
         let (v, ty, repr) = match self.body.yields.clone() {
             Some(w) => {
                 let (rv, t, r) = self.convert(RValue::Use(v), ty, repr, &w, Repr::F64);
@@ -1505,10 +1612,45 @@ impl<'a> Builder<'a> {
             }
             None => (v, ty, repr),
         };
-        let value = self.coerce(v, ty, repr, Repr::F64);
+        self.coerce(v, ty, repr, Repr::F64)
+    }
+
+    pub(in crate::build) fn suspend_yield(&mut self, value: Operand) -> R<()> {
+        self.suspend_yield_from(value, None)
+    }
+
+    fn suspend_yield_from(&mut self, value: Operand, delegate: Option<(Operand, Ty)>) -> R<()> {
         let next = self.fresh();
         self.terminate(Term::Yield { value, ret: next });
         self.start(next);
+        if !self.body.is_async {
+            let call = self.rt_call("ts_gen_take_close", vec![], Ty::Bool, Repr::Int);
+            let closing = self.into_temp(call, Ty::Bool, Repr::Int);
+            let close = self.fresh();
+            let resume = self.fresh();
+            self.terminate(Term::If { cond: closing, then: close, else_: resume });
+            self.start(close);
+            if let Some((subject, elem)) = delegate {
+                let call = self.rt_call("ts_gen_close", vec![subject.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                let call = self.rt_call("ts_gen_done", vec![subject.clone()], Ty::Bool, Repr::Int);
+                let done = self.into_temp(call, Ty::Bool, Repr::Int);
+                let finish = self.fresh();
+                let yielded = self.fresh();
+                self.terminate(Term::If { cond: done, then: finish, else_: yielded });
+                self.start(yielded);
+                let call = self.rt_call("ts_gen_value", vec![subject.clone()], Ty::Num, Repr::Int);
+                let bits = self.into_temp(call, Ty::Num, Repr::Int);
+                let raw = self.unpack_generator_value(subject, bits, &elem, Repr::F64)?;
+                let value = self.yield_operand(raw, elem, Repr::F64);
+                self.terminate(Term::Yield { value, ret: next });
+                self.start(finish);
+            }
+            self.run_cleanups(0)?;
+            self.terminate(Term::Return(None));
+            self.start(resume);
+        }
+        Ok(())
     }
 
     fn for_of(&mut self, s: &'a ForOfStatement<'a>) -> R<()> {
@@ -1548,8 +1690,8 @@ impl<'a> Builder<'a> {
         // member where there is one and the sync one otherwise, which is the
         // choice the checker made and typed the binding from.
         if let Ty::Class(cname) = subject_ty.inner().clone() {
-            let Some((held, elem, is_async)) =
-                self.iteration_generator(&subject, &cname, s.r#await)?
+            let Some((held, elem, iterator)) =
+                self.iteration_method(&subject, &cname, s.r#await)?
             else {
                 return err(
                     self.file,
@@ -1557,10 +1699,11 @@ impl<'a> Builder<'a> {
                     format!("`{cname}` has no `[Symbol.iterator]` to walk it with"),
                 );
             };
-            return if is_async {
+            return if matches!(iterator, Ty::AsyncGen(_)) {
                 self.for_of_async_generator(s, d, held, elem, StepPair::AGEN)
             } else {
-                self.for_of_sync(s, d, held, elem, SyncIterator::Generator)
+                let kind = if matches!(iterator, Ty::Iter(_)) { SyncIterator::Iterator } else { SyncIterator::Generator };
+                self.for_of_sync(s, d, held, elem, kind)
             };
         }
         let (subject, subject_ty) = match subject_ty.inner().clone() {
@@ -2036,19 +2179,24 @@ impl<'a> Builder<'a> {
     /// Run everything owed above `depth`, innermost first.
     fn run_cleanups(&mut self, depth: usize) -> R<()> {
         for i in (depth..self.cleanups.len()).rev() {
-            match &self.cleanups[i] {
-                Cleanup::Finally(block) => {
-                    let block = *block;
-                    for st in &block.body {
-                        self.stmt(st)?;
-                    }
+            match self.cleanups[i].clone() {
+                Cleanup::Finally { block, unwind_depth } => {
+                    let pending = self.cleanups.split_off(i);
+                    let handlers = self.unwind.split_off(unwind_depth);
+                    let built = self.scoped(&block.body);
+                    self.unwind.extend(handlers);
+                    self.cleanups.extend(pending);
+                    built?;
+                }
+                Cleanup::Iterator { value, close } => {
+                    let call = self.rt_call(close, vec![value], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(call));
                 }
                 // A `return`, a `break` or a `continue` leaves the scope the
                 // same way falling off the end does, so it owes the same
                 // disposal. Nothing is in flight on this path, so a disposal
                 // that throws is the error the scope leaves with.
                 Cleanup::Dispose { local, ty } => {
-                    let (local, ty) = (*local, ty.clone());
                     self.dispose_sequence(local, &ty, false)?;
                 }
             }

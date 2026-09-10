@@ -62,7 +62,7 @@ impl<'a> Builder<'a> {
                 Operand::Const(Const::FnRef(format!("{name}.body"))),
                 fr,
                 Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
-                Operand::Const(Const::ElemOps(results)),
+                Operand::Const(Const::ValueOps(results)),
             ],
             ty.clone(),
             Repr::F64,

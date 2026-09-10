@@ -2,6 +2,7 @@
 //! chain lowers to.
 
 use super::*;
+use super::stmt::SyncIterator;
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn tuple_length(&mut self, value: &Operand, items: &crate::ty::TupleTy) -> Operand {
@@ -231,7 +232,7 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<Operand> {
         let owner = FieldOwner::Shape(si);
-        let optional = f.ty.nullish().is_some_and(|n| n.undef);
+        let optional = f.may_be_absent();
         let read = |b: &mut Self| {
             let load = RValue::Load(Place::Field { base, index: j, owner: FieldOwner::Shape(si) });
             let (rv, t, r) = b.convert(load, f.ty.clone(), f.repr, &want.ty, want.repr);
@@ -346,12 +347,13 @@ impl<'a> Builder<'a> {
                     // the same drain over the generator its iteration member
                     // answers, so `[...r]` and `for (const v of r)` reach it
                     // by one path.
-                    let generator = match st.inner() {
-                        Ty::Gen(_) => Some(src.clone()),
+                    let iterator = match st.inner() {
+                        Ty::Gen(elem) => Some((src.clone(), (**elem).clone(), SyncIterator::Generator)),
+                        Ty::Iter(elem) => Some((src.clone(), (**elem).clone(), SyncIterator::Iterator)),
                         Ty::Class(cname) => {
                             let cname = cname.clone();
-                            match self.iteration_generator(&src, &cname, false)? {
-                                Some((held, _, _)) => Some(held),
+                            match self.iteration_method(&src, &cname, false)? {
+                                Some((held, elem, ty)) => Some((held, elem, if matches!(ty, Ty::Iter(_)) { SyncIterator::Iterator } else { SyncIterator::Generator })),
                                 None => {
                                     return err(
                                         self.file,
@@ -363,8 +365,8 @@ impl<'a> Builder<'a> {
                         }
                         _ => None,
                     };
-                    if let Some(generator) = generator {
-                        self.drain_generator(out, generator, &elem, elem_repr);
+                    if let Some(iterator) = iterator {
+                        self.drain_iterator(out, iterator, &elem, elem_repr)?;
                         continue;
                     }
                     // Spreading a string walks it by code point, which is what
@@ -481,23 +483,15 @@ impl<'a> Builder<'a> {
     /// instead of a body: there is no intermediate array, because the only
     /// reason to build one would be to copy it into this one. A generator that
     /// never ends does not end here either, which is what it does in node.
-    fn drain_generator(&mut self, out: LocalId, generator: Operand, elem: &Ty, elem_repr: Repr) {
+    fn drain_iterator(&mut self, out: LocalId, (iterator, source, kind): (Operand, Ty, SyncIterator), elem: &Ty, elem_repr: Repr) -> R<()> {
         let head = self.fresh();
         let body = self.fresh();
         let end = self.fresh();
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let call = self.rt_call("ts_gen_next", vec![generator.clone()], Ty::Bool, Repr::Int);
-        let got = self.into_temp(call, Ty::Bool, Repr::Int);
-        self.terminate(Term::If { cond: got, then: body, else_: end });
-
-        self.start(body);
-        let bits =
-            self.into_temp(self.rt_call_args("ts_gen_value", vec![generator]), Ty::Num, Repr::Int);
-        self.used_rt.insert("ts_gen_value");
-        let raw = self.into_temp(RValue::FromBits(bits, elem.clone()), elem.clone(), Repr::F64);
-        let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, elem, elem_repr);
+        let raw = self.sync_iteration_step(iterator, &source, kind, body, end)?;
+        let (conv, _, _) = self.convert(RValue::Use(raw), source, Repr::F64, elem, elem_repr);
         let v = self.materialise(conv, elem.clone(), elem_repr);
         let slot = self.slot_temp(elem.clone(), elem_repr, &Operand::Copy(Place::Local(out)));
         let push = self.rt_call(
@@ -511,6 +505,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(end);
+        Ok(())
     }
 
     /// A template literal is a left-to-right fold of concatenations, with each
@@ -735,25 +730,7 @@ impl<'a> Builder<'a> {
         let at = Operand::Copy(Place::Local(idx));
         let read = RValue::Load(Place::Index { base, index: Box::new(at.clone()) });
         let e = self.into_temp(read, elem.clone(), elem_repr);
-        // Join treats null and undefined as empty entries; ordinary string
-        // conversion spells them out. Keep that distinction here for every
-        // caller of join, including array-to-number conversion.
-        let text = self.temp(Ty::Str, Repr::F64);
-        let absent = self.is_nullish(e.clone(), elem);
-        let empty = self.fresh();
-        let present = self.fresh();
-        let next = self.fresh();
-        self.terminate(Term::If { cond: absent, then: empty, else_: present });
-        self.start(empty);
-        let blank = self.intern("");
-        self.emit(StmtKind::Assign(Place::Local(text), RValue::Use(Operand::Const(Const::Str(blank)))));
-        self.terminate(Term::Goto(next));
-        self.start(present);
-        let value = self.to_string_op(e, elem, elem_repr, span)?;
-        self.emit(StmtKind::Assign(Place::Local(text), RValue::Use(value)));
-        self.terminate(Term::Goto(next));
-        self.start(next);
-        let text = Operand::Copy(Place::Local(text));
+        let text = self.join_element(e, elem, elem_repr, span)?;
         self.emit(StmtKind::Assign(
             Place::Index { base: out, index: Box::new(at) },
             RValue::Use(text),
@@ -777,6 +754,31 @@ impl<'a> Builder<'a> {
             Repr::F64,
         );
         Ok(self.into_temp(rv, Ty::Str, Repr::F64))
+    }
+
+    pub(in crate::build) fn join_element(
+        &mut self, value: Operand, ty: &Ty, repr: Repr, span: Span,
+    ) -> R<Operand> {
+        // Join treats null and undefined as empty entries; ordinary string
+        // conversion spells them out. Keep that distinction here for every
+        // caller of join, including array-to-number conversion.
+        let text = self.temp(Ty::Str, Repr::F64);
+        let absent = self.is_nullish(value.clone(), ty);
+        let empty = self.fresh();
+        let present = self.fresh();
+        let next = self.fresh();
+        self.terminate(Term::If { cond: absent, then: empty, else_: present });
+        self.start(empty);
+        let blank = self.intern("");
+        self.emit(StmtKind::Assign(Place::Local(text), RValue::Use(Operand::Const(Const::Str(blank)))));
+        self.terminate(Term::Goto(next));
+        self.start(present);
+        let value = self.to_string_op(value, ty, repr, span)?;
+        self.emit(StmtKind::Assign(Place::Local(text), RValue::Use(value)));
+        self.terminate(Term::Goto(next));
+        self.start(next);
+        let text = Operand::Copy(Place::Local(text));
+        Ok(text)
     }
 
     /// Nullish sentinels have the same representation even after a type
@@ -972,6 +974,25 @@ impl<'a> Builder<'a> {
         Ok(self.into_temp(rv, Ty::Str, Repr::F64))
     }
 
+    pub(in crate::build) fn bool_to_number(&mut self, o: Operand, want: Repr) -> Operand {
+        let out = self.temp(Ty::Num, want);
+        let yes = self.fresh();
+        let no = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: o, then: yes, else_: no });
+        for (b, n) in [(yes, 1i64), (no, 0)] {
+            self.start(b);
+            let k = match want {
+                Repr::Int => Const::Int(n),
+                _ => Const::F64((n as f64).to_bits()),
+            };
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(k))));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(join);
+        Operand::Copy(Place::Local(out))
+    }
+
     /// `Number(x)`, which is a conversion per shape the way `String(x)` is.
     ///
     /// It used to take a string and nothing else, which is not what node's
@@ -1008,22 +1029,7 @@ impl<'a> Builder<'a> {
             // a boolean is one machine bit here and a number is sixty-four or
             // a double, so there is no representation the two share.
             Ty::Bool | Ty::BoolLit(_) => {
-                let out = self.temp(Ty::Num, want);
-                let yes = self.fresh();
-                let no = self.fresh();
-                let join = self.fresh();
-                self.terminate(Term::If { cond: o, then: yes, else_: no });
-                for (b, n) in [(yes, 1i64), (no, 0)] {
-                    self.start(b);
-                    let k = match want {
-                        Repr::Int => Const::Int(n),
-                        _ => Const::F64((n as f64).to_bits()),
-                    };
-                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(k))));
-                    self.terminate(Term::Goto(join));
-                }
-                self.start(join);
-                Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Num, want))
+                Ok((RValue::Use(self.bool_to_number(o, want)), Ty::Num, want))
             }
             // The digits as a double, which loses precision past 2^53 exactly
             // as node's does.

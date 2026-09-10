@@ -20,8 +20,26 @@
 
 use rustc_hash::FxHashMap as HashMap;
 use crate::mir::*;
+use crate::ty::{Repr, Ty};
 
-pub fn run(body: &mut Body) -> usize {
+pub fn targets(bodies: &[Body]) -> HashMap<Ty, String> {
+    let mut targets: HashMap<Ty, Option<String>> = HashMap::default();
+    for body in bodies {
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                let StmtKind::Assign(Place::Local(local), RValue::Closure { func, .. }) = &stmt.kind else { continue };
+                let ty = body.ty_of(*local).inner();
+                if !matches!(ty, Ty::Fn(_)) { continue; }
+                targets.entry(ty.clone()).and_modify(|target| {
+                    if target.as_ref() != Some(func) { *target = None; }
+                }).or_insert_with(|| Some(func.clone()));
+            }
+        }
+    }
+    targets.into_iter().filter_map(|(ty, target)| target.map(|target| (ty, target))).collect()
+}
+
+pub fn run(body: &mut Body, targets: &HashMap<Ty, String>) -> usize {
     let n = body.locals.len();
     // `None` is "nothing assigned yet", `Some(None)` is "known to be unknown".
     let mut known: Vec<Option<Option<String>>> = vec![None; n];
@@ -89,10 +107,6 @@ pub fn run(body: &mut Body) -> usize {
             _ => None,
         })
         .collect();
-    if lookup.is_empty() {
-        return 0;
-    }
-
     let mut hits = 0;
     let mut rewrite = |func: &mut Callee| {
         let Callee::Closure(o) = func else { return };
@@ -113,5 +127,76 @@ pub fn run(body: &mut Body) -> usize {
             rewrite(func);
         }
     }
+    hits + guard_targets(body, targets)
+}
+
+fn guard_targets(body: &mut Body, targets: &HashMap<Ty, String>) -> usize {
+    let initial_blocks = body.blocks.len();
+    let mut hits = 0;
+    for block in 0..initial_blocks as BlockId {
+        let target = match &body.blocks[block as usize].term {
+            Term::Call { func, .. } => guarded_target(body, func, targets),
+            _ => None,
+        };
+        if let Some((closure, target)) = target {
+            let original = std::mem::replace(&mut body.blocks[block as usize].term, Term::Unreachable);
+            let Term::Call { func, args, dest, ret, unwind } = original else { unreachable!() };
+            let (direct, fallback) = branch_on_code(body, block, closure.clone(), &target);
+            body.blocks[direct as usize].term = Term::Call {
+                func: Callee::Lambda { func: target, closure }, args: args.clone(), dest: dest.clone(), ret, unwind,
+            };
+            body.blocks[fallback as usize].term = Term::Call { func, args, dest, ret, unwind };
+            hits += 1;
+        }
+        for index in (0..body.blocks[block as usize].stmts.len()).rev() {
+            let target = match &body.blocks[block as usize].stmts[index].kind {
+                StmtKind::Assign(_, RValue::Call { func, .. }) | StmtKind::Eval(RValue::Call { func, .. }) => {
+                    guarded_target(body, func, targets)
+                }
+                _ => None,
+            };
+            let Some((closure, target)) = target else { continue };
+            let join = body.new_block();
+            body.blocks[join as usize].stmts = body.blocks[block as usize].stmts.split_off(index + 1);
+            body.blocks[join as usize].term = std::mem::replace(&mut body.blocks[block as usize].term, Term::Unreachable);
+            let original = body.blocks[block as usize].stmts.pop().expect("call statement");
+            let mut specialized = original.clone();
+            match &mut specialized.kind {
+                StmtKind::Assign(_, RValue::Call { func, .. }) | StmtKind::Eval(RValue::Call { func, .. }) => {
+                    *func = Callee::Lambda { func: target.clone(), closure: closure.clone() };
+                }
+                _ => unreachable!(),
+            }
+            let (direct, fallback) = branch_on_code(body, block, closure, &target);
+            body.blocks[direct as usize].stmts.push(specialized);
+            body.blocks[direct as usize].term = Term::Goto(join);
+            body.blocks[fallback as usize].stmts.push(original);
+            body.blocks[fallback as usize].term = Term::Goto(join);
+            hits += 1;
+        }
+    }
     hits
+}
+
+fn guarded_target(body: &Body, callee: &Callee, targets: &HashMap<Ty, String>) -> Option<(Operand, String)> {
+    let Callee::Closure(closure) = callee else { return None };
+    let Some(Place::Local(local)) = closure.place() else { return None };
+    let target = targets.get(body.ty_of(*local).inner())?;
+    Some((closure.clone(), target.clone()))
+}
+
+fn branch_on_code(body: &mut Body, block: BlockId, closure: Operand, target: &str) -> (BlockId, BlockId) {
+    let code = body.new_temp(Ty::Undef, Repr::F64);
+    let matches = body.new_temp(Ty::Bool, Repr::Int);
+    let direct = body.new_block();
+    let fallback = body.new_block();
+    let base = closure.local().expect("a guarded closure is a local");
+    body.blocks[block as usize].stmts.push(Stmt::new(StmtKind::Assign(Place::Local(code), RValue::Load(
+        Place::Field { base, index: 0, owner: FieldOwner::Closure },
+    )), Default::default()));
+    body.blocks[block as usize].stmts.push(Stmt::new(StmtKind::Assign(Place::Local(matches), RValue::Binary(
+        BinOp::Eq, Operand::Copy(Place::Local(code)), Operand::Const(Const::FnRef(target.to_string())),
+    )), Default::default()));
+    body.blocks[block as usize].term = Term::If { cond: Operand::Copy(Place::Local(matches)), then: direct, else_: fallback };
+    (direct, fallback)
 }

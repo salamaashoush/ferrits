@@ -210,6 +210,7 @@ pub enum Ty {
     /// array, shared with ordinary array operations and runtime storage.
     /// The minimum constrains assignments without changing object identity.
     ArrayMin(Box<Ty>, usize),
+    Indexed { object: Box<Ty>, value: Box<Ty> },
     /// A string literal type: `"fulfilled"`. Held exactly as a `string` is, so
     /// it costs nothing at run time; what it buys is that the set of values is
     /// known, which is what makes a discriminated union decidable.
@@ -285,6 +286,8 @@ pub enum Ty {
     /// same `kind` word. It is a variant of its own rather than an interned
     /// member list because it is recursive: two of the six are made of it.
     Unknown,
+    /// Permissive checking over the same boxed storage as `unknown`.
+    Any,
     /// The seventh shape an `unknown` can hold: a value whose type is none of
     /// the other six, held beside the identity of that type.
     ///
@@ -1363,23 +1366,24 @@ impl FnTy {
     }
 }
 
+impl FnTy {
+    fn storage_key(&self) -> (&[Ty], &Ty, bool, bool, bool, bool, Option<u32>) {
+        (&self.params, &self.ret, self.rest, self.construct, self.abstract_construct,
+            self.this_param.is_some(), self.properties)
+    }
+}
+
 impl PartialEq for FnTy {
-    fn eq(&self, o: &FnTy) -> bool {
-        self.properties == o.properties && self.params == o.params && self.ret == o.ret && self.rest == o.rest && self.construct == o.construct && self.abstract_construct == o.abstract_construct && self.this_param.is_some() == o.this_param.is_some()
+    fn eq(&self, other: &FnTy) -> bool {
+        self.storage_key() == other.storage_key()
     }
 }
 
 impl Eq for FnTy {}
 
 impl std::hash::Hash for FnTy {
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        self.properties.hash(h);
-        self.params.hash(h);
-        self.ret.hash(h);
-        self.rest.hash(h);
-        self.construct.hash(h);
-        self.abstract_construct.hash(h);
-        self.this_param.is_some().hash(h);
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.storage_key().hash(state);
     }
 }
 
@@ -1390,14 +1394,8 @@ impl PartialOrd for FnTy {
 }
 
 impl Ord for FnTy {
-    fn cmp(&self, o: &FnTy) -> std::cmp::Ordering {
-        self.params
-            .cmp(&o.params)
-            .then_with(|| self.ret.cmp(&o.ret))
-            .then_with(|| self.rest.cmp(&o.rest))
-            .then_with(|| self.construct.cmp(&o.construct))
-            .then_with(|| self.abstract_construct.cmp(&o.abstract_construct))
-            .then_with(|| self.properties.cmp(&o.properties))
+    fn cmp(&self, other: &FnTy) -> std::cmp::Ordering {
+        self.storage_key().cmp(&other.storage_key())
     }
 }
 
@@ -1508,6 +1506,7 @@ impl Ty {
     ///
     /// See `opt_boxed`: a `number` is not one of these and still needs no box.
     pub fn is_ptr(&self) -> bool {
+        if let Ty::Indexed { object, .. } = self { return object.is_ptr(); }
         // Every builtin object is one, which is the whole of the table.
         //
         // The eight below carry another type, so they have no row in it and
@@ -1535,6 +1534,7 @@ impl Ty {
                 | Ty::Union(_)
                 | Ty::Sum(_)
                 | Ty::Unknown
+                | Ty::Any
                 | Ty::Array(_)
                 | Ty::TypedArray(_)
                 | Ty::Class(_)
@@ -1677,8 +1677,10 @@ impl Ty {
 
     pub fn inner(&self) -> &Ty {
         match self {
+            Ty::Any => &Ty::Unknown,
             Ty::Opt(t, _) => t.inner(),
             Ty::ArrayMin(t, _) => t.inner(),
+            Ty::Indexed { object, .. } => object.inner(),
             other => other,
         }
     }
@@ -1710,7 +1712,7 @@ impl Ty {
             // `unknown` already admits both: `undefined` is the null pointer
             // it may be and `null` is one of the six shapes. Wrapping it would
             // give one set of values two spellings that compare unequal.
-            Ty::Unknown => self,
+            Ty::Unknown | Ty::Any => self,
             Ty::Opt(t, m) => Ty::Opt(t, m.union(n)),
             other => Ty::Opt(Box::new(other), n),
         }
@@ -1753,6 +1755,7 @@ impl Ty {
     pub fn refused(&self) -> bool {
         match self {
             Ty::Error => true,
+            Ty::Indexed { object, value } => object.refused() || value.refused(),
             // The class it names was declared, so nothing about it was refused.
             Ty::Addon(_) => false,
             Ty::Array(t)
@@ -1818,6 +1821,7 @@ impl Ty {
             | Ty::Foreign(_)
             | Ty::Unknown
             | Ty::Described
+            | Ty::Any
             | Ty::Regex
             | Ty::MatchResult
             | Ty::Arguments
@@ -2029,6 +2033,7 @@ impl std::fmt::Display for Ty {
             // a message says where it came from.
             Ty::Error => f.write_str("<refused>"),
             Ty::Array(t) => write!(f, "{t}[]"),
+            Ty::Indexed { object, value } => write!(f, "{object} & Record<string, {value}>"),
             // The way the program wrote it, which is a tuple with a rest
             // rather than an array with a promise on it.
             Ty::ArrayMin(t, minimum) => {
@@ -2143,6 +2148,7 @@ impl std::fmt::Display for Ty {
             Ty::Union(i) => write!(f, "union#{i}"),
             Ty::Sum(i) => write!(f, "sum#{i}"),
             Ty::Unknown => f.write_str("unknown"),
+            Ty::Any => f.write_str("any"),
             Ty::BigInt => f.write_str("bigint"),
             Ty::Symbol => f.write_str("symbol"),
             Ty::UniqueSym(name) => match name.strip_prefix("@@sym:") {
@@ -2707,6 +2713,12 @@ pub fn builtin_named(name: &str) -> Option<Ty> {
     if name == "Promise" {
         return Some(Ty::Promise(Box::new(Ty::Unknown)));
     }
+    if name == "Map" {
+        return Some(Ty::Map(Box::new(Ty::Any), Box::new(Ty::Any)));
+    }
+    if name == "Set" {
+        return Some(Ty::Set(Box::new(Ty::Any)));
+    }
     // The same, for the two that carry what crosses a port: a worker is a
     // worker whatever it sends, and the pair is the checker's rather than
     // anything the value holds. `is_builtin_instance` matches any pair
@@ -2758,6 +2770,8 @@ pub fn is_builtin_instance(m: &Ty, named: &Ty) -> bool {
     // Payload types belong to the checker; they do not change the brand.
     // File inherits Blob's brand as well as having its own.
     if let (Ty::Promise(_), Ty::Promise(_))
+        | (Ty::Map(..), Ty::Map(..))
+        | (Ty::Set(_), Ty::Set(_))
         | (Ty::FormData(_), Ty::FormData(_))
         | (Ty::File, Ty::Blob) = (m, named)
     {
@@ -2882,7 +2896,7 @@ pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
         Ty::Bool => Some(Ty::Bool),
         Ty::Null => Some(Ty::Null),
         Ty::Array(e) if describable(e) => Some(Ty::Array(Box::new(Ty::Unknown))),
-        Ty::Dict(e) if describable(e) => Some(Ty::Dict(Box::new(Ty::Unknown))),
+        Ty::Dict(_) => Some(Ty::Dict(Box::new(Ty::Unknown))),
         other if boxable(other) => Some(Ty::Described),
         _ => None,
     }
@@ -2907,7 +2921,7 @@ pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
 pub fn boxable(t: &Ty) -> bool {
     match t {
         Ty::Array(_) | Ty::Dict(_) => false,
-        Ty::Sum(_) | Ty::Unknown | Ty::Described | Ty::Opt(..) => false,
+        Ty::Sum(_) | Ty::Unknown | Ty::Any | Ty::Described | Ty::Opt(..) => false,
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Bool
         | Ty::BoolLit(_) => false,
         Ty::Null | Ty::Undef | Ty::Void | Ty::Never => false,
@@ -3124,4 +3138,33 @@ pub fn sum_thresholds(slots: &[(Ty, SumSlot, u8)]) -> (u8, u8) {
         }
     }
     (counted, before)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionKind {
+    Arrow,
+    Ordinary,
+    Generator,
+    NonConstructor,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FnTy, Ty};
+    use std::collections::{BTreeSet, HashSet};
+
+    #[test]
+    fn function_keys_preserve_receiver_slots() {
+        let plain = FnTy::new(vec![Ty::Num], Ty::Str);
+        let mut method = plain.clone();
+        method.this_param = Some(Box::new(Ty::Unknown));
+        let mut viewed = method.clone();
+        viewed.this_param = Some(Box::new(Ty::Str));
+        let signatures = [plain, method, viewed];
+        let hashed: HashSet<_> = signatures.iter().cloned().collect();
+        let ordered: BTreeSet<_> = signatures.into_iter().collect();
+        assert_eq!(hashed.len(), 2);
+        assert_eq!(ordered.len(), 2);
+        assert!(ordered.iter().all(|signature| hashed.contains(signature)));
+    }
 }

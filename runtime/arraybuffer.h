@@ -126,9 +126,6 @@ struct TsBigInt *ts_view_get_big(TsArray *a, double offset, int64_t width, int32
 void ts_view_set_big(TsArray *a, double offset, struct TsBigInt *v, int64_t width,
                      int32_t little);
 
-// Whether a value is a view over a buffer, which every typed array is.
-int32_t ts_buffer_is_view(TsArray *a);
-
 // What `ts_array_drop` calls when the array it is releasing is a view. Frees
 // nothing of the payload: the bytes belong to the buffer.
 void tsi_view_release(TsView *v, TsArray *a);

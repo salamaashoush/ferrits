@@ -396,9 +396,9 @@ impl<'a> Builder<'a> {
         };
         let object = self.property_receiver(object, node);
         let Some(base) = self.node_ty_opt(object.node_id()).map(|ty| ty.inner().clone()) else { return Ok(None) };
-        let dynamic = self.a.cast_reads.contains(&node);
+        let dynamic = self.a.cast_reads.contains(&node) || matches!(base, Ty::Fn(_)) && name.as_deref() == Some("prototype");
         let properties = match &base {
-            Ty::Fn(signature) if dynamic || signature.properties.is_some() => signature.properties,
+            Ty::Fn(signature) if dynamic || name.is_none() || signature.properties.is_some() => signature.properties,
             Ty::Iface(shape) => Some(*shape),
             _ => return Ok(None),
         };
@@ -414,8 +414,8 @@ impl<'a> Builder<'a> {
             },
             _ => unreachable!("a member has a written or computed name"),
         };
-        let field = if dynamic {
-            crate::infer::Field { name: name.clone(), ty: Ty::Unknown, repr: Repr::F64 }
+        let field = if dynamic || matches!(base, Ty::Fn(_)) && name == "prototype" {
+            crate::infer::Field { optional: false, name: name.clone(), ty: Ty::Unknown, repr: Repr::F64 }
         } else {
             let field = properties.and_then(|properties| self.a.shapes[properties as usize].field(&name).map(|(_, field)| field.clone()));
             let Some(field) = field else { return err(self.file, a.span, format!("this value has no property `{name}`")) };

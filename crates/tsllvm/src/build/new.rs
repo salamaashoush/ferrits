@@ -4,6 +4,41 @@
 use super::*;
 
 impl<'a> Builder<'a> {
+    fn new_buffer_view(&mut self, n: &'a NewExpression<'a>, width: i64, ty: Ty) -> R<(RValue, Ty, Repr)> {
+        let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(self.file, n.span, "a buffer view needs an `ArrayBufferLike`");
+        };
+        let (rv, buffer_ty, repr) = self.expr(e)?;
+        let buffer = self.materialise(rv, buffer_ty.clone(), repr);
+        let zero = Operand::Const(Const::F64(0f64.to_bits()));
+        let offset = match n.arguments.get(1).and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let (rv, ty, repr) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+                self.materialise(rv, ty, repr)
+            }
+            None => zero.clone(),
+        };
+        // A length left off is not a length of zero: the view tracks
+        // the buffer instead, and grows and shrinks with it.
+        let (length, given) = match n.arguments.get(2).and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let (rv, ty, repr) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+                (self.materialise(rv, ty, repr), 1)
+            }
+            None => (zero, 0),
+        };
+        let make = |b: &mut Self, buffer: Operand| {
+            let rv = b.rt_call("ts_buffer_view", vec![buffer, Operand::Const(Const::Int(width)),
+                offset.clone(), length.clone(), Operand::Const(Const::Int(given))], ty.clone(), Repr::F64);
+            (rv, ty.clone(), Repr::F64)
+        };
+        if self.a.tagged_members(buffer_ty.inner()).is_some() {
+            self.dispatch_members(buffer, &buffer_ty, ty.clone(), Repr::F64, n.span, |b, value, _| Ok(make(b, value)))
+        } else {
+            Ok(make(self, buffer))
+        }
+    }
+
     pub(in crate::build) fn class_environment(&mut self, class: &str) -> Option<u32> {
         let local = self.a.class_closures.get(class)?.clone();
         if let Some(shape) = self.class_envs.get(class) { return Some(*shape); }
@@ -158,7 +193,7 @@ impl<'a> Builder<'a> {
             self.extra.push(built);
         }
         let kind = if local.is_some() { ClosureKind::Class } else { ClosureKind::Static };
-        Ok((RValue::Closure { func, env: env_values, env_shape: env_shape.unwrap_or(0), kind },
+        Ok((RValue::Closure { func, env: env_values, env_shape: env_shape.unwrap_or(0), kind, function_kind: crate::ty::FunctionKind::NonConstructor },
             Ty::Fn(Box::new(sig)), Repr::F64))
     }
     /// The `RegExp` object over a pattern the emitter compiled.
@@ -1394,39 +1429,7 @@ impl<'a> Builder<'a> {
         // The same view a typed array is, with a one-byte element and no width
         // of its own: every access names one instead.
         if cname == "DataView" {
-            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
-                return err(self.file, n.span, "`new DataView` needs an `ArrayBuffer`");
-            };
-            let (brv, bt, br) = self.expr(e)?;
-            let buf = self.materialise(brv, bt, br);
-            let zero = Operand::Const(Const::F64(0f64.to_bits()));
-            let off = match n.arguments.get(1).and_then(|a| a.as_expression()) {
-                Some(x) => {
-                    let (rv, t, r) = self.expr_as(x, &Ty::Num, Repr::F64)?;
-                    self.materialise(rv, t, r)
-                }
-                None => zero.clone(),
-            };
-            let (len, given) = match n.arguments.get(2).and_then(|a| a.as_expression()) {
-                Some(x) => {
-                    let (rv, t, r) = self.expr_as(x, &Ty::Num, Repr::F64)?;
-                    (self.materialise(rv, t, r), 1)
-                }
-                None => (zero, 0),
-            };
-            let rv = self.rt_call(
-                "ts_buffer_view",
-                vec![
-                    buf,
-                    Operand::Const(Const::Int(1)),
-                    off,
-                    len,
-                    Operand::Const(Const::Int(given)),
-                ],
-                Ty::DataView,
-                Repr::F64,
-            );
-            return Ok((rv, Ty::DataView, Repr::F64));
+            return self.new_buffer_view(n, 1, Ty::DataView);
         }
         // A typed array is an ordinary `TsArray` with the width's element and
         // no element operations, so it allocates through the same helper. The
@@ -1439,40 +1442,8 @@ impl<'a> Builder<'a> {
             // Over a buffer it owns nothing and reads somebody else's bytes,
             // which is the other constructor entirely rather than a variation
             // on this one.
-            let over = self.node_ty_opt(e.node_id()).map(|t| t.inner().clone());
-            if matches!(over, Some(Ty::ArrayBuffer) | Some(Ty::SharedArrayBuffer)) {
-                let (brv, bt, br) = self.expr(e)?;
-                let buf = self.materialise(brv, bt, br);
-                let zero = Operand::Const(Const::F64(0f64.to_bits()));
-                let off = match n.arguments.get(1).and_then(|a| a.as_expression()) {
-                    Some(x) => {
-                        let (rv, t, r) = self.expr_as(x, &Ty::Num, Repr::F64)?;
-                        self.materialise(rv, t, r)
-                    }
-                    None => zero.clone(),
-                };
-                // A length left off is not a length of zero: the view tracks
-                // the buffer instead, and grows and shrinks with it.
-                let (len, given) = match n.arguments.get(2).and_then(|a| a.as_expression()) {
-                    Some(x) => {
-                        let (rv, t, r) = self.expr_as(x, &Ty::Num, Repr::F64)?;
-                        (self.materialise(rv, t, r), 1)
-                    }
-                    None => (zero, 0),
-                };
-                let rv = self.rt_call(
-                    "ts_buffer_view",
-                    vec![
-                        buf,
-                        Operand::Const(Const::Int(p.size())),
-                        off,
-                        len,
-                        Operand::Const(Const::Int(given)),
-                    ],
-                    ty.clone(),
-                    Repr::F64,
-                );
-                return Ok((rv, ty, Repr::F64));
+            if self.node_ty_opt(e.node_id()).is_some_and(|ty| self.a.is_array_buffer_like(&ty)) {
+                return self.new_buffer_view(n, p.size(), ty);
             }
             // The values, converted at this width, which is the same
             // operation `Int32Array.from` is.
@@ -1565,7 +1536,7 @@ impl<'a> Builder<'a> {
             };
             let rv = self.rt_call(
                 "ts_promise_new_of",
-                vec![Operand::Const(Const::ElemOps(inner.clone()))],
+                vec![Operand::Const(Const::ValueOps(inner.clone()))],
                 ty.clone(),
                 Repr::F64,
             );

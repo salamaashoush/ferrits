@@ -198,6 +198,7 @@ pub struct Emitter<'a> {
     frame_allocas: Vec<String>,
     /// Element types whose `TsElemOps` constant has been asked for.
     eops: std::collections::BTreeMap<String, Ty>,
+    value_ops: std::collections::BTreeMap<Ty, String>,
     /// The LLVM type held in each module global.
     global_ll: HashMap<String, &'static str>,
     /// The unwind edge the call being emitted carries, as the label it returns
@@ -343,6 +344,7 @@ impl<'a> Emitter<'a> {
             rt_eops_used: std::collections::BTreeSet::new(),
             frame_allocas: Vec::new(),
             eops: std::collections::BTreeMap::new(),
+            value_ops: std::collections::BTreeMap::new(),
             global_ll: HashMap::default(),
         }
     }
@@ -438,7 +440,7 @@ impl<'a> Emitter<'a> {
         self.desc_types = described_types(bodies, self.a);
         self.cyclic = crate::cycle::analyse(
             self.a, &self.envs, &self.desc_types, &self.witnesses,
-            reaches_helper(bodies, |name| name == "ts_function_property_set"),
+            reaches_helper(bodies, |name| name.starts_with("ts_function_property_")),
         );
     }
 
@@ -746,27 +748,52 @@ impl<'a> Emitter<'a> {
         // An array of objects walks its payload through a constant naming the
         // element's release, so those are resolved first: each one asks for a
         // release that the loop below then writes.
+        let mut virtual_drops = std::collections::BTreeSet::new();
+        let mut value_callbacks = std::collections::BTreeSet::new();
         for (sym, ty) in self.eops.clone() {
-            let drop = match &ty {
-                Ty::Class(c) if self.a.classes.get(c).is_some_and(|i| i.polymorphic) => {
-                    let text = self.vdrop_body(c);
-                    m.push_str(&text);
-                    self.layout_drop(&FieldOwner::Class(c.clone()));
-                    format!("ts.vdrop.C.{c}")
+            let counts = crate::rc::counting_ops(&ty);
+            // C ownership functions take typed pointers; table callbacks
+            // require void *, which is a different function type under UBSan.
+            if let Some((dup, drop)) = counts {
+                for callback in [dup, drop] {
+                    if value_callbacks.insert(callback) {
+                        self.rt_used(callback);
+                        let _ = writeln!(m,
+                            "define internal void @ts.value.{callback}(ptr %value) #0 {{\nentry:\n  call void @{callback}(ptr %value)\n  ret void\n}}"
+                        );
+                    }
                 }
-                other => {
+            }
+            let drop = match (ty.inner(), counts) {
+                (_, Some((_, drop))) => {
+                    format!("@ts.value.{drop}")
+                }
+                (_, None) if !crate::rc::runtime_counts(&ty) => "null".into(),
+                (Ty::Class(c), _) if self.a.classes.get(c).is_some_and(|i| i.polymorphic) => {
+                    if virtual_drops.insert(c.clone()) {
+                        let text = self.vdrop_body(c);
+                        m.push_str(&text);
+                    }
+                    self.layout_drop(&FieldOwner::Class(c.clone()));
+                    format!("@ts.vdrop.C.{c}")
+                }
+                (other, _) => {
                     let owner = self.layout_of(other).expect("a layout for an element type");
-                    self.layout_drop(&owner)
+                    format!("@{}", self.layout_drop(&owner))
                 }
             };
             // A tagged value's retain is whichever member it holds, so an
             // array of them cannot share the one increment everything else
             // the compiler lays out uses.
-            let dup = match self.tagged_retain(&ty) {
-                Some(sym) => sym,
-                None => {
+            let dup = match (counts, self.tagged_retain(&ty)) {
+                (Some((dup, _)), _) => {
+                    format!("@ts.value.{dup}")
+                }
+                (_, Some(sym)) => format!("@{sym}"),
+                _ if !crate::rc::runtime_counts(&ty) => "null".into(),
+                _ => {
                     self.rt_used("ts_obj_dup");
-                    "ts_obj_dup".to_string()
+                    "@ts_obj_dup".to_string()
                 }
             };
             let any = self.elem_any_kind(&ty, false);
@@ -788,8 +815,8 @@ impl<'a> Emitter<'a> {
             let desc = self.desc_id(&ty);
             let _ = writeln!(
                 m,
-                "@{sym} = internal unnamed_addr constant %TsElemOps \
-                 {{ ptr @{dup}, ptr @{drop}, i32 {any}, i32 {child}, i64 {sum}, i64 {desc} }}"
+                "@{sym} = internal constant %TsElemOps \
+                 {{ ptr {dup}, ptr {drop}, i32 {any}, i32 {child}, i64 {sum}, i64 {desc} }}"
             );
         }
 
@@ -1555,10 +1582,11 @@ impl<'a> Emitter<'a> {
         // the call site padded with as a string. `pad_and_count` is the same
         // line at a direct call.
         decls.push("i64 %argcount".to_string());
-        if !sig.rest && sig.params.len() > sig.min_args {
+        if sig.takes_argc() {
             args.push("i64 %argcount".to_string());
         }
-        let ret_outer = if sig.ret.is_num() { "double" } else { sig.ret.ll_ret() };
+        let ret = sig.call_result();
+        let ret_outer = if ret.is_num() { "double" } else { ret.ll_ret() };
         let mut b = String::new();
         let _ = writeln!(
             b,
@@ -1567,17 +1595,17 @@ impl<'a> Emitter<'a> {
         );
         b.push_str(&pre);
         let sym = sig.ll_name.trim_start_matches('@').to_string();
-        if sig.ret == Ty::Void {
+        if ret == Ty::Void {
             let _ = writeln!(b, "  call void @{sym}({})", args.join(", "));
             let _ = writeln!(b, "  ret void");
         } else {
             let _ = writeln!(
                 b,
                 "  %r = call {} @{sym}({})",
-                sig.ret.ll_repr(sig.ret_repr),
+                ret.ll_repr(sig.ret_repr),
                 args.join(", ")
             );
-            if sig.ret.is_num() && sig.ret_repr == Repr::Int {
+            if ret.is_num() && sig.ret_repr == Repr::Int {
                 let _ = writeln!(b, "  %rf = sitofp i64 %r to double\n  ret double %rf");
             } else {
                 let _ = writeln!(b, "  ret {ret_outer} %r");
@@ -1738,8 +1766,24 @@ impl<'a> Emitter<'a> {
             3 => self.rt_eops("@ts_elem_f64"),
             4 => self.rt_eops("@ts_elem_int"),
             5 => self.rt_eops("@ts_elem_bool"),
+            8 => self.rt_eops("@ts_elem_opt_num"),
             _ => "null".into(),
         }
+    }
+
+    fn value_ops_symbol(&mut self, value: &Ty) -> String {
+        if value.is_num() && !value.is_opt() { return self.rt_eops("@ts_elem_f64"); }
+        if value.is_bool() && !value.is_opt() { return self.rt_eops("@ts_elem_bool"); }
+        if !value.is_opt() && (value == &Ty::Str || crate::ty::builtin(value).is_some()
+            || crate::rc::runtime_counts(value) && crate::rc::counting_ops(value).is_none())
+        {
+            return self.elem_ops_symbol(value);
+        }
+        if let Some(symbol) = self.value_ops.get(value) { return format!("@{symbol}"); }
+        let symbol = format!("ts.vops.{}", self.value_ops.len());
+        self.value_ops.insert(value.clone(), symbol.clone());
+        self.eops.insert(symbol.clone(), value.clone());
+        format!("@{symbol}")
     }
 
     /// The `TsElemOps` constant an array of this element type walks its
@@ -3315,6 +3359,8 @@ impl<'a> Emitter<'a> {
                     _ => false,
                 },
                 crate::mir::DescAsk::Builtin(want) => crate::ty::is_builtin_instance(t, want),
+                crate::mir::DescAsk::Exact(want) => *t == want,
+                crate::mir::DescAsk::ArrayBufferView => matches!(t, Ty::TypedArray(_) | Ty::DataView),
                 crate::mir::DescAsk::Word(w) => crate::ty::type_of_name(t) == *w,
             })
             .map(|(i, _)| format!("i64 {i}, label %yes"))
@@ -4189,8 +4235,10 @@ impl<'a> Emitter<'a> {
     /// is a reference. A closure the runtime made carries no layout number at
     /// all, so nothing reaches this for one of those.
     fn closure_trace_body(&mut self) -> String {
+        self.rt_used("ts_function_property_prototype_child");
+        self.rt_used("ts_function_property_map_child");
         let sym = trace_symbol(&FieldOwner::Closure);
-        format!("\ndefine internal void @{sym}(ptr %h, ptr %visit) #0 {{\nentry:\n  %object = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}\n  %envslot = getelementptr inbounds %TsClosure, ptr %object, i32 0, i32 1\n  %env = load ptr, ptr %envslot\n  %absent = icmp eq ptr %env, null\n  br i1 %absent, label %properties, label %environment\nenvironment:\n  %header = getelementptr inbounds i8, ptr %env, i64 -{TS_HDR}\n  call void %visit(ptr %header)\n  br label %properties\nproperties:\n  %slot = getelementptr inbounds %TsClosure, ptr %object, i32 0, i32 4\n  %map = load ptr, ptr %slot\n  call void %visit(ptr %map)\n  ret void\n}}\n")
+        format!("\ndefine internal void @{sym}(ptr %h, ptr %visit) #0 {{\nentry:\n  %object = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}\n  %envslot = getelementptr inbounds %TsClosure, ptr %object, i32 0, i32 1\n  %env = load ptr, ptr %envslot\n  %absent = icmp eq ptr %env, null\n  br i1 %absent, label %properties, label %environment\nenvironment:\n  %header = getelementptr inbounds i8, ptr %env, i64 -{TS_HDR}\n  call void %visit(ptr %header)\n  br label %properties\nproperties:\n  %map = call ptr @ts_function_property_map_child(ptr %object)\n  call void %visit(ptr %map)\n  %prototype = call ptr @ts_function_property_prototype_child(ptr %object)\n  call void %visit(ptr %prototype)\n  ret void\n}}\n")
     }
 
     /// The environment is always traced; a property map may be untraced.
@@ -4199,9 +4247,8 @@ impl<'a> Emitter<'a> {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
         self.line(format!("%object = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
-        self.line("%slot = getelementptr inbounds %TsClosure, ptr %object, i32 0, i32 4");
-        self.line("%properties = load ptr, ptr %slot");
-        self.release_if_untraced("%properties", &Ty::Dict(Box::new(Ty::Unknown)));
+        self.rt_used("ts_function_property_release_white");
+        self.line("call void @ts_function_property_release_white(ptr %object)");
         self.line("ret void");
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
@@ -4702,7 +4749,7 @@ impl<'a> Emitter<'a> {
             }
             // The runtime's closure layout has explicit tracing and release
             // code rather than a structural field list.
-            FieldOwner::Closure => (Vec::new(), 40),
+            FieldOwner::Closure => (Vec::new(), 48),
             // A union has no fields of its own: its release dispatches on the
             // tag and runs a member's, so nothing asks it for a layout.
             FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
@@ -5238,7 +5285,7 @@ impl<'a> Emitter<'a> {
         };
         fields
             .get(index as usize)
-            .is_some_and(|f| f.ty.nullish().is_some_and(|n| n.undef))
+            .is_some_and(crate::infer::Field::may_be_absent)
     }
 
     fn layout_name(&mut self, owner: &FieldOwner) -> String {
@@ -5469,13 +5516,18 @@ impl<'a> Emitter<'a> {
             RValue::New { class, args, on_stack, ctor } => {
                 self.new_object(b, class, args, *on_stack, *ctor)
             }
-            RValue::Closure { func, env, env_shape, kind } => {
+            RValue::Closure { func, env, env_shape, kind, function_kind } => {
+                let prototype = match function_kind {
+                    crate::ty::FunctionKind::Ordinary => want.as_ref().map_or(-1, |(ty, _)| self.desc_id(ty)),
+                    crate::ty::FunctionKind::Generator => -2,
+                    crate::ty::FunctionKind::Arrow | crate::ty::FunctionKind::NonConstructor => -1,
+                };
                 if *kind == ClosureKind::Static {
                     assert!(env.is_empty(), "a static closure has no captured environment");
                     let sym = func.trim_start_matches('@');
                     if self.static_closures.insert(sym.to_string()) {
                         let _ = writeln!(self.globals,
-                            "@{sym}.value = internal thread_local(localexec) global {{ i32, i32, %TsClosure }} {{ i32 0, i32 0, %TsClosure {{ ptr @{sym}, ptr null, ptr null, ptr null, ptr null }} }}, align 8");
+                            "@{sym}.value = internal thread_local(localexec) global {{ i32, i32, %TsClosure }} {{ i32 0, i32 0, %TsClosure {{ ptr @{sym}, ptr null, ptr null, ptr null, ptr null, i64 {prototype} }} }}, align 8");
                     }
                     return (format!("getelementptr ({{ i32, i32, %TsClosure }}, ptr @{sym}.value, i32 0, i32 2)"), "ptr".into());
                 }
@@ -5499,7 +5551,7 @@ impl<'a> Emitter<'a> {
                     self.line(format!("store {want} {v}, ptr {p}"));
                 }
                 let clo = self.t();
-                self.line(format!("{clo} = call ptr @ts_alloc(i64 40)"));
+                self.line(format!("{clo} = call ptr @ts_alloc(i64 48)"));
                 // What tells the collector this block is one it may walk, and
                 // what tells `ts_closure_drop` to offer it rather than free
                 // it. A closure the runtime builds carries neither, which is
@@ -5541,6 +5593,9 @@ impl<'a> Emitter<'a> {
                 let properties = self.t();
                 self.line(format!("{properties} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 4"));
                 self.line(format!("store ptr null, ptr {properties}"));
+                let prototype_at = self.t();
+                self.line(format!("{prototype_at} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 5"));
+                self.line(format!("store i64 {prototype}, ptr {prototype_at}"));
                 if *kind == ClosureKind::Class {
                     assert!(!env.is_empty(), "a class environment reserves its self slot");
                     self.line(format!("store ptr {clo}, ptr {envp}"));
@@ -6068,7 +6123,12 @@ impl<'a> Emitter<'a> {
             Const::Str(i) => format!("@.str.{i}"),
             Const::Null => NULL_VALUE.into(),
             Const::Undef => "null".into(),
-            Const::FnRef(n) => format!("@{n}"),
+            Const::FnRef(n) => {
+                if let Some(helper) = crate::rt::find(n) {
+                    self.rt_used(helper.name);
+                }
+                format!("@{n}")
+            }
             Const::Global(n) => {
                 // Taking a runtime function's address is still a use of it.
                 if let Some(sig) = rt::find(n) {
@@ -6077,6 +6137,7 @@ impl<'a> Emitter<'a> {
                 format!("@{n}")
             }
             Const::ElemOps(t) => self.elem_ops_symbol(t),
+            Const::ValueOps(t) => self.value_ops_symbol(t),
             Const::CloneOf(t) => {
                 // Every occurrence of this constant is a *root*: it is the
                 // walk a `postMessage` or a `structuredClone` starts at, and
@@ -7156,6 +7217,7 @@ fn const_ll(c: &Const) -> String {
         | Const::FnRef(_)
         | Const::Global(_)
         | Const::ElemOps(_)
+        | Const::ValueOps(_)
         | Const::CloneOf(_)
         | Const::ShareOf(_)
         | Const::AnyOps(_)
@@ -7229,6 +7291,7 @@ fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
     // exist. A type in one and not the other costs an arm in three switches
     // and nothing else.
     let mut seen: BTreeSet<Ty> = a.described.iter().cloned().collect();
+    let properties = reaches_helper(bodies, |name| name.starts_with("ts_function_property_"));
     for body in bodies {
         for blk in &body.blocks {
             for st in &blk.stmts {
@@ -7236,6 +7299,11 @@ fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
                     StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
                     _ => continue,
                 };
+                if properties && matches!(rv, RValue::Closure { function_kind: crate::ty::FunctionKind::Ordinary, .. })
+                    && let StmtKind::Assign(Place::Local(local), _) = &st.kind
+                {
+                    seen.insert(body.ty_of(*local).clone());
+                }
                 if let RValue::SumNew { desc: Some(t), .. } = rv {
                     seen.insert(t.clone());
                 }
@@ -7264,6 +7332,8 @@ fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
 fn desc_is_symbol(ask: &crate::mir::DescAsk, tag: u8) -> String {
     match ask {
         crate::mir::DescAsk::Class(c) => format!("ts.desc.is.{c}.{tag}"),
+        crate::mir::DescAsk::Exact(t) => format!("ts.desc.exact.{}.{tag}", sanitise_ty(&format!("{t}"))),
+        crate::mir::DescAsk::ArrayBufferView => format!("ts.desc.arraybuffer.view.{tag}"),
         // Through `sanitise_ty` because a builtin that carries a type spells
         // itself with angle brackets, which is not a symbol.
         crate::mir::DescAsk::Builtin(t) => {
@@ -7471,7 +7541,7 @@ fn escape(bytes: &[u8]) -> String {
 /// against the C the runtime compiles to, because both describe the same bytes.
 pub const PRELUDE: &str = r#"
 %TsString = type { i32, i32, i64, ptr, ptr, ptr, i64, i32, i32 }
-%TsClosure = type { ptr, ptr, ptr, ptr, ptr }
+%TsClosure = type { ptr, ptr, ptr, ptr, ptr, i64 }
 %TsArray = type { i32, i32, i64, i64, i64, ptr, ptr, ptr }
 
 ; An array's payload is uniform and not laid out here, so releasing one walks

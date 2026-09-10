@@ -146,9 +146,9 @@ struct TsGroupWait {
   // the call returns.
   TsPromise *out;
   TsArray *inputs;
-  // The counting operations for what a `Promise.all` fills its output array
-  // with, taken from the inputs where the type is known.
   const TsElemOps *vops;
+  void (*all_store)(TsPromise *, TsArray *, int64_t);
+  void *(*all_finish)(TsArray *);
   TsGroupReg *regs;
   // Set where the completion is already on the queue, so a second input
   // settling after the group was done does not queue a second one.
@@ -580,7 +580,7 @@ void ts_promise_drop(TsPromise *p) {
   if (--p->rc > 0) return;
   // The references the promise kept for what it settled with go with it. For
   // a rejection that is also what stops an unhandled one leaking its value.
-  if (p->state == 1 && p->value_ops && p->value) {
+  if (p->state == 1 && p->value_ops && p->value_ops->drop && p->value) {
     void *v;
     memcpy(&v, &p->value, sizeof v);
     p->value_ops->drop(v);
@@ -798,7 +798,7 @@ void ts_task_reject_current(void) {
 // hands its reference straight over, which is why `ts_task_resolve` does not
 // do this.
 static void promise_own_value(TsPromise *p, uint64_t v) {
-  if (!p->value_ops || !v) return;
+  if (!p->value_ops || !p->value_ops->dup || !v) return;
   void *raw;
   memcpy(&raw, &v, sizeof raw);
   p->value_ops->dup(raw);
@@ -833,7 +833,7 @@ void tsi_promise_settle_array(TsPromise *p, TsArray *a) {
 // does need is the representation: a promise carries a `number` as the bits of
 // a double, whether or not the code awaiting it holds numbers as integers, and
 // `crates/tsllvm/build.rs` unpacks it that way at every await.
-TsPromise *tsi_promise_for_num(void) { return ts_promise_new_of(NULL); }
+TsPromise *tsi_promise_for_num(void) { return ts_promise_new_of(&ts_elem_f64); }
 
 void tsi_promise_settle_num(TsPromise *p, double v) {
   uint64_t bits = 0;
@@ -1433,7 +1433,7 @@ uint64_t ts_await_value_or(TsPromise *p, int32_t *failed) {
     *failed = 1;
     return 0;
   }
-  if (p->value_ops && p->value) {
+  if (p->value_ops && p->value_ops->dup && p->value) {
     void *raw;
     memcpy(&raw, &p->value, sizeof raw);
     p->value_ops->dup(raw);
@@ -1449,6 +1449,10 @@ uint64_t ts_await_value(TsPromise *p) {
   uint64_t v = ts_await_value_or(p, &failed);
   if (failed) ts_throw(tsi_exc, tsi_exc_ops);
   return v;
+}
+
+const TsElemOps *ts_promise_value_ops(const TsPromise *p) {
+  return p->value_ops;
 }
 
 // `await` with no task to park, which is a module's top level, and the
@@ -1521,7 +1525,7 @@ int32_t ts_promise_await_settled(TsPromise *p) {
 // `uint64_t` and nothing downstream can see that the promise is what was
 // keeping it alive.
 uint64_t ts_promise_take_value(TsPromise *p) {
-  if (p->value_ops && p->value) {
+  if (p->value_ops && p->value_ops->dup && p->value) {
     void *raw;
     memcpy(&raw, &p->value, sizeof raw);
     p->value_ops->dup(raw);
@@ -2233,6 +2237,7 @@ static void group_finish(void *ctx) {
     if (w->state == 2) {
       bad = w;
     } else {
+      out->value_ops = w->value_ops;
       promise_own_value(out, w->value);
       settle(out, 1, w->value, NULL, NULL);
       return;
@@ -2244,17 +2249,24 @@ static void group_finish(void *ctx) {
       TsArray *vals = ts_array_new(8, ps->len, g->vops);
       for (int64_t i = 0; i < ps->len; i++) {
         TsPromise *p = ts_load_ptr(ps->data + i * 8);
+        if (g->all_store) {
+          g->all_store(p, vals, i);
+          continue;
+        }
         // Handed over with a reference already taken, and that reference is
         // the one the array keeps.
         uint64_t v = ts_promise_take_value(p);
         memcpy(vals->data + i * 8, &v, 8);
       }
+      void *result = g->all_finish ? g->all_finish(vals) : vals;
       uint64_t bits;
-      memcpy(&bits, &vals, 8);
+      memcpy(&bits, &result, 8);
       // The promise takes its own, so the one `ts_array_new` handed over is
       // this frame's to release.
       promise_own_value(out, bits);
       settle(out, 1, bits, NULL, NULL);
+      if (g->all_finish && out->value_ops && out->value_ops->drop)
+        out->value_ops->drop(result);
       ts_array_drop(vals);
       return;
     }
@@ -2382,7 +2394,9 @@ TsPromise *ts_group_first_ok(TsArray *ps) {
   return g->out;
 }
 
-TsPromise *ts_promise_all(TsArray *ps) {
+TsPromise *ts_promise_all(TsArray *ps, const TsElemOps *value_ops,
+                          void (*store)(TsPromise *, TsArray *, int64_t),
+                          const TsElemOps *result_ops, void *(*finish)(TsArray *)) {
   // The counting operations for what the output array holds, taken from the
   // inputs where the type is known. Taking `ps->eops` instead gave it the
   // *promise* operations, and releasing it then ran `ts_promise_drop` over a
@@ -2391,8 +2405,10 @@ TsPromise *ts_promise_all(TsArray *ps) {
   for (int64_t i = 0; i < ps->len && !vops; i++) {
     vops = ((TsPromise *)ts_load_ptr(ps->data + i * 8))->value_ops;
   }
-  TsGroupWait *g = group_new(ps, TS_GROUP_ALL, &ts_elem_array, 1);
-  g->vops = vops;
+  TsGroupWait *g = group_new(ps, TS_GROUP_ALL, result_ops, 1);
+  g->vops = store ? value_ops : vops;
+  g->all_store = store;
+  g->all_finish = finish;
   group_arm(g);
   return g->out;
 }
@@ -2796,6 +2812,9 @@ typedef struct TsGen {
   const TsElemOps *value_ops;  // how to count it, from the yielded type
   int32_t yielded;  // set by ts_gen_yield, cleared before each entry
   int32_t done;
+  int32_t started;
+  int32_t closing;
+  int32_t failed;
 } TsGen;
 
 void *ts_gen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *),
@@ -2813,7 +2832,7 @@ void *ts_gen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *)
 
 // What the generator is still holding from its last `yield`.
 static void gen_release_value(TsGen *g) {
-  if (!g->value_ops || !g->value) return;
+  if (!g->value_ops || !g->value_ops->drop || !g->value) return;
   void *v;
   memcpy(&v, &g->value, sizeof v);
   g->value_ops->drop(v);
@@ -2858,6 +2877,7 @@ int32_t ts_gen_next(TsGen *g) {
   // only thing still holding it.
   gen_release_value(g);
   g->yielded = 0;
+  g->started = 1;
   g->resume(g->frame);
   lp->cur_gen = prev;
   if (!g->yielded) {
@@ -2868,19 +2888,29 @@ int32_t ts_gen_next(TsGen *g) {
     if (g->frame && g->drop_frame) g->drop_frame(g->frame);
     g->frame = NULL;
   }
+  if (g->failed) ts_throw(tsi_exc, tsi_exc_ops);
   return g->yielded;
+}
+
+void ts_gen_reject_current(void) {
+  TsGen *g = cur_loop()->cur_gen;
+  if (g) g->failed = 1;
 }
 
 // As with a promise: the reference comes with the value, because the bits
 // carry nothing that would keep the generator alive until the caller has read
 // them.
 uint64_t ts_gen_value(TsGen *g) {
-  if (g->value_ops && g->value) {
+  if (g->value_ops && g->value_ops->dup && g->value) {
     void *raw;
     memcpy(&raw, &g->value, sizeof raw);
     g->value_ops->dup(raw);
   }
   return g->value;
+}
+
+const TsElemOps *ts_gen_value_ops(const TsGen *g) {
+  return g->value_ops;
 }
 
 void ts_gen_yield(uint64_t bits) {
@@ -2891,6 +2921,27 @@ void ts_gen_yield(uint64_t bits) {
 }
 
 int32_t ts_gen_done(TsGen *g) { return g->done; }
+
+int32_t ts_gen_take_close(void) {
+  TsGen *g = cur_loop()->cur_gen;
+  if (!g) return 0;
+  int32_t closing = g->closing;
+  g->closing = 0;
+  return closing;
+}
+
+void ts_gen_close(void *value) {
+  TsGen *g = value;
+  if (!g || g->done) return;
+  if (!g->started) {
+    g->done = 1;
+    if (g->frame && g->drop_frame) g->drop_frame(g->frame);
+    g->frame = NULL;
+    return;
+  }
+  g->closing = 1;
+  ts_gen_next(g);
+}
 
 // ------------------------------------------------------------- cancellation
 //
@@ -3562,7 +3613,7 @@ void *ts_agen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *
 }
 
 static void agen_release_value(TsAsyncGen *g) {
-  if (!g->value_ops || !g->value) return;
+  if (!g->value_ops || !g->value_ops->drop || !g->value) return;
   void *v;
   memcpy(&v, &g->value, sizeof v);
   g->value_ops->drop(v);
@@ -3763,4 +3814,3 @@ void ts_agen_drop(TsAsyncGen *g) {
 }
 
 TS_ELEM_OPS(ts_elem_agen, TsAsyncGen, ts_agen_dup, ts_agen_drop);
-
