@@ -761,6 +761,9 @@ impl Gen<'_> {
             let zero = match l {
                 ValTy::F32 | ValTy::F64 => "0.0",
                 ValTy::V128 => "zeroinitializer",
+                // A local of exception reference type, which a module built
+                // by LLVM keeps for a `throw_ref` past its own cleanup.
+                ValTy::ExnRef => "null",
                 _ => "0",
             };
             let _ = writeln!(self.allocas, "  {name} = alloca {}", l.ll());
@@ -864,12 +867,25 @@ impl Gen<'_> {
     }
 
     /// Whether this body can reach something that throws. A call reaches
-    /// another function, whose traps are this one's; `memory.grow` allocates.
+    /// another function, whose traps are this one's, and a tail call is a
+    /// call; `memory.grow` allocates; a `throw` raises outright. A body
+    /// missing from this list keeps `nounwind`, and LLVM then deletes the
+    /// landing pad of every `try_table` above it: a module built by LLVM
+    /// with tail calls on reached its `throw` through a `return_call` and
+    /// nothing caught it.
     fn calls_out(&self) -> bool {
-        self.code
-            .body
-            .iter()
-            .any(|i| matches!(i, Instr::Call(_) | Instr::CallIndirect { .. } | Instr::MemoryGrow(_)))
+        self.code.body.iter().any(|i| {
+            matches!(
+                i,
+                Instr::Call(_)
+                    | Instr::CallIndirect { .. }
+                    | Instr::ReturnCall(_)
+                    | Instr::ReturnCallIndirect { .. }
+                    | Instr::MemoryGrow(_)
+                    | Instr::Throw(_)
+                    | Instr::ThrowRef
+            )
+        })
     }
 
     // -------------------------------------------------------- one instruction

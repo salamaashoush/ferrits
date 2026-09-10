@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -1142,35 +1143,95 @@ int32_t ts_wasi_poll_oneoff(TsWasmMemory *m, int32_t in, int32_t out, int32_t n,
   char *evs = guest(m, out, (int64_t)n * 32);
   char *g = guest(m, got, 4);
   if (!subs || !evs || !g) return WASI_EFAULT;
-  // Only the clock subscription is answered here, which is what a sleep is and
-  // what every WASI program that blocks at all uses. A descriptor
-  // subscription is refused by name rather than reported ready, which would be
-  // a spin the caller cannot see.
+  // The clock subscriptions decide how long to wait, the descriptor ones
+  // what to wait on, and `poll` answers both: a guest reading its standard
+  // input through its own event loop is one of each, and it was refused
+  // here until a program compiled by this compiler was the guest.
   int64_t soonest = -1;
+  int clock_at = -1;
+  struct pollfd *pfds = n > 64 ? malloc((size_t)n * sizeof *pfds) : NULL;
+  struct pollfd small[64];
+  if (!pfds) pfds = small;
+  int npfd = 0;
   for (int i = 0; i < n; i++) {
     const char *s = subs + (size_t)i * 48;
     uint8_t kind = (uint8_t)s[8];
-    if (kind != 0) return WASI_ENOTSUP;
-    uint64_t timeout = get_u64(s + 24);
-    uint16_t flags = (uint16_t)((unsigned char)s[40] | ((unsigned char)s[41] << 8));
-    int64_t ns = (int64_t)timeout;
-    if (flags & 1) {
-      // An absolute deadline on the clock the subscription names.
-      struct timespec now;
-      clock_gettime(CLOCK_REALTIME, &now);
-      int64_t cur = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
-      ns = ns > cur ? ns - cur : 0;
+    if (kind == 0) {
+      uint64_t timeout = get_u64(s + 24);
+      uint16_t flags = (uint16_t)((unsigned char)s[40] | ((unsigned char)s[41] << 8));
+      int64_t ns = (int64_t)timeout;
+      if (flags & 1) {
+        // An absolute deadline on the clock the subscription names.
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        int64_t cur = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+        ns = ns > cur ? ns - cur : 0;
+      }
+      if (soonest < 0 || ns < soonest) {
+        soonest = ns;
+        clock_at = i;
+      }
+      continue;
     }
-    if (soonest < 0 || ns < soonest) soonest = ns;
+    if (kind != 1 && kind != 2) {
+      if (pfds != small) free(pfds);
+      return WASI_EINVAL;
+    }
+    WasiFd *f = slot((int32_t)get_u32(s + 16));
+    if (!f || f->host < 0) {
+      if (pfds != small) free(pfds);
+      return WASI_EBADF;
+    }
+    pfds[npfd].fd = f->host;
+    pfds[npfd].events = kind == 1 ? POLLIN : POLLOUT;
+    pfds[npfd].revents = 0;
+    npfd++;
   }
-  if (soonest > 0) {
+  int ms = -1;
+  if (soonest >= 0) {
+    // Rounded up, because a whole-millisecond wait truncated to zero spins.
+    int64_t up = (soonest + 999999) / 1000000;
+    ms = up > 2147483647 ? 2147483647 : (int)up;
+  }
+  int ready = 0;
+  if (npfd) {
+    while ((ready = poll(pfds, (nfds_t)npfd, ms)) < 0 && errno == EINTR) {}
+    if (ready < 0) {
+      if (pfds != small) free(pfds);
+      return from_errno(errno);
+    }
+  } else if (soonest > 0) {
     struct timespec ts = { (time_t)(soonest / 1000000000), (long)(soonest % 1000000000) };
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
   }
-  memset(evs, 0, 32);
-  memcpy(evs, subs, 8);
-  put_u16(evs + 8, 0);
-  evs[10] = 0;
-  put_u32(g, 1);
+  // The events, in subscription order: every descriptor that is ready, or
+  // the clock alone where none was.
+  int32_t count = 0;
+  int k = 0;
+  for (int i = 0; i < n; i++) {
+    const char *s = subs + (size_t)i * 48;
+    uint8_t kind = (uint8_t)s[8];
+    if (kind == 0) continue;
+    struct pollfd *p = &pfds[k++];
+    if (!p->revents) continue;
+    char *e = evs + (size_t)count * 32;
+    memset(e, 0, 32);
+    memcpy(e, s, 8);
+    put_u16(e + 8, 0);
+    e[10] = (char)kind;
+    // An end of file or an error is reported as readable with the hangup
+    // flag, which is what a reader needs to see to stop.
+    if (p->revents & (POLLHUP | POLLERR | POLLNVAL)) put_u16(e + 24, 1);
+    count++;
+  }
+  if (count == 0 && clock_at >= 0) {
+    memset(evs, 0, 32);
+    memcpy(evs, subs + (size_t)clock_at * 48, 8);
+    put_u16(evs + 8, 0);
+    evs[10] = 0;
+    count = 1;
+  }
+  if (pfds != small) free(pfds);
+  put_u32(g, (uint32_t)count);
   return WASI_ESUCCESS;
 }
