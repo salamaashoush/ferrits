@@ -2896,6 +2896,7 @@ pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
         Ty::Bool => Some(Ty::Bool),
         Ty::Null => Some(Ty::Null),
         Ty::Array(e) if describable(e) => Some(Ty::Array(Box::new(Ty::Unknown))),
+        Ty::Tuple(items) if items.iter().all(describable) => Some(Ty::Array(Box::new(Ty::Unknown))),
         Ty::Dict(_) => Some(Ty::Dict(Box::new(Ty::Unknown))),
         other if boxable(other) => Some(Ty::Described),
         _ => None,
@@ -2920,7 +2921,9 @@ pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
 /// not, `number` and `boolean`, are members in their own right already.
 pub fn boxable(t: &Ty) -> bool {
     match t {
-        Ty::Array(_) | Ty::Dict(_) => false,
+        // A tuple is an array to `Array.isArray` and to node, so it crosses
+        // as one: its positions become the unknowns of an array.
+        Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_) => false,
         Ty::Sum(_) | Ty::Unknown | Ty::Any | Ty::Described | Ty::Opt(..) => false,
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Bool
         | Ty::BoolLit(_) => false,

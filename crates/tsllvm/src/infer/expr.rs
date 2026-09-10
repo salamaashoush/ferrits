@@ -3308,18 +3308,29 @@ impl<'a> Infer<'a> {
             );
         }
         let base = match obj.inner() {
-            // A tuple index is a compile-time constant, so the element type is
-            // exact and the read cannot be missing.
+            // A tuple index written as a literal is a compile-time constant,
+            // so the element type is exact and the read cannot be missing.
+            // One the source computes, `t[i]`, is what `tsc` answers as the
+            // union of every position, and missing where the index may be
+            // past the end, which is the rule an array is under.
             Ty::Tuple(ts) => {
                 let ts = ts.clone();
                 match &m.expression {
                     Expression::NumericLiteral(n) if (n.value as usize) < ts.len() => {
                         ts[n.value as usize].clone()
                     }
-                    _ => {
+                    Expression::NumericLiteral(_) => {
                         self.err(m.span, "a tuple index must be a literal in range");
                         Ty::Error
                     }
+                    _ => match self.join_types(ts.iter().cloned().collect()) {
+                        Some(t) if self.unchecked_index || self.a.unchecked.contains(&node) => t,
+                        Some(t) => t.opt(),
+                        None => {
+                            self.err(m.span, "the positions of this tuple have no one type a computed index can read");
+                            Ty::Error
+                        }
+                    },
                 }
             }
             // A match result is an array of the groups, and a group that did

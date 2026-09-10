@@ -2362,7 +2362,7 @@ impl<'a> Infer<'a> {
 
     /// The one type a set of them widens to, or `None` where there is none a
     /// value can be held as.
-    fn join_types(&mut self, mut ts: Vec<Ty>) -> Option<Ty> {
+    pub(super) fn join_types(&mut self, mut ts: Vec<Ty>) -> Option<Ty> {
         ts.dedup();
         if ts.len() == 1 {
             return ts.pop();

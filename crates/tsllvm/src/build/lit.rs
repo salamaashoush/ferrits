@@ -37,6 +37,79 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// A tuple out of an array of unknowns, which is what narrowing an
+    /// `unknown` to a tuple type reads. Each position is the element there
+    /// narrowed to what the tuple says, with the narrowing's own stop where
+    /// it is not that; an optional position past the array's end is left
+    /// absent, and a required one stops the program as a narrowing to any
+    /// other member would.
+    pub(in crate::build) fn array_tuple(&mut self, array: &Operand, items: &crate::ty::TupleTy) -> R<Operand> {
+        let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
+            return err(self.file, self.span, "this tuple type has no layout");
+        };
+        let Some(base) = array.local() else {
+            return err(self.file, self.span, "this array is not supported yet in the MIR builder");
+        };
+        let length = self.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
+        let required = items.required_count();
+        let enough = self.into_temp(
+            RValue::Binary(BinOp::Ge, length.clone(), Operand::Const(Const::Int(required as i64))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let ok = self.fresh();
+        let short = self.fresh();
+        self.terminate(Term::If { cond: enough, then: ok, else_: short });
+        self.start(short);
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        self.start(ok);
+        let mut fields = Vec::with_capacity(items.len());
+        for (index, ty) in items.iter().enumerate() {
+            let slot = self.temp(ty.clone(), Repr::F64);
+            let present = self.fresh();
+            let absent = self.fresh();
+            let join = self.fresh();
+            let has = self.into_temp(
+                RValue::Binary(BinOp::Gt, length.clone(), Operand::Const(Const::Int(index as i64))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond: has, then: present, else_: absent });
+            self.start(present);
+            let load = RValue::Load(Place::Index { base, index: Box::new(Operand::Const(Const::Int(index as i64))) });
+            let (rv, got, r) = self.checked_narrow(load, Ty::Unknown, Repr::F64, ty)?;
+            let (rv, _, _) = self.convert(rv, got, r, ty, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(slot), rv));
+            self.terminate(Term::Goto(join));
+            self.start(absent);
+            let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, ty, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(slot), rv));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            fields.push(Operand::Copy(Place::Local(slot)));
+        }
+        // The tuple's own length is the array's, capped at its positions, so
+        // an optional slot the array did not fill reads as absent.
+        let most = Operand::Const(Const::Int(items.len() as i64));
+        let over = self.into_temp(RValue::Binary(BinOp::Gt, length.clone(), most.clone()), Ty::Bool, Repr::Int);
+        let count = self.temp(Ty::Num, Repr::Int);
+        let capped = self.fresh();
+        let whole = self.fresh();
+        let counted = self.fresh();
+        self.terminate(Term::If { cond: over, then: capped, else_: whole });
+        self.start(capped);
+        self.emit(StmtKind::Assign(Place::Local(count), RValue::Use(most)));
+        self.terminate(Term::Goto(counted));
+        self.start(whole);
+        self.emit(StmtKind::Assign(Place::Local(count), RValue::Use(length)));
+        self.terminate(Term::Goto(counted));
+        self.start(counted);
+        let tuple = RValue::Tuple { shape, items: fields, length: Operand::Copy(Place::Local(count)) };
+        Ok(self.into_temp(tuple, Ty::Tuple(items.clone()), Repr::F64))
+    }
+
     pub(in crate::build) fn tuple_array(&mut self, value: &Operand, items: &crate::ty::TupleTy, elem: &Ty) -> R<Operand> {
         let repr = self.elem_r(elem);
         let array = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new(), on_stack: false },

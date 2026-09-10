@@ -592,6 +592,56 @@ impl<'a> Builder<'a> {
             self.refuse("tuple views with different element storage need read and write adapters");
             return (rv, ty, repr);
         }
+        // A tuple where an array is wanted is a copy of its positions into
+        // one, converted to the element, and where an `unknown` is wanted it
+        // is that array of unknowns: a tuple is an array to node and to
+        // `Array.isArray`, so it is not boxed the way a class is.
+        if let Ty::Tuple(items) = ty.inner()
+            && !ty.is_opt()
+            && !want.is_opt()
+            && let Some(elem) = match want.inner() {
+                Ty::Array(e) => Some((**e).clone()),
+                Ty::ArrayMin(b, _) => match b.inner() {
+                    Ty::Array(e) => Some((**e).clone()),
+                    _ => None,
+                },
+                Ty::Unknown => Some(Ty::Unknown),
+                _ => None,
+            }
+        {
+            let items = items.clone();
+            let value = self.materialise(rv, ty.clone(), repr);
+            return match self.tuple_array(&value, &items, &elem) {
+                Ok(array) => {
+                    let array_ty = Ty::Array(Box::new(elem));
+                    self.convert(RValue::Use(array), array_ty, Repr::F64, want, wr)
+                }
+                Err(e) => {
+                    self.refusals.push(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                }
+            };
+        }
+        // The way back, `u as [number, string]`: the array the `unknown`
+        // holds, read position by position with each element narrowed to
+        // what the tuple says is there, and the program stopped where the
+        // array is too short for a required position, which is the same
+        // refusal a narrowing to any other member makes.
+        if let Ty::Tuple(items) = want.inner()
+            && !want.is_opt()
+            && !ty.is_opt()
+            && matches!(ty.inner(), Ty::Array(e) if **e == Ty::Unknown)
+        {
+            let items = items.clone();
+            let value = self.materialise(rv, ty.clone(), repr);
+            return match self.array_tuple(&value, &items) {
+                Ok(tuple) => (RValue::Use(tuple), want.clone(), wr),
+                Err(e) => {
+                    self.refusals.push(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                }
+            };
+        }
         // A discriminated union into something that is not one: which
         // member is there is the layout number in the header, so this is a
         // switch over it and each arm converts the member it holds.

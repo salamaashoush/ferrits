@@ -1227,15 +1227,20 @@ impl<'a> Builder<'a> {
                 self.start(join);
                 Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
             }
-            // A tuple's positions have different types, so the index has to be
-            // known here. TypeScript says the same: `t[i]` for a variable `i`
-            // is not a tuple element read.
+            // A tuple's positions may differ in type, so a literal index is
+            // one field read; an index the source computes is a test against
+            // each position in turn, the one that matches converted to the
+            // type the checker joined them to, and past the end the absence
+            // a checked read admits or the trap an unchecked one is.
             Ty::Tuple(items) => {
                 let Expression::NumericLiteral(n) = index else {
-                    return err(self.file, 
-                        m_span,
-                        "a tuple index has to be a literal in the MIR builder",
-                    );
+                    let Some(l) = o.local() else {
+                        return err(self.file, m_span, "this tuple is not supported yet in the MIR builder");
+                    };
+                    let (irv, it, ir) = self.expr(index)?;
+                    let (irv, _, _) = self.convert(irv, it, ir, &Ty::Num, Repr::Int);
+                    let at = self.into_temp(irv, Ty::Num, Repr::Int);
+                    return self.tuple_at(l, items, at, ty, repr);
                 };
                 let at = n.value as usize;
                 let Some(ety) = items.get(at).cloned() else {
@@ -1256,6 +1261,56 @@ impl<'a> Builder<'a> {
             }
             other => err(self.file, m_span, format!("indexing {other} is not supported yet in the MIR builder")),
         }
+    }
+
+    /// `t[i]` for an `i` the source computed: each position tested in turn,
+    /// the one that matches read and converted to what the read answers.
+    /// Past the tuple's own length, which an optional trailing position may
+    /// fall outside of, the read is absent where its type admits that and a
+    /// trap where an unchecked read said it cannot be.
+    fn tuple_at(
+        &mut self, base: LocalId, items: &crate::ty::TupleTy, at: Operand, ty: Ty, repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
+            return err(self.file, self.span, "this tuple type has no layout");
+        };
+        let value = Operand::Copy(Place::Local(base));
+        let length = self.tuple_length(&value, items);
+        let out = self.temp(ty.clone(), repr);
+        let join = self.fresh();
+        for (index, ety) in items.iter().enumerate() {
+            let here = self.into_temp(
+                RValue::Binary(BinOp::Eq, at.clone(), Operand::Const(Const::Int(index as i64))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let present = self.into_temp(
+                RValue::Binary(BinOp::Gt, length.clone(), Operand::Const(Const::Int(index as i64))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let hit = self.into_temp(RValue::Binary(BinOp::BitAnd, here, present), Ty::Bool, Repr::Int);
+            let read = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond: hit, then: read, else_: next });
+            self.start(read);
+            let load = RValue::Load(Place::Field { base, index: index as u32, owner: FieldOwner::Tuple(shape) });
+            let (rv, _, _) = self.convert(load, ety.clone(), Repr::F64, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        if ty.is_opt() {
+            let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+        } else {
+            let trap = self.rt_call("ts_oob", vec![at, length], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(trap));
+            self.terminate(Term::Unreachable);
+        }
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
     }
 
     /// Assigning at or past the end of an array extends it, so the payload has
