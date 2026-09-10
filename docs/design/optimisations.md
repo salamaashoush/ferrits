@@ -98,7 +98,6 @@ Any one of these costs every array its integer payload.
 - `map` whose callback is not provably integral, including any callback named
   rather than written at the call site, since nothing can see its body.
 - A literal past 2^53, where a double no longer names every integer.
-- `sort` with a comparator, which reads the payload through the closure ABI.
 - Snapshotting a `Map`, a `Set` or an iterator that holds numbers, because the
   runtime fills those arrays from raw eight-byte slots.
 - `Object.values` over a layout with a number field.
@@ -750,6 +749,27 @@ before the pin in `mise.toml` should be read as being against a slower node
 than the one the gate now uses. The server's own table is in [io.md](io.md);
 it is not in these units.
 
+## A sort inlines the comparator written at the call
+
+`a.sort((x, y) => x.score - y.score)` went through `qsort`, a call through a
+pointer to `cmp_closure` which made a call through a pointer to the lambda,
+at nine nanoseconds a comparison. The comparator is nearly always a lambda
+written at the call, whose code the emitter names, so the call site hands
+that address beside the closure it built for the environment.
+`ts_array_sort_by` is a merge sort marked `always_inline`. The link-time pass
+puts the sort at the call site, the comparison becomes a call to a known
+function, and LLVM inlines that too. Insertion sort orders runs of sixteen
+and a bottom-up merge over a scratch buffer joins them, which is the stable
+sort the standard requires. A comparator that is a value rather than a lambda
+calls the closure's own code, and a boolean payload, being a byte, takes the
+general sort. Two hundred thousand numbers and two hundred thousand records
+sorted five times each went from 222 ms to 139 against bun's 261.
+
+An integer payload now survives a sort as well. `cmp_closure` used to hand
+the raw payload to a comparator whose ABI is doubles, so a comparator demoted
+every array in the program; both sorts convert an `i64` element to the
+double the closure takes.
+
 ## The calling convention, and what it costs a tail call
 
 An argument is borrowed: the caller holds it for the whole call and its own
@@ -1014,9 +1034,7 @@ and the string and number methods and nothing else; a user function pure
 because its body is wants a summary computed to a fixed point over the call
 graph, the same one owned parameters want. A callback with real statements in
 it is called rather than built, `inline_callback` taking a single expression or
-a single `return`. And `sort`'s comparator, though devirtualised, is passed to
-`ts_array_sort` as a closure rather than specialised into it, which is also one
-of the things that demotes every array's elements.
+a single `return`.
 
 **Escape analysis's remaining bodies.** Each of these is a body that still
 allocates, and a probe with `--stats` confirms each. A mutating builder,
