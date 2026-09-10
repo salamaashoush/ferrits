@@ -1611,10 +1611,19 @@ impl<'a> Infer<'a> {
         // inside one was a site the fixpoint missed, and `runtime_array`
         // reports one of those as a compile error naming the expression, so
         // `(async () => { await Promise.all([p]); })()` did not build at all.
+        //
+        // Any other callee that is an expression is walked too: a call whose
+        // callee is a call, `offset(0.25)(1)`, had its inner arguments visited
+        // by nothing, so `0.25` had no representation and was built as the
+        // integer zero. A name and a member are the shapes `rp_call` already
+        // read before coming here.
         let callee = c.callee.without_parentheses();
-        if matches!(
+        if !matches!(
             callee,
-            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+            Expression::Identifier(_)
+                | Expression::StaticMemberExpression(_)
+                | Expression::PrivateFieldExpression(_)
+                | Expression::Super(_)
         ) {
             self.rp_expr(callee);
         }

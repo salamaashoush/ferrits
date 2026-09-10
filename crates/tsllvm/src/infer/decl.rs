@@ -7529,7 +7529,7 @@ impl<'a> Infer<'a> {
         self.define_class(class, local, &key);
         let captures = self.class_free_vars(class);
         for sym in &captures {
-            if self.a.var_mut.get(sym) == Some(&true) || self.initializing.contains(sym) {
+            if self.written(*sym) || self.initializing.contains(sym) {
                 self.a.boxed.insert(*sym);
             }
         }

@@ -189,6 +189,20 @@ impl<'a> Infer<'a> {
         SymbolId::from_usize(s.index() + self.graph.unit(self.file).sym_base)
     }
 
+    /// Whether anything in this file assigns to a binding of this file after
+    /// it is declared: a `let` that is never written is as settled as a
+    /// `const`, and a parameter nobody writes holds its argument for the
+    /// whole call.
+    pub(super) fn written(&self, sym: SymbolId) -> bool {
+        let base = self.graph.unit(self.file).sym_base;
+        let Some(local) = sym.index().checked_sub(base) else { return true };
+        let scoping = self.sem().scoping();
+        if local >= scoping.symbols_len() {
+            return true;
+        }
+        scoping.symbol_is_mutated(SymbolId::from_usize(local))
+    }
+
     /// The `const` declarator a name in this file is bound by, at any depth:
     /// what a reader reaching a binding before its body is typed has to look
     /// at, `const k = Symbol.for("s")` inside a function being one.

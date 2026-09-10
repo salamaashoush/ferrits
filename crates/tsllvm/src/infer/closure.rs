@@ -754,7 +754,11 @@ impl<'a> Infer<'a> {
             self.this_sym.last().cloned().filter(|_| this_param.is_none() && reads_this(&body));
         let caps = self.free_vars(params, &body);
         // A captured variable that is also assigned must be shared, not copied,
-        // so it moves into a heap cell that both frames point at.
+        // so it moves into a heap cell that both frames point at. Assigned
+        // means written somewhere after its declaration, which a `let` and a
+        // parameter often are not: `offset(value)` returning `n => n + value`
+        // used to put `value` in a cell for a reader that was two loads deep
+        // on every call, and an allocation on every closure made.
         //
         // A variable captured inside its own initializer is the same case
         // arriving differently: the closure is made before the assignment, so
@@ -762,7 +766,7 @@ impl<'a> Infer<'a> {
         // `const server = createServer(() => server.address())` is, which is
         // the shape node's own documentation is written in.
         for c in &caps {
-            if self.a.var_mut.get(c) == Some(&true) || self.initializing.contains(c) {
+            if self.written(*c) || self.initializing.contains(c) {
                 self.a.boxed.insert(*c);
             }
         }
