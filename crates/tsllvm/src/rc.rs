@@ -1078,8 +1078,12 @@ fn mark_slot_borrows(body: &mut Body) {
             }
         }
     }
+    // Liveness is read once for every seed: a group's locals are never a
+    // container and no local borrows one of them, so marking a group changes
+    // what is live through it and not whether it is live.
+    let live_out = live_out_sets(body);
     for (b, at, x, container) in seeds {
-        if let Some(group) = slot_borrow_group(body, b, at, x, container) {
+        if let Some(group) = slot_borrow_group(body, b, at, x, container, &live_out) {
             for l in group {
                 body.locals[l as usize].borrowed = true;
                 body.locals[l as usize].borrows = Some(container);
@@ -1089,7 +1093,12 @@ fn mark_slot_borrows(body: &mut Body) {
 }
 
 fn slot_borrow_group(
-    body: &Body, b: BlockId, at: usize, x: LocalId, container: LocalId,
+    body: &Body,
+    b: BlockId,
+    at: usize,
+    x: LocalId,
+    container: LocalId,
+    live_out: &HashMap<BlockId, HashSet<LocalId>>,
 ) -> Option<Vec<LocalId>> {
     // The group: the seed and every local it moves into, closed over copies.
     let mut group = vec![x];
@@ -1128,13 +1137,11 @@ fn slot_borrow_group(
                         if o.local().is_some_and(|l| group.contains(&l) || null_only(body, l))
                             || matches!(o, Operand::Const(Const::Undef | Const::Null)));
                 if !ok {
-                    if std::env::var("TSLLVM_DEBUG_SLOT").is_ok() { eprintln!("  bad write {:?}", st.kind); }
                     return None;
                 }
                 continue;
             }
             if !slot_borrow_use_is_safe(&st.kind, &group) {
-                if std::env::var("TSLLVM_DEBUG_SLOT").is_ok() { eprintln!("  bad read {:?}", st.kind); }
                 return None;
             }
         }
@@ -1147,7 +1154,6 @@ fn slot_borrow_group(
     // it, walking each block backwards from what leaves it. A loop makes the
     // container's own reload reachable from the seed, so reachability alone
     // would refuse every lookup in a loop over a module binding.
-    let live_out = live_out_sets(body);
     for (bi, blk) in body.blocks.iter().enumerate() {
         let mut live = live_out.get(&(bi as BlockId)).is_some_and(|s| group.iter().any(|g| s.contains(g)));
         // A call that comes back may have done anything to the container; a
@@ -1157,7 +1163,6 @@ fn slot_borrow_group(
             && !(matches!(func, Callee::Runtime(_))
                 && matches!(body.blocks[*ret as usize].term, Term::Unreachable))
         {
-            if std::env::var("TSLLVM_DEBUG_SLOT").is_ok() { eprintln!("  unsafe term bb{bi} {:?}", blk.term); }
             return None;
         }
         for st in blk.stmts.iter().rev() {
@@ -1168,7 +1173,6 @@ fn slot_borrow_group(
                     || matches!(&st.kind, StmtKind::Dup(o) | StmtKind::Drop(o)
                         if o.local() == Some(container));
                 if unsafe_statement {
-                    if std::env::var("TSLLVM_DEBUG_SLOT").is_ok() { eprintln!("  unsafe stmt bb{bi} {:?}", st.kind); }
                     return None;
                 }
             }

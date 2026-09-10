@@ -1271,11 +1271,6 @@ __attribute__((noinline)) static uint64_t *map_slot_sum_num(TsMap *m, uint32_t h
   return e ? &e->val : NULL;
 }
 
-uint64_t *ts_map_slot_number(TsMap *m, double key) {
-  if (m->key_kind == TS_MAP_KEY_NUM) return ts_map_slot_f64(m, key);
-  return map_slot_sum_num(m, tsi_hash_number(key), key, key != key);
-}
-
 // The same probes for a table the compiler knows is keyed by a sum, under
 // the tag that sum holds the member's kind at: `Map<any, V>` and
 // `Map<string | number, V>` are built with the sum's own operations and
@@ -1300,12 +1295,17 @@ uint64_t *ts_map_slot_sum_str(TsMap *m, TsString *key, int64_t tag) {
   return e ? &e->val : NULL;
 }
 
-uint64_t *ts_map_slot_integer(TsMap *m, int64_t key) {
+uint64_t *ts_map_slot_any_f64(TsMap *m, double key) {
+  if (m->key_kind == TS_MAP_KEY_NUM) return ts_map_slot_f64(m, key);
+  return map_slot_sum_num(m, tsi_hash_number(key), key, key != key);
+}
+
+uint64_t *ts_map_slot_any_int(TsMap *m, int64_t key) {
   if (m->key_kind == TS_MAP_KEY_NUM) return ts_map_slot_int(m, key);
   return map_slot_sum_num(m, hash_int(key), (double)key, 0);
 }
 
-uint64_t *ts_map_slot_string(TsMap *m, TsString *key) {
+uint64_t *ts_map_slot_any_str(TsMap *m, TsString *key) {
   if (m->key_kind == TS_MAP_KEY_STR) return ts_map_slot_str(m, key);
   if (m->key_kind == TS_MAP_KEY_NUM || !m->kops || !key) return NULL;
   if (m->kops->any == TSI_ANY_OPT_NUM) return NULL;

@@ -2,7 +2,7 @@
 //! including what a generator and an async generator hand over.
 
 use super::*;
-use crate::build::lower::collection::Walk;
+use crate::build::lower::collection::{Walk, WalkItem};
 
 #[derive(Clone, Copy)]
 pub(in crate::build) enum SyncIterator {
@@ -1295,45 +1295,21 @@ impl<'a> Builder<'a> {
     ) -> R<()> {
         let span = s.span;
         self.walk_table(recv, cty, walk, span, |b, item, head, end| {
-            let (key, val) = (item.key, item.val);
-            match walk {
-                Walk::Keys => {
-                    let Some(k) = key else { return err(b.file, span, "a walk over keys has no key") };
-                    let kr = b.operand_repr(&k);
-                    b.bind_pattern(&d.id, k, &item.kty, kr)?;
-                }
-                Walk::Values => {
-                    let v = match (val, key) {
-                        (Some(v), _) | (None, Some(v)) => v,
-                        (None, None) => return err(b.file, span, "a walk over values has no value"),
-                    };
-                    b.bind_pattern(&d.id, v, &item.vty, Repr::F64)?;
-                }
-                Walk::Entries => {
-                    let Some(k) = key else { return err(b.file, span, "a walk over entries has no key") };
-                    let v = val.unwrap_or_else(|| k.clone());
-                    let kr = b.operand_repr(&k);
-                    let direct = match &d.id {
-                        BindingPattern::ArrayPattern(a) => a.rest.is_none() && a.elements.len() <= 2,
-                        _ => false,
-                    };
-                    if direct && let BindingPattern::ArrayPattern(a) = &d.id {
-                        if let Some(Some(kp)) = a.elements.first() {
-                            b.bind_pattern(kp, k, &item.kty, kr)?;
-                        }
-                        if let Some(Some(vp)) = a.elements.get(1) {
-                            b.bind_pattern(vp, v, &item.vty, Repr::F64)?;
-                        }
-                    } else {
-                        let items = vec![item.kty.clone(), item.vty.clone()];
-                        let Some(&shape) = b.a.tuple_shape.get(&items) else {
-                            return err(b.file, span, "this tuple type has no layout");
-                        };
-                        let k = b.coerce(k, item.kty.clone(), kr, Repr::F64);
-                        let pair = Ty::tuple(items);
-                        let tup = b.into_temp(RValue::tuple(shape, vec![k, v]), pair.clone(), Repr::F64);
-                        b.bind_pattern(&d.id, tup, &pair, Repr::F64)?;
+            match (item, &d.id) {
+                (WalkItem::Entry { key, kty, val, vty }, BindingPattern::ArrayPattern(a))
+                    if a.rest.is_none() && a.elements.len() <= 2 =>
+                {
+                    if let Some(Some(kp)) = a.elements.first() {
+                        let kr = b.operand_repr(&key);
+                        b.bind_pattern(kp, key, &kty, kr)?;
                     }
+                    if let Some(Some(vp)) = a.elements.get(1) {
+                        b.bind_pattern(vp, val, &vty, Repr::F64)?;
+                    }
+                }
+                (item, pattern) => {
+                    let (value, ty) = item.element(b, span)?;
+                    b.bind_pattern(pattern, value, &ty, Repr::F64)?;
                 }
             }
             b.push_loop(head, end);

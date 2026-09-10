@@ -82,6 +82,11 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// A `Map` or a `Set`, which `for...of` and `forEach` walk in place.
+    fn is_table(t: Option<&Ty>) -> bool {
+        t.is_some_and(|t| matches!(t.inner(), Ty::Map(..) | Ty::Set(_)))
+    }
+
     /// Give up on integer elements because a Map, a Set or an iterator is
     /// about to be snapshotted into an array.
     ///
@@ -89,11 +94,6 @@ impl<'a> Infer<'a> {
     /// as a key, and `ts_map_keys` and `ts_map_values` copy those slots
     /// verbatim. A number in one of them is a double, so the array that comes
     /// back holds doubles whatever the fixpoint decided.
-    /// A `Map` or a `Set`, which `for...of` and `forEach` walk in place.
-    fn is_table(t: Option<&Ty>) -> bool {
-        t.is_some_and(|t| matches!(t.inner(), Ty::Map(..) | Ty::Set(_)))
-    }
-
     fn demote_for_snapshot(&mut self, t: &Ty) {
         let holds_num = match t.inner() {
             // An `AsyncGen` carries its values through a promise, which a

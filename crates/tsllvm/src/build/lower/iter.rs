@@ -297,16 +297,9 @@ impl<'a> Builder<'a> {
                 Walk::Keys => key(self),
                 Walk::Values => value(self),
                 Walk::Entries => {
-                    let items = vec![kty.clone(), vty.clone()];
-                    let Some(&shape) = self.a.tuple_shape.get(&items) else {
-                        return err(self.file, span, "this tuple type has no layout");
-                    };
                     let k = key(self);
-                    let kr = self.operand_repr(&k);
-                    let k = self.coerce(k, kty.clone(), kr, Repr::F64);
                     let v = value(self);
-                    let pair = Ty::tuple(items);
-                    self.into_temp(RValue::tuple(shape, vec![k, v]), pair, Repr::F64)
+                    self.table_pair(k, kty, v, vty, span)?.0
                 }
             };
             let out = if as_bits {

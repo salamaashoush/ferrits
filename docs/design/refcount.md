@@ -278,12 +278,11 @@ which is the field reads and questions `borrow_use_is_safe` allows plus the
 tag, payload and identity questions a narrowing asks. And no statement the
 value is live across calls anything but a lookup or a throwing helper, stores
 through a cell or a global, or reassigns the container. Marking the group
-`borrows` is what keeps
-the container alive across every read, as it does for the slot itself. It is
-computed over liveness rather than reachability because the container is
-usually a module binding reloaded at the top of the loop, which reachability
-from the seed would have refused. Counting the value put an increment, a
-release and the two tag switches behind them on every lookup of
+`borrows` is what keeps the container alive across every read, as it does for
+the slot itself. It is computed over liveness rather than reachability because
+the container is usually a module binding reloaded at the top of the loop,
+which reachability from the seed would have refused. Counting the value put an
+increment, a release and the two tag switches behind them on every lookup of
 `benchmarks/core/map_boxed_values.ts`, which was twice bun's time on a table
 that never changes.
 

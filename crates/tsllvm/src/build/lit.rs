@@ -469,53 +469,6 @@ impl<'a> Builder<'a> {
                             Ok(())
                         })?;
                         continue;
-                    } else if matches!(st.inner(), Ty::Segments(_)) {
-                        // Spreading segments builds the same array `for...of`
-                        // walks, and the record's counting operations travel
-                        // as an argument for the same reason they do there.
-                        let ops = crate::build::elem_ops_operand(&elem);
-                        let arr = self.rt_call(
-                            "ts_intl_segments_all",
-                            vec![src, ops],
-                            Ty::Array(elem.clone()),
-                            Repr::F64,
-                        );
-                        self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
-                    } else if let Ty::Tuple(items) = st.inner().clone() {
-                        let array = Operand::Copy(Place::Local(out));
-                        self.walk_tuple(&src, &items, |b, _, ty, load| {
-                            let (rv, ty, repr) = b.convert(load, ty.clone(), Repr::F64, &elem, elem_repr);
-                            let value = b.materialise(rv, ty, repr);
-                            b.push_array(&array, value, &elem, repr);
-                            Ok(())
-                        })?;
-                        continue;
-                    } else if let Ty::Map(kty, vty) = st.inner().clone() {
-                        // Spreading a Map yields its entries, and an entry is
-                        // a tuple the runtime never holds one of: the keys and
-                        // the values are two dense snapshots, and the layout
-                        // that zips them into pairs is the compiler's. This
-                        // read `ts_map_values`, which answers the values
-                        // alone, while the element type here says each is a
-                        // pair; every later read of one loaded a `number` and
-                        // used it as a pointer, so `[...m]` compiled, verified
-                        // and then took the bus error `[...m.entries()]` never
-                        // did.
-                        let pair = Ty::tuple(vec![(*kty).clone(), (*vty).clone()]);
-                        let arr_ty = Ty::Array(Box::new(pair));
-                        let rv = self.map_entries(src, &kty, &vty, sp.span)?;
-                        self.materialise(rv, arr_ty, Repr::F64)
-                    } else if matches!(st.inner(), Ty::Set(_)) {
-                        // A Set's elements are its keys, and the runtime's
-                        // dense snapshot is already in that order.
-                        self.runtime_array(&elem, "spreading", sp.span)?;
-                        let arr = self.rt_call(
-                            "ts_map_keys",
-                            vec![src],
-                            Ty::Array(elem.clone()),
-                            Repr::F64,
-                        );
-                        self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
                     } else {
                         return err(self.file, 
                             sp.span,
@@ -552,12 +505,6 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64))
     }
 
-    /// Every value a generator has left, appended to an array as it arrives.
-    ///
-    /// The same three instructions `for_of_generator` steps with, over a push
-    /// instead of a body: there is no intermediate array, because the only
-    /// reason to build one would be to copy it into this one. A generator that
-    /// never ends does not end here either, which is what it does in node.
     /// `[...m]`, `[...s]` and a spread of one of the three views: the walk
     /// in place with a push as its body, each element converted to what the
     /// array holds.
@@ -566,34 +513,7 @@ impl<'a> Builder<'a> {
     ) -> R<()> {
         let array = Operand::Copy(Place::Local(out));
         self.walk_table(recv, cty, walk, span, |b, item, _, _| {
-            let (key, val) = (item.key, item.val);
-            let (value, ty) = match walk {
-                Walk::Keys => {
-                    let Some(k) = key else { return err(b.file, span, "a walk over keys has no key") };
-                    let kr = b.operand_repr(&k);
-                    (b.coerce(k, item.kty.clone(), kr, Repr::F64), item.kty)
-                }
-                Walk::Values => match (val, key) {
-                    (Some(v), _) => (v, item.vty),
-                    (None, Some(k)) => {
-                        let kr = b.operand_repr(&k);
-                        (b.coerce(k, item.kty.clone(), kr, Repr::F64), item.kty)
-                    }
-                    (None, None) => return err(b.file, span, "a walk over values has no value"),
-                },
-                Walk::Entries => {
-                    let Some(k) = key else { return err(b.file, span, "a walk over entries has no key") };
-                    let v = val.unwrap_or_else(|| k.clone());
-                    let items = vec![item.kty.clone(), item.vty.clone()];
-                    let Some(&shape) = b.a.tuple_shape.get(&items) else {
-                        return err(b.file, span, "this tuple type has no layout");
-                    };
-                    let kr = b.operand_repr(&k);
-                    let k = b.coerce(k, item.kty, kr, Repr::F64);
-                    let pair = Ty::tuple(items);
-                    (b.into_temp(RValue::tuple(shape, vec![k, v]), pair.clone(), Repr::F64), pair)
-                }
-            };
+            let (value, ty) = item.element(b, span)?;
             let (rv, t, r) = b.convert(RValue::Use(value), ty, Repr::F64, elem, elem_repr);
             let value = b.materialise(rv, t, r);
             b.push_array(&array, value, elem, elem_repr);
@@ -601,6 +521,12 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// Every value a generator has left, appended to an array as it arrives.
+    ///
+    /// The same three instructions `for_of_generator` steps with, over a push
+    /// instead of a body: there is no intermediate array, because the only
+    /// reason to build one would be to copy it into this one. A generator that
+    /// never ends does not end here either, which is what it does in node.
     fn drain_iterator(&mut self, out: LocalId, (iterator, source, kind): (Operand, Ty, SyncIterator), elem: &Ty, elem_repr: Repr) -> R<()> {
         let head = self.fresh();
         let body = self.fresh();

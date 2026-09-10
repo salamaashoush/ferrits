@@ -179,7 +179,7 @@ the probe loop with that kind's hash and comparison written in and no test of
 number the program holds as an `i64` reaches the table as one; a store takes
 the same route through `ts_map_set_int` and its siblings. A `Map<any, any>`,
 which is what `instanceof` narrows an `unknown` to, still goes through the
-general entry and `ts_map_slot_number`, because the table behind that type may
+general entry and `ts_map_slot_any_f64`, because the table behind that type may
 be of any kind. A map whose type names either half was built with exactly
 those operations, and nothing narrower ever stands in for one: the checker
 refuses a `Map<number, number>` where a `Map<any, number>` is wanted, and that

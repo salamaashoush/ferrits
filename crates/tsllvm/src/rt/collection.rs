@@ -10,12 +10,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_slot_f64", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_slot_str", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_is_null_proto", "i32", &["ptr"], Flag::NOUNWIND),
-    rt("ts_map_slot_number", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::READONLY)),
-    rt("ts_map_slot_integer", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_slot_sum_int", "ptr", &["ptr", "i64", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_slot_sum_f64", "ptr", &["ptr", "double", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_slot_sum_str", "ptr", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
-    rt("ts_map_slot_string", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    // The three that read the table's key kind first, for a lookup through a
+    // type that does not say it.
+    rt("ts_map_slot_any_int", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_any_f64", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_any_str", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_slot_read_number", "i64", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_slot_holds_string", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_slot_read_string", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),

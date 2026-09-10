@@ -102,10 +102,11 @@ impl<'a> Builder<'a> {
     ) -> R<()> {
         let walk = if is_set { Walk::Keys } else { Walk::Entries };
         self.walk_table(recv, cty, walk, span, |b, item, _, _| {
-            let (Some(k), v) = (item.key, item.val) else {
-                return err(b.file, span, "a walk over a collection hands back its key");
+            let (v, k) = match item {
+                WalkItem::Key(k, _) => (k.clone(), k),
+                WalkItem::Value(v, _) => (v.clone(), v),
+                WalkItem::Entry { key, val, .. } => (val, key),
             };
-            let v = v.unwrap_or_else(|| k.clone());
             let call = b.closure_call(Callee::Closure(cb), vec![v, k], 2, Ty::Void, Repr::Int);
             b.emit(StmtKind::Eval(call));
             Ok(())
@@ -159,8 +160,6 @@ impl<'a> Builder<'a> {
         if recv.local().is_none() {
             return err(self.file, span, "walking a table needs it in a local");
         }
-        let want_key = walk != Walk::Values || is_set;
-        let want_val = !is_set && walk != Walk::Keys;
 
         let open = self.rt_call("ts_map_walk_open", vec![recv.clone()], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(open));
@@ -196,9 +195,19 @@ impl<'a> Builder<'a> {
         self.unwind.push(close_pad);
         let depth = self.cleanups.len();
         self.cleanups.push(Cleanup::Iterator { value: recv.clone(), close: "ts_map_walk_close" });
-        let key = want_key.then(|| self.walk_key(&recv, at.clone(), &kty));
-        let val = want_val.then(|| self.walk_val(&recv, at, &vty));
-        body(self, WalkItem { key, val, kty, vty }, head, end)?;
+        // A set's value is its key, so a walk over one reads the key alone
+        // whatever it was asked for.
+        let item = match walk {
+            Walk::Keys => WalkItem::Key(self.walk_key(&recv, at, &kty), kty),
+            Walk::Values if is_set => WalkItem::Value(self.walk_key(&recv, at, &kty), kty),
+            Walk::Values => WalkItem::Value(self.walk_val(&recv, at, &vty), vty),
+            Walk::Entries => {
+                let key = self.walk_key(&recv, at.clone(), &kty);
+                let val = if is_set { key.clone() } else { self.walk_val(&recv, at, &vty) };
+                WalkItem::Entry { key, kty, val, vty }
+            }
+        };
+        body(self, item, head, end)?;
         self.terminate(Term::Goto(head));
         self.unwind.pop();
         self.start(close_pad);
@@ -441,11 +450,7 @@ impl<'a> Builder<'a> {
     /// table holds rather than through an array whose element width the
     /// program decided.
     pub(in crate::build) fn map_entries(&mut self, map: Operand, k: &Ty, v: &Ty, span: Span) -> R<RValue> {
-        let items = vec![k.clone(), v.clone()];
-        let Some(&shape) = self.a.tuple_shape.get(&items) else {
-            return err(self.file, span, "this tuple type has no layout");
-        };
-        let pair = Ty::tuple(items);
+        let pair = Ty::tuple(vec![k.clone(), v.clone()]);
         let arr_ty = Ty::Array(Box::new(pair.clone()));
         let out = self.temp(arr_ty.clone(), Repr::F64);
         let seed = self.rt_call(
@@ -457,12 +462,7 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(Place::Local(out), seed));
         let out_o = Operand::Copy(Place::Local(out));
         self.walk_entries(map, k.clone(), v.clone(), false, Walk::Entries, span, |b, item, _, _| {
-            let (Some(kv), Some(vv)) = (item.key, item.val) else {
-                return err(b.file, span, "a walk over entries hands back both halves");
-            };
-            let kr = b.operand_repr(&kv);
-            let kv = b.coerce(kv, item.kty, kr, Repr::F64);
-            let tup = b.into_temp(RValue::tuple(shape, vec![kv, vv]), pair.clone(), Repr::F64);
+            let (tup, _) = item.element(b, span)?;
             let slot = b.slot_temp(pair.clone(), Repr::F64, &out_o);
             let call = b.rt_call("ts_array_push_slot", vec![out_o.clone()], pair.clone(), Repr::F64);
             b.emit(StmtKind::Assign(Place::Local(slot), call));
@@ -472,10 +472,28 @@ impl<'a> Builder<'a> {
         Ok(RValue::Use(Operand::Copy(Place::Local(out))))
     }
 
-    /// The same, over whichever pair of helpers answers the two halves. A
-    /// `URLSearchParams` is the second caller: its keys and values are two
-    /// dense snapshots too, and what it takes to make pairs of them is the
-    /// tuple layout, which only the compiler has.
+    /// A `[K, V]` pair out of a table entry's two halves, at the layout the
+    /// tuple type has. A number key arrives as the double the table holds,
+    /// whatever the program's representation for one.
+    pub(in crate::build) fn table_pair(
+        &mut self, key: Operand, kty: &Ty, val: Operand, vty: &Ty, span: Span,
+    ) -> R<(Operand, Ty)> {
+        let items = vec![kty.clone(), vty.clone()];
+        let Some(&shape) = self.a.tuple_shape.get(&items) else {
+            return err(self.file, span, "this tuple type has no layout");
+        };
+        let kr = self.operand_repr(&key);
+        let key = self.coerce(key, kty.clone(), kr, Repr::F64);
+        let pair = Ty::tuple(items);
+        let tup = self.into_temp(RValue::tuple(shape, vec![key, val]), pair.clone(), Repr::F64);
+        Ok((tup, pair))
+    }
+
+    /// An array of `[K, V]` pairs zipped from two dense snapshots, the keys
+    /// and the values, over whichever pair of helpers answers them. A
+    /// `URLSearchParams` is what is left on this path: its two halves are
+    /// snapshots the runtime builds, and what it takes to make pairs of them
+    /// is the tuple layout, which only the compiler has.
     pub(in crate::build) fn zip_entries(
         &mut self,
         map: Operand,
@@ -872,59 +890,7 @@ impl<'a> Builder<'a> {
                     let (rv, _, _) = self.convert(RValue::Use(found), Ty::Bool, Repr::Int, &ty, repr);
                     return Ok((rv, ty, repr));
                 }
-                let out = self.temp(ty.clone(), repr);
-                let hit = self.fresh();
-                let miss = self.fresh();
-                let join = self.fresh();
-                self.terminate(Term::If { cond: found, then: hit, else_: miss });
-                self.start(miss);
-                let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
-                self.emit(StmtKind::Assign(Place::Local(out), rv));
-                self.terminate(Term::Goto(join));
-                // The slot is read as the value type where the table holds
-                // exactly that, which a table this type was declared with
-                // does and one that arrived through a wider type may not.
-                self.start(hit);
-                let vops = elem_ops_operand(&vty);
-                let same = self.rt_call("ts_map_values_are", vec![recv.clone(), vops], Ty::Bool, Repr::Int);
-                let same = self.materialise(same, Ty::Bool, Repr::Int);
-                let direct = self.fresh();
-                let other = self.fresh();
-                self.terminate(Term::If { cond: same, then: direct, else_: other });
-                self.start(direct);
-                let rv = self.map_read_slot(recv.clone(), RValue::Use(Operand::Copy(Place::Local(slot))),
-                    &vty, ty.clone(), repr);
-                self.emit(StmtKind::Assign(Place::Local(out), rv));
-                self.terminate(Term::Goto(join));
-                // Values of a kind an `unknown` has a shape for are boxed
-                // here; a class or a narrower sum goes through the query the
-                // table's own type wrote, with the key boxed the way it takes.
-                self.start(other);
-                let adapt = self.fresh();
-                let boxable = self.rt_call("ts_map_values_boxable", vec![recv.clone()], Ty::Bool, Repr::Int);
-                let boxable = self.materialise(boxable, Ty::Bool, Repr::Int);
-                let build = self.fresh();
-                self.terminate(Term::If { cond: boxable, then: build, else_: adapt });
-                self.start(build);
-                let word = self.rt_call("ts_map_slot_unknown",
-                    vec![recv.clone(), Operand::Copy(Place::Local(slot))], Ty::Num, Repr::Int);
-                let bits = self.into_temp(word, Ty::Num, Repr::Int);
-                let value = self.into_temp(RValue::FromBits(bits, Ty::Unknown), Ty::Unknown, Repr::F64);
-                let (rv, _, _) = self.convert(RValue::Use(value), Ty::Unknown, Repr::F64, &ty, repr);
-                self.emit(StmtKind::Assign(Place::Local(out), rv));
-                self.terminate(Term::Goto(join));
-                self.start(adapt);
-                let (rv, bt, br) = self.convert(RValue::Use(key), kt, kr, &Ty::Unknown, Repr::F64);
-                let boxed = self.materialise(rv, bt, br);
-                let fallback = self.collection_query(base)?;
-                let rv = self.rt_call("ts_map_query", vec![recv, boxed,
-                    Operand::Const(Const::Int(0)), Operand::Const(Const::FnRef(fallback))],
-                    Ty::Unknown, Repr::F64);
-                let (rv, _, _) = self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr);
-                self.emit(StmtKind::Assign(Place::Local(out), rv));
-                self.terminate(Term::Goto(join));
-                self.start(join);
-                return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
+                return self.dynamic_get(recv, slot, found, (key, kt, kr), (base, &vty), (ty, repr));
             }
             let matches = self.rt_call("ts_map_matches", vec![recv.clone(),
                 Operand::Const(Const::Int(2)), elem_ops_operand(&kty),
@@ -939,7 +905,7 @@ impl<'a> Builder<'a> {
             let rv = if prop == "get" && matches!(kt, Ty::Num | Ty::NumSet(_)) {
                 let (rv, nt, nr) = self.convert(RValue::Use(key.clone()), kt.clone(), kr, &Ty::Num, Repr::F64);
                 let number = self.materialise(rv, nt, nr);
-                let call = self.rt_call("ts_map_slot_number", vec![recv.clone(), number], Ty::Num, Repr::Int);
+                let call = self.rt_call("ts_map_slot_any_f64", vec![recv.clone(), number], Ty::Num, Repr::Int);
                 self.map_read_slot(recv.clone(), call, &vty, ty.clone(), repr)
             } else {
                 let (rv, bt, br) = self.convert(RValue::Use(key.clone()), kt.clone(), kr, &Ty::Unknown, Repr::F64);
@@ -1081,6 +1047,70 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// `m.get(k)` on a `Map<any, any>` for a number or a string key, with the
+    /// slot already found: `undefined` where there is none, the value read as
+    /// the declared type where the table holds exactly that, boxed into an
+    /// `unknown` where its values have a shape one can hold, and through the
+    /// query the table's own type wrote for anything else.
+    fn dynamic_get(
+        &mut self, recv: Operand, slot: LocalId, found: Operand, (key, kt, kr): (Operand, Ty, Repr),
+        (base, vty): (&Ty, &Ty), (ty, repr): (Ty, Repr),
+    ) -> R<(RValue, Ty, Repr)> {
+        let out = self.temp(ty.clone(), repr);
+        let hit = self.fresh();
+        let miss = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: found, then: hit, else_: miss });
+        self.start(miss);
+        let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        // The slot is read as the value type where the table holds exactly
+        // that, which a table this type was declared with does and one that
+        // arrived through a wider type may not.
+        self.start(hit);
+        let vops = elem_ops_operand(vty);
+        let same = self.rt_call("ts_map_values_are", vec![recv.clone(), vops], Ty::Bool, Repr::Int);
+        let same = self.materialise(same, Ty::Bool, Repr::Int);
+        let direct = self.fresh();
+        let other = self.fresh();
+        self.terminate(Term::If { cond: same, then: direct, else_: other });
+        self.start(direct);
+        let rv = self.map_read_slot(recv.clone(), RValue::Use(Operand::Copy(Place::Local(slot))),
+            vty, ty.clone(), repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        // Values of a kind an `unknown` has a shape for are boxed here; a
+        // class or a narrower sum goes through the query the table's own type
+        // wrote, with the key boxed the way it takes.
+        self.start(other);
+        let adapt = self.fresh();
+        let boxable = self.rt_call("ts_map_values_boxable", vec![recv.clone()], Ty::Bool, Repr::Int);
+        let boxable = self.materialise(boxable, Ty::Bool, Repr::Int);
+        let build = self.fresh();
+        self.terminate(Term::If { cond: boxable, then: build, else_: adapt });
+        self.start(build);
+        let word = self.rt_call("ts_map_slot_unknown",
+            vec![recv.clone(), Operand::Copy(Place::Local(slot))], Ty::Num, Repr::Int);
+        let bits = self.into_temp(word, Ty::Num, Repr::Int);
+        let value = self.into_temp(RValue::FromBits(bits, Ty::Unknown), Ty::Unknown, Repr::F64);
+        let (rv, _, _) = self.convert(RValue::Use(value), Ty::Unknown, Repr::F64, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(adapt);
+        let (rv, bt, br) = self.convert(RValue::Use(key), kt, kr, &Ty::Unknown, Repr::F64);
+        let boxed = self.materialise(rv, bt, br);
+        let fallback = self.collection_query(base)?;
+        let rv = self.rt_call("ts_map_query", vec![recv, boxed,
+            Operand::Const(Const::Int(0)), Operand::Const(Const::FnRef(fallback))],
+            Ty::Unknown, Repr::F64);
+        let (rv, _, _) = self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
     /// The slot a number or a string has in a table whose key kind the type
     /// does not say, as a local borrowing the receiver; `None` for a key of
     /// any other type, which has to be boxed to be looked up.
@@ -1090,14 +1120,14 @@ impl<'a> Builder<'a> {
         }
         let call = if matches!(kt.inner(), Ty::Num | Ty::NumSet(_)) {
             if kr == Repr::Int {
-                self.rt_call("ts_map_slot_integer", vec![recv.clone(), key], Ty::Num, Repr::Int)
+                self.rt_call("ts_map_slot_any_int", vec![recv.clone(), key], Ty::Num, Repr::Int)
             } else {
                 let (rv, nt, nr) = self.convert(RValue::Use(key), kt.clone(), kr, &Ty::Num, Repr::F64);
                 let number = self.materialise(rv, nt, nr);
-                self.rt_call("ts_map_slot_number", vec![recv.clone(), number], Ty::Num, Repr::Int)
+                self.rt_call("ts_map_slot_any_f64", vec![recv.clone(), number], Ty::Num, Repr::Int)
             }
         } else if matches!(kt.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
-            self.rt_call("ts_map_slot_string", vec![recv.clone(), key], Ty::Num, Repr::Int)
+            self.rt_call("ts_map_slot_any_str", vec![recv.clone(), key], Ty::Num, Repr::Int)
         } else {
             return None;
         };
@@ -1129,11 +1159,9 @@ impl<'a> Builder<'a> {
             return Ok(None);
         }
         let nullish = want.nullish().unwrap_or(crate::ty::Nullish { null: false, undef: false });
-        let number = match want.inner() {
-            Ty::Num => true,
-            Ty::Str => false,
-            _ => return Ok(None),
-        };
+        if !matches!(want.inner(), Ty::Num | Ty::Str) {
+            return Ok(None);
+        }
         if !primitive_key(&self.node_ty(key_expr.node_id())) {
             return Ok(None);
         }
@@ -1150,43 +1178,22 @@ impl<'a> Builder<'a> {
         let join = self.fresh();
         let bad = self.fresh();
         let good = self.fresh();
-        let out_ty = want.inner().clone().opt_with(nullish);
-        // The value as `T | null | undefined` bits, one word either way.
-        let held = self.temp(Ty::Num, Repr::Int);
+        // The value as `T | null | undefined`, with the absence a miss is.
+        let full = want.inner().clone().opt_with(crate::ty::Nullish { null: true, undef: true });
+        let out = self.temp(full.clone(), Repr::F64);
         self.terminate(Term::If { cond: found, then: hit, else_: miss });
         self.start(miss);
-        let absent = if number { crate::ty::OPT_NUM_UNDEF as i64 } else { 0 };
-        self.emit(StmtKind::Assign(Place::Local(held), RValue::Use(Operand::Const(Const::Int(absent)))));
+        let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &full, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
         self.terminate(Term::Goto(join));
         self.start(hit);
-        if number {
-            let rv = self.rt_call("ts_map_slot_read_number",
-                vec![recv, Operand::Copy(Place::Local(slot))], Ty::Num, Repr::Int);
-            self.emit(StmtKind::Assign(Place::Local(held), rv));
-            let other = self.into_temp(RValue::Binary(BinOp::Eq, Operand::Copy(Place::Local(held)),
-                Operand::Const(Const::Int(crate::ty::MAP_NOT_A_NUMBER as i64))), Ty::Bool, Repr::Int);
-            let ok = self.fresh();
-            self.terminate(Term::If { cond: other, then: bad, else_: ok });
-            self.start(ok);
-            self.terminate(Term::Goto(join));
-        } else {
-            let holds = self.rt_call("ts_map_slot_holds_string",
-                vec![recv.clone(), Operand::Copy(Place::Local(slot))], Ty::Bool, Repr::Int);
-            let holds = self.materialise(holds, Ty::Bool, Repr::Int);
-            let ok = self.fresh();
-            self.terminate(Term::If { cond: holds, then: ok, else_: bad });
-            self.start(ok);
-            let rv = self.rt_call("ts_map_slot_read_string",
-                vec![recv, Operand::Copy(Place::Local(slot))], Ty::Str.opt(), Repr::F64);
-            let s = self.into_temp(rv, Ty::Str.opt(), Repr::F64);
-            let bits = self.into_temp(RValue::ToBits(s), Ty::Num, Repr::Int);
-            self.emit(StmtKind::Assign(Place::Local(held), RValue::Use(bits)));
-            self.terminate(Term::Goto(join));
-        }
+        let read = self.dynamic_slot_read(recv, slot, want.inner(), bad);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(read)));
+        self.terminate(Term::Goto(join));
         self.start(join);
         // An absence the cast did not name is what the cast throws on, the
         // same as the checked narrowing it stands in for.
-        let value = self.into_temp(RValue::FromBits(Operand::Copy(Place::Local(held)), out_ty.clone()), out_ty.clone(), Repr::F64);
+        let value = Operand::Copy(Place::Local(out));
         let mut refused = Operand::Const(Const::Bool(false));
         for (allowed, absent) in [(nullish.undef, Const::Undef), (nullish.null, Const::Null)] {
             if allowed {
@@ -1202,8 +1209,36 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Unreachable);
         self.start(good);
-        let (rv, t, r) = self.convert(RValue::Use(value), out_ty, Repr::F64, want, Repr::F64);
+        let (rv, t, r) = self.convert_unguarded(RValue::Use(value), full, Repr::F64, want, Repr::F64);
         Ok(Some((rv, t, r)))
+    }
+
+    /// What a slot of a `Map<any, any>` holds, read as `T | null | undefined`
+    /// for a `T` that is a number or a string, by what the runtime says the
+    /// table's values are. `bad` is taken for a slot holding anything else,
+    /// which is the narrowing's own failure.
+    fn dynamic_slot_read(&mut self, recv: Operand, slot: LocalId, to: &Ty, bad: BlockId) -> Operand {
+        let full = to.clone().opt_with(crate::ty::Nullish { null: true, undef: true });
+        let slot = Operand::Copy(Place::Local(slot));
+        let ok = self.fresh();
+        if to.is_num() {
+            let bits = self.rt_call("ts_map_slot_read_number", vec![recv, slot], Ty::Num, Repr::Int);
+            let bits = self.into_temp(bits, Ty::Num, Repr::Int);
+            let other = self.into_temp(
+                RValue::Binary(BinOp::Eq, bits.clone(), Operand::Const(Const::Int(crate::ty::MAP_NOT_A_NUMBER as i64))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond: other, then: bad, else_: ok });
+            self.start(ok);
+            return self.into_temp(RValue::FromBits(bits, full.clone()), full, Repr::F64);
+        }
+        let holds = self.rt_call("ts_map_slot_holds_string", vec![recv.clone(), slot.clone()], Ty::Bool, Repr::Int);
+        let holds = self.materialise(holds, Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: holds, then: ok, else_: bad });
+        self.start(ok);
+        let rv = self.rt_call("ts_map_slot_read_string", vec![recv, slot], full.clone(), Repr::F64);
+        self.into_temp(rv, full, Repr::F64)
     }
 
     /// `m.get(k) ?? d` and `r[k] ?? d`: the slot, and `d` where there is
@@ -1329,31 +1364,7 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(join));
             }
             Some((to, nullish)) if dynamic => {
-                // The runtime reads the slot as `T | null | undefined`, and
-                // what it answers for anything else is the cast's failure.
-                let value = if *to == Ty::Num {
-                    let bits = self.rt_call("ts_map_slot_read_number",
-                        vec![recv.clone(), Operand::Copy(Place::Local(slot))], Ty::Num, Repr::Int);
-                    let bits = self.into_temp(bits, Ty::Num, Repr::Int);
-                    let other = self.into_temp(RValue::Binary(BinOp::Eq, bits.clone(),
-                        Operand::Const(Const::Int(crate::ty::MAP_NOT_A_NUMBER as i64))), Ty::Bool, Repr::Int);
-                    let ok = self.fresh();
-                    self.terminate(Term::If { cond: other, then: bad, else_: ok });
-                    self.start(ok);
-                    let full = Ty::Num.opt_with(crate::ty::Nullish { null: true, undef: true });
-                    self.into_temp(RValue::FromBits(bits, full.clone()), full, Repr::F64)
-                } else {
-                    let holds = self.rt_call("ts_map_slot_holds_string",
-                        vec![recv.clone(), Operand::Copy(Place::Local(slot))], Ty::Bool, Repr::Int);
-                    let holds = self.materialise(holds, Ty::Bool, Repr::Int);
-                    let ok = self.fresh();
-                    self.terminate(Term::If { cond: holds, then: ok, else_: bad });
-                    self.start(ok);
-                    let full = Ty::Str.opt_with(crate::ty::Nullish { null: true, undef: true });
-                    let rv = self.rt_call("ts_map_slot_read_string",
-                        vec![recv.clone(), Operand::Copy(Place::Local(slot))], full.clone(), Repr::F64);
-                    self.into_temp(rv, full, Repr::F64)
-                };
+                let value = self.dynamic_slot_read(recv.clone(), slot, to, bad);
                 let full = to.clone().opt_with(crate::ty::Nullish { null: true, undef: true });
                 let arms = LookupArms { out, miss, bad, join };
                 self.absent_or_narrowed(value, &full, (to, *nullish), (ty, repr), arms);
@@ -1515,15 +1526,31 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// One turn of a walk over a table: the key and the value of the entry at
-/// the position, each read through an interior pointer borrowing the table,
-/// and the types they are read as. A number is a double either side, which
-/// is how the table holds it.
-pub(in crate::build) struct WalkItem {
-    pub key: Option<Operand>,
-    pub val: Option<Operand>,
-    pub kty: Ty,
-    pub vty: Ty,
+/// One turn of a walk over a table, as the loop asked for it: the key, the
+/// value, or both halves of the entry at the position, each read through an
+/// interior pointer borrowing the table, with the type it is read as. A
+/// number is a double either side, which is how the table holds it.
+pub(in crate::build) enum WalkItem {
+    Key(Operand, Ty),
+    Value(Operand, Ty),
+    Entry { key: Operand, kty: Ty, val: Operand, vty: Ty },
+}
+
+impl WalkItem {
+    /// The element the walk yields, which for an entry is the `[K, V]` pair.
+    pub(in crate::build) fn element(self, b: &mut Builder<'_>, span: Span) -> R<(Operand, Ty)> {
+        match self {
+            WalkItem::Key(k, kty) => {
+                let kr = b.operand_repr(&k);
+                Ok((b.coerce(k, kty.clone(), kr, Repr::F64), kty))
+            }
+            WalkItem::Value(v, vty) => {
+                let vr = b.operand_repr(&v);
+                Ok((b.coerce(v, vty.clone(), vr, Repr::F64), vty))
+            }
+            WalkItem::Entry { key, kty, val, vty } => b.table_pair(key, &kty, val, &vty, span),
+        }
+    }
 }
 
 /// The kind of key a table is made with. The runtime keeps the three apart

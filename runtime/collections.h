@@ -54,12 +54,17 @@ uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks);
 uint64_t *ts_map_slot_int(TsMap *m, int64_t key);
 uint64_t *ts_map_slot_f64(TsMap *m, double key);
 uint64_t *ts_map_slot_str(TsMap *m, TsString *key);
-uint64_t *ts_map_slot_number(TsMap *m, double key);
-uint64_t *ts_map_slot_integer(TsMap *m, int64_t key);
+// The same for a table the compiler knows is keyed by a sum, probed under the
+// tag the sum holds that kind of member at.
 uint64_t *ts_map_slot_sum_int(TsMap *m, int64_t key, int64_t tag);
 uint64_t *ts_map_slot_sum_f64(TsMap *m, double key, int64_t tag);
 uint64_t *ts_map_slot_sum_str(TsMap *m, TsString *key, int64_t tag);
-uint64_t *ts_map_slot_string(TsMap *m, TsString *key);
+// The slot a number or a string has in a table of any key kind, for a lookup
+// through a type that does not say which: the kind is read and the probe
+// above for it taken.
+uint64_t *ts_map_slot_any_int(TsMap *m, int64_t key);
+uint64_t *ts_map_slot_any_f64(TsMap *m, double key);
+uint64_t *ts_map_slot_any_str(TsMap *m, TsString *key);
 uint64_t ts_map_slot_read_number(TsMap *m, const uint64_t *slot);
 int32_t ts_map_slot_holds_string(TsMap *m, const uint64_t *slot);
 TsString *ts_map_slot_read_string(TsMap *m, const uint64_t *slot);
