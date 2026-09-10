@@ -869,6 +869,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_env_borrows(body);
     mark_frozen_element_borrows(body, slots);
     mark_element_borrows(body);
+    mark_slot_borrows(body);
     mark_sum_borrows(body);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     // A body that owns nothing counted usually has nothing to do, and skipping
@@ -1044,6 +1045,173 @@ fn split_shared_pads(body: &mut Body) {
                 *u = Some(shim);
             }
         }
+    }
+}
+
+/// A value read out of a container's slot and consumed where it was read.
+///
+/// `m.get(k) as number` reads the cell the table holds and takes the number
+/// out of it. The value is the table's for as long as nothing touches the
+/// table, and a narrowing touches nothing: it reads the tag and the payload.
+/// Counting it put an increment, a release and the two switches behind them
+/// on every lookup of `benchmarks/core/map_boxed_values.ts`, which was twice
+/// bun's time on a program whose table never changes.
+///
+/// The seed is a load through a slot a lookup handed back, whose `borrows`
+/// names the container. The group is every local the value moves into, and
+/// it borrows the container when every assignment into the group is the seed,
+/// a move within it or a null; every read of it keeps nothing; and no block
+/// the value is live over calls anything but a lookup or a throw, stores
+/// through a cell or a global, or reassigns the container. Marking the group
+/// `borrows` is what keeps the container alive across every read, exactly as
+/// it does for the slot.
+fn mark_slot_borrows(body: &mut Body) {
+    let mut seeds = Vec::new();
+    for (b, blk) in body.blocks.iter().enumerate() {
+        for (i, st) in blk.stmts.iter().enumerate() {
+            let StmtKind::Assign(Place::Local(x), RValue::Load(Place::Cell(slot))) = &st.kind else {
+                continue;
+            };
+            let Some(container) = body.locals[*slot as usize].borrows else { continue };
+            if counted(body, *x) && !body.locals[*x as usize].boxed {
+                seeds.push((b as BlockId, i, *x, container));
+            }
+        }
+    }
+    for (b, at, x, container) in seeds {
+        if let Some(group) = slot_borrow_group(body, b, at, x, container) {
+            for l in group {
+                body.locals[l as usize].borrowed = true;
+                body.locals[l as usize].borrows = Some(container);
+            }
+        }
+    }
+}
+
+fn slot_borrow_group(
+    body: &Body, b: BlockId, at: usize, x: LocalId, container: LocalId,
+) -> Option<Vec<LocalId>> {
+    // The group: the seed and every local it moves into, closed over copies.
+    let mut group = vec![x];
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let StmtKind::Assign(Place::Local(y), RValue::Use(o)) = &st.kind else { continue };
+                let Some(from) = o.local() else { continue };
+                if group.contains(&from) && !group.contains(y) {
+                    if !counted(body, *y) || body.locals[*y as usize].boxed || *y == container {
+                        return None;
+                    }
+                    group.push(*y);
+                    grew = true;
+                }
+            }
+        }
+    }
+
+    // Every write into the group is the seed, a move within it or a null, and
+    // every read of it keeps nothing.
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        for (i, st) in blk.stmts.iter().enumerate() {
+            let (reads, write) = statement_effects(&st.kind);
+            let writes_group = write.is_some_and(|w| group.contains(&w));
+            let reads_group = reads.iter().any(|l| group.contains(l));
+            if !writes_group && !reads_group {
+                continue;
+            }
+            if writes_group {
+                let seed = bi as BlockId == b && i == at;
+                let ok = seed || matches!(&st.kind,
+                    StmtKind::Assign(Place::Local(_), RValue::Use(o))
+                        if o.local().is_some_and(|l| group.contains(&l) || null_only(body, l))
+                            || matches!(o, Operand::Const(Const::Undef | Const::Null)));
+                if !ok {
+                    if std::env::var("TSLLVM_DEBUG_SLOT").is_ok() { eprintln!("  bad write {:?}", st.kind); }
+                    return None;
+                }
+                continue;
+            }
+            if !slot_borrow_use_is_safe(&st.kind, &group) {
+                if std::env::var("TSLLVM_DEBUG_SLOT").is_ok() { eprintln!("  bad read {:?}", st.kind); }
+                return None;
+            }
+        }
+        if terminator_reads(&blk.term).iter().any(|l| group.contains(l)) {
+            return None;
+        }
+    }
+
+    // Every statement the value is held across: where the group is live after
+    // it, walking each block backwards from what leaves it. A loop makes the
+    // container's own reload reachable from the seed, so reachability alone
+    // would refuse every lookup in a loop over a module binding.
+    let live_out = live_out_sets(body);
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        let mut live = live_out.get(&(bi as BlockId)).is_some_and(|s| group.iter().any(|g| s.contains(g)));
+        // A call that comes back may have done anything to the container; a
+        // runtime helper that only throws has not touched it.
+        if live
+            && let Term::Call { func, ret, .. } = &blk.term
+            && !(matches!(func, Callee::Runtime(_))
+                && matches!(body.blocks[*ret as usize].term, Term::Unreachable))
+        {
+            if std::env::var("TSLLVM_DEBUG_SLOT").is_ok() { eprintln!("  unsafe term bb{bi} {:?}", blk.term); }
+            return None;
+        }
+        for st in blk.stmts.iter().rev() {
+            if live {
+                let unsafe_statement = (statement_calls(&st.kind) && !readonly_call(&st.kind))
+                    || matches!(&st.kind, StmtKind::Assign(Place::Cell(_) | Place::Global(_), _))
+                    || matches!(&st.kind, StmtKind::Assign(Place::Local(w), _) if *w == container)
+                    || matches!(&st.kind, StmtKind::Dup(o) | StmtKind::Drop(o)
+                        if o.local() == Some(container));
+                if unsafe_statement {
+                    if std::env::var("TSLLVM_DEBUG_SLOT").is_ok() { eprintln!("  unsafe stmt bb{bi} {:?}", st.kind); }
+                    return None;
+                }
+            }
+            let (reads, write) = statement_effects(&st.kind);
+            if write.is_some_and(|w| group.contains(&w)) {
+                live = false;
+            }
+            if reads.iter().any(|l| group.contains(l)) {
+                live = true;
+            }
+        }
+    }
+    Some(group)
+}
+
+/// A local that only ever holds `undefined` or `null`, which is what the
+/// absent arm of a lookup moves into the result: nothing to count either way.
+fn null_only(body: &Body, l: LocalId) -> bool {
+    body.blocks.iter().flat_map(|blk| &blk.stmts).all(|st| match &st.kind {
+        StmtKind::Assign(Place::Local(w), rv) if *w == l => {
+            matches!(rv, RValue::Use(Operand::Const(Const::Undef | Const::Null)))
+        }
+        StmtKind::Assign(Place::Cell(w), _) => *w != l,
+        _ => true,
+    })
+}
+
+/// The reads a slot borrow may be put to: what `borrow_use_is_safe` allows,
+/// and the questions a narrowing asks of a tagged word.
+fn slot_borrow_use_is_safe(k: &StmtKind, group: &[LocalId]) -> bool {
+    if borrow_use_is_safe(k, group) {
+        return true;
+    }
+    let StmtKind::Assign(Place::Local(_), rv) = k else { return false };
+    match rv {
+        RValue::SumTag(o) | RValue::DescIs { value: o, .. } | RValue::DescWord(o)
+        | RValue::DescId(o) | RValue::SumGet { value: o, .. } | RValue::UnionIndex(o) => {
+            o.local().is_some_and(|l| group.contains(&l))
+        }
+        RValue::Binary(BinOp::Eq | BinOp::Ne, a, c) => {
+            a.local().is_some_and(|l| group.contains(&l)) && matches!(c, Operand::Const(_))
+        }
+        _ => false,
     }
 }
 
@@ -1277,9 +1445,11 @@ fn borrow_group(
         for (i, st) in stmts.iter().enumerate().skip(from) {
             // A store through an index may replace the very element being
             // borrowed, and a call may pop, splice or reassign the container
-            // unless it provably cannot reach it.
+            // unless it provably cannot reach it, or is a lookup that writes
+            // nothing.
             if stores_through_index(&st.kind)
                 || (statement_calls(&st.kind)
+                    && !readonly_call(&st.kind)
                     && !(across_calls && !reads_any(&st.kind, &[container])))
             {
                 stopped = true;
@@ -1474,6 +1644,18 @@ fn statement_calls(k: &StmtKind) -> bool {
     matches!(rv, RValue::Call { .. } | RValue::New { .. })
 }
 
+/// A call to a runtime helper that is a lookup, which `Flag::READONLY` says:
+/// it keeps none of its arguments and writes nothing the program can reach,
+/// so it neither ends a borrow nor is an unsafe use of one.
+fn readonly_call(k: &StmtKind) -> bool {
+    let rv = match k {
+        StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+        _ => return false,
+    };
+    let RValue::Call { func: Callee::Runtime(name), .. } = rv else { return false };
+    crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::READONLY))
+}
+
 fn stores_through_index(k: &StmtKind) -> bool {
     matches!(k, StmtKind::Assign(Place::Index { .. }, _))
 }
@@ -1507,7 +1689,9 @@ fn borrow_use_is_safe(k: &StmtKind, group: &[LocalId]) -> bool {
         StmtKind::Assign(Place::Local(_), RValue::Len(o)) => {
             o.local().is_some_and(|l| group.contains(&l))
         }
-        _ => false,
+        // A lookup answers a question about what it is handed and keeps none
+        // of it, which `m.get(keys[i])` is.
+        _ => readonly_call(k),
     }
 }
 
