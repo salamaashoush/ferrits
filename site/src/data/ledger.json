@@ -35,40 +35,40 @@
   ],
   "counts": {
     "all": {
-      "built": 2829,
-      "declared": 239,
-      "undeclared": 1457,
-      "no-type": 503,
+      "built": 2844,
+      "declared": 238,
+      "undeclared": 1444,
+      "no-type": 420,
       "no-module": 164,
-      "unclear": 629,
+      "unclear": 711,
       "total": 5821
     },
     "realms": {
       "ecmascript": {
-        "built": 695,
-        "declared": 102,
-        "undeclared": 11,
-        "no-type": 104,
+        "built": 710,
+        "declared": 101,
+        "undeclared": 10,
+        "no-type": 46,
         "no-module": 0,
-        "unclear": 39,
+        "unclear": 84,
         "total": 951
       },
       "web": {
         "built": 189,
         "declared": 21,
-        "undeclared": 48,
-        "no-type": 203,
+        "undeclared": 36,
+        "no-type": 188,
         "no-module": 0,
-        "unclear": 117,
+        "unclear": 144,
         "total": 578
       },
       "node": {
         "built": 798,
         "declared": 88,
         "undeclared": 1398,
-        "no-type": 196,
+        "no-type": 186,
         "no-module": 164,
-        "unclear": 473,
+        "unclear": 483,
         "total": 3117
       },
       "tsllvm": {
@@ -131,11 +131,11 @@
         "total": 16
       },
       "ES2027": {
-        "built": 234,
+        "built": 236,
         "total": 261
       },
       "standard library through ES2025": {
-        "built": 399,
+        "built": 412,
         "total": 616
       }
     }
@@ -914,8 +914,8 @@
       "surface": "Array.prototype",
       "name": "Symbol(Symbol.iterator)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -928,8 +928,8 @@
       "surface": "Array.prototype",
       "name": "Symbol(Symbol.unscopables)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -1465,8 +1465,8 @@
       "surface": "ArrayBuffer.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -1930,8 +1930,8 @@
       "surface": "BigInt.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -2066,8 +2066,8 @@
       "surface": "DataView",
       "name": "BYTES_PER_ELEMENT",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DataView.BYTES_PER_ELEMENT` is not supported",
+      "verdict": "no-type",
+      "reason": "`DataView` is a type here rather than a value: there is no `DataView` to call or read, only values that are one",
       "engines": [
         "bun"
       ],
@@ -2079,8 +2079,8 @@
       "surface": "DataView.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -2458,8 +2458,8 @@
       "surface": "Date.prototype",
       "name": "Symbol(Symbol.toPrimitive)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -3456,8 +3456,8 @@
       "surface": "Function.prototype",
       "name": "Symbol(Symbol.hasInstance)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -3785,8 +3785,8 @@
       "surface": "Intl.Collator.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -3839,8 +3839,8 @@
       "surface": "Intl.DateTimeFormat.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -3932,8 +3932,8 @@
       "surface": "Intl.DisplayNames.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -3986,8 +3986,8 @@
       "surface": "Intl.DurationFormat.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -4053,8 +4053,8 @@
       "surface": "Intl.ListFormat.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -4107,8 +4107,8 @@
       "surface": "Intl.Locale.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -4427,8 +4427,8 @@
       "surface": "Intl.NumberFormat.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -4520,8 +4520,8 @@
       "surface": "Intl.PluralRules.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -4587,8 +4587,8 @@
       "surface": "Intl.RelativeTimeFormat.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -4654,8 +4654,8 @@
       "surface": "Intl.Segmenter.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -4751,8 +4751,8 @@
       "surface": "Iterator.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -4765,8 +4765,8 @@
       "surface": "Iterator.prototype",
       "name": "Symbol(Symbol.iterator)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -4779,8 +4779,8 @@
       "surface": "Iterator.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -5086,8 +5086,8 @@
       "surface": "Map.prototype",
       "name": "Symbol(Symbol.iterator)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -5100,8 +5100,8 @@
       "surface": "Map.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -6422,8 +6422,8 @@
       "surface": "Object",
       "name": "setPrototypeOf",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Object.setPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off",
+      "verdict": "unclear",
+      "reason": "setting this object's prototype needs dynamic object storage",
       "engines": [
         "node",
         "bun"
@@ -6722,8 +6722,8 @@
       "surface": "Promise.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -7327,8 +7327,8 @@
       "surface": "RegExp.prototype",
       "name": "Symbol(Symbol.match)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -7341,8 +7341,8 @@
       "surface": "RegExp.prototype",
       "name": "Symbol(Symbol.matchAll)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -7355,8 +7355,8 @@
       "surface": "RegExp.prototype",
       "name": "Symbol(Symbol.replace)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -7369,8 +7369,8 @@
       "surface": "RegExp.prototype",
       "name": "Symbol(Symbol.search)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -7383,8 +7383,8 @@
       "surface": "RegExp.prototype",
       "name": "Symbol(Symbol.split)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -7595,8 +7595,8 @@
       "surface": "Set.prototype",
       "name": "Symbol(Symbol.iterator)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -7609,8 +7609,8 @@
       "surface": "Set.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -7845,8 +7845,8 @@
       "surface": "SharedArrayBuffer.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -7965,8 +7965,8 @@
       "surface": "String.prototype",
       "name": "Symbol(Symbol.iterator)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "a string index is a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -8659,8 +8659,7 @@
       "surface": "Symbol",
       "name": "asyncDispose",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "edition": 2027,
       "proposal": "Explicit Resource Management",
       "engines": [
@@ -8675,8 +8674,7 @@
       "surface": "Symbol",
       "name": "asyncIterator",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8689,8 +8687,7 @@
       "surface": "Symbol",
       "name": "dispose",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "edition": 2027,
       "proposal": "Explicit Resource Management",
       "engines": [
@@ -8718,8 +8715,7 @@
       "surface": "Symbol",
       "name": "hasInstance",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8732,8 +8728,7 @@
       "surface": "Symbol",
       "name": "isConcatSpreadable",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8746,8 +8741,7 @@
       "surface": "Symbol",
       "name": "iterator",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8774,8 +8768,7 @@
       "surface": "Symbol",
       "name": "match",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8788,8 +8781,7 @@
       "surface": "Symbol",
       "name": "matchAll",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8802,8 +8794,7 @@
       "surface": "Symbol",
       "name": "replace",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8816,8 +8807,7 @@
       "surface": "Symbol",
       "name": "search",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8830,8 +8820,7 @@
       "surface": "Symbol",
       "name": "species",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8844,8 +8833,7 @@
       "surface": "Symbol",
       "name": "split",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8858,8 +8846,7 @@
       "surface": "Symbol",
       "name": "toPrimitive",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8872,8 +8859,7 @@
       "surface": "Symbol",
       "name": "toStringTag",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8886,8 +8872,7 @@
       "surface": "Symbol",
       "name": "unscopables",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
@@ -8900,8 +8885,8 @@
       "surface": "Symbol.prototype",
       "name": "Symbol(Symbol.toPrimitive)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -8914,8 +8899,8 @@
       "surface": "Symbol.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -9162,8 +9147,8 @@
       "surface": "Temporal.Duration.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [
@@ -9583,8 +9568,8 @@
       "surface": "Temporal.Instant.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [
@@ -9930,8 +9915,8 @@
       "surface": "Temporal.PlainDate.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [
@@ -10442,8 +10427,8 @@
       "surface": "Temporal.PlainDateTime.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [
@@ -11043,8 +11028,8 @@
       "surface": "Temporal.PlainMonthDay.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [
@@ -11239,8 +11224,8 @@
       "surface": "Temporal.PlainTime.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [
@@ -11540,8 +11525,8 @@
       "surface": "Temporal.PlainYearMonth.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [
@@ -11902,8 +11887,8 @@
       "surface": "Temporal.ZonedDateTime.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [
@@ -12859,8 +12844,8 @@
       "surface": "WeakMap.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -12983,8 +12968,8 @@
       "surface": "WeakSet.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node",
         "bun"
@@ -20287,8 +20272,8 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -25236,8 +25221,8 @@
       "surface": "node:fs.Dir.prototype",
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -25249,8 +25234,8 @@
       "surface": "node:fs.Dir.prototype",
       "name": "Symbol(Symbol.asyncIterator)",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -25262,8 +25247,8 @@
       "surface": "node:fs.Dir.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -28413,8 +28398,8 @@
       "surface": "node:http.Server.prototype",
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -33987,8 +33972,8 @@
       "surface": "node:net.Server.prototype",
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -40797,8 +40782,8 @@
       "surface": "node:sqlite.DatabaseSync.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -41004,8 +40989,8 @@
       "surface": "node:sqlite.Session.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -41053,8 +41038,8 @@
       "surface": "node:sqlite.StatementSync.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -48076,8 +48061,8 @@
       "surface": "node:worker_threads.Worker.prototype",
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -63506,8 +63491,8 @@
       "surface": "AbortController.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -63581,8 +63566,8 @@
       "surface": "AbortSignal.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -63643,8 +63628,8 @@
       "surface": "Blob.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -63922,8 +63907,8 @@
       "surface": "CompressionStream.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -64115,8 +64100,8 @@
       "surface": "CustomEvent.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -64829,8 +64814,8 @@
       "surface": "DecompressionStream.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -64944,8 +64929,8 @@
       "surface": "Event",
       "name": "AT_TARGET",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`Event.AT_TARGET` is not supported",
+      "verdict": "no-type",
+      "reason": "`Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -64957,8 +64942,8 @@
       "surface": "Event",
       "name": "BUBBLING_PHASE",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`Event.BUBBLING_PHASE` is not supported",
+      "verdict": "no-type",
+      "reason": "`Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -64970,8 +64955,8 @@
       "surface": "Event",
       "name": "CAPTURING_PHASE",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`Event.CAPTURING_PHASE` is not supported",
+      "verdict": "no-type",
+      "reason": "`Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -64983,8 +64968,8 @@
       "surface": "Event",
       "name": "NONE",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`Event.NONE` is not supported",
+      "verdict": "no-type",
+      "reason": "`Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -64996,8 +64981,8 @@
       "surface": "Event.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -65232,8 +65217,8 @@
       "surface": "EventTarget.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -65282,8 +65267,8 @@
       "surface": "File.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -65307,8 +65292,8 @@
       "surface": "FormData.prototype",
       "name": "Symbol(Symbol.iterator)",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -65320,8 +65305,8 @@
       "surface": "FormData.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -65453,8 +65438,8 @@
       "surface": "Headers.prototype",
       "name": "Symbol(Symbol.iterator)",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -65466,8 +65451,8 @@
       "surface": "Headers.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -66777,8 +66762,8 @@
       "surface": "ReadableStream.prototype",
       "name": "Symbol(Symbol.asyncIterator)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -66790,8 +66775,8 @@
       "surface": "ReadableStream.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -67072,8 +67057,8 @@
       "surface": "ReadableStreamDefaultReader.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -67133,8 +67118,8 @@
       "surface": "Request.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -67522,8 +67507,8 @@
       "surface": "Response.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -68053,8 +68038,8 @@
       "surface": "TextDecoder.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -68174,8 +68159,8 @@
       "surface": "TextEncoder.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -68260,8 +68245,8 @@
       "surface": "TransformStream.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -68412,8 +68397,8 @@
       "surface": "URL.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -68736,8 +68721,8 @@
       "surface": "URLSearchParams.prototype",
       "name": "Symbol(Symbol.iterator)",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -68749,8 +68734,8 @@
       "surface": "URLSearchParams.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -68970,8 +68955,8 @@
       "surface": "WebAssembly",
       "name": "JSTag",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`WebAssembly.JSTag` is not supported",
+      "verdict": "no-type",
+      "reason": "`WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -69386,8 +69371,8 @@
       "surface": "WebAssembly.Module",
       "name": "customSections",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`WebAssembly.Module` is not supported",
+      "verdict": "no-type",
+      "reason": "`WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -69399,8 +69384,8 @@
       "surface": "WebAssembly.Module",
       "name": "exports",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`WebAssembly.Module` is not supported",
+      "verdict": "no-type",
+      "reason": "`WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -69412,8 +69397,8 @@
       "surface": "WebAssembly.Module",
       "name": "imports",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`WebAssembly.Module` is not supported",
+      "verdict": "no-type",
+      "reason": "`WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -69542,8 +69527,8 @@
       "surface": "WebSocket",
       "name": "CLOSED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`WebSocket.CLOSED` is not supported",
+      "verdict": "no-type",
+      "reason": "`WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -69555,8 +69540,8 @@
       "surface": "WebSocket",
       "name": "CLOSING",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`WebSocket.CLOSING` is not supported",
+      "verdict": "no-type",
+      "reason": "`WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -69568,8 +69553,8 @@
       "surface": "WebSocket",
       "name": "CONNECTING",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`WebSocket.CONNECTING` is not supported",
+      "verdict": "no-type",
+      "reason": "`WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -69581,8 +69566,8 @@
       "surface": "WebSocket",
       "name": "OPEN",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`WebSocket.OPEN` is not supported",
+      "verdict": "no-type",
+      "reason": "`WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one",
       "engines": [
         "node"
       ],
@@ -69646,8 +69631,8 @@
       "surface": "WebSocket.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -69807,8 +69792,8 @@
       "surface": "WritableStream.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],
@@ -69907,8 +69892,8 @@
       "surface": "WritableStreamDefaultWriter.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one",
+      "verdict": "unclear",
+      "reason": "array index must be a number, found `symbol`",
       "engines": [
         "node"
       ],

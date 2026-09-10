@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2829** built
-- **239** declared and refused by name
-- **1457** refused, and not in the API table at all
-- **503** on a type that does not exist here
+- **2844** built
+- **238** declared and refused by name
+- **1444** refused, and not in the API table at all
+- **420** on a type that does not exist here
 - **164** on a module this compiler does not implement
-- **629** known to the checker, no probe could call them
+- **711** known to the checker, no probe could call them
 - 5821 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -230,13 +230,13 @@ which is the `conformance` group's question.
 - `WeakMap.prototype.getOrInsertComputed` built
 
 
-### ES2027: 234 of 261 built
+### ES2027: 236 of 261 built
 
 **Atomics.pause**, 1 of 1.
 - `pause` built
 
-**Explicit Resource Management**, 1 of 15.
-1 built, 12 no-type, 2 declared.
+**Explicit Resource Management**, 3 of 15.
+10 no-type, 2 declared, 3 built.
 - `await using` declared: `await using` is declared and not built: its disposal is awaited, so a scope holding one suspends where it exits and every path out of it becomes a state the coroutine has to carry. `using` is built; a resource that closes asynchronously wants an explicit `await` for now
 - `new SuppressedError` declared: `SuppressedError` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.adopt` no-type: `AsyncDisposableStack` is declared but not implemented yet
@@ -249,57 +249,55 @@ which is the `conformance` group's question.
 - `DisposableStack.prototype.dispose` no-type: `DisposableStack` is declared but not implemented yet
 - `DisposableStack.prototype.move` no-type: `DisposableStack` is declared but not implemented yet
 - `DisposableStack.prototype.use` no-type: `DisposableStack` is declared but not implemented yet
-- `asyncDispose` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `dispose` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 
 **Joint Iteration**, 2 of 2.
 - `zip` built
 - `zipKeyed` built
 
 **Temporal**, 230 of 243.
-230 built, 5 unclear, 8 no-type.
+13 unclear, 230 built.
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `Temporal.Duration.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Temporal.Instant.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Temporal.Duration.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Temporal.Instant.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `Temporal.PlainDate.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Temporal.PlainDate.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Temporal.PlainDate.prototype.toZonedDateTime` unclear: `PlainDate.toZonedDateTime` expects 1 argument(s), got 2
-- `Temporal.PlainDateTime.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Temporal.PlainMonthDay.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Temporal.PlainTime.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Temporal.PlainYearMonth.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Temporal.PlainDateTime.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Temporal.PlainMonthDay.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Temporal.PlainTime.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Temporal.PlainYearMonth.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `compare` unclear: expected `ZonedDateTime`, found `string`
-- `Temporal.ZonedDateTime.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Temporal.ZonedDateTime.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1 argument(s), got 2
 
 
-### standard library through ES2025: 399 of 616 built
+### standard library through ES2025: 412 of 616 built
 
-****, 399 of 616.
-100 declared, 3 undeclared, 31 unclear, 399 built, 83 no-type.
+****, 412 of 616.
+2 undeclared, 35 no-type, 412 built, 68 unclear, 99 declared.
 - `AggregateError.prototype.message` no-type: `AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `Array.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Array.prototype.Symbol(Symbol.unscopables)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Array.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `Array.prototype.Symbol(Symbol.unscopables)` unclear: array index must be a number, found `symbol`
 - `Array.prototype.toLocaleString` declared: `Array.prototype.toLocaleString` is declared and not built: it calls `toLocaleString` on each element, and which surface that is depends on the element type; `join` is the same walk without that claim, and `map(x => x.toLocaleString(l))` is the one with it
 - `Array.prototype.toString` declared: `Array.prototype.toString` is declared and not built yet
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `ArrayBuffer.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `ArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `AsyncDisposableStack.prototype.Symbol(Symbol.asyncDispose)` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.Symbol(Symbol.toStringTag)` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.disposed` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `waitAsync` declared: `Atomics.waitAsync` is declared and not built yet
-- `BigInt.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `BigInt.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `BigInt.prototype.toLocaleString` declared: `BigInt.prototype.toLocaleString` is declared and not built: it groups the digits of a value a double cannot hold, and the formatter here takes one; `Number.prototype.toLocaleString` is the built half and is exact below 2^53
 - `BYTES_PER_ELEMENT` no-type: `BigInt64Array` is not defined
 - `BYTES_PER_ELEMENT` no-type: `BigUint64Array` is not defined
 - `Boolean.prototype.toString` no-type: `boolean` has no method `__tsllvm_ledger_probe__`
 - `Boolean.prototype.valueOf` no-type: `boolean` has no method `__tsllvm_ledger_probe__`
-- `BYTES_PER_ELEMENT` undeclared: `DataView.BYTES_PER_ELEMENT` is not supported
-- `DataView.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `BYTES_PER_ELEMENT` no-type: `DataView` is a type here rather than a value: there is no `DataView` to call or read, only values that are one
+- `DataView.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `parse` declared: `Date.parse` is declared and not built yet
-- `Date.prototype.Symbol(Symbol.toPrimitive)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Date.prototype.Symbol(Symbol.toPrimitive)` unclear: array index must be a number, found `symbol`
 - `Date.prototype.getYear` declared: `Date.prototype.getYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
 - `Date.prototype.setDate` declared: `Date.prototype.setDate` is declared and not built yet
 - `Date.prototype.setFullYear` declared: `Date.prototype.setFullYear` is declared and not built yet
@@ -332,21 +330,21 @@ which is the `conformance` group's question.
 - `FinalizationRegistry.prototype.Symbol(Symbol.toStringTag)` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `FinalizationRegistry.prototype.register` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `FinalizationRegistry.prototype.unregister` no-type: `FinalizationRegistry` is declared but not implemented yet
-- `Function.prototype.Symbol(Symbol.hasInstance)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Function.prototype.Symbol(Symbol.hasInstance)` unclear: array index must be a number, found `symbol`
 - `Function.prototype.bind` declared: `Function.prototype.bind` is declared and not built yet
 - `Function.prototype.toString` declared: `Function.prototype.toString` is declared and not built: it answers the function's own source text, which this compiler does not keep: a body is compiled and the text it came from is not carried into the binary
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `Intl.Collator.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.Collator.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.Collator.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.DateTimeFormat.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.DateTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.DateTimeFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.DisplayNames.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.DisplayNames.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.DisplayNames.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.DurationFormat.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.DurationFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.DurationFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.ListFormat.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.ListFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.ListFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.Locale.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.Locale.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.Locale.prototype.getCalendars` declared: `Intl.Locale.prototype.getCalendars` is declared and not built yet
 - `Intl.Locale.prototype.getCollations` declared: `Intl.Locale.prototype.getCollations` is declared and not built yet
 - `Intl.Locale.prototype.getHourCycles` declared: `Intl.Locale.prototype.getHourCycles` is declared and not built yet
@@ -355,17 +353,17 @@ which is the `conformance` group's question.
 - `Intl.Locale.prototype.getTimeZones` declared: `Intl.Locale.prototype.getTimeZones` is declared and not built yet
 - `Intl.Locale.prototype.getWeekInfo` declared: `Intl.Locale.prototype.getWeekInfo` is declared and not built yet
 - `Intl.Locale.prototype.variants` undeclared: `Intl.Locale` has no property `variants`
-- `Intl.NumberFormat.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.NumberFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.NumberFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.PluralRules.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.PluralRules.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.PluralRules.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.RelativeTimeFormat.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.RelativeTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.RelativeTimeFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.Segmenter.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.Segmenter.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.Segmenter.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Iterator.prototype.Symbol(Symbol.dispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Iterator.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Iterator.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Iterator.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
+- `Iterator.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `Iterator.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Iterator.prototype.chunks` declared: `Iterator.prototype.chunks` is declared and not built yet
 - `Iterator.prototype.includes` declared: `Iterator.prototype.includes` is declared and not built yet
 - `Iterator.prototype.join` declared: `Iterator.prototype.join` is declared and not built yet
@@ -373,8 +371,8 @@ which is the `conformance` group's question.
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `groupBy` declared: `Map.groupBy` is declared and not built yet
-- `Map.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Map.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Map.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `Map.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `create` declared: `Object.create` is declared and not built: an object here has no prototype to read, to set, or to leave off
 - `defineProperties` declared: `Object.defineProperties` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
@@ -391,7 +389,7 @@ which is the `conformance` group's question.
 - `isSealed` declared: `Object.isSealed` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
 - `preventExtensions` declared: `Object.preventExtensions` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
 - `seal` declared: `Object.seal` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
-- `setPrototypeOf` declared: `Object.setPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off
+- `setPrototypeOf` unclear: setting this object's prototype needs dynamic object storage
 - `Object.prototype.__defineGetter__` declared: `Object.prototype.__defineGetter__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
 - `Object.prototype.__defineSetter__` declared: `Object.prototype.__defineSetter__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
 - `Object.prototype.__lookupGetter__` declared: `Object.prototype.__lookupGetter__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
@@ -405,7 +403,7 @@ which is the `conformance` group's question.
 - `Object.prototype.valueOf` declared: `Object.prototype.valueOf` is declared and not built yet
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `withResolvers` unclear: `Promise.withResolvers` needs its value type written out, as in `Promise.withResolvers<number>()`: there is no argument to infer it from
-- `Promise.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Promise.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Promise.prototype.finally` unclear: `finally`'s callback takes no arguments
 - `revocable` declared: `Proxy.revocable` is declared and not built yet
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
@@ -440,21 +438,21 @@ which is the `conformance` group's question.
 - `leftContext` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
 - `multiline` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
 - `rightContext` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `RegExp.prototype.Symbol(Symbol.match)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `RegExp.prototype.Symbol(Symbol.matchAll)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `RegExp.prototype.Symbol(Symbol.replace)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `RegExp.prototype.Symbol(Symbol.search)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `RegExp.prototype.Symbol(Symbol.split)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `RegExp.prototype.Symbol(Symbol.match)` unclear: array index must be a number, found `symbol`
+- `RegExp.prototype.Symbol(Symbol.matchAll)` unclear: array index must be a number, found `symbol`
+- `RegExp.prototype.Symbol(Symbol.replace)` unclear: array index must be a number, found `symbol`
+- `RegExp.prototype.Symbol(Symbol.search)` unclear: array index must be a number, found `symbol`
+- `RegExp.prototype.Symbol(Symbol.split)` unclear: array index must be a number, found `symbol`
 - `RegExp.prototype.compile` declared: `RegExp.prototype.compile` is declared and not built: it replaces a regexp's pattern in place, and a pattern here is a matcher this compiler emitted at the call site rather than something the value carries; write a second literal where a second pattern is meant
 - `RegExp.prototype.unicodeSets` declared: `RegExp.prototype.unicodeSets` is declared and not built yet
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `Set.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Set.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Set.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `Set.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `SharedArrayBuffer.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `SharedArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `SharedArrayBuffer.prototype.grow` declared: `SharedArrayBuffer.prototype.grow` is declared and not built yet
 - `raw` declared: `String.raw` is declared and not built yet
-- `String.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `String.prototype.Symbol(Symbol.iterator)` unclear: a string index is a number, found `symbol`
 - `String.prototype.anchor` declared: `String.prototype.anchor` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `String.prototype.big` declared: `String.prototype.big` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `String.prototype.blink` declared: `String.prototype.blink` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
@@ -472,27 +470,14 @@ which is the `conformance` group's question.
 - `String.prototype.sub` declared: `String.prototype.sub` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `String.prototype.sup` declared: `String.prototype.sup` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `SuppressedError.prototype.message` no-type: `SuppressedError` is declared but not implemented yet
-- `asyncIterator` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `hasInstance` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `isConcatSpreadable` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `iterator` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `keyFor` unclear: expected `symbol`, found `string`
-- `match` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `matchAll` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `replace` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `search` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `species` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `split` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toPrimitive` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toStringTag` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `unscopables` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Symbol.prototype.Symbol(Symbol.toPrimitive)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Symbol.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Symbol.prototype.Symbol(Symbol.toPrimitive)` unclear: array index must be a number, found `symbol`
+- `Symbol.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol.prototype.valueOf` undeclared: `symbol` has no method `valueOf`
-- `WeakMap.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `WeakMap.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `WeakRef.prototype.Symbol(Symbol.toStringTag)` no-type: `WeakRef` is declared but not implemented yet
 - `WeakRef.prototype.deref` no-type: `WeakRef` is declared but not implemented yet
-- `WeakSet.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `WeakSet.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `eval` no-type: `eval` is not defined. Did you mean `equal`?
 
 
@@ -500,18 +485,18 @@ which is the `conformance` group's question.
 
 ### `AbortController`: 1 of 3 built
 
-- `AbortController.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `AbortController.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `AbortController.prototype.abort` unclear: expected `Error`, found `number`
 
 ### `AbortSignal`: 5 of 8 built
 
 - `timeout` declared: `AbortSignal.timeout` is declared and not built: its reason is a `TimeoutError` whose message node and bun disagree about, and nothing a caller writes can settle it; arm a timer of your own and call `abort(reason)` from it
-- `AbortSignal.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `AbortSignal.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `AbortSignal.prototype.onabort` declared: `AbortSignal.prototype.onabort` is declared and not built yet
 
 ### `Blob`: 7 of 9 built
 
-- `Blob.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Blob.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Blob.prototype.textStream` undeclared: `Blob` has no method `textStream`
 
 ### `BroadcastChannel`: 0 of 6 built
@@ -528,7 +513,7 @@ which is the `conformance` group's question.
 
 ### `CompressionStream`: 2 of 3 built
 
-- `CompressionStream.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `CompressionStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `CountQueuingStrategy`: 0 of 3 built
 
@@ -544,7 +529,7 @@ which is the `conformance` group's question.
 
 ### `CustomEvent`: 1 of 2 built
 
-- `CustomEvent.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `CustomEvent.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `DOMException`: 0 of 53 built
 
@@ -604,7 +589,7 @@ which is the `conformance` group's question.
 
 ### `DecompressionStream`: 2 of 3 built
 
-- `DecompressionStream.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `DecompressionStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `ErrorEvent`: 0 of 6 built
 
@@ -612,11 +597,11 @@ which is the `conformance` group's question.
 
 ### `Event`: 11 of 23 built
 
-- `AT_TARGET` undeclared: `Event.AT_TARGET` is not supported
-- `BUBBLING_PHASE` undeclared: `Event.BUBBLING_PHASE` is not supported
-- `CAPTURING_PHASE` undeclared: `Event.CAPTURING_PHASE` is not supported
-- `NONE` undeclared: `Event.NONE` is not supported
-- `Event.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `AT_TARGET` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
+- `BUBBLING_PHASE` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
+- `CAPTURING_PHASE` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
+- `NONE` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
+- `Event.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Event.prototype.cancelBubble` undeclared: `Event` has no property `cancelBubble`
 - `Event.prototype.composedPath` declared: `Event.prototype.composedPath` is declared and not built yet
 - `Event.prototype.currentTarget` declared: `Event.prototype.currentTarget` is declared and not built yet
@@ -627,22 +612,22 @@ which is the `conformance` group's question.
 
 ### `EventTarget`: 2 of 4 built
 
-- `EventTarget.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `EventTarget.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `EventTarget.prototype.dispatchEvent` unclear: expected `Event`, found `(number) => number`
 
 ### `File`: 1 of 2 built
 
-- `File.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `File.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `FormData`: 10 of 12 built
 
-- `FormData.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `FormData.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `FormData.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `FormData.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `Headers`: 10 of 12 built
 
-- `Headers.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Headers.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Headers.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `Headers.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `MessageEvent`: 0 of 7 built
 
@@ -701,8 +686,8 @@ which is the `conformance` group's question.
 ### `ReadableStream`: 4 of 10 built
 
 - `from` unclear: `ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence
-- `ReadableStream.prototype.Symbol(Symbol.asyncIterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `ReadableStream.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `ReadableStream.prototype.Symbol(Symbol.asyncIterator)` unclear: array index must be a number, found `symbol`
+- `ReadableStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `ReadableStream.prototype.pipeThrough` unclear: `pipeThrough` takes a `TransformStream`, a `TextDecoderStream` or a `TextEncoderStream`; this is a number
 - `ReadableStream.prototype.pipeTo` unclear: expected `WritableStream<Uint8Array>`, found `(number) => number`
 - `ReadableStream.prototype.values` declared: `ReadableStream.prototype.values` is declared and not built yet
@@ -721,11 +706,11 @@ which is the `conformance` group's question.
 
 ### `ReadableStreamDefaultReader`: 4 of 5 built
 
-- `ReadableStreamDefaultReader.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `ReadableStreamDefaultReader.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `Request`: 11 of 28 built
 
-- `Request.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Request.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Request.prototype.attribute` undeclared: `Request` has no property `attribute`
 - `Request.prototype.cache` undeclared: `Request` has no property `cache`
 - `Request.prototype.credentials` undeclared: `Request` has no property `credentials`
@@ -745,7 +730,7 @@ which is the `conformance` group's question.
 
 ### `Response`: 18 of 21 built
 
-- `Response.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Response.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Response.prototype.formData` declared: `Response.prototype.formData` is declared and not built: `FormData` is a multi-map whose values are a string or a `Blob`, which is a union this compiler does not have, over a multipart parser that has to be written. `text()` and `bytes()` are the body this build hands over
 - `Response.prototype.textStream` undeclared: `Response` has no method `textStream`
 
@@ -777,14 +762,14 @@ which is the `conformance` group's question.
 
 ### `TextDecoder`: 4 of 5 built
 
-- `TextDecoder.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `TextDecoder.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `TextDecoderStream`: 5 of 5 built
 
 
 ### `TextEncoder`: 2 of 4 built
 
-- `TextEncoder.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `TextEncoder.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `TextEncoder.prototype.encodeInto` unclear: `TextEncoder.prototype.encodeInto` needs 2 arguments
 
 ### `TextEncoderStream`: 3 of 3 built
@@ -792,7 +777,7 @@ which is the `conformance` group's question.
 
 ### `TransformStream`: 2 of 3 built
 
-- `TransformStream.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `TransformStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `TransformStreamDefaultController`: 0 of 5 built
 
@@ -802,7 +787,7 @@ which is the `conformance` group's question.
 
 - `createObjectURL` undeclared: `URL.createObjectURL` is not supported
 - `revokeObjectURL` undeclared: `URL.revokeObjectURL` is not supported
-- `URL.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `URL.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `URLPattern`: 0 of 11 built
 
@@ -810,8 +795,8 @@ which is the `conformance` group's question.
 
 ### `URLSearchParams`: 13 of 15 built
 
-- `URLSearchParams.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `URLSearchParams.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `URLSearchParams.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `URLSearchParams.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `WebAssembly`: 0 of 48 built
 
@@ -819,7 +804,7 @@ which is the `conformance` group's question.
 - `Exception` no-type: unknown class `WebAssembly.Exception`
 - `Global` no-type: unknown class `WebAssembly.Global`
 - `Instance` no-type: unknown class `WebAssembly.Instance`
-- `JSTag` undeclared: `WebAssembly.JSTag` is not supported
+- `JSTag` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `LinkError` no-type: unknown class `WebAssembly.LinkError`
 - `Memory` declared: `WebAssembly.Memory` is declared but not implemented yet
 - `Module` no-type: unknown class `WebAssembly.Module`
@@ -851,9 +836,9 @@ which is the `conformance` group's question.
 - `WebAssembly.Memory.prototype.grow` unclear: no receiver could be written for this surface
 - `WebAssembly.Memory.prototype.toFixedLengthBuffer` unclear: no receiver could be written for this surface
 - `WebAssembly.Memory.prototype.toResizableBuffer` unclear: no receiver could be written for this surface
-- `WebAssembly.Module.customSections` undeclared: `WebAssembly.Module` is not supported
-- `WebAssembly.Module.exports` undeclared: `WebAssembly.Module` is not supported
-- `WebAssembly.Module.imports` undeclared: `WebAssembly.Module` is not supported
+- `WebAssembly.Module.customSections` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
+- `WebAssembly.Module.exports` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
+- `WebAssembly.Module.imports` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `WebAssembly.Module.prototype.Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `WebAssembly.RuntimeError.prototype.message` unclear: no receiver could be written for this surface
 - `WebAssembly.SuspendError.prototype.message` unclear: no receiver could be written for this surface
@@ -866,15 +851,15 @@ which is the `conformance` group's question.
 
 ### `WebSocket`: 8 of 21 built
 
-- `CLOSED` undeclared: `WebSocket.CLOSED` is not supported
-- `CLOSING` undeclared: `WebSocket.CLOSING` is not supported
-- `CONNECTING` undeclared: `WebSocket.CONNECTING` is not supported
-- `OPEN` undeclared: `WebSocket.OPEN` is not supported
+- `CLOSED` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
+- `CLOSING` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
+- `CONNECTING` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
+- `OPEN` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
 - `WebSocket.prototype.CLOSED` undeclared: `WebSocket` has no property `CLOSED`
 - `WebSocket.prototype.CLOSING` undeclared: `WebSocket` has no property `CLOSING`
 - `WebSocket.prototype.CONNECTING` undeclared: `WebSocket` has no property `CONNECTING`
 - `WebSocket.prototype.OPEN` undeclared: `WebSocket` has no property `OPEN`
-- `WebSocket.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `WebSocket.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `WebSocket.prototype.onclose` declared: `WebSocket.prototype.onclose` is declared and not built yet
 - `WebSocket.prototype.onerror` declared: `WebSocket.prototype.onerror` is declared and not built yet
 - `WebSocket.prototype.onmessage` declared: `WebSocket.prototype.onmessage` is declared and not built yet
@@ -882,7 +867,7 @@ which is the `conformance` group's question.
 
 ### `WritableStream`: 4 of 5 built
 
-- `WritableStream.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `WritableStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `WritableStreamDefaultController`: 0 of 3 built
 
@@ -890,7 +875,7 @@ which is the `conformance` group's question.
 
 ### `WritableStreamDefaultWriter`: 7 of 8 built
 
-- `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `globals`: 31 of 66 built
 
@@ -1367,7 +1352,7 @@ which is the `conformance` group's question.
 
 ### `node:dgram`: 11 of 30 built
 
-- `node:dgram.Socket.prototype.Symbol(Symbol.asyncDispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:dgram.Socket.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:dgram.Socket.prototype.addSourceSpecificMembership` undeclared: `dgram.Socket` has no method `addSourceSpecificMembership`
 - `node:dgram.Socket.prototype.bindSync` undeclared: `dgram.Socket` has no method `bindSync`
 - `node:dgram.Socket.prototype.connect` undeclared: `dgram.Socket` has no method `connect`
@@ -1670,9 +1655,9 @@ which is the `conformance` group's question.
 - `writeSync` unclear: expected `number`, found `string`
 - `writev` undeclared: `fs.writev` is not supported
 - `writevSync` unclear: expected `Uint8Array[]`, found `number`
-- `node:fs.Dir.prototype.Symbol(Symbol.asyncDispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `node:fs.Dir.prototype.Symbol(Symbol.asyncIterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `node:fs.Dir.prototype.Symbol(Symbol.dispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:fs.Dir.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
+- `node:fs.Dir.prototype.Symbol(Symbol.asyncIterator)` unclear: array index must be a number, found `symbol`
+- `node:fs.Dir.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
 - `node:fs.Dir.prototype.entries` undeclared: `Dir` has no method `entries`
 - `node:fs.constants.UV_DIRENT_BLOCK` undeclared: `fs.constants.UV_DIRENT_BLOCK` is not supported
 - `node:fs.constants.UV_DIRENT_CHAR` undeclared: `fs.constants.UV_DIRENT_CHAR` is not supported
@@ -1829,7 +1814,7 @@ which is the `conformance` group's question.
 - `node:http.STATUS_CODES.509` unclear: no probe could be written for this name
 - `node:http.STATUS_CODES.510` unclear: no probe could be written for this name
 - `node:http.STATUS_CODES.511` unclear: no probe could be written for this name
-- `node:http.Server.prototype.Symbol(Symbol.asyncDispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:http.Server.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:http.Server.prototype.closeAllConnections` undeclared: `http.Server` has no method `closeAllConnections`
 - `node:http.Server.prototype.closeIdleConnections` undeclared: `http.Server` has no method `closeIdleConnections`
 - `node:http.Server.prototype.setTimeout` undeclared: `http.Server` has no method `setTimeout`
@@ -2231,7 +2216,7 @@ which is the `conformance` group's question.
 - `node:net.BoundSocket.prototype.close` unclear: no receiver could be written for this surface
 - `node:net.BoundSocket.prototype.fd` unclear: no receiver could be written for this surface
 - `node:net.BoundSocket.prototype.isPipe` unclear: no receiver could be written for this surface
-- `node:net.Server.prototype.Symbol(Symbol.asyncDispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:net.Server.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:net.Server.prototype.getConnections` undeclared: `net.Server` has no method `getConnections`
 - `node:net.Server.prototype.listening` undeclared: `net.Server` has no property `listening`
 - `node:net.Server.prototype.ref` undeclared: `net.Server` has no method `ref`
@@ -2528,11 +2513,11 @@ which is the `conformance` group's question.
 ### `node:sqlite`: 75 of 83 built
 
 - `backup` unclear: expected `DatabaseSync`, found `string`
-- `node:sqlite.DatabaseSync.prototype.Symbol(Symbol.dispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:sqlite.DatabaseSync.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
 - `node:sqlite.DatabaseSync.prototype.aggregate` unclear: `aggregate` takes its options written out at the call, as `{ start: 0, step: (acc, v) => acc + v }`
 - `node:sqlite.DatabaseSync.prototype.createTagStore` declared: `DatabaseSync.prototype.createTagStore` is declared and not built yet
-- `node:sqlite.Session.prototype.Symbol(Symbol.dispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `node:sqlite.StatementSync.prototype.Symbol(Symbol.dispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:sqlite.Session.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
+- `node:sqlite.StatementSync.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
 - `node:sqlite.StatementSync.prototype.setReturnArrays` declared: `StatementSync.prototype.setReturnArrays` is declared and not built: what a statement answers is its type here, settled where it was prepared, and a call cannot change one a program is already compiled against; `Object.values` of a row reads it positionally
 - `node:sqlite.StatementSync.prototype.stat` unclear: expected `"autoindex" | "memused" | "reprepare" | "run" | "sort"`, found `"a"`
 
@@ -2918,7 +2903,7 @@ which is the `conformance` group's question.
 - `postMessageToThread` declared: `worker_threads.postMessageToThread` is declared and not built yet
 - `receiveMessageOnPort` unclear: `receiveMessageOnPort` takes a `MessagePort`, and this is a `string`
 - `resourceLimits` unclear: cannot declare a variable of type void
-- `node:worker_threads.Worker.prototype.Symbol(Symbol.asyncDispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:worker_threads.Worker.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:worker_threads.Worker.prototype.cpuUsage` declared: `Worker.prototype.cpuUsage` is declared and not built yet
 - `node:worker_threads.Worker.prototype.getHeapSnapshot` declared: `Worker.prototype.getHeapSnapshot` is declared and not built yet
 - `node:worker_threads.Worker.prototype.getHeapStatistics` declared: `Worker.prototype.getHeapStatistics` is declared and not built yet
