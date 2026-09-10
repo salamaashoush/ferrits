@@ -833,14 +833,15 @@ void ts_obj_dup(void *p) {
   // The poisoned-block case is still caught. `--rc-check` fills a freed block
   // with 0xDD, which is not zero, so it falls through to the kind check rather
   // than into the count.
-  if (tsi_rc_read(&h->rc) == TS_RC_PERSISTENT) return;
+  int32_t n = tsi_rc_read(&h->rc);
+  if (n == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN &&
       (h->kind & TS_KIND_MASK) != TS_OBJ_DESC &&
       (h->kind & TS_KIND_MASK) != TS_OBJ_IFACE)
     rc_fail("dup of an object with a corrupt kind, probably already freed", p);
 #endif
-  tsi_rc_dup(&h->rc);
+  tsi_rc_dup_read(&h->rc, n);
 }
 
 /// Drops one reference and answers whether that was the last one. The fields a
@@ -849,14 +850,15 @@ void ts_obj_dup(void *p) {
 int32_t ts_obj_release(void *p) {
   if (!p) return 0;
   TsHeader *h = ts_header(p);
-  if (tsi_rc_read(&h->rc) == TS_RC_PERSISTENT) return 0;
+  int32_t n = tsi_rc_read(&h->rc);
+  if (n == TS_RC_PERSISTENT) return 0;
 #ifdef TS_RC_CHECK
   if ((h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN &&
       (h->kind & TS_KIND_MASK) != TS_OBJ_DESC &&
       (h->kind & TS_KIND_MASK) != TS_OBJ_IFACE)
     rc_fail("drop of an object with a corrupt kind, probably already freed", p);
 #endif
-  return tsi_rc_release(&h->rc);
+  return tsi_rc_release_read(&h->rc, n);
 }
 
 // A method read `this` through a view its object has no table for, which

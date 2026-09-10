@@ -65,8 +65,11 @@ static inline int32_t tsi_rc_read(const int32_t *rc) {
   return __atomic_load_n(rc, __ATOMIC_RELAXED);
 }
 
-static inline void tsi_rc_dup(int32_t *rc) {
-  int32_t n = __atomic_load_n(rc, __ATOMIC_RELAXED);
+// The two halves of each operation take the count already read, because a
+// caller that tested it for persistence first would otherwise read it twice:
+// an atomic load is never merged with the one before it, and the release of
+// every object paid a load, a test and a branch for the second.
+static inline void tsi_rc_dup_read(int32_t *rc, int32_t n) {
   if (n <= 0) {
     if (n == TS_RC_PERSISTENT) return;
     __atomic_fetch_sub(rc, 1, __ATOMIC_RELAXED);
@@ -75,15 +78,22 @@ static inline void tsi_rc_dup(int32_t *rc) {
   *rc = n + 1;
 }
 
+static inline void tsi_rc_dup(int32_t *rc) {
+  tsi_rc_dup_read(rc, __atomic_load_n(rc, __ATOMIC_RELAXED));
+}
+
 // Whether that was the last reference.
-static inline int32_t tsi_rc_release(int32_t *rc) {
-  int32_t n = __atomic_load_n(rc, __ATOMIC_RELAXED);
+static inline int32_t tsi_rc_release_read(int32_t *rc, int32_t n) {
   if (n <= 0) {
     if (n == TS_RC_PERSISTENT) return 0;
     return __atomic_fetch_add(rc, 1, __ATOMIC_ACQ_REL) == -1;
   }
   *rc = n - 1;
   return n == 1;
+}
+
+static inline int32_t tsi_rc_release(int32_t *rc) {
+  return tsi_rc_release_read(rc, __atomic_load_n(rc, __ATOMIC_RELAXED));
 }
 
 // Make a value's count shared, if it is not already and is not persistent.

@@ -49,21 +49,25 @@ static void trim(TsBigInt *b) {
 // negative. A plain `b->rc++` on one of those counts the wrong way, and the
 // `rc < 0` guard below it called the second thread's reference a bug.
 void ts_bigint_dup(TsBigInt *b) {
-  if (!b || tsi_rc_read(&b->rc) == TS_RC_PERSISTENT) return;
+  if (!b) return;
+  int32_t n = tsi_rc_read(&b->rc);
+  if (n == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (b->kind != TS_OBJ_BIGINT)
     rc_fail("dup of a bigint with a corrupt kind, probably already freed", b);
 #endif
-  tsi_rc_dup(&b->rc);
+  tsi_rc_dup_read(&b->rc, n);
 }
 
 void ts_bigint_drop(TsBigInt *b) {
-  if (!b || tsi_rc_read(&b->rc) == TS_RC_PERSISTENT) return;
+  if (!b) return;
+  int32_t n = tsi_rc_read(&b->rc);
+  if (n == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (b->kind != TS_OBJ_BIGINT)
     rc_fail("drop of a bigint with a corrupt kind, probably already freed", b);
 #endif
-  if (!tsi_rc_release(&b->rc)) return;
+  if (!tsi_rc_release_read(&b->rc, n)) return;
   if (b->alloc > TS_BIG_INLINE) {
     tsi_stat_release((size_t)b->alloc * sizeof(uint32_t));
     free(b->limbs);

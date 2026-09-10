@@ -63,12 +63,14 @@ TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops)
 }
 
 void ts_array_dup(TsArray *a) {
-  if (!a || tsi_rc_read(&a->rc) == TS_RC_PERSISTENT) return;
+  if (!a) return;
+  int32_t n = tsi_rc_read(&a->rc);
+  if (n == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if ((a->kind & TS_KIND_MASK) != TS_OBJ_ARRAY)
     rc_fail("dup of an array with a corrupt kind, probably already freed", a);
 #endif
-  tsi_rc_dup(&a->rc);
+  tsi_rc_dup_read(&a->rc, n);
 }
 
 // Split so the count that does not reach zero can be inlined into the caller,
@@ -77,12 +79,14 @@ void ts_array_dup(TsArray *a) {
 __attribute__((noinline)) static void array_free(TsArray *a);
 
 void ts_array_drop(TsArray *a) {
-  if (!a || tsi_rc_read(&a->rc) == TS_RC_PERSISTENT) return;
+  if (!a) return;
+  int32_t n = tsi_rc_read(&a->rc);
+  if (n == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if ((a->kind & TS_KIND_MASK) != TS_OBJ_ARRAY)
     rc_fail("drop of an array with a corrupt kind, probably already freed", a);
 #endif
-  if (!tsi_rc_release(&a->rc)) {
+  if (!tsi_rc_release_read(&a->rc, n)) {
     if (tsi_rc_read(&a->rc) > 0 && !a->owner && a->eops && a->eops->child)
       tsi_cycle_candidate((TsCounted *)a);
     return;
