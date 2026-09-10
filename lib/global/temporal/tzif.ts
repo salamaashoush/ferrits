@@ -308,7 +308,7 @@ function readOffsetId(id: string): string | undefined {
     throw rangeError("`" + id + "` is an offset of more than minute precision");
   }
   const hours = Number(parts[0]!);
-  const minutes = parts[1] === undefined || parts[1] === "" ? 0 : Number(parts[1]!);
+  const minutes = parts.length > 1 && parts[1]! !== "" ? Number(parts[1]!) : 0;
   if (
     parts[0]!.length !== 2 || !Number.isInteger(hours) || !Number.isInteger(minutes)
     || hours > 23 || minutes > 59 || hours < 0 || minutes < 0

@@ -656,8 +656,8 @@ function readOffset(text: string): number {
     ? rest.split(":")
     : [rest.slice(0, 2), rest.slice(2, 4), rest.slice(4, 6)];
   const hours = Number(parts[0]!);
-  const minutes = parts[1] === undefined || parts[1] === "" ? 0 : Number(parts[1]!);
-  const seconds = parts[2] === undefined || parts[2] === "" ? 0 : Number(parts[2]!);
+  const minutes = parts.length > 1 && parts[1]! !== "" ? Number(parts[1]!) : 0;
+  const seconds = parts.length > 2 && parts[2]! !== "" ? Number(parts[2]!) : 0;
   if (!Number.isInteger(hours) || !Number.isInteger(minutes) || !Number.isInteger(seconds)) {
     throw rangeError("`" + text + "` is not a UTC offset");
   }
