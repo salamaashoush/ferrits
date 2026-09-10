@@ -216,11 +216,11 @@ milliseconds of each program's own clock against bun 1.4.0:
 
 | case | before | after | bun |
 |---|---|---|---|
-| map_typed | 18.4 | 3.5 | 6.3 |
-| map_boxed_keys | 41.1 | 4.4 | 6.2 |
-| map_boxed_values | 28.7 | 5.2 | 6.2 |
-| map_dynamic | 43.3 | 6.1 | 6.3 |
-| map_string_keys | 22.4 | 11.4 | 13.8 |
+| map_typed | 18.2 | 3.4 | 6.2 |
+| map_boxed_keys | 40.8 | 4.4 | 6.2 |
+| map_boxed_values | 28.6 | 5.2 | 6.2 |
+| map_dynamic | 43.2 | 6.1 | 6.3 |
+| map_string_keys | 21.3 | 11.1 | 13.4 |
 
 The same checksum in every row. What is left is `map_string_keys`, which is
 bound by the cache rather than the instructions: a thousand strings each in
