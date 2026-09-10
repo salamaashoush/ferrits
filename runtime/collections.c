@@ -1254,8 +1254,10 @@ static inline MapEntry *map_find_sum_str(TsMap *m, uint32_t h, TsString *ks, uin
 // Out of line: a lookup through a type that does not say the kind is nearly
 // always on a table keyed by numbers, and this half carries the calls that
 // would keep the optimiser from lifting the table's shape out of the loop
-// around the other.
-__attribute__((noinline)) static uint64_t *map_slot_sum_num(TsMap *m, uint32_t h, double kn, int nan) {
+// around the other. And `pure`, because a call the optimiser has to assume
+// writes memory keeps the table's kind and the map's own pointer in the
+// loop too; this reads the table and answers a pointer into it.
+__attribute__((noinline, pure)) static uint64_t *map_slot_sum_num(TsMap *m, uint32_t h, double kn, int nan) {
   if (m->key_kind == TS_MAP_KEY_STR || !m->kops) return NULL;
   if (m->kops->any == TSI_ANY_OPT_NUM) {
     uint64_t bits;
