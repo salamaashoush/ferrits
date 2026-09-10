@@ -225,7 +225,12 @@ anything else, which is the cast's own failure.
 narrowed read from an `any` written where a type is wanted. A binding with no
 write reference anywhere holds what its initialiser or argument made it, so
 the test made where the program wrote it still holds, and the read takes the
-value unguarded. A binding written anywhere keeps the test.
+value unguarded. A binding written anywhere keeps the test. So does one a
+program's own `v is T` or `asserts v is T` narrowed, which
+`Analysis::predicate_narrowed` records: `typeof`, `instanceof` and the rest
+are tests the compiler wrote, and a guard the program wrote is a claim, so a
+claim that is wrong has to throw at the read rather than read a number's cell
+as a string. `tests/exit_status/lying_predicate.ts` is one that is wrong.
 
 Measured with both compilers in the same rounds, `benchmarks/core`,
 milliseconds of each program's own clock against bun 1.4.0:

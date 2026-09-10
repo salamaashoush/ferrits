@@ -1967,20 +1967,26 @@ impl<'a> Builder<'a> {
         // is what the read produces.
         //
         // A binding nothing ever writes holds what its initialiser or its
-        // argument made it, so what the checker proved at the test that
-        // narrowed it still holds at this read, and the read takes the value
-        // without asking the tag again. A binding written anywhere keeps the
-        // test: an assignment inside a callback between the test and the read
-        // is what the checker does not see, and the test is what stops that
-        // being a wrong load. Inside a loop over a `Map<any, any>` narrowed
-        // from an `unknown` the test was six instructions and a branch per
-        // turn, and the reason the table's shape could not be lifted out.
+        // argument made it, so what the test that narrowed it proved still
+        // holds at this read, and the read takes the value without asking
+        // the tag again. Two things keep the test. A binding written
+        // anywhere: an assignment inside a callback between the test and the
+        // read is what the checker does not see, and the test is what stops
+        // that being a wrong load. And a binding a program's own `v is T`
+        // guard narrowed, because that guard's answer is a claim and not a
+        // test, and a claim that is wrong has to stop the program rather than
+        // read a box as whatever it said. Inside a loop over a `Map<any,
+        // any>` narrowed from an `unknown` the test was six instructions and
+        // a branch per turn, and the reason the table's shape could not be
+        // lifted out.
         let node = id.node_id();
         match self.node_ty_opt(node) {
             Some(narrowed) if narrowed != ty && !self.no_narrow => {
                 let wr = self.node_repr_opt(node).unwrap_or(repr);
-                let settled = self.sem().scoping().get_reference(id.reference_id()).symbol_id()
-                    .is_some_and(|s| !self.sem().scoping().symbol_is_mutated(s));
+                let scoping = self.sem().scoping();
+                let settled = scoping.get_reference(id.reference_id()).symbol_id()
+                    .is_some_and(|s| !scoping.symbol_is_mutated(s))
+                    && !self.a.predicate_narrowed.contains(&sym);
                 if settled {
                     return Ok(self.convert_unguarded(rv, ty, repr, &narrowed, wr));
                 }

@@ -4712,14 +4712,26 @@ impl<'a> Infer<'a> {
         }
         // `this is T` proves something about the object the call was made on
         // rather than about an argument, so what it narrows is the receiver.
-        if p.on_this {
+        let arg = if p.on_this {
             let Expression::StaticMemberExpression(m) = &c.callee else { return None };
-            return self.narrow_to(&m.object, &p.ty, keep);
-        }
-        let arg = c.arguments.get(p.param)?.as_expression()?;
+            &m.object
+        } else {
+            c.arguments.get(p.param)?.as_expression()?
+        };
+        self.note_predicate_target(arg);
         // Typed before it is narrowed, because the call is an ordinary one and
         // its arguments are checked wherever this test appears.
         self.narrow_to(arg, &p.ty, keep)
+    }
+
+    /// The binding a program's guard is about, for the builder to keep the
+    /// tag test on: `Analysis::predicate_narrowed`.
+    fn note_predicate_target(&mut self, arg: &'a Expression<'a>) {
+        if let Expression::Identifier(id) = arg.without_parentheses()
+            && let Some(sym) = self.sym_of(id)
+        {
+            self.a.predicate_narrowed.insert(sym);
+        }
     }
 
     /// The guard a callee declares, wherever it is written.
@@ -4821,6 +4833,7 @@ impl<'a> Infer<'a> {
                 a
             }
         };
+        self.note_predicate_target(arg);
         if p.bare {
             return self.narrow_present(arg);
         }

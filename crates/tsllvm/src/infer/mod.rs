@@ -1380,6 +1380,12 @@ pub struct Analysis {
     /// and nothing that decides a branch. The binding is what names it, so
     /// this is keyed by the symbol the way its type is.
     pub var_predicate: HashMap<SymbolId, Predicate>,
+    /// The bindings a program's own guard has narrowed: the argument of a
+    /// call to a function declaring `v is T` or `asserts v is T`. Every other
+    /// narrowing is a test the compiler wrote, so a read of a binding nothing
+    /// writes may trust it; one of these keeps the tag test at every read,
+    /// because the guard's answer is the program's claim and not a proof.
+    pub predicate_narrowed: HashSet<SymbolId>,
     pub var_repr: HashMap<SymbolId, Repr>,
     pub var_mut: HashMap<SymbolId, bool>,
     pub is_global: HashSet<SymbolId>,
