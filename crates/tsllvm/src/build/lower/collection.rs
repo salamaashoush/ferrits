@@ -1003,6 +1003,9 @@ impl<'a> Builder<'a> {
     /// does not say, as a local borrowing the receiver; `None` for a key of
     /// any other type, which has to be boxed to be looked up.
     fn dynamic_slot(&mut self, recv: Operand, key: Operand, kt: &Ty, kr: Repr) -> Option<LocalId> {
+        if !primitive_key(kt) {
+            return None;
+        }
         let call = if matches!(kt.inner(), Ty::Num | Ty::NumSet(_)) {
             if kr == Repr::Int {
                 self.rt_call("ts_map_slot_integer", vec![recv.clone(), key], Ty::Num, Repr::Int)
@@ -1049,15 +1052,14 @@ impl<'a> Builder<'a> {
             Ty::Str => false,
             _ => return Ok(None),
         };
-        let kt = self.node_ty(key_expr.node_id());
-        if !matches!(kt.inner(), Ty::Num | Ty::NumSet(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+        if !primitive_key(&self.node_ty(key_expr.node_id())) {
             return Ok(None);
         }
         let (rrv, rt, rr) = self.expr(&m.object)?;
         let recv = self.materialise(rrv, rt, rr);
         let (krv, kt, kr) = self.expr(key_expr)?;
         let key = self.materialise(krv, kt.clone(), kr);
-        let Some(slot) = self.dynamic_slot(recv.clone(), key, &kt, kr) else { return Ok(None) };
+        let slot = self.dynamic_slot(recv.clone(), key, &kt, kr).expect("a number or a string key finds its slot");
         let found = self.into_temp(
             RValue::Binary(BinOp::Ne, Operand::Copy(Place::Local(slot)), Operand::Const(Const::Undef)),
             Ty::Bool, Repr::Int);
@@ -1201,13 +1203,17 @@ impl<'a> Builder<'a> {
             }
         };
         let dynamic = matches!(kty, Ty::Any | Ty::Unknown) && matches!(vty, Ty::Any | Ty::Unknown);
+        // Decided before anything is built: a lowering that backed out after
+        // emitting the receiver would have the caller emit it a second time.
+        if dynamic && !primitive_key(&self.node_ty(key_expr.node_id())) {
+            return Ok(None);
+        }
         let (rrv, rt, rr) = self.expr(object)?;
         let recv = self.materialise(rrv, rt, rr);
         let (krv, kt, kr) = self.expr(key_expr)?;
         let slot = if dynamic {
             let key = self.materialise(krv, kt.clone(), kr);
-            let Some(slot) = self.dynamic_slot(recv.clone(), key, &kt, kr) else { return Ok(None) };
-            slot
+            self.dynamic_slot(recv.clone(), key, &kt, kr).expect("a number or a string key finds its slot")
         } else {
             let key = self.map_key_from(krv, kt, kr, &kty, true);
             let call = self.map_slot_call(recv.clone(), key, Ty::Num, Repr::Int);
@@ -1425,6 +1431,12 @@ impl<'a> Builder<'a> {
             MapKey::Any { kn, ks } => (kn, ks),
         }
     }
+}
+
+/// A key a table of any kind can be probed by without boxing it: a number or
+/// a string.
+fn primitive_key(ty: &Ty) -> bool {
+    matches!(ty.inner(), Ty::Num | Ty::NumSet(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
 }
 
 /// The blocks a fused lookup joins at: its answer, the arm that takes `??`'s
