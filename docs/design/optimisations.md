@@ -1182,6 +1182,19 @@ worth, 2.4x at best and an order of magnitude in the shape a game loop is in,
 and [generics.md](generics.md) has the table and what reaching it on its own
 would cost.
 
+**The x86-64 baseline.** A build without `-march` targets the first x86-64,
+so `Math.trunc`, `Math.floor` and `Math.ceil` are calls into libm rather
+than the one `roundsd` SSE4.1 has, and a call spills every live double
+around it. `benchmarks/micro/temporal.ts` runs eight of them per date in
+`lib/global/temporal/iso.ts`: 975M cycles at the baseline against 823M at
+`-march=x86-64-v2` and 811M at `v3`, with every core row unchanged to the
+instruction. The runtime cannot answer this for the baseline: a word
+round-trip inlined in its place measured 1,168M, the chain being longer
+than libm's routine, and above the baseline it is the same instruction. So
+the lever is the target, which `[build] cflags` in `tsllvm.toml` sets per
+program, and whether a host build should default to `v2`, every x86 since
+2009, is a decision about which machines a binary is for.
+
 **`tsi_utf8_measure`** is 99% of reading a large file. It scans ASCII thirty-two
 bytes at a time through four `uint64_t` words; `runtime/json.c` already shows
 what a `vector_size(16)` type does for a byte scan, and that is what is left.
