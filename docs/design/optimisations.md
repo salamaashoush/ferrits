@@ -1182,18 +1182,24 @@ worth, 2.4x at best and an order of magnitude in the shape a game loop is in,
 and [generics.md](generics.md) has the table and what reaching it on its own
 would cost.
 
-**The x86-64 baseline.** A build without `-march` targets the first x86-64,
-so `Math.trunc`, `Math.floor` and `Math.ceil` are calls into libm rather
-than the one `roundsd` SSE4.1 has, and a call spills every live double
-around it. `benchmarks/micro/temporal.ts` runs eight of them per date in
-`lib/global/temporal/iso.ts`: 975M cycles at the baseline against 823M at
-`-march=x86-64-v2` and 811M at `v3`, with every core row unchanged to the
-instruction. The runtime cannot answer this for the baseline: a word
-round-trip inlined in its place measured 1,168M, the chain being longer
-than libm's routine, and above the baseline it is the same instruction. So
-the lever is the target, which `[build] cflags` in `tsllvm.toml` sets per
-program, and whether a host build should default to `v2`, every x86 since
-2009, is a decision about which machines a binary is for.
+**The instruction set is `x86-64-v2`.** The first x86-64 has no `roundsd`,
+so `Math.trunc`, `Math.floor` and `Math.ceil` there are calls into libm, and
+a call spills every live double around it. `benchmarks/micro/temporal.ts`
+runs eight of them per date in `lib/global/temporal/iso.ts`: 968M cycles at
+that baseline, 824M at `v2`, 802M at `v3`, with every core row unchanged to
+the instruction. `v2` is the default, from `Toolchain::arch_flags`: it is
+every x86 since 2009 and what bun's binary is built for. `v3` is not, because
+the low-end Intel parts sold until 2021 cannot run it, and because LLVM's
+generic `v3` cost model vectorised the integer matrix multiply of
+`benchmarks/suite/16_matrix_multiply.ts` with an emulated 64-bit multiply
+and hand-gathered loads, 11% slower. `native` is not, because a binary built
+here is not only for here, and under the tuning clang 22 carries for this
+machine it measured slower than `v2` anyway, `objects/scattered.ts` by a
+fifth. The runtime cannot answer this for a lower baseline: a word
+round-trip inlined in place of the intrinsic measured 1,168M, the chain
+being longer than libm's routine. What is left of the idea is
+multiversioning the few runtime loops where AVX2 pays, so one binary still
+runs everywhere and takes the wider body where it exists.
 
 **`tsi_utf8_measure`** is 99% of reading a large file. It scans ASCII thirty-two
 bytes at a time through four `uint64_t` words; `runtime/json.c` already shows

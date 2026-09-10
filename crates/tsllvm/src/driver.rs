@@ -308,6 +308,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // command, so a flag added here and not passed to `runtime_objects` would
     // hand back objects built for a different program.
     let mut cflags = base_cflags(opt);
+    cflags.extend(tc.arch_flags(&cflags_user));
     if opts.stats {
         cflags.push("-DTS_STATS".into());
     }
@@ -377,6 +378,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // Everything that reaches the program's own module, which is the key of
     // the object cache as well as the command that fills it.
     let mut asm_flags: Vec<String> = vec![opt.clone(), "-Wno-override-module".into()];
+    asm_flags.extend(tc.arch_flags(&cflags_user));
     // A section per function and per constant, which is what lets
     // `--gc-sections` take the program's own object apart the way it already
     // takes the runtime archive apart.

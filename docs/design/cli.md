@@ -204,6 +204,16 @@ wins over the file and the file over the default. `cflags` and `ldflags` from
 the file come before the command line's on the same line, and both come after
 every flag this compiler chooses.
 
+One of the flags it chooses is the instruction set. An x86-64 build is for
+`x86-64-v2`, every x86 since 2009 and what bun's own binary is built for as
+`-march=nehalem`, because the first x86-64 has no `roundsd` and every
+`Math.floor` there is a call into libm with the live doubles spilled around
+it; the numbers are in [optimisations.md](optimisations.md). A `-march` or
+`-mcpu` in `cflags` replaces it, so `-march=native` is one line here. Every
+build also carries `-ffp-contract=off`: with FMA on the target clang would
+fuse `a * b + c` inside a statement, and the runtime's answers have to be
+node's to the last bit.
+
 **`[sql]`** is the schema a program is checked against for a database it opens
 rather than creates, and [SQL checked while compiling](sqlite.md) and
 [postgres](postgres.md) are what the checking is. There are two keys because

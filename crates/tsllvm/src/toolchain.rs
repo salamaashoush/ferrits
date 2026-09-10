@@ -76,6 +76,42 @@ impl Toolchain {
         self.target.is_some()
     }
 
+    /// The instruction set a build is for, where nothing said otherwise, and
+    /// the one rule about floating point that goes with every one.
+    ///
+    /// An x86-64 build is for `x86-64-v2`: SSE4.1, SSE4.2 and POPCNT, which is
+    /// every x86 since 2009 and what bun's own binary is built for, its
+    /// `-march=nehalem`. The first x86-64 has no `roundsd`, so `Math.trunc`
+    /// and `Math.floor` there are calls into libm with every live double
+    /// spilled around them: `benchmarks/micro/temporal.ts` ran 968M cycles
+    /// at that baseline and 824M here, with no core row moved. Not `v3`,
+    /// which the low-end Intel parts sold until 2021 cannot run, and whose
+    /// AVX2 had LLVM vectorise an integer matrix multiply with an emulated
+    /// 64-bit multiply, 11% slower; not `native`, which is not for other
+    /// machines at all and, under the tuning clang 22 carries for this one,
+    /// measured slower than `v2` besides. rustc's default is the first
+    /// x86-64 and so is node's binary; their JITs then emit for the CPU they
+    /// find, which an ahead-of-time build cannot. A program that wants more
+    /// says so in `[build] cflags`, which comes after this and wins.
+    ///
+    /// `-ffp-contract=off` on every target, because with FMA available clang
+    /// fuses `a * b + c` inside a statement by default, and the runtime's
+    /// answers, fdlibm's among them, have to be node's to the last bit; V8
+    /// builds its own copy under the same flag. An aarch64 build always has
+    /// FMA, so this was already the difference between the two on one.
+    pub fn arch_flags(&self, user: &[String]) -> Vec<String> {
+        let mut out = vec!["-ffp-contract=off".to_string()];
+        let x86_64 = match &self.target {
+            Some(t) => t.starts_with("x86_64"),
+            None => cfg!(target_arch = "x86_64"),
+        };
+        let chosen = user.iter().any(|f| f.starts_with("-march=") || f.starts_with("-mcpu="));
+        if x86_64 && !chosen {
+            out.push("-march=x86-64-v2".to_string());
+        }
+        out
+    }
+
     /// A command with the driver and the target already on it. `cxx` picks the
     /// C++ driver, which only matters under zig.
     pub fn command(&self, cxx: bool) -> Command {
