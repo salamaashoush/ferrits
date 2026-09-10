@@ -463,6 +463,27 @@ treatment: `scale(add(a, b), 0.5)` written over a class is 4 ms and no
 allocations too, which is the shape a binding that wraps a C API is usually
 written in. So is a static, which has no receiver either.
 
+**An object literal is an answer built on the spot too.** `return { first,
+second }` is a shape rather than a class, and the storage-taking variant
+builds it into the caller's frame field by field, with the presence word
+written after them; only a literal written out in full, since a spread or
+an accessor is not a literal that stores one field at a time. The frame
+storage is `RValue::Object { on_stack: true }`, zeroed, on the same terms as
+a frame object of a class. `benchmarks/core/generic_helpers.ts` is that
+shape, and it was 6.7 ms against bun's 2.7 for an object read twice and
+dropped; it is 2.6 now, and its plain twin without the type parameter went
+from 8.0 to the same.
+
+**An instantiation of a generic function is a body of its own.** The
+summaries used to leave a generic declaration out, its instantiations being
+bodies under names the declaration's summary is not filed under. Each
+`FnInstance` is now a callable under the name the call sites resolve to,
+walked under the scope the checker typed it in, so `pair<number>` is read
+for what it does with numbers and `pair<string>` for what it does with
+strings, and a call the checker resolved to one reads that one's summary
+through `call_target`. The `.out` variant of an instance is emitted beside
+it exactly as a plain function's is.
+
 **What counts as building the answer** is wider than one `new`, because a
 library of more than two methods is not written that way:
 
@@ -983,15 +1004,16 @@ allocates, and a probe with `--stats` confirms each. A mutating builder,
 handing the receiver back is not keeping it, so the chain belongs in the frame,
 and what it needs is the answer's liveness tied to the receiver's the way an
 alias is above. An absent answer spelled `| null`, or one whose class owns a
-counted field. A generic class or function, whose instantiations are bodies
-under names the summary is not filed under. A member that is overridden, where
+counted field. A member that is overridden, where
 which body runs is the object's answer rather than the type's; a member with
 one implementation is called directly here for the same reason `exact_impl`
 calls it directly ([classes.md](classes.md)). A class in a hierarchy as the
-storage for an answer. A `...rest` of counted elements, or one handed on to a
-method, where the number case is in the frame above. And partial escape
-analysis, which is the stronger answer for the value stored away on one path
-and read on the others.
+storage for an answer. A generic class, and a generic method, whose
+instantiations are still bodies under names the summary is not filed under
+where a generic function's now are. A `...rest` of counted elements, or one
+handed on to a method, where the number case is in the frame above. And
+partial escape analysis, which is the stronger answer for the value stored
+away on one path and read on the others.
 
 **The array of values.** An array whose elements are objects, held inline
 rather than as pointers. `benchmarks/objects/` measures what the layout is
