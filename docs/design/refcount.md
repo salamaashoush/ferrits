@@ -256,7 +256,33 @@ argument to a runtime helper. The last is the one worth stating: a helper that
 keeps a reference keeps it by storing through a slot, which is a store the test
 sees and refuses. That is the shape a hot loop has, where `xs[i].m()` was
 paying an increment and a decrement a turn for a reference the array held
-throughout.
+throughout. A call to a helper the runtime table marks `READONLY` does not end
+the run: such a helper is a lookup, `ts_map_slot_str` and its siblings, which
+reads what it is handed, keeps none of it, answers nothing that is one of its
+arguments and writes nothing a program can reach, so it can neither take the
+element away nor hold on to it. `m.get(keys[i])` was the shape that paid for
+that, an increment and a decrement of a string the array held, on every turn of
+`benchmarks/core/map_string_keys.ts`.
+
+**A value read out of a slot and consumed where it was read borrows the
+container.** `m.get(k) as number` on a `Map<K, any>` loads the cell the table
+holds and takes the number out of it; the value is the table's for as long as
+nothing touches the table, and a narrowing touches nothing. The seed is a load
+through an interior pointer whose `borrows` names the container, and
+`rc::mark_slot_borrows` makes the group of locals the value moves into a
+borrow of that container when every assignment into the group is the seed, a
+move within it or a null; every read of it keeps nothing, which is the field
+reads and questions `borrow_use_is_safe` allows plus the tag, payload and
+identity questions a narrowing asks; and no statement the value is live across
+calls anything but a lookup or a throwing helper, stores through a cell or a
+global, or reassigns the container. Marking the group `borrows` is what keeps
+the container alive across every read, as it does for the slot itself. It is
+computed over liveness rather than reachability because the container is
+usually a module binding reloaded at the top of the loop, which reachability
+from the seed would have refused. Counting the value put an increment, a
+release and the two tag switches behind them on every lookup of
+`benchmarks/core/map_boxed_values.ts`, which was twice bun's time on a table
+that never changes.
 
 **A module binding nothing assigns again is stable, and a local read out of it
 borrows.** `rc::stable_globals` asks the whole program rather than one body,

@@ -143,6 +143,91 @@ untouched. The runtime's own closure entries take it too, `ts_resolve_ptr` and
 its four siblings being closures whose code is a C function, and the
 sanitizer's function-type check is what says so when one is missed.
 
+## A map lookup is the probe for the key the type names
+
+`Map.get` was one runtime entry for every table, `ts_map_slot(m, kn, ks)`,
+carrying both kinds of key and dispatching on the table's `key_kind` for the
+hash and again for the comparison. Nothing inlined through it, and a
+`Map<number, number>` with nothing dynamic in it was 2.84x bun's time on
+`benchmarks/core/map_typed.ts` at 1.92x the instructions. What an engine does
+here is specialise the storage by key type and inline the fast path at the
+call, and that is what this is.
+
+**The probe is chosen while compiling.** `MapKey` in
+`crates/tsllvm/src/build/lower/collection.rs` is a key as the table's typed
+entry points take it: an `i64`, a double, a string, a number or a string under
+the tag a sum-keyed table holds that member at, or the general pair. Each
+typed entry, `ts_map_slot_int` and its siblings in `runtime/collections.c`, is
+the probe loop with that kind's hash and comparison written in and no test of
+`key_kind`, small enough that the link-time pass puts it at the call site. A
+number the program holds as an `i64` reaches the table as one; a store takes
+the same route through `ts_map_set_int` and its siblings. The general entry
+and `ts_map_slot_number` are what a `Map<any, any>`, which is what
+`instanceof` narrows an `unknown` to, still goes through, because the table
+behind that type may be of any kind; a map whose type names either half was
+built with exactly those operations and nothing narrower ever stands in for
+one, which the checker's refusal of `Map<number, number>` where
+`Map<any, number>` is wanted is what guarantees.
+
+**The number hash is one multiply.** An integral key hashes as the integer,
+which is what an `i64` key is without a conversion, and anything else as its
+bits with one NaN; the mix is a fold and a multiply read from the top of the
+product, since the low bits of `k * C` depend only on the low bits of `k`.
+The multiply-fold over eight bytes it replaced was twenty instructions
+including two 128-bit products. `runtime/tests/hash_test.c` holds the
+distribution and the `-0` and NaN identities, and nothing at compile time
+computes a number's hash, so nothing else has to agree with it.
+
+**A sum-keyed table is probed by the member.** `Map<any, V>` holds a number
+key as a cell under the sum's tag for numbers, and a lookup used to build the
+cell it would have held, a cell allocated and freed per lookup. The number the
+cell holds is copied into the entry beside it when it is added, so a probe by
+a bare number compares the entry's own word under the tag, exactly as the
+number-keyed probe does, and the tag is a constant at the call where the type
+is a sum and found from the operations table without a loop where it is not.
+
+**A lookup whose answer is consumed where it is read costs no count.** Two
+rules in [refcount.md](refcount.md): a call to a lookup helper does not end an
+element borrow, so `m.get(keys[i])` neither increments nor releases the string
+the array holds, and a value read out of a slot and narrowed in place borrows
+the table, so `m.get(k) as number` on a `Map<K, any>` reads the number out of
+the cell with no count on the cell.
+
+**`m.get(k) ?? d` tests the slot.** Lowered apart, the lookup answers
+`T | undefined` as a number's spare NaN and `??` tests for it, which the
+optimiser cannot fold on the hit path because nothing tells it a stored number
+is never the sentinel. `lookup_or` builds the two as one lookup whose absent
+arm is `d`, for a map or a record whose values cannot be absent, and for a
+cast over the lookup on a map whose values are `any`, where the narrowing is
+done on the value the slot holds and an absence the cast allows is `d`. Where
+the map is a `Map<any, any>`, the runtime reads the slot as a number by what
+its values are, `ts_map_slot_read_number`, and answers a third spare NaN for
+anything else, which is the cast's own failure.
+
+**A binding nothing writes keeps its narrowing.** Reading a flow-narrowed
+`unknown` tested the tag again at every use, because `convert` cannot tell a
+narrowed read from an `any` written where a type is wanted. A binding with no
+write reference anywhere holds what its initialiser or argument made it, so
+the test made where the program wrote it still holds, and the read takes the
+value unguarded. A binding written anywhere keeps the test.
+
+Measured with both compilers in the same rounds, `benchmarks/core`,
+milliseconds of each program's own clock against bun 1.4.0:
+
+| case | before | after | bun |
+|---|---|---|---|
+| map_typed | 18.4 | 3.5 | 6.3 |
+| map_boxed_keys | 41.1 | 4.4 | 6.2 |
+| map_boxed_values | 28.7 | 5.2 | 6.2 |
+| map_dynamic | 43.3 | 6.1 | 6.3 |
+| map_string_keys | 22.4 | 11.4 | 13.8 |
+
+The same checksum in every row. What is left is `map_string_keys`, which is
+bound by the cache rather than the instructions: a thousand strings each in
+its own block, an index of sixteen kilobytes and entries of thirty-two, and
+every lookup touching all three. A hash carried in the index word and a
+narrower entry are the two things that would move it.
+
 ## Bounds-check elimination
 
 Array element access used to be an opaque call into the runtime, which is about
