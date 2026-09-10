@@ -2,6 +2,7 @@
 //! chain lowers to.
 
 use super::*;
+use crate::build::lower::collection::Walk;
 use super::stmt::SyncIterator;
 
 impl<'a> Builder<'a> {
@@ -370,8 +371,29 @@ impl<'a> Builder<'a> {
         for el in &a.elements {
             match el {
                 ArrayExpressionElement::SpreadElement(sp) => {
+                    // A table, or one of the three views over it, is walked
+                    // straight into the array: one pass over the entries in
+                    // place rather than a snapshot copied a second time.
+                    if let Some((table, walk)) = crate::api::map::walked(&sp.argument)
+                        && let Some(cty) = self.node_ty_opt(table.node_id())
+                        && matches!(cty.inner(), Ty::Map(..) | Ty::Set(_))
+                    {
+                        let (rv, t, r) = self.expr(table)?;
+                        let recv = self.materialise(rv, t, r);
+                        self.spread_table(out, recv, &cty, walk, &elem, elem_repr, sp.span)?;
+                        continue;
+                    }
                     let (rv, st, sr) = self.expr(&sp.argument)?;
                     let src = self.materialise(rv, st.clone(), sr);
+                    let table_walk = match st.inner() {
+                        Ty::Map(..) => Some(Walk::Entries),
+                        Ty::Set(_) => Some(Walk::Keys),
+                        _ => None,
+                    };
+                    if let Some(walk) = table_walk {
+                        self.spread_table(out, src, &st, walk, &elem, elem_repr, sp.span)?;
+                        continue;
+                    }
                     // A generator is drained a step at a time rather than
                     // snapshotted first: it may be endless, and an array of
                     // everything it will ever yield is not a thing to build on
@@ -426,6 +448,27 @@ impl<'a> Builder<'a> {
                             Repr::F64,
                         );
                         self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
+                    } else if matches!(st.inner(), Ty::Segments(_)) {
+                        // Spreading segments builds the same array `for...of`
+                        // walks, and the record's counting operations travel
+                        // as an argument for the same reason they do there.
+                        let ops = crate::build::elem_ops_operand(&elem);
+                        let arr = self.rt_call(
+                            "ts_intl_segments_all",
+                            vec![src, ops],
+                            Ty::Array(elem.clone()),
+                            Repr::F64,
+                        );
+                        self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
+                    } else if let Ty::Tuple(items) = st.inner().clone() {
+                        let array = Operand::Copy(Place::Local(out));
+                        self.walk_tuple(&src, &items, |b, _, ty, load| {
+                            let (rv, ty, repr) = b.convert(load, ty.clone(), Repr::F64, &elem, elem_repr);
+                            let value = b.materialise(rv, ty, repr);
+                            b.push_array(&array, value, &elem, repr);
+                            Ok(())
+                        })?;
+                        continue;
                     } else if matches!(st.inner(), Ty::Segments(_)) {
                         // Spreading segments builds the same array `for...of`
                         // walks, and the record's counting operations travel
@@ -515,6 +558,49 @@ impl<'a> Builder<'a> {
     /// instead of a body: there is no intermediate array, because the only
     /// reason to build one would be to copy it into this one. A generator that
     /// never ends does not end here either, which is what it does in node.
+    /// `[...m]`, `[...s]` and a spread of one of the three views: the walk
+    /// in place with a push as its body, each element converted to what the
+    /// array holds.
+    fn spread_table(
+        &mut self, out: LocalId, recv: Operand, cty: &Ty, walk: Walk, elem: &Ty, elem_repr: Repr, span: Span,
+    ) -> R<()> {
+        let array = Operand::Copy(Place::Local(out));
+        self.walk_table(recv, cty, walk, span, |b, item, _, _| {
+            let (key, val) = (item.key, item.val);
+            let (value, ty) = match walk {
+                Walk::Keys => {
+                    let Some(k) = key else { return err(b.file, span, "a walk over keys has no key") };
+                    let kr = b.operand_repr(&k);
+                    (b.coerce(k, item.kty.clone(), kr, Repr::F64), item.kty)
+                }
+                Walk::Values => match (val, key) {
+                    (Some(v), _) => (v, item.vty),
+                    (None, Some(k)) => {
+                        let kr = b.operand_repr(&k);
+                        (b.coerce(k, item.kty.clone(), kr, Repr::F64), item.kty)
+                    }
+                    (None, None) => return err(b.file, span, "a walk over values has no value"),
+                },
+                Walk::Entries => {
+                    let Some(k) = key else { return err(b.file, span, "a walk over entries has no key") };
+                    let v = val.unwrap_or_else(|| k.clone());
+                    let items = vec![item.kty.clone(), item.vty.clone()];
+                    let Some(&shape) = b.a.tuple_shape.get(&items) else {
+                        return err(b.file, span, "this tuple type has no layout");
+                    };
+                    let kr = b.operand_repr(&k);
+                    let k = b.coerce(k, item.kty, kr, Repr::F64);
+                    let pair = Ty::tuple(items);
+                    (b.into_temp(RValue::tuple(shape, vec![k, v]), pair.clone(), Repr::F64), pair)
+                }
+            };
+            let (rv, t, r) = b.convert(RValue::Use(value), ty, Repr::F64, elem, elem_repr);
+            let value = b.materialise(rv, t, r);
+            b.push_array(&array, value, elem, elem_repr);
+            Ok(())
+        })
+    }
+
     fn drain_iterator(&mut self, out: LocalId, (iterator, source, kind): (Operand, Ty, SyncIterator), elem: &Ty, elem_repr: Repr) -> R<()> {
         let head = self.fresh();
         let body = self.fresh();

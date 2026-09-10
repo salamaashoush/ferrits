@@ -352,6 +352,9 @@ pub struct Builder<'a> {
     property_getters: HashMap<(Ty, Option<bool>), String>,
     described_inspectors: HashMap<(Ty, Option<u32>), String>,
     boxed_iterators: HashMap<Ty, String>,
+    /// The callback a typed cursor over a table builds its element with, one
+    /// per table type and view.
+    view_callbacks: HashMap<(Ty, crate::api::map::Walk), String>,
     collection_queries: HashMap<Ty, String>,
     prototype_setter: Option<String>,
     constructor_thunks: std::collections::BTreeSet<String>,

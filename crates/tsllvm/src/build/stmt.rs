@@ -2,6 +2,7 @@
 //! including what a generator and an async generator hand over.
 
 use super::*;
+use crate::build::lower::collection::Walk;
 
 #[derive(Clone, Copy)]
 pub(in crate::build) enum SyncIterator {
@@ -1277,7 +1278,79 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn close_iterator_on_throw(&mut self, subject: Operand, close: &'static str) -> R<()> {
+    /// `for...of` over a `Map` or a `Set`, or over `keys()`, `values()` or
+    /// `entries()` of one: the walk in place, with the binding as its body.
+    ///
+    /// A pair destructured into two names is bound from the entry's two
+    /// fields directly, so `for (const [k, v] of m)` builds nothing per turn;
+    /// any other pattern, and a name bound to the pair itself, gets the tuple
+    /// node's type promises.
+    fn for_of_walk(
+        &mut self,
+        s: &'a ForOfStatement<'a>,
+        d: &'a VariableDeclarator<'a>,
+        recv: Operand,
+        cty: &Ty,
+        walk: Walk,
+    ) -> R<()> {
+        let span = s.span;
+        self.walk_table(recv, cty, walk, span, |b, item, head, end| {
+            let (key, val) = (item.key, item.val);
+            match walk {
+                Walk::Keys => {
+                    let Some(k) = key else { return err(b.file, span, "a walk over keys has no key") };
+                    let kr = b.operand_repr(&k);
+                    b.bind_pattern(&d.id, k, &item.kty, kr)?;
+                }
+                Walk::Values => {
+                    let v = match (val, key) {
+                        (Some(v), _) | (None, Some(v)) => v,
+                        (None, None) => return err(b.file, span, "a walk over values has no value"),
+                    };
+                    b.bind_pattern(&d.id, v, &item.vty, Repr::F64)?;
+                }
+                Walk::Entries => {
+                    let Some(k) = key else { return err(b.file, span, "a walk over entries has no key") };
+                    let v = val.unwrap_or_else(|| k.clone());
+                    let kr = b.operand_repr(&k);
+                    let direct = match &d.id {
+                        BindingPattern::ArrayPattern(a) => a.rest.is_none() && a.elements.len() <= 2,
+                        _ => false,
+                    };
+                    if direct && let BindingPattern::ArrayPattern(a) = &d.id {
+                        if let Some(Some(kp)) = a.elements.first() {
+                            b.bind_pattern(kp, k, &item.kty, kr)?;
+                        }
+                        if let Some(Some(vp)) = a.elements.get(1) {
+                            b.bind_pattern(vp, v, &item.vty, Repr::F64)?;
+                        }
+                    } else {
+                        let items = vec![item.kty.clone(), item.vty.clone()];
+                        let Some(&shape) = b.a.tuple_shape.get(&items) else {
+                            return err(b.file, span, "this tuple type has no layout");
+                        };
+                        let k = b.coerce(k, item.kty.clone(), kr, Repr::F64);
+                        let pair = Ty::tuple(items);
+                        let tup = b.into_temp(RValue::tuple(shape, vec![k, v]), pair.clone(), Repr::F64);
+                        b.bind_pattern(&d.id, tup, &pair, Repr::F64)?;
+                    }
+                }
+            }
+            b.push_loop(head, end);
+            b.stmt(&s.body)?;
+            b.pop_loop();
+            Ok(())
+        })
+    }
+
+    pub(in crate::build) fn close_iterator_on_throw(&mut self, subject: Operand, close: &'static str) -> R<()> {
+        // A pad nothing in the body can reach is written into a dead block,
+        // and asking for the rethrow's target would still make the body's
+        // fallback pad, which a coroutine then seals with a statement nothing
+        // reaches.
+        if self.dead {
+            return Ok(());
+        }
         let call = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
         let error = self.into_temp(call, Ty::Unknown, Repr::F64);
         let ignore = self.fresh();
@@ -1660,9 +1733,24 @@ impl<'a> Builder<'a> {
         let Some(d) = decl.declarations.first() else {
             return err(self.file, s.span, "for-of without a binding");
         };
+        // A table walked in place, whether the loop names it or one of the
+        // three views over it. `for await` keeps the snapshot: it suspends
+        // inside the walk, and a table another turn mutates meanwhile is a
+        // different program from the one node runs.
+        if !s.r#await
+            && let Some((table, walk)) = crate::api::map::walked(&s.right)
+            && let Some(cty) = self.node_ty_opt(table.node_id())
+            && matches!(cty.inner(), Ty::Map(..) | Ty::Set(_))
+        {
+            let (rv, ty, r) = self.expr(table)?;
+            let recv = self.materialise(rv, ty, r);
+            return self.for_of_walk(s, d, recv, &cty, walk);
+        }
         let (rv, subject_ty, sr) = self.expr(&s.right)?;
         let subject = self.materialise(rv, subject_ty.clone(), sr);
         match subject_ty.inner().clone() {
+            Ty::Set(_) if !s.r#await => return self.for_of_walk(s, d, subject, &subject_ty, Walk::Keys),
+            Ty::Map(..) if !s.r#await => return self.for_of_walk(s, d, subject, &subject_ty, Walk::Entries),
             Ty::Gen(e) => return self.for_of_sync(s, d, subject, *e, SyncIterator::Generator),
             Ty::Iter(e) => return self.for_of_sync(s, d, subject, *e, SyncIterator::Iterator),
             Ty::FormData(value) => {
@@ -2177,7 +2265,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Run everything owed above `depth`, innermost first.
-    fn run_cleanups(&mut self, depth: usize) -> R<()> {
+    pub(in crate::build) fn run_cleanups(&mut self, depth: usize) -> R<()> {
         for i in (depth..self.cleanups.len()).rev() {
             match self.cleanups[i].clone() {
                 Cleanup::Finally { block, unwind_depth } => {

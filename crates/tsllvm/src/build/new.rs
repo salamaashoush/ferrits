@@ -1593,20 +1593,12 @@ impl<'a> Builder<'a> {
         if cname == "Map" || cname == "Set" {
             let node = n.node_id();
             let ty = self.node_ty(node);
-            // The runtime keeps the three kinds of key apart, because hashing
-            // and comparing them are different operations: a number by value,
-            // a string by its bytes, and anything else by identity, which is
-            // what the specification says two objects are equal by.
             let kty = match ty.inner() {
                 Ty::Map(k, _) => (**k).clone(),
                 Ty::Set(t) => (**t).clone(),
                 _ => Ty::Void,
             };
-            let kind: i64 = match &kty {
-                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 1,
-                Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) => 0,
-                _ => 2,
-            };
+            let kind = crate::build::lower::collection::key_kind(&kty);
             // An object key is counted like any other thing the map holds, so
             // it needs its operations; a number or a string needs none.
             let kops = if kind == 2 {

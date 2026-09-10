@@ -1882,6 +1882,27 @@ TsArray *ts_map_values(TsMap *m) {
   return a;
 }
 
+// A walk over the dense entries in place, which is what `for...of` and
+// `forEach` over a table are. The position is the caller's rather than a
+// cursor's, so a `set` that moves the entries between two steps is a reload
+// and not a stale pointer, and an entry appended during the walk is reached
+// the way node reaches it. The count is what keeps a `delete` from
+// compacting the array under the position; `close` runs on every way out of
+// the loop, a throw included.
+void ts_map_walk_open(TsMap *m) { m->iterators++; }
+void ts_map_walk_close(TsMap *m) { m->iterators--; }
+
+int64_t ts_map_walk_next(TsMap *m, int64_t pos) {
+  const MapEntry *e = m->entries;
+  for (int64_t used = m->used; pos < used; pos++)
+    if (e[pos].live && e[pos].enumerable) return pos;
+  return -1;
+}
+
+double *ts_map_walk_kn(TsMap *m, int64_t pos) { return &m->entries[pos].kn; }
+TsString **ts_map_walk_ks(TsMap *m, int64_t pos) { return &m->entries[pos].ks; }
+uint64_t *ts_map_walk_val(TsMap *m, int64_t pos) { return &m->entries[pos].val; }
+
 TsArray *ts_str_chars(TsString *s);
 static TsArray *ts_str_units(TsString *s);
 
@@ -2255,22 +2276,41 @@ int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out) {
 
 [[noreturn]] void ts_not_iterable(void) { tsi_throw_named("TypeError", "value is not iterable"); }
 
+// A cursor over the entries in place, which is what `keys()`, `values()`
+// and `entries()` hand back: an entry added after the cursor was made is
+// reached and one deleted before its turn is skipped, as node's are. The
+// callback builds the element out of the entry's fields, and where it is
+// handed the value it owns the reference the cursor took; a cursor made for
+// the keys alone takes none.
 typedef struct {
   TsMap *map;
   int64_t position;
+  // How many the cursor has handed out, which is the position the driver
+  // counts in: a chain that stops early seeks the driver back by what it
+  // left, and the cursor answers that by rewinding to the entry that many
+  // live ones in.
+  int64_t yielded;
   void *(*box)(double, void *, uint64_t);
+  int32_t values;
 } TsMapCursor;
 
 static int32_t map_cursor_next(void *state, int64_t position, uint64_t *value) {
   TsMapCursor *cursor = state;
-  if (!position) cursor->position = 0;
-  while (cursor->position < cursor->map->used) {
-    MapEntry *entry = &cursor->map->entries[cursor->position++];
+  TsMap *map = cursor->map;
+  if (position != cursor->yielded) {
+    int64_t skip = position, at = 0;
+    while (skip > 0 && at < map->used)
+      if (map->entries[at++].live) skip--;
+    cursor->position = at;
+    cursor->yielded = position;
+  }
+  while (cursor->position < map->used) {
+    MapEntry *entry = &map->entries[cursor->position++];
     if (!entry->live) continue;
-    // The callback owns the value reference carried by the raw bits.
-    if (cursor->map->vops && cursor->map->vops->dup)
-      cursor->map->vops->dup((void *)(uintptr_t)entry->val);
+    if (cursor->values && map->vops && map->vops->dup)
+      map->vops->dup((void *)(uintptr_t)entry->val);
     *value = (uint64_t)(uintptr_t)cursor->box(entry->kn, entry->ks, entry->val);
+    cursor->yielded++;
     return 1;
   }
   return 0;
@@ -2286,13 +2326,26 @@ static const TsIterSource map_cursor_source = {
   sizeof(TsMapCursor), 1, map_cursor_next, map_cursor_drop, NULL
 };
 
-TsIter *ts_map_iter(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements) {
+static TsIter *map_iter(TsMap *map, void *(*box)(double, void *, uint64_t),
+                        const TsElemOps *elements, int32_t values) {
   TsIter *iterator = tsi_iter_source_new(&map_cursor_source, elements);
   TsMapCursor *cursor = tsi_iter_source_state(iterator);
-  *cursor = (TsMapCursor){ map, 0, box };
+  *cursor = (TsMapCursor){ map, 0, 0, box, values };
   map->iterators++;
   ts_map_dup(map);
   return iterator;
+}
+
+TsIter *ts_map_iter(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements) {
+  return map_iter(map, box, elements, 1);
+}
+
+TsIter *ts_map_iter_values(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements) {
+  return map_iter(map, box, elements, 1);
+}
+
+TsIter *ts_map_iter_keys(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements) {
+  return map_iter(map, box, elements, 0);
 }
 
 static void iter_clear_current(TsIter *it) {

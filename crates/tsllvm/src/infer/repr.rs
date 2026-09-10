@@ -89,6 +89,11 @@ impl<'a> Infer<'a> {
     /// as a key, and `ts_map_keys` and `ts_map_values` copy those slots
     /// verbatim. A number in one of them is a double, so the array that comes
     /// back holds doubles whatever the fixpoint decided.
+    /// A `Map` or a `Set`, which `for...of` and `forEach` walk in place.
+    fn is_table(t: Option<&Ty>) -> bool {
+        t.is_some_and(|t| matches!(t.inner(), Ty::Map(..) | Ty::Set(_)))
+    }
+
     fn demote_for_snapshot(&mut self, t: &Ty) {
         let holds_num = match t.inner() {
             // An `AsyncGen` carries its values through a promise, which a
@@ -942,18 +947,40 @@ impl<'a> Infer<'a> {
             }
             Statement::ForOfStatement(s) => {
                 let arr_ty = self.ty_at_opt(s.right.node_id());
-                self.rp_expr(&s.right);
-                // Iterating a Set, a Map or an iterator walks the dense
+                // A table is walked in place, whether the loop names it or
+                // `keys()`, `values()` or `entries()` of it, so no snapshot is
+                // built and nothing is demoted for one; what the loop binds is
+                // the double the table holds, which `bound_f64` says. The
+                // predicate is the builder's, so the two cannot disagree
+                // about which loops those are.
+                let table = (!s.r#await)
+                    .then(|| crate::api::map::walked(&s.right))
+                    .flatten()
+                    .map(|(t, _)| t)
+                    .filter(|t| Self::is_table(self.ty_at_opt(t.node_id()).as_ref()));
+                let walked = table.is_some() || (!s.r#await && Self::is_table(arr_ty.as_ref()));
+                match table {
+                    Some(t) => self.rp_expr(t),
+                    None => self.rp_expr(&s.right),
+                };
+                // Iterating an iterator or an async generator walks the dense
                 // snapshot the runtime builds, and the runtime writes numbers
                 // as doubles.
-                if let Some(t) = arr_ty.clone() {
+                if let Some(t) = arr_ty.clone()
+                    && !walked
+                {
                     self.demote_for_snapshot(&t);
                 }
-                let bound_f64 = match &arr_ty {
+                let bound_f64 = walked || match &arr_ty {
                     Some(Ty::Array(e))
                     | Some(Ty::Gen(e))
                     | Some(Ty::AsyncGen(e))
                     | Some(Ty::ReadableStream(e)) => e.is_num() && self.elem_r(e) == Repr::F64,
+                    // An iterator's element is read as a double whatever the
+                    // fixpoint settled on, a cursor's current word being the
+                    // runtime's; the binding has to be one too, or `1.5` out
+                    // of `m.values()` bound an integer and read `1`.
+                    Some(Ty::Iter(e)) => e.is_num(),
                     // A float width reads back as a double, so the variable it
                     // binds is one whatever the whole program settled on for a
                     // `number` element elsewhere. Without this the loop
@@ -1959,10 +1986,14 @@ impl<'a> Infer<'a> {
                     _ => Repr::F64,
                 };
             }
+            // `forEach` over a table walks it in place and hands the callback
+            // the doubles the table holds; the three views over one are
+            // snapshots wherever a loop does not walk them directly, which
+            // the `ForOfStatement` arm decides before it reaches here.
             if matches!(
                 obj_ty.as_ref().map(|t| t.inner()),
                 Some(Ty::Map(..)) | Some(Ty::Set(_)) | Some(Ty::Iter(_))
-            ) && matches!(prop.as_str(), "entries" | "keys" | "values" | "forEach")
+            ) && matches!(prop.as_str(), "entries" | "keys" | "values")
                 && let Some(t) = obj_ty.clone() {
                     self.demote_for_snapshot(&t);
                 }

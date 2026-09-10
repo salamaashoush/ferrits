@@ -38,6 +38,15 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_own_names", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_keys", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_values", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The walk in place a `for...of` over a table is: the next live position
+    // and the three fields of the entry there, each an interior pointer that
+    // borrows the table exactly as a lookup's slot does.
+    rt("ts_map_walk_open", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_map_walk_close", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_map_walk_next", "i64", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_walk_kn", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_walk_ks", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_walk_val", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
     // The seven set operations the 2025 standard adds. Each answers a fresh
     // set and changes neither argument, so each is a counted value the caller
     // owns and none of them can throw.

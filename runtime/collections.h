@@ -64,6 +64,15 @@ uint64_t ts_map_slot_read_number(TsMap *m, const uint64_t *slot);
 int32_t ts_map_slot_holds_string(TsMap *m, const uint64_t *slot);
 TsString *ts_map_slot_read_string(TsMap *m, const uint64_t *slot);
 int32_t ts_map_values_boxable(TsMap *m);
+// A walk over the entries in place: the next live position at or after
+// `pos`, or -1, and the three fields of the entry there. `open` and `close`
+// bracket the loop so a delete inside it leaves the positions alone.
+void ts_map_walk_open(TsMap *m);
+void ts_map_walk_close(TsMap *m);
+int64_t ts_map_walk_next(TsMap *m, int64_t pos);
+double *ts_map_walk_kn(TsMap *m, int64_t pos);
+TsString **ts_map_walk_ks(TsMap *m, int64_t pos);
+uint64_t *ts_map_walk_val(TsMap *m, int64_t pos);
 uint64_t ts_map_slot_unknown(TsMap *m, const uint64_t *slot);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
 // Borrow a value, retaining it before releasing the previous entry.
@@ -125,6 +134,14 @@ TsIter *tsi_iter_source_new(const TsIterSource *source, const TsElemOps *element
 void *tsi_iter_source_state(TsIter *iterator);
 
 TsIter *ts_iter_new(TsArray *a);
+// A cursor over a table's entries in place, with the element built by the
+// callback out of the entry's fields. `ts_map_iter` and `ts_map_iter_values`
+// hand the callback a reference to the value it owns; `ts_map_iter_keys`
+// takes none, its callback reading the key alone. The first builds an
+// `unknown`, the other two the typed element.
+TsIter *ts_map_iter(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements);
+TsIter *ts_map_iter_values(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements);
+TsIter *ts_map_iter_keys(TsMap *map, void *(*box)(double, void *, uint64_t), const TsElemOps *elements);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);
 

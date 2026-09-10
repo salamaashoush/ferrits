@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::Cx;
+pub(in crate::build) use crate::api::map::Walk;
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn collection_query(&mut self, collection: &Ty) -> R<String> {
@@ -85,100 +86,168 @@ impl<'a> Builder<'a> {
         Ok(name)
     }
 
-    /// `forEach`, over the snapshots `entries` and `for...of` already walk.
+    /// `forEach`, as the walk in place `for...of` is, with the callback as
+    /// the body.
     ///
     /// A set's callback is handed its element twice, a map's the value and
     /// then the key, which is the order the standard gives every collection
     /// and the opposite of the one a destructured `for...of` reads in.
-    ///
-    /// The snapshot is what makes this the same walk `for (const x of m)` is,
-    /// and it carries the same difference from node: an entry added by the
-    /// callback is not visited, where node visits it. `ROADMAP.md` names that
-    /// once for both rather than this having a second answer.
     fn collection_for_each(
         &mut self,
         recv: Operand,
         cb: Operand,
-        kty: &Ty,
-        vty: &Ty,
+        cty: &Ty,
         is_set: bool,
         span: Span,
     ) -> R<()> {
-        self.runtime_array(kty, "walking a collection", span)?;
-        let kt = Ty::Array(Box::new(kty.clone()));
-        let krv = self.rt_call("ts_map_keys", vec![recv.clone()], kt.clone(), Repr::F64);
-        let keys = self.materialise(krv, kt, Repr::F64);
-        let Some(kbase) = keys.local() else {
-            return err(self.file, span, "this collection is not supported yet in the MIR builder");
-        };
-        // A set holds no value beside its key, so there is nothing to snapshot
-        // and the callback is handed the key twice.
-        let vals = if is_set {
-            None
-        } else {
-            self.runtime_array(vty, "walking a collection", span)?;
-            let vt = Ty::Array(Box::new(vty.clone()));
-            let vrv = self.rt_call("ts_map_values", vec![recv], vt.clone(), Repr::F64);
-            let v = self.materialise(vrv, vt, Repr::F64);
-            match v.local() {
-                Some(b) => Some(b),
-                None => {
-                    return err(
-                        self.file,
-                        span,
-                        "this collection is not supported yet in the MIR builder",
-                    );
-                }
-            }
-        };
+        let walk = if is_set { Walk::Keys } else { Walk::Entries };
+        self.walk_table(recv, cty, walk, span, |b, item, _, _| {
+            let (Some(k), v) = (item.key, item.val) else {
+                return err(b.file, span, "a walk over a collection hands back its key");
+            };
+            let v = v.unwrap_or_else(|| k.clone());
+            let call = b.closure_call(Callee::Closure(cb), vec![v, k], 2, Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(call));
+            Ok(())
+        })
+    }
 
-        let len = self.into_temp(RValue::Len(keys), Ty::Num, Repr::Int);
-        let idx = self.body.new_temp(Ty::Num, Repr::Int);
-        self.emit(StmtKind::Assign(
-            Place::Local(idx),
-            RValue::Use(Operand::Const(Const::Int(0))),
-        ));
+    /// The loop a walk over a table in place is, with its body written by the
+    /// caller: `for...of` binds the item and `forEach` calls the callback.
+    ///
+    /// The position is the loop's rather than a cursor's, so a `set` in the
+    /// body that moves the entries is a reload on the next turn and an entry
+    /// it appended is reached, which is what node does. `open` and `close`
+    /// bracket the loop so a `delete` inside it leaves the positions alone;
+    /// the close is a cleanup, so a `return` runs it, and the pad after the
+    /// body runs it for a throw. What the body reads is the entry's own
+    /// fields through interior pointers borrowing the table, exactly as a
+    /// lookup's slot does, so a body that touches nothing keeps nothing.
+    ///
+    /// The body starts in the turn's block, is handed the loop's head and
+    /// end for `continue` and `break`, and may leave its block open or
+    /// terminated.
+    pub(in crate::build) fn walk_table(
+        &mut self,
+        recv: Operand,
+        cty: &Ty,
+        walk: Walk,
+        span: Span,
+        body: impl FnOnce(&mut Self, WalkItem, BlockId, BlockId) -> R<()>,
+    ) -> R<()> {
+        let (kty, vty, is_set) = match cty.inner() {
+            Ty::Map(k, v) => ((**k).clone(), (**v).clone(), false),
+            Ty::Set(e) => ((**e).clone(), (**e).clone(), true),
+            Ty::Dict(v) => (Ty::Str, (**v).clone(), false),
+            other => return err(self.file, span, format!("`{other}` is not a table to walk")),
+        };
+        self.walk_entries(recv, kty, vty, is_set, walk, span, body)
+    }
+
+    /// The walk itself, over a table whose key and value types the caller
+    /// names: a record is a table of strings under another type.
+    fn walk_entries(
+        &mut self,
+        recv: Operand,
+        kty: Ty,
+        vty: Ty,
+        is_set: bool,
+        walk: Walk,
+        span: Span,
+        body: impl FnOnce(&mut Self, WalkItem, BlockId, BlockId) -> R<()>,
+    ) -> R<()> {
+        if recv.local().is_none() {
+            return err(self.file, span, "walking a table needs it in a local");
+        }
+        let want_key = walk != Walk::Values || is_set;
+        let want_val = !is_set && walk != Walk::Keys;
+
+        let open = self.rt_call("ts_map_walk_open", vec![recv.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(open));
+        let pos = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(pos), RValue::Use(Operand::Const(Const::Int(0)))));
         let head = self.fresh();
-        let body_b = self.fresh();
-        let exit = self.fresh();
+        let turn = self.fresh();
+        let end = self.fresh();
         self.terminate(Term::Goto(head));
 
         self.start(head);
+        let next = self.rt_call(
+            "ts_map_walk_next",
+            vec![recv.clone(), Operand::Copy(Place::Local(pos))],
+            Ty::Num,
+            Repr::Int,
+        );
+        let at = self.into_temp(next, Ty::Num, Repr::Int);
         let more = self.into_temp(
-            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            RValue::Binary(BinOp::Ge, at.clone(), Operand::Const(Const::Int(0))),
             Ty::Bool,
             Repr::Int,
         );
-        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+        self.terminate(Term::If { cond: more, then: turn, else_: end });
 
-        self.start(body_b);
-        let at = || Box::new(Operand::Copy(Place::Local(idx)));
-        let k = self.into_temp(
-            RValue::Load(Place::Index { base: kbase, index: at() }),
-            kty.clone(),
-            Repr::F64,
-        );
-        let v = match vals {
-            Some(vbase) => self.into_temp(
-                RValue::Load(Place::Index { base: vbase, index: at() }),
-                vty.clone(),
-                Repr::F64,
-            ),
-            None => k.clone(),
-        };
-        let call = self.closure_call(Callee::Closure(cb), vec![v, k], 2, Ty::Void, Repr::Int);
-        self.emit(StmtKind::Eval(call));
+        self.start(turn);
         self.emit(StmtKind::Assign(
-            Place::Local(idx),
-            RValue::Binary(
-                BinOp::Add,
-                Operand::Copy(Place::Local(idx)),
-                Operand::Const(Const::Int(1)),
-            ),
+            Place::Local(pos),
+            RValue::Binary(BinOp::Add, at.clone(), Operand::Const(Const::Int(1))),
         ));
+        let close_pad = self.fresh();
+        self.body.blocks[close_pad as usize].catches = true;
+        self.unwind.push(close_pad);
+        let depth = self.cleanups.len();
+        self.cleanups.push(Cleanup::Iterator { value: recv.clone(), close: "ts_map_walk_close" });
+        let key = want_key.then(|| self.walk_key(&recv, at.clone(), &kty));
+        let val = want_val.then(|| self.walk_val(&recv, at, &vty));
+        body(self, WalkItem { key, val, kty, vty }, head, end)?;
         self.terminate(Term::Goto(head));
-        self.start(exit);
+        self.unwind.pop();
+        self.start(close_pad);
+        self.close_iterator_on_throw(recv, "ts_map_walk_close")?;
+
+        self.start(end);
+        self.run_cleanups(depth)?;
+        self.cleanups.truncate(depth);
         Ok(())
+    }
+
+    /// The key of the entry at `at`, read through the field that holds it: a
+    /// number key is the double in `kn`, and every other kind is the word in
+    /// `ks`, which is the key as the program holds it.
+    fn walk_key(&mut self, recv: &Operand, at: Operand, kty: &Ty) -> Operand {
+        if key_kind(kty) == 0 {
+            let slot = self.slot_temp(Ty::Num, Repr::F64, recv);
+            let call = self.rt_call("ts_map_walk_kn", vec![recv.clone(), at], Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(slot), call));
+            let k = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::F64);
+            if kty.is_bool() {
+                return self.into_temp(
+                    RValue::Binary(BinOp::Ne, k, Operand::Const(Const::F64(0f64.to_bits()))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+            }
+            return k;
+        }
+        let slot = self.slot_temp(kty.clone(), Repr::F64, recv);
+        let call = self.rt_call("ts_map_walk_ks", vec![recv.clone(), at], Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        self.into_temp(RValue::Load(Place::Cell(slot)), kty.clone(), Repr::F64)
+    }
+
+    /// The value of the entry at `at`, read the way a lookup's hit reads its
+    /// slot: a counted value as itself, anything else as the bits the store
+    /// wrote.
+    fn walk_val(&mut self, recv: &Operand, at: Operand, vty: &Ty) -> Operand {
+        let held = crate::rc::runtime_counts(vty);
+        let (slot_ty, slot_repr) = if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
+        let slot = self.slot_temp(slot_ty, slot_repr, recv);
+        let call = self.rt_call("ts_map_walk_val", vec![recv.clone(), at], Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        if held {
+            return self.into_temp(RValue::Load(Place::Cell(slot)), vty.clone(), Repr::F64);
+        }
+        let bits = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::Int);
+        self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64)
     }
 
     /// The entries `new Map(...)` and `new Set(...)` were written with.
@@ -365,11 +434,42 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// `map.entries()` and `for...of` over a Map both want an array of `[K, V]`
-    /// pairs. The runtime builds the two snapshots but knows nothing of tuple
-    /// layouts, so the pairs are zipped here.
+    /// `map.entries()`, `Object.entries(record)` and `[...map]` all want an
+    /// array of `[K, V]` pairs. The runtime knows nothing of tuple layouts, so
+    /// the pairs are built here, by one walk over the entries in place: no
+    /// snapshot of either half, and a number value read as the double the
+    /// table holds rather than through an array whose element width the
+    /// program decided.
     pub(in crate::build) fn map_entries(&mut self, map: Operand, k: &Ty, v: &Ty, span: Span) -> R<RValue> {
-        self.zip_entries(map, "ts_map_keys", "ts_map_values", k, v, span)
+        let items = vec![k.clone(), v.clone()];
+        let Some(&shape) = self.a.tuple_shape.get(&items) else {
+            return err(self.file, span, "this tuple type has no layout");
+        };
+        let pair = Ty::tuple(items);
+        let arr_ty = Ty::Array(Box::new(pair.clone()));
+        let out = self.temp(arr_ty.clone(), Repr::F64);
+        let seed = self.rt_call(
+            "ts_array_new",
+            vec![Operand::Const(Const::Int(8)), Operand::Const(Const::Int(0)), elem_ops_operand(&pair)],
+            arr_ty,
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), seed));
+        let out_o = Operand::Copy(Place::Local(out));
+        self.walk_entries(map, k.clone(), v.clone(), false, Walk::Entries, span, |b, item, _, _| {
+            let (Some(kv), Some(vv)) = (item.key, item.val) else {
+                return err(b.file, span, "a walk over entries hands back both halves");
+            };
+            let kr = b.operand_repr(&kv);
+            let kv = b.coerce(kv, item.kty, kr, Repr::F64);
+            let tup = b.into_temp(RValue::tuple(shape, vec![kv, vv]), pair.clone(), Repr::F64);
+            let slot = b.slot_temp(pair.clone(), Repr::F64, &out_o);
+            let call = b.rt_call("ts_array_push_slot", vec![out_o.clone()], pair.clone(), Repr::F64);
+            b.emit(StmtKind::Assign(Place::Local(slot), call));
+            b.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(tup)));
+            Ok(())
+        })?;
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
     }
 
     /// The same, over whichever pair of helpers answers the two halves. A
@@ -955,7 +1055,7 @@ impl<'a> Builder<'a> {
                 )));
                 let (frv, ft, fr) = self.expr_as(e, &want, Repr::F64)?;
                 let cb = self.materialise(frv, ft, fr);
-                self.collection_for_each(recv, cb, &kty, &vty, is_set, span)?;
+                self.collection_for_each(recv, cb, base, is_set, span)?;
                 Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
             }
             "clear" => {
@@ -963,34 +1063,16 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(rv));
                 Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
             }
-            "entries" => {
-                let (kt, vt) = match base.inner() {
-                    Ty::Map(k, v) => ((**k).clone(), (**v).clone()),
-                    Ty::Set(t) => ((**t).clone(), (**t).clone()),
-                    _ => return err(self.file, span, "`entries` needs a collection"),
+            // The three views are cursors over the entries in place, so an
+            // entry added after the cursor was made is reached, as node's is.
+            "entries" | "keys" | "values" => {
+                let walk = match prop {
+                    "entries" => Walk::Entries,
+                    "keys" => Walk::Keys,
+                    _ => Walk::Values,
                 };
-                let pair = Ty::tuple(vec![kt.clone(), vt.clone()]);
-                let arr_ty = Ty::Array(Box::new(pair));
-                let rv = self.map_entries(recv, &kt, &vt, span)?;
-                let arr = self.materialise(rv, arr_ty, Repr::F64);
-                let rv = self.rt_call("ts_iter_new", vec![arr], ty.clone(), repr);
-                Ok((rv, ty, repr))
-            }
-            "keys" | "values" => {
-                let helper: &'static str = if prop == "keys" || is_set {
-                    "ts_map_keys"
-                } else {
-                    "ts_map_values"
-                };
-                self.runtime_array(&kty, prop, span)?;
-                let arr = self.into_temp(
-                    self.rt_call_args(helper, vec![recv]),
-                    Ty::Array(Box::new(kty)),
-                    Repr::F64,
-                );
-                self.used_rt.insert(helper);
-                let rv = self.rt_call("ts_iter_new", vec![arr], ty.clone(), repr);
-                Ok((rv, ty, repr))
+                let (rv, out) = self.map_view_iterator(recv, base, walk, span)?;
+                Ok((rv, out, Repr::F64))
             }
             other => err(self.file,
                 span,
@@ -1430,6 +1512,29 @@ impl<'a> Builder<'a> {
             }
             MapKey::Any { kn, ks } => (kn, ks),
         }
+    }
+}
+
+/// One turn of a walk over a table: the key and the value of the entry at
+/// the position, each read through an interior pointer borrowing the table,
+/// and the types they are read as. A number is a double either side, which
+/// is how the table holds it.
+pub(in crate::build) struct WalkItem {
+    pub key: Option<Operand>,
+    pub val: Option<Operand>,
+    pub kty: Ty,
+    pub vty: Ty,
+}
+
+/// The kind of key a table is made with. The runtime keeps the three apart
+/// because hashing and comparing them are different operations: a number by
+/// value, a string by its bytes, and anything else by identity, which is what
+/// the specification says two objects are equal by.
+pub(in crate::build) fn key_kind(kty: &Ty) -> i64 {
+    match kty {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 1,
+        Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) => 0,
+        _ => 2,
     }
 }
 

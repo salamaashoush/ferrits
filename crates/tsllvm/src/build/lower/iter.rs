@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::Cx;
+use crate::api::map::Walk;
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn boxed_iterator(&mut self, value: Operand) -> R<Operand> {
@@ -215,6 +216,110 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Return(Some(result)));
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    /// The cursor `keys()`, `values()` or `entries()` answers over a table,
+    /// walking the entries in place, with the element built by a callback
+    /// written once per table type and view.
+    ///
+    /// The callback is `ts.iter.view.<n>(kn, ks, bits)`, handed the entry's
+    /// three fields, and answers the element as the word the cursor keeps:
+    /// a counted element as its pointer, owned, and a number or a boolean as
+    /// its bits, because the runtime reads the answer as one word whatever
+    /// the type. A value is handed over owned by the cursor that took it,
+    /// which `values()` and `entries()` ask for and `keys()` does not.
+    pub(in crate::build) fn map_view_iterator(&mut self, recv: Operand, cty: &Ty, walk: Walk, span: Span) -> R<(RValue, Ty)> {
+        let (kty, vty, is_set) = match cty.inner() {
+            Ty::Map(k, v) => ((**k).clone(), (**v).clone(), false),
+            Ty::Set(e) => ((**e).clone(), (**e).clone(), true),
+            other => return err(self.file, span, format!("`{other}` has no cursor to hand back")),
+        };
+        let elem = match walk {
+            Walk::Keys => kty.clone(),
+            Walk::Values => vty.clone(),
+            Walk::Entries => Ty::tuple(vec![kty.clone(), vty.clone()]),
+        };
+        let keys_only = is_set || walk == Walk::Keys;
+        let callback = self.map_view_callback(cty, walk, &kty, &vty, is_set, &elem, span)?;
+        let helper = if keys_only { "ts_map_iter_keys" } else { "ts_map_iter_values" };
+        let out = Ty::Iter(Box::new(elem.clone()));
+        let rv = self.rt_call(
+            helper,
+            vec![recv, Operand::Const(Const::FnRef(callback)), Operand::Const(Const::ValueOps(elem))],
+            out.clone(),
+            Repr::F64,
+        );
+        Ok((rv, out))
+    }
+
+    fn map_view_callback(
+        &mut self, cty: &Ty, walk: Walk, kty: &Ty, vty: &Ty, is_set: bool, elem: &Ty, span: Span,
+    ) -> R<String> {
+        if let Some(name) = self.view_callbacks.get(&(cty.clone(), walk)) {
+            return Ok(name.clone());
+        }
+        let name = format!("ts.iter.view.{}", self.view_callbacks.len());
+        self.view_callbacks.insert((cty.clone(), walk), name.clone());
+        // A number or a boolean goes back as its bits in an integer register;
+        // anything else is a pointer.
+        let as_bits = matches!(elem.ll_repr(Repr::F64), "double" | "i1");
+        let ret = if as_bits { (Ty::Num, Repr::Int) } else { (elem.clone(), Repr::F64) };
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), ret);
+        let number = self.body.new_local(Ty::Num, Repr::F64, None);
+        let optional_number = matches!(kty, Ty::Opt(inner, _) if inner.is_num());
+        let pointer_ty = if kty.is_num() || kty.is_bool() || optional_number { Ty::Undef } else { kty.clone() };
+        let pointer = self.body.new_local(pointer_ty, Repr::F64, None);
+        let bits = self.body.new_local(Ty::Num, Repr::Int, None);
+        self.body.params.extend([number, pointer, bits]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let key = |b: &mut Self| -> Operand {
+                if kty.is_bool() {
+                    b.truthy(Operand::Copy(Place::Local(number)), &Ty::Num)
+                } else if optional_number {
+                    let raw = b.into_temp(RValue::ToBits(Operand::Copy(Place::Local(pointer))), Ty::Num, Repr::Int);
+                    b.into_temp(RValue::FromBits(raw, kty.clone()), kty.clone(), Repr::F64)
+                } else {
+                    Operand::Copy(Place::Local(if kty.is_num() { number } else { pointer }))
+                }
+            };
+            let value = |b: &mut Self| -> Operand {
+                if is_set {
+                    return key(b);
+                }
+                b.into_temp(RValue::FromBits(Operand::Copy(Place::Local(bits)), vty.clone()), vty.clone(), Repr::F64)
+            };
+            let element = match walk {
+                Walk::Keys => key(self),
+                Walk::Values => value(self),
+                Walk::Entries => {
+                    let items = vec![kty.clone(), vty.clone()];
+                    let Some(&shape) = self.a.tuple_shape.get(&items) else {
+                        return err(self.file, span, "this tuple type has no layout");
+                    };
+                    let k = key(self);
+                    let kr = self.operand_repr(&k);
+                    let k = self.coerce(k, kty.clone(), kr, Repr::F64);
+                    let v = value(self);
+                    let pair = Ty::tuple(items);
+                    self.into_temp(RValue::tuple(shape, vec![k, v]), pair, Repr::F64)
+                }
+            };
+            let out = if as_bits {
+                self.into_temp(RValue::ToBits(element), Ty::Num, Repr::Int)
+            } else {
+                element
+            };
+            self.terminate(Term::Return(Some(out)));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
         self.extra.push(body);
         Ok(name)
     }
