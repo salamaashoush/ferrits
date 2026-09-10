@@ -3752,6 +3752,12 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_share_str");
                 "@ts_share_str".into()
             }
+            // A word where it fits one, with no count to mark; the heap form
+            // is a leaf with a count at its first field.
+            Ty::BigInt => {
+                self.rt_used("ts_share_bigint");
+                "@ts_share_bigint".into()
+            }
             // A width holds no reference, so the array's own count is the
             // whole of what there is to hand over.
             Ty::TypedArray(_) => {
@@ -5882,6 +5888,18 @@ impl<'a> Emitter<'a> {
                         z
                     }
                     crate::ty::SumSlot::Ptr => {
+                        // A `bigint` that fits a word is that word, whose low
+                        // bit is where the tag goes, so the slot takes the
+                        // heap form: `bigint.h` says which side reads through
+                        // the pointer.
+                        let v = if value.local().is_some_and(|l| matches!(b.ty_of(l).inner(), Ty::BigInt)) {
+                            self.rt_used("ts_bigint_heap");
+                            let h = self.t();
+                            self.line(format!("{h} = call ptr @ts_bigint_heap(ptr {v})"));
+                            h
+                        } else {
+                            v
+                        };
                         let z = self.t();
                         self.line(format!("{z} = ptrtoint ptr {v} to i64"));
                         z

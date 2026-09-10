@@ -634,6 +634,12 @@ impl<'a> Builder<'a> {
                     // `includes` scans by `SameValueZero` and the other two by
                     // `===`, which differ over `NaN` alone.
                     self.sum_eq_call(item, elem, needle, elem, !want_index)
+                } else if *elem == Ty::BigInt {
+                    // By value, as `===` on two of them is: two `bigint`s of
+                    // one value are two words or two allocations.
+                    let c = self.rt_call("ts_bigint_cmp", vec![item, needle], Ty::Num, Repr::Int);
+                    let c = self.into_temp(c, Ty::Num, Repr::Int);
+                    RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(0)))
                 } else {
                     RValue::Binary(BinOp::Eq, item, needle)
                 };

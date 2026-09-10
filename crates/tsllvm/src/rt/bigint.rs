@@ -4,6 +4,10 @@ use super::{Flag, Rt, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_bigint_dup", "void", &["ptr"], Flag::NOUNWIND),
+    // The heap form of a value that may be the inline word, for a sum that
+    // tags the low bits of its member's pointer.
+    rt("ts_bigint_heap", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_share_bigint", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_bigint_drop", "void", &["ptr"], Flag::NOUNWIND),
     // The digits as the source wrote them, which is a `SyntaxError` when they
     // are not digits of the radix they claim.

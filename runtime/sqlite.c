@@ -426,7 +426,9 @@ static void *cell_of(sqlite3_value *v, int bigints) {
   switch (sqlite3_value_type(v)) {
     case SQLITE_INTEGER: {
       sqlite3_int64 n = sqlite3_value_int64(v);
-      if (bigints) return tagged(ts_bigint_from_i64(n), CELL_BIGINT);
+      // The heap form, because the cell's tag lives where a word keeps
+      // its own.
+      if (bigints) return tagged(ts_bigint_heap(ts_bigint_from_i64(n)), CELL_BIGINT);
       if (n > 9007199254740992LL || n < -9007199254740992LL) {
         char msg[128];
         char digits[24];

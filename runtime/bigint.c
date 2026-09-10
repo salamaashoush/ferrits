@@ -43,13 +43,108 @@ static void trim(TsBigInt *b) {
   if (b->nlimbs == 0) b->sign = 0;
 }
 
+// ------------------------------------------------------------ inline
+//
+// A value that fits sixty-two bits is not on the heap at all. It is the word
+// `(v << 1) | 1`, which no pointer to a heap value is, every allocation being
+// eight-byte aligned; `ts_bigint_dup` and `ts_bigint_drop` see the low bit
+// and do nothing, and every operation begins by asking. Two such values are
+// added, multiplied and compared in the machine's own 128-bit arithmetic, and
+// only an answer past sixty-two bits takes the limbs. That is what JSC's
+// `Int128` and temporal_rs's `i128` are for their engines, done once here for
+// every `bigint` a program holds: an epoch in nanoseconds is sixty-one bits,
+// and `benchmarks/micro/temporal.ts` was a fifth allocation, carry walks and
+// frees for values that fit a register.
+//
+// The one word is also the one representation a small value has, because
+// `from_mag` packs every computed answer that fits: a `Map` keyed by one
+// compares the words, and `5n + 5n` has to be the word `10n` is.
+//
+// Sixty-two rather than sixty-three so that a sum, a difference or a shift
+// by one of two inline values fits an `int64_t` before it is tested, and so
+// that the low-bit tag leaves the value its sign.
+#define TS_BIG_INLINE_MAX (((int64_t)1 << 62) - 1)
+#define TS_BIG_INLINE_MIN (-((int64_t)1 << 62))
+
+static inline int is_inline(const TsBigInt *b) { return ((uintptr_t)b & 1u) != 0; }
+
+static inline int64_t inline_value(const TsBigInt *b) {
+  return (int64_t)(uintptr_t)b >> 1;
+}
+
+static inline TsBigInt *make_inline(int64_t v) {
+  return (TsBigInt *)(uintptr_t)(((uint64_t)v << 1) | 1u);
+}
+
+static inline int fits_inline(__int128 v) {
+  return v >= TS_BIG_INLINE_MIN && v <= TS_BIG_INLINE_MAX;
+}
+
+// A heap value in the form the arithmetic below reads, whichever form it
+// arrived in: an inline word is spelled into `tmp`, whose limbs are its own,
+// and a heap value is itself. `tmp` lives in the caller's frame, so nothing
+// that reads it may keep it.
+static const TsBigInt *unpack_const(const TsBigInt *b, TsBigInt *tmp) {
+  if (!is_inline(b)) return b;
+  int64_t v = inline_value(b);
+  uint64_t u = v < 0 ? 0u - (uint64_t)v : (uint64_t)v;
+  tmp->rc = 1;
+  tmp->kind = TS_OBJ_BIGINT;
+  tmp->sign = v == 0 ? 0 : (v < 0 ? -1 : 1);
+  tmp->small[0] = (uint32_t)u;
+  tmp->small[1] = (uint32_t)(u >> 32);
+  tmp->nlimbs = u >> 32 ? 2 : (u ? 1 : 0);
+  tmp->alloc = 2;
+  tmp->limbs = tmp->small;
+  return tmp;
+}
+
+static TsBigInt *unpack(TsBigInt *b, TsBigInt *tmp) {
+  if (!is_inline(b)) return b;
+  unpack_const(b, tmp);
+  return tmp;
+}
+
+static TsBigInt *from_u128_mag(unsigned __int128 v);
+
+// A 128-bit answer as a value: the word where it fits, the limbs where not.
+static TsBigInt *from_i128(__int128 v) {
+  if (fits_inline(v)) return make_inline((int64_t)v);
+  int32_t sign = v < 0 ? -1 : 1;
+  unsigned __int128 mag = v < 0 ? (unsigned __int128)0 - (unsigned __int128)v : (unsigned __int128)v;
+  TsBigInt *r = from_u128_mag(mag);
+  r->sign = sign;
+  return r;
+}
+
+// A value on the heap whatever form it arrived in, owned by the caller: a
+// sum holds its members by pointer with the tag in the low bits, which is
+// where the word keeps its own, so a `bigint` entering one is spelled out
+// first. A heap value is the reference handed in.
+TsBigInt *ts_bigint_heap(TsBigInt *b) {
+  if (!is_inline(b)) return b;
+  TsBigInt tmp;
+  unpack(b, &tmp);
+  TsBigInt *r = make(tmp.nlimbs);
+  if (tmp.nlimbs) memcpy(r->limbs, tmp.limbs, (size_t)tmp.nlimbs * sizeof(uint32_t));
+  r->sign = tmp.sign;
+  return r;
+}
+
+// Marked shared for another thread, which a word needs no mark for: there is
+// no count to make negative, and the word is its own copy.
+void ts_share_bigint(TsBigInt *b) {
+  if (!b || is_inline(b)) return;
+  tsi_rc_share(&b->rc);
+}
+
 // Counted through the shared pair rather than by a plain increment, which a
 // string already is and for the same reason: a bigint is immutable, so a
 // `postMessage` shares one rather than copying it, and a shared count is
 // negative. A plain `b->rc++` on one of those counts the wrong way, and the
 // `rc < 0` guard below it called the second thread's reference a bug.
 void ts_bigint_dup(TsBigInt *b) {
-  if (!b) return;
+  if (!b || is_inline(b)) return;
   int32_t n = tsi_rc_read(&b->rc);
   if (n == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
@@ -60,7 +155,7 @@ void ts_bigint_dup(TsBigInt *b) {
 }
 
 void ts_bigint_drop(TsBigInt *b) {
-  if (!b) return;
+  if (!b || is_inline(b)) return;
   int32_t n = tsi_rc_read(&b->rc);
   if (n == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
@@ -360,12 +455,22 @@ static TsBigInt *shl_bits(TsBigInt *a, int64_t bits);
 
 // --------------------------------------------------------------- building
 
+// A computed magnitude as the value it is, which is the word where it fits.
+// Every answer leaves through here, so the heap never holds a value the word
+// could, and the block a small answer was computed into goes straight back.
 static TsBigInt *from_mag(TsBigInt *m, int32_t sign) {
   m->sign = m->nlimbs == 0 ? 0 : sign;
+  uint64_t u;
+  if (mag_u64(m->limbs, m->nlimbs, &u) && u <= (uint64_t)TS_BIG_INLINE_MAX + (sign < 0)) {
+    int64_t v = sign < 0 ? -(int64_t)(u - 1) - 1 : (int64_t)u;
+    ts_bigint_drop(m);
+    return make_inline(m->sign == 0 ? 0 : v);
+  }
   return m;
 }
 
 TsBigInt *ts_bigint_from_i64(int64_t v) {
+  if (v >= TS_BIG_INLINE_MIN && v <= TS_BIG_INLINE_MAX) return make_inline(v);
   uint64_t u = v < 0 ? 0u - (uint64_t)v : (uint64_t)v;
   TsBigInt *b = make(2);
   b->limbs[0] = (uint32_t)u;
@@ -406,6 +511,8 @@ TsBigInt *tsi_bigint_from_words(int32_t negative, int64_t nwords,
 // way.
 void tsi_bigint_words(const TsBigInt *b, int32_t *negative, int64_t *nwords,
                       uint64_t *out) {
+  TsBigInt tmp;
+  b = unpack_const(b, &tmp);
   int64_t n = (b->nlimbs + 1) / 2;
   if (negative) *negative = b->sign < 0;
   if (out) {
@@ -418,15 +525,19 @@ void tsi_bigint_words(const TsBigInt *b, int32_t *negative, int64_t *nwords,
   if (nwords) *nwords = n;
 }
 
-// A single limb, which the exponent and the shift count both want.
+// A single limb on the heap, which the arithmetic below reads the limbs of;
+// it never leaves as an answer, so it is not packed.
 static TsBigInt *from_u32(uint32_t v) {
   TsBigInt *b = make(1);
   b->limbs[0] = v;
   trim(b);
-  return from_mag(b, 1);
+  b->sign = b->nlimbs == 0 ? 0 : 1;
+  return b;
 }
 
 static TsBigInt *copy_of(TsBigInt *a) {
+  TsBigInt tmp;
+  a = unpack(a, &tmp);
   TsBigInt *r = make(a->nlimbs);
   if (a->nlimbs) memcpy(r->limbs, a->limbs, (size_t)a->nlimbs * sizeof(uint32_t));
   r->sign = a->sign;
@@ -483,6 +594,22 @@ TsBigInt *ts_bigint_from_str(TsString *s) {
     else if (c == 'b' || c == 'B') { radix = 2; i += 2; }
   }
   if (i >= n) tsi_bigint_bad(s);
+  // The digits accumulated in a word while they fit one, which is nearly
+  // every string a program converts; the limbs from the top otherwise.
+  unsigned __int128 word = 0;
+  for (int64_t j = i; j < n && word <= (unsigned __int128)TS_BIG_INLINE_MAX; j++) {
+    unsigned char c = (unsigned char)d[j];
+    int v;
+    if (c >= '0' && c <= '9') v = c - '0';
+    else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+    else v = 99;
+    if (v >= radix) tsi_bigint_bad(s);
+    word = word * (unsigned)radix + (unsigned)v;
+    if (j + 1 == n && word <= (unsigned __int128)TS_BIG_INLINE_MAX) {
+      return make_inline(sign < 0 ? -(int64_t)word : (int64_t)word);
+    }
+  }
   TsBigInt *acc = make((int32_t)((n - i) / 8 + 2));
   acc->nlimbs = 0;
   for (; i < n; i++) {
@@ -498,8 +625,8 @@ TsBigInt *ts_bigint_from_str(TsString *s) {
     }
     mul_add_small(acc, (uint32_t)radix, (uint32_t)v);
   }
-  acc->sign = acc->nlimbs == 0 ? 0 : sign;
-  return acc;
+  trim(acc);
+  return from_mag(acc, sign);
 }
 
 TsBigInt *ts_bigint_parse(TsString *s) {
@@ -519,6 +646,23 @@ TsBigInt *ts_bigint_parse(TsString *s) {
     else if (c == 'b' || c == 'B') { radix = 2; i += 2; }
   }
   if (i >= n) tsi_throw_named("SyntaxError", "Cannot convert to a BigInt");
+  // A literal that fits a word is the word, read in one pass; the limbs are
+  // for the rest, and a digit that is not one is reported from either.
+  unsigned __int128 word = 0;
+  for (int64_t j = i; j < n && word <= (unsigned __int128)TS_BIG_INLINE_MAX; j++) {
+    unsigned char c = (unsigned char)d[j];
+    if (c == '_') continue;
+    int v;
+    if (c >= '0' && c <= '9') v = c - '0';
+    else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+    else v = 99;
+    if (v >= radix) tsi_throw_named("SyntaxError", "Cannot convert to a BigInt");
+    word = word * (unsigned)radix + (unsigned)v;
+    if (j + 1 == n && word <= (unsigned __int128)TS_BIG_INLINE_MAX) {
+      return make_inline(sign < 0 ? -(int64_t)word : (int64_t)word);
+    }
+  }
   // Sized once from the digit count rather than grown a digit at a time. Four
   // bits a digit bounds every radix here, so this is never short, and what it
   // replaced allocated a whole value per digit: a ten-digit literal was ten
@@ -569,9 +713,9 @@ TsBigInt *ts_bigint_from_f64(double v) {
   // `i64` and the shift is what the exponent says.
   int e = 0;
   double m = frexp(v < 0 ? -v : v, &e);
-  TsBigInt *mant = ts_bigint_from_i64((int64_t)ldexp(m, 53));
-  TsBigInt *r = shl_bits(mant, e - 53);
-  ts_bigint_drop(mant);
+  TsBigInt mant;
+  unpack(ts_bigint_from_i64((int64_t)ldexp(m, 53)), &mant);
+  TsBigInt *r = shl_bits(&mant, e - 53);
   r->sign = v < 0 ? -1 : 1;
   return r;
 }
@@ -579,6 +723,13 @@ TsBigInt *ts_bigint_from_f64(double v) {
 // ---------------------------------------------------------------- signed
 
 int32_t ts_bigint_cmp(TsBigInt *a, TsBigInt *b) {
+  if (is_inline(a) && is_inline(b)) {
+    int64_t x = inline_value(a), y = inline_value(b);
+    return x < y ? -1 : (x > y ? 1 : 0);
+  }
+  TsBigInt ta, tb;
+  a = unpack(a, &ta);
+  b = unpack(b, &tb);
   if (a->sign != b->sign) return a->sign < b->sign ? -1 : 1;
   int c = mag_cmp(a->limbs, a->nlimbs, b->limbs, b->nlimbs);
   return (int32_t)(a->sign < 0 ? -c : c);
@@ -591,6 +742,8 @@ int32_t ts_bigint_cmp(TsBigInt *a, TsBigInt *b) {
 // `ts_bigint_cmp` calls them equal. A magnitude is trimmed of its leading
 // zeros when it is built, so the limbs a value has are the whole of what it is.
 uint32_t tsi_bigint_hash(const TsBigInt *b) {
+  TsBigInt tmp;
+  b = unpack_const(b, &tmp);
   uint32_t h = tsi_hash_bytes((const char *)b->limbs, (int64_t)b->nlimbs * 4);
   h ^= (uint32_t)(b->sign + 1) * 0x9e3779b9u;
   return h ? h : 1;
@@ -611,21 +764,57 @@ static TsBigInt *signed_add(TsBigInt *a, int32_t asign, TsBigInt *b, int32_t bsi
   return from_mag(mag_sub(b->limbs, b->nlimbs, a->limbs, a->nlimbs), bsign);
 }
 
+// Each operation takes two words in the machine's own arithmetic first,
+// which is where nearly every `bigint` a program computes lives; a product of
+// two sixty-two bit values is a hundred and twenty-four, so nothing here can
+// overflow before `from_i128` asks whether the answer fits a word.
 TsBigInt *ts_bigint_add(TsBigInt *a, TsBigInt *b) {
+  if (is_inline(a) && is_inline(b)) {
+    return from_i128((__int128)inline_value(a) + inline_value(b));
+  }
+  TsBigInt ta, tb;
+  a = unpack(a, &ta);
+  b = unpack(b, &tb);
   return signed_add(a, a->sign, b, b->sign);
 }
 
 TsBigInt *ts_bigint_sub(TsBigInt *a, TsBigInt *b) {
+  if (is_inline(a) && is_inline(b)) {
+    return from_i128((__int128)inline_value(a) - inline_value(b));
+  }
+  TsBigInt ta, tb;
+  a = unpack(a, &ta);
+  b = unpack(b, &tb);
   return signed_add(a, a->sign, b, -b->sign);
 }
 
 TsBigInt *ts_bigint_mul(TsBigInt *a, TsBigInt *b) {
+  if (is_inline(a) && is_inline(b)) {
+    return from_i128((__int128)inline_value(a) * inline_value(b));
+  }
+  TsBigInt ta, tb;
+  a = unpack(a, &ta);
+  b = unpack(b, &tb);
   return from_mag(mag_mul(a->limbs, a->nlimbs, b->limbs, b->nlimbs), a->sign * b->sign);
 }
 
-TsBigInt *ts_bigint_neg(TsBigInt *a) { return from_mag(copy_of(a), -a->sign); }
+TsBigInt *ts_bigint_neg(TsBigInt *a) {
+  if (is_inline(a)) return from_i128(-(__int128)inline_value(a));
+  return from_mag(copy_of(a), -a->sign);
+}
 
+// A word divided by a word cannot overflow, the magnitudes being under
+// 2^62, and C truncates toward zero as `/` does here.
 TsBigInt *ts_bigint_div(TsBigInt *a, TsBigInt *b) {
+  if (is_inline(a) && is_inline(b)) {
+    int64_t y = inline_value(b);
+    if (y == 0) tsi_throw_named("RangeError", "Division by zero");
+    // `-2^62 / -1` is the one quotient of two words that is not one.
+    return from_i128((__int128)inline_value(a) / y);
+  }
+  TsBigInt ta, tb;
+  a = unpack(a, &ta);
+  b = unpack(b, &tb);
   if (b->sign == 0) tsi_throw_named("RangeError", "Division by zero");
   TsBigInt *q;
   mag_divmod(a->limbs, a->nlimbs, b->limbs, b->nlimbs, &q, NULL);
@@ -633,6 +822,14 @@ TsBigInt *ts_bigint_div(TsBigInt *a, TsBigInt *b) {
 }
 
 TsBigInt *ts_bigint_rem(TsBigInt *a, TsBigInt *b) {
+  if (is_inline(a) && is_inline(b)) {
+    int64_t y = inline_value(b);
+    if (y == 0) tsi_throw_named("RangeError", "Division by zero");
+    return make_inline(inline_value(a) % y);
+  }
+  TsBigInt ta, tb;
+  a = unpack(a, &ta);
+  b = unpack(b, &tb);
   if (b->sign == 0) tsi_throw_named("RangeError", "Division by zero");
   TsBigInt *r;
   mag_divmod(a->limbs, a->nlimbs, b->limbs, b->nlimbs, NULL, &r);
@@ -642,10 +839,14 @@ TsBigInt *ts_bigint_rem(TsBigInt *a, TsBigInt *b) {
 }
 
 TsBigInt *ts_bigint_pow(TsBigInt *a, TsBigInt *b) {
+  TsBigInt tb;
+  b = unpack(b, &tb);
   if (b->sign < 0) tsi_throw_named("RangeError", "Exponent must be positive");
   if (b->nlimbs > 1) trap("bigint exponent is too large");
   uint32_t e = b->nlimbs ? b->limbs[0] : 0;
   TsBigInt *acc = from_u32(1);
+  TsBigInt ta;
+  a = unpack(a, &ta);
   TsBigInt *base = copy_of(a);
   base->sign = a->sign;
   // Square and multiply, so a large exponent is a walk over its bits rather
@@ -670,6 +871,13 @@ TsBigInt *ts_bigint_pow(TsBigInt *a, TsBigInt *b) {
 // ---------------------------------------------------------------- to text
 
 TsString *ts_bigint_to_str(TsBigInt *b) {
+  if (is_inline(b)) {
+    char digits[24];
+    int len = snprintf(digits, sizeof digits, "%lld", (long long)inline_value(b));
+    char *out = tsi_bump_k((size_t)len + 1, TS_K_STR_DATA);
+    memcpy(out, digits, (size_t)len + 1);
+    return tsi_str_known(out, len, len);
+  }
   if (b->sign == 0) return ts_str_new_lit("0");
   // Nine digits at a time, which is the most that fits a `uint32_t` divisor
   // without the intermediate overflowing a `uint64_t`.
@@ -729,6 +937,8 @@ TsString *ts_bigint_to_radix(TsBigInt *b, double radix) {
     tsi_throw_named("RangeError", "toString() radix argument must be between 2 and 36");
   }
   if (r == 10) return ts_bigint_to_str(b);
+  TsBigInt tmp;
+  b = unpack(b, &tmp);
   if (b->sign == 0) return ts_str_new_lit("0");
   // The largest power of the radix below 2^32, and how many digits it is.
   uint32_t group = 1;
@@ -775,12 +985,14 @@ TsString *ts_bigint_to_radix(TsBigInt *b, double radix) {
 }
 
 double ts_bigint_to_f64(TsBigInt *b) {
+  if (is_inline(b)) return (double)inline_value(b);
   double v = 0;
   for (int32_t i = b->nlimbs - 1; i >= 0; i--) v = v * 4294967296.0 + b->limbs[i];
   return b->sign < 0 ? -v : v;
 }
 
 int64_t ts_bigint_to_i64_wrap(TsBigInt *b) {
+  if (is_inline(b)) return inline_value(b);
   uint64_t u = 0;
   if (b->nlimbs > 0) u |= b->limbs[0];
   if (b->nlimbs > 1) u |= (uint64_t)b->limbs[1] << 32;
@@ -857,11 +1069,24 @@ static TsBigInt *bitwise(TsBigInt *a, TsBigInt *b, BitOp op) {
   return r;
 }
 
-TsBigInt *ts_bigint_and(TsBigInt *a, TsBigInt *b) { return bitwise(a, b, OP_AND); }
-TsBigInt *ts_bigint_or(TsBigInt *a, TsBigInt *b) { return bitwise(a, b, OP_OR); }
-TsBigInt *ts_bigint_xor(TsBigInt *a, TsBigInt *b) { return bitwise(a, b, OP_XOR); }
+// Two words are two's complement of unbounded width already, their top two
+// bits agreeing, and a bitwise operation on two such keeps that, so the
+// answer is a word again.
+static TsBigInt *bitwise_any(TsBigInt *a, TsBigInt *b, BitOp op) {
+  if (is_inline(a) && is_inline(b)) {
+    int64_t x = inline_value(a), y = inline_value(b);
+    return make_inline(op == OP_AND ? (x & y) : op == OP_OR ? (x | y) : (x ^ y));
+  }
+  TsBigInt ta, tb;
+  return bitwise(unpack(a, &ta), unpack(b, &tb), op);
+}
+
+TsBigInt *ts_bigint_and(TsBigInt *a, TsBigInt *b) { return bitwise_any(a, b, OP_AND); }
+TsBigInt *ts_bigint_or(TsBigInt *a, TsBigInt *b) { return bitwise_any(a, b, OP_OR); }
+TsBigInt *ts_bigint_xor(TsBigInt *a, TsBigInt *b) { return bitwise_any(a, b, OP_XOR); }
 
 TsBigInt *ts_bigint_not(TsBigInt *a) {
+  if (is_inline(a)) return make_inline(~inline_value(a));
   // `~x` is `-x - 1` for every integer, which needs none of the machinery
   // above.
   TsBigInt *one = from_u32(1);
@@ -877,6 +1102,8 @@ TsBigInt *ts_bigint_not(TsBigInt *a) {
 #define TS_SHIFT_MAX 1000000000
 
 static int64_t shift_count(TsBigInt *b) {
+  TsBigInt tmp;
+  b = unpack(b, &tmp);
   if (b->nlimbs > 1) tsi_throw_named("RangeError", "Maximum BigInt size exceeded");
   int64_t n = b->nlimbs ? b->limbs[0] : 0;
   if (n > TS_SHIFT_MAX) tsi_throw_named("RangeError", "Maximum BigInt size exceeded");
@@ -934,13 +1161,39 @@ static TsBigInt *shr_bits(TsBigInt *a, int64_t n) {
 
 // A negative count reverses the direction, which is what the specification
 // says for both operators rather than an error.
+// A word shifted left by under sixty-four bits fits the 128-bit answer,
+// which decides whether it is still a word; right by any count is the
+// arithmetic shift, which on a word rounds toward minus infinity as the
+// specification asks.
+static TsBigInt *shift_word(int64_t v, int64_t n) {
+  if (n < 0) return make_inline(v >> (-n < 63 ? -n : 63));
+  if (n >= 64) return NULL;
+  // Shifted as the unsigned bits, which C allows and a negative value's own
+  // shift is not; the answer is under 2^126 either way and reads back as
+  // the value it is.
+  unsigned __int128 bits = (unsigned __int128)(__int128)v << n;
+  return from_i128((__int128)bits);
+}
+
 TsBigInt *ts_bigint_shl(TsBigInt *a, TsBigInt *b) {
   int64_t n = shift_count(b);
+  if (is_inline(a)) {
+    TsBigInt *r = shift_word(inline_value(a), n);
+    if (r) return r;
+  }
+  TsBigInt ta;
+  a = unpack(a, &ta);
   return n >= 0 ? shl_bits(a, n) : shr_bits(a, -n);
 }
 
 TsBigInt *ts_bigint_shr(TsBigInt *a, TsBigInt *b) {
   int64_t n = shift_count(b);
+  if (is_inline(a)) {
+    TsBigInt *r = shift_word(inline_value(a), -n);
+    if (r) return r;
+  }
+  TsBigInt ta;
+  a = unpack(a, &ta);
   return n >= 0 ? shr_bits(a, n) : shl_bits(a, -n);
 }
 
@@ -950,6 +1203,8 @@ TsBigInt *ts_bigint_shr(TsBigInt *a, TsBigInt *b) {
 // store and a `DataView.setBigInt64` both need.
 
 static TsBigInt *low_bits(TsBigInt *a, int64_t bits) {
+  TsBigInt tmp;
+  a = unpack(a, &tmp);
   int32_t n = (int32_t)((bits + 31) / 32);
   uint32_t *owned;
   uint32_t *t = twos(a, n + 1, &owned);
@@ -983,7 +1238,9 @@ TsBigInt *ts_bigint_as_int_n(double bits, TsBigInt *a) {
   // Set means negative, and the value is what it is less two to the width.
   int32_t top = (int32_t)((n - 1) / 32);
   int32_t bit = (int32_t)((n - 1) % 32);
-  if (top >= u->nlimbs || !(u->limbs[top] >> bit & 1u)) return u;
+  TsBigInt tu;
+  TsBigInt *ub = unpack(u, &tu);
+  if (top >= ub->nlimbs || !(ub->limbs[top] >> bit & 1u)) return u;
   TsBigInt *one = from_u32(1);
   TsBigInt *scale = shl_bits(one, n);
   TsBigInt *r = ts_bigint_sub(u, scale);
@@ -1019,7 +1276,7 @@ TsBigInt *ts_bigint_literal(TsBigInt **slot, TsString *digits) {
   TsBigInt *v = *slot;
   if (v) return v;
   v = ts_bigint_parse(digits);
-  v->rc = TS_RC_PERSISTENT;
+  if (!is_inline(v)) v->rc = TS_RC_PERSISTENT;
   *slot = v;
   return v;
 }

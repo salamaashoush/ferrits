@@ -1009,6 +1009,9 @@ static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
       return tsi_hash_number(number);
     }
     if (m->kops == &ts_elem_closure) return addr_hash(ts_closure_identity(ks));
+    // A `bigint` key is its value, as a number's is: `m.get(5n + 5n)` finds
+    // what `m.set(10n, ...)` put there.
+    if (m->kops == &ts_elem_bigint) return tsi_bigint_hash((const TsBigInt *)ks);
     int64_t slots = map_sum(m);
     return slots ? tsi_sum_hash(ks, slots) : addr_hash(ks);
   }
@@ -1029,6 +1032,7 @@ static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
     }
     if (m->kops == &ts_elem_closure)
       return ts_closure_identity(e->ks) == ts_closure_identity(ks);
+    if (m->kops == &ts_elem_bigint) return ts_bigint_cmp((TsBigInt *)e->ks, (TsBigInt *)ks) == 0;
     int64_t slots = map_sum(m);
     if (!slots) return e->ks == ks;
     // A key is looked up by `SameValueZero`, which differs from `===` in one

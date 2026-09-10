@@ -433,7 +433,7 @@ void *ts_clone_date(void *p, void *memo) {
 // either, identity of one being its value.
 void *ts_clone_bigint(void *p, void *memo) {
   if (!p) return p;
-  if (((const TsCloneMemo *)memo)->share) ts_share_head(p);
+  if (((const TsCloneMemo *)memo)->share) ts_share_bigint(p);
   ts_bigint_dup(p);
   return p;
 }

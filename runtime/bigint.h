@@ -6,11 +6,13 @@
 // `uint64_t`, which is what makes 32 the limb width rather than 64: a 64-bit
 // limb would need a 128-bit product and that is not standard C.
 //
-// Every value is on the heap and counted. `NEXT-ES2026.md` wants a machine
-// word with an overflow check for the small case, and that is a later change
-// with its own gate: it needs the low bits of a pointer as a tag, which is the
-// same trick `SumSlot` already plays, and every operation here would grow a
-// fast path before it. Correct first.
+// A value that fits sixty-two bits is not on the heap at all: it is the word
+// `(v << 1) | 1`, which no pointer to a heap value is, and every operation
+// takes two such words in the machine's 128-bit arithmetic before it reaches
+// the limbs. `bigint.c` has the rules, and the one that matters outside it:
+// a `TsBigInt *` may be that word, so nothing but `bigint.c` reads through
+// one, and a sum that would tag the low bits of one asks `ts_bigint_heap`
+// for the heap form first.
 //
 // A `bigint` is not a `number` at any size and JavaScript refuses to mix them:
 // `1n + 1` is a `TypeError` rather than 2. Here it is a compile error naming
@@ -50,6 +52,11 @@ typedef struct TsBigInt {
 
 void ts_bigint_dup(TsBigInt *b);
 void ts_bigint_drop(TsBigInt *b);
+TsBigInt *ts_bigint_heap(TsBigInt *b);
+void ts_share_bigint(TsBigInt *b);
+// The element operations of a `bigint[]` and the key operations of a
+// `Map<bigint, V>`, which a table compares by value through.
+extern const TsElemOps ts_elem_bigint;
 
 // A literal, as the digits the source wrote. The parse happens once per
 // literal at run time rather than being folded into limbs by the emitter,
