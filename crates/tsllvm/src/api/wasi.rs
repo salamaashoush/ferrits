@@ -19,6 +19,11 @@ members! {
         // The same, for a module that exports `_initialize` rather than
         // `_start`: a reactor rather than a command.
         fn initialize() -> Void = Lower::Custom(crate::build::lower::wasm::start);
+        // A component exporting `wasi:http/handler`, handed one of the
+        // program's requests and answering a promise of its response. Node
+        // has no such member, its `WASI` instantiating no component; the
+        // module argument is taken the way `start`'s is.
+        fn handle() -> (Promise<Response>) = Lower::Custom(crate::build::lower::wasm::handle);
         // Node builds one to hand to `instantiate`. There is nothing to hand
         // it to here, the imports being bound where the module is compiled.
         fn getImportObject() -> Void = Lower::Todo;

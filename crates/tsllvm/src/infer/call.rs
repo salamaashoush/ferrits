@@ -5420,6 +5420,32 @@ impl<'a> Infer<'a> {
                 }
                 return Ty::Void;
             }
+            // `wasi.handle(m, request)` names a component the same way, and
+            // takes one ordinary argument after it.
+            if recv.inner() == &Ty::Wasi && prop == "handle" {
+                match c.arguments.first().and_then(|a| a.as_expression()) {
+                    Some(e) => match self.module_of(e) {
+                        Some(Dep::Wasm(w)) => {
+                            let inst = &self.a.wasm[w as usize];
+                            if !matches!(&inst.entry, Some(en) if en.kind == crate::wasm::EntryKind::Handle) {
+                                self.err(m.span, format!("{} exports no `wasi:http/handler`", inst.path));
+                            }
+                        }
+                        _ => self.err(e.span(), "`handle` takes a `.wasm` component imported as a namespace"),
+                    },
+                    None => self.err(c.span, "`handle` needs the component and the request"),
+                }
+                match c.arguments.get(1).and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let got = self.tc_expr(e, Some(&Ty::Request));
+                        if got.inner() != &Ty::Request && got != Ty::Error {
+                            self.err(e.span(), format!("`handle` takes a `Request`; this is a {}", self.a.show(&got)));
+                        }
+                    }
+                    None => self.err(c.span, "`handle` needs the request to hand the component"),
+                }
+                return Ty::Promise(Box::new(Ty::Response));
+            }
             // Every receiver surface is in the table now, so this is the only
             // place a method's signature comes from. A type the table does not
             // name falls through to the arms below, which is where the

@@ -44,7 +44,7 @@ enum { CB_EXIT = 0, CB_YIELD = 1, CB_WAIT = 2 };
 
 // What a waitable is waiting for from the host: nothing the host can move
 // on its own, a deadline, or a descriptor's readiness.
-enum { OP_NONE, OP_TIMER, OP_FD };
+enum { OP_NONE, OP_TIMER, OP_FD, OP_READY };
 
 static int32_t fs3(int e);
 
@@ -84,16 +84,21 @@ struct Waitable {
   int32_t progress;
   int32_t elem_size;
   int elem_kind;
+  // A host call that finishes once something only the guest does has
+  // happened, which `ready` answers.
+  int (*ready)(void *);
+  void *ctx;
 };
 
 // The host may own one end of a stream: producing what the guest reads, or
 // consuming what the guest writes.
 enum { HOST_NONE, HOST_WRITES, HOST_READS };
 // What a host-produced stream yields: bytes off a descriptor, directory
-// entries, accepted sockets, or nothing at all.
-enum { PR_NONE, PR_BYTES, PR_DIRENT, PR_ACCEPT };
+// entries, accepted sockets, bytes the host already holds, or nothing at
+// all.
+enum { PR_NONE, PR_BYTES, PR_DIRENT, PR_ACCEPT, PR_MEM };
 // Which `error-code` a host-resolved future carries.
-enum { ERR_FS, ERR_NET, ERR_CLI };
+enum { ERR_FS, ERR_NET, ERR_CLI, ERR_HTTP };
 
 struct Shared {
   int is_future;
@@ -117,6 +122,21 @@ struct Shared {
   int32_t code;
   // For such a future, the stream it settles for, while that stream lives.
   Shared *over;
+  // Bytes the host produces from memory, for a body it already holds.
+  char *mem_bytes;
+  int64_t mem_len;
+  int64_t mem_pos;
+  // Bytes the host consumes into memory, for a body it will hand on whole.
+  int sink_on;
+  char *sink;
+  int64_t sink_len;
+  int64_t sink_cap;
+  // Whether a message of the host's still reads the sink, which keeps the
+  // stream past both of the guest's ends.
+  int host_holds;
+  // For a future the guest writes and the host reads, what the host does
+  // with the value, if anything.
+  void (*on_value)(const char *, int64_t);
 };
 
 typedef struct {
@@ -235,6 +255,16 @@ static void make_progress(Waitable **ws, int n, int block) {
         continue;
       }
       if (w->op == OP_NONE) continue;
+      // A call that finishes once the guest has done something only it
+      // does is ready now or has nothing to wait for: a wait on it alone
+      // is a wait on this instance, which the trap below says.
+      if (w->op == OP_READY) {
+        if (w->ready(w->ctx)) {
+          w->complete(w);
+          any_event |= w->has_event;
+        }
+        continue;
+      }
       can_progress = 1;
       pfds[npfd].fd = -1;
       pfds[npfd].events = 0;
@@ -622,7 +652,9 @@ static Shared *shared_new(int is_future) {
 static void shared_release(Shared *s) {
   int reader_gone = s->r_dropped || s->host_side == HOST_READS;
   int writer_gone = s->w_dropped || s->host_side == HOST_WRITES;
-  if (!reader_gone || !writer_gone) return;
+  if (!reader_gone || !writer_gone || s->host_holds) return;
+  free(s->mem_bytes);
+  free(s->sink);
   if (s->done) s->done->shared->over = NULL;
   if (s->over) s->over->done = NULL;
   if (s->producer == PR_DIRENT && s->dir) closedir(s->dir);
@@ -686,16 +718,20 @@ static void stream_over(Shared *s, int failed, int32_t code) {
 }
 
 // The payload of a `result<_, error-code>` a future answers, in the layout
-// of the interface's own error type: two bytes for `wasi:cli`'s enum, and
+// of the interface's own error type: two bytes for `wasi:cli`'s enum,
 // twenty for the filesystem's and the sockets' variants, whose last case
-// carries an `option<string>` this host never fills.
+// carries an `option<string>` this host never fills, and forty for
+// `wasi:http`'s, whose error sits at eight because one of its payloads is
+// a `u64`. The same forty bytes are `result<option<trailers>, error-code>`
+// with no trailers, so a body's trailers future is written by this too.
 static void write_done(TsWasmMemory *m, int32_t ptr, Shared *f, int done_kind) {
-  int32_t size = done_kind == ERR_CLI ? 2 : 20;
+  int32_t size = done_kind == ERR_CLI ? 2 : done_kind == ERR_HTTP ? 40 : 20;
   char *p = tsi_wasi_area(m, ptr, size);
   memset(p, 0, (size_t)size);
   if (!f->failed) return;
   p[0] = 1;
   if (done_kind == ERR_CLI) p[1] = (char)f->code;
+  else if (done_kind == ERR_HTTP) p[8] = (char)f->code;
   else p[4] = (char)f->code;
 }
 
@@ -766,6 +802,8 @@ static int pending_copy(Waitable *e) {
 
 static void bytes_read_complete(Waitable *r);
 static void bytes_write_complete(Waitable *w);
+static void mem_read_complete(Waitable *r);
+static void sink_write_complete(Waitable *w);
 static void dirent_complete(Waitable *r);
 static void accept_complete(Waitable *r);
 
@@ -782,6 +820,7 @@ static void produce(Waitable *r) {
     case PR_BYTES: bytes_read_complete(r); break;
     case PR_DIRENT: dirent_complete(r); break;
     case PR_ACCEPT: accept_complete(r); break;
+    case PR_MEM: mem_read_complete(r); break;
     default:
       stream_over(s, 0, 0);
       copy_done(r, CR_DROPPED);
@@ -831,6 +870,10 @@ static void bytes_write_complete(Waitable *w) {
   Shared *s = w->shared;
   if (s->closed) {
     copy_done(w, CR_DROPPED);
+    return;
+  }
+  if (s->sink_on) {
+    sink_write_complete(w);
     return;
   }
   for (;;) {
@@ -1101,7 +1144,12 @@ int32_t ts_wasi3_future_read(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t 
 int32_t ts_wasi3_future_write(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t size, int32_t kind, int32_t is_async, int32_t h, int32_t ptr) {
   Waitable *w = copy_begin(m, realloc_fn, TSI_WASI_H_FUTURE_W, size, kind, is_async, h, ptr, 1);
   Shared *s = w->shared;
-  if (s->r_dropped) {
+  if (s->host_side == HOST_READS) {
+    // The host reads it here and now, from the guest's buffer.
+    s->resolved = 1;
+    if (s->on_value) s->on_value(tsi_wasi_area(w->mem, w->buf_ptr, w->elem_size), w->elem_size);
+    copy_done(w, CR_COMPLETED);
+  } else if (s->r_dropped) {
     copy_done(w, CR_DROPPED);
   } else if (pending_copy(s->reader)) {
     Waitable *r = s->reader;
@@ -1172,6 +1220,8 @@ static void drop_end(int kind, int32_t h) {
     s->r_dropped = 1;
     s->reader = NULL;
     if (s->host_side == HOST_WRITES) {
+      // A body dropped unread is over, and its trailers future says so.
+      if (s->producer == PR_MEM) stream_over(s, 0, 0);
       s->closed = 1;
       if (s->producer == PR_BYTES && s->stream.sock) tsi_wasi_sock_shutdown(s->stream.sock, 0);
     }
@@ -2416,4 +2466,168 @@ void ts_wasi3_ip_name_lookup_resolve_addresses(TsWasmMemory *m, TsWasiRealloc re
   memset(p, 0, 20);
   tsi_wasi_put_u32(p + 4, (uint32_t)list);
   tsi_wasi_put_u32(p + 8, (uint32_t)n);
+}
+
+// ------------------------------------------- bodies the host holds whole
+//
+// What `wasi:http` needs of the engine, in `wasi3_http.c`: a body the
+// guest writes read into memory, a body the host holds produced from it,
+// a future the guest writes and the host only reads, and a call that
+// finishes once the guest has done something only it does. Behind
+// `wasi_host.h` so that the engine names nothing of the HTTP objects and
+// a component that never touches them links none of that.
+
+static void sink_write_complete(Waitable *w) {
+  Shared *s = w->shared;
+  int32_t left = w->buf_len - w->progress;
+  if (left > 0) {
+    const char *src = tsi_wasi_area(w->mem, w->buf_ptr + w->progress, left);
+    if (s->sink_len + left > s->sink_cap) {
+      int64_t cap = s->sink_cap ? s->sink_cap * 2 : 4096;
+      while (cap < s->sink_len + left) cap *= 2;
+      char *grown = realloc(s->sink, (size_t)cap);
+      if (!grown) trap("out of memory in a WASI component");
+      s->sink = grown;
+      s->sink_cap = cap;
+    }
+    memcpy(s->sink + s->sink_len, src, (size_t)left);
+    s->sink_len += left;
+    w->progress += left;
+  }
+  copy_done(w, CR_COMPLETED);
+}
+
+static void mem_read_complete(Waitable *r) {
+  Shared *s = r->shared;
+  int32_t want = r->buf_len - r->progress;
+  int64_t left = s->mem_len - s->mem_pos;
+  if (left == 0) {
+    stream_over(s, 0, 0);
+    copy_done(r, r->progress ? CR_COMPLETED : CR_DROPPED);
+    return;
+  }
+  if (want > 0) {
+    int64_t n = want < left ? want : left;
+    memcpy(tsi_wasi_area(r->mem, r->buf_ptr + r->progress, n), s->mem_bytes + s->mem_pos, (size_t)n);
+    s->mem_pos += n;
+    r->progress += (int32_t)n;
+  }
+  copy_done(r, CR_COMPLETED);
+}
+
+// The guest hands the host the readable end of a stream or a future it
+// made, which the host consumes from then on.
+static Shared *take_reader(int32_t h, int kind) {
+  Waitable *r = wt(h, kind);
+  Shared *s = r->shared;
+  if (s->host_side != HOST_NONE) ts_wasm_trap("a stream the host produces handed back to the host, which this host does not splice");
+  if (r->copy_state != COPY_IDLE) ts_wasm_trap("a stream handed to the host with a read in progress");
+  s->reader = NULL;
+  s->r_dropped = 1;
+  s->host_side = HOST_READS;
+  waitable_free(r);
+  return s;
+}
+
+TsWasiBody *tsi_wasi3_take_body(int32_t h) {
+  Shared *s = take_reader(h, TSI_WASI_H_STREAM_R);
+  s->sink_on = 1;
+  s->host_holds = 1;
+  if (s->w_dropped) stream_over(s, 0, 0);
+  else if (pending_copy(s->writer)) bytes_write_complete(s->writer);
+  return (TsWasiBody *)s;
+}
+
+int tsi_wasi3_body_over(TsWasiBody *b) {
+  Shared *s = (Shared *)b;
+  return s->closed || s->w_dropped;
+}
+
+const char *tsi_wasi3_body_bytes(TsWasiBody *b, int64_t *len) {
+  Shared *s = (Shared *)b;
+  *len = s->sink_len;
+  return s->sink ? s->sink : "";
+}
+
+void tsi_wasi3_body_release(TsWasiBody *b) {
+  Shared *s = (Shared *)b;
+  s->host_holds = 0;
+  shared_release(s);
+}
+
+int32_t tsi_wasi3_body_done_future(TsWasiBody *b) {
+  return done_future((Shared *)b, ERR_HTTP);
+}
+
+int32_t tsi_wasi3_resolved_future(void) {
+  Shared *f = shared_new(1);
+  f->done_kind = ERR_HTTP;
+  f->resolved = 1;
+  return host_readable(f, 1);
+}
+
+void tsi_wasi3_take_future(int32_t h, void (*on_value)(const char *, int64_t)) {
+  Shared *s = take_reader(h, TSI_WASI_H_FUTURE_R);
+  s->on_value = on_value;
+  if (pending_copy(s->writer)) {
+    Waitable *w = s->writer;
+    s->resolved = 1;
+    if (on_value) on_value(tsi_wasi_area(w->mem, w->buf_ptr, w->elem_size), w->elem_size);
+    copy_done(w, CR_COMPLETED);
+  }
+  shared_release(s);
+}
+
+void tsi_wasi3_mem_stream(char *bytes, int64_t len, int32_t *stream, int32_t *future) {
+  Shared *s = shared_new(0);
+  s->producer = PR_MEM;
+  s->mem_bytes = bytes;
+  s->mem_len = len;
+  *stream = host_readable(s, 0);
+  *future = done_future(s, ERR_HTTP);
+}
+
+typedef struct {
+  void (*done)(TsWasmMemory *, TsWasiRealloc, int32_t, void *);
+  int (*ready)(void *);
+  void *ctx;
+} Pending;
+
+static int pending_ready(void *p) {
+  Pending *q = p;
+  return q->ready(q->ctx);
+}
+
+static void pending_complete(Waitable *w) {
+  Pending *q = w->ctx;
+  q->done(w->mem, w->realloc_fn, w->retptr, q->ctx);
+  free(q);
+  w->ctx = NULL;
+  subtask_returned(w);
+}
+
+int32_t tsi_wasi3_pending(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t ret, int (*ready)(void *), void (*done)(TsWasmMemory *, TsWasiRealloc, int32_t, void *), void *ctx) {
+  Pending *q = calloc(1, sizeof *q);
+  if (!q) trap("out of memory in a WASI component");
+  q->done = done;
+  q->ready = ready;
+  q->ctx = ctx;
+  int32_t status = subtask_pending(m, realloc_fn, ret, pending_complete);
+  Waitable *w = wt(status >> 4, TSI_WASI_H_SUBTASK);
+  w->op = OP_READY;
+  w->ready = pending_ready;
+  w->ctx = q;
+  return status;
+}
+
+void tsi_wasi3_task_begin(void) {
+  task.returned = 0;
+}
+
+int tsi_wasi3_task_take(int64_t *first, int64_t *second) {
+  if (!task.returned) return 0;
+  task.returned = 0;
+  *first = task.n > 0 ? task.vals[0] : 0;
+  *second = task.n > 1 ? task.vals[1] : 0;
+  return 1;
 }

@@ -391,4 +391,50 @@ int32_t ts_wasi3_task_result(TsWasmMemory *m, TsWasiRealloc realloc_fn);
 void ts_wasi3_task_enter(TsWasmMemory *m, TsWasiRealloc realloc_fn);
 void ts_wasi3_task_leave(TsWasmMemory *m, TsWasiRealloc realloc_fn);
 
+// `wasi:http` 0.3, `runtime/wasi3_http.c` and `runtime/wasi3_send.c`.
+int32_t ts_wasi3_http_fields_new(TsWasmMemory *m, TsWasiRealloc realloc_fn);
+void ts_wasi3_http_fields_from_list(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2);
+void ts_wasi3_http_fields_get(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2, int32_t a3);
+int32_t ts_wasi3_http_fields_has(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2);
+void ts_wasi3_http_fields_set(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2, int32_t a3, int32_t a4, int32_t a5);
+void ts_wasi3_http_fields_delete(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2, int32_t a3);
+void ts_wasi3_http_fields_get_and_delete(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2, int32_t a3);
+void ts_wasi3_http_fields_append(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2, int32_t a3, int32_t a4, int32_t a5);
+void ts_wasi3_http_fields_copy_all(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1);
+int32_t ts_wasi3_http_fields_clone(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0);
+void ts_wasi3_http_fields_drop(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0);
+void ts_wasi3_http_request_new(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2, int32_t a3, int32_t a4, int32_t a5, int32_t a6);
+void ts_wasi3_http_request_get_method(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1);
+int32_t ts_wasi3_http_request_set_method(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2, int32_t a3);
+void ts_wasi3_http_request_get_path_with_query(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1);
+int32_t ts_wasi3_http_request_set_path_with_query(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2, int32_t a3);
+void ts_wasi3_http_request_get_scheme(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1);
+int32_t ts_wasi3_http_request_set_scheme(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2, int32_t a3, int32_t a4);
+void ts_wasi3_http_request_get_authority(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1);
+int32_t ts_wasi3_http_request_set_authority(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2, int32_t a3);
+void ts_wasi3_http_request_get_options(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1);
+int32_t ts_wasi3_http_request_get_headers(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0);
+void ts_wasi3_http_request_consume_body(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2);
+void ts_wasi3_http_request_drop(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0);
+int32_t ts_wasi3_http_request_options_new(TsWasmMemory *m, TsWasiRealloc realloc_fn);
+void ts_wasi3_http_request_options_get_connect_timeout(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1);
+void ts_wasi3_http_request_options_set_connect_timeout(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int64_t a2, int32_t a3);
+void ts_wasi3_http_request_options_get_first_byte_timeout(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1);
+void ts_wasi3_http_request_options_set_first_byte_timeout(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int64_t a2, int32_t a3);
+void ts_wasi3_http_request_options_get_between_bytes_timeout(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1);
+void ts_wasi3_http_request_options_set_between_bytes_timeout(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int64_t a2, int32_t a3);
+int32_t ts_wasi3_http_request_options_clone(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0);
+void ts_wasi3_http_request_options_drop(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0);
+void ts_wasi3_http_response_new(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2, int32_t a3, int32_t a4);
+int32_t ts_wasi3_http_response_get_status_code(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0);
+int32_t ts_wasi3_http_response_set_status_code(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1);
+int32_t ts_wasi3_http_response_get_headers(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0);
+void ts_wasi3_http_response_consume_body(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1, int32_t a2);
+void ts_wasi3_http_response_drop(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0);
+int32_t ts_wasi3_http_client_send(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0, int32_t a1);
+// Around a component's `handle`: the program's `Request` as the resource
+// the export takes, and what it answered as a promise of a `Response`.
+int32_t ts_wasi3_http_begin(TsWasmMemory *m, TsWasiRealloc realloc_fn, void *req);
+void *ts_wasi3_http_end(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t sync, int32_t result);
+
 #endif

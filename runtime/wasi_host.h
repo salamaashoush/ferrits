@@ -187,6 +187,8 @@ enum {
   // Preview 3's waitables and the rest of its table.
   TSI_WASI_H_SUBTASK, TSI_WASI_H_STREAM_R, TSI_WASI_H_STREAM_W, TSI_WASI_H_FUTURE_R,
   TSI_WASI_H_FUTURE_W, TSI_WASI_H_WSET, TSI_WASI_H_ERRCTX,
+  // `wasi:http`'s four resources.
+  TSI_WASI_H_FIELDS, TSI_WASI_H_REQUEST, TSI_WASI_H_REQOPTS, TSI_WASI_H_RESPONSE,
 };
 
 enum { TSI_WASI_S_NEW, TSI_WASI_S_BOUND, TSI_WASI_S_CONNECTING, TSI_WASI_S_CONNECTED, TSI_WASI_S_LISTENING, TSI_WASI_S_FAILED };
@@ -250,6 +252,45 @@ typedef struct TsWasiHandle {
     void *p3;
   } u;
 } TsWasiHandle;
+
+// What `wasi:http`'s unit asks of the 0.3 engine, which knows nothing of
+// HTTP: a body the guest writes read into memory, a body the host holds
+// produced from memory, a future the guest writes and the host only reads,
+// and a call that finishes once the guest has done something only it does.
+typedef struct TsWasiBody TsWasiBody;
+// The readable end of a stream the guest made, taken by the host and read
+// whole into a sink the host keeps until it releases it.
+TsWasiBody *tsi_wasi3_take_body(int32_t h);
+int tsi_wasi3_body_over(TsWasiBody *b);
+const char *tsi_wasi3_body_bytes(TsWasiBody *b, int64_t *len);
+void tsi_wasi3_body_release(TsWasiBody *b);
+// The `future<result<_, error-code>>` that settles when the host has read
+// all of a body it took, and one settled `ok` already.
+int32_t tsi_wasi3_body_done_future(TsWasiBody *b);
+int32_t tsi_wasi3_resolved_future(void);
+// The readable end of a future the guest made, taken by the host; the
+// value the guest writes is handed to `on_value` where one is given.
+void tsi_wasi3_take_future(int32_t h, void (*on_value)(const char *, int64_t));
+// A stream the guest reads bytes the host owns from, which the engine
+// frees, and the future that settles once it is over.
+void tsi_wasi3_mem_stream(char *bytes, int64_t len, int32_t *stream, int32_t *future);
+// A subtask that completes once `ready(ctx)` answers, running `done` with
+// the result pointer then: the packed status a host call answers.
+int32_t tsi_wasi3_pending(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t ret, int (*ready)(void *),
+                          void (*done)(TsWasmMemory *, TsWasiRealloc, int32_t, void *), void *ctx);
+// A task started from the host, and the first two values its
+// `task.return` carried, if it did.
+void tsi_wasi3_task_begin(void);
+int tsi_wasi3_task_take(int64_t *first, int64_t *second);
+
+// `wasi:http`'s `send`, with the `fetch` of `wasi3_send.c` handed in, and
+// the outcome of one, which is a response or nothing.
+typedef struct TsMessage TsMessage;
+typedef struct TsHeaders TsHeaders;
+typedef struct TsPromise TsPromise;
+typedef TsMessage *(*TsWasiHttpFetch)(TsString *url, TsString *method, TsHeaders *headers, TsArray *body);
+int32_t tsi_wasi3_http_send(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t req, int32_t ret, TsWasiHttpFetch fetch);
+TsMessage *tsi_wasi3_http_settle(TsPromise *p);
 
 int32_t tsi_wasi_handle_new(int kind);
 // The handle, or a trap where it is free or of another kind.

@@ -229,6 +229,17 @@ void ts_headers_set(TsHeaders *h, TsString *name, TsString *value);
 void *ts_msg_body_stream(TsMessage *m);
 // A `Response` over a stream, which is what an event stream is.
 TsMessage *ts_response_new_stream(TsStream *body);
+// A `Request` a caller builds whole and the `fetch` of it, for the WASI
+// host's `wasi:http/client`, which sends a component's request through the
+// runtime's own client: `runtime/wasi3_send.c`. A `Response` over bytes and
+// its status, for the same host answering a component's response to the
+// program: `runtime/wasi3_http.c`.
+TsMessage *ts_request_new(TsString *url, TsString *method, TsHeaders *headers, TsString *body_str, TsArray *body_bytes,
+                          int32_t form);
+TsPromise *ts_fetch_request(TsMessage *req, int32_t follow, void *signal);
+TsMessage *ts_response_new_bytes(TsArray *body);
+TsPromise *ts_msg_bytes(TsMessage *m);
+void ts_headers_append(TsHeaders *h, TsString *name, TsString *value);
 int32_t tsi_headers_count(const TsHeaders *h);
 void tsi_headers_at(const TsHeaders *h, int32_t i, const char **name,
                     size_t *nlen, const char **value, size_t *vlen);
