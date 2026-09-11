@@ -14,6 +14,7 @@
 //! answering the same pixels in a browser that it answers natively.
 
 use std::process::Command;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use tsllvm::target::Wasm;
@@ -26,6 +27,36 @@ use crate::program::Program;
 use crate::sched::{Check, Outcome};
 
 const GROUP: &str = "browser";
+
+/// How many pages run at once. A Chrome per check with thirty-two checks
+/// at once left pages that never loaded and never posted an exit, three
+/// timeouts a run that passed alone every time; eight is what a machine
+/// with SwiftShader in every one of them keeps up with.
+const PAGES_AT_ONCE: u32 = 8;
+
+static PAGES: Mutex<u32> = Mutex::new(0);
+static PAGE_FREED: Condvar = Condvar::new();
+
+struct Page;
+
+impl Page {
+    fn open() -> Page {
+        let mut n = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= PAGES_AT_ONCE {
+            n = PAGE_FREED.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        Page
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        let mut n = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        *n -= 1;
+        PAGE_FREED.notify_one();
+    }
+}
 
 /// The graphics programs that draw and then exit, each held to its own
 /// verdict rather than to node, which cannot run `tsllvm:gfx`.
@@ -72,6 +103,7 @@ fn run_in_page(ctx: &Ctx, p: &Program, args: &[String]) -> Result<crate::proc::O
     }
     cmd.env("TSLLVM_HEADLESS", "1");
     let timeout = ctx.timeout + Duration::from_secs(30);
+    let _page = Page::open();
     // Merged, in write order, which is what the other groups compare and
     // what a page's posts keep: the two streams share one queue.
     let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, timeout);

@@ -114,12 +114,13 @@ pub fn run(module: &Path, args: &[String]) -> ! {
 }
 
 fn percent(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out

@@ -498,20 +498,22 @@ pub const WASI_ABSENT_GFX: &[(&str, &str)] = &[
     ("gfx_gui.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
 ];
 
-/// The helpers a browser build refuses by name that live in a unit it
-/// carries: the two audio device calls are written in `gfx.c` beside the
-/// window's, under `#if !TS_BROWSER`, and `driver::wasm_refusal` reads this
-/// list as it reads the absent units' sources.
+/// The helpers a browser build refuses by name from a unit it carries.
+///
+/// The two audio device calls are written in `gfx.c` beside the window's,
+/// under `#if !TS_BROWSER`, and `driver::wasm_refusal` reads this list as
+/// it reads the absent units' sources.
 pub const BROWSER_ABSENT_HELPERS: &[(&str, &str)] = &[
     ("ts_gfx_init_audio_device", "`tsllvm:gfx/audio`: a browser build has no audio yet"),
     ("ts_gfx_close_audio_device", "`tsllvm:gfx/audio`: a browser build has no audio yet"),
 ];
 
-/// The symbols raylib's platform over the page defines for the page to
-/// call with an event, in `runtime/browser/platforms/rcore_web.c`, each
-/// exported under its `tsllvm_` name by the attribute on it; the link asks
-/// for each if it is defined, since a program that draws nothing links no
-/// platform.
+/// The symbols the page calls with an event.
+///
+/// Each is defined by raylib's platform over the page in
+/// `runtime/browser/platforms/rcore_web.c` and exported under its `tsllvm_`
+/// name by the attribute on it; the link asks for each if it is defined,
+/// since a program that draws nothing links no platform.
 pub const BROWSER_INPUT_EXPORTS: &[&str] = &[
     "tsi_web_key", "tsi_web_char", "tsi_web_mouse_button", "tsi_web_mouse_move", "tsi_web_wheel",
     "tsi_web_pointer_lock", "tsi_web_touch_point", "tsi_web_touch_count", "tsi_web_resize",
