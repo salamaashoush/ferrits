@@ -14,6 +14,8 @@ import * as raw from "./raw/core";
 class Files {
   exists(path: string): boolean { return raw.fileExists(path); }
   isDirectory(path: string): boolean { return raw.directoryExists(path); }
+  /// Hidden by the operating system: a dot-file here, the attribute on Windows.
+  isHidden(path: string): boolean { return raw.isFileHidden(path); }
   /// Whether the extension matches, case-insensitively. `".png"` and
   /// `".png;.jpg"` both work, which is what a drop handler filters with.
   hasExtension(path: string, extensions: string): boolean {

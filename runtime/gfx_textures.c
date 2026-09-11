@@ -527,6 +527,11 @@ void ts_gfx_load_render_texture(int64_t width, int64_t height, TsArray *out) {
     tsi_gfx_write_render_texture(out, r);
 }
 
+void ts_gfx_load_render_texture_ex(int64_t width, int64_t height, int64_t format, TsArray *out) {
+    RenderTexture r = LoadRenderTextureEx((int)(width), (int)(height), (int)(format));
+    tsi_gfx_write_render_texture(out, r);
+}
+
 int32_t ts_gfx_is_texture_valid(int64_t texture_id, int64_t texture_width, int64_t texture_height, int64_t texture_mipmaps, int64_t texture_format) {
     Texture texture_v;
     texture_v.id = (unsigned int)texture_id;

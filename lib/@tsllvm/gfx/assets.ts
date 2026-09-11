@@ -296,8 +296,12 @@ export class Canvas {
   readonly raw: T.RenderTexture;
   constructor(raw: T.RenderTexture) { this.raw = raw; }
 
-  static create(width: number, height: number): Canvas {
-    return new Canvas(tex.loadRenderTexture(width, height));
+  /// `format` is a `PixelFormat` from `tsllvm:gfx/raylib` for the colour
+  /// attachment, RGBA8 when left out; a float format is what an HDR pass or
+  /// a shader that accumulates wants.
+  static create(width: number, height: number, format?: number): Canvas {
+    if (format === undefined) return new Canvas(tex.loadRenderTexture(width, height));
+    return new Canvas(tex.loadRenderTextureEx(width, height, format));
   }
 
   get width(): number { return this.raw.texture.width; }

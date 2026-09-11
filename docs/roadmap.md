@@ -266,7 +266,7 @@ six modules they wanted were built ([design/http.md](design/http.md)).
 Node has none of these, so each carries the prefix and nothing resolves the
 bare name. `tsllvm:parallel` is seventeen members whose callbacks are lifted
 into thread entry points while compiling ([design/threads.md](design/threads.md)).
-`tsllvm:gfx` is raylib, rlgl and raygui bound whole, 841 entry points generated
+`tsllvm:gfx` is raylib, rlgl and raygui bound whole, 843 entry points generated
 from the headers, in three layers ([design/gfx.md](design/gfx.md)).
 `tsllvm:tui` is a terminal user interface with ratatui's widgets in TypeScript
 over a vendored cell buffer, and `tsllvm:pty` the pseudoterminal a terminal

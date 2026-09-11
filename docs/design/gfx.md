@@ -30,11 +30,11 @@ lib/@tsllvm/gfx/raw/<module>.ts        the TypeScript over the table
 lib/@tsllvm/gfx/all.ts                 every generated name, re-exported
 ```
 
-It prints its tally on every run, and the tally at this writing is 841 entry
-points: 778 generated, 37 written by hand, 6 with no entry point behind them,
+It prints its tally on every run, and the tally at this writing is 843 entry
+points: 780 generated, 37 written by hand, 6 with no entry point behind them,
 92 struct field accessors, and 27 declared and refused by name with a reason
-each. `just abi` proves the halves agree about arity, 2,567 members against
-2,139 helpers, and with a table that size it is the only thing standing between
+each. `just abi` proves the halves agree about arity, 3,158 members against
+3,161 helpers, and with a table that size it is the only thing standing between
 an edit and IR that verifies and then miscompiles. Regenerating is
 `python3 runtime/vendor/raylib/genshim.py` followed by `cargo build`, because
 `lib/` is packed into the compiler binary by `crates/tsllvm/build.rs` and a

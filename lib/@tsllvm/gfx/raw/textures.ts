@@ -374,6 +374,11 @@ export function loadRenderTexture(width: number, height: number): RenderTexture 
   return T.readRenderTexture(RW);
 }
 
+export function loadRenderTextureEx(width: number, height: number, format: number): RenderTexture {
+  raw.loadRenderTextureEx(width, height, format, RW);
+  return T.readRenderTexture(RW);
+}
+
 export function isTextureValid(texture: Texture): boolean {
   return raw.isTextureValid(texture.id, texture.width, texture.height, texture.mipmaps, texture.format);
 }

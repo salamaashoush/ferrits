@@ -271,6 +271,30 @@ at the wrong width: `U+26A0 U+FE0F` at 1, a ZWJ family at 6 and a skin tone at
 gets the same three wrong, so there was nothing to copy. `TB_LIB_OPTS` is forced
 in the header for a third reason, which is written where it is forced.
 
+raylib/ is raylib at 2f768eb67052ca7aaa5849282342a1685bf35b20 (11 September 2026), a master
+snapshot after the 6.0 release, zlib licensed; the text is beside the sources.
+It is `tsllvm:gfx`: `raylib.h`, `rlgl.h`, `raymath.h`, `rcamera.h`,
+`rgestures.h`, the seven units, the desktop GLFW platform under
+`platforms/` with the GLFW sources it needs under `external/glfw/`, and the
+single-header libraries under `external/` that those units include. Not
+taken: the Android, DRM, RGFW, SDL, web and win32 platforms, the Wayland
+and Win32 halves of GLFW, the GLES loader and the software rasteriser.
+`docs/design/gfx.md` has what that leaves out of a program, and
+`genshim.py` beside the headers is this project's and not raylib's.
+
+One file is edited. `config.h` turns every `SUPPORT_FILEFORMAT_*` on, JPEG
+and FLAC included, and `SUPPORT_GPU_SKINNING` on; both are one `0` to `1`
+per line and the reasons are in `docs/design/gfx.md`. Refreshing is copying
+`src/` over the same set of paths from one upstream commit, keeping
+`config.h`, and then `python3 runtime/vendor/raylib/genshim.py`, which
+rewrites the binding from the headers, so a refresh has nothing to re-derive
+by hand; the pin above is the commit to diff against.
+
+raygui/ is raygui at 30e303400781d3ef6e81f01e1b95cdf3b19386df (8 September 2026), zlib
+licensed; the text is beside the source. One header, and `raygui.c` beside
+it is the unit that asks for the implementation. It is the same snapshot
+date as raylib's, since raygui compiles against the raylib beside it.
+
 sqlite/ is SQLite 3.53.4, public domain; the licence text is beside the
 sources. It is `node:sqlite`, and it is the version node 26.8.1 bundles, which
 is what makes a program's answers node's by construction rather than by chasing
