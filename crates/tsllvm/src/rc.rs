@@ -685,6 +685,12 @@ pub struct Slots {
     /// which is what `apply_frozen_facts` answers a `len` with and marks an
     /// element load `!nonnull` from.
     frozen: HashMap<String, Frozen>,
+    /// The class fields some body writes after construction, by class and
+    /// index. The question `mark_frozen_field_borrows` asks is the other
+    /// one: a field written only in a constructor holds one value for the
+    /// object's whole life, so a read of it off a parameter the body holds
+    /// is that parameter's borrow one level in.
+    mutable_fields: HashSet<(String, u32)>,
 }
 
 impl Slots {
@@ -699,6 +705,7 @@ impl Slots {
         Slots {
             frozen: frozen_globals(bodies, &stable),
             stable,
+            mutable_fields: mutable_fields(a, bodies),
             class: a
                 .classes
                 .iter()
@@ -736,6 +743,12 @@ impl Slots {
     /// What the literal that made one of those said about it.
     fn frozen_facts(&self, name: &str) -> Frozen {
         self.frozen.get(name).copied().unwrap_or_default()
+    }
+
+    /// Whether a class field holds what its constructor gave it for the
+    /// object's whole life.
+    fn frozen_field(&self, class: &str, index: u32) -> bool {
+        !self.mutable_fields.contains(&(class.to_string(), index))
     }
 
     /// What a store into this place overwrites, where that is a counted value
@@ -865,6 +878,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     materialize_slot_copies(body, slots);
     mark_frame_locals(body);
     mark_borrowed_params(body);
+    mark_frozen_field_borrows(body, slots);
     mark_global_borrows(body, slots);
     mark_env_borrows(body);
     mark_frozen_element_borrows(body, slots);
@@ -2746,6 +2760,45 @@ fn seed_locals(body: &mut Body, report: &mut Report) {
 ///
 /// A binding nothing assigns at all is stable too. It holds null for the whole
 /// run, and counting null is a call that does nothing.
+/// The class fields written anywhere but their own constructor, and under
+/// every class that shares the slot.
+///
+/// A constructor's writes to its own `this` are construction and count for
+/// nothing; a write in any other body, or to another object inside a
+/// constructor, is a field that can change under a reader. A subclass lays
+/// its base's fields out first, so index `i` of the base is index `i` of
+/// every class under it: a write under either name is a write to both, and
+/// the answer is filed under the whole hierarchy so a read through the base
+/// type sees a store through the subclass.
+fn mutable_fields(a: &crate::infer::Analysis, bodies: &[Body]) -> HashSet<(String, u32)> {
+    let mut out: HashSet<(String, u32)> = HashSet::default();
+    for body in bodies {
+        let this = if body.name.ends_with(".ctor") { body.params.first().copied() } else { None };
+        let mut wrote = |place: &Place| {
+            let Place::Field { base, index, owner: FieldOwner::Class(c) } = place else { return };
+            if this == Some(*base) {
+                return;
+            }
+            for name in a.classes.keys() {
+                if crate::infer::Infer::derives_from(a, name, c) || crate::infer::Infer::derives_from(a, c, name) {
+                    out.insert((name.clone(), *index));
+                }
+            }
+        };
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                if let StmtKind::Assign(place, _) = &st.kind {
+                    wrote(place);
+                }
+            }
+            if let Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } = &blk.term {
+                wrote(p);
+            }
+        }
+    }
+    out
+}
+
 fn stable_globals(bodies: &[Body]) -> HashSet<String> {
     let mut writes: HashMap<String, u32> = HashMap::default();
     let mut at_init: HashSet<String> = HashSet::default();
@@ -3583,6 +3636,71 @@ fn mark_global_borrows(body: &mut Body, slots: &Slots) {
             seeds.insert(l);
         }
     }
+    let group = close_borrow_group(body, &defs, seeds, eligible);
+    for l in group {
+        body.locals[l as usize].borrowed = true;
+    }
+}
+
+/// A field read off a parameter the body holds, where nothing can replace
+/// the field.
+///
+/// The caller holds every argument for the whole call, so a parameter the
+/// body never assigns is alive from entry to exit. A field of it written only
+/// by a constructor is alive exactly as long, and a read of it is the same
+/// borrow one level in: `this.raw` handed to a call needs no reference of its
+/// own, whatever the call does, since the one thing that could end the
+/// value's life is a store into the field and no body makes one. Counted, a
+/// sprite drawn through `Texture.draw` paid an increment and a release on
+/// the texture the raw call beneath it never touched, nineteen instructions
+/// of the forty a sprite cost over the table.
+///
+/// A body that suspends is left alone: its caller holds nothing past the
+/// first `await`, and its parameters live in a frame with rules of their
+/// own.
+fn mark_frozen_field_borrows(body: &mut Body, slots: &Slots) {
+    if body.params.is_empty() || body.is_async || body.coroutine.is_some() {
+        return;
+    }
+    let written = written_locals(body);
+    let held: HashSet<LocalId> =
+        body.params.iter().copied().filter(|p| !written.contains(p)).collect();
+    if held.is_empty() {
+        return;
+    }
+    let eligible = |l: LocalId| -> bool {
+        let d = &body.locals[l as usize];
+        !d.borrowed && !d.boxed && !d.cell && !d.on_stack && !body.params.contains(&l)
+    };
+    // Every definition of a seed is a read of such a field, or the null a
+    // counted local starts as.
+    let mut frozen_loads: Vec<u32> = vec![0; body.locals.len()];
+    let mut other_defs: Vec<u32> = vec![0; body.locals.len()];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            match rv {
+                RValue::Use(Operand::Const(Const::Undef)) => {}
+                RValue::Load(Place::Field { base, index, owner: FieldOwner::Class(c) })
+                    if held.contains(base) && slots.frozen_field(c, *index) =>
+                {
+                    frozen_loads[*l as usize] += 1;
+                }
+                _ => other_defs[*l as usize] += 1,
+            }
+        }
+        if let Term::Call { dest: Some(Place::Local(l)), .. }
+        | Term::Await { dest: Some(Place::Local(l)), .. } = &blk.term
+        {
+            other_defs[*l as usize] += 1;
+        }
+    }
+    let seeds: HashSet<LocalId> = (0..body.locals.len() as LocalId)
+        .filter(|&l| {
+            frozen_loads[l as usize] > 0 && other_defs[l as usize] == 0 && eligible(l) && counted(body, l)
+        })
+        .collect();
+    let defs = copy_defs(body);
     let group = close_borrow_group(body, &defs, seeds, eligible);
     for l in group {
         body.locals[l as usize].borrowed = true;

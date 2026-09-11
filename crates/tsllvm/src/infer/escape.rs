@@ -449,7 +449,17 @@ impl<'a> Infer<'a> {
             .collect();
         let mut sums: Summaries = Summaries::default();
         for c in &bodies {
-            sums.entry(c.key.clone()).or_default();
+            let e = sums.entry(c.key.clone()).or_default();
+            // Sized to the parameters from the start, because an entry past
+            // the end reads as kept. With every summary empty in the first
+            // round, an argument handed on to another body was kept by that
+            // round's reading and, `keeps` only ever growing, never let go:
+            // `t.draw(new V())` whose body is `f(this.raw, at)` heap-allocated
+            // what a direct `f(r, new V())` kept in the frame.
+            let params = c.func.params.items.len();
+            if e.keeps.len() < params {
+                e.keeps.resize(params, false);
+            }
         }
         for k in &ambiguous {
             sums.insert(k.clone(), Escapes::unknown());
@@ -1178,7 +1188,6 @@ impl<'a> Infer<'a> {
             .cloned()
             .unwrap_or_else(Escapes::unknown)
     }
-
     /// Where an expression builds an object this frame is the only holder of.
     fn allocation_site(&self, e: &'a Expression<'a>, sums: &Summaries) -> Option<Site> {
         match e {
@@ -1217,6 +1226,20 @@ impl<'a> Infer<'a> {
                 self.fn_sig(id.name.as_str()).map(|s| s.ll_name.clone())
             }
             Expression::StaticMemberExpression(m) => {
+                // `ns.f(...)` through `import * as ns` is the same body an
+                // `import { f }` reaches, under the export's own key. Left
+                // unresolved it read as a call to nothing in particular, so
+                // every argument escaped: `tex.drawTextureV(this.raw, at, WHITE)`
+                // in the shaped layer put the caller's `Vector2` on the heap
+                // where the raw layer's `drawTextureV(tex, at, WHITE)` kept it
+                // in the frame, which was 40 instructions a sprite.
+                if let Some(crate::loader::Dep::File(file)) = self.module_of(&m.object) {
+                    return self.exports[file as usize]
+                        .get(m.property.name.as_str())
+                        .and_then(|e| e.func.as_ref())
+                        .and_then(|k| self.a.fns.get(k))
+                        .map(|sig| sig.ll_name.clone());
+                }
                 // A static is a function the class gives a name to, and has no
                 // receiver at all, so it resolves before the instance path
                 // rather than through a type.
