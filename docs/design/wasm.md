@@ -991,7 +991,10 @@ then `__main_void`, the fetch of the arguments `_start` makes, and drives
 turns from there. The top level itself is a coroutine under this target,
 `main.body` spawned by `main`, because a module's top-level `await` is
 otherwise `ts_await`, a nested pump that waits for a promise only a frame
-can settle. `benchmarks/gfx/pace.ts` is the claim: 181 frames in 3.04
+can settle. A body that suspends keeps nothing in its frame, and the
+escape analysis holds the top level to that under this target as it holds
+every async function: an object built there and read after an `await` was
+whatever the next stack held. `benchmarks/gfx/pace.ts` is the claim: 181 frames in 3.04
 seconds at 59.6 fps in a headless page while a 16 ms interval ticked 182
 times of 188 expected, against 60.0 and 180 of 187 on the desktop. In a
 Chrome window with the GPU, `examples/gfx/bounce.ts` shows 60 FPS by

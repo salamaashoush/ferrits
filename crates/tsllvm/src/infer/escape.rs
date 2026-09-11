@@ -333,6 +333,15 @@ impl<'a> Infer<'a> {
                 _ => None,
             })
             .collect();
+        // Under a browser the top level is a coroutine, `main.body` in
+        // `build_top_level`, and a body that suspends keeps nothing in its
+        // frame, the rule `suspends` applies to every other one: it is
+        // re-entered on a stack that is not the one it left. A `Holder`
+        // built at the top level and read after an `await` was whatever the
+        // new stack held, which printed as fifty-two million.
+        if self.a.target.browser {
+            return;
+        }
         self.escape_slice(&top, sums);
     }
 
