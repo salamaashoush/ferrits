@@ -290,12 +290,11 @@ Each is a compile error naming itself today.
    ([design/network.md](design/network.md)). Express and Fastify are one error
    each away and both errors are structural: a computed `require` and a genuine
    import cycle.
-3. **WebAssembly validation** beyond operand types: stack height, branch arity,
-   the polymorphic stack after unreachable code
-   ([design/wasm.md](design/wasm.md)). The sharpest edge in the compiler,
-   because an invalid module may today translate to something undefined
-   rather than refuse. Under the target, `wasm-opt` on a component, and
-   preview 3's cooperative threads once wasi-sdk builds them.
+3. **WebAssembly threads in the reader**: the atomics at the `0xfe` prefix
+   over a shared memory, and `wasi:thread-spawn` as a second instance on a
+   `pthread` ([design/wasm.md](design/wasm.md)), which is what the threaded
+   corpus needs to be hosted. Under the target, `wasm-opt` on a component,
+   and preview 3's cooperative threads once wasi-sdk builds them.
 4. **Reference counting's third transformation**, reuse, and owned parameters
    at the remaining sites, so a tail call whose argument is counted stops
    blowing the stack ([design/refcount.md](design/refcount.md),

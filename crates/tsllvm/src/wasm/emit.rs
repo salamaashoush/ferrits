@@ -516,6 +516,17 @@ fn float_const(bits: u64, single: bool) -> String {
 pub(super) struct Val {
     pub(super) v: String,
     pub(super) t: ValTy,
+    /// A value the polymorphic stack supplied after an `unreachable` or a
+    /// branch: it has whatever type the instruction reading it wants, and
+    /// nothing is ever emitted for it, because nothing reaches the code that
+    /// would.
+    pub(super) bottom: bool,
+}
+
+impl Val {
+    fn bottom(t: ValTy) -> Val {
+        Val { v: "poison".to_string(), t, bottom: true }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -602,6 +613,10 @@ pub(super) struct Gen<'a> {
     /// The function has a pad, so it needs a personality and cannot claim
     /// `nounwind`.
     pub(super) has_pads: bool,
+    /// Whether the instruction being translated can be reached, which is
+    /// what `line` and `open` look at: unreachable code is walked for its
+    /// checks and nothing of it is written.
+    pub(super) emitting: bool,
 }
 
 impl<'a> Gen<'a> {
@@ -645,6 +660,7 @@ impl<'a> Gen<'a> {
             pads: Vec::new(),
             held: None,
             has_pads: false,
+            emitting: true,
         })
     }
 
@@ -658,11 +674,21 @@ impl<'a> Gen<'a> {
         format!("{tag}{}", self.lbl)
     }
 
+    /// A line of the body. Nothing is written while control cannot reach
+    /// the instruction being translated: such code is still walked, because
+    /// the specification validates it, so every check below still runs over
+    /// it, and what it would have emitted is dropped.
     pub(super) fn line(&mut self, s: impl AsRef<str>) {
+        if !self.emitting {
+            return;
+        }
         let _ = writeln!(self.out, "  {}", s.as_ref());
     }
 
     fn open(&mut self, l: &str) {
+        if !self.emitting {
+            return;
+        }
         let _ = writeln!(self.out, "{l}:");
     }
 
@@ -687,31 +713,79 @@ impl<'a> Gen<'a> {
     }
 
     pub(super) fn push(&mut self, v: String, t: ValTy) {
-        self.stack.push(Val { v, t });
+        self.stack.push(Val { v, t, bottom: false });
     }
 
+    /// The top of the operand stack, which an instruction may read down to
+    /// the height its innermost scope started at and no further. Below that,
+    /// where control cannot reach, the stack is polymorphic and answers a
+    /// value of whatever type is asked for; where it can, the module is
+    /// invalid and is refused.
     pub(super) fn pop(&mut self) -> WResult<Val> {
-        self.stack
-            .pop()
-            .ok_or_else(|| Refusal::at(self.code.offset, "an instruction reading an empty operand stack"))
+        let floor = self.frames.last().map_or(0, |f| f.height);
+        if self.stack.len() > floor {
+            return Ok(self.stack.pop().unwrap_or_else(|| Val::bottom(ValTy::I32)));
+        }
+        if !self.reachable {
+            return Ok(Val::bottom(ValTy::I32));
+        }
+        Err(Refusal::at(self.code.offset, "an instruction reading past the values its block has"))
     }
 
+    /// Two values of one type, which a bottom takes from the other.
     pub(super) fn pop2(&mut self) -> WResult<(Val, Val)> {
-        let b = self.pop()?;
-        let a = self.pop()?;
+        let mut b = self.pop()?;
+        let mut a = self.pop()?;
+        if a.bottom && !b.bottom {
+            a = Val::bottom(b.t);
+        }
+        if b.bottom && !a.bottom {
+            b = Val::bottom(a.t);
+        }
         Ok((a, b))
     }
 
     /// A value off the stack, where the instruction says what type it wants.
     ///
-    /// This is not the specification's validation and does not try to be: what
-    /// it catches is a module whose operand types do not line up, which would
-    /// otherwise be translated into IR that names an `i64` where an `i32` is
-    /// and miscompiles. An engine refuses such a module; so does this.
+    /// What it catches is a module whose operand types do not line up, which
+    /// would otherwise be translated into IR that names an `i64` where an
+    /// `i32` is and miscompiles. An engine refuses such a module; so does
+    /// this, in unreachable code as well, since the specification types that
+    /// too.
     pub(super) fn pop_t(&mut self, want: ValTy) -> WResult<Val> {
         let v = self.pop()?;
+        if v.bottom {
+            return Ok(Val::bottom(want));
+        }
         self.want(want, v.t)?;
         Ok(v)
+    }
+
+    /// The top `tys.len()` values, typed, left where they are: what a
+    /// conditional branch carries and keeps.
+    fn peek(&mut self, tys: &[ValTy]) -> WResult<Vec<Val>> {
+        let mut vals = Vec::with_capacity(tys.len());
+        for t in tys.iter().rev() {
+            vals.push(self.pop_t(*t)?);
+        }
+        vals.reverse();
+        for v in &vals {
+            self.stack.push(v.clone());
+        }
+        Ok(vals)
+    }
+
+    /// Nothing may be left on the stack above where a scope started once
+    /// its results are taken, which is what makes a block's height the
+    /// height every branch into it agrees on.
+    fn settled(&self, height: usize) -> WResult<()> {
+        if self.stack.len() == height {
+            return Ok(());
+        }
+        Err(Refusal::at(
+            self.code.offset,
+            format!("{} value(s) left on the stack at the end of a block", self.stack.len() - height),
+        ))
     }
 
     pub(super) fn want(&self, want: ValTy, got: ValTy) -> WResult<()> {
@@ -924,9 +998,7 @@ impl Gen<'_> {
     // -------------------------------------------------------- one instruction
 
     fn step(&mut self, i: &Instr) -> WResult<()> {
-        if !self.reachable {
-            return self.step_dead(i);
-        }
+        self.emitting = self.reachable;
         match *i {
             Instr::Unreachable => {
                 let t = self.trap_to("unreachable");
@@ -1100,46 +1172,6 @@ impl Gen<'_> {
         Ok(())
     }
 
-    /// While control cannot get here, only the nesting is tracked. wasm makes
-    /// the operand stack polymorphic after a branch, so an instruction in this
-    /// region may pop values that were never pushed; emitting it would mean
-    /// inventing an operand whose type nothing states.
-    fn step_dead(&mut self, i: &Instr) -> WResult<()> {
-        match *i {
-            Instr::Block(_) | Instr::Loop(_) | Instr::If(_) | Instr::TryTable(..) => {
-                let h = self.stack.len();
-                self.frames.push(Frame {
-                    kind: Kind::Block,
-                    br_label: String::new(),
-                    br_slots: Vec::new(),
-                    br_tys: Vec::new(),
-                    end_label: String::new(),
-                    end_slots: Vec::new(),
-                    end_tys: Vec::new(),
-                    else_label: String::new(),
-                    entry_params: Vec::new(),
-                    saw_else: false,
-                    height: h,
-                    live: false,
-                });
-            }
-            Instr::Else => {
-                if self.frames.last().is_some_and(|f| f.live) {
-                    self.do_else()?;
-                }
-            }
-            Instr::End => {
-                if self.frames.last().is_some_and(|f| f.live) {
-                    self.do_end()?;
-                } else {
-                    self.frames.pop();
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
     fn local(&self, k: u32) -> WResult<(String, ValTy)> {
         self.locals
             .get(k as usize)
@@ -1266,7 +1298,8 @@ impl Gen<'_> {
         let end = self.label("tryend");
         let pad = self.label("pad");
         let slots = self.slots_for(&results);
-        let h = self.stack.len().saturating_sub(params.len());
+        self.peek(&params)?;
+        let h = self.stack.len() - params.len();
         self.frames.push(Frame {
             kind: Kind::Try(k, pad.clone()),
             br_label: end.clone(),
@@ -1279,10 +1312,10 @@ impl Gen<'_> {
             entry_params: Vec::new(),
             saw_else: false,
             height: h,
-            live: true,
+            live: self.reachable,
         });
         self.pads.push(pad);
-        self.has_pads = true;
+        self.has_pads |= self.reachable;
         Ok(())
     }
 
@@ -1371,7 +1404,7 @@ impl Gen<'_> {
                     let bits = self.t();
                     self.line(format!("{bits} = load i64, ptr {at}"));
                     let val = self.from_bits(&bits, *ty);
-                    vals.push(Val { v: val, t: *ty });
+                    vals.push(Val { v: val, t: *ty, bottom: false });
                 }
             }
             if c.with_ref() {
@@ -1382,7 +1415,7 @@ impl Gen<'_> {
                 self.line(format!("{taken} = call ptr @ts_wasm_exn_take()"));
                 let slot = self.exn_slot();
                 self.line(format!("store ptr {taken}, ptr {slot}"));
-                vals.push(Val { v: taken, t: ValTy::ExnRef });
+                vals.push(Val { v: taken, t: ValTy::ExnRef, bottom: false });
             } else {
                 self.line("call void @ts_discard_exc()");
             }
@@ -1457,7 +1490,8 @@ impl Gen<'_> {
         let (params, results) = self.block_ty(bt)?;
         let end = self.label("end");
         let slots = self.slots_for(&results);
-        let h = self.stack.len().saturating_sub(params.len());
+        self.peek(&params)?;
+        let h = self.stack.len() - params.len();
         self.frames.push(Frame {
             kind: Kind::Block,
             br_label: end.clone(),
@@ -1470,7 +1504,7 @@ impl Gen<'_> {
             entry_params: Vec::new(),
             saw_else: false,
             height: h,
-            live: true,
+            live: self.reachable,
         });
         Ok(())
     }
@@ -1485,8 +1519,8 @@ impl Gen<'_> {
         // the header carries new ones and the header has to read whichever
         // arrival it was.
         let mut vals = Vec::new();
-        for _ in 0..params.len() {
-            vals.push(self.pop()?);
+        for t in params.iter().rev() {
+            vals.push(self.pop_t(*t)?);
         }
         vals.reverse();
         for (v, s) in vals.iter().zip(&pslots) {
@@ -1512,7 +1546,7 @@ impl Gen<'_> {
             entry_params: Vec::new(),
             saw_else: false,
             height: h,
-            live: true,
+            live: self.reachable,
         });
         Ok(())
     }
@@ -1524,10 +1558,10 @@ impl Gen<'_> {
         let els = self.label("else");
         let end = self.label("end");
         let slots = self.slots_for(&results);
-        let h = self.stack.len().saturating_sub(params.len());
         // Both halves start with the same values, and those were computed
         // before the branch, so they dominate each half and need no slot.
-        let entry_params: Vec<Val> = self.stack[h..].to_vec();
+        let entry_params = self.peek(&params)?;
+        let h = self.stack.len() - params.len();
         let c = self.t();
         self.line(format!("{c} = icmp ne i32 {}, 0", cond.v));
         self.line(format!("br i1 {c}, label %{then}, label %{els}"));
@@ -1544,7 +1578,7 @@ impl Gen<'_> {
             entry_params,
             saw_else: false,
             height: h,
-            live: true,
+            live: self.reachable,
         });
         Ok(())
     }
@@ -1564,16 +1598,17 @@ impl Gen<'_> {
             f.height,
             f.entry_params.clone(),
         );
-        if self.reachable {
-            self.store_results(&tys, &slots)?;
-            self.line(format!("br label %{end}"));
-        }
+        let live = f.live;
+        self.store_results(&tys, &slots)?;
+        self.settled(height)?;
+        self.line(format!("br label %{end}"));
+        self.emitting = live;
         self.open(&els);
         self.stack.truncate(height);
         for p in params {
             self.stack.push(p);
         }
-        self.reachable = true;
+        self.reachable = live;
         if let Some(f) = self.frames.last_mut() {
             f.saw_else = true;
         }
@@ -1584,21 +1619,35 @@ impl Gen<'_> {
         let Some(f) = self.frames.pop() else {
             return Err(Refusal::at(self.code.offset, "an `end` closing nothing"));
         };
-        if self.reachable {
-            self.store_results(&f.end_tys, &f.end_slots)?;
-            self.line(format!("br label %{}", f.end_label));
-        }
+        // The results are taken whether or not control gets here, since the
+        // types are checked either way; what is written depends on it.
+        self.store_results(&f.end_tys, &f.end_slots)?;
+        self.settled(f.height)?;
+        self.line(format!("br label %{}", f.end_label));
+        // What follows belongs to the scope rather than to the instruction
+        // before it: a scope opened where control could reach it has an end
+        // something branches to, however its body finished.
+        self.emitting = f.live;
         // The pad goes here, with the scope it belongs to already closed: a
         // catch clause counts its depth from outside the `try_table`, and by
         // now every `invoke` naming the pad has been written.
         if let Kind::Try(k, pad) = f.kind.clone() {
             self.pads.pop();
-            self.end_try(k, &pad)?;
+            if f.live {
+                self.end_try(k, &pad)?;
+            }
         }
         // An `if` with no `else` falls straight through with the values it
         // started with, which the specification only allows where those are
         // also its results.
         if f.kind == Kind::If && !f.saw_else {
+            let entry: Vec<ValTy> = f.entry_params.iter().map(|p| p.t).collect();
+            if entry != f.end_tys && !f.entry_params.iter().any(|p| p.bottom) {
+                return Err(Refusal::at(
+                    self.code.offset,
+                    "an `if` with no `else` whose parameters are not its results",
+                ));
+            }
             self.open(&f.else_label);
             for (p, s) in f.entry_params.iter().zip(&f.end_slots) {
                 self.line(format!("store {} {}, ptr {s}", p.t.ll(), p.v));
@@ -1612,7 +1661,7 @@ impl Gen<'_> {
             self.line(format!("{v} = load {}, ptr {s}", t.ll()));
             self.push(v, *t);
         }
-        self.reachable = true;
+        self.reachable = f.live;
         if f.kind == Kind::Loop {
             let (bs, bt) = (f.br_slots.clone(), f.br_tys.clone());
             self.release(&bs, &bt);
@@ -1670,10 +1719,7 @@ impl Gen<'_> {
         // them, so the stores go in a block of their own rather than before
         // the test.
         self.open(&taken);
-        let mut vals = Vec::new();
-        for k in 0..tys.len() {
-            vals.push(self.stack[self.stack.len() - tys.len() + k].clone());
-        }
+        let vals = self.peek(&tys)?;
         for (v, s) in vals.iter().zip(&slots) {
             self.line(format!("store {} {}, ptr {s}", v.t.ll(), v.v));
         }
@@ -1694,8 +1740,17 @@ impl Gen<'_> {
         // specification requires, so they are read once here and each landing
         // block stores the ones its own target wants.
         let dflt = self.target(table.default)?;
-        let arity = self.frames[dflt].br_tys.len();
-        let vals: Vec<Val> = self.stack[self.stack.len() - arity..].to_vec();
+        let dtys = self.frames[dflt].br_tys.clone();
+        for d in &table.targets {
+            let i = self.target(*d)?;
+            if self.frames[i].br_tys != dtys {
+                return Err(Refusal::at(
+                    self.code.offset,
+                    "a `br_table` whose targets do not all take the values its default does",
+                ));
+            }
+        }
+        let vals = self.peek(&dtys)?;
 
         let mut landings: BTreeMap<u32, String> = BTreeMap::new();
         let mut arms = Vec::new();
@@ -1964,6 +2019,12 @@ impl Gen<'_> {
     fn mem_pair(&mut self, index: u32) -> WResult<(String, String)> {
         if let Some(p) = self.cached.get(&index) {
             return Ok(p.clone());
+        }
+        // Nothing read here is written, so nothing may be remembered either:
+        // a name cached from unreachable code would be read by reachable
+        // code with no definition behind it.
+        if !self.emitting {
+            return Ok(("poison".to_string(), "0".to_string()));
         }
         let held = std::mem::take(&mut self.out);
         let b = self.mem_buf(index)?;
@@ -3145,5 +3206,123 @@ fn wrapper(inst: &Instance, k: usize, e: &mut Emitted) -> WResult<String> {
         // Nothing reaches this: a table export has no TypeScript type, and the
         // type checker refuses the name before the emitter sees it.
         ExternKind::Table => Ok(String::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One function, as node's `WebAssembly.Module` was asked about it: node
+    /// is the reference for which modules are refused, and every module
+    /// below was put to it.
+    fn translate(bytes: &[u8]) -> Result<(), String> {
+        let module = super::super::parse(bytes).map_err(|r| r.to_string())?;
+        let binds = super::super::component::link_module(&module).map_err(|r| r.to_string())?;
+        let inst = Instance {
+            id: 0,
+            module,
+            path: "test.wasm".to_string(),
+            from: (0, 0, 0),
+            tag_base: 0,
+            binds,
+            elems_from: Vec::new(),
+            lowers: Vec::new(),
+            entry: None,
+            hidden: false,
+        };
+        module_ir(&inst, ("", "")).map(|_| ()).map_err(|r| r.what)
+    }
+
+    const HEAD: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+    /// A module of one function of the given type with the given body.
+    fn one(params: &[u8], results: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut m = HEAD.to_vec();
+        let mut ty = vec![0x01, 0x60, params.len() as u8];
+        ty.extend_from_slice(params);
+        ty.push(results.len() as u8);
+        ty.extend_from_slice(results);
+        m.push(0x01);
+        m.push(ty.len() as u8);
+        m.extend_from_slice(&ty);
+        m.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        let mut code = vec![0x00];
+        code.extend_from_slice(body);
+        code.push(0x0b);
+        m.push(0x0a);
+        m.push(code.len() as u8 + 2);
+        m.push(0x01);
+        m.push(code.len() as u8);
+        m.extend_from_slice(&code);
+        m
+    }
+
+    #[test]
+    fn a_value_left_at_the_end_of_a_block_is_refused() {
+        // (block (result i32) (i32.const 1) (i32.const 2))
+        let e = translate(&one(&[], &[0x7f], &[0x02, 0x7f, 0x41, 0x01, 0x41, 0x02, 0x0b])).unwrap_err();
+        assert!(e.contains("left on the stack"), "{e}");
+    }
+
+    #[test]
+    fn reading_past_a_blocks_values_is_refused() {
+        // (i32.const 1) (block (drop) (i32.const 2))
+        let e = translate(&one(&[], &[0x7f], &[0x41, 0x01, 0x02, 0x40, 0x1a, 0x41, 0x02, 0x0b])).unwrap_err();
+        assert!(e.contains("reading past"), "{e}");
+    }
+
+    #[test]
+    fn a_one_armed_if_whose_arity_changes_is_refused() {
+        // (local.get 0) (if (result i32) (then (i32.const 1)))
+        let e = translate(&one(&[0x7f], &[0x7f], &[0x20, 0x00, 0x04, 0x7f, 0x41, 0x01, 0x0b])).unwrap_err();
+        assert!(e.contains("no `else`"), "{e}");
+    }
+
+    #[test]
+    fn unreachable_code_is_still_typed() {
+        // unreachable (i64.const 1) (i32.add)
+        let e = translate(&one(&[], &[0x7f], &[0x00, 0x42, 0x01, 0x6a])).unwrap_err();
+        assert!(e.contains("wanting a `i32` where the stack has a `i64`"), "{e}");
+    }
+
+    #[test]
+    fn a_branch_table_with_uneven_targets_is_refused() {
+        // (block (result i32) (i32.const 1) (block (local.get 0) (br_table 0 1 0)) (i32.const 2))
+        let body = [0x02, 0x7f, 0x41, 0x01, 0x02, 0x40, 0x20, 0x00, 0x0e, 0x02, 0x00, 0x01, 0x00, 0x0b, 0x41, 0x02, 0x0b];
+        let e = translate(&one(&[0x7f], &[0x7f], &body)).unwrap_err();
+        assert!(e.contains("`br_table`"), "{e}");
+    }
+
+    #[test]
+    fn values_pushed_after_a_branch_still_count() {
+        // (block (result i32) (i32.const 1) (br 0) (i32.const 2) (i32.const 3))
+        let body = [0x02, 0x7f, 0x41, 0x01, 0x0c, 0x00, 0x41, 0x02, 0x41, 0x03, 0x0b];
+        let e = translate(&one(&[], &[0x7f], &body)).unwrap_err();
+        assert!(e.contains("left on the stack"), "{e}");
+    }
+
+    #[test]
+    fn a_conditional_branch_keeps_its_values() {
+        // (block (result i32) (i32.const 1) (i32.const 2) (br_if 0 (i32.const 1)) (drop))
+        let body = [0x02, 0x7f, 0x41, 0x01, 0x41, 0x02, 0x41, 0x01, 0x0d, 0x00, 0x1a, 0x0b];
+        translate(&one(&[], &[0x7f], &body)).unwrap();
+    }
+
+    #[test]
+    fn a_block_takes_its_parameters_from_the_stack() {
+        // (i32.const 1) (block (param i32) (result i32))
+        let mut m = HEAD.to_vec();
+        m.extend_from_slice(&[0x01, 0x0a, 0x02, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x01, 0x7f]);
+        m.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        m.extend_from_slice(&[0x0a, 0x09, 0x01, 0x07, 0x00, 0x41, 0x01, 0x02, 0x01, 0x0b, 0x0b]);
+        translate(&m).unwrap();
+    }
+
+    #[test]
+    fn code_after_a_branch_is_dropped_rather_than_written() {
+        // (block (result i32) (i32.const 1) (br 0) (i32.const 2))
+        let body = [0x02, 0x7f, 0x41, 0x01, 0x0c, 0x00, 0x41, 0x02, 0x0b];
+        translate(&one(&[], &[0x7f], &body)).unwrap();
     }
 }

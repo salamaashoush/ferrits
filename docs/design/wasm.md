@@ -109,7 +109,17 @@ here there is one error class, and the export wrapper converts.
 Every instruction checks the types of the operands it pops, so a module whose
 widths do not line up is refused by name and offset rather than translated
 into IR that miscompiles, and that check found a wrong row in this compiler's
-own conversion table. The section order is not the numeric order of the ids
+own conversion table. The rest of validation is the operand stack's shape,
+and node is the reference for which modules are refused. An instruction may
+read down to the height its innermost scope started at and no further. A
+scope's results are taken at its `end` and nothing may be left above the
+height, every target of a `br_table` takes what its default takes, an `if`
+with no `else` answers what it was given, and a scope's parameters are on
+the stack when it opens. Code after an `unreachable` or a branch is walked
+under the same checks with the polymorphic stack the specification gives it,
+which answers a value of whatever type is asked for, and nothing of it is
+written, since nothing reaches it. `tests` in `emit.rs` are the modules node
+refuses and the two it does not. The section order is not the numeric order of the ids
 (the tag section is 13 and sits between memory and global; the data count is
 12 and comes before the code), and a comparison of the ids refused every
 module with either.
@@ -680,13 +690,5 @@ own web platform under Emscripten and a different host from WASI. A `.wasm`
 inside a `.wasm` build is refused, the reader's IR being the native
 personality's shape.
 
-Under the reader, validation beyond operand types: stack height, the
-arity a branch carries, whether a `br` target's types match, and the
-polymorphic stack after unreachable code. A module invalid in one of those ways may still be
-translated, and what comes out is undefined rather than refused. The emitter
-already walks the operand stack with a type on every value and a height per
-block, so what it needs is the branch-arity check at `br`, `br_if` and
-`br_table` and a height check at each `end`, and node is the reference for
-which modules are refused. That is the sharpest edge here and the first thing
-to close. Threads over the shared count, the guard-page measurement, and the
-GC proposal as its own heap follow it in that order.
+Under the reader, threads over the shared count, the guard-page
+measurement, and the GC proposal as its own heap, in that order.
