@@ -142,6 +142,25 @@ out=$("$BIN" run "$@" benchmarks/gfx/pace.ts 2>&1) || {
 echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
 echo "$out" | grep -q '^pace: ok$'
 
+# And the same again in a page, where the frame is the browser's animation
+# frame and the interval the page's own timer, on the quiet machine the
+# rate needs; the browser gate holds the pixels and leaves the rate to here.
+if [ -n "${TSLLVM_CHROME:-}" ] || command -v google-chrome-stable >/dev/null 2>&1 \
+   || command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1; then
+  if [ -n "${WASI_SDK_PATH:-}" ] || [ -d /opt/wasi-sdk ] || ls -d "$HOME"/.local/share/wasi-sdk* >/dev/null 2>&1; then
+    out=$(TSLLVM_HEADLESS=1 "$BIN" run --target wasm32-browser "$@" benchmarks/gfx/pace.ts 2>&1) || {
+      echo "$out"
+      exit 1
+    }
+    echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
+    echo "$out" | grep -q '^pace: ok$'
+  else
+    echo "gfx: no wasi-sdk, skipping the page's pacing"
+  fi
+else
+  echo "gfx: no Chrome, skipping the page's pacing"
+fi
+
 # And the controls respond. `golden.ts` checks the marshalling and `coexist.ts`
 # the timing; neither says whether a click does anything. raylib's automation
 # events set the input state directly, so this clicks its own buttons.

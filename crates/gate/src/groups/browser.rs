@@ -59,11 +59,14 @@ impl Drop for Page {
 }
 
 /// The graphics programs that draw and then exit, each held to its own
-/// verdict rather than to node, which cannot run `tsllvm:gfx`.
+/// verdict rather than to node, which cannot run `tsllvm:gfx`. Not
+/// `pace.ts`: its claim is a rate, and eight SwiftShader pages beside the
+/// rest of a parallel gate answer the machine's load rather than the
+/// loop's pacing; `just gfx` runs it in a page on a quiet machine, as it
+/// runs `coexist.ts` natively.
 const GFX: &[(&str, &str)] = &[
     ("benchmarks/gfx/golden.ts", "golden: ok"),
     ("benchmarks/gfx/interact.ts", "interact: ok"),
-    ("benchmarks/gfx/pace.ts", "pace: ok"),
     ("benchmarks/gfx/overhead_shaped.ts", "frames"),
 ];
 
@@ -190,7 +193,11 @@ fn on_its_own(ctx: &Ctx, p: &Program, verdict: &str) -> Outcome {
     let text = String::from_utf8_lossy(&out.stdout);
     if out.status != Some(0) {
         let fails: Vec<&str> = text.lines().filter(|l| l.starts_with("FAIL")).take(6).collect();
-        let shown = if fails.is_empty() { crate::build::head(&text, 6) } else { fails.join("\n") };
+        // raylib's own log comes first and says nothing about a failure;
+        // the program's verdict is at the end.
+        let said: Vec<&str> = text.lines().filter(|l| !l.starts_with("INFO:") && !l.trim().is_empty()).collect();
+        let tail = said.iter().rev().take(6).rev().copied().collect::<Vec<_>>().join("\n");
+        let shown = if fails.is_empty() { tail } else { fails.join("\n") };
         return Outcome::Fail(format!("exit {}\n{shown}", out.shell_status()));
     }
     if !text.lines().any(|l| l.contains(verdict)) {

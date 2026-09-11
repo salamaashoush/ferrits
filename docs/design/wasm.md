@@ -1057,9 +1057,12 @@ and held to node's output and exit status; a refusal by name passes with
 the refusal as its note, and `engine-lacks: browser <what>` marks what a
 page has not got. Then `benchmarks/gfx/golden.ts`, the pixel gate, runs in
 a page and is held to `golden: ok`, which is the same pixels it answers
-natively less the wireframe, and `interact.ts`, `pace.ts` and the frame
-benchmark are held to their own verdicts. The group skips by name without
-wasi-sdk or without a Chrome on the path or in `TSLLVM_CHROME`.
+natively less the wireframe, and `interact.ts` and the frame benchmark
+are held to their own verdicts. The group skips by name without wasi-sdk
+or without a Chrome on the path or in `TSLLVM_CHROME`. `pace.ts` is a
+rate, which eight SwiftShader pages beside a parallel gate cannot hold,
+so `just gfx` runs it in a page on a quiet machine, as it runs
+`coexist.ts` natively.
 
 ## What is left
 
