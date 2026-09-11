@@ -391,8 +391,8 @@ this is the one that is not.
 ## How it is held
 
 `tests/wasm/*/main.ts`, one directory per area (`compute`, `memory`,
-`memories`, `simd`, `exceptions`, `traps`, `wasi`, `imports`, `component`),
-byte-identical to node; the
+`memories`, `simd`, `exceptions`, `traps`, `wasi`, `imports`, `threads`,
+`component`), byte-identical to node; the
 WASI case has a `main.reference.ts` beside it, node having no way to hand an
 import object through the ESM integration. `tests/leaks/wasm_memory.ts` and
 `wasm_exceptions.ts` hold `live=` flat in the turn count, the second covering
@@ -692,7 +692,13 @@ No engine starts and a thread is a `pthread`, so the four milliseconds at
 eight are the spawn and the atomics the guest's own pool pays. The gate is
 `hosted threads` in the `wasm` group, the threaded corpus built for the
 triple and hosted by the reader with the pool eight wide, held to node or
-to the native build as the wasmtime run is.
+to the native build as the wasmtime run is. A program hosting a module
+that imports `wasi.thread-spawn` is in the thread sanitiser's corpus as
+well, which is what holds the spawn's own bookkeeping: the id it answers
+was once read back through the record the new thread frees first, a race
+the sanitiser reports by ordering where the gate under load reported it
+one run in eight. `tests/wasm/threads/` is a hand-written module spawning
+a thousand threads into one shared word.
 
 Which engine is the awkward part. A module here throws through the
 exception-handling proposal, which wasmtime compiles from 37, and a

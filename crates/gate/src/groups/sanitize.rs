@@ -74,7 +74,9 @@ pub fn tsan_checks(ctx: &Ctx) -> Vec<Check> {
 }
 
 /// Every program that starts a thread, which is this group's corpus and
-/// the `wasm` group's for the threaded triple.
+/// the `wasm` group's for the threaded triple: one naming a thread surface,
+/// or one hosting a module that imports `wasi.thread-spawn`, whose threads
+/// are the host's too.
 pub fn threaded_programs(ctx: &Ctx) -> Vec<std::path::PathBuf> {
     let mut all = Vec::new();
     crate::program::ts_files_recursive(&ctx.root.join("examples"), &mut all);
@@ -101,8 +103,21 @@ pub fn threaded_programs(ctx: &Ctx) -> Vec<std::path::PathBuf> {
                 return false;
             }
             std::fs::read_to_string(p).is_ok_and(|s| s.contains("node:worker_threads") || s.contains("tsllvm:parallel"))
+                || (under_program_dir && hosts_threaded_module(p))
         })
         .collect()
+}
+
+/// Whether a module beside the program imports `wasi.thread-spawn`, read
+/// off the bytes: an import's name is written out in the binary as it is.
+fn hosts_threaded_module(main: &std::path::Path) -> bool {
+    let Some(dir) = main.parent() else { return false };
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|e| {
+        let path = e.path();
+        path.extension().is_some_and(|x| x == "wasm")
+            && std::fs::read(&path).is_ok_and(|b| b.windows(12).any(|w| w == b"thread-spawn"))
+    })
 }
 
 fn no_races(ctx: &Ctx, p: &Program) -> Outcome {

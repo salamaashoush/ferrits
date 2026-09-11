@@ -236,17 +236,23 @@ int32_t ts_wasi_thread_spawn(TsWasmMemory *m, TsWasmThreadEntry entry, int32_t a
   if (!t) return -ENOMEM;
   t->entry = entry;
   // Ids from one, below 2^29, as `wasi:thread-spawn` says a host hands out.
-  t->tid = (__atomic_fetch_add(&next_tid, 1, __ATOMIC_RELAXED) & 0x1fffffff);
-  if (t->tid == 0) t->tid = 1;
+  int32_t tid = (__atomic_fetch_add(&next_tid, 1, __ATOMIC_RELAXED) & 0x1fffffff);
+  if (tid == 0) tid = 1;
+  t->tid = tid;
   t->arg = arg;
   pthread_t thread;
-  if (pthread_create(&thread, NULL, wasm_thread, t) != 0) {
-    int e = errno;
+  // The thread owns `t` from the moment it exists and frees it as its
+  // first act, so nothing here reads through it once `pthread_create` has
+  // answered: under load the child ran first and the id answered was
+  // whatever the allocator had written over the freed block, which
+  // wasi-libc read as a failed spawn.
+  int e = pthread_create(&thread, NULL, wasm_thread, t);
+  if (e != 0) {
     free(t);
-    return -(e ? e : EAGAIN);
+    return -e;
   }
   pthread_detach(thread);
-  return t->tid;
+  return tid;
 }
 
 [[noreturn]] void ts_wasm_trap(const char *message) {
