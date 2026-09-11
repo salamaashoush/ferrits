@@ -293,11 +293,12 @@ Each is a compile error naming itself today.
    ([design/network.md](design/network.md)). Express and Fastify are one error
    each away and both errors are structural: a computed `require` and a genuine
    import cycle.
-3. **The rest of WebAssembly under the target and the reader**: `wasm-opt`
-   on a component, preview 3's cooperative threads once wasi-sdk builds
-   them, `wasi:http` in the reader once a program here imports it, and the
-   reader's smaller refusals, a multi-value export, a `v128` or a reference
-   crossing the boundary and `table.init` ([design/wasm.md](design/wasm.md)).
+3. **The rest of WebAssembly under the target and the reader**: preview
+   3's cooperative threads once wasi-sdk builds them, a `v128` or a
+   reference crossing the boundary, `WebAssembly.Table` and
+   `WebAssembly.Global` to supply an imported table or global, and a
+   request body streaming into a component rather than crossing whole
+   ([design/wasm.md](design/wasm.md)).
 4. **Reference counting's third transformation**, reuse, and owned parameters
    at the remaining sites, so a tail call whose argument is counted stops
    blowing the stack ([design/refcount.md](design/refcount.md),

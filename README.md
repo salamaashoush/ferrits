@@ -838,12 +838,14 @@ sandbox: a module reaches nothing it cannot name from a descriptor it was
 given, an absolute path is refused, and a `..` that would climb past the root
 is refused rather than followed. A WASI 0.2 or 0.3 component is read the
 same way: its instances are linked where the program is compiled, its
-`wasi:*` imports are lowered onto the same host, and `start` calls its
-`wasi:cli/run`. There is one host and three ABIs over it: preview 1's flat
-calls, 0.2's resources and pollables, and 0.3's subtasks, streams, futures
-and waitable sets, the last of which the reader drives while the guest is
-inside a call. Every program this compiler builds for `wasm32-wasip2` and
-`wasm32-wasip3` is fed back through it.
+`wasi:*` imports are lowered onto the same host, `start` calls its
+`wasi:cli/run`, and `handle` hands one exporting `wasi:http/handler` a
+`Request` and answers its `Response`, a component's own `wasi:http/client`
+going out through `fetch`. There is one host and three ABIs over it:
+preview 1's flat calls, 0.2's resources and pollables, and 0.3's subtasks,
+streams, futures and waitable sets, the last of which the reader drives
+while the guest is inside a call. Every program this compiler builds for
+`wasm32-wasip2` and `wasm32-wasip3` is fed back through it.
 
 A module's own imports are bound where the program is compiled.
 `(import "./env.ts" "log")` names a file, node's ESM integration resolving
@@ -853,7 +855,9 @@ every named function has, under the number boundary an export has, and a
 memory to the `WebAssembly.Memory` the file made with
 `new WebAssembly.Memory({ initial: 1 })`. The instance is made at the head
 of the file that imports it, after the file it imports from has run. An
-imported table or global is refused by name.
+export answering more than one value answers the tuple its results spell,
+which is the array node answers. An imported table or global is refused by
+name.
 
 Against node, the call boundary is eleven times faster and a one-shot run
 twice; a hot loop is a tie, which is the honest answer, since an optimiser and

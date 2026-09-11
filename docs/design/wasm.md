@@ -90,6 +90,18 @@ its memory and every address being the width that memory declared, with a
 cross-memory `memory.copy` counting at the narrower index type. And exception
 handling as `try_table`, `throw` and `throw_ref`.
 
+A table is three arrays in the module's own storage for what it was
+declared with, the function's number, its type and its address per entry,
+so an element segment is laid out while compiling and instantiation costs
+nothing, and it moves to the heap once it grows past that, up to the ten
+million entries node allows one. `table.init` copies from a passive
+segment kept as a constant, and `elem.drop` empties it. A 64-bit table's
+indices are the width it declared, and `table.copy` reads every entry
+before it writes, whichever way the ranges overlap. An export answering
+more than one value answers the tuple its results spell, which is the
+array node's integration answers, laid out with the program's own tuples
+so a position is where the program reads it.
+
 Threads, which is the `0xfe` prefix and a shared memory. An atomic load or
 store is the load with sequential ordering, a read-modify-write is LLVM's
 own `atomicrmw` or `cmpxchg` at the width the instruction names, widened
@@ -186,11 +198,15 @@ that owns it, with the types held against each other, so an instruction
 naming an imported memory reads the owner's buffer directly. An element
 segment aimed at an imported table moves to the table's owner with its
 entries resolved to symbols, so the shim's table is still laid out before
-the program runs; a table filled that way is refused to `table.get` and its
-siblings, an entry from another module having no index a `funcref` could
-carry. The instances then compile as modules do, one after another, and
-`WASI.start` on a component calls its `wasi:cli/run`, exiting 1 where it
-answers an error, which is what wasmtime does.
+the program runs. An entry from another module is numbered on from the
+module's own functions, so `table.get` and its siblings carry it as any
+other. Every module of a component numbers function types from one list,
+so a `call_indirect` through a shared table compares like with like. The
+instances then compile as modules do, one after another. `WASI.start` on a
+component calls its `wasi:cli/run`, exiting 1 where it answers an error,
+which is what wasmtime does. `WASI.handle` on one exporting
+`wasi:http/handler` calls its `handle` with one of the program's requests,
+which the section after next is about.
 
 A lowered import is a thunk with the flat signature the canonical ABI gives
 the function, computed from the component's own type section, calling one
@@ -298,6 +314,35 @@ through a set, a rendezvous of two ends of one stream, a cancelled read, a
 future whose reader went first, an error context, each writing a letter.
 wasmtime 48 runs both components to the same lines, which is how the
 expectations were checked.
+
+`wasi:http` 0.3 is hosted over the same engine. A request and a response
+are each a header list, a body stream and a future for the trailers,
+which `runtime/wasi3_http.c` holds as the four resources `types` declares,
+forty rows in `host.rs` beside the ninety-four of the rest of 0.3. There
+are two ways across the boundary. `WASI.handle(m, request)` is the
+program's: a component exporting `wasi:http/handler` is handed one of the
+runtime's own `Request`s, made into the resource its `handle` takes, and
+answers a promise of a `Response` made from the resource it returned,
+status, headers and body, or rejected with the `error-code` it named.
+Node's `WASI` has no such member, its own instantiating no component, so
+a program declares it for tsc with an augmentation of `node:wasi`, which
+this compiler takes as the redeclaration of a member it builds and
+nothing more. `client.send` is the component's: the request it built goes
+out through the runtime's own `fetch`, in `runtime/wasi3_send.c`, apart
+because `fetch` is where the record layer is linked and a component that
+only answers requests should carry none of it. A body crosses whole. The
+reader drives a task to its end inside one call of the program. So a
+request's bytes are collected before the task starts, a response's before
+the promise settles, and a `send` goes out once the guest has closed the
+body it sends. The program's own loop is turned inside the call, so a
+server the same program runs can answer. A guest that waits on a `send`
+with its body still open is waiting on itself, and traps rather than
+hangs. The engine names nothing of HTTP. What `wasi_host.h` gives the
+http unit is a body the guest writes read into memory, a body the host
+holds produced from memory, a future the guest writes and the host only
+reads, and a call that finishes once the guest has done something only it
+does. `tests/wasm/http3/` is an echoing handler and a proxying one, the
+second sending to a server the program runs.
 
 ## An import is a source file's export
 
@@ -430,19 +475,17 @@ byte.
   export of the file the name resolves to. Inside a component each import
   is bound to the instance that defines it, and a shared memory is the
   host's to make. A shared memory with no maximum, which the proposal
-  forbids. `table.init`,
-  since an element segment is laid out at compile time, which is why a table
-  costs nothing to instantiate. A table of more than 2^20 entries, and a
-  64-bit table, a table being three arrays in the module's own storage. An
-  export answering more than one value, which would want a `Ty::Tuple` and a
-  rule for the order. A `v128` or a reference crossing into TypeScript in
-  either direction, and a tag carrying a `v128` or an `exnref`.
+  forbids. A table declared with more than ten million entries, which is
+  node's own limit on one and the most this compiler writes out. A `v128`
+  or a reference crossing into TypeScript in either direction, and a tag
+  carrying a `v128` or an `exnref`.
 - **Of a component.** A resource the component defines itself, a nested
   component with definitions of its own, a string encoding other than
   UTF-8, an import that is not a `wasi:*` interface, a `wasi:*` interface
-  at a version other than 0.2 or 0.3, the `thread.*` built-ins, which no
-  toolchain builds yet, and `wasi:http`, which no program this compiler
-  builds imports. A stream of strings or lists between two instances,
+  at a version other than 0.2 or 0.3, and the `thread.*` built-ins, which
+  no toolchain builds yet. `wasi:http/handler` as an import, which is what
+  a middleware asks of the host and nothing here supplies. A stream of
+  strings or lists between two instances,
   which would need relowering, and a stream or future of anything but
   numbers within one instance, which the ABI forbids. Each is named at its
   byte.
@@ -813,11 +856,15 @@ object_fields        12 ms        12 ms    73,373      63,948
 Twelve percent of size on every row, nothing lost anywhere, and the
 allocation row's own loop halves, 7.0 ms to 3.6, which is binaryen's
 inlining reaching what LLVM's did not across the runtime's small helpers.
-So it is on wherever it is found. It is not on the component targets,
-wasm-opt reading a core module and a component being what
-`wasm-component-ld` wrapped, and it is not a build's dependency: a machine
-without it builds the same program a little larger, and the gate on such a
-machine holds that one.
+So it is on wherever it is found. On the component targets the link is
+two steps, because wasm-opt reads a core module and a component is what
+`wasm-component-ld` wrapped. The linker is handed a linker by path. The
+path is a script the driver writes into the link's scratch directory,
+which runs the SDK's own wasm-ld and then wasm-opt over the module it
+wrote, before the component is wrapped around it. The custom sections the
+wrapping reads survive, wasm-opt copying what it does not understand. It
+is not a build's dependency: a machine without it builds the same program
+a little larger, and the gate on such a machine holds that one.
 
 ### What it costs
 
@@ -845,10 +892,10 @@ Cranelift's over the same bump allocator plus the bounds check on every
 load, and every row is under half of node. A component costs nothing on
 compute and a millisecond on the rows that are all allocation, which is the
 adapter's `cabi_realloc` in front of the same bump allocator. What it costs
-is size: a hello world is 45 KB as a preview 1 module, 86 as a preview 2
-component and 105 as preview 3, the difference being the adapter and the
-libc's bridge; `hello.ts` with a class, a map, a throw and
-`JSON.stringify` is 73, 115 and 134.
+is size, with wasm-opt over all three: a hello world is 38 KB as a preview
+1 module, 72 as a preview 2 component and 91 as preview 3, the difference
+being the adapter and the libc's bridge; `hello.ts` with a class, a map, a
+throw and `JSON.stringify` is 62, 97 and 116.
 
 ### How it is held
 
@@ -894,22 +941,19 @@ fixed, and the second half of this group is what holds them.
 
 ## What is left
 
-Under the target, in the order they are worth doing. `wasm-opt` on a
-component, which wants the core module optimised before the linker wraps
-it and so a link in two steps. Preview 3's async surface, which wasi-libc
-bridges today and a runtime written against `stream` and `future` would not
-need bridged, and preview 3's cooperative threads once wasi-sdk builds
-them, which is where a threaded module goes when the engines that run
-wasi-threads are gone. Under the reader, `wasi:http`, whose 0.3 shape is
-a request and a response over the same streams and which nothing this
-compiler builds imports yet. A browser build of `tsllvm:gfx`, which is raylib's
-own web platform under Emscripten and a different host from WASI. A `.wasm`
-inside a `.wasm` build is refused, the reader's IR being the native
-personality's shape.
+Under the target, in the order they are worth doing. Preview 3's async
+surface, which wasi-libc bridges today and a runtime written against
+`stream` and `future` would not need bridged, and preview 3's cooperative
+threads once wasi-sdk builds them, which is where a threaded module goes
+when the engines that run wasi-threads are gone. A browser build of
+`tsllvm:gfx`, which is raylib's own web platform under Emscripten and a
+different host from WASI. A `.wasm` inside a `.wasm` build is refused,
+the reader's IR being the native personality's shape.
 
-Under the reader, the smaller refusals in the order a program meets them:
-an export answering more than one value, a `v128` or a reference crossing
-the boundary, `table.init`, a table past 2^20 entries or 64-bit, and an
-imported table or global once `WebAssembly.Table` and `WebAssembly.Global`
-exist to supply one. Then the guard-page measurement, and the GC proposal
-as its own heap.
+Under the reader, in the order a program meets them. A `v128` or a
+reference crossing the boundary. An imported table or global once
+`WebAssembly.Table` and `WebAssembly.Global` exist to supply one. A
+request whose body streams into a component rather than crossing whole,
+which wants the reader's engine driven by the program's loop rather than
+inside a call, and `wasi:http/handler` as an import for a middleware.
+Then the guard-page measurement, and the GC proposal as its own heap.
