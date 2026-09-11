@@ -966,12 +966,13 @@ actually asks of a page is smaller and known exactly. rlgl under
 `GRAPHICS_API_OPENGL_ES3` calls 94 GL functions, read off the preprocessed
 unit and declared as imports by `runtime/browser/gengl.py` from the GLES
 loader header raylib vendors; the loop asks for a frame; the platform asks
-for a canvas, a title, a cursor and the clipboard. `runtime/browser/tsllvm.js`
-answers all of it in 40,575 bytes. It is the WASI a page can supply, with a
-file system in memory behind the file calls so a program writes an asset
-and raylib reads it back; the loop; the canvas with its events; and WebGL 2
-behind the 94, with objects in a table since WebGL hands out objects where
-GL hands out integers. That is miniquad's shape and wasm-bindgen's, with
+for a canvas, a title, a cursor and the clipboard; raudio asks for a
+device. `runtime/browser/tsllvm.js` answers all of it in 50,030 bytes. It
+is the WASI a page can supply, with a file system in memory behind the file
+calls so a program writes an asset and raylib reads it back; the loop; the
+canvas with its events; a Web Audio context with a worklet in it; the
+page's own `fetch`; and WebGL 2 behind the 94, with objects in a table since WebGL hands out
+objects where GL hands out integers. That is miniquad's shape and wasm-bindgen's, with
 nothing between the module and the page but what the module imports.
 
 **The loop is the page's.** A page cannot wait, and the runtime's loop was a
@@ -984,8 +985,13 @@ once a frame and `requestAnimationFrame` settles through `tsllvm_frame`,
 so the frame drawn after the `await` is drawn inside the browser's own
 frame callback at the display's time; on a desktop the same promise is
 already settled when it is answered and the `await` costs a microtask.
-`ts_run_loop` returns as soon as the top level has, which is what the
-module being a reactor rather than a command makes room for: wasi-libc's
+What the page calls is kept by `used` on each definition, since the release
+link internalises a function nothing in the module names before the backend
+reads its export name; naming them to the linker instead, which is what this
+did first, extracts the archive member defining each, and a program with no
+window carried raylib's platform for the sake of a key event it could never
+be sent. `ts_run_loop` returns as soon as the top level has, which is what
+the module being a reactor rather than a command makes room for: wasi-libc's
 `_start` would `exit` after `main`, so the page calls `_initialize` and
 then `__main_void`, the fetch of the arguments `_start` makes, and drives
 turns from there. The top level itself is a coroutine under this target,
@@ -1018,13 +1024,81 @@ its size, its events and the frame are what a later surface over WebGPU
 asks the same page for, with rlgl's 94 imports beside them rather than
 under them.
 
+**The sound card is a worklet, and the mixer stays on the page's thread.**
+miniaudio's Web Audio backend is Emscripten's: `EM_ASM` for its
+JavaScript, and for an `AudioWorklet` a pthread stack and ASYNCIFY to wait
+while the worklet loads. raudio's device here is miniaudio's custom
+backend instead, `runtime/browser/platforms/raudio_web.c`, which `raudio.c`
+includes under `TS_BROWSER` and names in `InitAudioDevice`, and it is
+asynchronous: it has no read, write or loop callback, so miniaudio starts
+no device thread and waits on nothing, which is what lets a build with no
+threads open a device at all. The worklet plays what it holds and, before
+it runs out, posts the page a request; the page calls `tsllvm_audio_pull`,
+which runs raudio's mixer into a buffer in the module's memory, and posts
+the samples back. So the mixer runs between two of the program's tasks
+exactly as an input event does, and nothing in raudio is entered while the
+program is inside it, which natively is what its mutex is for. The cost is
+a queue: the page answers only between tasks, so the worklet keeps two
+chunks of 512 frames asked for and grows that by one each time the page
+was busy long enough for it to run dry. Measured with `?trace=audio` in
+headless Chrome at 48 kHz, drawing a frame a sixtieth of a second:
+
+```
+frame busy for    queued when asking    ran dry    the context's own    output, as Chrome reports it
+ 0 ms             896 frames, 18.7 ms   0          10.7 ms              24 to 48 ms
+ 8 ms             896 frames, 18.7 ms   0          10.7 ms              40 to 48 ms
+14 ms             1,408, 29.3 ms        once       10.7 ms              40 to 48 ms
+```
+
+A sound played now is heard after what is queued, half a chunk on
+average before the next request, and the two latencies Chrome adds to
+every page. raylib's own Emscripten build takes miniaudio's default there,
+a `ScriptProcessorNode` period of 2,048 frames, 42.7 ms, before the node's
+own buffering. A context made before anyone has touched the page is
+suspended by the browser's autoplay rule, and the host resumes it on the
+first key or click; `tsllvm run` starts Chrome with that rule off. Outside
+a secure context a page has no worklet, and `audio.open()` throws there as
+it does on a machine with no sound card.
+
+**`fetch` is the page's own, and the objects are not.** Every other target
+fetches through `httpc.c`: a socket, a record layer, a parser and a redirect
+chain. A page needs none of it and has more than it, the connection pool,
+the cache, HTTP/2 and the cookie jar of the browser it is in, so
+`runtime/fetch_web.c` is the two ends and nothing between them. A request
+crosses in pieces, one import per part, and the response comes back through
+exports: a head, then the body as the page reads it, then an end or a
+failure in the browser's own words. The bytes travel through a buffer the
+module hands out, `tsllvm_fetch_room`, because a page may not allocate in
+the module's memory; `response.body` is the page's reader pushed through
+`tsi_msg_body_push`, so a consumer that stops reading stops the page's
+reader, and an `AbortController` here is one there.
+
+What that needed first was the object model standing apart from the server.
+`Headers`, `Request` and `Response` were `http.c`'s, which is 4,200 lines of
+listening socket, and they are `runtime/message.c` now: every build carries
+the objects and a build may leave out the server. That is why a preview 1
+module, which has no `listen` either, can write `new Response(body)` today
+when it could not before. The two halves share `message.h`, the structs and
+the eleven helpers the parser reads a request into, because a call per field
+would be the parse again.
+
+Two things about a page's `fetch` are the page's rather than this
+compiler's. A relative URL resolves against the page, which is what makes
+`fetch("tsllvm.js")` the fixture's whole claim and what no other target can
+do. And cross-origin is the browser's rule: a request the page's policy
+declines fails with the browser's message, where a native build would have
+connected. `redirect: "manual"` is the second, and it is a divergence
+[contract.md](contract.md) names: a browser answers an opaque redirect,
+status 0 and no headers, where node answers the 3xx itself.
+
 **What the target refuses by name** is what a page has not got: the socket
-units and everything over them, which is `node:net`, `node:http`, `fetch`,
-`WebSocket` and `tsllvm:sql`; `node:child_process`, the terminal surfaces,
-`node:ffi`, an addon, a nested `.wasm`; and `tsllvm:gfx/audio`, raudio's
-device being miniaudio's Web Audio backend written against Emscripten.
-`node:fs` is not refused: the file calls go to a volume in memory rooted at
-`/` with `/tmp` in it, which lives as long as the page.
+units and everything over them, which is `node:net`, `node:http`,
+`node:http2`, `node:dgram`, `node:dns`, `node:tls`, `WebSocket`,
+`EventSource` and `tsllvm:sql`; `node:child_process`, the terminal surfaces,
+`node:ffi`, an addon, and a nested `.wasm`. Each carries a page's own reason
+rather than WASI's, since a page has no socket at all where preview 1 merely
+has no `connect`. `node:fs` is not refused: the file calls go to a volume in
+memory rooted at `/` with `/tmp` in it, which lives as long as the page.
 
 Three things the page found, none of them in the JavaScript. wasi-sdk 34's
 backend turns a C call in tail position into `return_call`. For a struct
@@ -1046,9 +1120,10 @@ solid there, as raylib's own web platform draws it.
 What it costs, `--release` with wasm-opt, bytes:
 
 ```
-hello with a timer and an await      56,375 wasm     40,575 tsllvm.js
-pace.ts, a window and two labels    199,124          913,288 native, stripped
-golden.ts, the whole binding        883,562
+hello with a timer and an await      73,782 wasm     50,030 tsllvm.js
+pace.ts, a window and two labels    214,814          913,288 native, stripped
+golden_audio.ts, a device and a mix  424,744
+golden.ts, the whole binding        903,780
 ```
 
 **How it is held.** `just browser` is the `browser` group. Every example and
@@ -1057,8 +1132,12 @@ and held to node's output and exit status; a refusal by name passes with
 the refusal as its note, and `engine-lacks: browser <what>` marks what a
 page has not got. Then `benchmarks/gfx/golden.ts`, the pixel gate, runs in
 a page and is held to `golden: ok`, which is the same pixels it answers
-natively less the wireframe, and `interact.ts` and the frame benchmark
-are held to their own verdicts. The group skips by name without wasi-sdk
+natively less the wireframe; `golden_audio.ts` to `golden audio: ok`,
+whose last check is the worklet having taken samples from the page; and
+`interact.ts` and the frame benchmark to their own verdicts. `tests/browser/`
+is what only a page can run, held the same way: `fetch.ts` fetches the page
+it is running in, which is a relative URL and therefore a claim node cannot
+be asked to check. The group skips by name without wasi-sdk
 or without a Chrome on the path or in `TSLLVM_CHROME`. `pace.ts` is a
 rate, which eight SwiftShader pages beside a parallel gate cannot hold,
 so `just gfx` runs it in a page on a quiet machine, as it runs
@@ -1074,11 +1153,10 @@ when the engines that run wasi-threads are gone. A `.wasm` inside a
 `.wasm` build is refused, the reader's IR being the native personality's
 shape.
 
-Under the browser. `fetch` from a page, whose `Response` and `Headers`
-live in `http.c` beside the server and would have to stand on their own
-first. Audio, as a miniaudio backend of this project's own that pulls
-samples through an export into an `AudioWorklet`, which is what raylib's
-device would need to be free of Emscripten. The DOM as a surface,
+Under the browser. `WebSocket` and `EventSource` over the page's own, which
+is the same shape `fetch` took and the same two ends: `ws.c` and
+`eventsource.c` are socket units and a page has neither the socket nor the
+need. The DOM as a surface,
 `tsllvm:dom` generated from WebIDL the way `tsllvm:gfx` is from
 `raylib.h`. It would sit over one builtin type holding a JavaScript value
 by index in a table the page keeps, a string crossing as bytes and a

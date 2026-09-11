@@ -1,9 +1,8 @@
 // The audio half of the gfx gate, on its own because a device is not a
 // screen: `golden.sh` runs it natively after `golden.ts`, and a machine
-// without an audio device skips the device half rather than fails. It is
-// apart from the pixels so that `golden.ts` is also what the browser gate
-// runs, where `tsllvm:gfx/audio` is refused by name; `docs/design/gfx.md`
-// "How it is checked" has the shape.
+// without an audio device skips the device half rather than fails. The
+// browser gate runs it in a page as well, where the device is a Web Audio
+// worklet; `docs/design/gfx.md` "How it is checked" has the shape.
 //
 //     tsllvm run benchmarks/gfx/golden_audio.ts
 
@@ -104,9 +103,19 @@ function check(name: string, got: string, want: string): void {
     // Music, which is decoded as it plays and needs `update` every frame.
     const music = Music.fromMemory(".wav", wav(samples, 22050, 1));
     check("music knows how long it is", `${music.length.toFixed(1)}`, "0.1");
+    music.looping = true;
     music.play({ volume: 0 });
     music.update();
     check("and plays", `${music.playing}`, "true");
+    // The position is what the device has taken, on its own clock: a thread
+    // natively and a worklet asking the page in a browser. Everything above
+    // holds with a device that never asks for a sample.
+    const began = performance.now();
+    while (music.position === 0 && performance.now() - began < 2000) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      music.update();
+    }
+    check("and the device takes its samples", `${music.position > 0}`, "true");
     music.stop();
     music.unload();
 

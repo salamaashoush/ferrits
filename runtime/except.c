@@ -312,12 +312,16 @@ void tsi_print_error(const char *what, void *exc) {
   fputc('\n', stderr);
 }
 
+void *tsi_error_named(const char *name, const char *message);
+
+// An `Error` the runtime made, which is what every rejection a helper writes
+// carries. It is `tsi_error_named` with the base name because the name is a
+// field a program reads: an object with the message filled in and the name
+// left null answered `.name` as a string that is not there, and printing one
+// walked whatever the null pointed at. The two were separate for as long as
+// nothing asked.
 void *tsi_error_new(const char *message) {
-  if (!tsi_error_size) return NULL;
-  TsString *msg = ts_str_new_lit(message);
-  void *e = tsi_error_alloc();
-  memcpy((char *)e + tsi_error_msg_off, &msg, sizeof msg);
-  return e;
+  return tsi_error_named("Error", message);
 }
 
 // Shared by immediate throws and asynchronous rejections. The name chooses

@@ -298,16 +298,21 @@ pub fn runtime_units(
     // name, finds nothing beside itself, and takes `runtime/browser/`'s,
     // which is this project's platform over the page. The GL profile is ES
     // 3.0, which is WebGL 2, and its headers are the import declarations
-    // under the same directory.
+    // under the same directory. miniaudio is built with its custom backend
+    // alone, which is the page's device in `raudio_web.c`: every other one
+    // is a sound server's or Emscripten's, and its null backend would want
+    // a thread.
     let browser = tc.wasm.as_ref().is_some_and(|w| w.browser);
-    let platform: [String; 3] = if browser {
-        [
+    let platform: Vec<String> = if browser {
+        vec![
             "-DPLATFORM_WEB".to_string(),
             "-DGRAPHICS_API_OPENGL_ES3".to_string(),
             format!("-I{}", super::pack::runtime_dir().join("browser").display()),
+            "-DMA_ENABLE_ONLY_SPECIFIC_BACKENDS".to_string(),
+            "-DMA_ENABLE_CUSTOM".to_string(),
         ]
     } else {
-        ["-DPLATFORM_DESKTOP_GLFW".to_string(), "-DGRAPHICS_API_OPENGL_33".to_string(), "-D_GLFW_X11".to_string()]
+        vec!["-DPLATFORM_DESKTOP_GLFW".to_string(), "-DGRAPHICS_API_OPENGL_33".to_string(), "-D_GLFW_X11".to_string()]
     };
     let raylib_flags: Vec<String> = vendor_flags
         .iter()
@@ -400,19 +405,23 @@ pub fn runtime_units(
     // program that reaches one by name rather than letting the link say it
     // eight hundred symbols later.
     // The browser is the one target away from this machine that raylib is
-    // built for: WebGL is the driver and the page is the window system, so
-    // the units come back, minus GLFW, which is the desktop's window system,
-    // and raudio, whose Web Audio backend is written against Emscripten.
+    // built for: WebGL is the driver, the page is the window system and Web
+    // Audio the sound card, so the units come back, minus GLFW, which is the
+    // desktop's window system.
     if tc.cross() {
         let browser = tc.wasm.as_ref().is_some_and(|w| w.browser);
         units.retain(|u| {
             if browser {
-                u.name != "vendor/raylib/rglfw.c" && u.name != "vendor/raylib/raudio.c"
+                u.name != "vendor/raylib/rglfw.c"
             } else {
                 let n = u.obj.as_str();
                 !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
             }
         });
+    }
+    // The page's own units, which every build that is not a page leaves out.
+    if !browser {
+        units.retain(|u| !BROWSER_ONLY.contains(&u.name.as_str()));
     }
     // And a WebAssembly build leaves out every unit that needs what its
     // WASI has not got, which `WASM_ABSENT` and `WASIP1_ABSENT` list by
@@ -443,8 +452,14 @@ pub fn wasm_absent(name: &str, w: &Wasm) -> bool {
 ///
 /// What no WASI has, and what preview 1 has not.
 pub fn wasm_absent_units(w: &Wasm) -> impl Iterator<Item = (&'static str, &'static str)> {
-    let gfx: &[(&str, &str)] = if w.browser { BROWSER_ABSENT } else { WASI_ABSENT_GFX };
-    let sockets: &[(&str, &str)] = if w.sockets() { &[] } else { WASIP1_ABSENT };
+    let gfx: &[(&str, &str)] = if w.browser { &[] } else { WASI_ABSENT_GFX };
+    let sockets: &[(&str, &str)] = if w.sockets() {
+        &[]
+    } else if w.browser {
+        BROWSER_ABSENT
+    } else {
+        WASIP1_ABSENT
+    };
     let threads: &[(&str, &str)] = if w.threads { &[] } else { WASM_ABSENT_UNTHREADED };
     WASM_ABSENT.iter().chain(gfx).chain(sockets).chain(threads).copied()
 }
@@ -498,33 +513,6 @@ pub const WASI_ABSENT_GFX: &[(&str, &str)] = &[
     ("gfx_gui.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
 ];
 
-/// The helpers a browser build refuses by name from a unit it carries.
-///
-/// The two audio device calls are written in `gfx.c` beside the window's,
-/// under `#if !TS_BROWSER`, and `driver::wasm_refusal` reads this list as
-/// it reads the absent units' sources.
-pub const BROWSER_ABSENT_HELPERS: &[(&str, &str)] = &[
-    ("ts_gfx_init_audio_device", "`tsllvm:gfx/audio`: a browser build has no audio yet"),
-    ("ts_gfx_close_audio_device", "`tsllvm:gfx/audio`: a browser build has no audio yet"),
-];
-
-/// The symbols the page calls with an event.
-///
-/// Each is defined by raylib's platform over the page in
-/// `runtime/browser/platforms/rcore_web.c` and exported under its `tsllvm_`
-/// name by the attribute on it; the link asks for each if it is defined,
-/// since a program that draws nothing links no platform.
-pub const BROWSER_INPUT_EXPORTS: &[&str] = &[
-    "tsi_web_key", "tsi_web_char", "tsi_web_mouse_button", "tsi_web_mouse_move", "tsi_web_wheel",
-    "tsi_web_pointer_lock", "tsi_web_touch_point", "tsi_web_touch_count", "tsi_web_resize",
-    "tsi_web_focus", "tsi_web_fullscreen_change",
-];
-
-/// What a browser build leaves out on top of `WASM_ABSENT`.
-pub const BROWSER_ABSENT: &[(&str, &str)] = &[
-    ("gfx_audio.c", "`tsllvm:gfx/audio`: raylib's device is miniaudio's, whose Web Audio backend is written against Emscripten; a browser build has no audio yet"),
-];
-
 /// The units a preview 1 build leaves out on top of those: everything over
 /// a socket.
 ///
@@ -545,6 +533,35 @@ pub const WASIP1_ABSENT: &[(&str, &str)] = &[
     ("eventsource.c", "`EventSource`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
     ("pg.c", "`tsllvm:sql`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
 ];
+
+/// The same units a page leaves out, with what a page has instead.
+///
+/// A page opens no socket at all, so the sentence a WASI build gets would be
+/// the wrong reason there; and two of these a page answers another way, which
+/// is what the second half of each line says. `fetch` is built
+/// (`BROWSER_ONLY`), so its unit's name is here for `http.request` alone.
+pub const BROWSER_ABSENT: &[(&str, &str)] = &[
+    ("net.c", "`node:net`: a page opens no socket, and nothing in a browser lets it"),
+    ("dgram.c", "`node:dgram`: a page opens no socket, and there is no UDP in a browser at all"),
+    ("dns.c", "`node:dns`: a page resolves no names; a URL handed to `fetch` is the browser's to resolve"),
+    ("tls.c", "`node:tls`: a page opens no socket for it to be a transform on; `https` in a URL is the browser's own"),
+    ("http.c", "`node:http`'s server: a page listens for nothing"),
+    ("httpc.c", "`node:http`'s client: a page opens no socket, and `fetch` there is the page's own"),
+    ("http2.c", "`node:http2`: a page opens no socket; the browser speaks HTTP/2 for `fetch` itself"),
+    ("ws.c", "`WebSocket`: a page has one of its own and this build does not reach it yet"),
+    ("sse.c", "server-sent events: a page opens no socket"),
+    ("eventsource.c", "`EventSource`: a page has one of its own and this build does not reach it yet"),
+    ("pg.c", "`tsllvm:sql`: a page opens no socket, so there is no server to reach"),
+];
+
+/// The units only a page carries.
+///
+/// `fetch` in a page is the page's own, which is a different implementation
+/// and not a missing one: `httpc.c` is absent under the target and this
+/// answers the two entry points it would have. `driver::wasm_refusal` reads
+/// what a unit here defines and takes those names back off the absent list,
+/// so a program that fetches is refused under preview 1 and built here.
+pub const BROWSER_ONLY: &[&str] = &["fetch_web.c"];
 
 /// The vendored directories no WASI build carries.
 pub const WASM_ABSENT_VENDOR: &[&str] = &["vendor/raylib/", "vendor/raygui/", "vendor/termbox2/"];
@@ -573,10 +590,10 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 83] = [
+pub const RUNTIME_UNITS: [&str; 85] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "symbol.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "formdata.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
-    "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
+    "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "message.c", "http.c", "httpc.c", "fetch_web.c", "ws.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "wasi1.c", "wasi2.c", "wasi3.c", "wasi3_http.c", "wasi3_send.c", "tui.c", "pty.c", "assert.c",
     // The structured clone's runtime half: the memo, and the three array

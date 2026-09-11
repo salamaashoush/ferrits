@@ -13,7 +13,13 @@
 #include <stdint.h>
 
 #define TS_WEB_IMPORT(name) __attribute__((import_module("tsllvm"), import_name(name)))
-#define TS_WEB_EXPORT(name) __attribute__((export_name(name)))
+// `used` is what keeps an export through the release link: LTO internalises
+// a definition nothing in the module names before the backend reads
+// `export_name`, and a page then finds no `tsllvm_frame` to call. Naming
+// them to the linker instead extracts the archive member that defines each,
+// so a program with no window linked raylib's platform for the sake of a
+// key event it can never get.
+#define TS_WEB_EXPORT(name) __attribute__((export_name(name), used))
 
 // The loop. `request_frame` asks for one animation frame, which the page
 // answers by calling `tsllvm_frame`; `exit` is `proc_exit` with the
@@ -35,3 +41,29 @@ TS_WEB_IMPORT("cursor_kind") void tsi_web_cursor_kind(int32_t kind);
 TS_WEB_IMPORT("open_url") void tsi_web_open_url(const char *url);
 TS_WEB_IMPORT("clipboard_set") void tsi_web_clipboard_set(const char *text);
 TS_WEB_IMPORT("clipboard_get") int32_t tsi_web_clipboard_get(char *buf, int32_t cap);
+
+// The audio device, which is a Web Audio context and a worklet the page
+// keeps. `audio_open` makes them at the rate asked for, or the context's own
+// where that is 0, and answers the rate, or 0 where the page has no worklet
+// to make; outside a secure context a page has none. The worklet pulls
+// `chunk` frames at a time through `tsllvm_audio_pull` once started.
+TS_WEB_IMPORT("audio_open") int32_t tsi_web_audio_open(int32_t channels, int32_t rate, int32_t chunk);
+TS_WEB_IMPORT("audio_start") void tsi_web_audio_start(void);
+TS_WEB_IMPORT("audio_stop") void tsi_web_audio_stop(void);
+TS_WEB_IMPORT("audio_close") void tsi_web_audio_close(void);
+
+// `fetch`, which is the page's own: the request crosses in pieces and the
+// response comes back through the exports in `runtime/fetch_web.c`. `begin`
+// names the id every later call carries, `pull` is the consumer's appetite
+// turned into whether the page keeps reading, and `close` is this side
+// letting the page's own state go.
+TS_WEB_IMPORT("fetch_begin") void tsi_web_fetch_begin(int32_t id, const char *url, int32_t url_len,
+                                                      const char *method, int32_t method_len,
+                                                      int32_t follow);
+TS_WEB_IMPORT("fetch_header") void tsi_web_fetch_header(int32_t id, const char *name, int32_t name_len,
+                                                        const char *value, int32_t value_len);
+TS_WEB_IMPORT("fetch_body") void tsi_web_fetch_body(int32_t id, const char *bytes, int32_t len);
+TS_WEB_IMPORT("fetch_send") void tsi_web_fetch_send(int32_t id);
+TS_WEB_IMPORT("fetch_pull") void tsi_web_fetch_pull(int32_t id, int32_t on);
+TS_WEB_IMPORT("fetch_abort") void tsi_web_fetch_abort(int32_t id);
+TS_WEB_IMPORT("fetch_close") void tsi_web_fetch_close(int32_t id);

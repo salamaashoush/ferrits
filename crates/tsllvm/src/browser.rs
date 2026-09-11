@@ -22,10 +22,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-/// How many output posts the page has made, for the message a page that
-/// never exits gets: one that posted nothing never loaded, one that posted
-/// and stopped is the program's own wait.
+/// How many output posts the page has made, and how many requests the server
+/// has answered at all, for the message a page that never exits gets: one
+/// that asked for nothing never started, one that asked and posted nothing
+/// is a program still running, and one that posted and stopped is its own
+/// wait.
 static POSTS: AtomicUsize = AtomicUsize::new(0);
+static SERVED: AtomicUsize = AtomicUsize::new(0);
 
 use crate::fail;
 
@@ -86,6 +89,9 @@ pub fn run(module: &Path, args: &[String]) -> ! {
     cmd.arg(format!("--user-data-dir={}", profile.display()))
         .args(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync"])
         .arg("--disable-dev-shm-usage")
+        // A page's audio waits for a click or a key otherwise, which a run
+        // from a terminal is not going to give it before the program ends.
+        .arg("--autoplay-policy=no-user-gesture-required")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // A window gets the machine's GPU, which is what a person's browser
@@ -113,7 +119,8 @@ pub fn run(module: &Path, args: &[String]) -> ! {
                 if !said && started.elapsed() > std::time::Duration::from_secs(30) {
                     said = true;
                     eprintln!(
-                        "tsllvm: the page has not exited after 30 s; {} output posts received",
+                        "tsllvm: the page has not exited after 30 s; {} requests answered, {} output posts received",
+                        SERVED.load(Ordering::Relaxed),
                         POSTS.load(Ordering::Relaxed)
                     );
                 }
@@ -141,15 +148,29 @@ fn percent(s: &str) -> String {
     out
 }
 
-/// One request at a time, which is what a page loading three files and
-/// posting its output in order needs.
+/// A thread per connection, because a browser opens sockets it does not
+/// send anything on.
+///
+/// This served one connection at a time to begin with, which is all a page
+/// loading three files and posting its output in order needs, and it
+/// deadlocked on Chrome's speculative connections: a socket opened and never
+/// written to left the accept loop blocked in `read`, the page never got its
+/// module, and the run timed out having posted nothing. The page's own
+/// ordering is what keeps the output in order either way, each post being
+/// sent only once the one before it has been answered.
 fn serve(listener: TcpListener, dir: &Path, tx: mpsc::Sender<i32>) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
-        if let Some(code) = answer(&mut stream, dir) {
-            let _ = tx.send(code);
-            return;
-        }
+        let dir = dir.to_path_buf();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            // A connection nothing arrives on is given up rather than held:
+            // the browser opens one per page load that it may never use.
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+            if let Some(code) = answer(&mut stream, &dir) {
+                let _ = tx.send(code);
+            }
+        });
     }
 }
 
@@ -190,6 +211,7 @@ fn answer(stream: &mut TcpStream, dir: &Path) -> Option<i32> {
         }
         body.extend_from_slice(&chunk[..n]);
     }
+    SERVED.fetch_add(1, Ordering::Relaxed);
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if method == "POST" && path == "/tsllvm/out" {
         POSTS.fetch_add(1, Ordering::Relaxed);

@@ -282,16 +282,22 @@ and Win32 halves of GLFW, the GLES loader and the software rasteriser.
 `docs/design/gfx.md` has what that leaves out of a program, and
 `genshim.py` beside the headers is this project's and not raylib's.
 
-Two files are edited. `config.h` turns every `SUPPORT_FILEFORMAT_*` on, JPEG
+Four files are edited. `config.h` turns every `SUPPORT_FILEFORMAT_*` on, JPEG
 and FLAC included, and `SUPPORT_GPU_SKINNING` on; both are one `0` to `1`
 per line and the reasons are in `docs/design/gfx.md`. `rlgl.h`'s
 `rlSetUniformMatrices` transposes its matrices under OpenGL ES, where
 `glUniformMatrix4fv` may not be asked to: upstream uploads raylib's
 row-major matrices as they are there and transposes them back in its ES
-example shaders, so one shader could not serve a desktop and a page; the
-edit is marked `tsllvm:` in place. Refreshing is copying
-`src/` over the same set of paths from one upstream commit, keeping
-`config.h`, and then `python3 runtime/vendor/raylib/genshim.py`, which
+example shaders, so one shader could not serve a desktop and a page.
+`raudio.c` includes `runtime/browser/platforms/raudio_web.c` under
+`TS_BROWSER` and names it as miniaudio's custom backend in
+`InitAudioDevice`, which is the page's audio device, in two places of
+three lines each. `external/miniaudio.h` leaves a thread's scheduling
+priority alone under `__wasi__`, whose headers declare no scheduler, and
+that one guard is the whole edit. Every edit but `config.h`'s is marked
+`tsllvm:` in place. Refreshing is copying `src/` over the same set of
+paths from one upstream commit, keeping the four edits, and then
+`python3 runtime/vendor/raylib/genshim.py`, which
 rewrites the binding from the headers, so a refresh has nothing to re-derive
 by hand; the pin above is the commit to diff against.
 

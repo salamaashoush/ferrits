@@ -1,7 +1,7 @@
 // The page half of a `wasm32-browser` build.
 //
 // The module is the same preview 1 module a WASI runtime would run; what
-// differs is who answers its imports. This file is that host, in four parts,
+// differs is who answers its imports. This file is that host, in six parts,
 // and each is written against what the runtime and raylib actually reach for
 // rather than against what a page could offer in general.
 //
@@ -13,6 +13,10 @@
 //             settling the promise `frameGap` handed out; nothing ever waits
 //   window    the canvas, its events written into raylib through exports,
 //             and the few things a window can be asked to do
+//   fetch     the page's own, with the request crossing in pieces and the
+//             response coming back through exports as it arrives
+//   audio     raudio's device: a Web Audio context with a worklet in it that
+//             asks the page for samples, which `tsllvm_audio_pull` mixes
 //   gl        the 94 GL functions rlgl calls, over a WebGL 2 context, with
 //             objects in a table since WebGL hands out objects and GL hands
 //             out integers
@@ -57,6 +61,9 @@ class Host {
     this.locations = [null];
     this.uniformsOf = new Map();
     this.frameRequested = false;
+    this.audio = null;
+    this.fetches = new Map();
+    this.trace = null;
     this.nextIno = 1;
     this.root = this.mkdir();
     this.root.entries.set("tmp", this.mkdir());
@@ -69,10 +76,11 @@ class Host {
   async start() {
     // `?trace=wasi` on the page's URL writes every WASI call and its errno
     // to the program's standard error, which is what a file that will not
-    // open is diagnosed from.
-    const trace = new URLSearchParams(location.search).get("trace") === "wasi";
+    // open is diagnosed from; `?trace=audio` writes the audio device's depth
+    // there once a second.
+    this.trace = new URLSearchParams(location.search).get("trace");
     const wasi = this.wasi();
-    if (trace) {
+    if (this.trace === "wasi") {
       for (const name of Object.keys(wasi)) {
         const f = wasi[name];
         wasi[name] = (...args) => {
@@ -148,6 +156,9 @@ class Host {
     this.finished = true;
     this.exitCode = code;
     if (this.timer !== null) clearTimeout(this.timer);
+    for (const f of this.fetches.values()) f.controller.abort();
+    this.fetches.clear();
+    this.audioClose();
     for (const fd of [1, 2]) {
       const tail = this.decoders[fd].decode();
       if (tail) this.show(fd, tail);
@@ -196,6 +207,7 @@ class Host {
     while (b[end] !== 0) end++;
     return new TextDecoder().decode(b.subarray(ptr, end));
   }
+  text(ptr, len) { return new TextDecoder().decode(this.bytes().subarray(ptr, ptr + len)); }
   writeCstr(ptr, cap, text) {
     const enc = new TextEncoder().encode(text);
     const n = Math.min(enc.length, cap - 1);
@@ -645,6 +657,22 @@ class Host {
       open_url: (ptr) => { window.open(self.cstr(ptr), "_blank"); },
       clipboard_set: (ptr) => { navigator.clipboard?.writeText(self.cstr(ptr)).catch(() => {}); },
       clipboard_get: (buf, cap) => self.writeCstr(buf, cap, self.clipboard ?? ""),
+      fetch_begin: (id, url, url_len, method, method_len, follow) =>
+        self.fetchBegin(id, self.text(url, url_len), self.text(method, method_len), follow),
+      fetch_header: (id, name, name_len, value, value_len) =>
+        self.fetchOf(id)?.headers.append(self.text(name, name_len), self.text(value, value_len)),
+      fetch_body: (id, bytes, len) => {
+        const f = self.fetchOf(id);
+        if (f) f.body = self.bytes().slice(bytes, bytes + len);
+      },
+      fetch_send: (id) => self.fetchSend(id),
+      fetch_pull: (id, on) => self.fetchPull(id, on !== 0),
+      fetch_abort: (id) => self.fetchOf(id)?.controller.abort(),
+      fetch_close: (id) => self.fetches.delete(id),
+      audio_open: (channels, rate, chunk) => self.audioOpen(channels, rate, chunk),
+      audio_start: () => self.audioRun(true),
+      audio_stop: () => self.audioRun(false),
+      audio_close: () => self.audioClose(),
     };
   }
 
@@ -747,6 +775,231 @@ class Host {
       }
     });
     on(window, "paste", (e) => { this.clipboard = e.clipboardData?.getData("text") ?? ""; });
+  }
+
+  // ---------------------------------------------------------------- fetch
+
+  // `fetch` is the page's, and what crosses is a request in pieces and a
+  // response through the exports in `runtime/fetch_web.c`. The program's own
+  // `Response` is built there from the head this hands over, so what a page
+  // adds is the connection pool, the cache, HTTP/2 and the cookie jar it
+  // already has, and nothing of the object model.
+  fetchOf(id) { return this.fetches.get(id); }
+
+  fetchBegin(id, url, method, follow) {
+    this.fetches.set(id, {
+      url,
+      method,
+      follow,
+      headers: new Headers(),
+      body: null,
+      controller: new AbortController(),
+      paused: false,
+      resume: null,
+    });
+  }
+
+  // The consumer's appetite, which is the page's reader stopping where a
+  // program stopped reading `response.body`.
+  fetchPull(id, on) {
+    const f = this.fetchOf(id);
+    if (!f) return;
+    f.paused = !on;
+    if (on && f.resume) {
+      const resume = f.resume;
+      f.resume = null;
+      resume();
+    }
+  }
+
+  // Bytes into the room the module hands out, since a page may not allocate
+  // in the module's memory. The view is taken after the call, because that
+  // call is what may have grown the memory under it.
+  fetchGive(id, bytes) {
+    const ptr = this.exports.tsllvm_fetch_room(id, bytes.length);
+    if (ptr === 0) throw new Error("tsllvm: no room for a fetch of that size");
+    new Uint8Array(this.memory.buffer, ptr, bytes.length).set(bytes);
+  }
+
+  // What a failure says, which is node's words rather than the browser's:
+  // `fetch failed` for everything but a URL that will not parse, and that one
+  // named the way node names it. The browser's own reason is more use than
+  // either and has nowhere to go here, node putting its detail on a `cause`
+  // this runtime has no field for, so it goes to the console.
+  fetchWhy(f, e) {
+    if (e && e.name === "AbortError") return "This operation was aborted";
+    console.warn(`tsllvm: fetch ${f.url} failed`, e);
+    try {
+      new URL(f.url, location.href);
+    } catch {
+      return `Failed to parse URL from ${f.url}`;
+    }
+    return "fetch failed";
+  }
+
+  async fetchSend(id) {
+    const f = this.fetchOf(id);
+    if (!f) return;
+    // What keeps the page from deciding the program is over while a request
+    // it made is still out, which is what an open socket does elsewhere.
+    this.pending++;
+    try {
+      const res = await fetch(f.url, {
+        method: f.method,
+        headers: f.headers,
+        body: f.body,
+        redirect: f.follow ? "follow" : "manual",
+        signal: f.controller.signal,
+      });
+      const head = [res.statusText, res.url];
+      for (const [name, value] of res.headers) head.push(`${name}: ${value}`);
+      const bytes = new TextEncoder().encode(head.join("\n"));
+      this.fetchInto(id, () => {
+        this.fetchGive(id, bytes);
+        this.exports.tsllvm_fetch_head(id, res.status, bytes.length, res.redirected ? 1 : 0);
+      });
+      // A response with no body at all ends in the same turn its head does,
+      // so a program that reads it sees a message complete rather than one
+      // still filling: a 204 has no body to disturb and `bodyUsed` stays
+      // false, which is what node answers and what a socket answers here.
+      const reader = res.body?.getReader();
+      if (!reader) {
+        this.fetchInto(id, () => this.exports.tsllvm_fetch_end(id));
+        return;
+      }
+      while (this.fetches.has(id) && !this.finished) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        this.fetchInto(id, () => {
+          this.fetchGive(id, value);
+          this.exports.tsllvm_fetch_chunk(id, value.length);
+        });
+        if (f.paused) await new Promise((resume) => { f.resume = resume; });
+      }
+      this.fetchInto(id, () => this.exports.tsllvm_fetch_end(id));
+    } catch (e) {
+      // The browser's own words for what it would not do: a network error, a
+      // policy, or the abort the program asked for, which the module has
+      // already reported to itself and forgotten this id for.
+      const why = new TextEncoder().encode(this.fetchWhy(f, e));
+      this.fetchInto(id, () => {
+        this.fetchGive(id, why);
+        this.exports.tsllvm_fetch_failed(id, why.length);
+      });
+    } finally {
+      this.pending--;
+      if (!this.finished) this.guard(() => this.schedule(this.exports.tsllvm_turn()));
+    }
+  }
+
+  // One delivery into the module and the turn that follows it, which is what
+  // every other thing the page calls back into does.
+  fetchInto(id, f) {
+    if (!this.fetches.has(id) || this.finished) return;
+    this.guard(() => {
+      f();
+      this.schedule(this.exports.tsllvm_turn());
+    });
+  }
+
+  // ---------------------------------------------------------------- audio
+
+  // The device is a context and one worklet node in it. The worklet runs on
+  // the audio thread and the mixer on this one, so the node asks by message
+  // and this answers with what `tsllvm_audio_pull` mixed; `PULL` below is
+  // the other half. The node is connected once its module has loaded, which
+  // is asynchronous where opening a device is not: what plays before then
+  // starts that much later, and nothing is lost.
+  audioOpen(channels, rate, chunk) {
+    const Context = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+    if (!Context || typeof AudioWorkletNode === "undefined") return 0;
+    let ctx;
+    try {
+      ctx = new Context(rate > 0 ? { latencyHint: "interactive", sampleRate: rate } : { latencyHint: "interactive" });
+    } catch {
+      return 0;
+    }
+    // A page outside a secure context has a context and no worklet.
+    if (!ctx.audioWorklet) {
+      ctx.close();
+      return 0;
+    }
+    const a = { ctx, node: null, channels, chunk, running: false, depth: 0, dry: 0, pulls: 0, trace: null };
+    this.audio = a;
+    const url = URL.createObjectURL(new Blob([PULL], { type: "text/javascript" }));
+    ctx.audioWorklet.addModule(url).then(() => {
+      URL.revokeObjectURL(url);
+      if (this.audio !== a) return;
+      a.node = new AudioWorkletNode(ctx, "tsllvm-pull", {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [channels],
+        processorOptions: { channels, chunk },
+      });
+      a.node.port.onmessage = (e) => this.audioPull(a, e.data);
+      a.node.connect(ctx.destination);
+    }, (e) => console.warn("tsllvm: the audio worklet did not load", e));
+    // A page may not make a sound before someone has touched it, and a
+    // context made before then waits, suspended, for the first key or click.
+    const wake = () => {
+      if (this.audio === a && a.running) ctx.resume().catch(() => {});
+    };
+    for (const name of ["pointerdown", "keydown", "touchend"]) window.addEventListener(name, wake, { capture: true });
+    ctx.addEventListener("statechange", () => {
+      if (ctx.state === "running" || ctx.state === "closed") {
+        for (const name of ["pointerdown", "keydown", "touchend"]) window.removeEventListener(name, wake, { capture: true });
+      }
+    });
+    if (this.trace === "audio") {
+      a.trace = setInterval(() => {
+        const ms = (frames) => (1000 * frames / ctx.sampleRate).toFixed(1);
+        const line = `audio: ${ctx.state}, ${ctx.sampleRate} Hz, queued ${a.depth} frames (${ms(a.depth)} ms), ` +
+          `ran dry ${a.dry} times, ${a.pulls} pulls, context ${(1000 * (ctx.baseLatency ?? 0)).toFixed(1)} ms, ` +
+          `output ${(1000 * (ctx.outputLatency ?? 0)).toFixed(1)} ms\n`;
+        this.write(2, new TextEncoder().encode(line));
+      }, 1000);
+    }
+    return ctx.sampleRate;
+  }
+
+  // Started and stopped the way miniaudio means it: what was queued before
+  // a stop is dropped rather than played on the next start.
+  audioRun(on) {
+    const a = this.audio;
+    if (!a) return;
+    a.running = on;
+    a.node?.port.postMessage(null);
+    if (on) a.ctx.resume().catch(() => {});
+    else a.ctx.suspend().catch(() => {});
+  }
+
+  audioClose() {
+    const a = this.audio;
+    if (!a) return;
+    this.audio = null;
+    if (a.trace !== null) clearInterval(a.trace);
+    a.node?.disconnect();
+    a.ctx.close().catch(() => {});
+  }
+
+  // A number is a request for one chunk, carrying how many frames the
+  // worklet had queued when it asked, which is the delay the chunk will
+  // play after; "dry" is the worklet having run out and raised its mark.
+  audioPull(a, msg) {
+    if (msg === "dry") {
+      a.dry++;
+      return;
+    }
+    if (this.audio !== a || !a.running) return;
+    a.depth = msg;
+    a.pulls++;
+    let samples = null;
+    this.guard(() => {
+      const ptr = this.exports.tsllvm_audio_pull(a.chunk);
+      if (ptr !== 0) samples = new Float32Array(this.memory.buffer, ptr, a.chunk * a.channels).slice();
+    });
+    if (samples === null) samples = new Float32Array(a.chunk * a.channels);
+    a.node.port.postMessage(samples, [samples.buffer]);
   }
 
   // ------------------------------------------------------------------- gl
@@ -982,6 +1235,76 @@ class Host {
 }
 
 // -------------------------------------------------------------------------
+
+// The worklet, which is loaded from this text so the page is still one file.
+// It plays what it has been sent and asks for a chunk more whenever what it
+// holds and what it has asked for fall below its mark. The mark starts at
+// two chunks and grows by one each time the sound runs dry, up to sixteen:
+// the page answers between two of its own tasks, so what is queued has to
+// cover the longest task the page runs, which only the page's own program
+// decides. `null` from the page drops everything, which is a stop or a start.
+const PULL = `
+class Pull extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.channels = options.processorOptions.channels;
+    this.chunk = options.processorOptions.chunk;
+    this.mark = 2 * this.chunk;
+    this.reset();
+    this.port.onmessage = (e) => {
+      if (e.data === null) return this.reset();
+      const frames = e.data.length / this.channels;
+      this.queue.push(e.data);
+      this.queued += frames;
+      this.asked = Math.max(0, this.asked - frames);
+      this.fed = true;
+    };
+  }
+  reset() {
+    this.queue = [];
+    this.at = 0;
+    this.queued = 0;
+    this.asked = 0;
+    this.fed = false;
+    this.dry = false;
+  }
+  process(inputs, outputs) {
+    const out = outputs[0];
+    const frames = out[0].length;
+    const k = this.channels;
+    let i = 0;
+    while (i < frames && this.queue.length > 0) {
+      const head = this.queue[0];
+      const n = Math.min(head.length / k - this.at, frames - i);
+      for (let c = 0; c < out.length; c++) {
+        const ch = out[c];
+        const from = Math.min(c, k - 1);
+        for (let f = 0; f < n; f++) ch[i + f] = head[(this.at + f) * k + from];
+      }
+      i += n;
+      this.at += n;
+      this.queued -= n;
+      if (this.at * k >= head.length) {
+        this.queue.shift();
+        this.at = 0;
+      }
+    }
+    if (i < frames && this.fed && !this.dry) {
+      this.dry = true;
+      if (this.mark < 16 * this.chunk) this.mark += this.chunk;
+      this.port.postMessage("dry");
+    } else if (i === frames) {
+      this.dry = false;
+    }
+    while (this.queued + this.asked < this.mark) {
+      this.port.postMessage(this.queued);
+      this.asked += this.chunk;
+    }
+    return true;
+  }
+}
+registerProcessor("tsllvm-pull", Pull);
+`;
 
 function proxied(table, missing) {
   return new Proxy(table, { get: (t, k) => (k in t ? t[k] : missing(String(k))) });

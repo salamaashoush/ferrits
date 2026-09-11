@@ -132,13 +132,43 @@ impl Default for RunSpec<'_> {
 /// Runs the binary, or answers from the last time these bytes ran on this
 /// input. Both streams in one, in write order, which is what every
 /// comparison here is of.
+/// What a file argument is, as one number: its bytes where it is small
+/// enough to read, its length and modification time otherwise, and zero for
+/// an argument that names no file, which is most of them.
+fn input_stamp(path: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Ok(meta) = std::fs::metadata(path) else { return 0 };
+    if !meta.is_file() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if meta.len() <= 1 << 20
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        bytes.hash(&mut h);
+        return h.finish();
+    }
+    meta.len().hash(&mut h);
+    if let Ok(t) = meta.modified() {
+        t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).hash(&mut h);
+    }
+    h.finish()
+}
+
 ///
 /// One run of a program at a time, whichever build of it: the fixtures
 /// write files beside themselves and in the working directory, and two
 /// builds of `file_streams.ts` running at once found each other's
 /// directory half made. Different programs still run together.
 pub fn run(ctx: &Ctx, program: &Program, art: &Artifact, spec: &RunSpec<'_>) -> Output {
-    let key = Key::of(&("run", art.hash, spec.args, spec.stdin, spec.env, spec.cwd.map(Path::to_path_buf), spec.launcher));
+    // An argument that names a file is an input to the run, so the answer
+    // cached against it is only good while that file is what it was. `wc.ts`
+    // is handed the project's `justfile`, which grows with the project, and
+    // the `rc` group compared a run cached before an edit against one made
+    // after it: 220 lines against 225, reported as the counting disagreeing
+    // with itself.
+    let inputs: Vec<u64> = spec.args.iter().map(|a| input_stamp(Path::new(a))).collect();
+    let key = Key::of(&("run", art.hash, spec.args, &inputs, spec.stdin, spec.env, spec.cwd.map(Path::to_path_buf), spec.launcher));
     if ctx.use_cache
         && let Some(bytes) = ctx.cache.get("run", key)
         && let Some(o) = decode_output(&bytes)

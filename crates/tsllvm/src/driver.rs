@@ -696,16 +696,14 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
     if w.browser {
         cc.arg("-mexec-model=reactor");
         cc.arg("-Wl,--export=__main_void");
-        // The page's exports, named at the link by their symbols:
-        // `export_name` on a definition survives a plain link and not LTO,
-        // where the module is internalised before the backend sees the
-        // attribute, and a release page then found no `tsllvm_turn` to
-        // call. The input exports are raylib's platform's and exist only
-        // where it is linked, so those are asked for only if defined.
-        cc.arg("-Wl,--export=tsllvm_turn,--export=tsi_web_frame");
-        for name in crate::runtime::units::BROWSER_INPUT_EXPORTS {
-            cc.arg(format!("-Wl,--export-if-defined={name}"));
-        }
+        // `tsllvm_turn` is the program's own function, written by the
+        // emitter, and the release link internalises what nothing in the
+        // module names before the backend reads its export name, so the
+        // linker is told to keep it. The runtime's own exports carry
+        // `used` instead, which keeps them through the same pass without
+        // extracting the archive member that defines each: naming those to
+        // the linker put raylib's platform in a program with no window.
+        cc.arg("-Wl,--export=tsllvm_turn");
     }
     let status = cc
         .args(link.objects)
@@ -845,34 +843,46 @@ pub fn refusals(ir: &str, target: Option<&str>) {
     }
 }
 
-/// Why a program cannot be a WebAssembly build, if it reaches a helper of a
-/// unit `WASM_ABSENT` leaves out, by the first such helper's unit.
-///
-/// The helpers are read off the unit's own source: a line at column zero
-/// naming a `ts_` function with its parameter list is a definition, since a
+/// The `ts_` helpers a unit defines, read off its own source: a line at
+/// column zero naming one with its parameter list is a definition, since a
 /// call is indented and a declaration lives in a header. That is the one
 /// place the two are joined, and joining them by the table would need each
 /// row to say which unit defines it, which nothing else wants to know.
+fn helpers_in(unit: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(unit) else { return Vec::new() };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(c) = line.chars().next() else { continue };
+        if c.is_whitespace() || c == '#' || c == '/' || c == '}' {
+            continue;
+        }
+        let Some(at) = line.find("ts_") else { continue };
+        let name: String = line[at..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if line[at + name.len()..].starts_with('(') && !line.starts_with("static") {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Why a program cannot be a WebAssembly build, if it reaches a helper of a
+/// unit `WASM_ABSENT` leaves out, by the first such helper's unit.
 fn wasm_refusal(ir: &str, w: &crate::target::Wasm) -> Option<String> {
     let root = crate::runtime_dir();
     let mut absent: Vec<(String, &'static str)> = Vec::new();
     for (unit, why) in crate::runtime::units::wasm_absent_units(w) {
-        let Ok(text) = std::fs::read_to_string(root.join(unit)) else { continue };
-        for line in text.lines() {
-            let Some(c) = line.chars().next() else { continue };
-            if c.is_whitespace() || c == '#' || c == '/' || c == '}' {
-                continue;
-            }
-            let Some(at) = line.find("ts_") else { continue };
-            let name: String = line[at..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-            if line[at + name.len()..].starts_with('(') && !line.starts_with("static") {
-                absent.push((name, why));
-            }
+        for name in helpers_in(&root.join(unit)) {
+            absent.push((name, why));
         }
     }
+    // A unit this target carries instead answers some of what an absent one
+    // would have: `fetch` under the browser is the page's own, so a program
+    // that reaches it is not refused for the socket client it does not use.
     if w.browser {
-        for (name, why) in crate::runtime::units::BROWSER_ABSENT_HELPERS {
-            absent.push(((*name).to_string(), why));
+        for unit in crate::runtime::units::BROWSER_ONLY {
+            for name in helpers_in(&root.join(unit)) {
+                absent.retain(|(had, _)| *had != name);
+            }
         }
     }
     for line in ir.lines() {

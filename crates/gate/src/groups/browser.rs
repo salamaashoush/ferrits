@@ -11,7 +11,8 @@
 //! observable belongs to a machine a page has not got, a real file system
 //! most of all. The graphics programs that end on their own are held to
 //! their own verdicts, `golden: ok` among them, which is the pixel gate
-//! answering the same pixels in a browser that it answers natively.
+//! answering the same pixels in a browser that it answers natively, and
+//! `golden audio: ok`, whose device there is a worklet pulling from the page.
 
 use std::process::Command;
 use std::sync::{Condvar, Mutex};
@@ -66,9 +67,15 @@ impl Drop for Page {
 /// runs `coexist.ts` natively.
 const GFX: &[(&str, &str)] = &[
     ("benchmarks/gfx/golden.ts", "golden: ok"),
+    ("benchmarks/gfx/golden_audio.ts", "golden audio: ok"),
     ("benchmarks/gfx/interact.ts", "interact: ok"),
     ("benchmarks/gfx/overhead_shaped.ts", "frames"),
 ];
+
+/// The programs only a page can run, each held to its own verdict. What
+/// they reach for is the page: a relative URL is the page's own, and node
+/// has no page to resolve one against.
+const PAGE: &[(&str, &str)] = &[("tests/browser/fetch.ts", "fetch: ok")];
 
 pub fn checks(ctx: &Ctx) -> Vec<Check> {
     let mut out = Vec::new();
@@ -79,6 +86,11 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     for (path, verdict) in GFX {
         let p = Program::load(&ctx.root, &ctx.root.join(path));
         let name = format!("{} draws in a page", p.name);
+        out.push(Check::new(GROUP, name, move |ctx| on_its_own(ctx, &p, verdict)));
+    }
+    for (path, verdict) in PAGE {
+        let p = Program::load(&ctx.root, &ctx.root.join(path));
+        let name = format!("{} in a page", p.name);
         out.push(Check::new(GROUP, name, move |ctx| on_its_own(ctx, &p, verdict)));
     }
     out

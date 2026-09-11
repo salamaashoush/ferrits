@@ -271,6 +271,19 @@ the host's and a module has none of it ([wasm.md](wasm.md)):
   `TSLLVM_PAR_THREADS` says otherwise, WASI having no way to ask how many
   processors there are and wasi-libc answering one.
 
+**Under `--target wasm32-browser`**, where `fetch` is the page's own and the
+browser's rules are the page's ([wasm.md](wasm.md)):
+
+- `redirect: "manual"` answers what a browser answers, an opaque redirect
+  with status 0 and no headers, where node answers the 3xx itself. A page
+  cannot see a redirect it did not follow.
+- A cross-origin request is the browser's to allow, so a fetch that would
+  have connected natively fails with the browser's own message. A relative
+  URL, which every other target refuses, resolves against the page.
+- The time zone database, the file system and the sockets are the page's,
+  which is the list above under preview 1 with the page's own reasons; a
+  fixture that needs one carries `engine-lacks: browser`.
+
 **Under `--target wasm32-wasip2` and `wasm32-wasip3`**, which have sockets and
 two things the socket layer of the host has not:
 

@@ -253,20 +253,23 @@ TsString *tsi_gfx_str_owned(char *s) {
 // opened is what leaves the GLFW error callback complaining into a terminal
 // nobody is reading.
 static int gfx_window_open;
-#if !TS_BROWSER
 static int gfx_audio_open;
-#endif
 
-static void tsi_gfx_restore(void) {
-#if !TS_BROWSER
-  if (gfx_audio_open) {
-    gfx_audio_open = 0;
-    CloseAudioDevice();
-  }
-#endif
+// One hook per device, each registered by its own open: a hook naming both
+// would put raudio in every program with a window, and under a browser the
+// page's pull export would then keep the whole mixer alive in a program
+// that never opens a sound.
+static void tsi_gfx_close_window_at_exit(void) {
   if (gfx_window_open) {
     gfx_window_open = 0;
     CloseWindow();
+  }
+}
+
+static void tsi_gfx_close_audio_at_exit(void) {
+  if (gfx_audio_open) {
+    gfx_audio_open = 0;
+    CloseAudioDevice();
   }
 }
 
@@ -280,7 +283,7 @@ void ts_gfx_init_window(int64_t width, int64_t height, TsString *title) {
   static int hooked;
   if (!hooked) {
     hooked = 1;
-    atexit(tsi_gfx_restore);
+    atexit(tsi_gfx_close_window_at_exit);
   }
   InitWindow((int)width, (int)height, tsi_cstr(title));
   if (!IsWindowReady()) {
@@ -299,16 +302,12 @@ void ts_gfx_close_window(void) {
   CloseWindow();
 }
 
-// A browser build carries no raudio, and these two are refused by name
-// before anything is compiled: `BROWSER_ABSENT_HELPERS` in
-// `crates/tsllvm/src/runtime/units.rs` is where.
-#if !TS_BROWSER
 void ts_gfx_init_audio_device(void) {
   if (gfx_audio_open) return;
   static int hooked;
   if (!hooked) {
     hooked = 1;
-    atexit(tsi_gfx_restore);
+    atexit(tsi_gfx_close_audio_at_exit);
   }
   InitAudioDevice();
   if (!IsAudioDeviceReady()) {
@@ -321,7 +320,6 @@ void ts_gfx_close_audio_device(void) {
   gfx_audio_open = 0;
   CloseAudioDevice();
 }
-#endif
 
 // ------------------------------------------------------------- the buffers
 
