@@ -286,6 +286,40 @@ fn instr(m: &Module, i: &Instr) -> String {
             format!("try_table{} {}", block(m, b), cs.join(" "))
         }
         I::Simd(op) => simd_name(m, op),
+        I::AtomicLoad(k, a) => {
+            let n = match k {
+                LoadKind::I32 => "i32.atomic.load".to_string(),
+                LoadKind::I64 => "i64.atomic.load".to_string(),
+                LoadKind::Narrow { bits, to, .. } => format!("i{}.atomic.load{bits}_u", width(to)),
+                LoadKind::F32 | LoadKind::F64 => "atomic.load".to_string(),
+            };
+            format!("{n}{}", arg(a))
+        }
+        I::AtomicStore(k, a) => {
+            let n = match k {
+                StoreKind::I32 => "i32.atomic.store".to_string(),
+                StoreKind::I64 => "i64.atomic.store".to_string(),
+                StoreKind::Narrow { bits, from } => format!("i{}.atomic.store{bits}", width(from)),
+                StoreKind::F32 | StoreKind::F64 => "atomic.store".to_string(),
+            };
+            format!("{n}{}", arg(a))
+        }
+        I::AtomicRmw { op, width: w, bits, arg: a } => {
+            let name = match op {
+                RmwOp::Add => "add",
+                RmwOp::Sub => "sub",
+                RmwOp::And => "and",
+                RmwOp::Or => "or",
+                RmwOp::Xor => "xor",
+                RmwOp::Xchg => "xchg",
+                RmwOp::Cmpxchg => "cmpxchg",
+            };
+            let narrow = if bits == w.bits() { String::new() } else { format!("{bits}_u") };
+            format!("i{}.atomic.rmw{narrow}.{name}{}", width(w), arg(a))
+        }
+        I::AtomicWait(w, a) => format!("memory.atomic.wait{}{}", width(w), arg(a)),
+        I::AtomicNotify(a) => format!("memory.atomic.notify{}", arg(a)),
+        I::AtomicFence => "atomic.fence".into(),
     }
 }
 

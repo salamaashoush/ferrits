@@ -1474,12 +1474,22 @@ pub fn link(c: &Component, base: u32) -> WResult<Linked> {
     Ok(linked)
 }
 
-/// What a plain core module's imports are bound to: preview 1's calls, by
-/// name, and nothing else yet.
-pub fn link_module(m: &Module) -> WResult<Vec<Bind>> {
+/// What a plain core module's imports are bound to: preview 1's calls by
+/// name, `wasi.thread-spawn` to the thread entry the emitter writes, and a
+/// shared memory to storage the instance makes itself, since a threaded
+/// build imports its memory for the host to hand every thread.
+pub fn link_module(m: &Module, id: u32) -> WResult<Vec<Bind>> {
     let mut binds = Vec::with_capacity(m.imports.len());
+    let mut memories = 0;
     for i in &m.imports {
         let ExternTy::Func(t) = i.ty else {
+            if let ExternTy::Memory(l) = i.ty
+                && l.shared
+            {
+                binds.push(Bind::Memory(format!("ts.wasm.{id}.mem{memories}")));
+                memories += 1;
+                continue;
+            }
             let what = match i.ty {
                 ExternTy::Memory(_) => "memory",
                 ExternTy::Table(..) => "table",
@@ -1487,6 +1497,14 @@ pub fn link_module(m: &Module) -> WResult<Vec<Bind>> {
             };
             return Err(Refusal::at(i.offset, format!("an imported {what}: this compiler builds a module's own {what} only")));
         };
+        if i.module == "wasi" && i.name == "thread-spawn" {
+            let want = FuncTy { params: vec![ValTy::I32], results: vec![ValTy::I32] };
+            if m.types.get(t as usize) != Some(&want) {
+                return Err(Refusal::at(i.offset, "`wasi.thread-spawn` imported with a signature it does not have"));
+            }
+            binds.push(Bind::Func(format!("ts.wasm.{id}.spawn")));
+            continue;
+        }
         let Some(call) = super::wasi::find(&i.module, &i.name) else {
             return Err(Refusal::at(
                 i.offset,

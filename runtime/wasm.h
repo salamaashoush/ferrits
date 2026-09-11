@@ -24,6 +24,10 @@ typedef struct TsWasmMemory {
 } TsWasmMemory;
 
 TsWasmMemory *ts_wasm_mem_new(int64_t pages, int64_t max_pages);
+// A shared memory, which threads read and write at once: the bytes never
+// move, so a grow is a length that goes up in place rather than a new
+// buffer, and the space is reserved at the start.
+TsWasmMemory *ts_wasm_mem_new_shared(int64_t pages, int64_t max_pages);
 void ts_wasm_mem_dup(TsWasmMemory *m);
 void ts_wasm_mem_drop(TsWasmMemory *m);
 TsBuffer *ts_wasm_mem_buffer(TsWasmMemory *m);
@@ -31,6 +35,17 @@ int64_t ts_wasm_mem_size(TsWasmMemory *m);
 int64_t ts_wasm_mem_grow(TsWasmMemory *m, int64_t delta);
 
 [[noreturn]] void ts_wasm_trap(const char *message);
+
+// `memory.atomic.wait32` and `wait64` over an address in linear memory, and
+// the `notify` that wakes them: the runtime's own parking lot.
+int32_t ts_wasm_atomic_wait(void *p, int64_t expected, int64_t timeout_ns, int32_t bits);
+int32_t ts_wasm_atomic_notify(void *p, int32_t count);
+
+// `wasi.thread-spawn`: a thread running a second instance of the module
+// over the same memory, which is the module's own thread entry handed the
+// thread's id and its argument. Answers the id, or a negative errno.
+typedef void (*TsWasmThreadEntry)(int32_t tid, int32_t arg);
+int32_t ts_wasi_thread_spawn(TsWasmMemory *m, TsWasmThreadEntry entry, int32_t arg);
 
 // A wasm exception: the tag it was thrown with and the values it carries.
 //

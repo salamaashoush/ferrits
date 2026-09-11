@@ -90,6 +90,36 @@ its memory and every address being the width that memory declared, with a
 cross-memory `memory.copy` counting at the narrower index type. And exception
 handling as `try_table`, `throw` and `throw_ref`.
 
+Threads, which is the `0xfe` prefix and a shared memory. An atomic load or
+store is the load with sequential ordering, a read-modify-write is LLVM's
+own `atomicrmw` or `cmpxchg` at the width the instruction names, widened
+back, and `atomic.fence` is a fence. An address an atomic instruction
+reaches is aligned to its width or it traps, with the words node uses,
+where an ordinary access takes any alignment. `memory.atomic.wait32`,
+`wait64` and `notify` are the parking lot `Atomics.wait` already had,
+`tsi_atomic_wait_at` in `runtime/atomics.c` over a host address, so a wait
+in the module and a wait in the program that hosts it park in one place. A
+shared memory is a `TsWasmMemory` whose buffer is a `SharedArrayBuffer`
+allocated at its reservation and never moved, a grow being a
+compare-and-swap on its length, so every thread's pointer into it holds;
+the reservation is the module's maximum or a gigabyte, whichever is
+smaller, since wasi-sdk's threaded link declares the whole 32-bit space.
+The emitter rereads such a memory's length at every access rather than
+once per function, because another thread may have raised it.
+
+A threaded module imports its memory and `wasi.thread-spawn`, and the
+reader binds both: the memory to storage the instance makes itself, shared,
+and the spawn to a thunk that hands the runtime the module's own thread
+entry, which `threads_ir` writes. That entry is what a fresh instance over
+the same memory would run, the start function and then `wasi_thread_start`
+with the thread's id and argument, on a `pthread` of the host with an arena
+of its own; a trap or a throw nothing in the thread catches is reported as
+the main thread reports one and ends the program. Globals are each
+thread's own, `thread_local` in the emitted module, because the proposal
+gives every instance its own and `wasi_thread_start` writes the new
+thread's stack pointer into one. Tables are shared, every instance's being
+filled from the same segments.
+
 A `try_table` is a landing pad and a switch on the tag, and what its clause
 list does not name is raised again rather than swallowed, which is what keeps a
 trap uncatchable. The pad is `catch ptr null`, because the personality routine
@@ -219,11 +249,6 @@ byte.
   construction, so the two do not compose; if it is built it is its own heap
   with its own tracing, with what crosses into TypeScript refused until there
   is a reason for it to cross.
-- **Threads and atomics**, at the `0xfe` prefix, and a shared memory where its
-  limits say so. The translation half is small once the runtime can share, an
-  atomic load being a load with an ordering and `memory.atomic.wait` a futex,
-  and the count encoding's negative half is in use now
-  ([threads.md](threads.md)), so this is nearer than it was.
 - **Relaxed SIMD**, whose whole point is that an implementation may answer
   either of two results, so a program's answer would depend on the host. This
   project's contract is that it does not.
@@ -238,7 +263,9 @@ byte.
   first paragraph of `README.md` has already made.
 - **The smaller ones.** An imported memory, table or global in a core module
   a program imports directly, nothing being there to supply one; inside a
-  component each is bound to the instance that defines it. `table.init`,
+  component each is bound to the instance that defines it, and a shared
+  memory is the host's to make. A shared memory with no maximum, which the
+  proposal forbids. `table.init`,
   since an element segment is laid out at compile time, which is why a table
   costs nothing to instantiate. A table of more than 2^20 entries, and a
   64-bit table, a table being three arrays in the module's own storage. An
@@ -552,6 +579,23 @@ The scaling is the native build's; what the wasm column carries on top is
 about twenty milliseconds of engine start and thread spawn, nearly the same
 at every width.
 
+The same module hosted by the reader, on the same machine, best of three,
+with the native build measured beside it that day:
+
+```
+threads     native   hosted
+1           161 ms   165 ms
+2            82 ms    84 ms
+4            42 ms    44 ms
+8            24 ms    28 ms
+```
+
+No engine starts and a thread is a `pthread`, so the four milliseconds at
+eight are the spawn and the atomics the guest's own pool pays. The gate is
+`hosted threads` in the `wasm` group, the threaded corpus built for the
+triple and hosted by the reader with the pool eight wide, held to node or
+to the native build as the wasmtime run is.
+
 Which engine is the awkward part. A module here throws through the
 exception-handling proposal, which wasmtime compiles from 37, and a
 threaded one imports `wasi:thread-spawn`, which wasmtime 47 removed with
@@ -690,5 +734,5 @@ own web platform under Emscripten and a different host from WASI. A `.wasm`
 inside a `.wasm` build is refused, the reader's IR being the native
 personality's shape.
 
-Under the reader, threads over the shared count, the guard-page
-measurement, and the GC proposal as its own heap, in that order.
+Under the reader, the guard-page measurement, and the GC proposal as its
+own heap, in that order.

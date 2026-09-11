@@ -115,6 +115,25 @@ impl Instance {
         format!("ts.wasm.{}.run", self.id)
     }
 
+    /// Whether this instance allocates memory `k`: its own, or an imported
+    /// one bound to storage of its own, which is what a shared memory the
+    /// host hands every thread is.
+    pub fn owns_memory(&self, k: u32) -> bool {
+        self.mem_sym(k) == format!("ts.wasm.{}.mem{k}", self.id)
+    }
+
+    /// A module built for the threaded triple: one with a shared memory.
+    pub fn is_threaded(&self) -> bool {
+        (0..self.module.total_memories()).any(|k| self.module.memory_at(k).is_some_and(|l| l.shared))
+    }
+
+    /// The thunk `wasi.thread-spawn` is bound to, where the module imports
+    /// it.
+    pub fn spawn_symbol(&self) -> Option<String> {
+        let sym = format!("ts.wasm.{}.spawn", self.id);
+        self.binds.iter().any(|b| matches!(b, Bind::Func(s) if *s == sym)).then_some(sym)
+    }
+
     pub fn surface(&self, name: &str) -> Option<Surface> {
         let e = self.module.export(name)?;
         Some(match e.kind {
@@ -221,6 +240,7 @@ const TRAPS: &[(&str, &str)] = &[
     ("nullfn", "null function or function signature mismatch"),
     ("sig", "function signature mismatch"),
     ("uninit", "uninitialized element"),
+    ("unaligned", "operation does not support unaligned accesses"),
 ];
 
 /// The message constants and the layouts, written once for a program however
@@ -275,6 +295,7 @@ pub fn module_ir(inst: &Instance, tags: (&str, &str)) -> WResult<Emitted> {
         ir.push_str(&wrapper(inst, k, &mut e)?);
     }
     ir.push_str(&super::component::lowering_ir(inst, &mut e));
+    ir.push_str(&threads_ir(inst, &mut e)?);
 
     e.ir = ir;
     Ok(e)
@@ -297,9 +318,16 @@ pub fn mem_pages(m: &Module, index: u32) -> Option<(u64, u64)> {
 fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
     let m = &inst.module;
     let id = inst.id;
-    for k in m.imported_memories..m.total_memories() {
-        let _ = writeln!(ir, "@ts.wasm.{id}.mem{k} = internal global ptr null");
+    for k in 0..m.total_memories() {
+        if inst.owns_memory(k) {
+            let _ = writeln!(ir, "@ts.wasm.{id}.mem{k} = internal global ptr null");
+        }
     }
+    // A threaded module's globals are each thread's own, as the proposal
+    // gives every instance its own: the second thread runs a second
+    // instance over the same memory, and `wasi_thread_start` writes its
+    // stack pointer into a global the first must not see.
+    let tls = if inst.is_threaded() { "thread_local(localexec) " } else { "" };
     for (k, g) in m.globals.iter().enumerate() {
         let index = m.imported_globals + k as u32;
         let init = match g.init {
@@ -316,7 +344,7 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
                 if matches!(g.ty, ValTy::F32 | ValTy::F64) { "0.0".to_string() } else { "0".to_string() }
             }
         };
-        let _ = writeln!(ir, "@ts.wasm.{id}.g{index} = internal global {} {init}", g.ty.ll());
+        let _ = writeln!(ir, "@ts.wasm.{id}.g{index} = internal {tls}global {} {init}", g.ty.ll());
     }
 
     // Every function's canonical type and address. A `funcref` value is the
@@ -539,6 +567,7 @@ enum Kind {
 }
 
 /// One open `block`, `loop` or `if`, and the function's own scope.
+#[derive(Clone)]
 pub(super) struct Frame {
     kind: Kind,
     /// Where a `br` to this depth goes, and the slots it writes on the way.
@@ -652,7 +681,14 @@ impl<'a> Gen<'a> {
             intr: BTreeSet::new(),
             prologue: String::new(),
             stable_mem: !code.body.iter().any(|i| {
-                matches!(i, Instr::Call(_) | Instr::CallIndirect { .. } | Instr::MemoryGrow(_))
+                matches!(
+                    i,
+                    Instr::Call(_)
+                        | Instr::CallIndirect { .. }
+                        | Instr::MemoryGrow(_)
+                        | Instr::AtomicWait(..)
+                        | Instr::AtomicNotify(_)
+                )
             }),
             cached: BTreeMap::new(),
             tbaa_mem: tags.0.to_string(),
@@ -991,6 +1027,11 @@ impl Gen<'_> {
                     | Instr::MemoryGrow(_)
                     | Instr::Throw(_)
                     | Instr::ThrowRef
+                    | Instr::AtomicWait(..)
+                    | Instr::AtomicNotify(_)
+                    | Instr::AtomicLoad(..)
+                    | Instr::AtomicStore(..)
+                    | Instr::AtomicRmw { .. }
             )
         })
     }
@@ -1168,6 +1209,12 @@ impl Gen<'_> {
             }
             Instr::TryTable(bt, k) => self.begin_try(bt, k)?,
             Instr::Simd(op) => self.simd(op)?,
+            Instr::AtomicLoad(kind, arg) => self.atomic_load(kind, arg)?,
+            Instr::AtomicStore(kind, arg) => self.atomic_store(kind, arg)?,
+            Instr::AtomicRmw { op, width, bits, arg } => self.atomic_rmw(op, width, bits, arg)?,
+            Instr::AtomicWait(w, arg) => self.atomic_wait(w, arg)?,
+            Instr::AtomicNotify(arg) => self.atomic_notify(arg)?,
+            Instr::AtomicFence => self.line("fence seq_cst"),
         }
         Ok(())
     }
@@ -1616,13 +1663,17 @@ impl Gen<'_> {
     }
 
     fn do_end(&mut self) -> WResult<()> {
-        let Some(f) = self.frames.pop() else {
+        let Some(f) = self.frames.last().cloned() else {
             return Err(Refusal::at(self.code.offset, "an `end` closing nothing"));
         };
         // The results are taken whether or not control gets here, since the
-        // types are checked either way; what is written depends on it.
+        // types are checked either way; what is written depends on it. They
+        // are taken with the scope still open, so that its height is the
+        // floor: with the scope gone, a body that had branched away would
+        // read its parent's values as its own.
         self.store_results(&f.end_tys, &f.end_slots)?;
         self.settled(f.height)?;
+        self.frames.pop();
         self.line(format!("br label %{}", f.end_label));
         // What follows belongs to the scope rather than to the instruction
         // before it: a scope opened where control could reach it has an end
@@ -2017,8 +2068,19 @@ impl Gen<'_> {
     /// The bytes and the length, read once where nothing here can replace them
     /// and at the access where something can.
     fn mem_pair(&mut self, index: u32) -> WResult<(String, String)> {
-        if let Some(p) = self.cached.get(&index) {
-            return Ok(p.clone());
+        if let Some(p) = self.cached.get(&index).cloned() {
+            if !self.m.memory_at(index).is_some_and(|l| l.shared) {
+                return Ok(p);
+            }
+            // A shared memory's bytes never move, so the data pointer holds;
+            // its length is another thread's to raise, so that is read again
+            // at every access.
+            let b = self.mem_buf(index)?;
+            let lp = self.t();
+            self.line(format!("{lp} = getelementptr inbounds %TsBuffer, ptr {b}, i32 0, i32 2"));
+            let len = self.t();
+            self.line(format!("{len} = load i64, ptr {lp}{}", self.tbaa_hdr));
+            return Ok((p.0, len));
         }
         // Nothing read here is written, so nothing may be remembered either:
         // a name cached from unreachable code would be read by reachable
@@ -2209,6 +2271,180 @@ impl Gen<'_> {
             val.v
         };
         self.line(format!("store {ll} {v}, ptr {p}, align 1{}", self.tbaa_mem));
+        Ok(())
+    }
+
+    /// The address an atomic instruction reaches: bounds-checked as any
+    /// access is, and then aligned to the width, which the proposal makes a
+    /// trap rather than a hint. The alignment the instruction names has to
+    /// be the natural one, which is validation rather than a trap.
+    fn atomic_addr(&mut self, arg: MemArg, width: u64) -> WResult<String> {
+        if u64::from(1u32 << arg.align) != width {
+            return Err(Refusal::at(
+                self.code.offset,
+                format!("an atomic access aligned to {} where its width is {width}", 1u32 << arg.align),
+            ));
+        }
+        let addr = self.pop_t(self.index_ty(arg.memory))?;
+        let p = self.address(&addr, arg, width)?;
+        let n = self.t();
+        self.line(format!("{n} = ptrtoint ptr {p} to i64"));
+        let low = self.t();
+        self.line(format!("{low} = and i64 {n}, {}", width - 1));
+        let bad = self.t();
+        self.line(format!("{bad} = icmp ne i64 {low}, 0"));
+        self.guard(&bad, "unaligned");
+        Ok(p)
+    }
+
+    fn atomic_load(&mut self, kind: LoadKind, arg: MemArg) -> WResult<()> {
+        let (ll, width, out) = match kind {
+            LoadKind::I32 => ("i32", 4, ValTy::I32),
+            LoadKind::I64 => ("i64", 8, ValTy::I64),
+            LoadKind::Narrow { bits, to, .. } => {
+                let ll = match bits {
+                    8 => "i8",
+                    16 => "i16",
+                    _ => "i32",
+                };
+                (ll, u64::from(bits / 8), if to == Width::W32 { ValTy::I32 } else { ValTy::I64 })
+            }
+            _ => return Err(Refusal::at(self.code.offset, "an atomic load of a float")),
+        };
+        let p = self.atomic_addr(arg, width)?;
+        let v = self.t();
+        self.line(format!("{v} = load atomic {ll}, ptr {p} seq_cst, align {width}"));
+        if ll == out.ll() {
+            self.push(v, out);
+        } else {
+            let w = self.t();
+            self.line(format!("{w} = zext {ll} {v} to {}", out.ll()));
+            self.push(w, out);
+        }
+        Ok(())
+    }
+
+    fn atomic_store(&mut self, kind: StoreKind, arg: MemArg) -> WResult<()> {
+        let (held, ll, width) = match kind {
+            StoreKind::I32 => (ValTy::I32, "i32", 4),
+            StoreKind::I64 => (ValTy::I64, "i64", 8),
+            StoreKind::Narrow { bits, from } => (
+                if from == Width::W32 { ValTy::I32 } else { ValTy::I64 },
+                match bits {
+                    8 => "i8",
+                    16 => "i16",
+                    _ => "i32",
+                },
+                u64::from(bits / 8),
+            ),
+            _ => return Err(Refusal::at(self.code.offset, "an atomic store of a float")),
+        };
+        let val = self.pop_t(held)?;
+        let p = self.atomic_addr(arg, width)?;
+        let v = if ll == held.ll() {
+            val.v
+        } else {
+            let t = self.t();
+            self.line(format!("{t} = trunc {} {} to {ll}", held.ll(), val.v));
+            t
+        };
+        self.line(format!("store atomic {ll} {v}, ptr {p} seq_cst, align {width}"));
+        Ok(())
+    }
+
+    /// A read-modify-write, sequentially consistent, answering the value
+    /// that was there, zero-extended where the access is narrower than the
+    /// result.
+    fn atomic_rmw(&mut self, op: RmwOp, width: Width, bits: u32, arg: MemArg) -> WResult<()> {
+        let held = if width == Width::W32 { ValTy::I32 } else { ValTy::I64 };
+        let ll = match bits {
+            8 => "i8",
+            16 => "i16",
+            32 => "i32",
+            _ => "i64",
+        };
+        let bytes = u64::from(bits / 8);
+        let narrow = |g: &mut Self, v: &Val| -> String {
+            if ll == held.ll() {
+                return v.v.clone();
+            }
+            let t = g.t();
+            g.line(format!("{t} = trunc {} {} to {ll}", held.ll(), v.v));
+            t
+        };
+        let old = match op {
+            RmwOp::Cmpxchg => {
+                let replacement = self.pop_t(held)?;
+                let expected = self.pop_t(held)?;
+                let p = self.atomic_addr(arg, bytes)?;
+                let e = narrow(self, &expected);
+                let r = narrow(self, &replacement);
+                let pair = self.t();
+                self.line(format!("{pair} = cmpxchg ptr {p}, {ll} {e}, {ll} {r} seq_cst seq_cst"));
+                let old = self.t();
+                self.line(format!("{old} = extractvalue {{ {ll}, i1 }} {pair}, 0"));
+                old
+            }
+            _ => {
+                let operand = self.pop_t(held)?;
+                let p = self.atomic_addr(arg, bytes)?;
+                let v = narrow(self, &operand);
+                let name = match op {
+                    RmwOp::Add => "add",
+                    RmwOp::Sub => "sub",
+                    RmwOp::And => "and",
+                    RmwOp::Or => "or",
+                    RmwOp::Xor => "xor",
+                    _ => "xchg",
+                };
+                let old = self.t();
+                self.line(format!("{old} = atomicrmw {name} ptr {p}, {ll} {v} seq_cst"));
+                old
+            }
+        };
+        if ll == held.ll() {
+            self.push(old, held);
+        } else {
+            let w = self.t();
+            self.line(format!("{w} = zext {ll} {old} to {}", held.ll()));
+            self.push(w, held);
+        }
+        Ok(())
+    }
+
+    /// `memory.atomic.wait32` and `wait64`: the runtime's parking lot over
+    /// the address, answering 0, 1 or 2 as the proposal numbers them.
+    fn atomic_wait(&mut self, w: Width, arg: MemArg) -> WResult<()> {
+        let timeout = self.pop_t(ValTy::I64)?;
+        let held = if w == Width::W32 { ValTy::I32 } else { ValTy::I64 };
+        let expected = self.pop_t(held)?;
+        let bytes = if w == Width::W32 { 4 } else { 8 };
+        let p = self.atomic_addr(arg, bytes)?;
+        let e = if w == Width::W32 {
+            let t = self.t();
+            self.line(format!("{t} = sext i32 {} to i64", expected.v));
+            t
+        } else {
+            expected.v
+        };
+        self.rt.insert("ts_wasm_atomic_wait");
+        let r = self.t();
+        self.line(format!(
+            "{r} = call i32 @ts_wasm_atomic_wait(ptr {p}, i64 {e}, i64 {}, i32 {})",
+            timeout.v,
+            bytes * 8
+        ));
+        self.push(r, ValTy::I32);
+        Ok(())
+    }
+
+    fn atomic_notify(&mut self, arg: MemArg) -> WResult<()> {
+        let count = self.pop_t(ValTy::I32)?;
+        let p = self.atomic_addr(arg, 4)?;
+        self.rt.insert("ts_wasm_atomic_notify");
+        let r = self.t();
+        self.line(format!("{r} = call i32 @ts_wasm_atomic_notify(ptr {p}, i32 {})", count.v));
+        self.push(r, ValTy::I32);
         Ok(())
     }
 
@@ -2930,11 +3166,16 @@ fn init_fn(inst: &Instance, e: &mut Emitted) -> WResult<String> {
     };
     let mut unwinds = false;
 
-    for k in m.imported_memories..m.total_memories() {
+    for k in 0..m.total_memories() {
+        if !inst.owns_memory(k) {
+            continue;
+        }
         let Some((min, max)) = mem_pages(m, k) else { continue };
-        e.rt_used.insert("ts_wasm_mem_new");
+        let shared = m.memory_at(k).is_some_and(|l| l.shared);
+        let ctor = if shared { "ts_wasm_mem_new_shared" } else { "ts_wasm_mem_new" };
+        e.rt_used.insert(ctor);
         let v = t();
-        let _ = writeln!(b, "  {v} = call ptr @ts_wasm_mem_new(i64 {min}, i64 {max})");
+        let _ = writeln!(b, "  {v} = call ptr @{ctor}(i64 {min}, i64 {max})");
         let _ = writeln!(b, "  store ptr {v}, ptr @ts.wasm.{id}.mem{k}");
     }
     // An imported global's value, copied from its owner, which was started
@@ -3031,6 +3272,59 @@ fn init_fn(inst: &Instance, e: &mut Emitted) -> WResult<String> {
         "\ndefine internal void @{}() {attrs} {{\nentry:\n{b}  ret void\n}}\n",
         inst.init_symbol()
     ))
+}
+
+/// A threaded module's two entry points for the host: the thunk its
+/// `wasi.thread-spawn` import is bound to, and the function a new thread
+/// runs, which is the module's start function and then `wasi_thread_start`,
+/// exactly what a fresh instance over the same memory would run. A trap or
+/// a throw nothing in the thread catches is reported the way the main
+/// thread reports one, and ends the program.
+fn threads_ir(inst: &Instance, e: &mut Emitted) -> WResult<String> {
+    let m = &inst.module;
+    let Some(spawn) = inst.spawn_symbol() else { return Ok(String::new()) };
+    let id = inst.id;
+    let Some(entry) = m.export("wasi_thread_start") else {
+        return Err(Refusal::at(0, "a module importing `wasi.thread-spawn` and exporting no `wasi_thread_start`"));
+    };
+    let want = FuncTy { params: vec![ValTy::I32, ValTy::I32], results: Vec::new() };
+    if entry.kind != ExternKind::Func || m.func_ty(entry.index) != Some(&want) {
+        return Err(Refusal::at(entry.offset, "a `wasi_thread_start` that does not take a thread id and an argument"));
+    }
+    let mem = inst.mem_sym(0);
+    let thread = format!("ts.wasm.{id}.thread");
+    let mut out = String::new();
+    e.rt_used.insert("ts_wasi_thread_spawn");
+    e.rt_used.insert("ts_exc_uncaught");
+    e.personality = true;
+    e.unwinds = true;
+    let _ = writeln!(out, "
+define internal i32 @{spawn}(i32 %arg) #3 {{
+entry:");
+    let _ = writeln!(out, "  %m = load ptr, ptr @{mem}");
+    let _ = writeln!(out, "  %r = call i32 @ts_wasi_thread_spawn(ptr %m, ptr @{thread}, i32 %arg)");
+    let _ = writeln!(out, "  ret i32 %r
+}}");
+    let _ = writeln!(out, "
+define internal void @{thread}(i32 %tid, i32 %arg) #3 personality ptr @tsi_personality {{
+entry:");
+    let mut next = "run".to_string();
+    if let Some(s) = m.start {
+        let _ = writeln!(out, "  invoke void @{}() to label %run unwind label %pad", inst.func_sym(s));
+        let _ = writeln!(out, "run:");
+        next = "done".to_string();
+    }
+    let _ = writeln!(out, "  invoke void @{}(i32 %tid, i32 %arg) to label %{next} unwind label %pad", inst.func_sym(entry.index));
+    let _ = writeln!(out, "{next}:
+  ret void");
+    let _ = writeln!(out, "pad:
+  %lp = landingpad {{ ptr, i32 }} catch ptr null");
+    let _ = writeln!(out, "  %eh = extractvalue {{ ptr, i32 }} %lp, 0");
+    let _ = writeln!(out, "  call void @ts_exc_uncaught(ptr %eh)
+  unreachable
+}}");
+    e.unwinding.push(spawn);
+    Ok(out)
 }
 
 /// How a wasm value crosses into TypeScript.
@@ -3218,7 +3512,7 @@ mod tests {
     /// below was put to it.
     fn translate(bytes: &[u8]) -> Result<(), String> {
         let module = super::super::parse(bytes).map_err(|r| r.to_string())?;
-        let binds = super::super::component::link_module(&module).map_err(|r| r.to_string())?;
+        let binds = super::super::component::link_module(&module, 0).map_err(|r| r.to_string())?;
         let inst = Instance {
             id: 0,
             module,

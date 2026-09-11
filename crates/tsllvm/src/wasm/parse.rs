@@ -154,11 +154,11 @@ impl<'a> Reader<'a> {
         }
         let shared = flag & 0x02 != 0;
         let index64 = flag & 0x04 != 0;
-        if shared {
-            return Err(Refusal::at(at, "a shared memory: this compiler does not build the threads proposal"));
-        }
         let min = self.u64_leb("a minimum size")?;
         let max = if flag & 0x01 != 0 { Some(self.u64_leb("a maximum size")?) } else { None };
+        if shared && max.is_none() {
+            return Err(Refusal::at(at, "a shared memory with no maximum, which the threads proposal requires"));
+        }
         Ok(Limits { min, max, index64, shared })
     }
 }
@@ -871,7 +871,10 @@ fn instr(r: &mut Reader<'_>, m: &mut Module) -> WResult<Instr> {
             let sub = r.u32("a vector opcode")?;
             simd(r, m, at, sub)?
         }
-        0xfe => return Err(Refusal::at(at, "an atomic instruction: this compiler does not build the threads proposal")),
+        0xfe => {
+            let sub = r.u32("an atomic opcode")?;
+            atomic(r, at, sub)?
+        }
         0xfb => return Err(Refusal::at(at, "a garbage-collection instruction: this compiler does not build the GC proposal")),
         0x08 => Instr::Throw(r.u32("a tag index")?),
         0x0a => Instr::ThrowRef,
@@ -977,6 +980,71 @@ fn float_block(shape: Shape, k: u32) -> Option<SimdOp> {
         10 => Binary { shape, op: VBin::PMin },
         11 => Binary { shape, op: VBin::PMax },
         _ => return None,
+    })
+}
+
+/// The threads proposal's opcodes, under the `0xfe` prefix.
+///
+/// Every read-modify-write comes in seven widths in one order, `i32`,
+/// `i64`, and then the narrow forms `i32` from 8 and 16 bits and `i64` from
+/// 8, 16 and 32, so one table of that order serves the seven operations.
+fn atomic(r: &mut Reader<'_>, at: usize, sub: u32) -> WResult<Instr> {
+    use Width::{W32, W64};
+    fn widths(k: u32) -> (Width, u32) {
+        match k {
+            0 => (W32, 32),
+            1 => (W64, 64),
+            2 => (W32, 8),
+            3 => (W32, 16),
+            4 => (W64, 8),
+            5 => (W64, 16),
+            _ => (W64, 32),
+        }
+    }
+    Ok(match sub {
+        0x00 => Instr::AtomicNotify(mem_arg(r)?),
+        0x01 => Instr::AtomicWait(W32, mem_arg(r)?),
+        0x02 => Instr::AtomicWait(W64, mem_arg(r)?),
+        0x03 => {
+            let flag = r.byte("a fence")?;
+            if flag != 0 {
+                return Err(Refusal::at(at, format!("an `atomic.fence` with a flag this compiler does not know: 0x{flag:02x}")));
+            }
+            Instr::AtomicFence
+        }
+        0x10..=0x16 => {
+            let (to, bits) = widths(sub - 0x10);
+            let kind = match (to, bits) {
+                (W32, 32) => LoadKind::I32,
+                (W64, 64) => LoadKind::I64,
+                _ => LoadKind::Narrow { bits, signed: false, to },
+            };
+            Instr::AtomicLoad(kind, mem_arg(r)?)
+        }
+        0x17..=0x1d => {
+            let (from, bits) = widths(sub - 0x17);
+            let kind = match (from, bits) {
+                (W32, 32) => StoreKind::I32,
+                (W64, 64) => StoreKind::I64,
+                _ => StoreKind::Narrow { bits, from },
+            };
+            Instr::AtomicStore(kind, mem_arg(r)?)
+        }
+        0x1e..=0x4e => {
+            let k = sub - 0x1e;
+            let op = match k / 7 {
+                0 => RmwOp::Add,
+                1 => RmwOp::Sub,
+                2 => RmwOp::And,
+                3 => RmwOp::Or,
+                4 => RmwOp::Xor,
+                5 => RmwOp::Xchg,
+                _ => RmwOp::Cmpxchg,
+            };
+            let (width, bits) = widths(k % 7);
+            Instr::AtomicRmw { op, width, bits, arg: mem_arg(r)? }
+        }
+        other => return Err(Refusal::at(at, format!("an atomic opcode this compiler does not know: 0xfe {other}"))),
     })
 }
 

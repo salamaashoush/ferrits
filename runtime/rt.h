@@ -890,6 +890,13 @@ extern const TsElemOps ts_elem_closure;
 // platform has for it. `core.c` says why it is not in `crypto.c`.
 void tsi_random_bytes(void *p, size_t n);
 
+// The parking lot behind `Atomics.wait` and `notify`, over a host address:
+// what a wasm module's `memory.atomic.wait32` and `notify` are too. `wait`
+// answers 0 woken, 1 not equal and 2 timed out, a timeout below zero being
+// forever.
+int32_t tsi_atomic_wait_at(void *p, int64_t expected, int32_t bits, int64_t timeout_ns);
+int64_t tsi_atomic_notify_at(void *p, int64_t count);
+
 [[noreturn]] static inline void trap(const char *msg) {
   fprintf(stderr, "tsllvm: %s\n", msg);
   exit(1);

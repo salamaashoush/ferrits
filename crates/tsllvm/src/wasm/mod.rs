@@ -327,6 +327,28 @@ pub enum Instr {
     /// The vector proposal, whose two hundred and thirty-six opcodes are one
     /// variant here because every one of them is a shape and an operation.
     Simd(SimdOp),
+
+    /// The threads proposal: a load or a store with sequential ordering, a
+    /// read-modify-write, a wait on an address and the notify that wakes
+    /// it. The narrow forms are always zero-extending.
+    AtomicLoad(LoadKind, MemArg),
+    AtomicStore(StoreKind, MemArg),
+    AtomicRmw { op: RmwOp, width: Width, bits: u32, arg: MemArg },
+    /// `memory.atomic.wait32` and `wait64`, by the width of what is compared.
+    AtomicWait(Width, MemArg),
+    AtomicNotify(MemArg),
+    AtomicFence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RmwOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Xchg,
+    Cmpxchg,
 }
 
 /// How a `v128` is read: which lane width, and whether the lanes are integers
@@ -861,7 +883,7 @@ pub fn load(bytes: &[u8], base: u32) -> WResult<Loaded> {
         return Ok(Loaded { instances: linked.instances, primary: linked.primary });
     }
     let module = parse(bytes)?;
-    let binds = component::link_module(&module)?;
+    let binds = component::link_module(&module, base)?;
     Ok(Loaded {
         instances: vec![component::LinkedInstance { module, binds, elems_from: Vec::new(), lowers: Vec::new(), entry: None, hidden: false }],
         primary: 0,

@@ -9,6 +9,7 @@ use super::{Flag, Rt, rt, f};
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_wasm_mem_new", "ptr", &["i64", "i64"], Flag::NOUNWIND),
+    rt("ts_wasm_mem_new_shared", "ptr", &["i64", "i64"], Flag::NOUNWIND),
     rt("ts_wasm_mem_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_wasm_mem_drop", "void", &["ptr"], Flag::NOUNWIND),
     // `.buffer`, which is a question rather than a field: a grow detaches the
@@ -22,6 +23,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     // message node writes. A trap is catchable, so this is a throw and not an
     // abort.
     rt("ts_wasm_trap", "void", &["ptr"], f(Flag::NORETURN, Flag::COLD)),
+    // The threads proposal: a wait on an address in linear memory, the
+    // notify that wakes it, and `wasi.thread-spawn` as a `pthread` running
+    // the module's own thread entry.
+    rt("ts_wasm_atomic_wait", "i32", &["ptr", "i64", "i64", "i32"], Flag::NOUNWIND),
+    rt("ts_wasm_atomic_notify", "i32", &["ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_wasi_thread_spawn", "i32", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
 
     // A wasm exception, which travels through the unwinder a TypeScript
     // `throw` uses. `ts_wasm_exn_tag` is what tells one from a trap, because

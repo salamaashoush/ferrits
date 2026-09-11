@@ -16,7 +16,8 @@
 //! WASI. And every
 //! program that starts a thread, the `tsan` group's corpus, is built with
 //! `--target wasm32-wasip1-threads` and held to node under the last
-//! wasmtime that runs wasi-threads. A program the target refuses by name
+//! wasmtime that runs wasi-threads, and hosted by the reader once more,
+//! its threads being threads of the host. A program the target refuses by name
 //! passes with the refusal as its note, since a refusal is the contract;
 //! one WASI cannot answer for says so with `engine-lacks: wasi`.
 
@@ -48,11 +49,11 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     }
     for p in programs(ctx) {
         let name = format!("{} hosted", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasi::P1)));
+        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P1, threads: false })));
     }
     for p in programs(ctx) {
         let name = format!("{} hosted p2", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasi::P2)));
+        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P2, threads: false })));
     }
     for p in programs(ctx) {
         let name = format!("{} p2", p.name);
@@ -66,6 +67,11 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
         let p = Program::load(&ctx.root, &path);
         let name = format!("{} threads", p.name);
         out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P1, threads: true })));
+    }
+    for path in super::sanitize::threaded_programs(ctx) {
+        let p = Program::load(&ctx.root, &path);
+        let name = format!("{} hosted threads", p.name);
+        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P1, threads: true })));
     }
     out
 }
@@ -238,12 +244,15 @@ fn compare(ctx: &Ctx, mine: &crate::proc::Output, theirs: &crate::proc::Output, 
 /// bytes, imported and started through `node:wasi`, compared against node
 /// running the source. The host is written into the scratch directory
 /// beside the module, because a `.wasm` import is resolved beside the file
-/// that names it. A preview 1 module and a preview 2 component are hosted
-/// alike: the reader reads both, and `start` calls the one's `_start` and
-/// the other's `wasi:cli/run`.
-fn hosted(ctx: &Ctx, p: &Program, wasi: Wasi) -> Outcome {
-    let w = Wasm { wasi, threads: false };
-    if let Err(o) = tools(ctx, &w) {
+/// that names it. A preview 1 module, a preview 2 component and a threaded
+/// module are hosted alike: the reader reads all three, `start` calls the
+/// module's `_start` or the component's `wasi:cli/run`, and a threaded
+/// module's `wasi.thread-spawn` is a thread of the host.
+fn hosted(ctx: &Ctx, p: &Program, w: Wasm) -> Outcome {
+    // The reader needs no engine: what the threaded checks under wasmtime
+    // wait on, the host does not.
+    let plain = Wasm { wasi: w.wasi, threads: false };
+    if let Err(o) = tools(ctx, &plain) {
         return o;
     }
     if let Some(o) = not_compared(ctx, p) {
@@ -262,9 +271,11 @@ fn hosted(ctx: &Ctx, p: &Program, wasi: Wasi) -> Outcome {
         return Outcome::Fail(format!("copying the module: {e}"));
     }
     let zone = tsllvm::toolchain::host_zone().unwrap_or_default();
+    // The pool eight wide for a threaded module, as the wasmtime run has it.
+    let threads = if w.threads { ", TSLLVM_PAR_THREADS: \"8\"" } else { "" };
     let host = format!(
         "import {{ WASI }} from \"node:wasi\";\nimport * as prog from \"./guest.wasm\";\n\
-         const wasi = new WASI({{ version: \"preview1\", args: [\"{}\"], env: {{ TZ: \"{zone}\" }}, \
+         const wasi = new WASI({{ version: \"preview1\", args: [\"{}\"], env: {{ TZ: \"{zone}\"{threads} }}, \
          preopens: {{ \".\": \".\", \"/tmp\": \"/tmp\", \"/usr/share/zoneinfo\": \"/usr/share/zoneinfo\" }}, returnOnExit: false }});\n\
          wasi.start(prog);\n",
         p.name
@@ -286,6 +297,16 @@ fn hosted(ctx: &Ctx, p: &Program, wasi: Wasi) -> Outcome {
         return Outcome::Fail(format!("timed out after {}s", ctx.timeout.as_secs()));
     }
     let ef = p.engine_file().to_path_buf();
+    if w.threads && !node_answers(ctx, p) {
+        let theirs = match build::build(ctx, p, &[]) {
+            Ok(a) => build::run(ctx, p, &a, &RunSpec { stdin: input, timeout: ctx.timeout, ..RunSpec::default() }),
+            Err(e) => return Outcome::Fail(format!("native compile: {}", build::head(&e, 3))),
+        };
+        if theirs.timed_out {
+            return Outcome::Fail(format!("the native build timed out after {}s", ctx.timeout.as_secs()));
+        }
+        return compare(ctx, &mine, &theirs, &p.path, "the native build");
+    }
     let theirs = oracle::node(ctx, p, &ef, input, &[]);
     if theirs.timed_out {
         return Outcome::Fail(format!("node timed out after {}s on {}", ctx.timeout.as_secs(), ctx.rel(&ef)));

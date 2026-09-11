@@ -140,7 +140,7 @@ example and every conformance fixture to node's output five times: under
 wasmtime as a preview 1 module, hosted by the compiler's own WebAssembly
 reader, under wasmtime as a preview 2 and a preview 3 component, and hosted
 by the reader again as the preview 2 component. Every threaded program is held
-once more on the threaded triple.
+twice more on the threaded triple, under wasmtime and hosted by the reader.
 
 `<arch>-linux-gnu` and `<arch>-linux-musl` are built; a musl binary is static
 and runs wherever the architecture does. macOS is refused by name because the
@@ -820,7 +820,8 @@ without saying so. A memory export answers a `WebAssembly.Memory`, and a global
 export the value it held when the module finished instantiating.
 
 The whole of wasm 2.0 is built, and tail calls, extended constant expressions,
-multiple memories, a 64-bit address space and exception handling on top of it.
+multiple memories, a 64-bit address space, exception handling and threads on
+top of it, a threaded module's `wasi.thread-spawn` being a thread of the host.
 The vector proposal is LLVM's own vectors: one bitcast and one instruction per
 opcode, so a target with the instruction gets the instruction. A `try_table` is
 a landing pad and a switch on the tag, through the same unwinder a TypeScript

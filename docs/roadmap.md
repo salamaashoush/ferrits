@@ -290,10 +290,10 @@ Each is a compile error naming itself today.
    ([design/network.md](design/network.md)). Express and Fastify are one error
    each away and both errors are structural: a computed `require` and a genuine
    import cycle.
-3. **WebAssembly threads in the reader**: the atomics at the `0xfe` prefix
-   over a shared memory, and `wasi:thread-spawn` as a second instance on a
-   `pthread` ([design/wasm.md](design/wasm.md)), which is what the threaded
-   corpus needs to be hosted. Under the target, `wasm-opt` on a component,
+3. **WebAssembly preview 3 in the reader**: a component whose imports are
+   the async half of WASI, `stream`, `future` and the waitable set over the
+   loop ([design/wasm.md](design/wasm.md)), which is what a `wasm32-wasip3`
+   build needs to be hosted. Under the target, `wasm-opt` on a component,
    and preview 3's cooperative threads once wasi-sdk builds them.
 4. **Reference counting's third transformation**, reuse, and owned parameters
    at the remaining sites, so a tail call whose argument is counted stops
