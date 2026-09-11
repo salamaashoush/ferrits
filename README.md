@@ -129,14 +129,17 @@ command that runs under wasmtime, node's `node:wasi`, a browser shim, or a
 program this compiler built by importing it. A component with `wasi:sockets`
 is what `--target wasm32-wasip2` builds, which is `node:net`, `node:http`,
 `fetch`, `WebSocket` and `tsllvm:sql` under wasmtime, and `wasm32-wasip3` is the
-same over the preview 3 libc. All three select wasi-sdk rather than zig, found through
-`WASI_SDK_PATH`; `docs/design/wasm.md` has why, what the runtime carries there,
-and what it costs, which is within fifteen percent of native on compute and
-under half of node on every core benchmark. `tsllvm run` under any of them runs
-the module with wasmtime, and `just wasm` is the gate that holds every example
-and every conformance fixture to node's output four times: under wasmtime as
-a preview 1 module, hosted by the compiler's own WebAssembly reader, and under
-wasmtime as a preview 2 and a preview 3 component.
+same over the preview 3 libc; `wasm32-wasip1-threads` is a module with a shared
+memory, which is `node:worker_threads` and `tsllvm:parallel` under the wasmtime
+releases that still run wasi-threads. All four select wasi-sdk rather than zig,
+found through `WASI_SDK_PATH`; `docs/design/wasm.md` has why, what the runtime
+carries there, and what it costs, which is within fifteen percent of native on
+compute and under half of node on every core benchmark. `tsllvm run` under any
+of them runs the module with wasmtime. `just wasm` is the gate that holds every
+example and every conformance fixture to node's output four times: under
+wasmtime as a preview 1 module, hosted by the compiler's own WebAssembly
+reader, and under wasmtime as a preview 2 and a preview 3 component. Every
+threaded program is held once more on the threaded triple.
 
 `<arch>-linux-gnu` and `<arch>-linux-musl` are built; a musl binary is static
 and runs wherever the architecture does. macOS is refused by name because the

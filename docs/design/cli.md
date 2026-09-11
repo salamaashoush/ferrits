@@ -473,13 +473,15 @@ fails on `#include <memory>` under it, `zig c++` is the one that has them, and
 a unit's suffix picks the driver. Under a target the C++ library is libc++,
 which zig carries for every platform, rather than the machine's libstdc++.
 
-And `wasm32-wasip1`, `wasm32-wasip2` and `wasm32-wasip3`, which select
-neither: wasi-sdk's clang, for the two reasons about exceptions
-[wasm.md](wasm.md) gives under *The target*. The first writes a `.wasm`
-that runs under wasmtime, node's `node:wasi`, a browser shim, or this
-compiler's own reader; the other two write a component with the network
-in it, which wasmtime runs. `tsllvm run` under any of the three runs it
-with wasmtime. Everything below this paragraph is about the Linux triples.
+And `wasm32-wasip1`, `wasm32-wasip2`, `wasm32-wasip3` and
+`wasm32-wasip1-threads`, which select neither: wasi-sdk's clang, for the
+two reasons about exceptions [wasm.md](wasm.md) gives under *The target*.
+The first writes a `.wasm` that runs under wasmtime, node's `node:wasi`, a
+browser shim, or this compiler's own reader; the next two write a component
+with the network in it, which wasmtime runs; the last writes a module with
+a shared memory and threads, which wasmtime 37 to 46 run. `tsllvm run`
+under any of the four runs it with wasmtime. Everything below this
+paragraph is about the Linux triples.
 
 What is built is `<arch>-linux-gnu` and `<arch>-linux-musl`. A musl binary is
 static and runs wherever the architecture does. Pin the glibc in a GNU triple
@@ -563,7 +565,9 @@ byte-identical to node. `wasm` is every example and conformance fixture
 built for `wasm32-wasip1`, run under wasmtime and again hosted by the
 compiler's own WebAssembly reader, then built for `wasm32-wasip2` and
 `wasm32-wasip3` and run under wasmtime with the network, held to node each
-time; it skips with a sentence where wasmtime or wasi-sdk is missing.
+time. Every threaded program is also built for `wasm32-wasip1-threads` and
+held to node under the wasmtime `TSLLVM_WASMTIME_THREADS` names. The group
+skips with a sentence where wasmtime or wasi-sdk is missing.
 
 `check` is the inner loop, every check with programs built `-O1`, and `ready`
 is what a commit needs, the same with programs built `--release`. Both are

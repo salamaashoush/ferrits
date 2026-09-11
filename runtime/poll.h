@@ -50,6 +50,12 @@ typedef struct TsPoll {
   // The descriptor a wake writes to. kqueue wakes through EVFILT_USER and
   // needs none, so it stays -1 there.
   int wake_fd;
+  // The WASI backend's interest table and its wake word, which the other
+  // two keep on the host's side. `poll.c` says why they are here and what
+  // the word is slept on.
+  void *wasi_watch;
+  int32_t wasi_watches;
+  int32_t wasi_woken;
   // Descriptors whose interest is not empty. A loop with nothing ready, no
   // timer and none of these is deadlocked rather than idle, which is the
   // difference `ts_await` exits 13 on. Counted per descriptor rather than per

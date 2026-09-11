@@ -6,6 +6,7 @@
 #include "poll.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,7 +25,9 @@ static double poll_now_ms(void) {
 // kqueue for it is what keeps a program that touches no descriptor paying
 // nothing for one. A negative timeout means block until something happens, and
 // nothing can, so it answers at once and the caller's own deadlock check is
-// what notices.
+// what notices. The threaded WebAssembly build is the one where something
+// can, and it sleeps on the wake word instead.
+#ifndef __wasm_atomics__
 static int poll_sleep(double now, double deadline) {
   while (deadline >= 0) {
     double left = deadline - now;
@@ -38,6 +41,7 @@ static int poll_sleep(double now, double deadline) {
   }
   return 0;
 }
+#endif
 
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) \
     || defined(__NetBSD__)
@@ -59,24 +63,45 @@ static int poll_sleep(double now, double deadline) {
 #if TS_POLL_WASI
 
 // WASI preview 1 has one wait, `poll_oneoff`, over descriptors and clocks,
-// and wasi-libc spells it `poll`. There is no registration to keep on the
-// host's side, so the interest table lives here: one process is one thread
-// and one loop, which is what lets it be a file-scope array rather than a
-// field of the poller `poll.h` fixes the shape of. A wake is a flag for the
-// same reason. The only thing that could set one is this thread, between two
-// waits, so the next wait answering at once is the whole of it.
+// and wasi-libc spells it `poll`; preview 2 has `wasi:io/poll` over
+// pollables, and wasi-libc spells that `poll` too. There is no registration
+// to keep on the host's side, so the interest table lives in the poller,
+// one per loop: a build with threads has a loop per worker, and a table at
+// file scope was two loops writing one array.
+//
+// A wake is the poller's own word. Without threads the only thing that
+// could set it is this thread, between two waits, so the next wait
+// answering at once is the whole of it. With threads another thread sets
+// it, and what makes that visible is that the word is what a wait with no
+// descriptor sleeps on: `memory.atomic.wait32` parks the loop until a
+// `notify` on the same word or the deadline, which is what a pool
+// completion and a worker's message do and costs no call while idle. A
+// wait with descriptors in it cannot be woken that way, `poll_oneoff`
+// knowing nothing of the word, so it waits in slices of TS_WASI_SLICE_MS
+// and reads the word between them. Measured under wasmtime 36 with nothing
+// to do: a slice a millisecond wide is 1,900 host calls a second and nine
+// milliseconds of CPU over two seconds, and a wake is seen within the
+// slice; the futex path is one call and thirty-five microseconds.
 
 #define TS_WASI_WATCHES 256
+#define TS_WASI_SLICE_MS 1
 
-static struct {
+typedef struct WasiWatch {
   int fd;
   int mask;
   void *tag;
-} wasi_watch[TS_WASI_WATCHES];
-static int wasi_watches;
-static int wasi_woken;
+} WasiWatch;
+
+static WasiWatch *wasi_table(TsPoll *p) {
+  return p->wasi_watch;
+}
 
 int tsi_poll_ensure(TsPoll *p) {
+  if (p->opened) return 1;
+  if (!p->wasi_watch) {
+    p->wasi_watch = calloc(TS_WASI_WATCHES, sizeof(WasiWatch));
+    if (!p->wasi_watch) return 0;
+  }
   p->opened = 1;
   p->fd = -1;
   p->wake_fd = -1;
@@ -85,12 +110,15 @@ int tsi_poll_ensure(TsPoll *p) {
 
 void tsi_poll_close(TsPoll *p) {
   p->opened = 0;
-  wasi_watches = 0;
+  p->wasi_watches = 0;
+  free(p->wasi_watch);
+  p->wasi_watch = NULL;
 }
 
-static int wasi_find(int fd) {
-  for (int i = 0; i < wasi_watches; i++) {
-    if (wasi_watch[i].fd == fd) return i;
+static int wasi_find(TsPoll *p, int fd) {
+  WasiWatch *w = wasi_table(p);
+  for (int i = 0; i < p->wasi_watches; i++) {
+    if (w[i].fd == fd) return i;
   }
   return -1;
 }
@@ -99,25 +127,26 @@ int tsi_poll_set(TsPoll *p, int fd, int was, int mask, void *tag) {
   if (was == mask) return 1;
   if (!mask && !p->opened) return 1;
   if (!tsi_poll_ensure(p)) return 0;
-  int at = wasi_find(fd);
+  WasiWatch *w = wasi_table(p);
+  int at = wasi_find(p, fd);
   if (!mask) {
     if (at >= 0) {
-      wasi_watch[at] = wasi_watch[--wasi_watches];
+      w[at] = w[--p->wasi_watches];
       if (p->watched > 0) p->watched--;
     }
     return 1;
   }
   if (at < 0) {
-    if (wasi_watches == TS_WASI_WATCHES) {
+    if (p->wasi_watches == TS_WASI_WATCHES) {
       errno = ENOMEM;
       return 0;
     }
-    at = wasi_watches++;
-    wasi_watch[at].fd = fd;
+    at = p->wasi_watches++;
+    w[at].fd = fd;
     p->watched++;
   }
-  wasi_watch[at].mask = mask;
-  wasi_watch[at].tag = tag;
+  w[at].mask = mask;
+  w[at].tag = tag;
   return 1;
 }
 
@@ -131,30 +160,57 @@ int tsi_poll_del(TsPoll *p, int fd, int mask) {
 
 int tsi_poll_wake(TsPoll *p) {
   if (!p->opened) return 0;
-  wasi_woken = 1;
+  __atomic_store_n(&p->wasi_woken, 1, __ATOMIC_SEQ_CST);
+#ifdef __wasm_atomics__
+  __builtin_wasm_memory_atomic_notify(&p->wasi_woken, 1);
+#endif
   return 1;
+}
+
+// Takes the wake if one is pending, answering the event that reports it.
+static int wasi_take_wake(TsPoll *p, TsPollEvent *out) {
+  if (!__atomic_exchange_n(&p->wasi_woken, 0, __ATOMIC_SEQ_CST)) return 0;
+  out[0].tag = NULL;
+  out[0].what = TS_EV_WAKE;
+  out[0].err = 0;
+  out[0].avail = -1;
+  return 1;
+}
+
+// A wait with nothing but time and a wake to end it.
+static int wasi_wait_word(TsPoll *p, double now, double deadline, TsPollEvent *out) {
+#ifdef __wasm_atomics__
+  for (;;) {
+    double left = deadline < 0 ? -1 : deadline - now;
+    if (deadline >= 0 && left <= 0) return 0;
+    long long ns = deadline < 0 ? -1 : (long long)(left * 1e6);
+    // 0 is a notify, 1 a word that was not zero, 2 the deadline.
+    int r = __builtin_wasm_memory_atomic_wait32(&p->wasi_woken, 0, ns);
+    if (wasi_take_wake(p, out)) return 1;
+    if (r == 2) return 0;
+    now = poll_now_ms();
+  }
+#else
+  (void)p;
+  (void)out;
+  return poll_sleep(now, deadline);
+#endif
 }
 
 int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max) {
   if (max <= 0) return 0;
-  if (wasi_woken) {
-    wasi_woken = 0;
-    out[0].tag = NULL;
-    out[0].what = TS_EV_WAKE;
-    out[0].err = 0;
-    out[0].avail = -1;
-    return 1;
-  }
+  if (wasi_take_wake(p, out)) return 1;
   double now = poll_now_ms();
   double deadline = timeout_ms < 0 ? -1 : now + timeout_ms;
-  if (!p->opened || wasi_watches == 0) {
-    return poll_sleep(now, deadline);
+  if (!p->opened || p->wasi_watches == 0) {
+    return wasi_wait_word(p, now, deadline, out);
   }
+  WasiWatch *w = wasi_table(p);
   struct pollfd fds[TS_WASI_WATCHES];
-  for (int i = 0; i < wasi_watches; i++) {
-    fds[i].fd = wasi_watch[i].fd;
-    fds[i].events = (short)((wasi_watch[i].mask & TS_POLL_READ ? POLLIN : 0)
-                            | (wasi_watch[i].mask & TS_POLL_WRITE ? POLLOUT : 0));
+  for (int i = 0; i < p->wasi_watches; i++) {
+    fds[i].fd = w[i].fd;
+    fds[i].events = (short)((w[i].mask & TS_POLL_READ ? POLLIN : 0)
+                            | (w[i].mask & TS_POLL_WRITE ? POLLOUT : 0));
     fds[i].revents = 0;
   }
   for (;;) {
@@ -165,20 +221,30 @@ int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max) {
       double up = left + 0.999999;
       ms = up >= 2147483647.0 ? 2147483647 : (int)up;
     }
-    int n = poll(fds, (nfds_t)wasi_watches, ms);
+#ifdef __wasm_atomics__
+    if (ms < 0 || ms > TS_WASI_SLICE_MS) ms = TS_WASI_SLICE_MS;
+#endif
+    int n = poll(fds, (nfds_t)p->wasi_watches, ms);
     if (n < 0) {
       if (errno == EINTR) continue;
       return 0;
     }
+    if (n == 0) {
+      if (wasi_take_wake(p, out)) return 1;
+#ifdef __wasm_atomics__
+      if (deadline < 0 || poll_now_ms() < deadline) continue;
+#endif
+      return 0;
+    }
     int got = 0;
-    for (int i = 0; i < wasi_watches && got < max; i++) {
+    for (int i = 0; i < p->wasi_watches && got < max; i++) {
       if (!fds[i].revents) continue;
       int what = 0;
       if (fds[i].revents & POLLIN) what |= TS_EV_READ;
       if (fds[i].revents & POLLOUT) what |= TS_EV_WRITE;
       if (fds[i].revents & POLLHUP) what |= TS_EV_EOF;
       if (fds[i].revents & (POLLERR | POLLNVAL)) what |= TS_EV_ERROR;
-      out[got].tag = wasi_watch[i].tag;
+      out[got].tag = w[i].tag;
       out[got].what = what;
       out[got].err = 0;
       out[got].avail = -1;

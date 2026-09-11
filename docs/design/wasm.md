@@ -198,12 +198,14 @@ it. `--target wasm32-wasip2` writes a component instead, the same code
 wrapped for a preview 2 host with `wasi:sockets` among its imports, which is
 what turns the network on, and `--target wasm32-wasip3` is the same again
 over the preview 3 libc; [Preview 2 and 3](#preview-2-and-3-a-socket) is
-what the two carry that the first does not. `tsllvm run --target <triple>
-app.ts` runs any of them under wasmtime with the working directory, `/tmp`
-and the zone database preopened, the machine's zone in `TZ`, and for a
-component the host's network, which is what a native build sees of the same
-machine. `wasm32-wasi` is accepted as the same triple as `wasm32-wasip1`,
-and `target::Wasm::of` is every spelling.
+what the two carry that the first does not. `--target
+wasm32-wasip1-threads` is preview 1 with a shared memory and `pthread`s,
+which is `node:worker_threads` and `tsllvm:parallel`, under [Threads](#threads).
+`tsllvm run --target <triple> app.ts` runs any of them under wasmtime with
+the working directory, `/tmp` and the zone database preopened, the machine's
+zone in `TZ`, and for a component the host's network, which is what a native
+build sees of the same machine. `wasm32-wasi` is accepted as the same triple
+as `wasm32-wasip1`, and `target::Wasm::of` is every spelling.
 
 ### Which toolchain, and why not zig
 
@@ -323,11 +325,11 @@ wasm32, `Intl` over ICU, `node:crypto` and `crypto.subtle` over BoringSSL,
 and `node:sqlite`.
 
 Three things the loop needed. The poller is a third backend in `poll.c`
-over `poll_oneoff`, with the interest table in the file because one
-process is one thread and one loop, and a wake is a flag for the same
-reason. The thread pool runs each piece of work at submit and posts its
-completion for the loop's next turn, which is the order node gives a
-callback. And wasi-libc's `localtime_r` answers UTC whatever `TZ` says, so
+over `poll_oneoff`, with the interest table in the poller rather than on
+the host's side, and a wake is a word in the poller, which
+[Threads](#threads) is about. The thread pool runs each piece of work at
+submit and posts its completion for the loop's next turn, which is the
+order node gives a callback. And wasi-libc's `localtime_r` answers UTC whatever `TZ` says, so
 `date.c` reads the TZif file `TZ` names under `/usr/share/zoneinfo` itself
 when the host hands that directory in. `chmod` is accepted and changes
 nothing, there being no mode to set, which is what node does on the other
@@ -408,6 +410,107 @@ hand a component `-Sinherit-network`, `-Stcp`, `-Sudp` and
 preview 1 module gets none of them, having nothing to reach the network
 with.
 
+### Threads
+
+`--target wasm32-wasip1-threads` is preview 1 with a shared memory and
+`pthread_create` over `wasi:thread-spawn`, which is what wasi-sdk's
+threaded sysroot is. The triple turns on the atomics and bulk-memory
+proposals and puts `--shared-memory` and `-lpthread` on the link, and the
+link here adds `--import-memory`, `--export-memory` and a `--max-memory` of
+wasm32's whole four gigabytes, since a memory every thread shares is the
+host's to hand out and has to say how far it may grow. `worker.c` and
+`parallel.c` come back for it, so `node:worker_threads` and
+`tsllvm:parallel` are what the triple carries that preview 1 does not. The
+counting was already written for it, a shared value's count being negative
+and updated atomically on every target ([threads.md](threads.md)), and a
+module binding a worker's file holds is a `thread_local` the emitter
+already wrote, which the backend lays out against `__tls_base` once the
+atomics proposal is on.
+
+What had to change was the poller. Its interest table was a file-scope
+array, which one process being one loop allowed, and is a field of the
+poller now, one per loop; a worker is a loop. Its wake was a flag only the
+waiting thread could set. It is still a word in the poller, and what makes
+another thread's write to it count is that a wait with no descriptor
+sleeps on that word: `memory.atomic.wait32` parks the loop until a
+`notify` on the same word or the deadline, which is what a pool completion
+and a worker's message do, and it costs nothing while idle. A wait with
+descriptors in it cannot be woken that way, `poll_oneoff` knowing nothing
+of the word, so it waits in slices of a millisecond and reads the word
+between them. Measured under wasmtime with nothing to do, that is 1,900
+host calls a second and nine milliseconds of CPU over two, with a wake seen
+within the slice; the futex path is one call and thirty-five microseconds.
+Preview 1 has no descriptor but the standard streams, so the slice is paid
+by a program reading its standard input and by nothing else. With a second
+thread to run it on, the pool is the pool, four threads absorbing the
+blocking calls, and `Atomics.wait` is the parking lot rather than a sleep.
+
+`sysconf` answers one processor under WASI, having no way to ask, so
+`tsllvm:parallel`'s pool is one wide unless `TSLLVM_PAR_THREADS` says
+otherwise, which is what the gate and the table below set.
+`benchmarks/threads/map_par.ts` at `--release`, best of three, wall clock:
+
+```
+threads     native   wasmtime 44
+1           169 ms        188 ms
+2            89 ms        105 ms
+4            49 ms         65 ms
+8            28 ms         48 ms
+16           21 ms         42 ms
+```
+
+The scaling is the native build's; what the wasm column carries on top is
+about twenty milliseconds of engine start and thread spawn, nearly the same
+at every width.
+
+Which engine is the awkward part. A module here throws through the
+exception-handling proposal, which wasmtime compiles from 37, and a
+threaded one imports `wasi:thread-spawn`, which wasmtime 47 removed with
+`-S threads` and the crate behind it; the RFC that did so points at preview
+3's cooperative threads, which wasi-sdk 34 does not build, and at the older
+releases. So the engines that run a threaded module are 37 to 46, with
+`-S threads`, `-W exceptions` and `-W shared-memory`, each a switch there
+and a default or an absence in 48. From 45 the CLI also warns on stderr on
+every run that the flag is going, which a gate comparing merged output
+reads as the program's, so the gate wants 37 to 44 and 44 is what this was
+measured on. `toolchain::wasmtime_threads` finds one through
+`TSLLVM_WASMTIME_THREADS`, then as `wasmtime44` on the path or beside the
+installer's own, then as the ordinary wasmtime where its version is inside
+the window; `tsllvm run` refuses by name without one, and the gate's
+threaded checks skip with the same sentence, or with the warning's where
+the engine found is 45 or 46. A browser needs `SharedArrayBuffer` and the
+headers that unlock it, so the browser story is wasmtime-first.
+
+### wasm-opt
+
+binaryen's `wasm-opt` is a second optimiser over the module wasm-ld wrote,
+and where it is on the path a `--release` build runs it at `-O3` after the
+link, with every proposal `WASM_FEATURES` turned on named to it, and puts
+the result where the module was. `TSLLVM_WASM_OPT` names one that is not
+on the path. Measured on `benchmarks/core` under wasmtime 48, best of five,
+wall clock, with binaryen 132:
+
+```
+                    module     wasm-opt     bytes    wasm-opt
+arithmetic           20 ms        19 ms    64,787      57,156
+class_dispatch      132 ms       132 ms    73,251      63,878
+map_string_keys      31 ms        28 ms    76,496      66,535
+closure_calls        20 ms        20 ms    73,842      64,146
+array_reads          15 ms        15 ms    73,120      63,712
+allocation_rc        13 ms         8 ms    73,244      63,897
+promise_await         6 ms         5 ms    98,008      85,378
+object_fields        12 ms        12 ms    73,373      63,948
+```
+
+Twelve percent of size on every row, nothing lost anywhere, and the
+allocation row's own loop halves, 7.0 ms to 3.6, which is binaryen's
+inlining reaching what LLVM's did not across the runtime's small helpers.
+So it is on wherever it is found. It is not on the component targets,
+wasm-opt reading a core module and a component being what
+`wasm-component-ld` wrapped, and it is not a build's dependency: a machine
+without it builds the same program a little larger, and the gate on such a
+machine holds that one.
+
 ### What it costs
 
 `benchmarks/core` at `--release`, each the best of three, wall clock
@@ -456,9 +559,12 @@ fixtures whose observable belongs to the machine: errno numbering, file
 modes, a symlink to an absolute path, `statfs`, `os.platform()`, and a
 reverse lookup. Of the 284 programs, 258 are compared on preview 1 and 17
 refused; on preview 2 and 3 it is 270 and 5, the five being three that
-start a worker, one addon and one child process. The group skips with a
-sentence where wasmtime or wasi-sdk is missing, and the preview 3 checks
-where wasmtime is older than 48.
+start a worker, one addon and one child process. Then every program that
+starts a thread, the `tsan` group's twenty-three, is built for the
+threaded triple and held to node under wasmtime 44 with the pool eight
+wide. The group skips with a sentence where wasmtime or wasi-sdk is
+missing, the preview 3 checks where wasmtime is older than 48, and the
+threaded checks where no wasmtime between 37 and 44 can be found.
 
 Running the compiler's output through its own reader found three faults
 in the reader that its own fixtures had not. A body reaching its `throw`
@@ -470,16 +576,16 @@ fixed, and the second half of this group is what holds them.
 
 ## What is left
 
-Under the target, in the order they are worth doing. Threads over
-`wasm32-wasip1-threads`, whose sysroot wasi-sdk ships and whose engine
-wasmtime removed in 47, so what runs one is wasmtime 36, the long-term
-release supported until August 2027. A `wasm-opt` pass after the link where
-binaryen is on the path, which is worth measuring before it is on by
-default. Preview 3's async surface, which wasi-libc bridges today and a
-runtime written against `stream` and `future` would not need bridged. A
-browser build of `tsllvm:gfx`, which is raylib's own web platform under
-Emscripten and a different host from WASI. A `.wasm` inside a `.wasm` build
-is refused, the reader's IR being the native personality's shape.
+Under the target, in the order they are worth doing. `wasm-opt` on a
+component, which wants the core module optimised before the linker wraps
+it and so a link in two steps. Preview 3's async surface, which wasi-libc
+bridges today and a runtime written against `stream` and `future` would not
+need bridged, and preview 3's cooperative threads once wasi-sdk builds
+them, which is where a threaded module goes when the engines that run
+wasi-threads are gone. A browser build of `tsllvm:gfx`, which is raylib's
+own web platform under Emscripten and a different host from WASI. A `.wasm`
+inside a `.wasm` build is refused, the reader's IR being the native
+personality's shape.
 
 Under the reader, validation beyond operand types: stack height, the
 arity a branch carries, whether a `br` target's types match, and the

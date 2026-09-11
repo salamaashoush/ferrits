@@ -97,6 +97,10 @@ pub struct Ctx {
     /// wasi-sdk the compiler builds one with. Either missing skips the group.
     pub wasmtime: Option<Tool>,
     pub wasi_sdk: Option<Tool>,
+    /// The engine that still runs wasi-threads, which is the compiler's own
+    /// rule for a `wasm32-wasip1-threads` build. Missing, the threaded
+    /// checks skip with a sentence.
+    pub wasmtime_threads: Option<Tool>,
     pub cache: Cache,
     pub scratch: Scratch,
     /// Builds in flight or done this run, so two checks wanting the same
@@ -265,6 +269,7 @@ pub fn open(root: PathBuf, opts: &Options) -> Ctx {
         perf: which("perf"),
         wasmtime: probe_wasmtime(),
         wasi_sdk: tsllvm::toolchain::wasi_sdk().and_then(|sdk| Tool::probe(sdk.join("bin").join("clang"), "--version")),
+        wasmtime_threads: tsllvm::toolchain::wasmtime_threads().and_then(|p| Tool::probe(p, "--version")),
         cache,
         scratch,
         builds: Mutex::new(HashMap::new()),

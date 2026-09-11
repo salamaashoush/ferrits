@@ -11,10 +11,12 @@
 //! whose `wasi:sockets` imports are what let the network fixtures run, and
 //! holds that to node under wasmtime too; nothing hosts it, a component
 //! being what no preview 1 reader imports. The fourth is the same again
-//! with `--target wasm32-wasip3`, which wasmtime runs from 48. A program
-//! the target refuses by name passes with the refusal as its note, since a
-//! refusal is the contract; one WASI cannot answer for says so with
-//! `engine-lacks: wasi`.
+//! with `--target wasm32-wasip3`, which wasmtime runs from 48. And every
+//! program that starts a thread, the `tsan` group's corpus, is built with
+//! `--target wasm32-wasip1-threads` and held to node under the last
+//! wasmtime that runs wasi-threads. A program the target refuses by name
+//! passes with the refusal as its note, since a refusal is the contract;
+//! one WASI cannot answer for says so with `engine-lacks: wasi`.
 
 use std::path::{Path, PathBuf};
 
@@ -40,7 +42,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     let mut out = Vec::new();
     for p in programs(ctx) {
         let name = p.name.clone();
-        out.push(Check::new(GROUP, name.clone(), move |ctx| under_wasmtime(ctx, &p, Wasi::P1)));
+        out.push(Check::new(GROUP, name.clone(), move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P1, threads: false })));
     }
     for p in programs(ctx) {
         let name = format!("{} hosted", p.name);
@@ -48,11 +50,16 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     }
     for p in programs(ctx) {
         let name = format!("{} p2", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasi::P2)));
+        out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P2, threads: false })));
     }
     for p in programs(ctx) {
         let name = format!("{} p3", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasi::P3)));
+        out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P3, threads: false })));
+    }
+    for path in super::sanitize::threaded_programs(ctx) {
+        let p = Program::load(&ctx.root, &path);
+        let name = format!("{} threads", p.name);
+        out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P1, threads: true })));
     }
     out
 }
@@ -62,15 +69,34 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
 ///
 /// The engine, and the toolchain the compiler builds with. Preview 3 also
 /// waits on an engine that speaks it, which wasmtime does from 48.
-fn tools(ctx: &Ctx, wasi: Wasi) -> Result<PathBuf, Outcome> {
-    let Some(wasmtime) = &ctx.wasmtime else {
-        return Err(Outcome::Skip("no wasmtime on the path or under ~/.wasmtime".into()));
-    };
+fn tools(ctx: &Ctx, w: &Wasm) -> Result<PathBuf, Outcome> {
     if ctx.wasi_sdk.is_none() {
         return Err(Outcome::Skip("no wasi-sdk: set WASI_SDK_PATH or unpack one under ~/.local/share".into()));
     }
-    let major: u32 = wasmtime.version.split_whitespace().nth(1).and_then(|v| v.split('.').next()).and_then(|m| m.parse().ok()).unwrap_or(0);
-    if wasi == Wasi::P3 && major < 48 {
+    if w.threads {
+        let Some(engine) = &ctx.wasmtime_threads else {
+            return Err(Outcome::Skip(format!(
+                "no wasmtime that runs wasi-threads and compiles the exceptions proposal, which is {} to {}: on the path as `wasmtime44` or named by TSLLVM_WASMTIME_THREADS",
+                tsllvm::toolchain::WASMTIME_EXCEPTIONS,
+                tsllvm::toolchain::WASMTIME_THREADS_WARNS - 1
+            )));
+        };
+        // 45 and 46 run a threaded module and say so on stderr on every run,
+        // which a comparison of merged output would read as the program's.
+        if major_of(engine) >= tsllvm::toolchain::WASMTIME_THREADS_WARNS {
+            return Err(Outcome::Skip(format!(
+                "{} warns on stderr on every threaded run; the threaded checks want {} to {}",
+                engine.version,
+                tsllvm::toolchain::WASMTIME_EXCEPTIONS,
+                tsllvm::toolchain::WASMTIME_THREADS_WARNS - 1
+            )));
+        }
+        return Ok(engine.path.clone());
+    }
+    let Some(wasmtime) = &ctx.wasmtime else {
+        return Err(Outcome::Skip("no wasmtime on the path or under ~/.wasmtime".into()));
+    };
+    if w.wasi == Wasi::P3 && major_of(wasmtime) < 48 {
         return Err(Outcome::Skip(format!("{} predates WASI preview 3, which wasmtime runs from 48", wasmtime.version)));
     }
     Ok(wasmtime.path.clone())
@@ -125,18 +151,29 @@ fn build_wasm(ctx: &Ctx, p: &Program, w: &Wasm) -> Result<build::Artifact, Outco
 fn launcher(wasmtime: &Path, w: &Wasm) -> Vec<String> {
     let mut v = vec![wasmtime.display().to_string()];
     v.extend(tsllvm::driver::wasmtime_args(w));
+    // WASI has no way to ask how many processors there are and wasi-libc
+    // answers one, which would run every `tsllvm:parallel` program on the
+    // calling thread; eight is what `benchmarks/threads/run.sh` pins the
+    // native pool to, and what makes these checks the threaded ones.
+    if w.threads {
+        v.push("--env=TSLLVM_PAR_THREADS=8".into());
+    }
     v
 }
 
-fn under_wasmtime(ctx: &Ctx, p: &Program, wasi: Wasi) -> Outcome {
-    let wasmtime = match tools(ctx, wasi) {
-        Ok(w) => w,
+/// The major version a tool's version line names, or zero.
+fn major_of(tool: &crate::ctx::Tool) -> u32 {
+    tool.version.split_whitespace().nth(1).and_then(|v| v.split('.').next()).and_then(|m| m.parse().ok()).unwrap_or(0)
+}
+
+fn under_wasmtime(ctx: &Ctx, p: &Program, w: Wasm) -> Outcome {
+    let wasmtime = match tools(ctx, &w) {
+        Ok(e) => e,
         Err(o) => return o,
     };
     if let Some(o) = not_compared(ctx, p) {
         return o;
     }
-    let w = Wasm { wasi, threads: false };
     let art = match build_wasm(ctx, p, &w) {
         Ok(a) => a,
         Err(o) => return o,
@@ -148,19 +185,45 @@ fn under_wasmtime(ctx: &Ctx, p: &Program, wasi: Wasi) -> Outcome {
         return Outcome::Fail(format!("timed out after {}s", ctx.timeout.as_secs()));
     }
     let ef = p.engine_file().to_path_buf();
+    if w.threads && !node_answers(ctx, p) {
+        // The threaded corpus is the `tsan` group's, and two of its programs
+        // have no answer from node: a leak fixture over `tsllvm:parallel`,
+        // which node cannot run, and a divergence the conformance group
+        // names, which node answers differently by design. Both are held
+        // natively by their own groups, so the native build is what the
+        // threaded module is held to there.
+        let theirs = match build::build(ctx, p, &[]) {
+            Ok(a) => build::run(ctx, p, &a, &RunSpec { stdin: input, timeout: ctx.timeout, ..RunSpec::default() }),
+            Err(e) => return Outcome::Fail(format!("native compile: {}", build::head(&e, 3))),
+        };
+        if theirs.timed_out {
+            return Outcome::Fail(format!("the native build timed out after {}s", ctx.timeout.as_secs()));
+        }
+        return compare(ctx, &mine, &theirs, &p.path, "the native build");
+    }
     let theirs = oracle::node(ctx, p, &ef, input, &[]);
     if theirs.timed_out {
         return Outcome::Fail(format!("node timed out after {}s on {}", ctx.timeout.as_secs(), ctx.rel(&ef)));
     }
-    compare(ctx, &mine, &theirs, &ef)
+    compare(ctx, &mine, &theirs, &ef, "node")
 }
 
-fn compare(ctx: &Ctx, mine: &crate::proc::Output, theirs: &crate::proc::Output, ef: &Path) -> Outcome {
+/// Whether node is the program's oracle: not under `tests/divergent`, and
+/// either carrying a reference node runs or importing nothing of this
+/// project's own.
+fn node_answers(ctx: &Ctx, p: &Program) -> bool {
+    if p.path.starts_with(ctx.root.join("tests/divergent")) {
+        return false;
+    }
+    p.reference.is_some() || !std::fs::read_to_string(&p.path).is_ok_and(|s| s.contains("\"tsllvm:"))
+}
+
+fn compare(ctx: &Ctx, mine: &crate::proc::Output, theirs: &crate::proc::Output, ef: &Path, who: &str) -> Outcome {
     if mine.stdout != theirs.stdout {
-        return Outcome::Fail(format!("output differs from node on {}\n{}", ctx.rel(ef), build::show_diff(&mine.stdout, &theirs.stdout, "node", 8)));
+        return Outcome::Fail(format!("output differs from {who} on {}\n{}", ctx.rel(ef), build::show_diff(&mine.stdout, &theirs.stdout, who, 8)));
     }
     if mine.shell_status() != theirs.shell_status() {
-        return Outcome::Fail(format!("exit {} where node exits {}", mine.shell_status(), theirs.shell_status()));
+        return Outcome::Fail(format!("exit {} where {who} exits {}", mine.shell_status(), theirs.shell_status()));
     }
     Outcome::Pass(String::new())
 }
@@ -171,7 +234,7 @@ fn compare(ctx: &Ctx, mine: &crate::proc::Output, theirs: &crate::proc::Output, 
 /// beside the module, because a `.wasm` import is resolved beside the file
 /// that names it.
 fn hosted(ctx: &Ctx, p: &Program) -> Outcome {
-    if let Err(o) = tools(ctx, Wasi::P1) {
+    if let Err(o) = tools(ctx, &Wasm { wasi: Wasi::P1, threads: false }) {
         return o;
     }
     if let Some(o) = not_compared(ctx, p) {
@@ -218,5 +281,5 @@ fn hosted(ctx: &Ctx, p: &Program) -> Outcome {
     if theirs.timed_out {
         return Outcome::Fail(format!("node timed out after {}s on {}", ctx.timeout.as_secs(), ctx.rel(&ef)));
     }
-    compare(ctx, &mine, &theirs, &ef)
+    compare(ctx, &mine, &theirs, &ef, "node")
 }

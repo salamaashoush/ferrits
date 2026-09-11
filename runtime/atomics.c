@@ -304,10 +304,11 @@ TsString *ts_atomics_wait(TsArray *a, double index, double value, double timeout
     pthread_mutex_unlock(&wait_buckets[b].lock);
     return ts_str_new_lit("not-equal");
   }
-#ifdef __wasi__
+#if defined(__wasi__) && !defined(__wasm_atomics__)
   // One thread, so nothing can notify: a wait with a deadline sleeps it out
   // and answers what a waiter nobody woke answers, and one without is the
-  // hang it would be under node with no other thread to wake it.
+  // hang it would be under node with no other thread to wake it. The
+  // threaded triple has a second thread and takes the parking lot below.
   pthread_mutex_unlock(&wait_buckets[b].lock);
   if (!isfinite(ms)) {
     struct timespec forever = {3600, 0};

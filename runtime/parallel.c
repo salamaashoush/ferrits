@@ -34,7 +34,9 @@
 #include <string.h>
 #include <sched.h>
 #if defined(__linux__)
+#if defined(__linux__)
 #include <sys/prctl.h>
+#endif
 #endif
 #include <unistd.h>
 

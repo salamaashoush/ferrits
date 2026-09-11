@@ -265,7 +265,11 @@ the host's and a module has none of it ([wasm.md](wasm.md)):
 - `process.getuid()` and its three siblings answer zero, and the setters
   throw `ENOSYS`.
 - `Atomics.wait` with a timeout sleeps it out and answers `timed-out`, there
-  being no second thread to notify it.
+  being no second thread to notify it; `wasm32-wasip1-threads` has one and
+  answers what node answers.
+- `tsllvm:parallel`'s pool is one wide under `wasm32-wasip1-threads` unless
+  `TSLLVM_PAR_THREADS` says otherwise, WASI having no way to ask how many
+  processors there are and wasi-libc answering one.
 
 **Under `--target wasm32-wasip2` and `wasm32-wasip3`**, which have sockets and
 two things the socket layer of the host has not:

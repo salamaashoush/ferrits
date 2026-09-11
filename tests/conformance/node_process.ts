@@ -1,3 +1,4 @@
+// engine-lacks: wasi a user identity, `getuid` and its siblings answering zero and the setters throwing `ENOSYS`
 // bun-diverges: bun names the syscall and its own error class where node names
 // neither. A failed `setuid` is `Error: EPERM, Operation not permitted` under
 // node and `SystemError: setuid() failed: EPERM: Operation not permitted`

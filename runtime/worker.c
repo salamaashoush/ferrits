@@ -32,7 +32,9 @@
 #include <stdio.h>
 #include <string.h>
 #if defined(__linux__)
+#if defined(__linux__)
 #include <sys/prctl.h>
+#endif
 #endif
 
 typedef void (*TsWorkerEntry)(void);

@@ -147,11 +147,14 @@ everything over them, processes, threads, signals and a terminal.
 `--target wasm32-wasip2` and `wasm32-wasip3` are components with
 `wasi:sockets`, so `node:net`, `node:http`, `fetch`, `WebSocket` and
 `tsllvm:sql` come back and what is refused is processes, threads and the
-terminal ([design/wasm.md](design/wasm.md)). `just wasm` holds every example
-and conformance fixture to node's output four times: under wasmtime as a
+terminal; `wasm32-wasip1-threads` is preview 1 with a shared memory, so
+`node:worker_threads` and `tsllvm:parallel` come back there
+([design/wasm.md](design/wasm.md)). `just wasm` holds every example and
+conformance fixture to node's output four times, under wasmtime as a
 preview 1 module, imported back into a native program by the compiler's own
 WebAssembly reader, and under wasmtime as a preview 2 and a preview 3
-component.
+component, and every program that starts a thread once more on the threaded
+triple.
 
 ## ECMAScript
 
@@ -284,8 +287,8 @@ Each is a compile error naming itself today.
    the polymorphic stack after unreachable code
    ([design/wasm.md](design/wasm.md)). The sharpest edge in the compiler,
    because an invalid module may today translate to something undefined
-   rather than refuse. Under the target, threads, whose engine is wasmtime
-   36 now that 47 dropped wasi-threads.
+   rather than refuse. Under the target, `wasm-opt` on a component, and
+   preview 3's cooperative threads once wasi-sdk builds them.
 4. **Reference counting's third transformation**, reuse, and owned parameters
    at the remaining sites, so a tail call whose argument is counted stops
    blowing the stack ([design/refcount.md](design/refcount.md),

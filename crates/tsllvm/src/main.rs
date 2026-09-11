@@ -99,8 +99,10 @@ struct BuildOptions {
     /// in `aarch64-linux-gnu.2.39`. `wasm32-wasip1` needs wasi-sdk, found
     /// through `WASI_SDK_PATH`, and writes a `.wasm` that runs under
     /// wasmtime, node's `node:wasi` or a browser shim; `wasm32-wasip2` and
-    /// `wasm32-wasip3` write a component with sockets, which wasmtime runs.
-    /// Any other triple is refused by name.
+    /// `wasm32-wasip3` write a component with sockets, which wasmtime runs;
+    /// `wasm32-wasip1-threads` writes a module with a shared memory and
+    /// threads, which wasmtime 37 to 46 run. Any other triple is refused by
+    /// name.
     #[usage(long, value_name = "TRIPLE", help_heading = "Optimisation")]
     target: Option<String>,
 

@@ -435,7 +435,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     }
     if let Some(w) = &tc.wasm {
         let strip = !(sanitize || opts.rc_check || debug_symbols);
-        link_wasm(&WasmLink { objects: &objects, runtime: &runtime, asm_flags: &asm_flags, ldflags_user: &ldflags_user, strip }, tc, w, exe);
+        link_wasm(&WasmLink { objects: &objects, runtime: &runtime, asm_flags: &asm_flags, ldflags_user: &ldflags_user, strip, release: opts.release }, tc, w, exe);
         drop_scratch(&dir);
         return;
     }
@@ -572,7 +572,17 @@ pub fn run(exe: &Path, args: &[String], tc: &Toolchain) -> ! {
     let path = if exe.is_absolute() { exe.to_path_buf() } else { PathBuf::from(".").join(exe) };
     let mut cmd = match &tc.wasm {
         Some(w) => {
-            let Some(wasmtime) = crate::toolchain::wasmtime() else {
+            let Some(wasmtime) = crate::toolchain::wasmtime_for(w) else {
+                if w.threads {
+                    fail(&format!(
+                        "running a `{}` build needs a wasmtime that carries wasi-threads and compiles the \
+                         exceptions proposal, which is {} to {}: on the path as `wasmtime44` or named by \
+                         `TSLLVM_WASMTIME_THREADS`",
+                        w.triple(),
+                        crate::toolchain::WASMTIME_EXCEPTIONS,
+                        crate::toolchain::WASMTIME_DROPPED_THREADS - 1
+                    ));
+                }
                 fail("running a WebAssembly build needs wasmtime, on the path or under ~/.wasmtime/bin");
             };
             let mut c = Command::new(wasmtime);
@@ -610,6 +620,14 @@ pub fn wasmtime_args(w: &crate::target::Wasm) -> Vec<String> {
             v.push(format!("-S{s}"));
         }
     }
+    // The engine that runs a threaded module is an older one, where the
+    // exceptions proposal and a shared memory are each behind a switch that
+    // 48 has on by default, and wasi-threads is the switch 48 has not got.
+    if w.threads {
+        for s in ["-Sthreads", "-Wexceptions", "-Wshared-memory"] {
+            v.push(s.to_string());
+        }
+    }
     v
 }
 
@@ -631,6 +649,7 @@ struct WasmLink<'a> {
     asm_flags: &'a [String],
     ldflags_user: &'a [String],
     strip: bool,
+    release: bool,
 }
 
 fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: &Path) {
@@ -652,6 +671,14 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
     });
     cc.args(flags);
     cc.args(crate::toolchain::wasm_link_features(w));
+    // A threaded module's memory is the host's to hand to every thread, so
+    // it is imported and exported rather than defined, and a shared memory
+    // has to say how far it may grow: the whole of wasm32's four gigabytes,
+    // since a thread that spawns is a program that may also allocate. The
+    // triple itself puts `--shared-memory` and `-lpthread` on the line.
+    if w.threads {
+        cc.arg("-Wl,--import-memory,--export-memory,--max-memory=4294967296");
+    }
     let status = cc
         .args(link.objects)
         .args(link.runtime)
@@ -667,6 +694,34 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
         Ok(s) if s.success() => {}
         Ok(_) => fail("clang failed to link the module"),
         Err(e) => fail(&format!("could not run clang: {e}")),
+    }
+    if link.release && !w.component() {
+        wasm_opt(w, exe);
+    }
+}
+
+/// binaryen's second pass over a core module, where the machine has it.
+///
+/// After the link and only at `--release`, since a development build is
+/// timed by how fast it links. Not on a component, which `wasm-component-ld`
+/// has already wrapped and which `wasm-opt` does not read. Written beside
+/// the module and moved over it, so a failure leaves what wasm-ld wrote.
+fn wasm_opt(w: &crate::target::Wasm, exe: &Path) {
+    let Some(tool) = crate::toolchain::wasm_opt() else { return };
+    let staged = exe.with_extension("opt.wasm");
+    let mut cmd = Command::new(&tool);
+    cmd.arg("-O3").args(crate::toolchain::WASM_OPT_FEATURES);
+    if w.threads {
+        cmd.arg("--enable-threads");
+    }
+    let status = cmd.arg(exe).arg("-o").arg(&staged).status();
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(_) => fail(&format!("{} failed over the linked module", tool.display())),
+        Err(e) => fail(&format!("could not run {}: {e}", tool.display())),
+    }
+    if let Err(e) = std::fs::rename(&staged, exe) {
+        fail(&format!("moving the optimised module over {}: {e}", exe.display()));
     }
 }
 

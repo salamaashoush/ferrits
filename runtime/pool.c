@@ -70,12 +70,13 @@ int tsi_pool_arm(TsQueue *q) {
 
 int tsi_pool_submit(TsQueue *q, TsWork *w) {
   if (!tsi_pool_arm(q)) return 0;
-#ifdef __wasi__
+#if defined(__wasi__) && !defined(__wasm_atomics__)
   // No threads to absorb a blocking call, so the work runs here and its
   // completion is posted the way a pool thread would have posted it: on the
   // queue, for the loop's next turn. What a program observes is the order
   // node gives it, the callback after the statement that asked, and what it
-  // pays is the syscall's own time on the one thread there is.
+  // pays is the syscall's own time on the one thread there is. The threaded
+  // triple has `pthread_create` and takes the pool below.
   w->home = q;
   w->run(w);
   tsi_pool_post(q, w);

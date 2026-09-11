@@ -297,6 +297,37 @@ pub fn wasm_link_features(w: &Wasm) -> Vec<String> {
         .collect()
 }
 
+/// binaryen's `wasm-opt`, where a machine has one.
+///
+/// Named by `TSLLVM_WASM_OPT`, or on the path. A `--release` link of a core
+/// module runs it after wasm-ld, which `docs/design/wasm.md` measures at
+/// twelve percent of size on every row of `benchmarks/core` and the
+/// allocation row's loop halved. Not a dependency: without one the module
+/// is a little larger and nothing else changes.
+pub fn wasm_opt() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TSLLVM_WASM_OPT") {
+        let p = PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    which(Path::new("wasm-opt"))
+}
+
+/// The proposals `WASM_FEATURES` turns on, in the spelling `wasm-opt` takes.
+///
+/// binaryen refuses a module using one it was not told about, and the
+/// backend's own baseline is five of them.
+pub const WASM_OPT_FEATURES: &[&str] = &[
+    "--enable-simd",
+    "--enable-tail-call",
+    "--enable-exception-handling",
+    "--enable-bulk-memory",
+    "--enable-sign-ext",
+    "--enable-nontrapping-float-to-int",
+    "--enable-mutable-globals",
+    "--enable-multivalue",
+    "--enable-reference-types",
+];
+
 /// Where wasi-sdk is, if it is anywhere this compiler looks.
 pub fn wasi_sdk() -> Option<PathBuf> {
     let has_clang = |p: &Path| p.join("bin").join("clang").is_file();
@@ -332,6 +363,55 @@ pub fn wasmtime() -> Option<PathBuf> {
         let p = PathBuf::from(home).join(".wasmtime").join("bin").join("wasmtime");
         p.is_file().then_some(p)
     })
+}
+
+/// The wasmtime releases that run a threaded module.
+///
+/// A module here throws through the exception-handling proposal, which
+/// wasmtime compiles from 37, and a threaded one imports
+/// `wasi:thread-spawn`, which wasmtime 47 removed along with `-S threads`
+/// and the crate behind it; the RFC that did so points at preview 3's
+/// cooperative threads, which are not in wasi-sdk 34, and at the older
+/// releases. So the engines are 37 to 46. From 45 the CLI warns on stderr
+/// on every run that the flag is going, which a gate comparing merged
+/// output reads as the program's, so 44 is what the gate wants and what
+/// this was measured on. A `wasm32-wasip1-threads` build runs under the
+/// engine `TSLLVM_WASMTIME_THREADS` names, then a `wasmtime44` on the path
+/// or beside the installer's own, then the ordinary wasmtime where its
+/// major version is inside the window.
+pub const WASMTIME_EXCEPTIONS: u32 = 37;
+pub const WASMTIME_THREADS_WARNS: u32 = 45;
+pub const WASMTIME_DROPPED_THREADS: u32 = 47;
+
+pub fn wasmtime_threads() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TSLLVM_WASMTIME_THREADS") {
+        let p = PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    if let Some(p) = which(Path::new("wasmtime44")) {
+        return Some(p);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home).join(".wasmtime").join("bin").join("wasmtime44");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let p = wasmtime()?;
+    let major = wasmtime_major(&p)?;
+    (WASMTIME_EXCEPTIONS..WASMTIME_DROPPED_THREADS).contains(&major).then_some(p)
+}
+
+/// The engine a WebAssembly build runs under, by what it was built for.
+pub fn wasmtime_for(w: &Wasm) -> Option<PathBuf> {
+    if w.threads { wasmtime_threads() } else { wasmtime() }
+}
+
+/// The major version `wasmtime --version` answers.
+pub fn wasmtime_major(path: &Path) -> Option<u32> {
+    let out = Command::new(path).arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().nth(1)?.split('.').next()?.parse().ok()
 }
 
 /// The zone this machine keeps local time in, as `/etc/localtime` names it,

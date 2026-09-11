@@ -421,7 +421,8 @@ pub fn wasm_absent(name: &str, w: &Wasm) -> bool {
 /// What no WASI has, and what preview 1 has not.
 pub fn wasm_absent_units(w: &Wasm) -> impl Iterator<Item = (&'static str, &'static str)> {
     let sockets: &[(&str, &str)] = if w.sockets() { &[] } else { WASIP1_ABSENT };
-    WASM_ABSENT.iter().chain(sockets).copied()
+    let threads: &[(&str, &str)] = if w.threads { &[] } else { WASM_ABSENT_UNTHREADED };
+    WASM_ABSENT.iter().chain(sockets).chain(threads).copied()
 }
 
 /// The vendored directories that go with them.
@@ -444,8 +445,6 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("child.c", "`node:child_process`: WASI has no `fork` and no `posix_spawn`"),
     ("pty.c", "a pseudo-terminal: WASI has no terminal"),
     ("tui.c", "`tsllvm:tui`: WASI has no terminal to put in raw mode"),
-    ("worker.c", "`node:worker_threads`: this build carries no threads"),
-    ("parallel.c", "`tsllvm:parallel`: this build carries no threads"),
     ("ffi.c", "`node:ffi`: a WebAssembly module opens no shared library"),
     ("napi.c", "a Node-API addon: it is native code, and this build is not"),
     ("napi_todo.c", "a Node-API addon: it is native code, and this build is not"),
@@ -489,6 +488,14 @@ pub const WASM_ABSENT_VENDOR: &[&str] = &["vendor/raylib/", "vendor/raygui/", "v
 
 /// The two that only the socket units read.
 pub const WASIP1_ABSENT_VENDOR: &[&str] = &["vendor/nghttp2/", "vendor/picohttpparser/"];
+
+/// The units a build without threads leaves out: the two that start one.
+/// `wasm32-wasip1-threads` has `pthread_create` over `wasi:thread-spawn`
+/// and a shared memory, and carries both.
+pub const WASM_ABSENT_UNTHREADED: &[(&str, &str)] = &[
+    ("worker.c", "`node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does"),
+    ("parallel.c", "`tsllvm:parallel`: this build carries no threads; `wasm32-wasip1-threads` does"),
+];
 
 pub(super) fn source_prefix_map(root: &Path) -> String {
     format!("-ffile-prefix-map={}=/tsllvm/runtime", root.display())
