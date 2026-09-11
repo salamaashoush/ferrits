@@ -893,6 +893,17 @@ impl<'a> Gen<'a> {
         Ok(vals)
     }
 
+    /// The rest of the scope cannot run. What the stack holds above the
+    /// scope's floor is discarded, as the specification's validation
+    /// discards it: `(block (i32.const 1) (br 0))` is valid, the value being
+    /// on the stack the branch leaves behind, and wasm-opt writes it. What
+    /// is read from here on is a bottom, and what is pushed still counts.
+    fn unreachable_from_here(&mut self) {
+        self.reachable = false;
+        let floor = self.frames.last().map_or(0, |f| f.height);
+        self.stack.truncate(floor);
+    }
+
     /// Nothing may be left on the stack above where a scope started once
     /// its results are taken, which is what makes a block's height the
     /// height every branch into it agrees on.
@@ -1126,7 +1137,7 @@ impl Gen<'_> {
             Instr::Unreachable => {
                 let t = self.trap_to("unreachable");
                 self.line(format!("br label %{t}"));
-                self.reachable = false;
+                self.unreachable_from_here();
             }
             Instr::Nop => {}
             Instr::Block(bt) => self.begin_block(bt)?,
@@ -1136,27 +1147,27 @@ impl Gen<'_> {
             Instr::End => self.do_end()?,
             Instr::Br(d) => {
                 self.branch(d)?;
-                self.reachable = false;
+                self.unreachable_from_here();
             }
             Instr::BrIf(d) => self.branch_if(d)?,
             Instr::BrTable(k) => {
                 self.branch_table(k)?;
-                self.reachable = false;
+                self.unreachable_from_here();
             }
             Instr::Return => {
                 let d = self.frames.len() as u32 - 1;
                 self.branch(d)?;
-                self.reachable = false;
+                self.unreachable_from_here();
             }
             Instr::Call(f) => self.call(f)?,
             Instr::CallIndirect { ty, table } => self.call_indirect(ty, table)?,
             Instr::ReturnCall(f) => {
                 self.call_tail(Some(f), 0, 0)?;
-                self.reachable = false;
+                self.unreachable_from_here();
             }
             Instr::ReturnCallIndirect { ty, table } => {
                 self.call_tail(None, ty, table)?;
-                self.reachable = false;
+                self.unreachable_from_here();
             }
             Instr::Drop => {
                 self.pop()?;
@@ -1274,7 +1285,7 @@ impl Gen<'_> {
             }
             Instr::Throw(tag) => {
                 self.throw(tag)?;
-                self.reachable = false;
+                self.unreachable_from_here();
             }
             Instr::ThrowRef => {
                 let v = self.pop_t(ValTy::ExnRef)?;
@@ -1286,7 +1297,7 @@ impl Gen<'_> {
                 self.rt.insert("ts_wasm_throw");
                 self.call_line("", &format!("void @ts_wasm_throw(ptr {})", v.v));
                 self.line("unreachable");
-                self.reachable = false;
+                self.unreachable_from_here();
             }
             Instr::TryTable(bt, k) => self.begin_try(bt, k)?,
             Instr::Simd(op) => self.simd(op)?,
@@ -4020,6 +4031,18 @@ mod tests {
         m.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
         m.extend_from_slice(&[0x0a, 0x09, 0x01, 0x07, 0x00, 0x41, 0x01, 0x02, 0x01, 0x0b, 0x0b]);
         translate(&m).unwrap();
+    }
+
+    #[test]
+    fn a_branch_discards_what_lies_above_its_scope() {
+        // (block (i32.const 1) (br 0)): the value is on the stack the branch
+        // leaves behind, which is what wasm-opt writes and node accepts.
+        let body = [0x02, 0x40, 0x41, 0x01, 0x0c, 0x00, 0x0b];
+        translate(&one(&[], &[], &body)).unwrap();
+        // (block (result i32) (i32.const 1) (i32.const 2) (br 0)): the branch
+        // takes the result, and the value under it is discarded.
+        let body = [0x02, 0x7f, 0x41, 0x01, 0x41, 0x02, 0x0c, 0x00, 0x0b];
+        translate(&one(&[], &[0x7f], &body)).unwrap();
     }
 
     #[test]
