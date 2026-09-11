@@ -1582,22 +1582,33 @@ impl<'a> Loader<'a> {
                 return None;
             }
         };
-        let id = self.wasm.len() as u32;
+        let base = self.wasm.len() as u32;
         let display = shortest(&path);
-        match crate::wasm::parse(&bytes) {
-            Ok(module) => {
+        // A component is several instances, in the order it instantiates
+        // them, and the one the `import` sees is whichever its exports
+        // reach; a core module is one.
+        match crate::wasm::load(&bytes, base) {
+            Ok(loaded) => {
+                let id = base + loaded.primary as u32;
                 self.by_wasm.insert(path, id);
-                // Tags are numbered across the whole program: the unwinder
-                // carries one number and two modules may each declare a tag
-                // zero.
-                let tag_base = self.wasm.iter().map(|w| w.module.tags.len() as u32).sum();
-                self.wasm.push(crate::wasm::Instance {
-                    id,
-                    module,
-                    path: display,
-                    from: (from, span.start, span.end),
-                    tag_base,
-                });
+                for (k, li) in loaded.instances.into_iter().enumerate() {
+                    // Tags are numbered across the whole program: the
+                    // unwinder carries one number and two modules may each
+                    // declare a tag zero.
+                    let tag_base = self.wasm.iter().map(|w| w.module.tags.len() as u32).sum();
+                    self.wasm.push(crate::wasm::Instance {
+                        id: base + k as u32,
+                        module: li.module,
+                        path: display.clone(),
+                        from: (from, span.start, span.end),
+                        tag_base,
+                        binds: li.binds,
+                        elems_from: li.elems_from,
+                        lowers: li.lowers,
+                        entry: li.entry,
+                        hidden: li.hidden,
+                    });
+                }
                 Some(id)
             }
             Err(r) => {

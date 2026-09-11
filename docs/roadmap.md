@@ -157,11 +157,11 @@ everything over them, processes, threads, signals and a terminal.
 terminal; `wasm32-wasip1-threads` is preview 1 with a shared memory, so
 `node:worker_threads` and `tsllvm:parallel` come back there
 ([design/wasm.md](design/wasm.md)). `just wasm` holds every example and
-conformance fixture to node's output four times, under wasmtime as a
+conformance fixture to node's output five times: under wasmtime as a
 preview 1 module, imported back into a native program by the compiler's own
-WebAssembly reader, and under wasmtime as a preview 2 and a preview 3
-component, and every program that starts a thread once more on the threaded
-triple.
+WebAssembly reader, under wasmtime as a preview 2 and a preview 3
+component, and imported back once more as the preview 2 component. Every
+program that starts a thread is held once more on the threaded triple.
 
 ## ECMAScript
 

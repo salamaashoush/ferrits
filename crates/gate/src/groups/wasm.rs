@@ -1,6 +1,6 @@
 //! A program compiled to WebAssembly behaves the way it behaves under node.
 //!
-//! Three checks per program. The first builds it with `--target
+//! Five checks per program. The first builds it with `--target
 //! wasm32-wasip1`, runs the module under wasmtime and holds output and exit
 //! status to node's, exactly as the conformance group holds the native
 //! binary. The second hosts the same module through this compiler's own
@@ -9,9 +9,11 @@
 //! describes running somebody else's bytes, here running this compiler's
 //! own. The third builds it with `--target wasm32-wasip2`, a component
 //! whose `wasi:sockets` imports are what let the network fixtures run, and
-//! holds that to node under wasmtime too; nothing hosts it, a component
-//! being what no preview 1 reader imports. The fourth is the same again
-//! with `--target wasm32-wasip3`, which wasmtime runs from 48. And every
+//! holds that to node under wasmtime too, and the fourth hosts that
+//! component through the reader the same way as the module. The fifth is
+//! the same again with `--target wasm32-wasip3`, which wasmtime runs from
+//! 48 and which nothing hosts yet, its imports being the async half of
+//! WASI. And every
 //! program that starts a thread, the `tsan` group's corpus, is built with
 //! `--target wasm32-wasip1-threads` and held to node under the last
 //! wasmtime that runs wasi-threads. A program the target refuses by name
@@ -46,7 +48,11 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     }
     for p in programs(ctx) {
         let name = format!("{} hosted", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p)));
+        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasi::P1)));
+    }
+    for p in programs(ctx) {
+        let name = format!("{} hosted p2", p.name);
+        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasi::P2)));
     }
     for p in programs(ctx) {
         let name = format!("{} p2", p.name);
@@ -232,15 +238,18 @@ fn compare(ctx: &Ctx, mine: &crate::proc::Output, theirs: &crate::proc::Output, 
 /// bytes, imported and started through `node:wasi`, compared against node
 /// running the source. The host is written into the scratch directory
 /// beside the module, because a `.wasm` import is resolved beside the file
-/// that names it.
-fn hosted(ctx: &Ctx, p: &Program) -> Outcome {
-    if let Err(o) = tools(ctx, &Wasm { wasi: Wasi::P1, threads: false }) {
+/// that names it. A preview 1 module and a preview 2 component are hosted
+/// alike: the reader reads both, and `start` calls the one's `_start` and
+/// the other's `wasi:cli/run`.
+fn hosted(ctx: &Ctx, p: &Program, wasi: Wasi) -> Outcome {
+    let w = Wasm { wasi, threads: false };
+    if let Err(o) = tools(ctx, &w) {
         return o;
     }
     if let Some(o) = not_compared(ctx, p) {
         return o;
     }
-    let art = match build_wasm(ctx, p, &Wasm { wasi: Wasi::P1, threads: false }) {
+    let art = match build_wasm(ctx, p, &w) {
         Ok(a) => a,
         Err(o) => return o,
     };

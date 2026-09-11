@@ -136,10 +136,11 @@ found through `WASI_SDK_PATH`; `docs/design/wasm.md` has why, what the runtime
 carries there, and what it costs, which is within fifteen percent of native on
 compute and under half of node on every core benchmark. `tsllvm run` under any
 of them runs the module with wasmtime. `just wasm` is the gate that holds every
-example and every conformance fixture to node's output four times: under
+example and every conformance fixture to node's output five times: under
 wasmtime as a preview 1 module, hosted by the compiler's own WebAssembly
-reader, and under wasmtime as a preview 2 and a preview 3 component. Every
-threaded program is held once more on the threaded triple.
+reader, under wasmtime as a preview 2 and a preview 3 component, and hosted
+by the reader again as the preview 2 component. Every threaded program is held
+once more on the threaded triple.
 
 `<arch>-linux-gnu` and `<arch>-linux-musl` are built; a musl binary is static
 and runs wherever the architecture does. macOS is refused by name because the
@@ -834,7 +835,10 @@ was already decided about each.
 `node:wasi` is complete for `wasi_snapshot_preview1`. The preopens table is the
 sandbox: a module reaches nothing it cannot name from a descriptor it was
 given, an absolute path is refused, and a `..` that would climb past the root
-is refused rather than followed.
+is refused rather than followed. A WASI 0.2 component is read the same way:
+its instances are linked where the program is compiled, its `wasi:*` imports
+are lowered onto the same host, and `start` calls its `wasi:cli/run`. Every
+program this compiler builds for `wasm32-wasip2` is fed back through it.
 
 Against node, the call boundary is eleven times faster and a one-shot run
 twice; a hot loop is a tie, which is the honest answer, since an optimiser and

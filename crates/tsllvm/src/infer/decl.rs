@@ -10746,6 +10746,11 @@ impl Infer<'_> {
     pub(super) fn declare_wasm(&mut self) {
         for i in 0..self.a.wasm.len() {
             let inst = self.a.wasm[i].clone();
+            // A component's linking modules export what its own module
+            // imports, and nothing in the program names them.
+            if inst.hidden {
+                continue;
+            }
             for name in inst.module.exports.iter().map(|e| e.name.clone()).collect::<Vec<_>>() {
                 if !inst.is_func(&name) {
                     continue;

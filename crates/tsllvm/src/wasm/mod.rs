@@ -22,12 +22,15 @@
 
 #![allow(dead_code)]
 
+mod component;
 mod emit;
 mod parse;
 mod simd;
 mod text;
 mod wasi;
+mod wasi2;
 
+pub use component::import_position;
 pub use emit::{module_ir, preamble, Emitted, Instance, Surface};
 pub use text::text;
 pub use parse::parse;
@@ -792,6 +795,77 @@ impl Module {
     pub fn total_memories(&self) -> u32 {
         self.imported_memories + self.memories.len() as u32
     }
+}
+
+/// What one import of a module is bound to, settled where the module is
+/// compiled.
+///
+/// A preview 1 call is handed the module's memory in front of its arguments,
+/// because a WASI argument is an offset into it; every other function is
+/// called as its type says. A memory, a table or a global is the storage
+/// symbol of whichever instance defines it, so an instruction naming an
+/// imported one reads the owner's storage directly.
+#[derive(Clone, Debug)]
+pub enum Bind {
+    Wasi1(&'static wasi::Call),
+    Func(String),
+    Memory(String),
+    Table(String),
+    Global(String),
+}
+
+/// An element segment another instance writes into one of this instance's
+/// tables, with every entry resolved to a symbol and its type, so the table
+/// can still be laid out before the program runs.
+#[derive(Clone, Debug)]
+pub struct ForeignElem {
+    pub table: u32,
+    pub offset: i64,
+    pub entries: Vec<Option<(String, FuncTy)>>,
+}
+
+/// A host function lowered under the canonical ABI: the thunk the module
+/// calls, and the runtime helper it hands the memory, the realloc and the
+/// flat arguments to.
+#[derive(Clone, Debug)]
+pub struct Lowering {
+    pub sym: String,
+    pub params: Vec<ValTy>,
+    pub results: Vec<ValTy>,
+    pub helper: &'static str,
+    pub mem: Option<String>,
+    pub realloc: Option<String>,
+}
+
+/// A component's `wasi:cli/run`, lifted: what `WASI.start` calls.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub run: String,
+    pub post_return: Option<String>,
+}
+
+/// What a file a program imports turned out to hold: one core module, or a
+/// component's instances in the order they are instantiated.
+pub struct Loaded {
+    pub instances: Vec<component::LinkedInstance>,
+    /// Which of them the `import` sees.
+    pub primary: usize,
+}
+
+/// Reads a `.wasm` of either layer and settles what every import is bound
+/// to, with `base` the id the first instance will carry.
+pub fn load(bytes: &[u8], base: u32) -> WResult<Loaded> {
+    if bytes.len() >= 8 && &bytes[0..4] == b"\0asm" && bytes[6] == 1 {
+        let c = component::parse_component(bytes)?;
+        let linked = component::link(&c, base)?;
+        return Ok(Loaded { instances: linked.instances, primary: linked.primary });
+    }
+    let module = parse(bytes)?;
+    let binds = component::link_module(&module)?;
+    Ok(Loaded {
+        instances: vec![component::LinkedInstance { module, binds, elems_from: Vec::new(), lowers: Vec::new(), entry: None, hidden: false }],
+        primary: 0,
+    })
 }
 
 /// What this compiler will not build, and where it found it.

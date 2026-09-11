@@ -8,35 +8,35 @@
 
 use super::*;
 
-struct Reader<'a> {
-    b: &'a [u8],
-    p: usize,
+pub(super) struct Reader<'a> {
+    pub(super) b: &'a [u8],
+    pub(super) p: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(b: &'a [u8]) -> Reader<'a> {
+    pub(super) fn new(b: &'a [u8]) -> Reader<'a> {
         Reader { b, p: 0 }
     }
 
-    fn eof(&self) -> bool {
+    pub(super) fn eof(&self) -> bool {
         self.p >= self.b.len()
     }
 
-    fn short(&self, what: &str) -> Refusal {
+    pub(super) fn short(&self, what: &str) -> Refusal {
         Refusal::at(self.p, format!("the module ends in the middle of {what}"))
     }
 
-    fn byte(&mut self, what: &str) -> WResult<u8> {
+    pub(super) fn byte(&mut self, what: &str) -> WResult<u8> {
         let v = *self.b.get(self.p).ok_or_else(|| self.short(what))?;
         self.p += 1;
         Ok(v)
     }
 
-    fn peek(&self) -> Option<u8> {
+    pub(super) fn peek(&self) -> Option<u8> {
         self.b.get(self.p).copied()
     }
 
-    fn bytes(&mut self, n: usize, what: &str) -> WResult<&'a [u8]> {
+    pub(super) fn bytes(&mut self, n: usize, what: &str) -> WResult<&'a [u8]> {
         if self.p + n > self.b.len() {
             return Err(self.short(what));
         }
@@ -48,7 +48,7 @@ impl<'a> Reader<'a> {
     /// An unsigned LEB128. Capped at five bytes for a `u32`, because a longer
     /// encoding of a value that fits is what a fuzzer writes and what a decoder
     /// that accepts it reads as a different number than the producer meant.
-    fn u32(&mut self, what: &str) -> WResult<u32> {
+    pub(super) fn u32(&mut self, what: &str) -> WResult<u32> {
         let mut out: u64 = 0;
         let mut shift = 0;
         loop {
@@ -66,7 +66,7 @@ impl<'a> Reader<'a> {
             .map_err(|_| Refusal::at(self.p, format!("an integer too large for {what}")))
     }
 
-    fn u64_leb(&mut self, what: &str) -> WResult<u64> {
+    pub(super) fn u64_leb(&mut self, what: &str) -> WResult<u64> {
         let mut out: u64 = 0;
         let mut shift = 0;
         loop {
@@ -83,7 +83,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn i64_leb(&mut self, bits: u32, what: &str) -> WResult<i64> {
+    pub(super) fn i64_leb(&mut self, bits: u32, what: &str) -> WResult<i64> {
         let mut out: i64 = 0;
         let mut shift: u32 = 0;
         loop {
@@ -105,22 +105,22 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn i32_leb(&mut self, what: &str) -> WResult<i32> {
+    pub(super) fn i32_leb(&mut self, what: &str) -> WResult<i32> {
         let v = self.i64_leb(32, what)?;
         Ok(v as i32)
     }
 
-    fn f32_bits(&mut self) -> WResult<u32> {
+    pub(super) fn f32_bits(&mut self) -> WResult<u32> {
         let b = self.bytes(4, "an f32 literal")?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn f64_bits(&mut self) -> WResult<u64> {
+    pub(super) fn f64_bits(&mut self) -> WResult<u64> {
         let b = self.bytes(8, "an f64 literal")?;
         Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
 
-    fn name(&mut self, what: &str) -> WResult<String> {
+    pub(super) fn name(&mut self, what: &str) -> WResult<String> {
         let n = self.u32(what)? as usize;
         let at = self.p;
         let b = self.bytes(n, what)?;
@@ -128,7 +128,7 @@ impl<'a> Reader<'a> {
             .map_err(|_| Refusal::at(at, format!("{what} is not valid UTF-8")))
     }
 
-    fn val_ty(&mut self) -> WResult<ValTy> {
+    pub(super) fn val_ty(&mut self) -> WResult<ValTy> {
         let at = self.p;
         let b = self.byte("a value type")?;
         match b {
@@ -146,7 +146,7 @@ impl<'a> Reader<'a> {
 
     /// The three bits a size limit carries: whether a maximum follows, whether
     /// the memory is shared, and whether its addresses are 64 bits.
-    fn limits(&mut self) -> WResult<Limits> {
+    pub(super) fn limits(&mut self) -> WResult<Limits> {
         let at = self.p;
         let flag = self.byte("a size limit")?;
         if flag & !0x07 != 0 {

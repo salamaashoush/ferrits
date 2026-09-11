@@ -1,0 +1,13 @@
+(module
+  (import "wasi:cli/stdout@0.2.12" "get-stdout" (func $get (result i32)))
+  (import "wasi:io/streams@0.2.12" "[method]output-stream.blocking-write-and-flush" (func $write (param i32 i32 i32 i32)))
+  (import "wasi:io/streams@0.2.12" "[resource-drop]output-stream" (func $drop (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 8) "hi from a component\n")
+  (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+  (func (export "wasi:cli/run@0.2.12#run") (result i32)
+    (local $s i32)
+    (local.set $s (call $get))
+    (call $write (local.get $s) (i32.const 8) (i32.const 20) (i32.const 64))
+    (call $drop (local.get $s))
+    (i32.load8_u (i32.const 64))))

@@ -13,6 +13,7 @@
 use super::{ExternTy, Module, ValTy};
 use ValTy::{I32, I64};
 
+#[derive(Debug)]
 pub struct Call {
     pub name: &'static str,
     pub symbol: &'static str,

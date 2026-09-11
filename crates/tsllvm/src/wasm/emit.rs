@@ -55,9 +55,66 @@ pub struct Instance {
     pub from: (u32, u32, u32),
     /// Where this module's exception tags start in the program's numbering.
     pub tag_base: u32,
+    /// What each import is bound to, in the module's import order, settled
+    /// by `component::link` or `link_module` where the file was read.
+    pub binds: Vec<Bind>,
+    /// Element segments other instances of the same component write into
+    /// this one's tables.
+    pub elems_from: Vec<ForeignElem>,
+    /// The host functions lowered for the component this instance is the
+    /// face of, and its `wasi:cli/run` where it has one.
+    pub lowers: Vec<Lowering>,
+    pub entry: Option<Entry>,
+    /// A linking module of a component, which nothing in the program names.
+    pub hidden: bool,
 }
 
 impl Instance {
+    /// The symbol a function of this instance is called through, following
+    /// an import to what it was bound to.
+    pub fn func_sym(&self, f: u32) -> String {
+        let m = &self.module;
+        if f < m.imported_funcs {
+            return match self.bind_of(ExternKind::Func, f) {
+                Some(Bind::Wasi1(call)) => call.symbol.to_string(),
+                Some(Bind::Func(sym)) => sym.clone(),
+                _ => format!("ts.wasm.{}.missing{f}", self.id),
+            };
+        }
+        format!("ts.wasm.{}.f{f}", self.id)
+    }
+
+    /// The bind of the `index`-th import of `kind`.
+    pub fn bind_of(&self, kind: ExternKind, index: u32) -> Option<&Bind> {
+        self.binds.get(super::component::import_position(&self.module, kind, index))
+    }
+
+    /// The storage of a memory, by its index in the whole space: an
+    /// imported one is the owner's.
+    pub fn mem_sym(&self, k: u32) -> String {
+        if k < self.module.imported_memories
+            && let Some(Bind::Memory(s)) = self.bind_of(ExternKind::Memory, k)
+        {
+            return s.clone();
+        }
+        format!("ts.wasm.{}.mem{k}", self.id)
+    }
+
+    /// The same for a table: the prefix its five arrays hang off.
+    pub fn table_sym(&self, k: u32) -> String {
+        if k < self.module.imported_tables
+            && let Some(Bind::Table(s)) = self.bind_of(ExternKind::Table, k)
+        {
+            return s.clone();
+        }
+        format!("ts.wasm.{}.t{k}", self.id)
+    }
+
+    /// What `WASI.start` calls for a component: its `run`, checked.
+    pub fn run_symbol(&self) -> String {
+        format!("ts.wasm.{}.run", self.id)
+    }
+
     pub fn surface(&self, name: &str) -> Option<Surface> {
         let e = self.module.export(name)?;
         Some(match e.kind {
@@ -97,6 +154,11 @@ impl Instance {
     }
 
     pub fn global_symbol(&self, index: u32) -> String {
+        if index < self.module.imported_globals
+            && let Some(Bind::Global(s)) = self.bind_of(ExternKind::Global, index)
+        {
+            return s.clone();
+        }
         format!("ts.wasm.{}.g{index}", self.id)
     }
 }
@@ -182,7 +244,6 @@ pub fn preamble() -> String {
 pub fn module_ir(inst: &Instance, tags: (&str, &str)) -> WResult<Emitted> {
     let m = &inst.module;
     let mut e = Emitted::new();
-    check_supported(inst)?;
 
     // The canonical numbering `call_indirect` compares against: wasm's type
     // equality is structural, so one type written twice is one type at a call
@@ -213,55 +274,10 @@ pub fn module_ir(inst: &Instance, tags: (&str, &str)) -> WResult<Emitted> {
     for k in 0..m.exports.len() {
         ir.push_str(&wrapper(inst, k, &mut e)?);
     }
+    ir.push_str(&super::component::lowering_ir(inst, &mut e));
 
     e.ir = ir;
     Ok(e)
-}
-
-/// What this compiler does not build, said before anything is emitted so the
-/// message names the construct rather than failing halfway through a body.
-fn check_supported(inst: &Instance) -> WResult<()> {
-    let m = &inst.module;
-    for i in &m.imports {
-        let ExternTy::Func(t) = i.ty else {
-            let what = match i.ty {
-                ExternTy::Memory(_) => "memory",
-                ExternTy::Table(..) => "table",
-                _ => "global",
-            };
-            return Err(Refusal::at(
-                i.offset,
-                format!("an imported {what}: this compiler builds a module's own {what} only"),
-            ));
-        };
-        let Some(call) = super::wasi::find(&i.module, &i.name) else {
-            return Err(Refusal::at(
-                i.offset,
-                if super::wasi::is_wasi(&i.module) {
-                    format!("`{}.{}` is not a call preview 1 has", i.module, i.name)
-                } else {
-                    format!(
-                        "`{}.{}`: this compiler resolves an imported function only against `wasi_snapshot_preview1`",
-                        i.module, i.name
-                    )
-                },
-            ));
-        };
-        if call.todo {
-            return Err(Refusal::at(
-                i.offset,
-                format!("`{}.{}` is declared and not built yet", i.module, i.name),
-            ));
-        }
-        let want = m.types.get(t as usize);
-        if want.is_none_or(|w| w.params != call.params || w.results != call.results) {
-            return Err(Refusal::at(
-                i.offset,
-                format!("`{}.{}` is imported with a signature preview 1 does not give it", i.module, i.name),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// The memory's initial and maximum size in pages.
@@ -281,7 +297,7 @@ pub fn mem_pages(m: &Module, index: u32) -> Option<(u64, u64)> {
 fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
     let m = &inst.module;
     let id = inst.id;
-    for k in 0..m.total_memories() {
+    for k in m.imported_memories..m.total_memories() {
         let _ = writeln!(ir, "@ts.wasm.{id}.mem{k} = internal global ptr null");
     }
     for (k, g) in m.globals.iter().enumerate() {
@@ -293,10 +309,12 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
             ConstExpr::F64(b) => float_const(b, false),
             ConstExpr::NullRef => "-1".to_string(),
             ConstExpr::FuncRef(f) => format!("{f}"),
-            // An imported global is refused above, and the specification
-            // allows no other `global.get` in an initialiser, so nothing can
-            // reach this.
-            ConstExpr::Global(_) => "0".to_string(),
+            // A `global.get` in an initialiser may only name an imported
+            // global, whose value is copied over at instantiation, once the
+            // instance that owns it has been started.
+            ConstExpr::Global(_) => {
+                if matches!(g.ty, ValTy::F32 | ValTy::F64) { "0.0".to_string() } else { "0".to_string() }
+            }
         };
         let _ = writeln!(ir, "@ts.wasm.{id}.g{index} = internal global {} {init}", g.ty.ll());
     }
@@ -308,12 +326,13 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
     if total > 0 && (!m.elems.is_empty() || uses_funcrefs(m)) {
         let tys: Vec<String> = (0..total).map(|f| format!("i32 {}", canonical_of(m, f))).collect();
         let ptrs: Vec<String> =
-            (0..total).map(|f| format!("ptr @{}", func_symbol(id, m, f))).collect();
+            (0..total).map(|f| format!("ptr @{}", inst.func_sym(f))).collect();
         let _ = writeln!(ir, "@ts.wasm.{id}.ftype = internal unnamed_addr constant [{total} x i32] [{}]", tys.join(", "));
         let _ = writeln!(ir, "@ts.wasm.{id}.fptr = internal unnamed_addr constant [{total} x ptr] [{}]", ptrs.join(", "));
     }
 
-    for (k, (_, l)) in m.tables.iter().enumerate() {
+    for (own, (_, l)) in m.tables.iter().enumerate() {
+        let k = m.imported_tables + own as u32;
         let n = l.max.unwrap_or(l.min).max(l.min);
         if n > MAX_TABLE {
             return Err(Refusal::at(
@@ -325,11 +344,13 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
         // What the element segments put there, worked out here rather than at
         // instantiation: every offset is a constant and every entry is a
         // function index, so the three arrays are known before the program
-        // runs and cost nothing when it does.
-        let mut entries: Vec<Option<u32>> = vec![None; n];
+        // runs and cost nothing when it does. An entry another instance of
+        // the component wrote is a symbol and a type rather than an index,
+        // which `call_indirect` never reads.
+        let mut entries: Vec<Option<(String, i64, u32)>> = vec![None; n];
         let mut filled = false;
         for e in &m.elems {
-            if e.table != k as u32 {
+            if e.table != k {
                 continue;
             }
             let Some(ConstExpr::I32(at)) = e.offset else { continue };
@@ -341,23 +362,39 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
                 ));
             }
             for (j, f) in e.funcs.iter().enumerate() {
-                entries[at as usize + j] = if *f == u32::MAX { None } else { Some(*f) };
+                entries[at as usize + j] =
+                    if *f == u32::MAX { None } else { Some((inst.func_sym(*f), i64::from(*f), canonical_of(m, *f) + 1)) };
+                filled = true;
+            }
+        }
+        for e in &inst.elems_from {
+            if e.table != k {
+                continue;
+            }
+            if e.offset < 0 || e.offset as usize + e.entries.len() > n {
+                return Err(Refusal::at(
+                    0,
+                    format!("an element segment filling {}..{} of a table of {n}", e.offset, e.offset as usize + e.entries.len()),
+                ));
+            }
+            for (j, f) in e.entries.iter().enumerate() {
+                entries[e.offset as usize + j] = f.as_ref().map(|(sym, ty)| (sym.clone(), i64::from(i32::MIN), canonical_of_ty(m, ty)));
                 filled = true;
             }
         }
         if filled {
             let idx: Vec<String> = entries
                 .iter()
-                .map(|e| format!("i32 {}", e.map_or(-1i64, i64::from)))
+                .map(|e| format!("i32 {}", e.as_ref().map_or(-1i64, |x| x.1)))
                 .collect();
             let tys: Vec<String> = entries
                 .iter()
-                .map(|e| format!("i32 {}", e.map_or(0, |f| canonical_of(m, f) + 1)))
+                .map(|e| format!("i32 {}", e.as_ref().map_or(0, |x| x.2)))
                 .collect();
             let fps: Vec<String> = entries
                 .iter()
                 .map(|e| match e {
-                    Some(f) => format!("ptr @{}", func_symbol(id, m, *f)),
+                    Some((sym, _, _)) => format!("ptr @{sym}"),
                     None => "ptr null".to_string(),
                 })
                 .collect();
@@ -404,7 +441,7 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
     Ok(())
 }
 
-fn uses_funcrefs(m: &Module) -> bool {
+pub(super) fn uses_funcrefs(m: &Module) -> bool {
     m.code.iter().any(|c| {
         c.body.iter().any(|i| {
             matches!(
@@ -431,21 +468,17 @@ fn canonical_of(m: &Module, f: u32) -> u32 {
     seen.iter().position(|t| *t == ty).unwrap_or(0) as u32
 }
 
-/// The symbol of a function by its index in the whole space, imports first.
-fn func_symbol(id: u32, m: &Module, f: u32) -> String {
-    if f < m.imported_funcs {
-        let imp = m
-            .imports
-            .iter()
-            .filter(|i| matches!(i.ty, ExternTy::Func(_)))
-            .nth(f as usize);
-        match imp.and_then(|i| super::wasi::find(&i.module, &i.name)) {
-            Some(w) => w.symbol.to_string(),
-            None => format!("ts.wasm.{id}.missing{f}"),
+/// The table entry a function of a given type gets, which is one more than
+/// its canonical id, or zero where this module declares no such type and so
+/// no `call_indirect` in it could match the entry.
+fn canonical_of_ty(m: &Module, ty: &FuncTy) -> u32 {
+    let mut seen: Vec<&FuncTy> = Vec::new();
+    for t in &m.types {
+        if !seen.contains(&t) {
+            seen.push(t);
         }
-    } else {
-        format!("ts.wasm.{id}.f{f}")
     }
+    seen.iter().position(|t| *t == ty).map_or(0, |i| i as u32 + 1)
 }
 
 fn escape(bytes: &[u8]) -> String {
@@ -1035,7 +1068,7 @@ impl Gen<'_> {
             Instr::TableSet(t) => self.table_set(t)?,
             Instr::TableSize(t) => {
                 let n = self.t();
-                self.line(format!("{n} = load i64, ptr @ts.wasm.{}.t{t}.n", self.inst.id));
+                self.line(format!("{n} = load i64, ptr @{}.n", self.inst.table_sym(t)));
                 let r = self.t();
                 self.line(format!("{r} = trunc i64 {n} to i32"));
                 self.push(r, ValTy::I32);
@@ -1759,25 +1792,28 @@ impl Gen<'_> {
             .ok_or_else(|| Refusal::at(self.code.offset, format!("a call to function {f}, which this module does not have")))?;
         let vals = self.pop_args(&ty.params)?;
         let args: Vec<String> = vals.iter().map(|v| format!("{} {}", v.t.ll(), v.v)).collect();
-        let sym = func_symbol(self.inst.id, self.m, f);
-        // A WASI call is handed the memory it reads and writes through, since
-        // its arguments are offsets into it and nothing else says which.
-        let args = if f < self.m.imported_funcs {
-            // A WASI argument is an offset into the module's memory, and the
-            // signature names no memory, so it is the first one it has.
-            let mem = self.mem_ptr_or_null(0);
-            let mut a = vec![format!("ptr {mem}")];
-            a.extend(args);
-            if let Some(h) = super::wasi::helper_name(self.m, f) {
-                self.rt.insert(h);
-            }
-            a
-        } else {
-            args
-        };
+        let sym = self.inst.func_sym(f);
+        let args = self.host_args(f, args);
         let call = format!("@{sym}({})", args.join(", "));
         self.push_results(&call, &ty.results);
         Ok(())
+    }
+
+    /// A preview 1 call is handed the memory it reads and writes through in
+    /// front of its arguments, since those are offsets into it and nothing
+    /// else says which: the first memory the module has. Every other callee
+    /// takes what its type says.
+    fn host_args(&mut self, f: u32, args: Vec<String>) -> Vec<String> {
+        if f >= self.m.imported_funcs {
+            return args;
+        }
+        let Some(Bind::Wasi1(call)) = self.inst.bind_of(ExternKind::Func, f) else { return args };
+        let symbol = call.symbol;
+        let mem = self.mem_ptr_or_null(0);
+        let mut a = vec![format!("ptr {mem}")];
+        a.extend(args);
+        self.rt.insert(symbol);
+        a
     }
 
     /// `return_call` and `return_call_indirect`: the frame is replaced rather
@@ -1795,7 +1831,7 @@ impl Gen<'_> {
                 let ty = self.m.func_ty(f).cloned().ok_or_else(|| {
                     Refusal::at(self.code.offset, format!("a tail call to function {f}, which this module does not have"))
                 })?;
-                (ty, format!("@{}", func_symbol(self.inst.id, self.m, f)))
+                (ty, format!("@{}", self.inst.func_sym(f)))
             }
             None => {
                 let ty = self.m.types.get(tyidx as usize).cloned().ok_or_else(|| {
@@ -1819,8 +1855,12 @@ impl Gen<'_> {
             self.line(format!("call void @ts_wasm_exn_drop(ptr {h})"));
         }
         let args: Vec<String> = vals.iter().map(|v| format!("{} {}", v.t.ll(), v.v)).collect();
+        let args = match direct {
+            Some(f) => self.host_args(f, args),
+            None => args,
+        };
         let rt = ret_ll(&ty.results);
-        let exact = ty.params == self.ty.params;
+        let exact = ty.params == self.ty.params && args.len() == ty.params.len();
         let kind = if exact { "musttail" } else { "tail" };
         if ty.results.is_empty() {
             self.line(format!("{kind} call void {target}({})", args.join(", ")));
@@ -1840,17 +1880,17 @@ impl Gen<'_> {
             return Err(Refusal::at(self.code.offset, "an indirect call in a module with no table"));
         }
         let want = self.canon[tyidx as usize] + 1;
-        let id = self.inst.id;
+        let ts = self.inst.table_sym(table);
         let idx = self.pop_t(ValTy::I32)?;
         let n = self.t();
-        self.line(format!("{n} = load i64, ptr @ts.wasm.{id}.t{table}.n"));
+        self.line(format!("{n} = load i64, ptr @{ts}.n"));
         let i64v = self.t();
         self.line(format!("{i64v} = zext i32 {} to i64", idx.v));
         let oob = self.t();
         self.line(format!("{oob} = icmp uge i64 {i64v}, {n}"));
         self.guard(&oob, "tableoob");
         let tp = self.t();
-        self.line(format!("{tp} = getelementptr inbounds i32, ptr @ts.wasm.{id}.t{table}.ty, i64 {i64v}"));
+        self.line(format!("{tp} = getelementptr inbounds i32, ptr @{ts}.ty, i64 {i64v}"));
         let got = self.t();
         self.line(format!("{got} = load i32, ptr {tp}"));
         let bad = self.t();
@@ -1861,7 +1901,7 @@ impl Gen<'_> {
         self.line(format!("{bad} = icmp ne i32 {got}, {want}"));
         self.guard(&bad, "sig");
         let fp = self.t();
-        self.line(format!("{fp} = getelementptr inbounds ptr, ptr @ts.wasm.{id}.t{table}.fp, i64 {i64v}"));
+        self.line(format!("{fp} = getelementptr inbounds ptr, ptr @{ts}.fp, i64 {i64v}"));
         let f = self.t();
         self.line(format!("{f} = load ptr, ptr {fp}"));
         Ok(f)
@@ -1903,7 +1943,7 @@ impl Gen<'_> {
             return "null".to_string();
         }
         let v = self.t();
-        self.line(format!("{v} = load ptr, ptr @ts.wasm.{}.mem{index}{}", self.inst.id, self.tbaa_hdr));
+        self.line(format!("{v} = load ptr, ptr @{}{}", self.inst.mem_sym(index), self.tbaa_hdr));
         v
     }
 
@@ -2608,9 +2648,9 @@ impl Gen<'_> {
 
 impl Gen<'_> {
     fn table_bounds(&mut self, table: u32, idx: &str) -> String {
-        let id = self.inst.id;
+        let ts = self.inst.table_sym(table);
         let n = self.t();
-        self.line(format!("{n} = load i64, ptr @ts.wasm.{id}.t{table}.n"));
+        self.line(format!("{n} = load i64, ptr @{ts}.n"));
         let i = self.t();
         self.line(format!("{i} = zext i32 {idx} to i64"));
         let bad = self.t();
@@ -2622,9 +2662,9 @@ impl Gen<'_> {
     fn table_get(&mut self, table: u32) -> WResult<()> {
         let idx = self.pop_t(ValTy::I32)?;
         let i = self.table_bounds(table, &idx.v);
-        let id = self.inst.id;
+        let ts = self.inst.table_sym(table);
         let p = self.t();
-        self.line(format!("{p} = getelementptr inbounds i32, ptr @ts.wasm.{id}.t{table}.idx, i64 {i}"));
+        self.line(format!("{p} = getelementptr inbounds i32, ptr @{ts}.idx, i64 {i}"));
         let v = self.t();
         self.line(format!("{v} = load i32, ptr {p}"));
         self.push(v, ValTy::FuncRef);
@@ -2657,14 +2697,15 @@ impl Gen<'_> {
         let fv = self.t();
         self.line(format!("{fv} = load ptr, ptr {fpp}"));
 
+        let ts = self.inst.table_sym(table);
         let a = self.t();
-        self.line(format!("{a} = getelementptr inbounds i32, ptr @ts.wasm.{id}.t{table}.idx, i64 {at}"));
+        self.line(format!("{a} = getelementptr inbounds i32, ptr @{ts}.idx, i64 {at}"));
         self.line(format!("store i32 {f}, ptr {a}"));
         let b = self.t();
-        self.line(format!("{b} = getelementptr inbounds i32, ptr @ts.wasm.{id}.t{table}.ty, i64 {at}"));
+        self.line(format!("{b} = getelementptr inbounds i32, ptr @{ts}.ty, i64 {at}"));
         self.line(format!("store i32 {tw}, ptr {b}"));
         let c = self.t();
-        self.line(format!("{c} = getelementptr inbounds ptr, ptr @ts.wasm.{id}.t{table}.fp, i64 {at}"));
+        self.line(format!("{c} = getelementptr inbounds ptr, ptr @{ts}.fp, i64 {at}"));
         self.line(format!("store ptr {fv}, ptr {c}"));
     }
 
@@ -2679,11 +2720,11 @@ impl Gen<'_> {
     fn table_grow(&mut self, table: u32) -> WResult<()> {
         let n = self.pop_t(ValTy::I32)?;
         let val = self.pop_t(ValTy::FuncRef)?;
-        let id = self.inst.id;
+        let ts = self.inst.table_sym(table);
         let old = self.t();
-        self.line(format!("{old} = load i64, ptr @ts.wasm.{id}.t{table}.n"));
+        self.line(format!("{old} = load i64, ptr @{ts}.n"));
         let cap = self.t();
-        self.line(format!("{cap} = load i64, ptr @ts.wasm.{id}.t{table}.cap"));
+        self.line(format!("{cap} = load i64, ptr @{ts}.cap"));
         let d = self.t();
         self.line(format!("{d} = zext i32 {} to i64", n.v));
         let want = self.t();
@@ -2699,7 +2740,7 @@ impl Gen<'_> {
         self.line(format!("store i32 -1, ptr {slot}"));
         self.line(format!("br label %{done}"));
         self.open(&yes);
-        self.line(format!("store i64 {want}, ptr @ts.wasm.{id}.t{table}.n"));
+        self.line(format!("store i64 {want}, ptr @{ts}.n"));
         let oldi = self.t();
         self.line(format!("{oldi} = trunc i64 {old} to i32"));
         self.line(format!("store i32 {oldi}, ptr {slot}"));
@@ -2732,9 +2773,9 @@ impl Gen<'_> {
         let n = self.pop_t(ValTy::I32)?;
         let val = self.pop_t(ValTy::FuncRef)?;
         let at = self.pop_t(ValTy::I32)?;
-        let id = self.inst.id;
+        let ts = self.inst.table_sym(table);
         let len = self.t();
-        self.line(format!("{len} = load i64, ptr @ts.wasm.{id}.t{table}.n"));
+        self.line(format!("{len} = load i64, ptr @{ts}.n"));
         self.range_ok(&at.v, &n.v, &len, "tableoob");
         let start = self.t();
         self.line(format!("{start} = zext i32 {} to i64", at.v));
@@ -2752,12 +2793,13 @@ impl Gen<'_> {
         let n = self.pop_t(ValTy::I32)?;
         let s = self.pop_t(ValTy::I32)?;
         let d = self.pop_t(ValTy::I32)?;
-        let id = self.inst.id;
+        let dts = self.inst.table_sym(dst);
+        let sts = self.inst.table_sym(src);
         let dl = self.t();
-        self.line(format!("{dl} = load i64, ptr @ts.wasm.{id}.t{dst}.n"));
+        self.line(format!("{dl} = load i64, ptr @{dts}.n"));
         self.range_ok(&d.v, &n.v, &dl, "tableoob");
         let sl = self.t();
-        self.line(format!("{sl} = load i64, ptr @ts.wasm.{id}.t{src}.n"));
+        self.line(format!("{sl} = load i64, ptr @{sts}.n"));
         self.range_ok(&s.v, &n.v, &sl, "tableoob");
         let d0 = self.t();
         self.line(format!("{d0} = zext i32 {} to i64", d.v));
@@ -2772,7 +2814,7 @@ impl Gen<'_> {
             let di = g.t();
             g.line(format!("{di} = add nuw nsw i64 {d0}, {k}"));
             let p = g.t();
-            g.line(format!("{p} = getelementptr inbounds i32, ptr @ts.wasm.{id}.t{src}.idx, i64 {si}"));
+            g.line(format!("{p} = getelementptr inbounds i32, ptr @{sts}.idx, i64 {si}"));
             let v = g.t();
             g.line(format!("{v} = load i32, ptr {p}"));
             g.write_entry(dst, &di, &v);
@@ -2827,12 +2869,29 @@ fn init_fn(inst: &Instance, e: &mut Emitted) -> WResult<String> {
     };
     let mut unwinds = false;
 
-    for k in 0..m.total_memories() {
+    for k in m.imported_memories..m.total_memories() {
         let Some((min, max)) = mem_pages(m, k) else { continue };
         e.rt_used.insert("ts_wasm_mem_new");
         let v = t();
         let _ = writeln!(b, "  {v} = call ptr @ts_wasm_mem_new(i64 {min}, i64 {max})");
         let _ = writeln!(b, "  store ptr {v}, ptr @ts.wasm.{id}.mem{k}");
+    }
+    // An imported global's value, copied from its owner, which was started
+    // first.
+    for (k, g) in m.globals.iter().enumerate() {
+        let ConstExpr::Global(src) = g.init else { continue };
+        let index = m.imported_globals + k as u32;
+        let v = t();
+        let _ = writeln!(b, "  {v} = load {}, ptr @{}", g.ty.ll(), inst.global_symbol(src));
+        let _ = writeln!(b, "  store {} {v}, ptr @{}", g.ty.ll(), inst.global_symbol(index));
+    }
+    for k in 0..m.total_memories() {
+        let Some((min, _)) = mem_pages(m, k) else { continue };
+        if !m.datas.iter().any(|d| d.memory == k && d.offset.is_some()) {
+            continue;
+        }
+        let v = t();
+        let _ = writeln!(b, "  {v} = load ptr, ptr @{}", inst.mem_sym(k));
         let bytes = min.saturating_mul(PAGE);
         let bp = t();
         let _ = writeln!(b, "  {bp} = getelementptr inbounds %TsWasmMemory, ptr {v}, i32 0, i32 2");
@@ -2888,7 +2947,7 @@ fn init_fn(inst: &Instance, e: &mut Emitted) -> WResult<String> {
         if !ty.params.is_empty() || !ty.results.is_empty() {
             return Err(Refusal::at(0, "a start function that takes or answers a value"));
         }
-        let _ = writeln!(b, "  call void @{}()", func_symbol(id, m, s));
+        let _ = writeln!(b, "  call void @{}()", inst.func_sym(s));
         unwinds = true;
     }
     // The snapshot every global export answers, taken once the module has
@@ -2977,7 +3036,7 @@ fn wrapper(inst: &Instance, k: usize, e: &mut Emitted) -> WResult<String> {
                 };
                 args.push(format!("{} {v}", p.ll()));
             }
-            let inner = func_symbol(id, m, ex.index);
+            let inner = inst.func_sym(ex.index);
             // A module that can throw needs the boundary: an exception nothing
             // in it caught would otherwise cross into TypeScript as a
             // `TsWasmExn` and be read at an `Error`'s offsets.
@@ -3058,7 +3117,7 @@ fn wrapper(inst: &Instance, k: usize, e: &mut Emitted) -> WResult<String> {
         }
         ExternKind::Memory => {
             e.rt_used.insert("ts_wasm_mem_dup");
-            let _ = writeln!(b, "  %m = load ptr, ptr @ts.wasm.{id}.mem{}", ex.index);
+            let _ = writeln!(b, "  %m = load ptr, ptr @{}", inst.mem_sym(ex.index));
             let _ = writeln!(b, "  call void @ts_wasm_mem_dup(ptr %m)");
             let _ = writeln!(b, "  ret ptr %m");
             Ok(format!("\ndefine internal ptr @{sym}() #2 {{\nentry:\n{b}}}\n"))

@@ -5352,8 +5352,14 @@ impl<'a> Infer<'a> {
                     Some(e) => match self.module_of(e) {
                         Some(Dep::Wasm(w)) => {
                             let inst = &self.a.wasm[w as usize];
-                            if inst.module.export(want).is_none() {
-                                let path = inst.path.clone();
+                            let path = inst.path.clone();
+                            // A component exports `wasi:cli/run`, which is
+                            // what `start` calls; it has no reactor half.
+                            if inst.entry.is_some() {
+                                if want != "_start" {
+                                    self.err(m.span, format!("{path} is a command component, which has a `run` and no `_initialize`"));
+                                }
+                            } else if inst.module.export(want).is_none() {
                                 self.err(m.span, format!("{path} exports no `{want}`"));
                             }
                         }

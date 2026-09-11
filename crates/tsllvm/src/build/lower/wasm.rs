@@ -27,8 +27,16 @@ pub fn start<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         );
     };
     let inst = b.a.wasm[w as usize].clone();
-    let Some(sym) = inst.wrapper(want) else {
-        return err(b.file, cx.span, format!("{} exports no `{want}`", inst.path));
+    // A component has no `_start`: what it exports is `wasi:cli/run`, which
+    // is what a preview 2 host calls, and `initialize` names a reactor,
+    // which a command component is not.
+    let sym = match (&inst.entry, inst.wrapper(want)) {
+        (Some(_), _) if want == "_start" => inst.run_symbol(),
+        (Some(_), _) => {
+            return err(b.file, cx.span, format!("{} is a command component, which has a `run` and no `_initialize`", inst.path));
+        }
+        (None, Some(sym)) => sym,
+        (None, None) => return err(b.file, cx.span, format!("{} exports no `{want}`", inst.path)),
     };
     // The state the module runs with, installed before its first instruction.
     let install = b.rt_call("ts_wasi_install", vec![recv], Ty::Void, Repr::F64);

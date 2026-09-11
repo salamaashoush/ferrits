@@ -119,6 +119,78 @@ preopens table is the sandbox: a module reaches nothing it cannot name from a
 descriptor it was given, an absolute path is refused, and a `..` that would
 climb past the root is refused rather than followed.
 
+## A component is linked, not run
+
+`import * as prog from "./app.wasm"` reads a component the same way. A
+component is one core module or several, wrapped in a description of how
+they are linked: which instance satisfies which import, which host
+functions are lowered into core functions under the canonical ABI, and what
+the whole exports. A `--target wasm32-wasip2` build of this compiler's own
+output is one. The program's module imports the `wasi:*` interfaces
+directly, and `wasm-component-ld` wraps it with a shim module of
+`call_indirect` stubs and a third module whose element segment fills the
+shim's table once the program's memory exists, which is what lets a lowered
+import be handed the program's own `cabi_realloc`.
+
+Everything an engine discovers when it instantiates one is a fact of the
+file, so `component.rs` settles it where the program is compiled.
+`parse_component` reads the sections into the index spaces the format
+defines, every type resolved to a value with no index left in it, and
+refuses by name what it does not read: a resource the component defines
+itself, a nested component with definitions of its own, the async
+built-ins, a string encoding other than UTF-8. `link` then walks the core
+instances in the order the component instantiates them and binds every
+import. A function is bound to the symbol of another instance's export or
+to a thunk; a memory, a table or a global to the storage of the instance
+that owns it, with the types held against each other, so an instruction
+naming an imported memory reads the owner's buffer directly. An element
+segment aimed at an imported table moves to the table's owner with its
+entries resolved to symbols, so the shim's table is still laid out before
+the program runs; a table filled that way is refused to `table.get` and its
+siblings, an entry from another module having no index a `funcref` could
+carry. The instances then compile as modules do, one after another, and
+`WASI.start` on a component calls its `wasi:cli/run`, exiting 1 where it
+answers an error, which is what wasmtime does.
+
+A lowered import is a thunk with the flat signature the canonical ABI gives
+the function, computed from the component's own type section, calling one
+runtime helper with the memory and the realloc the lowering names in front
+of the flat arguments. `wasi2.rs` is the table of those helpers, 137 rows,
+the same shape as `wasi.rs` for preview 1 and held to the component's types
+the same way: an import whose interface, name or signature the table does
+not carry is refused by name. The rows are the imports wasi-libc's preview
+2 bridge declares, which is every call a program built here for the target
+can reach. The helpers are the second half of `runtime/wasi.c`, over the
+same host descriptors and the same sandbox as the preview 1 half:
+`wasi:io`'s streams and pollables, `wasi:clocks`, `wasi:random`,
+`wasi:cli`, `wasi:filesystem` and `wasi:sockets`. They share one table of
+resources, whose handles are indices from one and whose kinds are checked,
+so a call handed a stream where it wanted a descriptor traps rather than
+reading the wrong union member. A result wider than a word is written
+through the pointer the guest passes last, at the offsets the ABI fixes for
+its type, which are the offsets wasi-libc's generated bindings read. A list
+or a string the host answers is bytes the guest's own `cabi_realloc`
+allocated, asked for before anything else is read from the memory, because
+a grow replaces the buffer.
+
+Two things there are worth knowing. `read-directory` leaves out the two
+entries a directory names itself by, as wasmtime leaves them out, because
+the guest's libc puts them back. And a socket's `subscribe` answers a
+pollable whose readiness is the socket's state when it is polled, a
+connecting socket waiting to write and a listening one waiting to read,
+since wasi-libc asks for the pollable once and blocks on it through every
+state.
+
+The gate is `hosted p2` in the `wasm` group: every program the target
+builds as a component is imported by a native program and started through
+`node:wasi`, exactly as the preview 1 module is, and held to node. Of the
+284, 271 are compared and hold, four are refused by name and nine have no
+answer to compare, which is the corpus wasmtime is held to.
+`tests/wasm/component/` is a component that is not this compiler's output:
+a twelve-line core module wrapped by wasm-tools, writing one line through
+`wasi:io/streams`. What is not hosted is a preview 3 component, whose
+imports are the async half of WASI.
+
 ## What it costs
 
 `benchmarks/micro/wasm.ts` is the measurement and `wasm.mjs` beside it the
@@ -154,19 +226,22 @@ byte.
   program is compiled and no code to call. An interpreter is two thousand lines
   and slow by construction, and vendoring one is a positioning decision the
   first paragraph of `README.md` has already made.
-- **The smaller ones.** An imported memory, table or global, a module's own
-  being built. `table.init`, since an element segment is laid out at compile
-  time, which is why a table costs nothing to instantiate. A table of more than
-  2^20 entries, and a 64-bit table, a table being three arrays in the module's
-  own storage. An export answering more than one value, which would want a
-  `Ty::Tuple` and a rule for the order. A `v128` or a reference crossing into
-  TypeScript in either direction, and a tag carrying a `v128` or an `exnref`.
-  And WASI preview 2 and the component model, which are an interface type
-  system and a canonical ABI wearing the same name. A component is told
-  apart at its header, where the layer half of the version word is one, and
-  refused by name with the target that produces what an import reads: a
-  program built for `wasm32-wasip2` cannot be fed back to this runtime, and
-  one built for `wasm32-wasip1` can.
+- **The smaller ones.** An imported memory, table or global in a core module
+  a program imports directly, nothing being there to supply one; inside a
+  component each is bound to the instance that defines it. `table.init`,
+  since an element segment is laid out at compile time, which is why a table
+  costs nothing to instantiate. A table of more than 2^20 entries, and a
+  64-bit table, a table being three arrays in the module's own storage. An
+  export answering more than one value, which would want a `Ty::Tuple` and a
+  rule for the order. A `v128` or a reference crossing into TypeScript in
+  either direction, and a tag carrying a `v128` or an `exnref`.
+- **Of a component.** A resource the component defines itself, a nested
+  component with definitions of its own, the async built-ins and the
+  `stream` and `future` types, a string encoding other than UTF-8, an
+  import that is not a `wasi:*` interface, and a `wasi:*` interface at a
+  version other than 0.2, which is what a `wasm32-wasip3` build carries.
+  Each is named at its byte, and a preview 3 build is told which target
+  produces what the reader hosts.
 
 ## The one divergence
 
@@ -548,7 +623,7 @@ libc's bridge; `hello.ts` with a class, a map, a throw and
 
 ### How it is held
 
-`just wasm` is the `wasm` group, four checks per program. Every example
+`just wasm` is the `wasm` group, five checks per program. Every example
 and every conformance fixture is built for preview 1, run under wasmtime
 with the working directory, `/tmp` and the zone database preopened, and
 held to node's output and exit status. Then the same module runs again,
@@ -556,9 +631,10 @@ imported by a native program the gate writes beside it and started through
 `node:wasi`, which is this compiler's own reader running this compiler's
 own output. Then the program is built for preview 2 and for preview 3 and
 each component is run under wasmtime with the network as well, and held to
-node again; nothing hosts those, a component being what no preview 1
-reader imports. A program the target refuses passes with the refusal as its
-note, since the refusal is the contract. `engine-lacks: wasi` marks the six
+node again, and the preview 2 component is hosted by the reader the same
+way the module was. Nothing hosts the preview 3 one yet, its imports being
+the async half of WASI. A program the target refuses passes with the
+refusal as its note, since the refusal is the contract. `engine-lacks: wasi` marks the six
 fixtures whose observable belongs to the machine: errno numbering, file
 modes, a symlink to an absolute path, `statfs`, `os.platform()`, and a
 reverse lookup. Of the 284 programs, 258 are compared on preview 1 and 17
@@ -596,7 +672,10 @@ it and so a link in two steps. Preview 3's async surface, which wasi-libc
 bridges today and a runtime written against `stream` and `future` would not
 need bridged, and preview 3's cooperative threads once wasi-sdk builds
 them, which is where a threaded module goes when the engines that run
-wasi-threads are gone. A browser build of `tsllvm:gfx`, which is raylib's
+wasi-threads are gone. Under the reader, a preview 3 component hosted,
+which is the waitable set, `stream` and `future` over the loop, and which
+decides whether preview 3 is a second interface set or preview 2 with the
+async primitives beside it. A browser build of `tsllvm:gfx`, which is raylib's
 own web platform under Emscripten and a different host from WASI. A `.wasm`
 inside a `.wasm` build is refused, the reader's IR being the native
 personality's shape.
