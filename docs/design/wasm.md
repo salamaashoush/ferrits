@@ -162,7 +162,11 @@ byte.
   `Ty::Tuple` and a rule for the order. A `v128` or a reference crossing into
   TypeScript in either direction, and a tag carrying a `v128` or an `exnref`.
   And WASI preview 2 and the component model, which are an interface type
-  system and a canonical ABI wearing the same name.
+  system and a canonical ABI wearing the same name. A component is told
+  apart at its header, where the layer half of the version word is one, and
+  refused by name with the target that produces what an import reads: a
+  program built for `wasm32-wasip2` cannot be fed back to this runtime, and
+  one built for `wasm32-wasip1` can.
 
 ## The one divergence
 

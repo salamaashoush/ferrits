@@ -170,8 +170,21 @@ pub fn parse(bytes: &[u8]) -> WResult<Module> {
     if &magic[0..4] != b"\0asm" {
         return Err(Refusal::at(0, "not a WebAssembly module: the magic number is wrong"));
     }
-    let version = u32::from_le_bytes([magic[4], magic[5], magic[6], magic[7]]);
-    if version != 1 {
+    // A core module writes its version as one word; a component writes a
+    // version and a layer as two halves, the layer being one. That is a
+    // preview 2 or 3 build wrapped by `wasm-component-ld`, which this reader
+    // does not read, and the answer is the target that produces what it does.
+    let version = u16::from_le_bytes([magic[4], magic[5]]);
+    let layer = u16::from_le_bytes([magic[6], magic[7]]);
+    if layer == 1 {
+        return Err(Refusal::at(
+            4,
+            "a component rather than a core module, which this reader does not read: a program \
+             built for `wasm32-wasip2` or `wasm32-wasip3` runs under wasmtime, and one built for \
+             `wasm32-wasip1` is what an import reads",
+        ));
+    }
+    if version != 1 || layer != 0 {
         return Err(Refusal::at(4, format!("a WebAssembly version this compiler does not know: {version}")));
     }
 
@@ -1163,4 +1176,23 @@ fn simd(r: &mut Reader<'_>, m: &mut Module, at: usize, sub: u32) -> WResult<Inst
         }
     };
     Ok(Instr::Simd(op))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn a_component_is_refused_by_name() {
+        let component = b"\0asm\x0d\x00\x01\x00";
+        let e = parse(component).expect_err("a component is not a core module");
+        assert_eq!(e.offset, 4);
+        assert!(e.what.contains("a component rather than a core module"), "{}", e.what);
+    }
+
+    #[test]
+    fn a_version_this_reader_does_not_know_is_named() {
+        let e = parse(b"\0asm\x02\x00\x00\x00").expect_err("version 2 is not read");
+        assert!(e.what.contains("version this compiler does not know: 2"), "{}", e.what);
+    }
 }
