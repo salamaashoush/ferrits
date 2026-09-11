@@ -507,6 +507,17 @@ pub const BROWSER_ABSENT_HELPERS: &[(&str, &str)] = &[
     ("ts_gfx_close_audio_device", "`tsllvm:gfx/audio`: a browser build has no audio yet"),
 ];
 
+/// The symbols raylib's platform over the page defines for the page to
+/// call with an event, in `runtime/browser/platforms/rcore_web.c`, each
+/// exported under its `tsllvm_` name by the attribute on it; the link asks
+/// for each if it is defined, since a program that draws nothing links no
+/// platform.
+pub const BROWSER_INPUT_EXPORTS: &[&str] = &[
+    "tsi_web_key", "tsi_web_char", "tsi_web_mouse_button", "tsi_web_mouse_move", "tsi_web_wheel",
+    "tsi_web_pointer_lock", "tsi_web_touch_point", "tsi_web_touch_count", "tsi_web_resize",
+    "tsi_web_focus", "tsi_web_fullscreen_change",
+];
+
 /// What a browser build leaves out on top of `WASM_ABSENT`.
 pub const BROWSER_ABSENT: &[(&str, &str)] = &[
     ("gfx_audio.c", "`tsllvm:gfx/audio`: raylib's device is miniaudio's, whose Web Audio backend is written against Emscripten; a browser build has no audio yet"),

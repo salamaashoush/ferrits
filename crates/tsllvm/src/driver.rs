@@ -696,6 +696,16 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
     if w.browser {
         cc.arg("-mexec-model=reactor");
         cc.arg("-Wl,--export=__main_void");
+        // The page's exports, named at the link by their symbols:
+        // `export_name` on a definition survives a plain link and not LTO,
+        // where the module is internalised before the backend sees the
+        // attribute, and a release page then found no `tsllvm_turn` to
+        // call. The input exports are raylib's platform's and exist only
+        // where it is linked, so those are asked for only if defined.
+        cc.arg("-Wl,--export=tsllvm_turn,--export=tsi_web_frame");
+        for name in crate::runtime::units::BROWSER_INPUT_EXPORTS {
+            cc.arg(format!("-Wl,--export-if-defined={name}"));
+        }
     }
     let status = cc
         .args(link.objects)
