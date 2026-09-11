@@ -4556,7 +4556,21 @@ void rlSetUniformMatrices(int locIndex, const Matrix *matrices, int count)
 #elif defined(GRAPHICS_API_OPENGL_ES2)
     // WARNING: WebGL does not support Matrix transpose ("true" parameter)
     // REF: https://developer.mozilla.org/en-US/docs/Web/API/WebGLRenderingContext/uniformMatrix
-    glUniformMatrix4fv(locIndex, count, false, (const float *)matrices);
+    // tsllvm: transposed here instead, in runs of 32, so that a shader
+    // written against the desktop upload above reads the same matrices;
+    // upstream uploads raylib's row-major matrices as they are and its ES
+    // example shaders transpose them back in GLSL.
+    for (int i = 0; i < count; i += 32)
+    {
+        float t[32*16] = { 0 };
+        int n = (count - i) < 32? (count - i) : 32;
+        for (int j = 0; j < n; j++)
+        {
+            const float *m = (const float *)&matrices[i + j];
+            for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) t[j*16 + c*4 + r] = m[r*4 + c];
+        }
+        glUniformMatrix4fv(locIndex + i, n, false, t);
+    }
 #endif
 }
 

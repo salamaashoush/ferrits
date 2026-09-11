@@ -939,16 +939,146 @@ descriptor subscription to `poll_oneoff` was refused rather than answered,
 which is what a guest reading its standard input needs. All three are
 fixed, and the second half of this group is what holds them.
 
+### The browser
+
+`tsllvm build --target wasm32-browser app.ts` writes `app.wasm`, the same
+preview 1 module the first target writes, and beside it `tsllvm.js`, the
+page that hosts it, and `app.html` once, a page that loads the two and is
+the program's to keep. `tsllvm run --target wasm32-browser app.ts` serves
+the three from a local port and opens Chrome on them, headless where there
+is no display or `TSLLVM_HEADLESS` says so, and with ANGLE over SwiftShader
+either way. The page brings the standard streams and the exit status back
+over the same port, so a terminal sees what the native build would print,
+byte for byte, and the gate compares it to node.
+
+**The toolchain is wasi-sdk's again, and the host is this project's.** Rust
+has two browser targets, and both were read: `wasm32-unknown-unknown`,
+where wasm-bindgen writes JavaScript per module from what the module
+declares and web-sys is the DOM generated from 654 WebIDL files, and
+`wasm32-unknown-emscripten`, a second toolchain with its own libc and its
+own JavaScript libraries. raylib's two web platforms are written against
+the second, `emscripten/html5.h` at 45 functions and `emscripten_set_main_loop`
+for the frame. What that toolchain would add here is an emsdk beside
+wasi-sdk, a libc that is not the one every other target links, and its
+libraries by weight before dead-code elimination: `libwebgl.js` 175,668
+bytes, `libhtml5.js` 116,558 and `libglfw.js` 76,558. What the runtime
+actually asks of a page is smaller and known exactly. rlgl under
+`GRAPHICS_API_OPENGL_ES3` calls 94 GL functions, read off the preprocessed
+unit and declared as imports by `runtime/browser/gengl.py` from the GLES
+loader header raylib vendors; the loop asks for a frame; the platform asks
+for a canvas, a title, a cursor and the clipboard. `runtime/browser/tsllvm.js`
+answers all of it in 40,575 bytes. It is the WASI a page can supply, with a
+file system in memory behind the file calls so a program writes an asset
+and raylib reads it back; the loop; the canvas with its events; and WebGL 2
+behind the 94, with objects in a table since WebGL hands out objects where
+GL hands out integers. That is miniquad's shape and wasm-bindgen's, with
+nothing between the module and the page but what the module imports.
+
+**The loop is the page's.** A page cannot wait, and the runtime's loop was a
+turn around a wait. Its re-entrant half already existed, `ts_loop_pump(0)`
+being everything ready now and every timer due and never a wait, and the
+page drives that: `tsllvm_turn` runs one and answers when the next is due,
+which becomes a `setTimeout`, or -1 with nothing left, which is where node
+exits. A frame is `frameGap`, a promise the runtime hands the frame loop
+once a frame and `requestAnimationFrame` settles through `tsllvm_frame`,
+so the frame drawn after the `await` is drawn inside the browser's own
+frame callback at the display's time; on a desktop the same promise is
+already settled when it is answered and the `await` costs a microtask.
+`ts_run_loop` returns as soon as the top level has, which is what the
+module being a reactor rather than a command makes room for: wasi-libc's
+`_start` would `exit` after `main`, so the page calls `_initialize` and
+then `__main_void`, the fetch of the arguments `_start` makes, and drives
+turns from there. The top level itself is a coroutine under this target,
+`main.body` spawned by `main`, because a module's top-level `await` is
+otherwise `ts_await`, a nested pump that waits for a promise only a frame
+can settle. `benchmarks/gfx/pace.ts` is the claim: 181 frames in 3.04
+seconds at 59.6 fps in a page while a 16 ms interval ticked 182 times of
+188 expected, against 60.0 and 180 of 187 on the desktop. Neither ASYNCIFY
+nor JSPI is used: the first doubles the code it touches, the second ships
+in Chrome alone, and the re-entrant turn needs neither. What JSPI would buy
+is the three nested pumps left, `Promise.any`, a task group's join and
+`WASI.handle`'s send, which under this target exit 13 as they do under a
+WASI runtime with nothing to wake them.
+
+**The window is a canvas and a seam.** `runtime/browser/platforms/rcore_web.c`
+is raylib's platform over the page, taken by `rcore.c` through the
+relative include the vendored tree does not otherwise answer. It is the
+canvas and its WebGL 2 context, the page's events written into `CORE.Input`
+by exports where raylib's Emscripten platform writes them from callbacks,
+`PollInputEvents` rotating the state as that platform's does, and nothing
+that waits. The
+JavaScript half is written as the window and not as raylib's: the canvas,
+its size, its events and the frame are what a later surface over WebGPU
+asks the same page for, with rlgl's 94 imports beside them rather than
+under them.
+
+**What the target refuses by name** is what a page has not got: the socket
+units and everything over them, which is `node:net`, `node:http`, `fetch`,
+`WebSocket` and `tsllvm:sql`; `node:child_process`, the terminal surfaces,
+`node:ffi`, an addon, a nested `.wasm`; and `tsllvm:gfx/audio`, raudio's
+device being miniaudio's Web Audio backend written against Emscripten.
+`node:fs` is not refused: the file calls go to a volume in memory rooted at
+`/` with `/tmp` in it, which lives as long as the page.
+
+Three things the page found, none of them in the JavaScript. wasi-sdk 34's
+backend turns a C call in tail position into `return_call`. For a struct
+passed by value it copies the struct into the caller's shadow-stack frame,
+restores the stack pointer, and tail-calls with pointers into the frame it
+gave up, so `UpdateModelAnimation(*model, *anim, frame)` posed nothing
+until a read after the call kept it from being a tail call.
+`-fno-optimize-sibling-calls` is on every C unit under the WebAssembly
+targets now. The program's own IR passes no struct by value and keeps its
+tail calls. rlgl's `rlSetUniformMatrices` under OpenGL ES uploads
+raylib's row-major matrices untransposed, WebGL refusing the transpose
+flag, and upstream's ES example shaders transpose them back in GLSL; the
+vendored copy transposes them in C, so one skinning shader serves both
+hosts. And GLSL 330 core is GLSL ES 3.00 under another header, which
+`Shader` in the shaped layer rewrites for a page, so a program writes the
+desktop header once; OpenGL ES has no polygon mode, so a wireframe is drawn
+solid there, as raylib's own web platform draws it.
+
+What it costs, `--release` with wasm-opt, bytes:
+
+```
+hello with a timer and an await      56,375 wasm     40,575 tsllvm.js
+pace.ts, a window and two labels    199,124          913,288 native, stripped
+golden.ts, the whole binding        883,562
+```
+
+**How it is held.** `just browser` is the `browser` group. Every example and
+every conformance fixture is built for the target, run in headless Chrome
+and held to node's output and exit status; a refusal by name passes with
+the refusal as its note, and `engine-lacks: browser <what>` marks what a
+page has not got. Then `benchmarks/gfx/golden.ts`, the pixel gate, runs in
+a page and is held to `golden: ok`, which is the same pixels it answers
+natively less the wireframe, and `interact.ts`, `pace.ts` and the frame
+benchmark are held to their own verdicts. The group skips by name without
+wasi-sdk or without a Chrome on the path or in `TSLLVM_CHROME`.
+
 ## What is left
 
 Under the target, in the order they are worth doing. Preview 3's async
 surface, which wasi-libc bridges today and a runtime written against
 `stream` and `future` would not need bridged, and preview 3's cooperative
 threads once wasi-sdk builds them, which is where a threaded module goes
-when the engines that run wasi-threads are gone. A browser build of
-`tsllvm:gfx`, which is raylib's own web platform under Emscripten and a
-different host from WASI. A `.wasm` inside a `.wasm` build is refused,
-the reader's IR being the native personality's shape.
+when the engines that run wasi-threads are gone. A `.wasm` inside a
+`.wasm` build is refused, the reader's IR being the native personality's
+shape.
+
+Under the browser. `fetch` from a page, whose `Response` and `Headers`
+live in `http.c` beside the server and would have to stand on their own
+first. Audio, as a miniaudio backend of this project's own that pulls
+samples through an export into an `AudioWorklet`, which is what raylib's
+device would need to be free of Emscripten. The DOM as a surface,
+`tsllvm:dom` generated from WebIDL the way `tsllvm:gfx` is from
+`raylib.h`. It would sit over one builtin type holding a JavaScript value
+by index in a table the page keeps, a string crossing as bytes and a
+closure as a proxy that calls back through an export; the value model is
+the whole question and the generator is the rest. JSPI for the three nested pumps.
+High-DPI canvases, gamepads and dropped files, which the platform answers
+with nothing yet. And a run in Firefox and Safari, which nothing here has
+tried: the page uses no API either lacks, and that is a claim rather than
+a measurement.
 
 Under the reader, in the order a program meets them. A `v128` or a
 reference crossing the boundary. An imported table or global once

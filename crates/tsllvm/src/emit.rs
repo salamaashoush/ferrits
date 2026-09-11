@@ -276,6 +276,7 @@ pub struct Emitter<'a> {
     /// Whether any function in the module needed the attribute set without
     /// `nounwind` in it.
     unwind_attr_used: bool,
+    browser_turn_used: bool,
     /// The wasm modules, already compiled: their IR, the calls that start them
     /// and the wrappers a trap can leave.
     wasm_ir: String,
@@ -351,6 +352,7 @@ impl<'a> Emitter<'a> {
             personality_used: false,
             unwinding: HashSet::default(),
             unwind_attr_used: false,
+            browser_turn_used: false,
             wasm_ir: String::new(),
             wasm_inits: Vec::new(),
             wasm_unwinding: Vec::new(),
@@ -1068,6 +1070,9 @@ impl<'a> Emitter<'a> {
         if self.unwind_attr_used {
             m.push_str("attributes #1 = { mustprogress uwtable }\n");
         }
+        if self.browser_turn_used {
+            m.push_str("attributes #4 = { mustprogress uwtable \"wasm-export-name\"=\"tsllvm_turn\" }\n");
+        }
         // Alias sets. An array's payload, its header, a class instance and a
         // structural object are separate allocations of unrelated kinds, and no
         // expression in this subset produces a pointer that is two of them at
@@ -1418,7 +1423,7 @@ impl<'a> Emitter<'a> {
         self.personality_used = true;
         self.unwind_attr_used = true;
         self.rt_used("ts_exc_uncaught");
-        format!(
+        let mut out = format!(
             "\ndefine internal i32 @ts.program(i32 %argc, ptr %argvp) {attrs}{eh} {{\nentry:\n{entry}{body}}}\n\
              \ndefine i32 @__main_argc_argv(i32 %argc, ptr %argvp) #1 personality ptr @__gxx_wasm_personality_v0 {{\n\
              entry:\n  %r = invoke i32 @ts.program(i32 %argc, ptr %argvp) to label %ok unwind label %pad\n\
@@ -1426,7 +1431,24 @@ impl<'a> Emitter<'a> {
              pad:\n  %cs = catchswitch within none [label %catch] unwind to caller\n\
              catch:\n  %cp = catchpad within %cs [ptr null]\n  %exc = call ptr @llvm.wasm.get.exception(token %cp)\n  catchret from %cp to label %report\n\
              report:\n  call void @ts_exc_uncaught(ptr %exc)\n  unreachable\n}}\n"
-        )
+        );
+        // A page drives the loop a turn at a time through `tsllvm_turn`,
+        // and a callback that throws inside one has the same nowhere to
+        // report itself that the top level has: the wrapper is the same
+        // catch-all, around `runtime/async.c`'s turn, exported by name.
+        if self.a.target.browser {
+            self.browser_turn_used = true;
+            out.push_str(
+                "\ndeclare double @tsi_web_turn()\n\
+                 define double @tsllvm_turn() #4 personality ptr @__gxx_wasm_personality_v0 {\n\
+                 entry:\n  %r = invoke double @tsi_web_turn() to label %ok unwind label %pad\n\
+                 ok:\n  ret double %r\n\
+                 pad:\n  %cs = catchswitch within none [label %catch] unwind to caller\n\
+                 catch:\n  %cp = catchpad within %cs [ptr null]\n  %exc = call ptr @llvm.wasm.get.exception(token %cp)\n  catchret from %cp to label %report\n\
+                 report:\n  call void @ts_exc_uncaught(ptr %exc)\n  unreachable\n}\n",
+            );
+        }
+        out
     }
 
     /// A runtime helper that reports its failure instead of raising it.

@@ -155,7 +155,10 @@ everything over them, processes, threads, signals and a terminal.
 `wasi:sockets`, so `node:net`, `node:http`, `fetch`, `WebSocket` and
 `tsllvm:sql` come back and what is refused is processes, threads and the
 terminal; `wasm32-wasip1-threads` is preview 1 with a shared memory, so
-`node:worker_threads` and `tsllvm:parallel` come back there
+`node:worker_threads` and `tsllvm:parallel` come back there.
+`wasm32-browser` is preview 1 hosted by a page, where `tsllvm:gfx` comes
+back over WebGL 2 and what is refused is the sockets, processes, the
+terminal and audio
 ([design/wasm.md](design/wasm.md)). In the other direction a module's
 own imports are bound to the files its import names resolve to, which is
 node's ESM integration, and a module whose bytes arrive at run time is

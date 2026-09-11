@@ -131,7 +131,10 @@ is what `--target wasm32-wasip2` builds, which is `node:net`, `node:http`,
 `fetch`, `WebSocket` and `tsllvm:sql` under wasmtime, and `wasm32-wasip3` is the
 same over the preview 3 libc; `wasm32-wasip1-threads` is a module with a shared
 memory, which is `node:worker_threads` and `tsllvm:parallel` under the wasmtime
-releases that still run wasi-threads. All four select wasi-sdk rather than zig,
+releases that still run wasi-threads. `wasm32-browser` is the same module
+hosted by a page, with `tsllvm:gfx` drawing through WebGL 2 and the loop
+driven from the browser's timers and animation frames, run in Chrome by
+`tsllvm run`. All five select wasi-sdk rather than zig,
 found through `WASI_SDK_PATH`; `docs/design/wasm.md` has why, what the runtime
 carries there, and what it costs, which is within fifteen percent of native on
 compute and under half of node on every core benchmark. `tsllvm run` under any

@@ -293,13 +293,27 @@ pub fn runtime_units(
     // build time, which is a code generator this project would have to carry
     // and run; X11 through XWayland is what a Wayland session gives a program
     // that asks for X11, and that is what this does today.
+    // Under the browser the platform is `PLATFORM_WEB`, whose file the
+    // vendored tree does not carry: `rcore.c` includes it by a relative
+    // name, finds nothing beside itself, and takes `runtime/browser/`'s,
+    // which is this project's platform over the page. The GL profile is ES
+    // 3.0, which is WebGL 2, and its headers are the import declarations
+    // under the same directory.
+    let browser = tc.wasm.as_ref().is_some_and(|w| w.browser);
+    let platform: [String; 3] = if browser {
+        [
+            "-DPLATFORM_WEB".to_string(),
+            "-DGRAPHICS_API_OPENGL_ES3".to_string(),
+            format!("-I{}", super::pack::runtime_dir().join("browser").display()),
+        ]
+    } else {
+        ["-DPLATFORM_DESKTOP_GLFW".to_string(), "-DGRAPHICS_API_OPENGL_33".to_string(), "-D_GLFW_X11".to_string()]
+    };
     let raylib_flags: Vec<String> = vendor_flags
         .iter()
         .cloned()
+        .chain(platform)
         .chain([
-            "-DPLATFORM_DESKTOP_GLFW".to_string(),
-            "-DGRAPHICS_API_OPENGL_33".to_string(),
-            "-D_GLFW_X11".to_string(),
             "-D_GNU_SOURCE".to_string(),
             "-fno-strict-aliasing".to_string(),
             // Somebody else's code, and clang warns about it by default even
@@ -385,10 +399,19 @@ pub fn runtime_units(
     // X11. So a cross build leaves them out, and `gl_libraries` refuses a
     // program that reaches one by name rather than letting the link say it
     // eight hundred symbols later.
+    // The browser is the one target away from this machine that raylib is
+    // built for: WebGL is the driver and the page is the window system, so
+    // the units come back, minus GLFW, which is the desktop's window system,
+    // and raudio, whose Web Audio backend is written against Emscripten.
     if tc.cross() {
+        let browser = tc.wasm.as_ref().is_some_and(|w| w.browser);
         units.retain(|u| {
-            let n = u.obj.as_str();
-            !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
+            if browser {
+                u.name != "vendor/raylib/rglfw.c" && u.name != "vendor/raylib/raudio.c"
+            } else {
+                let n = u.obj.as_str();
+                !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
+            }
         });
     }
     // And a WebAssembly build leaves out every unit that needs what its
@@ -420,15 +443,17 @@ pub fn wasm_absent(name: &str, w: &Wasm) -> bool {
 ///
 /// What no WASI has, and what preview 1 has not.
 pub fn wasm_absent_units(w: &Wasm) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let gfx: &[(&str, &str)] = if w.browser { BROWSER_ABSENT } else { WASI_ABSENT_GFX };
     let sockets: &[(&str, &str)] = if w.sockets() { &[] } else { WASIP1_ABSENT };
     let threads: &[(&str, &str)] = if w.threads { &[] } else { WASM_ABSENT_UNTHREADED };
-    WASM_ABSENT.iter().chain(sockets).chain(threads).copied()
+    WASM_ABSENT.iter().chain(gfx).chain(sockets).chain(threads).copied()
 }
 
 /// The vendored directories that go with them.
 pub fn wasm_absent_vendor(w: &Wasm) -> impl Iterator<Item = &'static str> {
+    let terminal: &[&str] = if w.browser { BROWSER_ABSENT_VENDOR } else { WASM_ABSENT_VENDOR };
     let sockets: &[&str] = if w.sockets() { &[] } else { WASIP1_ABSENT_VENDOR };
-    WASM_ABSENT_VENDOR.iter().chain(sockets).copied()
+    terminal.iter().chain(sockets).copied()
 }
 
 /// The runtime units every WebAssembly build leaves out, each with why.
@@ -456,6 +481,12 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("wasi3.c", "`node:wasi` inside a WebAssembly build: not built yet"),
     ("wasi3_http.c", "`node:wasi` inside a WebAssembly build: not built yet"),
     ("wasi3_send.c", "`node:wasi` inside a WebAssembly build: not built yet"),
+];
+
+/// The units a WASI build leaves out and a browser build carries: raylib
+/// wants a driver and a window system, which a WASI runtime has neither of
+/// and a page has both of, WebGL and the canvas.
+pub const WASI_ABSENT_GFX: &[(&str, &str)] = &[
     ("gfx.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
     ("gfx_core.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
     ("gfx_shapes.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
@@ -465,6 +496,20 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("gfx_audio.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
     ("gfx_gl.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
     ("gfx_gui.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+];
+
+/// The helpers a browser build refuses by name that live in a unit it
+/// carries: the two audio device calls are written in `gfx.c` beside the
+/// window's, under `#if !TS_BROWSER`, and `driver::wasm_refusal` reads this
+/// list as it reads the absent units' sources.
+pub const BROWSER_ABSENT_HELPERS: &[(&str, &str)] = &[
+    ("ts_gfx_init_audio_device", "`tsllvm:gfx/audio`: a browser build has no audio yet"),
+    ("ts_gfx_close_audio_device", "`tsllvm:gfx/audio`: a browser build has no audio yet"),
+];
+
+/// What a browser build leaves out on top of `WASM_ABSENT`.
+pub const BROWSER_ABSENT: &[(&str, &str)] = &[
+    ("gfx_audio.c", "`tsllvm:gfx/audio`: raylib's device is miniaudio's, whose Web Audio backend is written against Emscripten; a browser build has no audio yet"),
 ];
 
 /// The units a preview 1 build leaves out on top of those: everything over
@@ -488,8 +533,11 @@ pub const WASIP1_ABSENT: &[(&str, &str)] = &[
     ("pg.c", "`tsllvm:sql`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
 ];
 
-/// The vendored directories no WebAssembly build carries.
+/// The vendored directories no WASI build carries.
 pub const WASM_ABSENT_VENDOR: &[&str] = &["vendor/raylib/", "vendor/raygui/", "vendor/termbox2/"];
+
+/// The one a browser build leaves out too: a page has no terminal.
+pub const BROWSER_ABSENT_VENDOR: &[&str] = &["vendor/termbox2/"];
 
 /// The two that only the socket units read.
 pub const WASIP1_ABSENT_VENDOR: &[&str] = &["vendor/nghttp2/", "vendor/picohttpparser/"];

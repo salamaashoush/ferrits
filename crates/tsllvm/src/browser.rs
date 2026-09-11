@@ -1,0 +1,227 @@
+//! Running a browser build: a page served from beside the module, opened
+//! in Chrome, with the program's output and exit status brought back.
+//!
+//! A page cannot write to a terminal, so the host in `tsllvm.js` posts what
+//! the program writes to its standard streams, and the code it exits with,
+//! back to the server that served it, and this is that server. It answers
+//! the module, the host and the page over HTTP, because a `file:` page may
+//! not fetch a module; and it answers `POST /tsllvm/out` by writing the
+//! bytes to this process's own stream and `POST /tsllvm/exit` by ending.
+//! What comes out of `tsllvm run --target wasm32-browser app.ts` is
+//! therefore what would come out of the native build, byte for byte,
+//! which is what the gate compares.
+//!
+//! Chrome is the browser, headless where there is no display or where
+//! `TSLLVM_HEADLESS` says so, and with ANGLE over SwiftShader so that a
+//! program drawing through WebGL draws the same pixels without a GPU.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+
+use crate::fail;
+
+/// Where Chrome is, if it is anywhere this looks: `TSLLVM_CHROME`, then
+/// the names the distributions and Google use, then the macOS bundle.
+pub fn chrome() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TSLLVM_CHROME") {
+        let p = PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    for name in ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "chrome"] {
+        if let Some(p) = crate::toolchain::which(Path::new(name)) {
+            return Some(p);
+        }
+    }
+    let mac = Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+    mac.is_file().then(|| mac.to_path_buf())
+}
+
+/// Whether the browser opens a window: only where there is a display,
+/// the program draws, and nothing asked for headless.
+fn headed(module: &Path) -> bool {
+    if std::env::var_os("TSLLVM_HEADLESS").is_some() {
+        return false;
+    }
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return false;
+    }
+    // The module's import section names the page's GL only where raylib
+    // is linked in.
+    let needle: &[u8] = b"glGenTextures";
+    std::fs::read(module).is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+}
+
+pub fn run(module: &Path, args: &[String]) -> ! {
+    let Some(chrome) = chrome() else {
+        fail(
+            "running a browser build needs Chrome or Chromium, on the path or named by `TSLLVM_CHROME`; \
+             the page and the module are written beside each other and any browser can open them from a server",
+        );
+    };
+    let dir = module.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let stem = module.file_stem().and_then(|s| s.to_str()).unwrap_or("app").to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| fail(&format!("binding a local port: {e}")));
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let (tx, rx) = mpsc::channel::<i32>();
+    let serve_dir = dir.clone();
+    std::thread::spawn(move || serve(listener, &serve_dir, tx));
+
+    let query: String = args
+        .iter()
+        .map(|a| format!("arg={}", percent(a)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let trace = std::env::var("TSLLVM_TRACE").map(|t| format!("&trace={t}")).unwrap_or_default();
+    let url = format!("http://127.0.0.1:{port}/{stem}.html?{query}{trace}");
+    let profile = std::env::temp_dir().join(format!("tsllvm-chrome-{}", std::process::id()));
+    let mut cmd = Command::new(&chrome);
+    cmd.arg(format!("--user-data-dir={}", profile.display()))
+        .args(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync"])
+        .args(["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
+        .arg("--disable-dev-shm-usage")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if headed(module) {
+        cmd.arg(format!("--app={url}"));
+    } else {
+        cmd.args(["--headless=new", "--hide-scrollbars", "--mute-audio"]).arg(&url);
+    }
+    let mut child: Child = cmd.spawn().unwrap_or_else(|e| fail(&format!("could not run {}: {e}", chrome.display())));
+    let code = loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(code) => break code,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    eprintln!("the browser exited before the program did ({status})");
+                    break 1;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break 1,
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&profile);
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
+}
+
+fn percent(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// One request at a time, which is what a page loading three files and
+/// posting its output in order needs.
+fn serve(listener: TcpListener, dir: &Path, tx: mpsc::Sender<i32>) {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        if let Some(code) = answer(&mut stream, dir) {
+            let _ = tx.send(code);
+            return;
+        }
+    }
+}
+
+fn answer(stream: &mut TcpStream, dir: &Path) -> Option<i32> {
+    let mut buf = Vec::new();
+    let head_end;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            head_end = i + 4;
+            break;
+        }
+        if buf.len() > 65536 {
+            return None;
+        }
+    }
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.lines();
+    let request = lines.next().unwrap_or("");
+    let mut parts = request.split(' ');
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+    let length: usize = lines
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse().ok())
+        .unwrap_or(0);
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < length {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if method == "POST" && path == "/tsllvm/out" {
+        let fd: u32 = query.strip_prefix("fd=").and_then(|v| v.parse().ok()).unwrap_or(1);
+        if fd == 2 {
+            let _ = std::io::stderr().write_all(&body);
+        } else {
+            let _ = std::io::stdout().write_all(&body);
+            let _ = std::io::stdout().flush();
+        }
+        reply(stream, 200, "text/plain", b"");
+        return None;
+    }
+    if method == "POST" && path == "/tsllvm/exit" {
+        let code: i32 = query.strip_prefix("code=").and_then(|v| v.parse().ok()).unwrap_or(1);
+        reply(stream, 200, "text/plain", b"");
+        return Some(code);
+    }
+    let rel = path.trim_start_matches('/');
+    if rel.contains("..") {
+        reply(stream, 404, "text/plain", b"not found");
+        return None;
+    }
+    let file = dir.join(if rel.is_empty() { "index.html" } else { rel });
+    match std::fs::read(&file) {
+        Ok(bytes) => {
+            let kind = match file.extension().and_then(|e| e.to_str()) {
+                Some("wasm") => "application/wasm",
+                Some("js") | Some("mjs") => "text/javascript",
+                Some("html") => "text/html; charset=utf-8",
+                Some("json") => "application/json",
+                Some("css") => "text/css",
+                Some("png") => "image/png",
+                _ => "application/octet-stream",
+            };
+            reply(stream, 200, kind, &bytes);
+        }
+        Err(_) => reply(stream, 404, "text/plain", b"not found"),
+    }
+    None
+}
+
+/// The two isolation headers are what unlock `SharedArrayBuffer`, which a
+/// threaded build will want and which cost a single-threaded one nothing.
+fn reply(stream: &mut TcpStream, status: u16, kind: &str, body: &[u8]) {
+    let reason = if status == 200 { "OK" } else { "Not Found" };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+         Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}

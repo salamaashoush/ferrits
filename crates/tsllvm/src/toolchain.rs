@@ -156,8 +156,14 @@ impl Toolchain {
     /// FMA, so this was already the difference between the two on one.
     pub fn arch_flags(&self, user: &[String]) -> Vec<String> {
         let mut out = vec!["-ffp-contract=off".to_string()];
-        if self.wasm.is_some() {
+        if let Some(w) = &self.wasm {
             out.extend(WASM_FEATURES.iter().map(|f| (*f).to_string()));
+            // What the runtime's C reads to know a page is the host: the
+            // loop returns to it instead of waiting, and the frame is the
+            // browser's animation frame.
+            if w.browser {
+                out.push("-DTS_BROWSER=1".to_string());
+            }
             return out;
         }
         let x86_64 = match &self.target {
@@ -243,6 +249,17 @@ pub const WASM_FEATURES: &[&str] = &[
     "-wasm-use-legacy-eh=false",
     "-mllvm",
     "-wasm-enable-sjlj",
+    // Not a sibling call from C, whatever the proposal allows. The backend
+    // in wasi-sdk 34 turns a call in tail position into `return_call` and,
+    // for a struct passed by value, copies the struct into the caller's
+    // shadow-stack frame, restores the stack pointer, and then tail-calls
+    // with pointers into the frame it just gave up: the callee's own frame
+    // lands on the copies. raylib passes every struct by value, and
+    // `UpdateModelAnimation(*model, *anim, frame)` posed nothing under a
+    // browser until a read after the call kept it from being a tail call.
+    // The program's own IR passes no struct by value and keeps its tail
+    // calls; this attribute reaches only what clang's C front end emits.
+    "-fno-optimize-sibling-calls",
     // What wasi-libc declares only when asked: `signal`, `getpid` and the
     // process clocks `clock` and `getrusage` read. Each is an emulation
     // over what preview 1 has, and each has a library to link beside it,
@@ -332,7 +349,7 @@ pub fn wasm_of(t: &str) -> Wasm {
     Wasm::of(t).unwrap_or_else(|| {
         fail(&format!(
             "--target {t}: the WebAssembly targets this compiler builds are `wasm32-wasip1`, \
-             `wasm32-wasip2`, `wasm32-wasip3` and `wasm32-wasip1-threads`"
+             `wasm32-wasip2`, `wasm32-wasip3`, `wasm32-wasip1-threads` and `wasm32-browser`"
         ))
     })
 }

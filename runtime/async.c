@@ -2126,7 +2126,73 @@ void tsi_loop_turn(void) {
 void ts_run_loop(void) {
   // The top-level body has just finished, which ends the first turn.
   check_unhandled();
+#if !TS_BROWSER
   while (tsi_loop_alive()) tsi_loop_turn();
+#endif
+}
+
+#if TS_BROWSER
+#include "browser/host.h"
+
+// A page cannot wait, so the loop runs a turn at a time from the page's own
+// schedulers. `ts_run_loop` above returns as soon as the top level has, and
+// the page calls this whenever a timer it set fires, a frame arrives or a
+// promise it holds settles. A turn is `ts_loop_pump(0)`: everything ready
+// now and every timer due, never a wait. It answers when the loop next has
+// something of its own to do, which the page turns into a `setTimeout`:
+// zero with a task still queued, the milliseconds to the earliest timer, or
+// -1 with nothing at all, which is what node exits on once the page holds
+// nothing either. The export the page calls is `tsllvm_turn`, which the
+// emitter writes around this with the catch-all `main` has, so a callback
+// that throws is reported the way node reports it rather than surfacing in
+// the page as a `WebAssembly.Exception`.
+double tsi_web_turn(void) {
+  TsLoop *lp = cur_loop();
+  ts_loop_pump(0);
+  if (lp->tick_head || lp->ready_head || immediates_live(lp)) return 0;
+  if (timers_live(lp)) {
+    double d = lp->timers[0]->due_ms - now_ms_f();
+    return d > 0 ? d : 0;
+  }
+  if (lp->poll.watched || tsi_pool_outstanding(&lp->pool)) return 0;
+  return -1;
+}
+
+// The promise the next animation frame settles, one at a time: every
+// `frameGap` awaited before the frame arrives is the same promise, so two
+// loops asking get one frame between them, which is what a display gives.
+static TsPromise *frame_promise;
+
+TS_WEB_EXPORT("tsllvm_frame") void tsi_web_frame(void) {
+  TsPromise *p = frame_promise;
+  frame_promise = NULL;
+  if (p) {
+    ts_promise_resolve(p, 0);
+    ts_promise_drop(p);
+  }
+}
+#endif
+
+// The rest of a frame, as a promise, which is the one shape of "wait for
+// the display" both hosts can give. A desktop pumps the loop for what is
+// left of the frame and answers a promise already settled, so the `await`
+// on it in `lib/@tsllvm/gfx/loop.ts` costs a microtask and changes no
+// order. A page cannot pump for a duration, so it answers the promise the
+// next `requestAnimationFrame` settles, and the frame after the `await` is
+// drawn inside that callback, at the display's own time.
+TsPromise *ts_loop_frame_gap(double ms) {
+#if TS_BROWSER
+  (void)ms;
+  if (!frame_promise) {
+    frame_promise = ts_promise_new();
+    tsi_web_request_frame();
+  }
+  ts_promise_dup(frame_promise);
+  return frame_promise;
+#else
+  ts_loop_pump(ms);
+  return ts_promise_resolved(0, NULL);
+#endif
 }
 
 static Timer *timer_new(double ms) {

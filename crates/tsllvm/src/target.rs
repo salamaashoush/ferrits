@@ -16,6 +16,9 @@ pub struct Target {
     /// the toolchain's; the layouts and the emitter are the same for all of
     /// them.
     pub wasm: bool,
+    /// A WebAssembly build a page hosts, which the emitter writes one more
+    /// export for: the loop's turn, under the catch-all the entry has.
+    pub browser: bool,
     /// How wide a pointer is, which is every counted value, every closure and
     /// every `unknown`.
     pub ptr_bytes: u64,
@@ -31,11 +34,11 @@ impl Target {
     /// The machine this compiler runs on, and every `<arch>-linux-*` triple:
     /// none of those is 32-bit.
     pub fn host() -> Target {
-        Target { wasm: false, ptr_bytes: 8 }
+        Target { wasm: false, browser: false, ptr_bytes: 8 }
     }
 
     pub fn wasm32() -> Target {
-        Target { wasm: true, ptr_bytes: 4 }
+        Target { wasm: true, browser: false, ptr_bytes: 4 }
     }
 
     /// The target a triple names, where the compiler's own layouts have to
@@ -43,7 +46,9 @@ impl Target {
     /// host's shape.
     pub fn of(triple: Option<&str>) -> Target {
         match triple {
-            Some(t) if is_wasm(t) => Target::wasm32(),
+            Some(t) if is_wasm(t) => {
+                Target { browser: Wasm::of(t).is_some_and(|w| w.browser), ..Target::wasm32() }
+            }
             _ => Target::host(),
         }
     }
@@ -78,6 +83,13 @@ pub struct Wasm {
     /// `wasm32-wasip1-threads`: a shared memory, real `pthread`s over
     /// `wasi:thread-spawn`, and every module binding a thread-local.
     pub threads: bool,
+    /// `wasm32-browser`: the preview 1 code model hosted by a page rather
+    /// than a WASI runtime. The module is the same shape, and what differs
+    /// is on the other side of the imports: the JavaScript `driver::link`
+    /// writes beside it supplies the WASI a page can, drives the loop from
+    /// the browser's own timers and animation frames, and puts WebGL behind
+    /// raylib's GL calls. `docs/design/wasm.md` has the decision.
+    pub browser: bool,
 }
 
 impl Wasm {
@@ -87,15 +99,16 @@ impl Wasm {
     /// `wasm32-wasi` is the older name of preview 1.
     pub fn of(triple: &str) -> Option<Wasm> {
         let wasi = match triple {
+            "wasm32-browser" => return Some(Wasm { wasi: Wasi::P1, threads: false, browser: true }),
             "wasm32-wasip1" | "wasm32-wasi" | "wasm32-unknown-wasi" | "wasm32-unknown-wasip1" => Wasi::P1,
             "wasm32-wasip2" | "wasm32-unknown-wasip2" => Wasi::P2,
             "wasm32-wasip3" | "wasm32-unknown-wasip3" => Wasi::P3,
             "wasm32-wasip1-threads" | "wasm32-wasi-threads" | "wasm32-unknown-wasip1-threads" => {
-                return Some(Wasm { wasi: Wasi::P1, threads: true });
+                return Some(Wasm { wasi: Wasi::P1, threads: true, browser: false });
             }
             _ => return None,
         };
-        Some(Wasm { wasi, threads: false })
+        Some(Wasm { wasi, threads: false, browser: false })
     }
 
     /// The triple in the spelling wasi-sdk's clang takes.
@@ -121,5 +134,11 @@ impl Wasm {
     /// Whether the WASI has `connect` and `listen`, which preview 1 has not.
     pub fn sockets(&self) -> bool {
         self.wasi != Wasi::P1
+    }
+
+    /// The name a person wrote, for a message: the browser build is told
+    /// apart from the preview 1 module it is compiled as.
+    pub fn name(&self) -> &'static str {
+        if self.browser { "wasm32-browser" } else { self.triple() }
     }
 }

@@ -1,0 +1,962 @@
+// The page half of a `wasm32-browser` build.
+//
+// The module is the same preview 1 module a WASI runtime would run; what
+// differs is who answers its imports. This file is that host, in four parts,
+// and each is written against what the runtime and raylib actually reach for
+// rather than against what a page could offer in general.
+//
+//   WASI      the streams, the clocks, random bytes, the arguments and the
+//             environment, and a file system in memory: what a program
+//             writes it can read back, for as long as the page lives
+//   the loop  `tsllvm_turn` runs one turn and answers when the next is due,
+//             which becomes a `setTimeout`; a frame is `requestAnimationFrame`
+//             settling the promise `frameGap` handed out; nothing ever waits
+//   window    the canvas, its events written into raylib through exports,
+//             and the few things a window can be asked to do
+//   gl        the 94 GL functions rlgl calls, over a WebGL 2 context, with
+//             objects in a table since WebGL hands out objects and GL hands
+//             out integers
+//
+// What the program writes goes to the console and, where the page was
+// served by `tsllvm run`, back to it, so a terminal sees what it would see
+// from the native build. `docs/design/wasm.md` is the design.
+
+const ERRNO = { SUCCESS: 0, E2BIG: 1, EBADF: 8, EEXIST: 20, EINVAL: 28, EISDIR: 31, ENOENT: 44, ENOSYS: 52,
+  ENOTDIR: 54, ENOTEMPTY: 55, ENOTSUP: 58, ENOTCAPABLE: 76 };
+
+class ExitStatus {
+  constructor(code) { this.code = code; }
+}
+
+export async function run(url, options = {}) {
+  const host = new Host(url, options);
+  await host.start();
+  return host;
+}
+
+class Host {
+  constructor(url, options) {
+    this.url = url;
+    this.options = options;
+    this.args = options.args ?? argsFromQuery();
+    this.env = options.env ?? { TZ: Intl.DateTimeFormat().resolvedOptions().timeZone };
+    this.canvas = options.canvas ?? null;
+    this.outputElement = options.output ?? null;
+    this.memory = null;
+    this.exports = null;
+    this.decoders = [null, new TextDecoder(), new TextDecoder()];
+    this.lines = ["", "", ""];
+    this.transport = Promise.resolve();
+    this.timer = null;
+    this.pending = 0;
+    this.finished = false;
+    this.exitCode = null;
+    this.gl = null;
+    this.objects = [null];
+    this.free = [];
+    this.locations = [null];
+    this.uniformsOf = new Map();
+    this.frameRequested = false;
+    this.nextIno = 1;
+    this.root = this.mkdir();
+    this.root.entries.set("tmp", this.mkdir());
+    this.fds = new Map();
+    this.nextFd = 4;
+  }
+
+  // ----------------------------------------------------------------- start
+
+  async start() {
+    // `?trace=wasi` on the page's URL writes every WASI call and its errno
+    // to the program's standard error, which is what a file that will not
+    // open is diagnosed from.
+    const trace = new URLSearchParams(location.search).get("trace") === "wasi";
+    const wasi = this.wasi();
+    if (trace) {
+      for (const name of Object.keys(wasi)) {
+        const f = wasi[name];
+        wasi[name] = (...args) => {
+          const r = f(...args);
+          this.write(2, new TextEncoder().encode(`wasi ${name}(${args.join(", ")}) = ${r}\n`));
+          return r;
+        };
+      }
+    }
+    const imports = {
+      wasi_snapshot_preview1: proxied(wasi, (name) => () => {
+        console.warn(`tsllvm: WASI ${name} is not something a page can do`);
+        return ERRNO.ENOSYS;
+      }),
+      tsllvm: this.tsllvm(),
+      gl: this.glImports(),
+    };
+    const response = await fetch(this.url);
+    const { instance } = await WebAssembly.instantiateStreaming(response, imports);
+    this.exports = instance.exports;
+    this.memory = instance.exports.memory;
+    this.guard(() => {
+      this.exports._initialize();
+      const code = this.exports.__main_void();
+      if (code !== 0) throw new ExitStatus(code);
+      this.schedule(this.exports.tsllvm_turn());
+    });
+  }
+
+  // Every entry into the module goes through this: an exit unwinds to
+  // here as an `ExitStatus`, and anything else is the program dying the
+  // way node reports it.
+  guard(f) {
+    if (this.finished) return;
+    try {
+      f();
+    } catch (e) {
+      if (e instanceof ExitStatus) {
+        this.finish(e.code);
+      } else {
+        console.error(e);
+        this.write(2, new TextEncoder().encode(String(e && e.stack ? e.stack : e) + "\n"));
+        this.finish(1);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ loop
+
+  schedule(ms) {
+    if (this.finished) return;
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (ms < 0) {
+      // Nothing of the loop's own is left. A frame or a fetch the page holds
+      // will call back into a turn; with none, the program is over, which
+      // is the point node exits at.
+      if (this.pending === 0) this.finish(0);
+      return;
+    }
+    this.timer = setTimeout(() => this.turn(), ms);
+  }
+
+  turn() {
+    this.timer = null;
+    this.guard(() => this.schedule(this.exports.tsllvm_turn()));
+  }
+
+  finish(code) {
+    if (this.finished) return;
+    this.finished = true;
+    this.exitCode = code;
+    if (this.timer !== null) clearTimeout(this.timer);
+    for (const fd of [1, 2]) {
+      const tail = this.decoders[fd].decode();
+      if (tail) this.show(fd, tail);
+      if (this.lines[fd]) this.show(fd, "\n");
+    }
+    this.post(`/tsllvm/exit?code=${code}`, new Uint8Array(0));
+    if (this.options.onExit) this.options.onExit(code);
+  }
+
+  // --------------------------------------------------------------- output
+
+  write(fd, bytes) {
+    this.post(`/tsllvm/out?fd=${fd}`, bytes.slice());
+    const text = this.decoders[fd].decode(bytes, { stream: true });
+    if (text) this.show(fd, text);
+  }
+
+  show(fd, text) {
+    this.lines[fd] += text;
+    let i;
+    while ((i = this.lines[fd].indexOf("\n")) >= 0) {
+      const line = this.lines[fd].slice(0, i);
+      this.lines[fd] = this.lines[fd].slice(i + 1);
+      (fd === 2 ? console.error : console.log)(line);
+      if (this.outputElement) this.outputElement.append(line + "\n");
+    }
+  }
+
+  // In order, one after another, and only where a server is there to take
+  // them: a page opened from a file has none, and the console has it all.
+  post(path, body) {
+    if (location.protocol !== "http:" && location.protocol !== "https:") return;
+    this.transport = this.transport.then(() =>
+      fetch(path, { method: "POST", body, keepalive: true }).catch(() => {}));
+  }
+
+  // ----------------------------------------------------------------- WASI
+
+  view() { return new DataView(this.memory.buffer); }
+  bytes() { return new Uint8Array(this.memory.buffer); }
+  cstr(ptr) {
+    const b = this.bytes();
+    let end = ptr;
+    while (b[end] !== 0) end++;
+    return new TextDecoder().decode(b.subarray(ptr, end));
+  }
+  writeCstr(ptr, cap, text) {
+    const enc = new TextEncoder().encode(text);
+    const n = Math.min(enc.length, cap - 1);
+    this.bytes().set(enc.subarray(0, n), ptr);
+    this.bytes()[ptr + n] = 0;
+    return n;
+  }
+
+  wasi() {
+    const self = this;
+    const encoder = new TextEncoder();
+    const argv = [this.url.split("/").pop(), ...this.args].map((a) => encoder.encode(a + "\0"));
+    const envv = Object.entries(this.env).map(([k, v]) => encoder.encode(`${k}=${v}\0`));
+    const sizes = (list, countPtr, sizePtr) => {
+      const v = self.view();
+      v.setUint32(countPtr, list.length, true);
+      v.setUint32(sizePtr, list.reduce((n, a) => n + a.length, 0), true);
+      return ERRNO.SUCCESS;
+    };
+    const fill = (list, ptrs, buf) => {
+      const v = self.view();
+      const b = self.bytes();
+      let at = buf;
+      list.forEach((a, i) => {
+        v.setUint32(ptrs + 4 * i, at, true);
+        b.set(a, at);
+        at += a.length;
+      });
+      return ERRNO.SUCCESS;
+    };
+    return {
+      args_sizes_get: (c, s) => sizes(argv, c, s),
+      args_get: (p, b) => fill(argv, p, b),
+      environ_sizes_get: (c, s) => sizes(envv, c, s),
+      environ_get: (p, b) => fill(envv, p, b),
+      clock_res_get: (id, out) => {
+        self.view().setBigUint64(out, 1000n, true);
+        return ERRNO.SUCCESS;
+      },
+      clock_time_get: (id, precision, out) => {
+        const ns = id === 0
+          ? BigInt(Math.round(Date.now())) * 1000000n
+          : BigInt(Math.round(performance.now() * 1e6));
+        self.view().setBigUint64(out, ns, true);
+        return ERRNO.SUCCESS;
+      },
+      random_get: (ptr, len) => {
+        const b = self.bytes();
+        for (let at = 0; at < len; at += 65536) {
+          crypto.getRandomValues(b.subarray(ptr + at, ptr + Math.min(len, at + 65536)));
+        }
+        return ERRNO.SUCCESS;
+      },
+      fd_write: (fd, iovs, count, written) => {
+        const v = self.view();
+        const all = self.gather(iovs, count);
+        if (fd === 1 || fd === 2) {
+          self.write(fd, all);
+        } else {
+          const f = self.fds.get(fd);
+          if (!f || f.node.kind !== "file") return ERRNO.EBADF;
+          f.node.write(f.append ? f.node.size : f.pos, all);
+          f.pos = (f.append ? f.node.size : f.pos + all.length);
+        }
+        v.setUint32(written, all.length, true);
+        return ERRNO.SUCCESS;
+      },
+      fd_read: (fd, iovs, count, read) => {
+        const v = self.view();
+        if (fd === 0) {
+          v.setUint32(read, 0, true);
+          return ERRNO.SUCCESS;
+        }
+        const f = self.fds.get(fd);
+        if (!f || f.node.kind !== "file") return ERRNO.EBADF;
+        let total = 0;
+        for (let i = 0; i < count; i++) {
+          const ptr = v.getUint32(iovs + 8 * i, true);
+          const len = v.getUint32(iovs + 8 * i + 4, true);
+          const n = Math.max(0, Math.min(len, f.node.size - f.pos));
+          if (n === 0) break;
+          self.bytes().set(f.node.data.subarray(f.pos, f.pos + n), ptr);
+          f.pos += n;
+          total += n;
+        }
+        v.setUint32(read, total, true);
+        return ERRNO.SUCCESS;
+      },
+      fd_close: (fd) => {
+        if (fd <= 2) return ERRNO.SUCCESS;
+        return self.fds.delete(fd) ? ERRNO.SUCCESS : ERRNO.EBADF;
+      },
+      fd_fdstat_get: (fd, out) => {
+        const v = self.view();
+        let type = 2; // character device
+        if (fd === 3) {
+          type = 3; // the root, a directory
+        } else if (fd > 3) {
+          const f = self.fds.get(fd);
+          if (!f) return ERRNO.EBADF;
+          type = f.node.kind === "dir" ? 3 : 4;
+        }
+        v.setUint8(out, type);
+        v.setUint16(out + 2, 0, true);
+        v.setBigUint64(out + 8, ~0n & 0xffffffffffffffffn, true);
+        v.setBigUint64(out + 16, ~0n & 0xffffffffffffffffn, true);
+        return ERRNO.SUCCESS;
+      },
+      fd_fdstat_set_flags: () => ERRNO.SUCCESS,
+      // The one preopen is the root, as descriptor 3, which wasi-libc reads
+      // as "/" and also answers "." from once the working directory is it.
+      fd_prestat_get: (fd, out) => {
+        if (fd !== 3) return ERRNO.EBADF;
+        const v = self.view();
+        v.setUint8(out, 0);
+        v.setUint32(out + 4, 1, true);
+        return ERRNO.SUCCESS;
+      },
+      fd_prestat_dir_name: (fd, ptr, len) => {
+        if (fd !== 3) return ERRNO.EBADF;
+        if (len >= 1) self.bytes()[ptr] = 47;
+        return ERRNO.SUCCESS;
+      },
+      fd_seek: (fd, offset, whence, out) => {
+        const f = self.fds.get(fd);
+        if (!f || f.node.kind !== "file") return ERRNO.EBADF;
+        const base = whence === 0 ? 0 : whence === 1 ? f.pos : f.node.size;
+        const pos = base + Number(offset);
+        if (pos < 0) return ERRNO.EINVAL;
+        f.pos = pos;
+        self.view().setBigUint64(out, BigInt(pos), true);
+        return ERRNO.SUCCESS;
+      },
+      fd_tell: (fd, out) => {
+        const f = self.fds.get(fd);
+        if (!f) return ERRNO.EBADF;
+        self.view().setBigUint64(out, BigInt(f.pos), true);
+        return ERRNO.SUCCESS;
+      },
+      fd_filestat_get: (fd, out) => {
+        const f = fd === 3 ? { node: self.root } : self.fds.get(fd);
+        if (!f) return ERRNO.EBADF;
+        self.filestat(f.node, out);
+        return ERRNO.SUCCESS;
+      },
+      fd_filestat_set_size: (fd, size) => {
+        const f = self.fds.get(fd);
+        if (!f || f.node.kind !== "file") return ERRNO.EBADF;
+        f.node.truncate(Number(size));
+        return ERRNO.SUCCESS;
+      },
+      fd_filestat_set_times: () => ERRNO.SUCCESS,
+      fd_readdir: (fd, buf, len, cookie, used) => {
+        const f = self.fds.get(fd);
+        if (!f || f.node.kind !== "dir") return ERRNO.EBADF;
+        const names = [".", "..", ...f.node.entries.keys()];
+        const enc = new TextEncoder();
+        let at = 0;
+        const v = self.view();
+        for (let i = Number(cookie); i < names.length; i++) {
+          const name = enc.encode(names[i]);
+          const node = names[i] === "." || names[i] === ".." ? f.node : f.node.entries.get(names[i]);
+          const need = 24 + name.length;
+          if (at + need > len) {
+            at = len;
+            break;
+          }
+          v.setBigUint64(buf + at, BigInt(i + 1), true);
+          v.setBigUint64(buf + at + 8, BigInt(node.ino), true);
+          v.setUint32(buf + at + 16, name.length, true);
+          v.setUint8(buf + at + 20, node.kind === "dir" ? 3 : 4);
+          self.bytes().set(name, buf + at + 24);
+          at += need;
+        }
+        v.setUint32(used, at, true);
+        return ERRNO.SUCCESS;
+      },
+      fd_sync: () => ERRNO.SUCCESS,
+      fd_datasync: () => ERRNO.SUCCESS,
+      path_open: (dirfd, dirflags, ptr, len, oflags, rightsBase, rightsInh, fdflags, out) => {
+        const base = self.dirOf(dirfd);
+        if (!base) return ERRNO.EBADF;
+        const path = self.pathAt(ptr, len);
+        const parent = self.lookup(base, path, true);
+        if (!parent) return ERRNO.ENOENT;
+        const name = path.split("/").filter((p) => p.length && p !== ".").pop();
+        let node = name === undefined ? parent : parent.entries.get(name);
+        const create = (oflags & 1) !== 0;
+        const dir = (oflags & 2) !== 0;
+        const excl = (oflags & 4) !== 0;
+        const trunc = (oflags & 8) !== 0;
+        if (!node) {
+          if (!create) return ERRNO.ENOENT;
+          node = dir ? self.mkdir() : self.mkfile();
+          parent.entries.set(name, node);
+        } else if (create && excl) {
+          return ERRNO.EEXIST;
+        }
+        if (dir && node.kind !== "dir") return ERRNO.ENOTDIR;
+        if (trunc && node.kind === "file") node.truncate(0);
+        const fd = self.nextFd++;
+        self.fds.set(fd, { node, pos: 0, append: (fdflags & 1) !== 0 });
+        self.view().setUint32(out, fd, true);
+        return ERRNO.SUCCESS;
+      },
+      path_filestat_get: (dirfd, flags, ptr, len, out) => {
+        const base = self.dirOf(dirfd);
+        if (!base) return ERRNO.EBADF;
+        const node = self.lookup(base, self.pathAt(ptr, len), false);
+        if (!node) return ERRNO.ENOENT;
+        self.filestat(node, out);
+        return ERRNO.SUCCESS;
+      },
+      path_filestat_set_times: () => ERRNO.SUCCESS,
+      path_create_directory: (dirfd, ptr, len) => {
+        const base = self.dirOf(dirfd);
+        if (!base) return ERRNO.EBADF;
+        const path = self.pathAt(ptr, len);
+        const parent = self.lookup(base, path, true);
+        if (!parent) return ERRNO.ENOENT;
+        const name = path.split("/").filter((p) => p.length && p !== ".").pop();
+        if (parent.entries.has(name)) return ERRNO.EEXIST;
+        parent.entries.set(name, self.mkdir());
+        return ERRNO.SUCCESS;
+      },
+      path_unlink_file: (dirfd, ptr, len) => self.remove(dirfd, ptr, len, "file"),
+      path_remove_directory: (dirfd, ptr, len) => self.remove(dirfd, ptr, len, "dir"),
+      path_rename: (dirfd, ptr, len, dirfd2, ptr2, len2) => {
+        const from = self.dirOf(dirfd);
+        const to = self.dirOf(dirfd2);
+        if (!from || !to) return ERRNO.EBADF;
+        const a = self.pathAt(ptr, len);
+        const b = self.pathAt(ptr2, len2);
+        const pa = self.lookup(from, a, true);
+        const pb = self.lookup(to, b, true);
+        if (!pa || !pb) return ERRNO.ENOENT;
+        const na = a.split("/").filter((p) => p.length && p !== ".").pop();
+        const nb = b.split("/").filter((p) => p.length && p !== ".").pop();
+        const node = pa.entries.get(na);
+        if (!node) return ERRNO.ENOENT;
+        pa.entries.delete(na);
+        pb.entries.set(nb, node);
+        return ERRNO.SUCCESS;
+      },
+      path_readlink: () => ERRNO.EINVAL,
+      path_symlink: () => ERRNO.ENOTSUP,
+      path_link: () => ERRNO.ENOTSUP,
+      poll_oneoff: () => {
+        // The loop never waits under a page; reaching this is a fault in
+        // the runtime, not in the program, and it is said so.
+        throw new Error("tsllvm: the loop tried to wait under a browser");
+      },
+      proc_exit: (code) => {
+        throw new ExitStatus(code);
+      },
+      sched_yield: () => ERRNO.SUCCESS,
+    };
+  }
+
+  // ------------------------------------------------------------ the files
+
+  // A file system in memory, rooted at "/", which is also the working
+  // directory: a program writes an asset and reads it back, and a page
+  // that fetched one puts it here for raylib to load. Nothing survives the
+  // page.
+  mkfile() { return { kind: "file", ino: this.nextIno++, data: new Uint8Array(0), size: 0,
+    write(at, bytes) {
+      const end = at + bytes.length;
+      if (end > this.data.length) {
+        const grown = new Uint8Array(Math.max(end, this.data.length * 2, 64));
+        grown.set(this.data.subarray(0, this.size));
+        this.data = grown;
+      }
+      this.data.set(bytes, at);
+      if (end > this.size) this.size = end;
+    },
+    truncate(n) { if (n < this.size) this.data.fill(0, n, this.size); this.size = n; } }; }
+  mkdir() { return { kind: "dir", ino: this.nextIno++, entries: new Map() }; }
+  dirOf(fd) {
+    if (fd === 3) return this.root;
+    const f = this.fds.get(fd);
+    return f && f.node.kind === "dir" ? f.node : null;
+  }
+  pathAt(ptr, len) { return new TextDecoder().decode(this.bytes().subarray(ptr, ptr + len)); }
+  lookup(base, path, parent) {
+    const parts = path.split("/").filter((p) => p.length && p !== ".");
+    if (parent) parts.pop();
+    let node = path.startsWith("/") ? this.root : base;
+    for (const p of parts) {
+      if (node.kind !== "dir") return null;
+      node = p === ".." ? node : node.entries.get(p);
+      if (!node) return null;
+    }
+    return node;
+  }
+  remove(dirfd, ptr, len, kind) {
+    const base = this.dirOf(dirfd);
+    if (!base) return ERRNO.EBADF;
+    const path = this.pathAt(ptr, len);
+    const parent = this.lookup(base, path, true);
+    const name = path.split("/").filter((p) => p.length && p !== ".").pop();
+    const node = parent && parent.entries.get(name);
+    if (!node) return ERRNO.ENOENT;
+    if (node.kind !== kind) return kind === "dir" ? ERRNO.ENOTDIR : ERRNO.EISDIR;
+    if (kind === "dir" && node.entries.size) return ERRNO.ENOTEMPTY;
+    parent.entries.delete(name);
+    return ERRNO.SUCCESS;
+  }
+  filestat(node, out) {
+    const v = this.view();
+    v.setBigUint64(out, 0n, true);
+    v.setBigUint64(out + 8, BigInt(node.ino), true);
+    v.setUint8(out + 16, node.kind === "dir" ? 3 : 4);
+    v.setBigUint64(out + 24, 1n, true);
+    v.setBigUint64(out + 32, BigInt(node.kind === "file" ? node.size : 0), true);
+    const now = BigInt(Date.now()) * 1000000n;
+    v.setBigUint64(out + 40, now, true);
+    v.setBigUint64(out + 48, now, true);
+    v.setBigUint64(out + 56, now, true);
+  }
+  gather(iovs, count) {
+    const v = this.view();
+    let total = 0;
+    const parts = [];
+    for (let i = 0; i < count; i++) {
+      const ptr = v.getUint32(iovs + 8 * i, true);
+      const len = v.getUint32(iovs + 8 * i + 4, true);
+      parts.push(this.bytes().subarray(ptr, ptr + len));
+      total += len;
+    }
+    const all = new Uint8Array(total);
+    let at = 0;
+    for (const p of parts) {
+      all.set(p, at);
+      at += p.length;
+    }
+    return all;
+  }
+
+  // --------------------------------------------------------------- tsllvm
+
+  tsllvm() {
+    const self = this;
+    return {
+      request_frame: () => {
+        if (self.frameRequested) return;
+        self.frameRequested = true;
+        self.pending++;
+        requestAnimationFrame(() => {
+          self.frameRequested = false;
+          self.pending--;
+          self.guard(() => {
+            self.exports.tsllvm_frame();
+            self.schedule(self.exports.tsllvm_turn());
+          });
+        });
+      },
+      canvas_init: (width, height) => self.canvasInit(width, height) ? 1 : 0,
+      canvas_size: (wp, hp) => {
+        const v = self.view();
+        v.setInt32(wp, self.canvas ? self.canvas.width : 0, true);
+        v.setInt32(hp, self.canvas ? self.canvas.height : 0, true);
+      },
+      canvas_resize: (width, height) => self.canvasResize(width, height),
+      screen_size: (wp, hp) => {
+        const v = self.view();
+        v.setInt32(wp, screen.width, true);
+        v.setInt32(hp, screen.height, true);
+      },
+      device_pixel_ratio: () => window.devicePixelRatio || 1,
+      set_title: (ptr) => { document.title = self.cstr(ptr); },
+      fullscreen: (on) => {
+        if (!self.canvas) return;
+        if (on) self.canvas.requestFullscreen?.().catch(() => {});
+        else if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+      },
+      cursor_show: (shown) => {
+        if (self.canvas) self.canvas.style.cursor = shown ? self.cursorName : "none";
+      },
+      cursor_lock: (locked) => {
+        if (!self.canvas) return;
+        if (locked) self.canvas.requestPointerLock?.();
+        else if (document.pointerLockElement) document.exitPointerLock?.();
+      },
+      cursor_kind: (kind) => {
+        self.cursorName = CURSORS[kind] ?? "default";
+        if (self.canvas && self.canvas.style.cursor !== "none") self.canvas.style.cursor = self.cursorName;
+      },
+      open_url: (ptr) => { window.open(self.cstr(ptr), "_blank"); },
+      clipboard_set: (ptr) => { navigator.clipboard?.writeText(self.cstr(ptr)).catch(() => {}); },
+      clipboard_get: (buf, cap) => self.writeCstr(buf, cap, self.clipboard ?? ""),
+    };
+  }
+
+  // --------------------------------------------------------------- window
+
+  canvasInit(width, height) {
+    if (!this.canvas) {
+      this.canvas = document.getElementById("tsllvm") ?? document.createElement("canvas");
+      if (!this.canvas.isConnected) document.body.append(this.canvas);
+    }
+    this.canvas.width = width;
+    this.canvas.height = height;
+    this.canvas.style.width = `${width}px`;
+    this.canvas.style.height = `${height}px`;
+    this.canvas.tabIndex = 0;
+    this.cursorName = "default";
+    this.gl = this.canvas.getContext("webgl2", {
+      alpha: false,
+      antialias: false,
+      depth: true,
+      stencil: false,
+      premultipliedAlpha: false,
+      preserveDrawingBuffer: true,
+      powerPreference: "high-performance",
+    });
+    if (!this.gl) return false;
+    this.listen();
+    this.canvas.focus();
+    return true;
+  }
+
+  canvasResize(width, height) {
+    if (!this.canvas) return;
+    this.canvas.width = width;
+    this.canvas.height = height;
+    this.canvas.style.width = `${width}px`;
+    this.canvas.style.height = `${height}px`;
+  }
+
+  listen() {
+    const c = this.canvas;
+    const x = this.exports;
+    const at = (e) => {
+      const r = c.getBoundingClientRect();
+      const sx = c.width / r.width;
+      const sy = c.height / r.height;
+      return [(e.clientX - r.left) * sx, (e.clientY - r.top) * sy];
+    };
+    const on = (target, name, f, opts) => target.addEventListener(name, (e) => this.guard(() => f(e)), opts);
+    on(c, "keydown", (e) => {
+      const key = KEYS[e.code] ?? 0;
+      if (key) x.tsllvm_key(key, 1, e.repeat ? 1 : 0);
+      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) x.tsllvm_char(e.key.codePointAt(0));
+      if (PREVENT.has(e.code) || e.ctrlKey) e.preventDefault();
+    });
+    on(c, "keyup", (e) => {
+      const key = KEYS[e.code] ?? 0;
+      if (key) x.tsllvm_key(key, 0, 0);
+    });
+    on(c, "mousedown", (e) => {
+      c.focus();
+      const [px, py] = at(e);
+      x.tsllvm_mouse_move(px, py, e.movementX, e.movementY);
+      x.tsllvm_mouse_button(e.button, 1);
+      e.preventDefault();
+    });
+    on(window, "mouseup", (e) => { x.tsllvm_mouse_button(e.button, 0); });
+    on(c, "mousemove", (e) => {
+      const [px, py] = at(e);
+      x.tsllvm_mouse_move(px, py, e.movementX, e.movementY);
+    });
+    on(c, "wheel", (e) => {
+      x.tsllvm_wheel(e.deltaX / 100, -e.deltaY / 100);
+      e.preventDefault();
+    }, { passive: false });
+    on(c, "contextmenu", (e) => e.preventDefault());
+    const touches = (e, action) => {
+      const list = e.touches;
+      for (let i = 0; i < list.length && i < 8; i++) {
+        const [px, py] = at(list[i]);
+        x.tsllvm_touch_point(i, list[i].identifier, px, py, 1);
+      }
+      x.tsllvm_touch_count(list.length, action);
+      e.preventDefault();
+    };
+    on(c, "touchstart", (e) => touches(e, 1), { passive: false });
+    on(c, "touchmove", (e) => touches(e, 2), { passive: false });
+    on(c, "touchend", (e) => touches(e, 0), { passive: false });
+    on(c, "touchcancel", (e) => touches(e, 3), { passive: false });
+    on(window, "focus", () => x.tsllvm_focus(1));
+    on(window, "blur", () => x.tsllvm_focus(0));
+    on(document, "pointerlockchange", () => x.tsllvm_pointer_lock(document.pointerLockElement === c ? 1 : 0));
+    on(document, "fullscreenchange", () => {
+      const on = document.fullscreenElement === c;
+      x.tsllvm_fullscreen_change(on ? 1 : 0);
+      if (on) {
+        c.width = screen.width;
+        c.height = screen.height;
+        x.tsllvm_resize(c.width, c.height);
+      }
+    });
+    on(window, "paste", (e) => { this.clipboard = e.clipboardData?.getData("text") ?? ""; });
+  }
+
+  // ------------------------------------------------------------------- gl
+
+  // WebGL hands out objects and GL hands out integers, so every object
+  // lives in a table at the integer rlgl holds, and 0 is null both ways.
+  put(obj) {
+    if (obj === null) return 0;
+    const id = this.free.pop() ?? this.objects.length;
+    this.objects[id] = obj;
+    return id;
+  }
+  take(id) {
+    const obj = this.objects[id] ?? null;
+    if (id !== 0) {
+      this.objects[id] = null;
+      this.free.push(id);
+    }
+    return obj;
+  }
+  obj(id) { return id === 0 ? null : this.objects[id] ?? null; }
+
+  glImports() {
+    const self = this;
+    const g = () => self.gl;
+    const f32 = (ptr, n) => new Float32Array(self.memory.buffer, ptr, n);
+    const i32 = (ptr, n) => new Int32Array(self.memory.buffer, ptr, n);
+    const u32 = (ptr, n) => new Uint32Array(self.memory.buffer, ptr, n);
+    const gen = (n, ptr, make) => {
+      const out = u32(ptr, n);
+      for (let i = 0; i < n; i++) out[i] = self.put(make());
+    };
+    const del = (n, ptr, drop) => {
+      const ids = u32(ptr, n);
+      for (let i = 0; i < n; i++) {
+        const o = self.take(ids[i]);
+        if (o) drop(o);
+      }
+    };
+    // The view a pixel transfer goes through is decided by the GL type, and
+    // the offset is in elements of that view.
+    const pixels = (type, ptr) => {
+      switch (type) {
+        case 0x1406: return [new Float32Array(self.memory.buffer), ptr >> 2]; // FLOAT
+        case 0x140B: // HALF_FLOAT
+        case 0x8033: case 0x8034: case 0x8363: // UNSIGNED_SHORT_4_4_4_4, 5_5_5_1, 5_6_5
+        case 0x1403: return [new Uint16Array(self.memory.buffer), ptr >> 1]; // UNSIGNED_SHORT
+        case 0x1405: return [new Uint32Array(self.memory.buffer), ptr >> 2]; // UNSIGNED_INT
+        default: return [new Uint8Array(self.memory.buffer), ptr];
+      }
+    };
+    const log = (text, max, lengthPtr, ptr) => {
+      const n = max > 0 ? self.writeCstr(ptr, max, text) : 0;
+      if (lengthPtr) self.view().setInt32(lengthPtr, n, true);
+    };
+    return {
+      glActiveTexture: (t) => g().activeTexture(t),
+      glAttachShader: (p, s) => g().attachShader(self.obj(p), self.obj(s)),
+      glBindAttribLocation: (p, i, name) => g().bindAttribLocation(self.obj(p), i, self.cstr(name)),
+      glBindBuffer: (t, b) => g().bindBuffer(t, self.obj(b)),
+      glBindFramebuffer: (t, b) => g().bindFramebuffer(t, self.obj(b)),
+      glBindRenderbuffer: (t, b) => g().bindRenderbuffer(t, self.obj(b)),
+      glBindTexture: (t, b) => g().bindTexture(t, self.obj(b)),
+      glBindVertexArray: (a) => g().bindVertexArray(self.obj(a)),
+      glBlendEquation: (m) => g().blendEquation(m),
+      glBlendEquationSeparate: (a, b) => g().blendEquationSeparate(a, b),
+      glBlendFunc: (a, b) => g().blendFunc(a, b),
+      glBlendFuncSeparate: (a, b, c, d) => g().blendFuncSeparate(a, b, c, d),
+      glBlitFramebuffer: (a, b, c, d, e, f, h, i, mask, filter) => g().blitFramebuffer(a, b, c, d, e, f, h, i, mask, filter),
+      glBufferData: (t, size, data, usage) => {
+        if (data === 0) g().bufferData(t, size, usage);
+        else g().bufferData(t, self.bytes(), usage, data, size);
+      },
+      glBufferSubData: (t, offset, size, data) => g().bufferSubData(t, offset, self.bytes(), data, size),
+      glCheckFramebufferStatus: (t) => g().checkFramebufferStatus(t),
+      glClear: (m) => g().clear(m),
+      glClearColor: (r, gg, b, a) => g().clearColor(r, gg, b, a),
+      glClearDepthf: (d) => g().clearDepth(d),
+      glColorMask: (r, gg, b, a) => g().colorMask(!!r, !!gg, !!b, !!a),
+      glCompileShader: (s) => g().compileShader(self.obj(s)),
+      glCompressedTexImage2D: (t, level, fmt, w, h, border, size, data) =>
+        g().compressedTexImage2D(t, level, fmt, w, h, border, self.bytes(), data, size),
+      glCreateProgram: () => self.put(g().createProgram()),
+      glCreateShader: (t) => self.put(g().createShader(t)),
+      glCullFace: (m) => g().cullFace(m),
+      glDeleteBuffers: (n, p) => del(n, p, (o) => g().deleteBuffer(o)),
+      glDeleteFramebuffers: (n, p) => del(n, p, (o) => g().deleteFramebuffer(o)),
+      glDeleteProgram: (p) => {
+        const o = self.take(p);
+        self.uniformsOf.delete(o);
+        if (o) g().deleteProgram(o);
+      },
+      glDeleteRenderbuffers: (n, p) => del(n, p, (o) => g().deleteRenderbuffer(o)),
+      glDeleteShader: (s) => { const o = self.take(s); if (o) g().deleteShader(o); },
+      glDeleteTextures: (n, p) => del(n, p, (o) => g().deleteTexture(o)),
+      glDeleteVertexArrays: (n, p) => del(n, p, (o) => g().deleteVertexArray(o)),
+      glDepthFunc: (f) => g().depthFunc(f),
+      glDepthMask: (m) => g().depthMask(!!m),
+      glDetachShader: (p, s) => g().detachShader(self.obj(p), self.obj(s)),
+      glDisable: (c) => g().disable(c),
+      glDisableVertexAttribArray: (i) => g().disableVertexAttribArray(i),
+      glDrawArrays: (m, first, count) => g().drawArrays(m, first, count),
+      glDrawArraysInstanced: (m, first, count, n) => g().drawArraysInstanced(m, first, count, n),
+      glDrawBuffers: (n, p) => g().drawBuffers(Array.from(u32(p, n))),
+      glDrawElements: (m, count, type, offset) => g().drawElements(m, count, type, offset),
+      glDrawElementsInstanced: (m, count, type, offset, n) => g().drawElementsInstanced(m, count, type, offset, n),
+      glEnable: (c) => g().enable(c),
+      glEnableVertexAttribArray: (i) => g().enableVertexAttribArray(i),
+      glFramebufferRenderbuffer: (t, a, rt, rb) => g().framebufferRenderbuffer(t, a, rt, self.obj(rb)),
+      glFramebufferTexture2D: (t, a, tt, tex, level) => g().framebufferTexture2D(t, a, tt, self.obj(tex), level),
+      glFrontFace: (m) => g().frontFace(m),
+      glGenBuffers: (n, p) => gen(n, p, () => g().createBuffer()),
+      glGenerateMipmap: (t) => g().generateMipmap(t),
+      glGenFramebuffers: (n, p) => gen(n, p, () => g().createFramebuffer()),
+      glGenRenderbuffers: (n, p) => gen(n, p, () => g().createRenderbuffer()),
+      glGenTextures: (n, p) => gen(n, p, () => g().createTexture()),
+      glGenVertexArrays: (n, p) => gen(n, p, () => g().createVertexArray()),
+      glGetAttribLocation: (p, name) => g().getAttribLocation(self.obj(p), self.cstr(name)),
+      glGetError: () => g().getError(),
+      glGetFloatv: (pname, out) => {
+        const v = g().getParameter(pname);
+        if (typeof v === "number") f32(out, 1)[0] = v;
+        else if (v && v.length !== undefined) f32(out, v.length).set(v);
+      },
+      // An attachment's name is the object itself in WebGL, and rlgl wants
+      // the integer it holds that object under, which the table answers.
+      glGetFramebufferAttachmentParameteriv: (t, a, pname, out) => {
+        const v = g().getFramebufferAttachmentParameter(t, a, pname);
+        i32(out, 1)[0] = typeof v === "number" ? v : v ? Math.max(0, self.objects.indexOf(v)) : 0;
+      },
+      glGetIntegerv: (pname, out) => {
+        const v = g().getParameter(pname);
+        if (typeof v === "number") i32(out, 1)[0] = v;
+        else if (typeof v === "boolean") i32(out, 1)[0] = v ? 1 : 0;
+        else if (v && v.length !== undefined) i32(out, v.length).set(v);
+        else i32(out, 1)[0] = v ? self.objects.indexOf(v) : 0;
+      },
+      glGetProgramInfoLog: (p, max, lengthPtr, ptr) => log(g().getProgramInfoLog(self.obj(p)) ?? "", max, lengthPtr, ptr),
+      glGetProgramiv: (p, pname, out) => {
+        const o = self.obj(p);
+        let v;
+        if (pname === 0x8B84) v = (g().getProgramInfoLog(o) ?? "").length + 1; // INFO_LOG_LENGTH
+        else v = g().getProgramParameter(o, pname);
+        i32(out, 1)[0] = typeof v === "boolean" ? (v ? 1 : 0) : v;
+      },
+      glGetShaderInfoLog: (s, max, lengthPtr, ptr) => log(g().getShaderInfoLog(self.obj(s)) ?? "", max, lengthPtr, ptr),
+      glGetShaderiv: (s, pname, out) => {
+        const o = self.obj(s);
+        let v;
+        if (pname === 0x8B84) v = (g().getShaderInfoLog(o) ?? "").length + 1;
+        else v = g().getShaderParameter(o, pname);
+        i32(out, 1)[0] = typeof v === "boolean" ? (v ? 1 : 0) : v;
+      },
+      getString: (name, buf, cap) => {
+        const gl = g();
+        let text;
+        switch (name) {
+          case 0x1F00: text = gl.getParameter(gl.VENDOR); break;
+          case 0x1F01: text = gl.getParameter(gl.RENDERER); break;
+          case 0x1F02: text = "OpenGL ES 3.0 (" + gl.getParameter(gl.VERSION) + ")"; break;
+          case 0x8B8C: text = "OpenGL ES GLSL ES 3.00 (" + gl.getParameter(gl.SHADING_LANGUAGE_VERSION) + ")"; break;
+          default: text = (gl.getSupportedExtensions() ?? []).join(" ");
+        }
+        self.writeCstr(buf, cap, String(text));
+      },
+      glGetUniformLocation: (p, name) => {
+        const o = self.obj(p);
+        const key = self.cstr(name);
+        let table = self.uniformsOf.get(o);
+        if (!table) {
+          table = new Map();
+          self.uniformsOf.set(o, table);
+        }
+        if (table.has(key)) return table.get(key);
+        const loc = g().getUniformLocation(o, key);
+        const id = loc === null ? -1 : self.locations.push(loc) - 1;
+        table.set(key, id);
+        return id;
+      },
+      glLineWidth: (w) => g().lineWidth(w),
+      glLinkProgram: (p) => g().linkProgram(self.obj(p)),
+      glPixelStorei: (pname, v) => g().pixelStorei(pname, v),
+      glReadPixels: (x, y, w, h, fmt, type, ptr) => {
+        const [view, offset] = pixels(type, ptr);
+        g().readPixels(x, y, w, h, fmt, type, view, offset);
+      },
+      glRenderbufferStorage: (t, fmt, w, h) => g().renderbufferStorage(t, fmt, w, h),
+      glScissor: (x, y, w, h) => g().scissor(x, y, w, h),
+      glShaderSource: (s, count, strings, lengths) => {
+        const v = self.view();
+        let source = "";
+        for (let i = 0; i < count; i++) {
+          const ptr = v.getUint32(strings + 4 * i, true);
+          const len = lengths ? v.getInt32(lengths + 4 * i, true) : -1;
+          source += len < 0 ? self.cstr(ptr) : new TextDecoder().decode(self.bytes().subarray(ptr, ptr + len));
+        }
+        g().shaderSource(self.obj(s), source);
+      },
+      glTexImage2D: (t, level, internal, w, h, border, fmt, type, ptr) => {
+        if (ptr === 0) g().texImage2D(t, level, internal, w, h, border, fmt, type, null);
+        else {
+          const [view, offset] = pixels(type, ptr);
+          g().texImage2D(t, level, internal, w, h, border, fmt, type, view, offset);
+        }
+      },
+      glTexParameterf: (t, pname, v) => g().texParameterf(t, pname, v),
+      glTexParameteri: (t, pname, v) => g().texParameteri(t, pname, v),
+      glTexSubImage2D: (t, level, x, y, w, h, fmt, type, ptr) => {
+        const [view, offset] = pixels(type, ptr);
+        g().texSubImage2D(t, level, x, y, w, h, fmt, type, view, offset);
+      },
+      glUniform1fv: (l, n, p) => g().uniform1fv(self.locations[l], f32(p, n)),
+      glUniform1i: (l, v) => g().uniform1i(self.locations[l], v),
+      glUniform1iv: (l, n, p) => g().uniform1iv(self.locations[l], i32(p, n)),
+      glUniform2fv: (l, n, p) => g().uniform2fv(self.locations[l], f32(p, 2 * n)),
+      glUniform2iv: (l, n, p) => g().uniform2iv(self.locations[l], i32(p, 2 * n)),
+      glUniform3fv: (l, n, p) => g().uniform3fv(self.locations[l], f32(p, 3 * n)),
+      glUniform3iv: (l, n, p) => g().uniform3iv(self.locations[l], i32(p, 3 * n)),
+      glUniform4f: (l, a, b, c, d) => g().uniform4f(self.locations[l], a, b, c, d),
+      glUniform4fv: (l, n, p) => g().uniform4fv(self.locations[l], f32(p, 4 * n)),
+      glUniform4iv: (l, n, p) => g().uniform4iv(self.locations[l], i32(p, 4 * n)),
+      glUniformMatrix4fv: (l, n, transpose, p) => g().uniformMatrix4fv(self.locations[l], !!transpose, f32(p, 16 * n)),
+      glUseProgram: (p) => g().useProgram(self.obj(p)),
+      glVertexAttrib1fv: (i, p) => g().vertexAttrib1fv(i, f32(p, 1)),
+      glVertexAttrib2fv: (i, p) => g().vertexAttrib2fv(i, f32(p, 2)),
+      glVertexAttrib3fv: (i, p) => g().vertexAttrib3fv(i, f32(p, 3)),
+      glVertexAttrib4fv: (i, p) => g().vertexAttrib4fv(i, f32(p, 4)),
+      glVertexAttribDivisor: (i, d) => g().vertexAttribDivisor(i, d),
+      glVertexAttribPointer: (i, size, type, norm, stride, offset) => g().vertexAttribPointer(i, size, type, !!norm, stride, offset),
+      glViewport: (x, y, w, h) => g().viewport(x, y, w, h),
+    };
+  }
+}
+
+// -------------------------------------------------------------------------
+
+function proxied(table, missing) {
+  return new Proxy(table, { get: (t, k) => (k in t ? t[k] : missing(String(k))) });
+}
+
+function argsFromQuery() {
+  const out = [];
+  for (const [k, v] of new URLSearchParams(location.search)) if (k === "arg") out.push(v);
+  return out;
+}
+
+// raylib's `MouseCursor` enumeration, in CSS's words.
+const CURSORS = ["default", "default", "text", "crosshair", "pointer", "ew-resize", "ns-resize", "nwse-resize", "nesw-resize", "move", "not-allowed"];
+
+// `KeyboardEvent.code` to raylib's `KeyboardKey`, which is GLFW's numbering:
+// a letter is its capital, a digit is itself, and the rest are these.
+const KEYS = {
+  Space: 32, Quote: 39, Comma: 44, Minus: 45, Period: 46, Slash: 47,
+  Digit0: 48, Digit1: 49, Digit2: 50, Digit3: 51, Digit4: 52, Digit5: 53, Digit6: 54, Digit7: 55, Digit8: 56, Digit9: 57,
+  Semicolon: 59, Equal: 61,
+  BracketLeft: 91, Backslash: 92, BracketRight: 93, Backquote: 96,
+  Escape: 256, Enter: 257, Tab: 258, Backspace: 259, Insert: 260, Delete: 261,
+  ArrowRight: 262, ArrowLeft: 263, ArrowDown: 264, ArrowUp: 265,
+  PageUp: 266, PageDown: 267, Home: 268, End: 269,
+  CapsLock: 280, ScrollLock: 281, NumLock: 282, PrintScreen: 283, Pause: 284,
+  F1: 290, F2: 291, F3: 292, F4: 293, F5: 294, F6: 295, F7: 296, F8: 297, F9: 298, F10: 299, F11: 300, F12: 301,
+  ShiftLeft: 340, ControlLeft: 341, AltLeft: 342, MetaLeft: 343,
+  ShiftRight: 344, ControlRight: 345, AltRight: 346, MetaRight: 347, ContextMenu: 348,
+  Numpad0: 320, Numpad1: 321, Numpad2: 322, Numpad3: 323, Numpad4: 324, Numpad5: 325, Numpad6: 326, Numpad7: 327, Numpad8: 328, Numpad9: 329,
+  NumpadDecimal: 330, NumpadDivide: 331, NumpadMultiply: 332, NumpadSubtract: 333, NumpadAdd: 334, NumpadEnter: 335, NumpadEqual: 336,
+};
+for (let i = 0; i < 26; i++) KEYS["Key" + String.fromCharCode(65 + i)] = 65 + i;
+
+// The keys a page would otherwise act on itself: scrolling, a tab away,
+// the browser's own F-key bindings.
+const PREVENT = new Set(["Backspace", "Tab", "Insert", "Delete", "Home", "End", "PageUp", "PageDown",
+  "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space",
+  "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"]);

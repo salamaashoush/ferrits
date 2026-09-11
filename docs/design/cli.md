@@ -473,15 +473,18 @@ fails on `#include <memory>` under it, `zig c++` is the one that has them, and
 a unit's suffix picks the driver. Under a target the C++ library is libc++,
 which zig carries for every platform, rather than the machine's libstdc++.
 
-And `wasm32-wasip1`, `wasm32-wasip2`, `wasm32-wasip3` and
-`wasm32-wasip1-threads`, which select neither: wasi-sdk's clang, for the
-two reasons about exceptions [wasm.md](wasm.md) gives under *The target*.
-The first writes a `.wasm` that runs under wasmtime, node's `node:wasi`, a
-browser shim, or this compiler's own reader; the next two write a component
-with the network in it, which wasmtime runs; the last writes a module with
-a shared memory and threads, which wasmtime 37 to 46 run. `tsllvm run`
-under any of the four runs it with wasmtime. Everything below this
-paragraph is about the Linux triples.
+And `wasm32-wasip1`, `wasm32-wasip2`, `wasm32-wasip3`,
+`wasm32-wasip1-threads` and `wasm32-browser`, which select neither:
+wasi-sdk's clang, for the two reasons about exceptions [wasm.md](wasm.md)
+gives under *The target*. The first writes a `.wasm` that runs under
+wasmtime, node's `node:wasi`, a browser shim, or this compiler's own
+reader; the next two write a component with the network in it, which
+wasmtime runs. The fourth writes a module with a shared memory and threads,
+which wasmtime 37 to 46 run. The last writes the module a page hosts, with
+`tsllvm.js` and a page beside it, and is the one that carries `tsllvm:gfx`.
+`tsllvm run` under the first four runs it with wasmtime, and under the
+last serves it to Chrome. Everything below this paragraph is about the
+Linux triples.
 
 What is built is `<arch>-linux-gnu` and `<arch>-linux-musl`. A musl binary is
 static and runs wherever the architecture does. Pin the glibc in a GNU triple

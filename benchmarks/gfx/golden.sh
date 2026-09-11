@@ -114,6 +114,15 @@ out=$("$BIN" run "$@" benchmarks/gfx/golden.ts 2>&1) || {
 echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
 echo "$out" | grep -q '^golden: ok$'
 
+# And the audio, which is a device rather than a screen and is its own file
+# so that the pixels can be asked of a browser, where there is no audio yet.
+out=$("$BIN" run "$@" benchmarks/gfx/golden_audio.ts 2>&1) || {
+  echo "$out"
+  exit 1
+}
+echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
+echo "$out" | grep -q '^golden audio: ok$'
+
 # And the frame loop, which is a claim about time rather than about pixels: a
 # window drawing at the display's rate while a socket, a timer and a fetch all
 # go on beside it. It fails where the loop starves any of them.
@@ -123,6 +132,15 @@ out=$("$BIN" run "$@" examples/gfx/coexist.ts 2>&1) || {
 }
 echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
 echo "$out" | grep -q '^coexist: ok$'
+
+# And the same loop without the server and the fetch, which is what a page
+# runs; here it is the desktop answering the same counts.
+out=$("$BIN" run "$@" benchmarks/gfx/pace.ts 2>&1) || {
+  echo "$out"
+  exit 1
+}
+echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
+echo "$out" | grep -q '^pace: ok$'
 
 # And the controls respond. `golden.ts` checks the marshalling and `coexist.ts`
 # the timing; neither says whether a click does anything. raylib's automation

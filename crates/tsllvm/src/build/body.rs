@@ -227,12 +227,77 @@ impl<'a> Builder<'a> {
 
     fn build_top_level(&mut self, name: String, files: &[FileId]) -> R<Body> {
         let worker = name != "main";
+        // A page cannot wait, and a module's top-level `await` is otherwise a
+        // wait: with no coroutine around it, `coro::split` lowers it to
+        // `ts_await`, which pumps the loop until the promise settles, and a
+        // promise a frame settles never can from inside that pump. So under a
+        // browser the top level is a coroutine of its own with no arguments,
+        // `main.body`, and `main` is the spawn of it: the body runs to its
+        // first `await` inside the spawn, exactly as an async function does,
+        // and the rest of it runs from the turns the page drives, which is
+        // node's own shape for a module's top level. A worker keeps its own
+        // loop and its own thread and needs none of this.
+        if !worker && self.a.target.browser {
+            let frame = self.frames.len() as u32;
+            self.frames.push(Vec::new());
+            self.frame_of.insert("main".into(), frame);
+            self.body = Body::new("main.body".into(), (Ty::Void, Repr::Int));
+            self.body.is_async = true;
+            self.body.coroutine = Some(Coroutine { frame, param_lls: Vec::new(), state_slot: None });
+            let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+            self.body.params.push(fr);
+            let entry = self.fresh();
+            self.reachable.clear();
+            self.start_entry(entry);
+            self.top_level_statements(files)?;
+            self.terminate(Term::Return(None));
+            let coroutine = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.extra.push(coroutine);
+
+            self.body = Body::new(name, (Ty::Void, Repr::Int));
+            self.body.is_entry = true;
+            let entry = self.fresh();
+            self.reachable.clear();
+            self.start_entry(entry);
+            let fr = self.into_temp(
+                RValue::Call {
+                    func: Callee::Runtime("ts_alloc"),
+                    args: vec![Operand::Const(Const::FrameSize(frame))],
+                },
+                Ty::Undef,
+                Repr::F64,
+            );
+            self.used_rt.insert("ts_alloc");
+            self.used_rt.insert("ts_spawn");
+            let call = self.rt_call(
+                "ts_spawn",
+                vec![
+                    Operand::Const(Const::FnRef("main.body".into())),
+                    fr,
+                    Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
+                    Operand::Const(Const::ValueOps(Ty::Void)),
+                ],
+                Ty::Promise(Box::new(Ty::Void)),
+                Repr::F64,
+            );
+            let _promise = self.into_temp(call, Ty::Promise(Box::new(Ty::Void)), Repr::F64);
+            self.terminate(Term::Return(None));
+            return Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))));
+        }
         self.body = Body::new(name, (Ty::Void, Repr::Int));
         self.body.is_entry = !worker;
         self.body.is_worker = worker;
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        self.top_level_statements(files)?;
+        self.terminate(Term::Return(None));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// Every module body in `files`, in dependency order, into the body
+    /// being built.
+    fn top_level_statements(&mut self, files: &[FileId]) -> R<()> {
         for f in files.iter().copied() {
             self.file = f;
             self.instantiate_wasm_at(f)?;
@@ -289,8 +354,7 @@ impl<'a> Builder<'a> {
                 self.stmt(stmt)?;
             }
         }
-        self.terminate(Term::Return(None));
-        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+        Ok(())
     }
 
     /// The wasm modules whose instantiation belongs at the head of this

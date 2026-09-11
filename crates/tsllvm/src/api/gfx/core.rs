@@ -31,6 +31,15 @@ members! {
         fn pumpLoop(Num) -> Void =
             Lower::Rt("ts_loop_pump", &[At(0)]);
 
+        // The rest of the frame, as a promise. On a desktop it is `pumpLoop` for
+        // what is left of the frame and a promise already settled; in a browser
+        // nothing may wait, so it is the promise the next animation frame
+        // settles, and the frame after it is drawn at the display's own time.
+        // `lib/@tsllvm/gfx/loop.ts` awaits it once a frame, and that one `await`
+        // is what lets one loop serve both hosts.
+        fn frameGap(Num) -> (Promise<Void>) =
+            Lower::Rt("ts_loop_frame_gap", &[At(0)]);
+
         // Whether a window is open, which `windowShouldClose` cannot answer
         // before one is: raylib returns true there and a frame loop written
         // against it would exit before it started.

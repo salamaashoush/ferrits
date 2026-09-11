@@ -57,6 +57,7 @@ export {
   fileRename,
   fileTextFindIndex,
   fileTextReplace,
+  frameGap,
   getApplicationDirectory,
   getAutomationEventListCapacity,
   getAutomationEventListCount,

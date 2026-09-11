@@ -306,7 +306,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     }).unwrap_or(false);
     let ldflags_user: Vec<String> = build.ldflags.iter().chain(&opts.ldflags).cloned().collect();
 
-    refusals(ir, tc.target.as_deref());
+    refusals(ir, tc.wasm.as_ref().map(|w| w.name()).or(tc.target.as_deref()));
 
     let dir = scratch_dir();
 
@@ -566,6 +566,11 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
 /// the program's.
 pub fn run(exe: &Path, args: &[String], tc: &Toolchain) -> ! {
     let path = if exe.is_absolute() { exe.to_path_buf() } else { PathBuf::from(".").join(exe) };
+    if let Some(w) = &tc.wasm
+        && w.browser
+    {
+        crate::browser::run(&path, args);
+    }
     let mut cmd = match &tc.wasm {
         Some(w) => {
             let Some(wasmtime) = crate::toolchain::wasmtime_for(w) else {
@@ -682,6 +687,16 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
     if w.threads {
         cc.arg("-Wl,--import-memory,--export-memory,--max-memory=4294967296");
     }
+    // A page hosts a reactor rather than a command: wasi-libc's `_start`
+    // would call `main` and then `exit`, and the loop has to outlive `main`
+    // by however long the page keeps it. So there is no `_start`; the page
+    // calls `_initialize` and then `__main_void`, which is the same fetch of
+    // the arguments and call of `__main_argc_argv` that `_start` makes, and
+    // drives the loop through `tsllvm_turn` from there.
+    if w.browser {
+        cc.arg("-mexec-model=reactor");
+        cc.arg("-Wl,--export=__main_void");
+    }
     let status = cc
         .args(link.objects)
         .args(link.runtime)
@@ -700,6 +715,38 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
     }
     if link.release && !w.component() {
         wasm_opt(w, exe);
+    }
+    if w.browser {
+        write_browser_host(exe);
+    }
+}
+
+/// The page half of a browser build, written beside the module.
+///
+/// `tsllvm.js` is the host: the WASI a page can supply, the loop driven
+/// from the page's timers and animation frames, the canvas as the window,
+/// and WebGL 2 behind raylib's GL imports. It is this project's and is
+/// written over on every build. `<name>.html` is a page that loads it and
+/// is written once: it is the program's, and a program that has made its
+/// own keeps it.
+fn write_browser_host(exe: &Path) {
+    let host = crate::runtime_dir().join("browser");
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    let js = dir.join("tsllvm.js");
+    if let Err(e) = std::fs::copy(host.join("tsllvm.js"), &js) {
+        fail(&format!("writing {}: {e}", js.display()));
+    }
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
+    let html = dir.join(format!("{stem}.html"));
+    if html.exists() {
+        return;
+    }
+    let page = match std::fs::read_to_string(host.join("index.html")) {
+        Ok(t) => t.replace("{{module}}", &format!("{stem}.wasm")).replace("{{title}}", stem),
+        Err(e) => fail(&format!("reading the page template: {e}")),
+    };
+    if let Err(e) = std::fs::write(&html, page) {
+        fail(&format!("writing {}: {e}", html.display()));
     }
 }
 
@@ -772,15 +819,19 @@ fn wasm_ld_then_opt(scratch: &Path, tc: &Toolchain) -> Option<PathBuf> {
 /// would link.
 pub fn refusals(ir: &str, target: Option<&str>) {
     let Some(t) = target else { return };
-    if ir.contains("@ts_gfx_") {
+    // The spelling a person wrote: `wasm32-browser` is compiled as the
+    // preview 1 triple, and the difference is the whole of this question.
+    let wasm = crate::target::Wasm::of(t);
+    let browser = wasm.is_some_and(|w| w.browser);
+    if ir.contains("@ts_gfx_") && !browser {
         fail(&format!(
             "--target {t}: `tsllvm:gfx` needs that platform's X11 or Cocoa headers, which no compiler bundles"
         ));
     }
-    if let Some(w) = crate::target::Wasm::of(t)
+    if let Some(w) = wasm
         && let Some(why) = wasm_refusal(ir, &w)
     {
-        fail(&format!("--target {}: {why}", w.triple()));
+        fail(&format!("--target {}: {why}", w.name()));
     }
 }
 
@@ -807,6 +858,11 @@ fn wasm_refusal(ir: &str, w: &crate::target::Wasm) -> Option<String> {
             if line[at + name.len()..].starts_with('(') && !line.starts_with("static") {
                 absent.push((name, why));
             }
+        }
+    }
+    if w.browser {
+        for (name, why) in crate::runtime::units::BROWSER_ABSENT_HELPERS {
+            absent.push(((*name).to_string(), why));
         }
     }
     for line in ir.lines() {

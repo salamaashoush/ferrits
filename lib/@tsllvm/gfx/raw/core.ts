@@ -866,6 +866,8 @@ export function isWindowOpen(): boolean { return raw.isWindowOpen(); }
 
 export function pumpLoop(a0: number): void { raw.pumpLoop(a0); }
 
+export function frameGap(a0: number): Promise<void> { return raw.frameGap(a0); }
+
 export function getAutomationEventListCapacity(v: AutomationEventList): number { return raw.getAutomationEventListCapacity(v.handle); }
 
 export function setAutomationEventListCapacity(o: AutomationEventList, v: number): void { raw.setAutomationEventListCapacity(o.handle, v); }

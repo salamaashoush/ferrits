@@ -6,6 +6,7 @@
 //! representation and its passes, the emitter, and the runtime it links.
 
 pub mod abi;
+pub mod browser;
 pub mod api;
 pub mod build;
 pub mod cache;

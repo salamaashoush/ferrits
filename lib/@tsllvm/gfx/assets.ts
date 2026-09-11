@@ -18,6 +18,7 @@ import * as gl from "./raw/gl";
 import * as mdl from "./raw/models";
 import * as T from "./raw/types";
 import { Color, Matrix, Rectangle, Vector2, WHITE } from "./math";
+import { rlGlVersion } from "./raw/consts";
 
 export interface DrawTextureOptions {
   /// Multiplied into every pixel. `WHITE` leaves it alone, and a colour with
@@ -404,18 +405,20 @@ export class Shader {
   constructor(raw: T.Shader) { this.raw = raw; }
 
   static load(vertexPath: string, fragmentPath: string): Shader {
-    return mine(core.loadShader(vertexPath, fragmentPath));
+    return Shader.fromSource(vertexPath === "" ? "" : core.loadFileText(vertexPath),
+                             fragmentPath === "" ? "" : core.loadFileText(fragmentPath));
   }
   /// A fragment shader with raylib's own vertex shader under it, which is what
   /// a post-processing pass and a recolour want.
   static fragment(path: string): Shader {
-    return mine(core.loadShader("", path));
+    return Shader.load("", path);
   }
   /// From source rather than from files. An empty half is raylib's own, so
   /// `Shader.fromSource("", frag)` is a fragment-only effect.
   static fromSource(vertex: string, fragment: string): Shader {
-    return mine(core.loadShaderFromMemory(vertex === "" ? DEFAULT_VERTEX : vertex,
-                                          fragment === "" ? DEFAULT_FRAGMENT : fragment));
+    const v = glsl(vertex === "" ? DEFAULT_VERTEX : vertex);
+    const f = glsl(fragment === "" ? DEFAULT_FRAGMENT : fragment);
+    return mine(core.loadShaderFromMemory(v, f));
   }
 
   /// The one an animated model needs.
@@ -438,7 +441,9 @@ export class Shader {
   /// The material takes it over, so it must not also be unloaded. 128 bones
   /// is the limit, which is raylib's own.
   static skinning(fragment = DEFAULT_FRAGMENT): Shader {
-    return mine(core.loadShaderFromMemory(SKINNING_VERTEX, fragment));
+    const v = glsl(SKINNING_VERTEX);
+    const f = glsl(fragment);
+    return mine(core.loadShaderFromMemory(v, f));
   }
 
   /// The program's id on the GPU, which is what rlgl's own calls take.
@@ -578,6 +583,22 @@ function mine(s: T.Shader): Shader {
                     + "its own default; the reason is in the trace log");
   }
   return new Shader(s);
+}
+
+
+/// GLSL 330 core and GLSL ES 3.00 are one language under two headers, and
+/// a page gets the second: WebGL 2 refuses `#version 330` outright, and ES
+/// wants a default precision the desktop profile does not. Every shader the
+/// shaped layer hands raylib goes through here, its own defaults included,
+/// so a program writes the desktop header once and runs on both. One that
+/// writes an ES header itself is left alone, and so is everything on a
+/// desktop; the header must also be the first line, which ES holds to and
+/// a desktop driver forgives.
+function glsl(source: string): string {
+  const trimmed = source.replace(/^\s+/, "");
+  if (gl.rlGetVersion() < rlGlVersion.RL_OPENGL_ES_20) return trimmed;
+  return trimmed.replace(/^#version 330[^\n]*\n/,
+                         "#version 300 es\nprecision highp float;\nprecision highp int;\n");
 }
 
 /// raylib's own vertex shader, spelled out so that a program replacing half of

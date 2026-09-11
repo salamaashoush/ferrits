@@ -1,0 +1,170 @@
+//! Every program as a `wasm32-browser` build, run in headless Chrome and
+//! held to node.
+//!
+//! The run is `tsllvm run --target wasm32-browser`, which serves the page
+//! from beside the module, opens it in Chrome with ANGLE over SwiftShader
+//! and brings the standard streams and the exit status back, so what is
+//! compared is what a terminal would see. A program the target refuses by
+//! name passes with the refusal as its note, since the refusal is the
+//! contract; a page has no standard input, so a fixture that reads one is
+//! skipped; and `engine-lacks: browser <what>` marks a fixture whose
+//! observable belongs to a machine a page has not got, a real file system
+//! most of all. The graphics programs that end on their own are held to
+//! their own verdicts, `golden: ok` among them, which is the pixel gate
+//! answering the same pixels in a browser that it answers natively.
+
+use std::process::Command;
+use std::time::Duration;
+
+use tsllvm::target::Wasm;
+
+use super::wasm::programs;
+use crate::ctx::Ctx;
+use crate::oracle;
+use crate::proc::{Capture, Stdin};
+use crate::program::Program;
+use crate::sched::{Check, Outcome};
+
+const GROUP: &str = "browser";
+
+/// The graphics programs that draw and then exit, each held to its own
+/// verdict rather than to node, which cannot run `tsllvm:gfx`.
+const GFX: &[(&str, &str)] = &[
+    ("benchmarks/gfx/golden.ts", "golden: ok"),
+    ("benchmarks/gfx/interact.ts", "interact: ok"),
+    ("benchmarks/gfx/pace.ts", "pace: ok"),
+    ("benchmarks/gfx/overhead_shaped.ts", "frames"),
+];
+
+pub fn checks(ctx: &Ctx) -> Vec<Check> {
+    let mut out = Vec::new();
+    for p in programs(ctx) {
+        let name = p.name.clone();
+        out.push(Check::new(GROUP, name, move |ctx| against_node(ctx, &p)));
+    }
+    for (path, verdict) in GFX {
+        let p = Program::load(&ctx.root, &ctx.root.join(path));
+        let name = format!("{} draws in a page", p.name);
+        out.push(Check::new(GROUP, name, move |ctx| on_its_own(ctx, &p, verdict)));
+    }
+    out
+}
+
+fn tools(ctx: &Ctx) -> Result<(), Outcome> {
+    if ctx.wasi_sdk.is_none() {
+        return Err(Outcome::Skip("no wasi-sdk: set WASI_SDK_PATH or unpack one under ~/.local/share".into()));
+    }
+    if tsllvm::browser::chrome().is_none() {
+        return Err(Outcome::Skip("no Chrome or Chromium on the path, and TSLLVM_CHROME names none".into()));
+    }
+    Ok(())
+}
+
+/// The program's output under the target, or the outcome that stands in
+/// for a run: a refusal by name is the target working as designed.
+fn run_in_page(ctx: &Ctx, p: &Program, args: &[String]) -> Result<crate::proc::Output, Outcome> {
+    let mut cmd = Command::new(&ctx.tsllvm);
+    cmd.arg("run").arg("--target").arg(Wasm::of("wasm32-browser").map_or("wasm32-browser", |w| w.name()));
+    cmd.args(ctx.opt_flags());
+    cmd.arg(&p.path);
+    if !args.is_empty() {
+        cmd.arg("--").args(args);
+    }
+    cmd.env("TSLLVM_HEADLESS", "1");
+    let timeout = ctx.timeout + Duration::from_secs(30);
+    let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Split, timeout);
+    if out.timed_out {
+        return Err(Outcome::Fail(format!("timed out after {}s", timeout.as_secs())));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let refused = "--target wasm32-browser:";
+    if out.status != Some(0)
+        && let Some(line) = err.lines().find(|l| l.contains(refused))
+    {
+        return Err(Outcome::Pass(format!("refused: {}", line.split_once(refused).map_or(line, |(_, r)| r.trim()))));
+    }
+    if err.contains("tsllvm: ") && out.stdout.is_empty() && out.status != Some(0) {
+        return Err(Outcome::Fail(format!("compile: {}", crate::build::head(&err, 3))));
+    }
+    Ok(out)
+}
+
+fn against_node(ctx: &Ctx, p: &Program) -> Outcome {
+    if let Err(o) = tools(ctx) {
+        return o;
+    }
+    if let Some((line, name)) = &p.header.unknown {
+        return Outcome::Fail(format!("line {line}: `{name}:` is not a directive this gate knows"));
+    }
+    if let Some(why) = &p.header.not_in_conformance {
+        return Outcome::Skip(why.clone());
+    }
+    if p.header.engines_only.is_some() {
+        return Outcome::Skip("the engines run this one and this compiler declines it".into());
+    }
+    if p.header.stdin.is_some() {
+        return Outcome::Skip("a page has no standard input".into());
+    }
+    if let Some((_, what)) = p.header.engine_lacks.iter().find(|(e, _)| e == "browser") {
+        return Outcome::Pass(format!("not compared: a page has no {what}"));
+    }
+    if let Some((_, what)) = p.header.engine_lacks.iter().find(|(e, _)| e == "wasi") {
+        return Outcome::Pass(format!("not compared: WASI has no {what}"));
+    }
+    if !ctx.node.enums && p.header.has_enum {
+        return Outcome::Pass(format!("not compared: node {} strips types and cannot run an enum", ctx.node.tool.version));
+    }
+    if let Some((_, what)) = p.header.engine_lacks.iter().find(|(e, _)| e == "node") {
+        return Outcome::Pass(format!("not compared: node has no {what}"));
+    }
+    let mine = match run_in_page(ctx, p, &[]) {
+        Ok(o) => o,
+        Err(o) => return o,
+    };
+    let ef = p.engine_file().to_path_buf();
+    let theirs = oracle::node(ctx, p, &ef, None, &[]);
+    if theirs.timed_out {
+        return Outcome::Fail(format!("node timed out after {}s on {}", ctx.timeout.as_secs(), ctx.rel(&ef)));
+    }
+    if mine.stdout != theirs.stdout {
+        return Outcome::Fail(format!(
+            "output differs from node on {}\n{}",
+            ctx.rel(&ef),
+            crate::build::show_diff(&mine.stdout, &theirs.stdout, "node", 8)
+        ));
+    }
+    if mine.shell_status() != theirs.shell_status() {
+        return Outcome::Fail(format!(
+            "exit {} where node exits {}\n{}",
+            mine.shell_status(),
+            theirs.shell_status(),
+            crate::build::head(&String::from_utf8_lossy(&mine.stderr), 6)
+        ));
+    }
+    Outcome::Pass(String::new())
+}
+
+fn on_its_own(ctx: &Ctx, p: &Program, verdict: &str) -> Outcome {
+    if let Err(o) = tools(ctx) {
+        return o;
+    }
+    let args: Vec<String> = if p.name.ends_with("overhead_shaped.ts") { vec!["empty".into()] } else { Vec::new() };
+    let out = match run_in_page(ctx, p, &args) {
+        Ok(o) => o,
+        Err(o) => return o,
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    if out.status != Some(0) {
+        let fails: Vec<&str> = text.lines().filter(|l| l.starts_with("FAIL")).take(6).collect();
+        let shown = if fails.is_empty() {
+            crate::build::head(&String::from_utf8_lossy(&out.stderr), 6)
+        } else {
+            fails.join("\n")
+        };
+        return Outcome::Fail(format!("exit {}\n{shown}", out.shell_status()));
+    }
+    if !text.lines().any(|l| l.contains(verdict)) {
+        return Outcome::Fail(format!("`{verdict}` is not in the output\n{}", crate::build::head(&text, 6)));
+    }
+    Outcome::Pass(text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string())
+}

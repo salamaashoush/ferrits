@@ -45,37 +45,37 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     let mut out = Vec::new();
     for p in programs(ctx) {
         let name = p.name.clone();
-        out.push(Check::new(GROUP, name.clone(), move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P1, threads: false })));
+        out.push(Check::new(GROUP, name.clone(), move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P1, threads: false, browser: false })));
     }
     for p in programs(ctx) {
         let name = format!("{} hosted", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P1, threads: false })));
+        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P1, threads: false, browser: false })));
     }
     for p in programs(ctx) {
         let name = format!("{} hosted p2", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P2, threads: false })));
+        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P2, threads: false, browser: false })));
     }
     for p in programs(ctx) {
         let name = format!("{} p2", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P2, threads: false })));
+        out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P2, threads: false, browser: false })));
     }
     for p in programs(ctx) {
         let name = format!("{} p3", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P3, threads: false })));
+        out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P3, threads: false, browser: false })));
     }
     for p in programs(ctx) {
         let name = format!("{} hosted p3", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P3, threads: false })));
+        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P3, threads: false, browser: false })));
     }
     for path in super::sanitize::threaded_programs(ctx) {
         let p = Program::load(&ctx.root, &path);
         let name = format!("{} threads", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P1, threads: true })));
+        out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P1, threads: true, browser: false })));
     }
     for path in super::sanitize::threaded_programs(ctx) {
         let p = Program::load(&ctx.root, &path);
         let name = format!("{} hosted threads", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P1, threads: true })));
+        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P1, threads: true, browser: false })));
     }
     out
 }

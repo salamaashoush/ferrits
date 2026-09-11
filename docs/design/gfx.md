@@ -239,8 +239,14 @@ a regeneration rather than an archaeology. Every
 `SUPPORT_FILEFORMAT_*` is on, deliberately: those formats are code already
 vendored, and a game whose textures happen to be JPEG should not meet a
 refusal that exists only because raylib's default build is sized for a demo.
-`tsllvm:gfx` is refused under `--target`, its units reaching the window
-system's own headers ([cli.md](cli.md)).
+`tsllvm:gfx` is refused under every `--target` but one, its units reaching
+the window system's own headers ([cli.md](cli.md)). The one is
+`wasm32-browser`, where the page is the window system and WebGL 2 the
+driver. [wasm.md](wasm.md) under *The browser* is how the same binding runs
+there: rlgl's 94 GL calls as imports, raylib's platform over the canvas,
+the frame from `requestAnimationFrame`, and the shaped layer rewriting a
+GLSL 330 header to ES 3.00 so a program writes its shaders once. `pace.ts` in a page is 199,124 bytes of module and 40,575 of host
+against 913,288 native.
 
 Not bound, and to stay that way: raymath, which the TypeScript port beats; and
 rpng, rini and rres, whose jobs `node:fs`, `node:zlib` and `JSON` already do.
@@ -293,11 +299,16 @@ chaining `Vector2` and `Color` adds nothing to a baseline. The shaped frame,
 whose every vector and rectangle handed to a draw call is in the frame and
 not on the heap, which is what the instruction counts above came down to.
 103 maths identities. 193 pixel checks in `golden.ts` over 2D, 3D, collision, shaders,
-rlgl and audio. The frame loop in `coexist.ts`. And 33 interaction checks in
+rlgl and audio. The audio checks in `golden_audio.ts`, apart from the pixels
+so that the pixels can be asked of a page, where there is no audio yet. The
+frame loop in `coexist.ts`, and the same loop without the server in
+`pace.ts`, which is what a page runs. And 33 interaction checks in
 `interact.ts`, where raygui is clicked by automation events. Then every example
 type-checks.
-The first two need no display; the rest skip rather than fail on a machine
-with none, and the audio block skips where no device opens. Every pixel check
+The first three need no display; the rest skip rather than fail on a machine
+with none, and the device half of the audio skips where no device opens.
+`just browser` runs `golden.ts`, `interact.ts`, `pace.ts` and the frame
+benchmark again in headless Chrome, held to the same verdicts. Every pixel check
 is on flat colour with no filtering, because a value the GPU decides differs
 between two machines. `examples/gfx/bestiary.ts` draws every part of the
 binding in one frame, and none of the examples' assets is a file in the
@@ -306,7 +317,8 @@ and the rigged model an IQM `rig.ts` writes from flat arrays.
 
 ## What is left
 
-A lens profile for `VrStereo`, whose stereo mode is shaped and checked but
+In a page: audio, `fetch`, and every example that plays a sound, which
+[wasm.md](wasm.md) lists under its own *What is left*. A lens profile for `VrStereo`, whose stereo mode is shaped and checked but
 whose barrel distortion belongs to a device rather than a binding. A shape over
 the compute shader entry points, which are bound in `raw/gl` and unshaped. A
 native Wayland backend, which needs `wayland-scanner` and the protocol XML at
