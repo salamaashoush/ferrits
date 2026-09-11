@@ -81,7 +81,7 @@ impl Instance {
         let m = &self.module;
         if f < m.imported_funcs {
             return match self.bind_of(ExternKind::Func, f) {
-                Some(Bind::Wasi1(call)) => call.symbol.to_string(),
+                Some(Bind::Host(h)) => h.symbol.to_string(),
                 Some(Bind::Func(sym)) => sym.clone(),
                 Some(Bind::Module { .. }) => {
                     format!("ts.wasm.{}.imp{}", self.id, super::component::import_position(m, ExternKind::Func, f))
@@ -1937,8 +1937,8 @@ impl Gen<'_> {
         if f >= self.m.imported_funcs {
             return args;
         }
-        let Some(Bind::Wasi1(call)) = self.inst.bind_of(ExternKind::Func, f) else { return args };
-        let symbol = call.symbol;
+        let Some(Bind::Host(h)) = self.inst.bind_of(ExternKind::Func, f) else { return args };
+        let symbol = h.symbol;
         let mem = self.mem_ptr_or_null(0);
         let mut a = vec![format!("ptr {mem}")];
         a.extend(args);

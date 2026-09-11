@@ -16,9 +16,9 @@ and nothing of the module survives to run time. That is the same decision
 `crates/tsllvm/src/regex/` made for a pattern written in the source, and it is
 its own mechanism under `crates/tsllvm/src/wasm/` rather than a path through
 the API table. `mod.rs` is the shapes, `parse.rs` the binary format, `emit.rs`
-the translation, `simd.rs` the vector proposal, `wasi.rs` what preview 1
-declares, and `text.rs` a printer for a module, which is how a fixture checked
-in as bytes is read.
+the translation, `simd.rs` the vector proposal, `host.rs` every call the
+three versions of WASI have and which helper each is, and `text.rs` a
+printer for a module, which is how a fixture checked in as bytes is read.
 
 ## Written as IR, not through the MIR
 
@@ -195,18 +195,21 @@ answers an error, which is what wasmtime does.
 A lowered import is a thunk with the flat signature the canonical ABI gives
 the function, computed from the component's own type section, calling one
 runtime helper with the memory and the realloc the lowering names in front
-of the flat arguments. `wasi2.rs` is the table of those helpers, 137 rows,
-the same shape as `wasi.rs` for preview 1 and held to the component's types
+of the flat arguments. `host.rs` is the table of those helpers, 137 rows
+for 0.2 beside the 46 for preview 1, each held to the component's types
 the same way: an import whose interface, name or signature the table does
-not carry is refused by name. The rows are the imports wasi-libc's preview
-2 bridge declares, which is every call a program built here for the target
-can reach. The helpers are the second half of `runtime/wasi.c`, over the
-same host descriptors and the same sandbox as the preview 1 half:
-`wasi:io`'s streams and pollables, `wasi:clocks`, `wasi:random`,
-`wasi:cli`, `wasi:filesystem` and `wasi:sockets`. They share one table of
-resources, whose handles are indices from one and whose kinds are checked,
-so a call handed a stream where it wanted a descriptor traps rather than
-reading the wrong union member. A result wider than a word is written
+not carry is refused by name. The signature it is held to is read off the
+helper's own row in `rt/wasi.rs`, so it is written once. The rows are
+the imports wasi-libc's preview 2 bridge declares, which is every call a
+program built here for the target can reach. The helpers are
+`runtime/wasi2.c`, an adapter over the one host in `runtime/wasi.c`, which
+is the same descriptors, the same sandbox, the same sockets and the same
+streams preview 1 reaches through `runtime/wasi1.c`; `wasi_host.h` is the
+line between them. What an adapter owns is its ABI: what the guest passed
+and the layout its version fixes for what the host answered. The 0.2
+resources are handles into one table, indices from one whose kinds are
+checked, so a call handed a stream where it wanted a descriptor traps
+rather than reading the wrong union member. A result wider than a word is written
 through the pointer the guest passes last, at the offsets the ABI fixes for
 its type, which are the offsets wasi-libc's generated bindings read. A list
 or a string the host answers is bytes the guest's own `cabi_realloc`

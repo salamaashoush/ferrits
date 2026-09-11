@@ -1303,7 +1303,7 @@ crates/tsllvm/src/api/       the API surface, one file per service; infer and bu
 crates/tsllvm/src/wasm/      WebAssembly: the binary decoded, and the LLVM functions a
                module becomes. mod.rs the shapes, parse.rs the format,
                emit.rs the translation, simd.rs the vector proposal,
-               wasi.rs what preview 1 declares and which of it is built
+               host.rs every WASI call and the runtime helper it is
 crates/tsllvm/src/rt/        the runtime's C surface, one file per service, beside its api/
 runtime/       strings (ropes), arrays, bump allocator, printing,
                the loop and its poller, the threadpool, files, sockets, HTTP,

@@ -451,6 +451,8 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("napi_async.c", "a Node-API addon: it is native code, and this build is not"),
     ("wasm.c", "a WebAssembly module inside a WebAssembly build: not built yet"),
     ("wasi.c", "`node:wasi` inside a WebAssembly build: not built yet"),
+    ("wasi1.c", "`node:wasi` inside a WebAssembly build: not built yet"),
+    ("wasi2.c", "`node:wasi` inside a WebAssembly build: not built yet"),
     ("gfx.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
     ("gfx_core.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
     ("gfx_shapes.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
@@ -507,12 +509,12 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 78] = [
+pub const RUNTIME_UNITS: [&str; 80] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "symbol.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "formdata.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
-    "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "tui.c", "pty.c", "assert.c",
+    "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "wasi1.c", "wasi2.c", "tui.c", "pty.c", "assert.c",
     // The structured clone's runtime half: the memo, and the three array
     // shapes. Its own unit because `structuredClone` is a global a program
     // with no threads in it calls, so it cannot live beside `postMessage`,

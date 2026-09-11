@@ -1155,7 +1155,7 @@ impl Linker<'_> {
         if index < m.imported_funcs {
             match &inst.binds[import_position(m, ExternKind::Func, index)] {
                 Bind::Func(sym) => Ok((sym.clone(), ty)),
-                Bind::Wasi1(call) => Ok((call.symbol.to_string(), ty)),
+                Bind::Host(h) => Ok((h.symbol.to_string(), ty)),
                 _ => Err(Refusal::at(at, "a function import bound to something that is not a function")),
             }
         } else {
@@ -1192,14 +1192,12 @@ impl Linker<'_> {
         if !version.starts_with("0.2.") {
             return Err(Refusal::at(at, format!("`{iface}`: WASI {version}, where this runtime hosts 0.2")));
         }
-        let Some(host) = super::wasi2::find(short, name) else {
+        let Some(host) = super::host::find(super::host::Abi::P2, short, name) else {
             return Err(Refusal::at(at, format!("`{iface}.{name}` is not a call this runtime hosts")));
         };
-        if host.todo {
-            return Err(Refusal::at(at, format!("`{iface}.{name}` is declared and not built yet")));
-        }
         let flat = flatten_lower(ty);
-        if flat.params != host.params || flat.results != host.results {
+        let (want_params, want_results) = host.signature();
+        if flat.params != want_params || flat.results != want_results {
             return Err(Refusal::at(at, format!("`{iface}.{name}` is imported with a signature WASI 0.2 does not give it")));
         }
         let mem = match opts.memory {
@@ -1230,13 +1228,14 @@ impl Linker<'_> {
             return Err(Refusal::at(at, format!("`{iface}`: an import that is not a `wasi:*` interface")));
         };
         let name = format!("[resource-drop]{}", info.name);
-        let Some(host) = super::wasi2::find(short, &name) else {
+        let Some(host) = super::host::find(super::host::Abi::P2, short, &name) else {
             return Err(Refusal::at(at, format!("`{iface}.{name}` is not a call this runtime hosts")));
         };
+        let (params, results) = host.signature();
         Ok(Lowering {
             sym: String::new(),
-            params: host.params.to_vec(),
-            results: host.results.to_vec(),
+            params,
+            results,
             helper: host.symbol,
             mem: None,
             realloc: None,
@@ -1508,21 +1507,19 @@ pub fn link_module(m: &Module, id: u32) -> WResult<Vec<Bind>> {
             binds.push(Bind::Func(format!("ts.wasm.{id}.spawn")));
             continue;
         }
-        if !super::wasi::is_wasi(&i.module) {
+        if !super::host::is_preview1(&i.module) {
             binds.push(Bind::Unbound { module: i.module.clone(), name: i.name.clone() });
             continue;
         }
-        let Some(call) = super::wasi::find(&i.module, &i.name) else {
+        let Some(call) = super::host::find(super::host::Abi::P1, &i.module, &i.name) else {
             return Err(Refusal::at(i.offset, format!("`{}.{}` is not a call preview 1 has", i.module, i.name)));
         };
-        if call.todo {
-            return Err(Refusal::at(i.offset, format!("`{}.{}` is declared and not built yet", i.module, i.name)));
-        }
+        let (params, results) = call.signature();
         let want = m.types.get(t as usize);
-        if want.is_none_or(|w| w.params != call.params || w.results != call.results) {
+        if want.is_none_or(|w| w.params != params || w.results != results) {
             return Err(Refusal::at(i.offset, format!("`{}.{}` is imported with a signature preview 1 does not give it", i.module, i.name)));
         }
-        binds.push(Bind::Wasi1(call));
+        binds.push(Bind::Host(call));
     }
     Ok(binds)
 }

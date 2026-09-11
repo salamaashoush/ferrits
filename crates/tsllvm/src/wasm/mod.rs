@@ -27,8 +27,7 @@ mod emit;
 mod parse;
 mod simd;
 mod text;
-mod wasi;
-mod wasi2;
+pub mod host;
 
 pub use component::import_position;
 pub use emit::{module_ir, preamble, Emitted, Instance, Surface};
@@ -829,7 +828,7 @@ impl Module {
 /// imported one reads the owner's storage directly.
 #[derive(Clone, Debug)]
 pub enum Bind {
-    Wasi1(&'static wasi::Call),
+    Host(&'static host::Host),
     Func(String),
     Memory(String),
     Table(String),
