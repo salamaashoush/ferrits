@@ -58,12 +58,6 @@
 
 #include "picohttpparser.h"
 
-#ifdef MSG_NOSIGNAL
-#define TS_SEND_FLAGS MSG_NOSIGNAL
-#else
-#define TS_SEND_FLAGS 0
-#endif
-
 // One read buffer and one write buffer for the whole loop, borrowed by
 // whichever connection is being served. A buffer per connection would be half
 // a megabyte of untouched memory per idle socket; uSockets sizes its shared one
@@ -475,23 +469,21 @@ TsHeaders *ts_headers_copy(TsHeaders *from) {
 }
 
 TsArray *ts_headers_keys(TsHeaders *h) {
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   int32_t *idx = headers_order(h);
   for (int32_t i = 0; i < h->n; i++) {
-    TsString *s = header_name_of(&h->rows[idx ? idx[i] : i]);
-    memcpy(ts_array_push_slot(out), &s, 8);
+    ts_store_ptr(ts_array_push_slot(out), header_name_of(&h->rows[idx ? idx[i] : i]));
   }
   free(idx);
   return out;
 }
 
 TsArray *ts_headers_values(TsHeaders *h) {
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   int32_t *idx = headers_order(h);
   for (int32_t i = 0; i < h->n; i++) {
     const HeaderRow *r = &h->rows[idx ? idx[i] : i];
-    TsString *s = str_of(r->value, (size_t)r->value_len);
-    memcpy(ts_array_push_slot(out), &s, 8);
+    ts_store_ptr(ts_array_push_slot(out), str_of(r->value, (size_t)r->value_len));
   }
   free(idx);
   return out;
@@ -501,16 +493,14 @@ TsArray *ts_headers_values(TsHeaders *h) {
 // compiler owns and the runtime has never seen one, so what crosses is the
 // shape both ends already have.
 TsArray *ts_headers_entries(TsHeaders *h) {
-  TsArray *out = ts_array_new(8, 0, &ts_elem_array);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_array);
   int32_t *idx = headers_order(h);
   for (int32_t i = 0; i < h->n; i++) {
     const HeaderRow *r = &h->rows[idx ? idx[i] : i];
-    TsArray *pair = ts_array_new(8, 2, &ts_elem_str);
-    TsString *k = header_name_of(r);
-    TsString *v = str_of(r->value, (size_t)r->value_len);
-    memcpy(pair->data, &k, 8);
-    memcpy(pair->data + 8, &v, 8);
-    memcpy(ts_array_push_slot(out), &pair, 8);
+    TsArray *pair = ts_array_new(TS_PTR, 2, &ts_elem_str);
+    ts_store_ptr(pair->data, header_name_of(r));
+    ts_store_ptr(pair->data + TS_PTR, str_of(r->value, (size_t)r->value_len));
+    ts_store_ptr(ts_array_push_slot(out), pair);
   }
   free(idx);
   return out;
@@ -528,12 +518,9 @@ void ts_headers_for_each(TsHeaders *h, void *closure) {
   TsClosureRef *c = closure;
   void (*f)(void *, void *, void *, int64_t) = (void (*)(void *, void *, void *, int64_t))c->code;
   for (int64_t i = 0; i < rows->len; i++) {
-    TsArray *pair;
-    memcpy(&pair, rows->data + i * 8, 8);
-    void *name;
-    void *value;
-    memcpy(&name, pair->data, 8);
-    memcpy(&value, pair->data + 8, 8);
+    TsArray *pair = ts_load_ptr(rows->data + i * TS_PTR);
+    void *name = ts_load_ptr(pair->data);
+    void *value = ts_load_ptr(pair->data + TS_PTR);
     // Node hands the value first and the name second, which reads backwards
     // and is what the standard says.
     f(c->env, value, name, 2);
@@ -543,11 +530,10 @@ void ts_headers_for_each(TsHeaders *h, void *closure) {
 
 // `getSetCookie`, which is the one field a program has to read row by row.
 TsArray *ts_headers_set_cookie(TsHeaders *h) {
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   for (int32_t i = 0; i < h->n; i++) {
     if (!name_is(&h->rows[i], "set-cookie", 10)) continue;
-    TsString *s = str_of(h->rows[i].value, (size_t)h->rows[i].value_len);
-    memcpy(ts_array_push_slot(out), &s, 8);
+    ts_store_ptr(ts_array_push_slot(out), str_of(h->rows[i].value, (size_t)h->rows[i].value_len));
   }
   return out;
 }
@@ -1228,14 +1214,12 @@ int32_t ts_msg_complete(TsMessage *m) { return m->complete; }
 // sent them in, repeats kept apart, and a flat array of name and value rather
 // than pairs. `req.headers` is the folded and joined view of the same rows.
 TsArray *ts_msg_raw_headers(TsMessage *m) {
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   if (!m->headers) return out;
   for (int32_t i = 0; i < m->headers->n; i++) {
     const HeaderRow *r = &m->headers->rows[i];
-    TsString *n = str_of(r->name, (size_t)r->name_len);
-    TsString *v = str_of(r->value, (size_t)r->value_len);
-    memcpy(ts_array_push_slot(out), &n, 8);
-    memcpy(ts_array_push_slot(out), &v, 8);
+    ts_store_ptr(ts_array_push_slot(out), str_of(r->name, (size_t)r->name_len));
+    ts_store_ptr(ts_array_push_slot(out), str_of(r->value, (size_t)r->value_len));
   }
   return out;
 }
@@ -2805,7 +2789,7 @@ static int has_token(const HeaderRow *r, const char *want, size_t wn) {
 // iterates and one allocation fewer, and the field's grammar forbids a repeat
 // anyway.
 static TsArray *upgrade_protocols(const HeaderRow *r) {
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   int32_t i = 0;
   while (i < r->value_len) {
     while (i < r->value_len && (r->value[i] == ' ' || r->value[i] == ',')) i++;
@@ -4016,9 +4000,8 @@ TsMap *ts_http_status_codes(void) {
     char key[8];
     int n = snprintf(key, sizeof key, "%d", code);
     TsString *k = str_of(key, (size_t)n);
-    TsString *v = ts_str_new_lit(text);
     uint64_t *slot = ts_map_insert(out, 0, k);
-    memcpy(slot, &v, 8);
+    *slot = tsi_ptr_word(ts_str_new_lit(text));
     ts_str_drop(k);
   }
   return out;
@@ -4035,10 +4018,9 @@ TsArray *ts_http_methods(void) {
       "PURGE", "PUT", "QUERY", "REBIND", "REPORT", "SEARCH", "SOURCE",
       "SUBSCRIBE", "TRACE", "UNBIND", "UNLINK", "UNLOCK", "UNSUBSCRIBE"};
   size_t n = sizeof names / sizeof *names;
-  TsArray *out = ts_array_new(8, (int64_t)n, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, (int64_t)n, &ts_elem_str);
   for (size_t i = 0; i < n; i++) {
-    TsString *s = ts_str_new_lit(names[i]);
-    memcpy(out->data + i * 8, &s, 8);
+    ts_store_ptr(out->data + (int64_t)i * TS_PTR, ts_str_new_lit(names[i]));
   }
   return out;
 }
@@ -4080,11 +4062,10 @@ void ts_http_validate_header_value(TsString *name, TsString *value) {
 // `getHeaderNames`, which node answers folded because a field name is
 // case-insensitive and the names of an object are not.
 TsArray *ts_res_header_names(TsMessage *m) {
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   if (!m->headers) return out;
   for (int32_t i = 0; i < m->headers->n; i++) {
-    TsString *s = header_name_of(&m->headers->rows[i]);
-    memcpy(ts_array_push_slot(out), &s, 8);
+    ts_store_ptr(ts_array_push_slot(out), header_name_of(&m->headers->rows[i]));
   }
   return out;
 }
@@ -4204,8 +4185,7 @@ TsMap *ts_msg_header_record(TsMessage *m) {
         ts_str_drop(key);
         continue;
       }
-      TsString *had = NULL;
-      memcpy(&had, found, 8);
+      TsString *had = tsi_word_ptr(*found);
       size_t sn = strlen(sep);
       size_t total = (size_t)had->len + sn + (size_t)row->value_len;
       char *both = tsi_bump_k(total + 1, TS_K_STR_DATA);
@@ -4215,7 +4195,7 @@ TsMap *ts_msg_header_record(TsMessage *m) {
       both[total] = '\0';
       TsString *joined = tsi_str_alloc(both, (int64_t)total);
       ts_str_drop(had);
-      memcpy(found, &joined, 8);
+      *found = tsi_ptr_word(joined);
       ts_str_drop(key);
       continue;
     }
@@ -4224,7 +4204,7 @@ TsMap *ts_msg_header_record(TsMessage *m) {
     vbuf[row->value_len] = '\0';
     TsString *val = tsi_str_alloc(vbuf, row->value_len);
     uint64_t *slot = ts_map_insert(out, 0, key);
-    memcpy(slot, &val, 8);
+    *slot = tsi_ptr_word(val);
     ts_str_drop(key);
   }
   return out;

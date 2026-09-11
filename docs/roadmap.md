@@ -141,13 +141,17 @@ codes.
 
 The counts are the native build's. `--target wasm32-wasip1` carries the
 language and the standard library whole, `node:fs`, `node:path`, `node:os`,
-streams, timers and `node:zlib`, and refuses by name what WASI preview 1
-has no syscall for: sockets and everything over them, processes, threads,
-signals and a terminal, and for now `Intl`, `node:crypto` and `node:sqlite`,
-whose libraries are not yet in that build ([design/wasm.md](design/wasm.md)).
-`just wasm` holds every example and conformance fixture the target builds
-to node's output, twice: under wasmtime, and imported back into a native
-program by the compiler's own WebAssembly reader.
+streams, timers, `node:zlib`, `Intl`, `node:crypto` and `node:sqlite`, and
+refuses by name what WASI preview 1 has no syscall for: sockets and
+everything over them, processes, threads, signals and a terminal.
+`--target wasm32-wasip2` and `wasm32-wasip3` are components with
+`wasi:sockets`, so `node:net`, `node:http`, `fetch`, `WebSocket` and
+`tsllvm:sql` come back and what is refused is processes, threads and the
+terminal ([design/wasm.md](design/wasm.md)). `just wasm` holds every example
+and conformance fixture to node's output four times: under wasmtime as a
+preview 1 module, imported back into a native program by the compiler's own
+WebAssembly reader, and under wasmtime as a preview 2 and a preview 3
+component.
 
 ## ECMAScript
 
@@ -280,8 +284,8 @@ Each is a compile error naming itself today.
    the polymorphic stack after unreachable code
    ([design/wasm.md](design/wasm.md)). The sharpest edge in the compiler,
    because an invalid module may today translate to something undefined
-   rather than refuse. Under the target, `Intl`, `node:crypto` and
-   `node:sqlite`, each a unit list and a library's own WASI flags away.
+   rather than refuse. Under the target, threads, whose engine is wasmtime
+   36 now that 47 dropped wasi-threads.
 4. **Reference counting's third transformation**, reuse, and owned parameters
    at the remaining sites, so a tail call whose argument is counted stops
    blowing the stack ([design/refcount.md](design/refcount.md),

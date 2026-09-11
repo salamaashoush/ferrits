@@ -53,12 +53,6 @@
 
 void tsi_udp_events_event(void *tag, int32_t what, int32_t err);
 
-#ifdef MSG_NOSIGNAL
-#define TS_SEND_FLAGS MSG_NOSIGNAL
-#else
-#define TS_SEND_FLAGS 0
-#endif
-
 // ---------------------------------------------------------------- the socket
 
 enum { OP_IDLE = 0, OP_RECV, OP_SEND };
@@ -69,7 +63,7 @@ typedef struct UdpOp {
   TsArray *buf;
   // Where a send is going. Unused by a receive, which learns its address
   // rather than being told one.
-  struct sockaddr_storage to;
+  TsSockAddr to;
   socklen_t tolen;
 } UdpOp;
 
@@ -258,10 +252,10 @@ static int op_claim(TsUdp *u, UdpOp *op, int32_t kind, TsPromise *p) {
 }
 
 static void fill_local(TsUdp *u) {
-  struct sockaddr_storage ss;
+  TsSockAddr ss;
   socklen_t len = sizeof ss;
   memset(&ss, 0, sizeof ss);
-  if (getsockname(u->fd, (struct sockaddr *)&ss, &len) == 0) {
+  if (getsockname(u->fd, &ss.sa, &len) == 0) {
     tsi_addr_text(&ss, u->local, sizeof u->local, &u->local_port);
   }
 }
@@ -271,13 +265,13 @@ static void fill_local(TsUdp *u) {
 static void recv_try(TsUdp *u) {
   UdpOp *op = &u->rd;
   TsArray *b = op->buf;
-  struct sockaddr_storage from;
+  TsSockAddr from;
   socklen_t len = sizeof from;
   ssize_t n;
   do {
     len = sizeof from;
     memset(&from, 0, sizeof from);
-    n = recvfrom(u->fd, b->data, (size_t)b->len, 0, (struct sockaddr *)&from,
+    n = recvfrom(u->fd, b->data, (size_t)b->len, 0, &from.sa,
                  &len);
   } while (n < 0 && errno == EINTR);
   if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -322,7 +316,7 @@ static void send_try(TsUdp *u) {
   ssize_t n;
   do {
     n = sendto(u->fd, b->data, (size_t)b->len, TS_SEND_FLAGS,
-               op->tolen ? (const struct sockaddr *)&op->to : NULL, op->tolen);
+               op->tolen ? &op->to.sa : NULL, op->tolen);
   } while (n < 0 && errno == EINTR);
   if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
     op_wait(u, op);
@@ -347,13 +341,13 @@ typedef struct {
   TsUdp *u;
   char *host;
   int32_t port;
-  struct sockaddr_storage addr;
+  TsSockAddr addr;
   socklen_t addrlen;
   int gai;
 } SendWork;
 
 static void send_lookup_run(TsWork *ww) {
-  SendWork *s = (SendWork *)ww;
+  SendWork *s = tsi_work_record(SendWork, ww);
   struct addrinfo hints;
   memset(&hints, 0, sizeof hints);
   hints.ai_family = s->u->family;
@@ -375,11 +369,11 @@ static void send_lookup_run(TsWork *ww) {
 }
 
 static void send_lookup_done(TsWork *ww) {
-  SendWork *s = (SendWork *)ww;
+  SendWork *s = tsi_work_record(SendWork, ww);
   TsUdp *u = s->u;
   UdpOp *op = &u->wr;
   if (s->gai) {
-    tsi_reject_lookup(op->promise, s->gai, s->host);
+    tsi_reject_lookup(op->promise, "getaddrinfo", s->gai, s->host);
     op_finish(u, op);
   } else {
     op->to = s->addr;
@@ -462,8 +456,14 @@ TsString *ts_udp_sender_address(TsUdp *u) { return ts_str_new_lit(u->sender); }
 // them can be waited for, so they answer nothing and throw nothing: a kernel
 // that refuses one leaves the socket as it was.
 void ts_udp_set_broadcast(TsUdp *u, int32_t on) {
+#ifdef SO_BROADCAST
   int v = on ? 1 : 0;
   if (u->fd >= 0) setsockopt(u->fd, SOL_SOCKET, SO_BROADCAST, &v, sizeof v);
+#else
+  // wasi-libc has no such option, and `wasi:sockets` no such flag.
+  (void)u;
+  (void)on;
+#endif
 }
 
 void ts_udp_set_ttl(TsUdp *u, double ttl) {
@@ -508,16 +508,16 @@ void ts_udp_set_multicast_loopback(TsUdp *u, int32_t on) {
 static int32_t membership(TsUdp *u, TsString *group, TsString *iface,
                           int join) {
   if (u->fd < 0) return 0;
-  struct sockaddr_storage g, i;
+  TsSockAddr g, i;
   socklen_t glen = 0, ilen = 0;
   if (!tsi_addr_parse(group, 0, &g, &glen)) return 0;
   int have_iface = iface && iface->len > 0
                    && tsi_addr_parse(iface, 0, &i, &ilen);
 
-  if (g.ss_family == AF_INET6) {
+  if (g.sa.sa_family == AF_INET6) {
     struct ipv6_mreq m;
     memset(&m, 0, sizeof m);
-    m.ipv6mr_multiaddr = ((struct sockaddr_in6 *)(void *)&g)->sin6_addr;
+    m.ipv6mr_multiaddr = g.in6.sin6_addr;
     // The v6 form names an interface by index, and there is no address to
     // index conversion that does not itself enumerate the interfaces, so this
     // takes the default and a program that needs another says so through a
@@ -529,9 +529,9 @@ static int32_t membership(TsUdp *u, TsString *group, TsString *iface,
 
   struct ip_mreq m;
   memset(&m, 0, sizeof m);
-  m.imr_multiaddr = ((struct sockaddr_in *)(void *)&g)->sin_addr;
-  if (have_iface && i.ss_family == AF_INET) {
-    m.imr_interface = ((struct sockaddr_in *)(void *)&i)->sin_addr;
+  m.imr_multiaddr = g.in.sin_addr;
+  if (have_iface && i.sa.sa_family == AF_INET) {
+    m.imr_interface = i.in.sin_addr;
   } else {
     m.imr_interface.s_addr = htonl(INADDR_ANY);
   }
@@ -585,7 +585,7 @@ typedef struct {
   char *host;
   int32_t port;
   int32_t reuse;
-  struct sockaddr_storage addr;
+  TsSockAddr addr;
   socklen_t addrlen;
   int gai;
 } BindWork;
@@ -596,7 +596,7 @@ static void bind_free(BindWork *b) {
 }
 
 static void bind_lookup_run(TsWork *ww) {
-  BindWork *b = (BindWork *)ww;
+  BindWork *b = tsi_work_record(BindWork, ww);
   struct addrinfo hints;
   memset(&hints, 0, sizeof hints);
   hints.ai_family = AF_UNSPEC;
@@ -621,10 +621,10 @@ static void bind_lookup_run(TsWork *ww) {
 
 // The socket, given an address to put it on. Answers NULL having rejected the
 // promise, so the caller has only the success case left to write.
-static TsUdp *udp_open(const struct sockaddr_storage *ss, socklen_t len,
+static TsUdp *udp_open(const TsSockAddr *ss, socklen_t len,
                        int32_t reuse, const char *host, int32_t port,
                        TsPromise *p) {
-  int fd = socket(ss->ss_family, SOCK_DGRAM, 0);
+  int fd = socket(ss->sa.sa_family, SOCK_DGRAM, 0);
   if (fd < 0) {
     tsi_reject_addr(p, "socket", errno, host, port);
     return NULL;
@@ -651,7 +651,7 @@ static TsUdp *udp_open(const struct sockaddr_storage *ss, socklen_t len,
     tsi_reject_addr(p, "bind", e, host, port);
     return NULL;
   }
-  TsUdp *u = udp_new(fd, ss->ss_family);
+  TsUdp *u = udp_new(fd, ss->sa.sa_family);
   // Port zero asks the kernel for one, so what a program reads has to be what
   // it was given rather than what it wrote.
   fill_local(u);
@@ -659,10 +659,10 @@ static TsUdp *udp_open(const struct sockaddr_storage *ss, socklen_t len,
 }
 
 static void bind_done(TsWork *ww) {
-  BindWork *b = (BindWork *)ww;
+  BindWork *b = tsi_work_record(BindWork, ww);
   TsPromise *p = b->promise;
   if (b->gai) {
-    tsi_reject_lookup(p, b->gai, b->host);
+    tsi_reject_lookup(p, "getaddrinfo", b->gai, b->host);
   } else {
     TsUdp *u = udp_open(&b->addr, b->addrlen, b->reuse, b->host, b->port, p);
     if (u) tsi_promise_settle_ptr(p, u);
@@ -683,7 +683,7 @@ TsPromise *ts_udp_bind(TsString *host, double port, int32_t reuse) {
   // A numeric host needs no resolver, and binding one is the common case: a
   // program writes `0.0.0.0` or `127.0.0.1` or the address of the interface it
   // means. This settles in the calling turn.
-  struct sockaddr_storage ss;
+  TsSockAddr ss;
   socklen_t len = 0;
   if (host && tsi_addr_parse(host, (int32_t)port, &ss, &len)) {
     TsUdp *u = udp_open(&ss, len, reuse, h, (int32_t)port, p);
@@ -710,7 +710,6 @@ TsPromise *ts_udp_bind(TsString *host, double port, int32_t reuse) {
   }
   return p;
 }
-
 
 // ------------------------------------------------------------ the listeners
 //
@@ -778,13 +777,13 @@ static void udp_events_read(TsUdp *u) {
     if (!buf) trap("out of memory reading a socket");
   }
   for (;;) {
-    struct sockaddr_storage from;
+    TsSockAddr from;
     socklen_t len = sizeof from;
     ssize_t n;
     do {
       len = sizeof from;
       memset(&from, 0, sizeof from);
-      n = recvfrom(u->fd, buf, cap, 0, (struct sockaddr *)&from, &len);
+      n = recvfrom(u->fd, buf, cap, 0, &from.sa, &len);
     } while (n < 0 && errno == EINTR);
     if (n < 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -901,26 +900,26 @@ TsPromise *ts_udp_bind_to(TsUdp *u, TsString *host, double port, int32_t reuse) 
     setsockopt(u->fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
 #endif
   }
-  struct sockaddr_storage ss;
+  TsSockAddr ss;
   socklen_t len = 0;
   memset(&ss, 0, sizeof ss);
   const char *h = host ? tsi_cstr(host) : "";
   if (h && h[0] && tsi_addr_parse(host, (int32_t)port, &ss, &len)) {
     // Already an address, so nothing to resolve.
   } else if (u->family == AF_INET6) {
-    struct sockaddr_in6 *a = (struct sockaddr_in6 *)(void *)&ss;
+    struct sockaddr_in6 *a = &ss.in6;
     a->sin6_family = AF_INET6;
     a->sin6_addr = in6addr_any;
     a->sin6_port = htons((uint16_t)port);
     len = sizeof *a;
   } else {
-    struct sockaddr_in *a = (struct sockaddr_in *)(void *)&ss;
+    struct sockaddr_in *a = &ss.in;
     a->sin_family = AF_INET;
     a->sin_addr.s_addr = htonl(INADDR_ANY);
     a->sin_port = htons((uint16_t)port);
     len = sizeof *a;
   }
-  if (bind(u->fd, (const struct sockaddr *)&ss, len) != 0) {
+  if (bind(u->fd, &ss.sa, len) != 0) {
     tsi_reject_addr(p, "bind", errno, h ? h : "", (int32_t)port);
     if (u->ev && tsi_listening(u->ev->on_error)) {
       tsi_emit1(&u->ev->on_error, tsi_error_new("bind failed"));
@@ -941,7 +940,7 @@ TsPromise *ts_udp_bind_to(TsUdp *u, TsString *host, double port, int32_t reuse) 
 // datagram left, which the callback would have been told.
 int32_t ts_udp_send_to(TsUdp *u, TsArray *msg, double port, TsString *host) {
   if (u->fd < 0) return 0;
-  struct sockaddr_storage to;
+  TsSockAddr to;
   socklen_t len = 0;
   if (!tsi_addr_parse(host, (int32_t)port, &to, &len)) {
     if (u->ev && tsi_listening(u->ev->on_error)) {
@@ -952,7 +951,7 @@ int32_t ts_udp_send_to(TsUdp *u, TsArray *msg, double port, TsString *host) {
   ssize_t n;
   do {
     n = sendto(u->fd, msg->data, (size_t)msg->len, TS_SEND_FLAGS,
-               (const struct sockaddr *)&to, len);
+               &to.sa, len);
   } while (n < 0 && errno == EINTR);
   if (n < 0) {
     if (u->ev && tsi_listening(u->ev->on_error)) {

@@ -44,17 +44,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-// A write to a peer that has gone raises SIGPIPE, and the default disposition
-// kills the process. Suppressing it per socket rather than by ignoring the
-// signal keeps the change to the sockets this file opens: a program that also
-// writes to a closed pipe behaves exactly as it did. Linux spells it on the
-// send and the BSDs on the socket, so both are here and each is a no-op where
-// the other one is the answer.
-#ifdef MSG_NOSIGNAL
-#define TS_SEND_FLAGS MSG_NOSIGNAL
-#else
-#define TS_SEND_FLAGS 0
-#endif
 
 // ---------------------------------------------------------------- watcher
 
@@ -287,10 +276,10 @@ void tsi_socket_prepare(int fd) {
 
 
 static void fill_local(TsWatch *w) {
-  struct sockaddr_storage ss;
+  TsSockAddr ss;
   socklen_t len = sizeof ss;
   memset(&ss, 0, sizeof ss);
-  if (getsockname(w->fd, (struct sockaddr *)&ss, &len) == 0) {
+  if (getsockname(w->fd, &ss.sa, &len) == 0) {
     tsi_addr_text(&ss, w->local, sizeof w->local, &w->local_port);
   }
 }
@@ -328,10 +317,10 @@ void tsi_reject_addr(TsPromise *p, const char *call, int err,
   tsi_promise_settle_error(p, msg);
 }
 
-// What `getaddrinfo` failed with, under the name node gives it. Node reports
-// libuv's `UV_EAI_*` set, of which two ever reach a program: a name that does
-// not resolve and a resolver that would not answer.
-void tsi_reject_lookup(TsPromise *p, int gai, const char *host) {
+// What `getaddrinfo` or `getnameinfo` failed with, under the name node gives
+// it. Node reports libuv's `UV_EAI_*` set, of which two ever reach a program:
+// a name that does not resolve and a resolver that would not answer.
+void tsi_reject_lookup(TsPromise *p, const char *call, int gai, const char *host) {
   const char *code = "EAI_FAIL";
   if (gai == EAI_NONAME
 #ifdef EAI_NODATA
@@ -342,8 +331,10 @@ void tsi_reject_lookup(TsPromise *p, int gai, const char *host) {
   } else if (gai == EAI_AGAIN) {
     code = "EAI_AGAIN";
   }
+  // `lookupService` under `dns/promises` names no address in its message,
+  // which is node's own inconsistency with the callback form and is kept.
   char msg[256];
-  snprintf(msg, sizeof msg, "getaddrinfo %s %s", code, host);
+  snprintf(msg, sizeof msg, "%s %s%s%s", call, code, host[0] ? " " : "", host);
   tsi_promise_settle_error(p, msg);
 }
 
@@ -422,10 +413,10 @@ static int op_claim(TsWatch *w, WatchOp *op, int32_t kind, TsPromise *p) {
 static void accept_try(TsWatch *w) {
   WatchOp *op = &w->rd;
   for (;;) {
-    struct sockaddr_storage ss;
+    TsSockAddr ss;
     socklen_t len = sizeof ss;
     memset(&ss, 0, sizeof ss);
-    int fd = accept(w->fd, (struct sockaddr *)&ss, &len);
+    int fd = accept(w->fd, &ss.sa, &len);
     if (fd >= 0) {
       set_nonblock(fd);
       set_stream_opts(fd);
@@ -762,7 +753,7 @@ typedef struct NetWork {
   int32_t port;
   int32_t passive;
   // What the lookup answered.
-  struct sockaddr_storage addr;
+  TsSockAddr addr;
   socklen_t addrlen;
   int gai;
   // Whose bind this is, for the HTTP server, which registers the descriptor
@@ -780,7 +771,7 @@ static void net_free(NetWork *n) {
 }
 
 static void lookup_run(TsWork *ww) {
-  NetWork *n = (NetWork *)ww;
+  NetWork *n = tsi_work_record(NetWork, ww);
   struct addrinfo hints;
   memset(&hints, 0, sizeof hints);
   hints.ai_family = AF_UNSPEC;
@@ -812,10 +803,10 @@ static void lookup_run(TsWork *ww) {
 // the promise, so a caller has only the success case left to write.
 static int bind_and_listen(NetWork *n, TsPromise *p) {
   if (n->gai) {
-    tsi_reject_lookup(p, n->gai, n->host);
+    tsi_reject_lookup(p, "getaddrinfo", n->gai, n->host);
     return -1;
   }
-  int fd = socket(n->addr.ss_family, SOCK_STREAM, 0);
+  int fd = socket(n->addr.sa.sa_family, SOCK_STREAM, 0);
   if (fd < 0) {
     tsi_reject_addr(p, "socket", errno, n->host, n->port);
     return -1;
@@ -829,7 +820,7 @@ static int bind_and_listen(NetWork *n, TsPromise *p) {
   // node itself writes; `ws`'s `backlog` option and node's `listen` third
   // argument are what set it otherwise.
   int backlog = n->backlog > 0 ? n->backlog : 511;
-  if (bind(fd, (struct sockaddr *)&n->addr, n->addrlen) != 0
+  if (bind(fd, &n->addr.sa, n->addrlen) != 0
       || listen(fd, backlog) != 0) {
     int e = errno;
     close(fd);
@@ -840,7 +831,7 @@ static int bind_and_listen(NetWork *n, TsPromise *p) {
 }
 
 static void listen_done(TsWork *ww) {
-  NetWork *n = (NetWork *)ww;
+  NetWork *n = tsi_work_record(NetWork, ww);
   TsPromise *p = n->promise;
   int fd = bind_and_listen(n, p);
   if (fd >= 0) {
@@ -859,16 +850,16 @@ static void listen_done(TsWork *ww) {
 // rather than reached through a callback because there is exactly one of them
 // and a function pointer would hide who it is.
 static void serve_done(TsWork *ww) {
-  NetWork *n = (NetWork *)ww;
+  NetWork *n = tsi_work_record(NetWork, ww);
   TsPromise *p = n->promise;
   int fd = bind_and_listen(n, p);
   if (fd >= 0) {
     char text[INET6_ADDRSTRLEN];
     int32_t port = 0;
-    struct sockaddr_storage ss;
+    TsSockAddr ss;
     socklen_t len = sizeof ss;
     memset(&ss, 0, sizeof ss);
-    if (getsockname(fd, (struct sockaddr *)&ss, &len) == 0) {
+    if (getsockname(fd, &ss.sa, &len) == 0) {
       tsi_addr_text(&ss, text, sizeof text, &port);
     } else {
       text[0] = '\0';
@@ -880,15 +871,15 @@ static void serve_done(TsWork *ww) {
 }
 
 static void connect_done(TsWork *ww) {
-  NetWork *n = (NetWork *)ww;
+  NetWork *n = tsi_work_record(NetWork, ww);
   TsPromise *p = n->promise;
   if (n->gai) {
-    tsi_reject_lookup(p, n->gai, n->host);
+    tsi_reject_lookup(p, "getaddrinfo", n->gai, n->host);
     ts_promise_drop(p);
     net_free(n);
     return;
   }
-  int fd = socket(n->addr.ss_family, SOCK_STREAM, 0);
+  int fd = socket(n->addr.sa.sa_family, SOCK_STREAM, 0);
   if (fd < 0) {
     tsi_reject_addr(p, "socket", errno, n->host, n->port);
     ts_promise_drop(p);
@@ -899,7 +890,7 @@ static void connect_done(TsWork *ww) {
   set_stream_opts(fd);
   TsWatch *w = watch_new(fd);
   tsi_addr_text(&n->addr, w->peer, sizeof w->peer, &w->peer_port);
-  int rc = connect(fd, (struct sockaddr *)&n->addr, n->addrlen);
+  int rc = connect(fd, &n->addr.sa, n->addrlen);
   if (rc == 0) {
     // Loopback answers inside the call often enough that this is the ordinary
     // path rather than the lucky one.
@@ -1095,10 +1086,10 @@ static void events_sync(TsWatch *w) {
 // at the end of the call.
 static void events_accept(TsWatch *w) {
   for (;;) {
-    struct sockaddr_storage ss;
+    TsSockAddr ss;
     socklen_t len = sizeof ss;
     memset(&ss, 0, sizeof ss);
-    int fd = accept(w->fd, (struct sockaddr *)&ss, &len);
+    int fd = accept(w->fd, &ss.sa, &len);
     if (fd < 0) {
       if (errno == EINTR) continue;
       // A connection the peer abandoned between the event and the call, which
@@ -1253,7 +1244,7 @@ TsWatch *ts_net_create_server(void) {
 // differs is that the descriptor lands on a watcher the program already holds
 // rather than on one this hands back, and that `listening` is an event.
 static void listen_events_done(TsWork *ww) {
-  NetWork *n = (NetWork *)ww;
+  NetWork *n = tsi_work_record(NetWork, ww);
   TsWatch *w = n->ctx;
   TsPromise *p = n->promise;
   int fd = bind_and_listen(n, p);
@@ -1384,7 +1375,7 @@ static void connect_events_event(TsWatch *w, int32_t what, int32_t err) {
 }
 
 static void connect_events_done(TsWork *ww) {
-  NetWork *n = (NetWork *)ww;
+  NetWork *n = tsi_work_record(NetWork, ww);
   TsWatch *w = n->ctx;
   // The promise `net_start` made is this side's and nothing reads it: a socket
   // answered before it is connected reports through `connect` and `error`,
@@ -1402,7 +1393,7 @@ static void connect_events_done(TsWork *ww) {
     net_free(n);
     return;
   }
-  int fd = socket(n->addr.ss_family, SOCK_STREAM, 0);
+  int fd = socket(n->addr.sa.sa_family, SOCK_STREAM, 0);
   if (fd < 0) {
     if (w->ev && w->ev->on_error) {
       tsi_emit1(&w->ev->on_error, tsi_error_new("socket failed"));
@@ -1415,7 +1406,7 @@ static void connect_events_done(TsWork *ww) {
   tsi_socket_prepare(fd);
   w->fd = fd;
   tsi_addr_text(&n->addr, w->peer, sizeof w->peer, &w->peer_port);
-  int rc = connect(fd, (struct sockaddr *)&n->addr, n->addrlen);
+  int rc = connect(fd, &n->addr.sa, n->addrlen);
   if (rc == 0 || errno == EINPROGRESS || errno == EINTR) {
     // Writable is what says it finished, and that is the path even when the
     // connect succeeded outright.

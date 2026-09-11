@@ -20,6 +20,13 @@
     .p2align 4
 _icudt78_dat:
     .incbin "icudt78l.dat"
+#elif defined(__wasm__)
+    .section .rodata.icudt78_dat,"",@
+    .globl icudt78_dat
+    .p2align 4
+icudt78_dat:
+    .incbin "icudt78l.dat"
+    .size icudt78_dat, .-icudt78_dat
 #else
     .section .rodata,"a",@progbits
     .globl icudt78_dat

@@ -1809,11 +1809,13 @@ static void deliver(TsPollEvent *evs, int n) {
       case TS_OBJ_UDP: tsi_udp_event(evs[i].tag, evs[i].what, evs[i].err); break;
       case TS_OBJ_DNSQ: tsi_dns_event(evs[i].tag, evs[i].what, evs[i].err); break;
       case TS_OBJ_PG: tsi_pg_event(evs[i].tag, evs[i].what, evs[i].err); break;
+      default: tsi_watch_event(evs[i].tag, evs[i].what, evs[i].err); break;
+#endif
+#if TS_HAS_CHILD
       // The reaper's tag is persistent, so `tag_dup` and `tag_drop` need no
       // case for it: both answer nothing for a persistent object before they
       // look at the kind. Do not add one thinking it was forgotten.
       case TS_OBJ_CHILD_WAIT: tsi_child_reap(evs[i].tag, evs[i].what); break;
-      default: tsi_watch_event(evs[i].tag, evs[i].what, evs[i].err); break;
 #endif
       case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
       case TS_OBJ_PIPE_SRC: tsi_pipe_source_ready(evs[i].tag, evs[i].what); break;

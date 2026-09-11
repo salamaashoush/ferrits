@@ -126,13 +126,17 @@ older than this one.
 
 `--target wasm32-wasip1` builds a WebAssembly module instead, a WASI preview 1
 command that runs under wasmtime, node's `node:wasi`, a browser shim, or a
-program this compiler built by importing it. It selects wasi-sdk rather than
-zig, found through `WASI_SDK_PATH`; `docs/design/wasm.md` has why, what the
-runtime carries there, and what it costs, which is within fifteen percent of
-native on compute and under half of node on every core benchmark. `tsllvm run` under
-that target runs the module with wasmtime, and `just wasm` is the gate that
-holds every example and every conformance fixture to node's output both under
-wasmtime and hosted by the compiler's own WebAssembly reader.
+program this compiler built by importing it. A component with `wasi:sockets`
+is what `--target wasm32-wasip2` builds, which is `node:net`, `node:http`,
+`fetch`, `WebSocket` and `tsllvm:sql` under wasmtime, and `wasm32-wasip3` is the
+same over the preview 3 libc. All three select wasi-sdk rather than zig, found through
+`WASI_SDK_PATH`; `docs/design/wasm.md` has why, what the runtime carries there,
+and what it costs, which is within fifteen percent of native on compute and
+under half of node on every core benchmark. `tsllvm run` under any of them runs
+the module with wasmtime, and `just wasm` is the gate that holds every example
+and every conformance fixture to node's output four times: under wasmtime as
+a preview 1 module, hosted by the compiler's own WebAssembly reader, and under
+wasmtime as a preview 2 and a preview 3 component.
 
 `<arch>-linux-gnu` and `<arch>-linux-musl` are built; a musl binary is static
 and runs wherever the architecture does. macOS is refused by name because the

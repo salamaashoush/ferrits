@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::fail;
+use crate::target::Wasm;
 
 pub fn clang() -> String {
     std::env::var("TSLLVM_CLANG").unwrap_or_else(|_| "clang".into())
@@ -36,12 +37,14 @@ pub struct Toolchain {
     pub ar: Vec<String>,
     /// The triple a build asked for, where it asked for one.
     pub target: Option<String>,
-    /// A WebAssembly build, which is `wasm32-wasip1` under wasi-sdk.
-    pub wasm: bool,
+    /// A WebAssembly build under wasi-sdk, and which WASI it is for.
+    pub wasm: Option<Wasm>,
 }
 
-/// The triple a WebAssembly build is for, in the spelling wasi-sdk's clang
-/// takes. `wasm32-wasi` is the older name of the same thing and is accepted.
+/// The triple a WebAssembly build is for where nothing said which.
+///
+/// In the spelling wasi-sdk's clang takes. `wasm32-wasi` is the older name
+/// of the same thing and is accepted; `target::Wasm::of` is every spelling.
 pub const WASM_TRIPLE: &str = "wasm32-wasip1";
 
 impl Toolchain {
@@ -53,7 +56,7 @@ impl Toolchain {
     pub fn select(target: Option<String>) -> Toolchain {
         let Some(t) = target else {
             let cc = vec![clang()];
-            return Toolchain { cxx: cc.clone(), cc, ar: vec!["ar".into()], target: None, wasm: false };
+            return Toolchain { cxx: cc.clone(), cc, ar: vec!["ar".into()], target: None, wasm: None };
         };
         if crate::target::is_wasm(&t) {
             return Toolchain::wasm(&t);
@@ -81,7 +84,7 @@ impl Toolchain {
             cxx: vec!["zig".into(), "c++".into()],
             ar: vec!["ar".into()],
             target: Some(t),
-            wasm: false,
+            wasm: None,
         }
     }
 
@@ -104,13 +107,12 @@ impl Toolchain {
     /// Found through `WASI_SDK_PATH`, which is the variable wasi-sdk's own
     /// documentation names, then the two places it is usually unpacked.
     pub fn wasm(t: &str) -> Toolchain {
-        let is_spelling = t == WASM_TRIPLE || t == "wasm32-wasi" || t == "wasm32-unknown-wasi";
-        if !is_spelling {
+        let Some(wasm) = Wasm::of(t) else {
             fail(&format!(
-                "--target {t}: the WebAssembly target this compiler builds is `{WASM_TRIPLE}`; threads, \
-                 preview 2 and the component model are not built"
+                "--target {t}: the WebAssembly targets this compiler builds are `wasm32-wasip1`, \
+                 `wasm32-wasip2`, `wasm32-wasip3` and `wasm32-wasip1-threads`"
             ));
-        }
+        };
         let Some(sdk) = wasi_sdk() else {
             fail(&format!(
                 "--target {t} needs wasi-sdk, which carries clang, wasm-ld, a libc for WebAssembly and \
@@ -123,8 +125,8 @@ impl Toolchain {
             cc: vec![bin("clang")],
             cxx: vec![bin("clang++")],
             ar: vec![bin("llvm-ar")],
-            target: Some(WASM_TRIPLE.to_string()),
-            wasm: true,
+            target: Some(wasm.triple().to_string()),
+            wasm: Some(wasm),
         }
     }
 
@@ -159,7 +161,7 @@ impl Toolchain {
     /// FMA, so this was already the difference between the two on one.
     pub fn arch_flags(&self, user: &[String]) -> Vec<String> {
         let mut out = vec!["-ffp-contract=off".to_string()];
-        if self.wasm {
+        if self.wasm.is_some() {
             out.extend(WASM_FEATURES.iter().map(|f| (*f).to_string()));
             return out;
         }
@@ -266,20 +268,34 @@ pub const WASM_LIBS: &[&str] = &[
     "-lunwind",
 ];
 
-/// The same options as the linker takes them, for the LTO backend, which
-/// is a fresh LLVM that saw none of the compile's.
+/// The same options as the LTO backend takes them at the link, which is a
+/// fresh LLVM that saw none of the compile's.
 ///
 /// `-wasm-enable-eh` is the one `-fwasm-exceptions` implied at the compile
 /// and nothing implies here. Without it the backend has exceptions off,
 /// lowers every `invoke` as a call and deletes every pad behind it, and the
 /// link still succeeds: what came out ran every `try` as if it were not
-/// there, and only under LTO.
-pub const WASM_LINK_FEATURES: &[&str] = &[
-    "-Wl,-mllvm,-wasm-enable-eh",
-    "-Wl,-mllvm,-wasm-use-legacy-eh=false",
-    "-Wl,-mllvm,-wasm-enable-sjlj",
-    "-Wl,-mllvm,-exception-model=wasm",
+/// there, and only under LTO. `wasm_link_features` is how each linker is
+/// handed them.
+pub const WASM_BACKEND_OPTIONS: &[&str] = &[
+    "-wasm-enable-eh",
+    "-wasm-use-legacy-eh=false",
+    "-wasm-enable-sjlj",
+    "-exception-model=wasm",
 ];
+
+/// `WASM_BACKEND_OPTIONS` in the spelling the link takes.
+///
+/// Two spellings. wasm-ld takes `-mllvm <option>`. A component goes through
+/// `wasm-component-ld`, whose own parser reads `-mllvm` as `-m llvm` and
+/// the option after it as a run of short flags, and which forwards
+/// `--mllvm=<option>` to wasm-ld by name.
+pub fn wasm_link_features(w: &Wasm) -> Vec<String> {
+    WASM_BACKEND_OPTIONS
+        .iter()
+        .map(|o| if w.component() { format!("-Wl,--mllvm={o}") } else { format!("-Wl,-mllvm,{o}") })
+        .collect()
+}
 
 /// Where wasi-sdk is, if it is anywhere this compiler looks.
 pub fn wasi_sdk() -> Option<PathBuf> {

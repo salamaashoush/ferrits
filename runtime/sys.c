@@ -641,7 +641,7 @@ void ts_init_argv(int argc, char **argv) {
   // runtime prints still does, and a program that mixes them wants them in
   // order.
   setvbuf(stdout, NULL, _IOLBF, 0);
-  argv_cache = ts_array_new(8, 0, &ts_elem_str);
+  argv_cache = ts_array_new(TS_PTR, 0, &ts_elem_str);
   argv_cache->rc = TS_RC_PERSISTENT;
   // process.argv[0] is the executable and [1] is the script; a compiled
   // binary has no script, so the executable is repeated to keep the familiar

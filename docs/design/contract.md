@@ -267,6 +267,15 @@ the host's and a module has none of it ([wasm.md](wasm.md)):
 - `Atomics.wait` with a timeout sleeps it out and answers `timed-out`, there
   being no second thread to notify it.
 
+**Under `--target wasm32-wasip2` and `wasm32-wasip3`**, which have sockets and
+two things the socket layer of the host has not:
+
+- `dns.lookupService` rejects with `getnameinfo EAI_FAIL` for every address,
+  `wasi:sockets` resolving a name to addresses and never an address to a
+  name; node answers `localhost` for `127.0.0.1`.
+- `socket.setBroadcast` on a datagram socket changes nothing, wasi-libc
+  declaring no `SO_BROADCAST`, where node sets it.
+
 ## Invariants a contributor keeps
 
 Each of these produced a wrong answer, a leak or a double free rather than an

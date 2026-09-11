@@ -517,30 +517,36 @@ static void sqlfn_free(void *p) {
 // to put the closure and no trampoline is needed: what sqlite calls is this,
 // and this looks the closure up. Every argument and the answer are the same
 // five-shape cell, which is a pointer at the ABI either way, so the call is a
-// switch on arity and nothing else.
+// switch on arity and nothing else. The count after the arguments is the
+// closure ABI's, which every body declares whether or not it reads it; a
+// native call would drop it on the floor and a `call_indirect` traps on a
+// signature without it.
 static void *call_closure(const TsClosureRef *c, void **a, int n) {
   void *e = c->env;
   void *f = c->code;
+  int64_t k = n;
   switch (n) {
-    case 0: return ((void *(*)(void *))f)(e);
-    case 1: return ((void *(*)(void *, void *))f)(e, a[0]);
-    case 2: return ((void *(*)(void *, void *, void *))f)(e, a[0], a[1]);
-    case 3: return ((void *(*)(void *, void *, void *, void *))f)(e, a[0], a[1], a[2]);
+    case 0: return ((void *(*)(void *, int64_t))f)(e, k);
+    case 1: return ((void *(*)(void *, void *, int64_t))f)(e, a[0], k);
+    case 2: return ((void *(*)(void *, void *, void *, int64_t))f)(e, a[0], a[1], k);
+    case 3:
+      return ((void *(*)(void *, void *, void *, void *, int64_t))f)(e, a[0], a[1], a[2], k);
     case 4:
-      return ((void *(*)(void *, void *, void *, void *, void *))f)(e, a[0], a[1], a[2],
-                                                                    a[3]);
+      return ((void *(*)(void *, void *, void *, void *, void *, int64_t))f)(e, a[0], a[1],
+                                                                             a[2], a[3], k);
     case 5:
-      return ((void *(*)(void *, void *, void *, void *, void *, void *))f)(
-          e, a[0], a[1], a[2], a[3], a[4]);
+      return ((void *(*)(void *, void *, void *, void *, void *, void *, int64_t))f)(
+          e, a[0], a[1], a[2], a[3], a[4], k);
     case 6:
-      return ((void *(*)(void *, void *, void *, void *, void *, void *, void *))f)(
-          e, a[0], a[1], a[2], a[3], a[4], a[5]);
+      return ((void *(*)(void *, void *, void *, void *, void *, void *, void *, int64_t))f)(
+          e, a[0], a[1], a[2], a[3], a[4], a[5], k);
     case 7:
-      return ((void *(*)(void *, void *, void *, void *, void *, void *, void *,
-                         void *))f)(e, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+      return ((void *(*)(void *, void *, void *, void *, void *, void *, void *, void *,
+                         int64_t))f)(e, a[0], a[1], a[2], a[3], a[4], a[5], a[6], k);
     default:
       return ((void *(*)(void *, void *, void *, void *, void *, void *, void *, void *,
-                         void *))f)(e, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+                         void *, int64_t))f)(e, a[0], a[1], a[2], a[3], a[4], a[5], a[6],
+                                             a[7], k);
   }
 }
 
@@ -692,33 +698,40 @@ static uint64_t call_step(const TsSqlAgg *g, uint64_t acc, void **a, int n) {
   const TsClosureRef *c = g->step;
   void *e = c->env;
   void *f = c->code;
+  // The count the closure ABI ends on: the accumulator and every cell.
+  int64_t k = 1 + n;
   if (g->acc_num) {
     double d = bits_num(acc);
     switch (n) {
-      case 0: return num_bits(((double (*)(void *, double))f)(e, d));
-      case 1: return num_bits(((double (*)(void *, double, void *))f)(e, d, a[0]));
+      case 0: return num_bits(((double (*)(void *, double, int64_t))f)(e, d, k));
+      case 1: return num_bits(((double (*)(void *, double, void *, int64_t))f)(e, d, a[0], k));
       case 2:
-        return num_bits(((double (*)(void *, double, void *, void *))f)(e, d, a[0], a[1]));
-      case 3:
         return num_bits(
-            ((double (*)(void *, double, void *, void *, void *))f)(e, d, a[0], a[1], a[2]));
+            ((double (*)(void *, double, void *, void *, int64_t))f)(e, d, a[0], a[1], k));
+      case 3:
+        return num_bits(((double (*)(void *, double, void *, void *, void *, int64_t))f)(
+            e, d, a[0], a[1], a[2], k));
       default:
-        return num_bits(((double (*)(void *, double, void *, void *, void *, void *))f)(
-            e, d, a[0], a[1], a[2], a[3]));
+        return num_bits(
+            ((double (*)(void *, double, void *, void *, void *, void *, int64_t))f)(
+                e, d, a[0], a[1], a[2], a[3], k));
     }
   }
   void *p = bits_ptr(acc);
   void *r;
   switch (n) {
-    case 0: r = ((void *(*)(void *, void *))f)(e, p); break;
-    case 1: r = ((void *(*)(void *, void *, void *))f)(e, p, a[0]); break;
-    case 2: r = ((void *(*)(void *, void *, void *, void *))f)(e, p, a[0], a[1]); break;
+    case 0: r = ((void *(*)(void *, void *, int64_t))f)(e, p, k); break;
+    case 1: r = ((void *(*)(void *, void *, void *, int64_t))f)(e, p, a[0], k); break;
+    case 2:
+      r = ((void *(*)(void *, void *, void *, void *, int64_t))f)(e, p, a[0], a[1], k);
+      break;
     case 3:
-      r = ((void *(*)(void *, void *, void *, void *, void *))f)(e, p, a[0], a[1], a[2]);
+      r = ((void *(*)(void *, void *, void *, void *, void *, int64_t))f)(e, p, a[0], a[1],
+                                                                          a[2], k);
       break;
     default:
-      r = ((void *(*)(void *, void *, void *, void *, void *, void *))f)(e, p, a[0], a[1],
-                                                                        a[2], a[3]);
+      r = ((void *(*)(void *, void *, void *, void *, void *, void *, int64_t))f)(
+          e, p, a[0], a[1], a[2], a[3], k);
       break;
   }
   return ptr_bits(r);
@@ -1121,7 +1134,7 @@ TsArray *ts_sqlite_columns(void *p, const TsElemOps *ops) {
   TsStatement *s = p;
   sqlite3_stmt *st = live_stmt(s);
   int n = sqlite3_column_count(st);
-  TsArray *out = ts_array_new(8, 0, ops);
+  TsArray *out = ts_array_new(tsi_elem_width(ops), 0, ops);
   for (int i = 0; i < n; i++) {
     TsRecStatementColumn *c = ts_alloc((int64_t)sizeof *c);
     c->column = named(sqlite3_column_origin_name(st, i));
@@ -1130,7 +1143,7 @@ TsArray *ts_sqlite_columns(void *p, const TsElemOps *ops) {
     c->name = ts_str_new_lit(name ? name : "");
     c->table = named(sqlite3_column_table_name(st, i));
     c->type = named(sqlite3_column_decltype(st, i));
-    memcpy(ts_array_push_slot(out), &c, 8);
+    ts_store_ptr(ts_array_push_slot(out), c);
   }
   return out;
 }

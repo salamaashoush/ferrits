@@ -307,12 +307,19 @@ static inline void ts_store_ptr(char *at, void *v) {
 
 // Whether this build carries the units a socket, a child process or a
 // postgres connection lives in. WASI preview 1 has none of the three, so a
-// WebAssembly build leaves those units out (`WASM_ABSENT` in the compiler
-// lists them), and what the loop routes to them is behind this.
-#if defined(__wasi__)
+// build for it leaves those units out (`WASIP1_ABSENT` in the compiler
+// lists them), and what the loop routes to them is behind this. Preview 2
+// has `wasi:sockets`, so a build for it carries every one of them.
+#if defined(__wasip1__)
 #define TS_HAS_SOCKETS 0
 #else
 #define TS_HAS_SOCKETS 1
+#endif
+// And whether it carries `child.c`, which needs a `fork` no WASI has.
+#if defined(__wasi__)
+#define TS_HAS_CHILD 0
+#else
+#define TS_HAS_CHILD 1
 #endif
 
 // A pointer as the word a map's value slot holds, and back. The slot is

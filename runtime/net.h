@@ -11,6 +11,22 @@
 
 #include "rt.h"
 
+#include <sys/socket.h>
+
+// A write to a peer that has gone raises SIGPIPE, and the default disposition
+// kills the process. Suppressing it per socket rather than by ignoring the
+// signal keeps the change to the sockets this runtime opens: a program that
+// also writes to a closed pipe behaves exactly as it did. Linux spells it on
+// the send and the BSDs on the socket, so both are here and each is a no-op
+// where the other one is the answer. WASI has no signals to suppress, and
+// wasi-libc, which declares the flag, refuses it on a datagram with
+// `EOPNOTSUPP`, so there it is nothing.
+#if defined(MSG_NOSIGNAL) && !defined(__wasi__)
+#define TS_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define TS_SEND_FLAGS 0
+#endif
+
 typedef struct TsPromise TsPromise;
 typedef struct TsWatch TsWatch;
 
@@ -128,6 +144,6 @@ void tsi_watch_event(void *tag, int32_t what, int32_t err);
 void tsi_reject_sock(TsPromise *p, const char *call, int err);
 void tsi_reject_addr(TsPromise *p, const char *call, int err, const char *addr,
                      int32_t port);
-void tsi_reject_lookup(TsPromise *p, int gai, const char *host);
+void tsi_reject_lookup(TsPromise *p, const char *call, int gai, const char *host);
 
 #endif

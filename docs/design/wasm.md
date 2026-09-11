@@ -194,10 +194,16 @@ preview 1 command module: `_start`, one exported memory, imports from
 `wasi_snapshot_preview1` and nothing else. It runs under wasmtime, wasmer and
 any other preview 1 host, under node through `node:wasi`, in a browser
 through a preview 1 shim, and under this compiler's own runtime by importing
-it. `tsllvm run --target wasm32-wasip1 app.ts` runs it under wasmtime with
-the working directory, `/tmp` and the zone database preopened and the
-machine's zone in `TZ`, which is what a native build sees of the same
-machine. `wasm32-wasi` is accepted as the same triple.
+it. `--target wasm32-wasip2` writes a component instead, the same code
+wrapped for a preview 2 host with `wasi:sockets` among its imports, which is
+what turns the network on, and `--target wasm32-wasip3` is the same again
+over the preview 3 libc; [Preview 2 and 3](#preview-2-and-3-a-socket) is
+what the two carry that the first does not. `tsllvm run --target <triple>
+app.ts` runs any of them under wasmtime with the working directory, `/tmp`
+and the zone database preopened, the machine's zone in `TZ`, and for a
+component the host's network, which is what a native build sees of the same
+machine. `wasm32-wasi` is accepted as the same triple as `wasm32-wasip1`,
+and `target::Wasm::of` is every spelling.
 
 ### Which toolchain, and why not zig
 
@@ -218,6 +224,14 @@ carries clang 23, a libc with `setjmp` built over the same proposal for
 built to throw for `ada`. `toolchain::WASM_FEATURES` is the flag set:
 SIMD, tail calls and the exception proposal on, and nothing an engine may
 answer two ways, so relaxed SIMD, threads and memory64 are off.
+
+A component's link goes through `wasm-component-ld`, which wasi-sdk's
+driver selects for the preview 2 and 3 triples itself: it runs wasm-ld and
+wraps the core module with the preview 1 adapter. Its own parser reads
+`-mllvm` as `-m llvm` and the option after it as a run of short flags, so
+the four backend options `WASM_BACKEND_OPTIONS` names reach it as
+`--mllvm=<option>`, which it forwards by name, and `wasm_link_features` is
+the one place the two spellings live.
 
 ### A pointer is four bytes, and everything that followed
 
@@ -293,16 +307,20 @@ Preview 1 has files, clocks, random bytes, arguments, the environment and
 the standard streams, and a socket only where the host handed one in
 already accepted. It has no `connect`, no `listen`, no `fork`, no signals,
 no terminal and no threads. So the runtime's archive for the target leaves
-out the units that need one of those, and `WASM_ABSENT` in
-`runtime/units.rs` is the list with the reason for each. `driver::link`
-refuses a program that reaches a helper of one by the surface's name before
-anything is compiled. The refused surfaces are `node:net`, `node:http`,
-`fetch`, `node:worker_threads`, `tsllvm:parallel`, `node:child_process`,
-`node:sqlite`, `node:crypto`, `Intl`, `node:ffi`, an addon, `tsllvm:tui`,
-`tsllvm:gfx`, and a `.wasm` inside a `.wasm`. What stays is the language, the strings, the collections,
-`JSON`, `Date` and `Temporal`, `node:fs` in full, `node:path`, `node:os`,
-`node:readline`, streams, timers, promises, `node:zlib`, `URL` and
-`Buffer`.
+out the units that need one of those, and `WASM_ABSENT` and
+`WASIP1_ABSENT` in `runtime/units.rs` are the two lists with the reason for
+each: what no WASI has, and what preview 1 has not. `driver::link` refuses a
+program that reaches a helper of one by the surface's name before anything
+is compiled. Under preview 1 the refused surfaces are `node:net`,
+`node:dgram`, `node:dns`, `node:tls`, `node:http`, `node:http2`, `fetch`,
+`WebSocket`, `EventSource`, `tsllvm:sql`, `node:worker_threads`,
+`tsllvm:parallel`, `node:child_process`, `node:ffi`, an addon, `tsllvm:tui`,
+`tsllvm:gfx`, and a `.wasm` inside a `.wasm`. What stays is the language,
+the strings, the collections, `JSON`, `Date` and `Temporal`, `node:fs` in
+full, `node:path`, `node:os`, `node:readline`, streams, timers, promises,
+`node:zlib`, `URL`, `Buffer`, and, the three libraries compiling for
+wasm32, `Intl` over ICU, `node:crypto` and `crypto.subtle` over BoringSSL,
+and `node:sqlite`.
 
 Three things the loop needed. The poller is a third backend in `poll.c`
 over `poll_oneoff`, with the interest table in the file because one
@@ -315,43 +333,132 @@ when the host hands that directory in. `chmod` is accepted and changes
 nothing, there being no mode to set, which is what node does on the other
 platform without one.
 
+### Preview 2 and 3: a socket
+
+Preview 2 is a component over `wasi:cli`, `wasi:filesystem`, `wasi:clocks`
+and `wasi:sockets`, and the last is what the target was missing: `connect`,
+`listen`, UDP and a resolver. wasi-libc carries the bridge, a descriptor
+table over the component's resources with `socket`, `bind`, `connect`,
+`accept4`, `getaddrinfo` and the rest declared as POSIX declares them, and
+its `poll` is over pollables rather than descriptors, each `pollfd` becoming
+the readable or writable pollable of the stream behind it. So the third
+backend in `poll.c` is the same code on preview 2 as on preview 1; what
+changed is which units are in the archive. `TS_HAS_SOCKETS` in `rt.h` is
+now `__wasip1__`'s complement, the eleven socket units come back, `nghttp2`
+and `picohttpparser` with them, and `TS_HAS_CHILD` is the guard that used to
+share its name, `child.c` needing a `fork` no preview has. What a program is
+refused on preview 2 is `node:worker_threads`, `tsllvm:parallel`,
+`node:child_process`, `node:ffi`, an addon, the two terminal surfaces and a
+nested `.wasm`.
+
+The socket units had never been built at four bytes a pointer, and the
+sweep [above](#a-pointer-is-four-bytes-and-everything-that-followed) had
+four more things to find in them. Every array of strings or records they
+built was at stride eight, which `TS_PTR` and `tsi_elem_width` now answer.
+A closure sqlite calls, a user function or an aggregate's step, was called
+without the count the closure ABI ends on, which a native call drops on the
+floor and a `call_indirect` traps on. `TsRecWordSegment` held its boolean in
+a word where the shape holds an `i1`, which agreed on x86-64 by padding and
+put `segment` eight bytes past where a wasm32 program read it, so the C side
+is a `bool` now and `abi-check` compares it as the `i8` it is. And wasi-libc
+aligns every `sockaddr` to sixteen bytes, which made each work record
+holding one wider than the `TsWork` at its head and the cast from the
+queue's pointer to the record's a `-Wcast-align` error. `tsi_work_record`
+in `pool.h` is that cast said once, and `TsSockAddr` in `addr.h` is the two
+families this runtime opens rather than the 128 bytes `sockaddr_storage`
+reserves for every family a platform has.
+
+Two divergences belong to the platform and are named in
+[contract.md](contract.md). `wasi:sockets` resolves a name to addresses and
+never an address to a name, so `dns.lookupService` fails where node answers
+`localhost`, and wasi-libc's datagram socket has no broadcast flag, so
+`setBroadcast` changes nothing. Finding the first turned up a native one:
+`getnameinfo` was called without `NI_NAMEREQD`, so an address with no name
+answered its own digits where node throws `getnameinfo ENOTFOUND`, and the
+error named `getaddrinfo` besides. Both are node's now.
+
+The three libraries are the rest of the archive. BoringSSL compiles for
+wasm32 under its generic C paths, `-DOPENSSL_NO_ASM` said outright rather
+than left to its architecture detection finding nothing, with `getentropy`
+as its entropy and `OPENSSL_NO_SOCK` where the WASI has no `connect`; its
+123 assembly files are left out rather than compiled to as many empty
+objects. ICU knows Linux, Darwin, Windows and Emscripten and WASI is none of
+them, so it is told what wasi-libc has not: no `mmap`, which is how the data
+package would be opened from a file and never is here, and no `tzset`,
+`timezone` or `tzname`, `localtime` answering UTC whatever `TZ` says. The
+data package is the same `.incbin`, under the section directive the wasm
+assembler takes. sqlite compiles under its own `__wasi__` block with the
+amalgamation's defines unchanged, wasi-libc's single-threaded `pthread`
+stubs answering for its mutexes. The three are in every WebAssembly build,
+preview 1 included: a program that hashes or formats a number no longer
+needs a socket to be allowed to.
+
+Preview 3 is preview 2 with async: `stream`, `future`, and imports that
+return before they finish. wasi-sdk 34 ships its libc and wasmtime 48 runs
+it by default. Nothing in this runtime is written against the async
+surface; what it gets is wasi-libc's bridge over it, `poll` over a
+waitable-set and a blocking read that blocks. The whole corpus runs under
+it and answers what node answers, one row of the table below a millisecond
+or two slower, so the triple is accepted and held, and the async surface is
+there for a later runtime to reach for.
+
+wasmtime withholds the network unless asked, so `tsllvm run` and the gate
+hand a component `-Sinherit-network`, `-Stcp`, `-Sudp` and
+`-Sallow-ip-name-lookup`, which `driver::wasmtime_args` answers for both. A
+preview 1 module gets none of them, having nothing to reach the network
+with.
+
 ### What it costs
 
 `benchmarks/core` at `--release`, each the best of three, wall clock
 including the engine's start, which is 2.3 ms under wasmtime and 20 under
-node:
+node. The preview 1 and node columns are the first measurement; the other
+two previews were measured beside it, on the same machine, with the same
+binaries as `just wasm` runs:
 
 ```
-                    native   wasmtime   node    wasm/native   wasm/node
-arithmetic           17 ms      20 ms   42 ms      1.14x        0.46x
-class_dispatch      125 ms     133 ms  353 ms      1.06x        0.38x
-map_string_keys      18 ms      32 ms   57 ms      1.77x        0.56x
-closure_calls         8 ms      20 ms   35 ms      2.51x        0.56x
-array_reads           6 ms      15 ms   34 ms      2.57x        0.45x
-allocation_rc         5 ms      13 ms   38 ms      2.47x        0.34x
-promise_await         2 ms       6 ms   36 ms      3.53x        0.16x
-object_fields         3 ms      12 ms   29 ms      3.88x        0.42x
+                    native   wasmtime   node    wasm/native   wasm/node    p2     p3
+arithmetic           17 ms      20 ms   42 ms      1.14x        0.46x    20 ms  20 ms
+class_dispatch      125 ms     133 ms  353 ms      1.06x        0.38x   132 ms 132 ms
+map_string_keys      18 ms      32 ms   57 ms      1.77x        0.56x    32 ms  32 ms
+closure_calls         8 ms      20 ms   35 ms      2.51x        0.56x    20 ms  20 ms
+array_reads           6 ms      15 ms   34 ms      2.57x        0.45x    16 ms  16 ms
+allocation_rc         5 ms      13 ms   38 ms      2.47x        0.34x    13 ms  16 ms
+promise_await         2 ms       6 ms   36 ms      3.53x        0.16x     7 ms   8 ms
+object_fields         3 ms      12 ms   29 ms      3.88x        0.42x    13 ms  13 ms
 ```
 
 Compute is within fifteen percent of native. The allocation-heavy rows are two to
 four times native, which is the difference between LLVM's code and
 Cranelift's over the same bump allocator plus the bounds check on every
-load, and every row is under half of node. A hello world is 54 KB and a
-program with classes, a map, a throw and `JSON.stringify` is 80.
+load, and every row is under half of node. A component costs nothing on
+compute and a millisecond on the rows that are all allocation, which is the
+adapter's `cabi_realloc` in front of the same bump allocator. What it costs
+is size: a hello world is 45 KB as a preview 1 module, 86 as a preview 2
+component and 105 as preview 3, the difference being the adapter and the
+libc's bridge; `hello.ts` with a class, a map, a throw and
+`JSON.stringify` is 73, 115 and 134.
 
 ### How it is held
 
-`just wasm` is the `wasm` group. Every example and every conformance
-fixture is built for the target, run under wasmtime with the working
-directory, `/tmp` and the zone database preopened, and held to node's
-output and exit status. Then the same module runs again, imported by a
-native program the gate writes beside it and started through `node:wasi`,
-which is this compiler's own reader running this compiler's own output. A
-program the target refuses passes with the refusal as its note, since the
-refusal is the contract. `engine-lacks: wasi` marks the five fixtures
-whose observable belongs to the machine: errno numbering, file modes, a
-symlink to an absolute path, `statfs`, and `os.platform()`. The group
-skips with a sentence where wasmtime or wasi-sdk is missing.
+`just wasm` is the `wasm` group, four checks per program. Every example
+and every conformance fixture is built for preview 1, run under wasmtime
+with the working directory, `/tmp` and the zone database preopened, and
+held to node's output and exit status. Then the same module runs again,
+imported by a native program the gate writes beside it and started through
+`node:wasi`, which is this compiler's own reader running this compiler's
+own output. Then the program is built for preview 2 and for preview 3 and
+each component is run under wasmtime with the network as well, and held to
+node again; nothing hosts those, a component being what no preview 1
+reader imports. A program the target refuses passes with the refusal as its
+note, since the refusal is the contract. `engine-lacks: wasi` marks the six
+fixtures whose observable belongs to the machine: errno numbering, file
+modes, a symlink to an absolute path, `statfs`, `os.platform()`, and a
+reverse lookup. Of the 284 programs, 258 are compared on preview 1 and 17
+refused; on preview 2 and 3 it is 270 and 5, the five being three that
+start a worker, one addon and one child process. The group skips with a
+sentence where wasmtime or wasi-sdk is missing, and the preview 3 checks
+where wasmtime is older than 48.
 
 Running the compiler's output through its own reader found three faults
 in the reader that its own fixtures had not. A body reaching its `throw`
@@ -363,16 +470,16 @@ fixed, and the second half of this group is what holds them.
 
 ## What is left
 
-Under the target, in the order they are worth doing. `Intl` over ICU,
-which compiles for wasm32 and is a matter of the unit list and the data
-object. `node:crypto` over BoringSSL, which wants its generic C paths and
-`getentropy`. `node:sqlite` with the amalgamation's WASI flags. A
-`wasm-opt` pass after the link where binaryen is on the path, which is
-worth measuring before it is on by default. Threads over
-`wasm32-wasip1-threads` once the counting is written for a shared memory.
-A browser build of `tsllvm:gfx`, which is raylib's own web platform under
-Emscripten and a different host from WASI. A `.wasm` inside a `.wasm`
-build is refused, the reader's IR being the native personality's shape.
+Under the target, in the order they are worth doing. Threads over
+`wasm32-wasip1-threads`, whose sysroot wasi-sdk ships and whose engine
+wasmtime removed in 47, so what runs one is wasmtime 36, the long-term
+release supported until August 2027. A `wasm-opt` pass after the link where
+binaryen is on the path, which is worth measuring before it is on by
+default. Preview 3's async surface, which wasi-libc bridges today and a
+runtime written against `stream` and `future` would not need bridged. A
+browser build of `tsllvm:gfx`, which is raylib's own web platform under
+Emscripten and a different host from WASI. A `.wasm` inside a `.wasm` build
+is refused, the reader's IR being the native personality's shape.
 
 Under the reader, validation beyond operand types: stack height, the
 arity a branch carries, whether a `br` target's types match, and the

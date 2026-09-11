@@ -154,22 +154,22 @@ int32_t ts_net_is_ipv6(TsString *s) { return tsi_ip_kind(s) == 6; }
 // keeping that out of here is what lets a caller with a numeric destination
 // skip the thread entirely.
 
-void tsi_addr_text(const struct sockaddr_storage *ss, char *out, size_t n,
+void tsi_addr_text(const TsSockAddr *ss, char *out, size_t n,
                    int32_t *port) {
   out[0] = '\0';
   *port = 0;
-  if (ss->ss_family == AF_INET) {
-    const struct sockaddr_in *a = (const struct sockaddr_in *)(const void *)ss;
+  if (ss->sa.sa_family == AF_INET) {
+    const struct sockaddr_in *a = &ss->in;
     inet_ntop(AF_INET, &a->sin_addr, out, (socklen_t)n);
     *port = (int32_t)ntohs(a->sin_port);
-  } else if (ss->ss_family == AF_INET6) {
-    const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)(const void *)ss;
+  } else if (ss->sa.sa_family == AF_INET6) {
+    const struct sockaddr_in6 *a = &ss->in6;
     inet_ntop(AF_INET6, &a->sin6_addr, out, (socklen_t)n);
     *port = (int32_t)ntohs(a->sin6_port);
   }
 }
 
-int tsi_addr_parse(TsString *host, int32_t port, struct sockaddr_storage *ss,
+int tsi_addr_parse(TsString *host, int32_t port, TsSockAddr *ss,
                    socklen_t *len) {
   int32_t kind = tsi_ip_kind(host);
   if (kind == 0) return 0;
@@ -192,14 +192,14 @@ int tsi_addr_parse(TsString *host, int32_t port, struct sockaddr_storage *ss,
 
   memset(ss, 0, sizeof *ss);
   if (kind == 4) {
-    struct sockaddr_in *a = (struct sockaddr_in *)(void *)ss;
+    struct sockaddr_in *a = &ss->in;
     if (inet_pton(AF_INET, buf, &a->sin_addr) != 1) return 0;
     a->sin_family = AF_INET;
     a->sin_port = htons((uint16_t)port);
     *len = sizeof *a;
     return 1;
   }
-  struct sockaddr_in6 *a = (struct sockaddr_in6 *)(void *)ss;
+  struct sockaddr_in6 *a = &ss->in6;
   if (inet_pton(AF_INET6, buf, &a->sin6_addr) != 1) return 0;
   a->sin6_family = AF_INET6;
   a->sin6_port = htons((uint16_t)port);

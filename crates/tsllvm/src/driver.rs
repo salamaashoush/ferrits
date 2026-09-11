@@ -319,10 +319,10 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     }
     // The same, for everything a WebAssembly build leaves out: said by the
     // surface's name while the program is still the subject.
-    if tc.wasm
-        && let Some(why) = wasm_refusal(ir)
+    if let Some(w) = &tc.wasm
+        && let Some(why) = wasm_refusal(ir, w)
     {
-        fail(&format!("--target {}: {why}", crate::toolchain::WASM_TRIPLE));
+        fail(&format!("--target {}: {why}", w.triple()));
     }
 
     let dir = scratch_dir();
@@ -430,14 +430,12 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // The locale data this program reaches, sliced to it and compiled beside
     // its own object rather than shared. `NEXT-ICU.md` has the two axes; this
     // is the one worth 31.6 MB.
-    if !tc.wasm
-        && let Some(o) = icu_data_object(&dir, ir, &module.icu, &opts.icu, opt, tc)
-    {
+    if let Some(o) = icu_data_object(&dir, ir, &module.icu, &opts.icu, opt, tc) {
         objects.push(o);
     }
-    if tc.wasm {
+    if let Some(w) = &tc.wasm {
         let strip = !(sanitize || opts.rc_check || debug_symbols);
-        link_wasm(&WasmLink { objects: &objects, runtime: &runtime, asm_flags: &asm_flags, ldflags_user: &ldflags_user, strip }, tc, exe);
+        link_wasm(&WasmLink { objects: &objects, runtime: &runtime, asm_flags: &asm_flags, ldflags_user: &ldflags_user, strip }, tc, w, exe);
         drop_scratch(&dir);
         return;
     }
@@ -568,32 +566,51 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
 /// Runs a linked program with its arguments and exits with its status.
 ///
 /// A `.wasm` runs under wasmtime with what a native build would see of the
-/// machine handed in: the working directory, `/tmp`, and the zone database
-/// with the machine's own zone named, since wasi-libc answers UTC for a
-/// module told nothing. The arguments after it are the program's.
-pub fn run(exe: &Path, args: &[String]) -> ! {
+/// machine handed in, which `wasmtime_args` is. The arguments after it are
+/// the program's.
+pub fn run(exe: &Path, args: &[String], tc: &Toolchain) -> ! {
     let path = if exe.is_absolute() { exe.to_path_buf() } else { PathBuf::from(".").join(exe) };
-    let mut cmd = if path.extension().is_some_and(|e| e == "wasm") {
-        let Some(wasmtime) = crate::toolchain::wasmtime() else {
-            fail("running a WebAssembly build needs wasmtime, on the path or under ~/.wasmtime/bin");
-        };
-        let mut c = Command::new(wasmtime);
-        c.arg("run").arg("--dir=.");
-        for dir in ["/tmp", "/usr/share/zoneinfo"] {
-            if Path::new(dir).is_dir() {
-                c.arg(format!("--dir={dir}"));
-            }
+    let mut cmd = match &tc.wasm {
+        Some(w) => {
+            let Some(wasmtime) = crate::toolchain::wasmtime() else {
+                fail("running a WebAssembly build needs wasmtime, on the path or under ~/.wasmtime/bin");
+            };
+            let mut c = Command::new(wasmtime);
+            c.args(wasmtime_args(w)).arg(&path);
+            c
         }
-        if let Some(zone) = crate::toolchain::host_zone() {
-            c.arg(format!("--env=TZ={zone}"));
-        }
-        c.arg(&path);
-        c
-    } else {
-        Command::new(path)
+        None => Command::new(path),
     };
     let code = cmd.args(args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
     std::process::exit(code);
+}
+
+/// What wasmtime is told, so a module sees of the machine what a native
+/// build would.
+///
+/// The working directory, `/tmp`, and the zone database with the machine's
+/// own zone named, since wasi-libc answers UTC for a module told nothing. A
+/// preview 2 or 3 build is also handed the host's network, TCP, UDP and the
+/// resolver, which is what its `wasi:sockets` imports reach and what
+/// wasmtime withholds unless asked. The gate runs a module with the same
+/// arguments, so a program behaves under `tsllvm run` as it does under
+/// `just wasm`.
+pub fn wasmtime_args(w: &crate::target::Wasm) -> Vec<String> {
+    let mut v = vec!["run".to_string(), "--dir=.".to_string()];
+    for dir in ["/tmp", "/usr/share/zoneinfo"] {
+        if Path::new(dir).is_dir() {
+            v.push(format!("--dir={dir}"));
+        }
+    }
+    if let Some(zone) = crate::toolchain::host_zone() {
+        v.push(format!("--env=TZ={zone}"));
+    }
+    if w.sockets() {
+        for s in ["inherit-network", "tcp", "udp", "allow-ip-name-lookup"] {
+            v.push(format!("-S{s}"));
+        }
+    }
+    v
 }
 
 /// The link of a WebAssembly build, which shares the program's objects and
@@ -616,11 +633,11 @@ struct WasmLink<'a> {
     strip: bool,
 }
 
-fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, exe: &Path) {
+fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: &Path) {
     let mut cc = tc.command(false);
     // The compile flags, less the `-mllvm` pairs, which the link has no
-    // backend run to hand them to and warns about; `WASM_LINK_FEATURES` is
-    // the same two options in the spelling the linker takes.
+    // backend run to hand them to and warns about; `wasm_link_features` is
+    // the same options in the spelling the linker takes.
     let mut skip = false;
     let flags = link.asm_flags.iter().filter(|f| {
         if skip {
@@ -634,7 +651,7 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, exe: &Path) {
         true
     });
     cc.args(flags);
-    cc.args(crate::toolchain::WASM_LINK_FEATURES);
+    cc.args(crate::toolchain::wasm_link_features(w));
     let status = cc
         .args(link.objects)
         .args(link.runtime)
@@ -661,10 +678,10 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, exe: &Path) {
 /// call is indented and a declaration lives in a header. That is the one
 /// place the two are joined, and joining them by the table would need each
 /// row to say which unit defines it, which nothing else wants to know.
-fn wasm_refusal(ir: &str) -> Option<String> {
+fn wasm_refusal(ir: &str, w: &crate::target::Wasm) -> Option<String> {
     let root = crate::runtime_dir();
     let mut absent: Vec<(String, &'static str)> = Vec::new();
-    for (unit, why) in crate::runtime::units::WASM_ABSENT {
+    for (unit, why) in crate::runtime::units::wasm_absent_units(w) {
         let Ok(text) = std::fs::read_to_string(root.join(unit)) else { continue };
         for line in text.lines() {
             let Some(c) = line.chars().next() else { continue };

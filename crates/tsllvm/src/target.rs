@@ -12,7 +12,9 @@
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Target {
-    /// A WebAssembly build, which is `wasm32-wasip1` and nothing else yet.
+    /// A WebAssembly build. Which WASI it is for is `Wasm`'s question and
+    /// the toolchain's; the layouts and the emitter are the same for all of
+    /// them.
     pub wasm: bool,
     /// How wide a pointer is, which is every counted value, every closure and
     /// every `unknown`.
@@ -47,8 +49,77 @@ impl Target {
     }
 }
 
-/// Whether a triple is the WebAssembly one, under any of the spellings the
+/// Whether a triple is a WebAssembly one, under any of the spellings the
 /// toolchains use for it.
 pub fn is_wasm(triple: &str) -> bool {
     triple.starts_with("wasm32-")
+}
+
+/// Which WASI a WebAssembly build is for.
+///
+/// Preview 1 is the syscall-shaped one: a core module importing
+/// `wasi_snapshot_preview1`, which every host speaks, including browsers
+/// through a shim and this compiler's own reader. Preview 2 is a component
+/// over `wasi:cli`, `wasi:sockets` and the rest, and the value of it is
+/// `connect` and `listen`. Preview 3 is preview 2 with async: `stream`,
+/// `future` and imports that return before they finish.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wasi {
+    P1,
+    P2,
+    P3,
+}
+
+/// What a WebAssembly build is for: which WASI, and whether it is the
+/// threaded form of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Wasm {
+    pub wasi: Wasi,
+    /// `wasm32-wasip1-threads`: a shared memory, real `pthread`s over
+    /// `wasi:thread-spawn`, and every module binding a thread-local.
+    pub threads: bool,
+}
+
+impl Wasm {
+    /// The build a triple names, or `None` for a spelling this compiler has
+    /// not built for.
+    ///
+    /// `wasm32-wasi` is the older name of preview 1.
+    pub fn of(triple: &str) -> Option<Wasm> {
+        let wasi = match triple {
+            "wasm32-wasip1" | "wasm32-wasi" | "wasm32-unknown-wasi" | "wasm32-unknown-wasip1" => Wasi::P1,
+            "wasm32-wasip2" | "wasm32-unknown-wasip2" => Wasi::P2,
+            "wasm32-wasip3" | "wasm32-unknown-wasip3" => Wasi::P3,
+            "wasm32-wasip1-threads" | "wasm32-wasi-threads" | "wasm32-unknown-wasip1-threads" => {
+                return Some(Wasm { wasi: Wasi::P1, threads: true });
+            }
+            _ => return None,
+        };
+        Some(Wasm { wasi, threads: false })
+    }
+
+    /// The triple in the spelling wasi-sdk's clang takes.
+    ///
+    /// It selects the sysroot and, for a component, the linker that wraps it.
+    pub fn triple(&self) -> &'static str {
+        match (self.wasi, self.threads) {
+            (Wasi::P1, false) => "wasm32-wasip1",
+            (Wasi::P1, true) => "wasm32-wasip1-threads",
+            (Wasi::P2, _) => "wasm32-wasip2",
+            (Wasi::P3, _) => "wasm32-wasip3",
+        }
+    }
+
+    /// Whether the output is a component rather than a core module.
+    ///
+    /// A component is what a preview 2 or 3 host runs and what nothing that
+    /// speaks preview 1 can import.
+    pub fn component(&self) -> bool {
+        self.wasi != Wasi::P1
+    }
+
+    /// Whether the WASI has `connect` and `listen`, which preview 1 has not.
+    pub fn sockets(&self) -> bool {
+        self.wasi != Wasi::P1
+    }
 }

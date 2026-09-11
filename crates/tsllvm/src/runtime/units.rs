@@ -7,6 +7,7 @@ use super::pack::{
     locate_boringssl, locate_boringssl_asm, locate_icu, locate_runtime, locate_vendor,
     locate_vendor_cxx,
 };
+use crate::target::Wasm;
 use crate::toolchain::Toolchain;
 
 /// One translation unit of the runtime: where it is, what it is compiled with,
@@ -154,6 +155,18 @@ pub fn runtime_units(
         "-fno-asynchronous-unwind-tables".into(),
         "-Wa,--noexecstack".into(),
     ];
+    // A WebAssembly build takes the generic C paths, said outright rather
+    // than left to the arch detection finding nothing, and draws its entropy
+    // through `getentropy`, which is BoringSSL's default for a platform it
+    // does not name and which wasi-libc has over `random_get`. Where the
+    // WASI has no `connect` the socket BIO is left out as well, since
+    // wasi-libc declares neither the call nor `SO_KEEPALIVE` there.
+    if let Some(w) = &tc.wasm {
+        bssl_flags.push("-DOPENSSL_NO_ASM".into());
+        if !w.sockets() {
+            bssl_flags.push("-DOPENSSL_NO_SOCK".into());
+        }
+    }
     // Not instrumented, even under `--sanitize`.
     //
     // What that gate is for is this project's own memory operations, and
@@ -216,6 +229,21 @@ pub fn runtime_units(
         // under ours.
         "-w".into(),
     ];
+    // ICU knows Linux, Darwin, Windows and Emscripten and reaches for what
+    // each has; WASI is none of them, so it is told what wasi-libc has not.
+    // No `mmap`, which is how the data package would be opened from a file
+    // and never is here, the package being linked in; no `tzset`,
+    // `timezone` or `tzname`, `localtime` answering UTC whatever `TZ` says,
+    // so `putil.cpp` computes the offset itself and reads the zone from
+    // `TZ`; and `signal.h` behind the emulation macro, the same one every
+    // unit of the runtime takes.
+    if tc.wasm.is_some() {
+        icu_flags.extend(
+            ["-D_WASI_EMULATED_SIGNAL", "-DU_HAVE_MMAP=0", "-DU_HAVE_TZSET=0", "-DU_HAVE_TIMEZONE=0", "-DU_HAVE_TZNAME=0"]
+                .into_iter()
+                .map(String::from),
+        );
+    }
 
     // Per-function sections are what make a hashing program 30,944 bytes
     // rather than 1,551,120, and they are also what a FIPS build cannot have:
@@ -363,12 +391,14 @@ pub fn runtime_units(
             !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
         });
     }
-    // And a WebAssembly build leaves out every unit that needs what WASI
-    // preview 1 has not got, which `WASM_ABSENT` lists by unit with the
-    // reason; `driver::link` refuses a program that reaches one by the name
-    // of the surface, before anything is compiled.
-    if tc.wasm {
-        units.retain(|u| !wasm_absent(&u.name));
+    // And a WebAssembly build leaves out every unit that needs what its
+    // WASI has not got, which `WASM_ABSENT` and `WASIP1_ABSENT` list by
+    // unit with the reason; `driver::link` refuses a program that reaches
+    // one by the name of the surface, before anything is compiled.
+    // BoringSSL's assembly is every one of its files guarding itself on an
+    // architecture that is not this one, so it would be 123 empty objects.
+    if let Some(w) = &tc.wasm {
+        units.retain(|u| !wasm_absent(&u.name, w) && u.kind() != "boringssl-asm");
     }
 
     // Source-location macros and debug paths must agree when an unchanged
@@ -380,38 +410,37 @@ pub fn runtime_units(
     units
 }
 
-/// Whether a unit is left out of a WebAssembly build.
-pub fn wasm_absent(name: &str) -> bool {
-    if WASM_ABSENT.iter().any(|(u, _)| *u == name) {
-        return true;
-    }
-    WASM_ABSENT_VENDOR.iter().any(|dir| name.starts_with(dir))
+/// Whether a unit is left out of a WebAssembly build for `w`.
+pub fn wasm_absent(name: &str, w: &Wasm) -> bool {
+    wasm_absent_units(w).any(|(u, _)| u == name)
+        || wasm_absent_vendor(w).any(|dir| name.starts_with(dir))
 }
 
-/// The runtime units a WebAssembly build leaves out, each with why.
+/// The runtime units a WebAssembly build for `w` leaves out, each with why.
+///
+/// What no WASI has, and what preview 1 has not.
+pub fn wasm_absent_units(w: &Wasm) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let sockets: &[(&str, &str)] = if w.sockets() { &[] } else { WASIP1_ABSENT };
+    WASM_ABSENT.iter().chain(sockets).copied()
+}
+
+/// The vendored directories that go with them.
+pub fn wasm_absent_vendor(w: &Wasm) -> impl Iterator<Item = &'static str> {
+    let sockets: &[&str] = if w.sockets() { &[] } else { WASIP1_ABSENT_VENDOR };
+    WASM_ABSENT_VENDOR.iter().chain(sockets).copied()
+}
+
+/// The runtime units every WebAssembly build leaves out, each with why.
 ///
 /// `driver::link` reads the reason back to a program: an `import` of one
 /// of these under `--target wasm32-wasip1` is refused by name rather than
 /// left to the linker, which would say it as a page of undefined symbols.
 ///
-/// WASI preview 1 has files, clocks, random bytes, arguments, the
-/// environment and standard streams, and a socket only where the host
-/// handed one in already accepted. It has no `connect`, no `listen`, no
-/// `fork`, no signals, no terminal and no threads. So everything below is
-/// one of those, or a library that is.
+/// WASI has files, clocks, random bytes, arguments, the environment and
+/// standard streams, and from preview 2 sockets. It has no `fork`, no
+/// signals, no terminal, and no threads outside the threaded triple. So
+/// everything below is one of those, or a library that is.
 pub const WASM_ABSENT: &[(&str, &str)] = &[
-    ("net.c", "`node:net`: WASI preview 1 has no `connect` and no `listen`"),
-    ("dgram.c", "`node:dgram`: WASI preview 1 has no UDP socket"),
-    ("dns.c", "`node:dns`: WASI preview 1 has no resolver and no socket to ask one"),
-    ("tls.c", "`node:tls`: there is no socket for it to be a transform on"),
-    ("http.c", "`node:http`: WASI preview 1 has no `listen`"),
-    ("httpc.c", "`fetch`: WASI preview 1 has no `connect`"),
-    ("http2.c", "`node:http2`: WASI preview 1 has no socket"),
-    ("ws.c", "`WebSocket`: WASI preview 1 has no socket"),
-    ("sse.c", "server-sent events: WASI preview 1 has no socket"),
-    ("eventsource.c", "`EventSource`: WASI preview 1 has no socket"),
-    ("pg.c", "`tsllvm:sql`: WASI preview 1 has no socket"),
-    ("sqlite.c", "`node:sqlite`: not built for WebAssembly yet"),
     ("child.c", "`node:child_process`: WASI has no `fork` and no `posix_spawn`"),
     ("pty.c", "a pseudo-terminal: WASI has no terminal"),
     ("tui.c", "`tsllvm:tui`: WASI has no terminal to put in raw mode"),
@@ -423,9 +452,6 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("napi_async.c", "a Node-API addon: it is native code, and this build is not"),
     ("wasm.c", "a WebAssembly module inside a WebAssembly build: not built yet"),
     ("wasi.c", "`node:wasi` inside a WebAssembly build: not built yet"),
-    ("intl.c", "`Intl`: ICU is not built for WebAssembly yet"),
-    ("crypto.c", "`node:crypto`: BoringSSL is not built for WebAssembly yet"),
-    ("subtle.c", "`crypto.subtle`: BoringSSL is not built for WebAssembly yet"),
     ("gfx.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
     ("gfx_core.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
     ("gfx_shapes.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
@@ -437,17 +463,32 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("gfx_gui.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
 ];
 
-/// The vendored directories that go with them.
-pub const WASM_ABSENT_VENDOR: &[&str] = &[
-    "vendor/boringssl/",
-    "vendor/icu/",
-    "vendor/nghttp2/",
-    "vendor/sqlite/",
-    "vendor/raylib/",
-    "vendor/raygui/",
-    "vendor/termbox2/",
-    "vendor/picohttpparser/",
+/// The units a preview 1 build leaves out on top of those: everything over
+/// a socket.
+///
+/// Preview 1 has a socket only where the host handed one in already
+/// accepted, and no `connect`, no `listen` and no resolver; preview 2 has
+/// `wasi:sockets` with all three, so `wasm32-wasip2` carries every one of
+/// these.
+pub const WASIP1_ABSENT: &[(&str, &str)] = &[
+    ("net.c", "`node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both"),
+    ("dgram.c", "`node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one"),
+    ("dns.c", "`node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both"),
+    ("tls.c", "`node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one"),
+    ("http.c", "`node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it"),
+    ("httpc.c", "`fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it"),
+    ("http2.c", "`node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
+    ("ws.c", "`WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
+    ("sse.c", "server-sent events: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
+    ("eventsource.c", "`EventSource`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
+    ("pg.c", "`tsllvm:sql`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
 ];
+
+/// The vendored directories no WebAssembly build carries.
+pub const WASM_ABSENT_VENDOR: &[&str] = &["vendor/raylib/", "vendor/raygui/", "vendor/termbox2/"];
+
+/// The two that only the socket units read.
+pub const WASIP1_ABSENT_VENDOR: &[&str] = &["vendor/nghttp2/", "vendor/picohttpparser/"];
 
 pub(super) fn source_prefix_map(root: &Path) -> String {
     format!("-ffile-prefix-map={}=/tsllvm/runtime", root.display())

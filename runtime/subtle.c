@@ -310,7 +310,7 @@ TsString *ts_cryptokey_hash(TsCryptoKey *k) {
 // array of strings needs no shape the runtime cannot name: every one of them
 // walks `ts_elem_str`, which is `collections.h`'s own.
 TsArray *ts_cryptokey_usages(TsCryptoKey *k) {
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   const char *p = k->usages;
   while (*p) {
     const char *comma = strchr(p, ',');
@@ -319,7 +319,7 @@ TsArray *ts_cryptokey_usages(TsCryptoKey *k) {
     memcpy(copy, p, n);
     copy[n] = 0;
     TsString *s = tsi_str_known(copy, (int64_t)n, (int64_t)n);
-    memcpy(ts_array_push_slot(out), &s, 8);
+    ts_store_ptr(ts_array_push_slot(out), s);
     if (!comma) break;
     p = comma + 1;
   }
