@@ -231,8 +231,73 @@ builds as a component is imported by a native program and started through
 answer to compare, which is the corpus wasmtime is held to.
 `tests/wasm/component/` is a component that is not this compiler's output:
 a twelve-line core module wrapped by wasm-tools, writing one line through
-`wasi:io/streams`. What is not hosted is a preview 3 component, whose
-imports are the async half of WASI.
+`wasi:io/streams`.
+
+## One host, three ABIs
+
+There is one WASI host, and three ways a module reaches it. Preview 1 is
+forty-six flat calls with an errno. 0.2 is the canonical ABI, resources in
+a handle table and a pollable to block on. 0.3 is the canonical ABI again
+with the asynchronous half turned on: a call may answer a subtask instead
+of a value, a stream or a future carries bytes between the guest and the
+host in either direction, and a waitable set is what the guest blocks on
+until one of them moves. What a file, a socket, a clock or a directory
+*does* is the same in all three, so it is decided once. `runtime/wasi.c`
+is the host, with the descriptors in the preopens sandbox, one handle
+table, the streams over descriptors, the sockets, the clocks and the
+resolver. `wasi1.c`, `wasi2.c` and `wasi3.c` are the adapters, each
+decoding what its version passes and laying out what the host answered the
+way its version fixes. `wasi_host.h` is the line between them: a
+`tsi_wasi_` function is a thing the host does, and a `ts_wasi` function
+with a version in its name is one ABI's spelling of it. On the reader's
+side the same rule holds. `host.rs` is every call the three versions have,
+one row each with the helper it is, and the flat signature a module is
+held to is read off the helper's own row in `rt/wasi.rs`, so no signature
+is written twice.
+
+The third adapter is the one that needed designing. A 0.3 module keeps its
+stack pointer in the first of the two context slots the async ABI gives a
+thread, and wasi-libc's `cabi_realloc` hook takes the slot being zero as
+the sign it was called from the host. So the host zeroes both slots around
+every `cabi_realloc` it calls and around each export it calls, and puts
+them back after, which is what wasmtime does and what the libc's hook
+asserts. A call of an `async func` is one helper whichever way the
+component lowered it. The helper answers the packed subtask status; a
+synchronous lowering waits it out through `ts_wasi3_block` before the
+thunk returns, and an asynchronous one hands the status back. Where more
+than four flat words spilled to a record, the thunk loads its parameters
+back out of it, with a `select` per variant slot rather than a branch.
+Every canonical built-in is a thunk over one helper, the element type of a
+stream or future going as two constants: its size, and its alignment with
+a bit for a number and a bit for a type holding pointers. A stream of
+numbers between two ends of one instance is a copy between two buffers. A
+stream of strings between two instances would need relowering and is
+refused by name, and a stream of anything but numbers within one instance
+is what the ABI itself forbids for now, and traps here as it traps in
+wasmtime.
+
+The host makes progress only while the guest is inside a call: a copy or
+a subtask that cannot finish now records the descriptor or the deadline it
+waits on, and `waitable-set.wait` polls those together and completes what
+is ready before delivering the first event. A set holding nothing the host
+can finish is a deadlock, and it traps rather than hangs. A stream the host
+produces reads what the descriptor gives into the guest's buffer. A stream
+the host consumes writes the guest's buffer to the descriptor as far as it
+takes now and the rest when it is writable, and dropping the guest's
+writable end of a socket's `send` stream shuts the socket's write side, as
+wasmtime does, which is how the peer sees the end of the data. The future
+beside such a stream settles when the stream is over, with the interface's
+own error code where a read or a write failed. A `run` lifted `async` is
+driven too: a stackful one answers through `task.return`, and a callback
+one is called with each event until it exits.
+
+The gate is `hosted p3`, the same corpus as `hosted p2`: all 284 hold.
+`tests/wasm/component3/` writes one line through a `stream<u8>`, and
+`tests/wasm/async3/` is the async half by hand: a timer subtask waited
+through a set, a rendezvous of two ends of one stream, a cancelled read, a
+future whose reader went first, an error context, each writing a letter.
+wasmtime 48 runs both components to the same lines, which is how the
+expectations were checked.
 
 ## An import is a source file's export
 
@@ -373,12 +438,14 @@ byte.
   rule for the order. A `v128` or a reference crossing into TypeScript in
   either direction, and a tag carrying a `v128` or an `exnref`.
 - **Of a component.** A resource the component defines itself, a nested
-  component with definitions of its own, the async built-ins and the
-  `stream` and `future` types, a string encoding other than UTF-8, an
-  import that is not a `wasi:*` interface, and a `wasi:*` interface at a
-  version other than 0.2, which is what a `wasm32-wasip3` build carries.
-  Each is named at its byte, and a preview 3 build is told which target
-  produces what the reader hosts.
+  component with definitions of its own, a string encoding other than
+  UTF-8, an import that is not a `wasi:*` interface, a `wasi:*` interface
+  at a version other than 0.2 or 0.3, the `thread.*` built-ins, which no
+  toolchain builds yet, and `wasi:http`, which no program this compiler
+  builds imports. A stream of strings or lists between two instances,
+  which would need relowering, and a stream or future of anything but
+  numbers within one instance, which the ABI forbids. Each is named at its
+  byte.
 
 ## The one divergence
 
@@ -619,7 +686,8 @@ surface; what it gets is wasi-libc's bridge over it, `poll` over a
 waitable-set and a blocking read that blocks. The whole corpus runs under
 it and answers what node answers, one row of the table below a millisecond
 or two slower, so the triple is accepted and held, and the async surface is
-there for a later runtime to reach for.
+there for a later runtime to reach for. The reader hosts the result, under
+[One host, three ABIs](#one-host-three-abis).
 
 wasmtime withholds the network unless asked, so `tsllvm run` and the gate
 hand a component `-Sinherit-network`, `-Stcp`, `-Sudp` and
@@ -784,7 +852,7 @@ libc's bridge; `hello.ts` with a class, a map, a throw and
 
 ### How it is held
 
-`just wasm` is the `wasm` group, five checks per program. Every example
+`just wasm` is the `wasm` group, six checks per program. Every example
 and every conformance fixture is built for preview 1, run under wasmtime
 with the working directory, `/tmp` and the zone database preopened, and
 held to node's output and exit status. Then the same module runs again,
@@ -792,9 +860,8 @@ imported by a native program the gate writes beside it and started through
 `node:wasi`, which is this compiler's own reader running this compiler's
 own output. Then the program is built for preview 2 and for preview 3 and
 each component is run under wasmtime with the network as well, and held to
-node again, and the preview 2 component is hosted by the reader the same
-way the module was. Nothing hosts the preview 3 one yet, its imports being
-the async half of WASI. A program the target refuses passes with the
+node again, and each component is hosted by the reader the same way the
+module was. A program the target refuses passes with the
 refusal as its note, since the refusal is the contract. `engine-lacks: wasi` marks the six
 fixtures whose observable belongs to the machine: errno numbering, file
 modes, a symlink to an absolute path, `statfs`, `os.platform()`, and a
@@ -833,10 +900,9 @@ it and so a link in two steps. Preview 3's async surface, which wasi-libc
 bridges today and a runtime written against `stream` and `future` would not
 need bridged, and preview 3's cooperative threads once wasi-sdk builds
 them, which is where a threaded module goes when the engines that run
-wasi-threads are gone. Under the reader, a preview 3 component hosted,
-which is the waitable set, `stream` and `future` over the loop, and which
-decides whether preview 3 is a second interface set or preview 2 with the
-async primitives beside it. A browser build of `tsllvm:gfx`, which is raylib's
+wasi-threads are gone. Under the reader, `wasi:http`, whose 0.3 shape is
+a request and a response over the same streams and which nothing this
+compiler builds imports yet. A browser build of `tsllvm:gfx`, which is raylib's
 own web platform under Emscripten and a different host from WASI. A `.wasm`
 inside a `.wasm` build is refused, the reader's IR being the native
 personality's shape.

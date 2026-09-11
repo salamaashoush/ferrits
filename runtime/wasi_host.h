@@ -66,6 +66,13 @@ static inline uint64_t tsi_wasi_get_u64(const char *p) {
   return v;
 }
 
+// The two context slots the async ABI gives a guest thread, which is
+// where a 0.3 module keeps its stack pointer. A call into the guest from
+// the host starts on a fresh thread, so the slots are zero for it and put
+// back after: that is the contract wasi-libc's `cabi_realloc` hook relies
+// on, and wasmtime keeps.
+int32_t *tsi_wasi_context(void);
+
 // A guest allocation through the component's own `cabi_realloc`, and a
 // string or a byte list written into one: the offset and the length land at
 // `at`. Nothing is read from the memory after a realloc without asking
@@ -196,6 +203,9 @@ typedef struct TsWasiSock {
   int backlog;
   int has_remote;
   int failed;
+  // 0.3 hands a socket's bytes out as one stream each way, once.
+  int send_taken;
+  int recv_taken;
 } TsWasiSock;
 
 // Bytes over a descriptor. Reads and writes at `pos`, which advances, for a

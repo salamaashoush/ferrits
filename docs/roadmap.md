@@ -160,11 +160,11 @@ terminal; `wasm32-wasip1-threads` is preview 1 with a shared memory, so
 own imports are bound to the files its import names resolve to, which is
 node's ESM integration, and a module whose bytes arrive at run time is
 refused with the measurement beside it. `just wasm` holds every example and
-conformance fixture to node's output five times: under wasmtime as a
+conformance fixture to node's output six times: under wasmtime as a
 preview 1 module, imported back into a native program by the compiler's own
 WebAssembly reader, under wasmtime as a preview 2 and a preview 3
-component, and imported back once more as the preview 2 component. Every
-program that starts a thread is held once more on the threaded triple.
+component, and imported back once more as each. Every program that starts
+a thread is held once more on the threaded triple.
 
 ## ECMAScript
 
@@ -293,11 +293,11 @@ Each is a compile error naming itself today.
    ([design/network.md](design/network.md)). Express and Fastify are one error
    each away and both errors are structural: a computed `require` and a genuine
    import cycle.
-3. **WebAssembly preview 3 in the reader**: a component whose imports are
-   the async half of WASI, `stream`, `future` and the waitable set over the
-   loop ([design/wasm.md](design/wasm.md)), which is what a `wasm32-wasip3`
-   build needs to be hosted. Under the target, `wasm-opt` on a component,
-   and preview 3's cooperative threads once wasi-sdk builds them.
+3. **The rest of WebAssembly under the target and the reader**: `wasm-opt`
+   on a component, preview 3's cooperative threads once wasi-sdk builds
+   them, `wasi:http` in the reader once a program here imports it, and the
+   reader's smaller refusals, a multi-value export, a `v128` or a reference
+   crossing the boundary and `table.init` ([design/wasm.md](design/wasm.md)).
 4. **Reference counting's third transformation**, reuse, and owned parameters
    at the remaining sites, so a tail call whose argument is counted stops
    blowing the stack ([design/refcount.md](design/refcount.md),

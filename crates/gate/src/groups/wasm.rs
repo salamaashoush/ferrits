@@ -1,6 +1,6 @@
 //! A program compiled to WebAssembly behaves the way it behaves under node.
 //!
-//! Five checks per program. The first builds it with `--target
+//! Six checks per program. The first builds it with `--target
 //! wasm32-wasip1`, runs the module under wasmtime and holds output and exit
 //! status to node's, exactly as the conformance group holds the native
 //! binary. The second hosts the same module through this compiler's own
@@ -10,10 +10,10 @@
 //! own. The third builds it with `--target wasm32-wasip2`, a component
 //! whose `wasi:sockets` imports are what let the network fixtures run, and
 //! holds that to node under wasmtime too, and the fourth hosts that
-//! component through the reader the same way as the module. The fifth is
-//! the same again with `--target wasm32-wasip3`, which wasmtime runs from
-//! 48 and which nothing hosts yet, its imports being the async half of
-//! WASI. And every
+//! component through the reader the same way as the module. The fifth and
+//! sixth are the same pair again with `--target wasm32-wasip3`, which
+//! wasmtime runs from 48 and the reader hosts through the asynchronous
+//! half of the canonical ABI. And every
 //! program that starts a thread, the `tsan` group's corpus, is built with
 //! `--target wasm32-wasip1-threads` and held to node under the last
 //! wasmtime that runs wasi-threads, and hosted by the reader once more,
@@ -63,6 +63,10 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
         let name = format!("{} p3", p.name);
         out.push(Check::new(GROUP, name, move |ctx| under_wasmtime(ctx, &p, Wasm { wasi: Wasi::P3, threads: false })));
     }
+    for p in programs(ctx) {
+        let name = format!("{} hosted p3", p.name);
+        out.push(Check::new(GROUP, name, move |ctx| hosted(ctx, &p, Wasm { wasi: Wasi::P3, threads: false })));
+    }
     for path in super::sanitize::threaded_programs(ctx) {
         let p = Program::load(&ctx.root, &path);
         let name = format!("{} threads", p.name);
@@ -82,9 +86,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
 /// The engine, and the toolchain the compiler builds with. Preview 3 also
 /// waits on an engine that speaks it, which wasmtime does from 48.
 fn tools(ctx: &Ctx, w: &Wasm) -> Result<PathBuf, Outcome> {
-    if ctx.wasi_sdk.is_none() {
-        return Err(Outcome::Skip("no wasi-sdk: set WASI_SDK_PATH or unpack one under ~/.local/share".into()));
-    }
+    sdk(ctx)?;
     if w.threads {
         let Some(engine) = &ctx.wasmtime_threads else {
             return Err(Outcome::Skip(format!(
@@ -112,6 +114,15 @@ fn tools(ctx: &Ctx, w: &Wasm) -> Result<PathBuf, Outcome> {
         return Err(Outcome::Skip(format!("{} predates WASI preview 3, which wasmtime runs from 48", wasmtime.version)));
     }
     Ok(wasmtime.path.clone())
+}
+
+/// The toolchain the compiler builds with, which is all a hosted check
+/// needs: the reader is the engine.
+fn sdk(ctx: &Ctx) -> Result<(), Outcome> {
+    if ctx.wasi_sdk.is_none() {
+        return Err(Outcome::Skip("no wasi-sdk: set WASI_SDK_PATH or unpack one under ~/.local/share".into()));
+    }
+    Ok(())
 }
 
 /// Whether the program can be compared at all, and why not.
@@ -249,10 +260,9 @@ fn compare(ctx: &Ctx, mine: &crate::proc::Output, theirs: &crate::proc::Output, 
 /// module's `_start` or the component's `wasi:cli/run`, and a threaded
 /// module's `wasi.thread-spawn` is a thread of the host.
 fn hosted(ctx: &Ctx, p: &Program, w: Wasm) -> Outcome {
-    // The reader needs no engine: what the threaded checks under wasmtime
-    // wait on, the host does not.
-    let plain = Wasm { wasi: w.wasi, threads: false };
-    if let Err(o) = tools(ctx, &plain) {
+    // The reader needs no engine: what the checks under wasmtime wait on,
+    // the host does not.
+    if let Err(o) = sdk(ctx) {
         return o;
     }
     if let Some(o) = not_compared(ctx, p) {

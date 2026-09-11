@@ -58,12 +58,20 @@ pub enum CTy {
     Borrow(u32),
     /// An abstract resource type, by its number in `Component::resources`.
     Resource(u32),
+    /// The readable end of a stream or a future of `t`, which is what a
+    /// parameter or a result of the type carries; `None` is the empty type.
+    Stream(Option<Box<CTy>>),
+    Future(Option<Box<CTy>>),
+    ErrorContext,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CFuncTy {
     pub params: Vec<CTy>,
     pub result: Option<CTy>,
+    /// An `async func`, which may block before answering; a plain one may
+    /// not. Either may be lifted or lowered with the `async` option.
+    pub is_async: bool,
 }
 
 /// What an instance type exports, which is the whole of what an import of
@@ -103,6 +111,46 @@ pub struct Opts {
     pub memory: Option<u32>,
     pub realloc: Option<u32>,
     pub post_return: Option<u32>,
+    pub is_async: bool,
+    /// The function the async callback ABI calls with each event.
+    pub callback: Option<u32>,
+}
+
+/// A canonical built-in other than a lift, a lower and the resource pair:
+/// the async ABI's own core functions, each a thunk over the runtime.
+#[derive(Clone, Debug)]
+pub enum Builtin {
+    BackpressureInc,
+    BackpressureDec,
+    TaskReturn { result: Option<CTy>, opts: Opts },
+    TaskCancel,
+    ContextGet(u32),
+    ContextSet(u32),
+    SubtaskCancel { is_async: bool },
+    SubtaskDrop,
+    StreamNew(CTy),
+    StreamRead { ty: CTy, opts: Opts },
+    StreamWrite { ty: CTy, opts: Opts },
+    StreamCancelRead { ty: CTy, is_async: bool },
+    StreamCancelWrite { ty: CTy, is_async: bool },
+    StreamDropReadable(CTy),
+    StreamDropWritable(CTy),
+    FutureNew(CTy),
+    FutureRead { ty: CTy, opts: Opts },
+    FutureWrite { ty: CTy, opts: Opts },
+    FutureCancelRead { ty: CTy, is_async: bool },
+    FutureCancelWrite { ty: CTy, is_async: bool },
+    FutureDropReadable(CTy),
+    FutureDropWritable(CTy),
+    ErrorContextNew(Opts),
+    ErrorContextDebugMessage(Opts),
+    ErrorContextDrop,
+    WaitableSetNew,
+    WaitableSetWait { memory: u32 },
+    WaitableSetPoll { memory: u32 },
+    WaitableSetDrop,
+    WaitableJoin,
+    ThreadYield,
 }
 
 /// One entry of the core function index space.
@@ -114,6 +162,8 @@ pub enum CoreFn {
     Lower { func: u32, opts: Opts, offset: usize },
     /// `canon resource.drop`.
     Drop { resource: u32, offset: usize },
+    /// One of the async ABI's built-ins.
+    Builtin { op: Builtin, offset: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -244,7 +294,7 @@ fn body(bytes: &[u8], start: usize, c: &mut Component, cx: &mut Cx<'_>) -> WResu
                     c.types.push(d);
                 }
             }
-            8 => canons(&mut s, c, body_at).map_err(rebase)?,
+            8 => canons(&mut s, c, cx, body_at).map_err(rebase)?,
             9 => return Err(Refusal::at(at, "a component start function, which this reader does not run")),
             10 => imports(&mut s, c, cx).map_err(rebase)?,
             11 => exports(&mut s, c).map_err(rebase)?,
@@ -513,15 +563,15 @@ fn canon_opts(r: &mut Reader<'_>, at: usize) -> WResult<Opts> {
             0x03 => o.memory = Some(r.u32("a memory index")?),
             0x04 => o.realloc = Some(r.u32("a realloc function")?),
             0x05 => o.post_return = Some(r.u32("a post-return function")?),
-            0x06 => return Err(Refusal::at(at, "an async lift or lower, which this reader does not build")),
-            0x07 => return Err(Refusal::at(at, "an async callback, which this reader does not build")),
+            0x06 => o.is_async = true,
+            0x07 => o.callback = Some(r.u32("a callback function")?),
             other => return Err(Refusal::at(at, format!("a canonical option this reader does not know: 0x{other:02x}"))),
         }
     }
     Ok(o)
 }
 
-fn canons(r: &mut Reader<'_>, c: &mut Component, base: usize) -> WResult<()> {
+fn canons(r: &mut Reader<'_>, c: &mut Component, cx: &mut Cx<'_>, base: usize) -> WResult<()> {
     let n = r.u32("the canonical definition count")?;
     for _ in 0..n {
         let at = r.p + base;
@@ -556,15 +606,133 @@ fn canons(r: &mut Reader<'_>, c: &mut Component, base: usize) -> WResult<()> {
                 c.core_funcs.push(CoreFn::Drop { resource: *id, offset: at });
             }
             0x04 => return Err(Refusal::at(at, "`resource.rep`: a resource the component defines itself")),
+            0x26..=0x2f => {
+                return Err(Refusal::at(at, "a `thread.*` built-in: cooperative threads, which no toolchain builds yet"));
+            }
             other => {
-                return Err(Refusal::at(
-                    at,
-                    format!("a canonical built-in this reader does not build: 0x{other:02x}, which is the async or threads half of the component model"),
-                ))
+                let op = builtin(other, r, c, cx, at)?;
+                c.core_funcs.push(CoreFn::Builtin { op, offset: at });
             }
         }
     }
     Ok(())
+}
+
+/// A stream or future type named by a built-in, which must be one.
+fn stream_or_future(r: &mut Reader<'_>, c: &Component, at: usize, what: &str) -> WResult<CTy> {
+    let t = r.u32("a type index")?;
+    match c.types.get(t as usize) {
+        Some(CDef::Val(ty @ CTy::Stream(_))) if what == "stream" => Ok(ty.clone()),
+        Some(CDef::Val(ty @ CTy::Future(_))) if what == "future" => Ok(ty.clone()),
+        _ => Err(Refusal::at(at, format!("a {what} built-in naming type {t}, which is not a {what} type"))),
+    }
+}
+
+/// The `async?` marker a cancel or a `subtask.cancel` carries.
+fn async_flag(r: &mut Reader<'_>, at: usize) -> WResult<bool> {
+    match r.byte("an async marker")? {
+        0x00 => Ok(false),
+        0x01 => Ok(true),
+        other => Err(Refusal::at(at, format!("an async marker with tag 0x{other:02x}"))),
+    }
+}
+
+/// The `(memory m)` immediate of `waitable-set.wait` and `poll`.
+fn memory_immediate(r: &mut Reader<'_>, at: usize) -> WResult<u32> {
+    if r.byte("a memory option")? != 0x00 {
+        return Err(Refusal::at(at, "a waitable-set built-in with an immediate that is not a memory"));
+    }
+    r.u32("a memory index")
+}
+
+fn builtin(op: u8, r: &mut Reader<'_>, c: &Component, cx: &mut Cx<'_>, at: usize) -> WResult<Builtin> {
+    Ok(match op {
+        0x24 => Builtin::BackpressureInc,
+        0x25 => Builtin::BackpressureDec,
+        0x09 => {
+            let result = match r.byte("a result list")? {
+                0x00 => {
+                    let scope = Scope { outer: cx.outer, local: &c.types, resources: cx.resources };
+                    Some(valtype(r, &scope)?)
+                }
+                0x01 => {
+                    if r.byte("a result count")? != 0x00 {
+                        return Err(Refusal::at(at, "a named result list, which the component model no longer has"));
+                    }
+                    None
+                }
+                other => return Err(Refusal::at(at, format!("a result list with tag 0x{other:02x}"))),
+            };
+            let opts = canon_opts(r, at)?;
+            Builtin::TaskReturn { result, opts }
+        }
+        0x05 => Builtin::TaskCancel,
+        0x0a | 0x0b => {
+            if r.byte("a context slot type")? != 0x7f {
+                return Err(Refusal::at(at, "a context slot that is not an `i32`"));
+            }
+            let i = r.u32("a context slot")?;
+            if i >= 2 {
+                return Err(Refusal::at(at, format!("context slot {i}, where a thread has two")));
+            }
+            if op == 0x0a { Builtin::ContextGet(i) } else { Builtin::ContextSet(i) }
+        }
+        0x06 => Builtin::SubtaskCancel { is_async: async_flag(r, at)? },
+        0x0d => Builtin::SubtaskDrop,
+        0x0e => Builtin::StreamNew(stream_or_future(r, c, at, "stream")?),
+        0x0f => {
+            let ty = stream_or_future(r, c, at, "stream")?;
+            Builtin::StreamRead { ty, opts: canon_opts(r, at)? }
+        }
+        0x10 => {
+            let ty = stream_or_future(r, c, at, "stream")?;
+            Builtin::StreamWrite { ty, opts: canon_opts(r, at)? }
+        }
+        0x11 => {
+            let ty = stream_or_future(r, c, at, "stream")?;
+            Builtin::StreamCancelRead { ty, is_async: async_flag(r, at)? }
+        }
+        0x12 => {
+            let ty = stream_or_future(r, c, at, "stream")?;
+            Builtin::StreamCancelWrite { ty, is_async: async_flag(r, at)? }
+        }
+        0x13 => Builtin::StreamDropReadable(stream_or_future(r, c, at, "stream")?),
+        0x14 => Builtin::StreamDropWritable(stream_or_future(r, c, at, "stream")?),
+        0x15 => Builtin::FutureNew(stream_or_future(r, c, at, "future")?),
+        0x16 => {
+            let ty = stream_or_future(r, c, at, "future")?;
+            Builtin::FutureRead { ty, opts: canon_opts(r, at)? }
+        }
+        0x17 => {
+            let ty = stream_or_future(r, c, at, "future")?;
+            Builtin::FutureWrite { ty, opts: canon_opts(r, at)? }
+        }
+        0x18 => {
+            let ty = stream_or_future(r, c, at, "future")?;
+            Builtin::FutureCancelRead { ty, is_async: async_flag(r, at)? }
+        }
+        0x19 => {
+            let ty = stream_or_future(r, c, at, "future")?;
+            Builtin::FutureCancelWrite { ty, is_async: async_flag(r, at)? }
+        }
+        0x1a => Builtin::FutureDropReadable(stream_or_future(r, c, at, "future")?),
+        0x1b => Builtin::FutureDropWritable(stream_or_future(r, c, at, "future")?),
+        0x1c => Builtin::ErrorContextNew(canon_opts(r, at)?),
+        0x1d => Builtin::ErrorContextDebugMessage(canon_opts(r, at)?),
+        0x1e => Builtin::ErrorContextDrop,
+        0x1f => Builtin::WaitableSetNew,
+        0x20 => Builtin::WaitableSetWait { memory: memory_immediate(r, at)? },
+        0x21 => Builtin::WaitableSetPoll { memory: memory_immediate(r, at)? },
+        0x22 => Builtin::WaitableSetDrop,
+        0x23 => Builtin::WaitableJoin,
+        0x0c => {
+            if r.byte("a yield marker")? != 0x00 {
+                return Err(Refusal::at(at, "a `thread.yield` with a cancellable marker, which the format does not have"));
+            }
+            Builtin::ThreadYield
+        }
+        other => return Err(Refusal::at(at, format!("a canonical built-in this reader does not know: 0x{other:02x}"))),
+    })
 }
 
 fn imports(r: &mut Reader<'_>, c: &mut Component, cx: &mut Cx<'_>) -> WResult<()> {
@@ -720,7 +888,7 @@ fn prim(b: u8, at: usize) -> WResult<CTy> {
         0x75 => CTy::F64,
         0x74 => CTy::Char,
         0x73 => CTy::String,
-        0x64 => return Err(Refusal::at(at, "an `error-context`, which is the async half of the component model")),
+        0x64 => CTy::ErrorContext,
         other => return Err(Refusal::at(at, format!("a value type this reader does not know: 0x{other:02x}"))),
     })
 }
@@ -752,7 +920,7 @@ fn functype(r: &mut Reader<'_>, s: &Scope<'_>) -> WResult<CFuncTy> {
         }
         other => return Err(Refusal::at(at, format!("a result list with tag 0x{other:02x}"))),
     };
-    Ok(CFuncTy { params, result })
+    Ok(CFuncTy { params, result, is_async: false })
 }
 
 fn deftype(r: &mut Reader<'_>, s: &mut Scope<'_>) -> WResult<CDef> {
@@ -760,7 +928,7 @@ fn deftype(r: &mut Reader<'_>, s: &mut Scope<'_>) -> WResult<CDef> {
     let b = r.byte("a type definition")?;
     Ok(match b {
         0x40 => CDef::Func(functype(r, s)?),
-        0x43 => return Err(Refusal::at(at, "an async function type, which this reader does not build")),
+        0x43 => CDef::Func(CFuncTy { is_async: true, ..functype(r, s)? }),
         0x41 => return Err(Refusal::at(at, "a component type, which nothing this reader links declares")),
         0x42 => CDef::Instance(instancetype(r, s)?),
         0x3f => return Err(Refusal::at(at, "a resource the component defines itself, which this reader does not build")),
@@ -827,7 +995,8 @@ fn defvaltype(b: u8, r: &mut Reader<'_>, s: &Scope<'_>, at: usize) -> WResult<CT
         }
         0x69 => CTy::Own(resource_of(r, s, at)?),
         0x68 => CTy::Borrow(resource_of(r, s, at)?),
-        0x66 | 0x65 => return Err(Refusal::at(at, "a `stream` or `future` type, which is the async half of the component model")),
+        0x66 => CTy::Stream(maybe_valtype(r, s)?.map(Box::new)),
+        0x65 => CTy::Future(maybe_valtype(r, s)?.map(Box::new)),
         0x63 => return Err(Refusal::at(at, "a `map` type, which this reader does not read")),
         other => prim(other, at)?,
     })
@@ -943,7 +1112,100 @@ pub fn flatten_type(t: &CTy, out: &mut Vec<ValTy>) {
         CTy::Option(t) => flatten_variant([None, Some(&**t)].into_iter(), out),
         CTy::Result(ok, err) => flatten_variant([ok.as_deref(), err.as_deref()].into_iter(), out),
         CTy::Flags(_) | CTy::Enum(_) | CTy::Own(_) | CTy::Borrow(_) | CTy::Resource(_) => out.push(ValTy::I32),
+        CTy::Stream(_) | CTy::Future(_) | CTy::ErrorContext => out.push(ValTy::I32),
     }
+}
+
+/// The alignment of a value in memory, in bytes, with pointers four wide.
+pub fn alignment(t: &CTy) -> u32 {
+    match t {
+        CTy::Bool | CTy::S8 | CTy::U8 => 1,
+        CTy::S16 | CTy::U16 => 2,
+        CTy::S32 | CTy::U32 | CTy::F32 | CTy::Char | CTy::String | CTy::List(_) | CTy::ErrorContext => 4,
+        CTy::S64 | CTy::U64 | CTy::F64 => 8,
+        CTy::FixedList(t, _) => alignment(t),
+        CTy::Record(fs) | CTy::Tuple(fs) => fs.iter().map(alignment).max().unwrap_or(1),
+        CTy::Variant(cases) => variant_alignment(cases.iter().map(|c| c.as_ref())),
+        CTy::Option(t) => variant_alignment([None, Some(&**t)].into_iter()),
+        CTy::Result(ok, err) => variant_alignment([ok.as_deref(), err.as_deref()].into_iter()),
+        CTy::Flags(n) => flags_size(*n),
+        CTy::Enum(n) => discriminant_size(*n),
+        CTy::Own(_) | CTy::Borrow(_) | CTy::Resource(_) | CTy::Stream(_) | CTy::Future(_) => 4,
+    }
+}
+
+/// The bytes a value takes as a list's element.
+pub fn elem_size(t: &CTy) -> u32 {
+    match t {
+        CTy::Bool | CTy::S8 | CTy::U8 => 1,
+        CTy::S16 | CTy::U16 => 2,
+        CTy::S32 | CTy::U32 | CTy::F32 | CTy::Char | CTy::ErrorContext => 4,
+        CTy::S64 | CTy::U64 | CTy::F64 => 8,
+        CTy::String | CTy::List(_) => 8,
+        CTy::FixedList(t, n) => n * elem_size(t),
+        CTy::Record(fs) | CTy::Tuple(fs) => {
+            let mut s = 0;
+            for f in fs {
+                s = align_to(s, alignment(f)) + elem_size(f);
+            }
+            align_to(s, alignment(t))
+        }
+        CTy::Variant(cases) => variant_size(cases.iter().map(|c| c.as_ref())),
+        CTy::Option(t) => variant_size([None, Some(&**t)].into_iter()),
+        CTy::Result(ok, err) => variant_size([ok.as_deref(), err.as_deref()].into_iter()),
+        CTy::Flags(n) => flags_size(*n),
+        CTy::Enum(n) => discriminant_size(*n),
+        CTy::Own(_) | CTy::Borrow(_) | CTy::Resource(_) | CTy::Stream(_) | CTy::Future(_) => 4,
+    }
+}
+
+fn align_to(p: u32, a: u32) -> u32 {
+    p.div_ceil(a) * a
+}
+
+/// The smallest integer that numbers `n` cases.
+fn discriminant_size(n: u32) -> u32 {
+    if n <= 0x100 {
+        1
+    } else if n <= 0x10000 {
+        2
+    } else {
+        4
+    }
+}
+
+fn flags_size(n: u32) -> u32 {
+    if n <= 8 {
+        1
+    } else if n <= 16 {
+        2
+    } else {
+        4
+    }
+}
+
+fn variant_alignment<'a>(cases: impl Iterator<Item = Option<&'a CTy>>) -> u32 {
+    let cases: Vec<Option<&CTy>> = cases.collect();
+    let payload = cases.iter().flatten().map(|t| alignment(t)).max().unwrap_or(1);
+    discriminant_size(cases.len() as u32).max(payload)
+}
+
+fn variant_size<'a>(cases: impl Iterator<Item = Option<&'a CTy>>) -> u32 {
+    let cases: Vec<Option<&CTy>> = cases.collect();
+    let payload_align = cases.iter().flatten().map(|t| alignment(t)).max().unwrap_or(1);
+    let payload = cases.iter().flatten().map(|t| elem_size(t)).max().unwrap_or(0);
+    let s = align_to(discriminant_size(cases.len() as u32), payload_align) + payload;
+    align_to(s, discriminant_size(cases.len() as u32).max(payload_align))
+}
+
+/// Whether a stream or future of `t` can be copied between two guest
+/// buffers by bytes alone, which the specification allows only for the
+/// number types and the empty type.
+pub fn is_number_or_empty(t: Option<&CTy>) -> bool {
+    matches!(
+        t,
+        None | Some(CTy::S8 | CTy::U8 | CTy::S16 | CTy::U16 | CTy::S32 | CTy::U32 | CTy::S64 | CTy::U64 | CTy::F32 | CTy::F64)
+    )
 }
 
 /// A variant is its discriminant and then the join of every case's
@@ -999,6 +1261,39 @@ pub fn flatten_lower(ft: &CFuncTy) -> FuncTy {
     FuncTy { params, results }
 }
 
+const MAX_FLAT_ASYNC_PARAMS: usize = 4;
+
+/// The core signature of a lower under the `async` option: at most four
+/// flat parameters before they spill to memory, a pointer for the results
+/// where there are any, and the packed subtask status as the one result.
+pub fn flatten_lower_async(ft: &CFuncTy) -> FuncTy {
+    let mut params = Vec::new();
+    for p in &ft.params {
+        flatten_type(p, &mut params);
+    }
+    if params.len() > MAX_FLAT_ASYNC_PARAMS {
+        params = vec![ValTy::I32];
+    }
+    if ft.result.is_some() {
+        params.push(ValTy::I32);
+    }
+    FuncTy { params, results: vec![ValTy::I32] }
+}
+
+/// The core signature of a lift under the `async` option: the parameters as
+/// a synchronous lift takes them, and either nothing, for a stackful lift
+/// that answers through `task.return`, or the packed callback code.
+pub fn flatten_lift_async(ft: &CFuncTy, callback: bool) -> FuncTy {
+    let mut params = Vec::new();
+    for p in &ft.params {
+        flatten_type(p, &mut params);
+    }
+    if params.len() > MAX_FLAT_PARAMS {
+        params = vec![ValTy::I32];
+    }
+    FuncTy { params, results: if callback { vec![ValTy::I32] } else { Vec::new() } }
+}
+
 /// The same for a lifted export, where a wide result is answered as a
 /// pointer rather than taken as one.
 pub fn flatten_lift(ft: &CFuncTy) -> FuncTy {
@@ -1046,6 +1341,50 @@ fn iface_parts(name: &str) -> Option<(&str, &str)> {
     Some((short, version))
 }
 
+/// Which version of WASI an interface name belongs to, and the name
+/// without its package and version.
+fn wasi_abi(iface: &str, at: usize) -> WResult<(super::host::Abi, &str)> {
+    let Some((short, version)) = iface_parts(iface) else {
+        return Err(Refusal::at(at, format!("`{iface}`: an import that is not a `wasi:*` interface")));
+    };
+    if version.starts_with("0.2.") {
+        Ok((super::host::Abi::P2, short))
+    } else if version.starts_with("0.3.") {
+        Ok((super::host::Abi::P3, short))
+    } else {
+        Err(Refusal::at(at, format!("`{iface}`: WASI {version}, where this runtime hosts 0.2 and 0.3")))
+    }
+}
+
+/// Whether a value of this type carries pointers into the memory it was
+/// written in, which is what stops a stream of it being copied between two
+/// instances by bytes alone.
+fn has_pointers(t: &CTy) -> bool {
+    match t {
+        CTy::String | CTy::List(_) => true,
+        CTy::FixedList(t, _) | CTy::Option(t) => has_pointers(t),
+        CTy::Record(fs) | CTy::Tuple(fs) => fs.iter().any(has_pointers),
+        CTy::Variant(cases) => cases.iter().flatten().any(has_pointers),
+        CTy::Result(ok, err) => ok.as_deref().is_some_and(has_pointers) || err.as_deref().is_some_and(has_pointers),
+        _ => false,
+    }
+}
+
+/// A stream's or future's element as the runtime is told it: its size in
+/// bytes, and its alignment with two bits beside it, one for a number or
+/// the empty type and one for a type holding pointers.
+fn elem_desc(t: Option<&CTy>) -> (i32, i32) {
+    let Some(t) = t else { return (0, 1 | 0x100) };
+    let mut kind = alignment(t) as i32;
+    if is_number_or_empty(Some(t)) {
+        kind |= 0x100;
+    }
+    if has_pointers(t) {
+        kind |= 0x200;
+    }
+    (elem_size(t) as i32, kind)
+}
+
 struct Linker<'a> {
     c: &'a Component,
     base: u32,
@@ -1071,7 +1410,7 @@ impl Linker<'_> {
         };
         match cf {
             CoreFn::Export { inst, name, offset } => self.core_export_func(inst, &name, offset),
-            CoreFn::Lower { .. } | CoreFn::Drop { .. } => {
+            CoreFn::Lower { .. } | CoreFn::Drop { .. } | CoreFn::Builtin { .. } => {
                 let k = self.thunk(f as usize)?;
                 let l = &self.lowers[k];
                 Ok((l.sym.clone(), FuncTy { params: l.params.clone(), results: l.results.clone() }))
@@ -1172,6 +1511,7 @@ impl Linker<'_> {
         let l = match self.c.core_funcs[f].clone() {
             CoreFn::Lower { func, opts, offset } => self.lowering(func, &opts, offset)?,
             CoreFn::Drop { resource, offset } => self.drop_thunk(resource, offset)?,
+            CoreFn::Builtin { op, offset } => self.builtin_thunk(&op, offset)?,
             CoreFn::Export { .. } => unreachable!("only a lowering is made a thunk"),
         };
         self.lowers.push(Lowering { sym: format!("ts.wasm.{}.low{k}", self.base), ..l });
@@ -1186,19 +1526,14 @@ impl Linker<'_> {
         let CFunc::Host { iface, name, ty } = cf else {
             return Err(Refusal::at(at, "a lower of a function that is not a host import"));
         };
-        let Some((short, version)) = iface_parts(iface) else {
-            return Err(Refusal::at(at, format!("`{iface}`: an import that is not a `wasi:*` interface")));
-        };
-        if !version.starts_with("0.2.") {
-            return Err(Refusal::at(at, format!("`{iface}`: WASI {version}, where this runtime hosts 0.2")));
-        }
-        let Some(host) = super::host::find(super::host::Abi::P2, short, name) else {
+        let (abi, short) = wasi_abi(iface, at)?;
+        let Some(host) = super::host::find(abi, short, name) else {
             return Err(Refusal::at(at, format!("`{iface}.{name}` is not a call this runtime hosts")));
         };
         let flat = flatten_lower(ty);
         let (want_params, want_results) = host.signature();
         if flat.params != want_params || flat.results != want_results {
-            return Err(Refusal::at(at, format!("`{iface}.{name}` is imported with a signature WASI 0.2 does not give it")));
+            return Err(Refusal::at(at, format!("`{iface}.{name}` is imported with a signature its interface does not give it")));
         }
         let mem = match opts.memory {
             Some(m) => Some(self.memory_sym(m, at)?),
@@ -1214,7 +1549,149 @@ impl Linker<'_> {
         if opts.post_return.is_some() {
             return Err(Refusal::at(at, "a `post-return` on a lowering, which the component model forbids"));
         }
-        Ok(Lowering { sym: String::new(), params: flat.params, results: flat.results, helper: host.symbol, mem, realloc })
+        if opts.callback.is_some() {
+            return Err(Refusal::at(at, "a `callback` on a lowering, which only a lift carries"));
+        }
+        if !opts.is_async {
+            let body = if host.status { Thunk::Blocking } else { Thunk::Direct { immediates: Vec::new() } };
+            return Ok(Lowering { sym: String::new(), params: flat.params, results: flat.results, helper: host.symbol, mem, realloc, body });
+        }
+        // The async form: at most four flat parameters before they spill
+        // to memory, a pointer for any result, the status as the answer.
+        let packed = flatten_lower_async(ty);
+        let mut flat_params = Vec::new();
+        for p in &ty.params {
+            flatten_type(p, &mut flat_params);
+        }
+        let spilled = if flat_params.len() > MAX_FLAT_ASYNC_PARAMS { Some(ty.params.clone()) } else { None };
+        let mut flat_results = Vec::new();
+        if let Some(r) = &ty.result {
+            flatten_type(r, &mut flat_results);
+        }
+        if mem.is_none() && (spilled.is_some() || !flat_results.is_empty()) {
+            return Err(Refusal::at(at, format!("`{iface}.{name}` lowered `async` with no memory, which its arguments or result need")));
+        }
+        let helper_retptr = flat_results.len() > MAX_FLAT_RESULTS;
+        let store = match (&ty.result, flat_results.len()) {
+            (Some(r), 1) if !host.status => Some((flat_results[0], elem_size(r))),
+            _ => None,
+        };
+        let body = Thunk::Async(AsyncThunk { spilled, helper_params: want_params, helper_retptr, status: host.status, store });
+        Ok(Lowering { sym: String::new(), params: packed.params, results: packed.results, helper: host.symbol, mem, realloc, body })
+    }
+
+    /// One of the async ABI's built-ins as a thunk over its helper: the
+    /// element type a stream or future carries goes as two constants, its
+    /// size and its kind, and the `async` marker as a third.
+    fn builtin_thunk(&mut self, op: &Builtin, at: usize) -> WResult<Lowering> {
+        use ValTy::{I32, I64};
+        let mem_of = |me: &Self, o: &Opts| -> WResult<Option<String>> {
+            match o.memory {
+                Some(m) => Ok(Some(me.memory_sym(m, at)?)),
+                None => Ok(None),
+            }
+        };
+        let realloc_of = |me: &mut Self, o: &Opts| -> WResult<Option<String>> {
+            match o.realloc {
+                Some(f) => Ok(Some(me.core_func_sym(f, at)?.0)),
+                None => Ok(None),
+            }
+        };
+        let elem = |t: &CTy| -> WResult<Vec<i32>> {
+            let inner = match t {
+                CTy::Stream(inner) | CTy::Future(inner) => inner.as_deref(),
+                _ => return Err(Refusal::at(at, "a stream built-in over a type that is not a stream")),
+            };
+            let (size, kind) = elem_desc(inner);
+            Ok(vec![size, kind])
+        };
+        let direct = |helper: &'static str, immediates: Vec<i32>, params: Vec<ValTy>, results: Vec<ValTy>, mem: Option<String>, realloc: Option<String>| Lowering {
+            sym: String::new(),
+            params,
+            results,
+            helper,
+            mem,
+            realloc,
+            body: Thunk::Direct { immediates },
+        };
+        Ok(match op {
+            Builtin::BackpressureInc => direct("ts_wasi3_backpressure_inc", vec![], vec![], vec![], None, None),
+            Builtin::BackpressureDec => direct("ts_wasi3_backpressure_dec", vec![], vec![], vec![], None, None),
+            Builtin::TaskCancel => direct("ts_wasi3_task_cancel", vec![], vec![], vec![], None, None),
+            Builtin::ThreadYield => direct("ts_wasi3_thread_yield", vec![], vec![], vec![I32], None, None),
+            Builtin::ContextGet(i) => direct("ts_wasi3_context_get", vec![*i as i32], vec![], vec![I32], None, None),
+            Builtin::ContextSet(i) => direct("ts_wasi3_context_set", vec![*i as i32], vec![I32], vec![], None, None),
+            Builtin::SubtaskCancel { is_async } => direct("ts_wasi3_subtask_cancel", vec![i32::from(*is_async)], vec![I32], vec![I32], None, None),
+            Builtin::SubtaskDrop => direct("ts_wasi3_subtask_drop", vec![], vec![I32], vec![], None, None),
+            Builtin::WaitableSetNew => direct("ts_wasi3_waitable_set_new", vec![], vec![], vec![I32], None, None),
+            Builtin::WaitableSetDrop => direct("ts_wasi3_waitable_set_drop", vec![], vec![I32], vec![], None, None),
+            Builtin::WaitableJoin => direct("ts_wasi3_waitable_join", vec![], vec![I32, I32], vec![], None, None),
+            Builtin::WaitableSetWait { memory } => {
+                let mem = Some(self.memory_sym(*memory, at)?);
+                direct("ts_wasi3_waitable_set_wait", vec![], vec![I32, I32], vec![I32], mem, None)
+            }
+            Builtin::WaitableSetPoll { memory } => {
+                let mem = Some(self.memory_sym(*memory, at)?);
+                direct("ts_wasi3_waitable_set_poll", vec![], vec![I32, I32], vec![I32], mem, None)
+            }
+            Builtin::StreamNew(t) => direct("ts_wasi3_stream_new", elem(t)?, vec![], vec![I64], None, None),
+            Builtin::FutureNew(t) => direct("ts_wasi3_future_new", elem(t)?, vec![], vec![I64], None, None),
+            Builtin::StreamRead { ty, opts } | Builtin::StreamWrite { ty, opts } => {
+                let helper = if matches!(op, Builtin::StreamRead { .. }) { "ts_wasi3_stream_read" } else { "ts_wasi3_stream_write" };
+                let mut imm = elem(ty)?;
+                imm.push(i32::from(opts.is_async));
+                let mem = mem_of(self, opts)?;
+                let realloc = realloc_of(self, opts)?;
+                if mem.is_none() && !matches!(ty, CTy::Stream(None)) {
+                    return Err(Refusal::at(at, "a stream copy lowered with no memory, which its buffer lives in"));
+                }
+                direct(helper, imm, vec![I32, I32, I32], vec![I32], mem, realloc)
+            }
+            Builtin::FutureRead { ty, opts } | Builtin::FutureWrite { ty, opts } => {
+                let helper = if matches!(op, Builtin::FutureRead { .. }) { "ts_wasi3_future_read" } else { "ts_wasi3_future_write" };
+                let mut imm = elem(ty)?;
+                imm.push(i32::from(opts.is_async));
+                let mem = mem_of(self, opts)?;
+                let realloc = realloc_of(self, opts)?;
+                if mem.is_none() && !matches!(ty, CTy::Future(None)) {
+                    return Err(Refusal::at(at, "a future copy lowered with no memory, which its buffer lives in"));
+                }
+                direct(helper, imm, vec![I32, I32], vec![I32], mem, realloc)
+            }
+            Builtin::StreamCancelRead { is_async, .. } => direct("ts_wasi3_stream_cancel_read", vec![i32::from(*is_async)], vec![I32], vec![I32], None, None),
+            Builtin::StreamCancelWrite { is_async, .. } => direct("ts_wasi3_stream_cancel_write", vec![i32::from(*is_async)], vec![I32], vec![I32], None, None),
+            Builtin::FutureCancelRead { is_async, .. } => direct("ts_wasi3_future_cancel_read", vec![i32::from(*is_async)], vec![I32], vec![I32], None, None),
+            Builtin::FutureCancelWrite { is_async, .. } => direct("ts_wasi3_future_cancel_write", vec![i32::from(*is_async)], vec![I32], vec![I32], None, None),
+            Builtin::StreamDropReadable(_) => direct("ts_wasi3_stream_drop_readable", vec![], vec![I32], vec![], None, None),
+            Builtin::StreamDropWritable(_) => direct("ts_wasi3_stream_drop_writable", vec![], vec![I32], vec![], None, None),
+            Builtin::FutureDropReadable(_) => direct("ts_wasi3_future_drop_readable", vec![], vec![I32], vec![], None, None),
+            Builtin::FutureDropWritable(_) => direct("ts_wasi3_future_drop_writable", vec![], vec![I32], vec![], None, None),
+            Builtin::ErrorContextNew(opts) => {
+                let mem = mem_of(self, opts)?;
+                direct("ts_wasi3_error_context_new", vec![], vec![I32, I32], vec![I32], mem, None)
+            }
+            Builtin::ErrorContextDebugMessage(opts) => {
+                let mem = mem_of(self, opts)?;
+                let realloc = realloc_of(self, opts)?;
+                if realloc.is_none() {
+                    return Err(Refusal::at(at, "`error-context.debug-message` lowered without a `realloc`, which its string needs"));
+                }
+                direct("ts_wasi3_error_context_debug_message", vec![], vec![I32, I32], vec![], mem, realloc)
+            }
+            Builtin::ErrorContextDrop => direct("ts_wasi3_error_context_drop", vec![], vec![I32], vec![], None, None),
+            Builtin::TaskReturn { result, opts } => {
+                let mut params = Vec::new();
+                if let Some(r) = result {
+                    flatten_type(r, &mut params);
+                }
+                if params.len() > MAX_FLAT_PARAMS {
+                    params = vec![I32];
+                }
+                let mem = mem_of(self, opts)?;
+                let realloc = realloc_of(self, opts)?;
+                Lowering { sym: String::new(), params, results: vec![], helper: "ts_wasi3_task_return", mem, realloc, body: Thunk::TaskReturn }
+            }
+        })
     }
 
     fn drop_thunk(&mut self, resource: u32, at: usize) -> WResult<Lowering> {
@@ -1224,11 +1701,9 @@ impl Linker<'_> {
         let Some(iface) = &info.iface else {
             return Err(Refusal::at(at, format!("a `resource.drop` of `{}`, which no import declared", info.name)));
         };
-        let Some((short, _)) = iface_parts(iface) else {
-            return Err(Refusal::at(at, format!("`{iface}`: an import that is not a `wasi:*` interface")));
-        };
+        let (abi, short) = wasi_abi(iface, at)?;
         let name = format!("[resource-drop]{}", info.name);
-        let Some(host) = super::host::find(super::host::Abi::P2, short, &name) else {
+        let Some(host) = super::host::find(abi, short, &name) else {
             return Err(Refusal::at(at, format!("`{iface}.{name}` is not a call this runtime hosts")));
         };
         let (params, results) = host.signature();
@@ -1239,6 +1714,7 @@ impl Linker<'_> {
             helper: host.symbol,
             mem: None,
             realloc: None,
+            body: Thunk::Direct { immediates: Vec::new() },
         })
     }
 
@@ -1447,15 +1923,30 @@ pub fn link(c: &Component, base: u32) -> WResult<Linked> {
             return Err(Refusal::at(offset, "a `run` whose type is not `func() -> result`"));
         }
         let (sym, got) = l.core_func_sym(core, offset)?;
-        let want = flatten_lift(&ty);
+        let lift = if !opts.is_async {
+            Lift::Sync
+        } else {
+            match opts.callback {
+                Some(cb) => Lift::Callback(l.core_func_sym(cb, offset)?.0),
+                None => Lift::Stackful,
+            }
+        };
+        let want = match &lift {
+            Lift::Sync => flatten_lift(&ty),
+            Lift::Stackful => flatten_lift_async(&ty, false),
+            Lift::Callback(_) => flatten_lift_async(&ty, true),
+        };
         if got != want {
             return Err(Refusal::at(offset, "`run` lifted from a core function of the wrong type"));
+        }
+        if opts.is_async && opts.post_return.is_some() {
+            return Err(Refusal::at(offset, "a `post-return` on an async lift, which the component model forbids"));
         }
         let post = match opts.post_return {
             Some(f) => Some(l.core_func_sym(f, offset)?.0),
             None => None,
         };
-        entry = Some(Entry { run: sym, post_return: post });
+        entry = Some(Entry { run: sym, post_return: post, lift });
         // Which instance owns the core function is which the export names.
         if let Some(CoreFn::Export { inst, .. }) = c.core_funcs.get(core as usize) {
             primary = l.inst_of.get(*inst as usize).copied().flatten();
@@ -1524,9 +2015,10 @@ pub fn link_module(m: &Module, id: u32) -> WResult<Vec<Bind>> {
     Ok(binds)
 }
 
-/// The thunks, as IR: one function per lowering with the flat signature the
+/// The thunks, as IR: one function per lowering with the core signature the
 /// module calls, loading the memory it was lowered with and calling the
-/// helper with it and the realloc in front of the arguments.
+/// helper with it and the realloc in front of the arguments, in whichever
+/// shape the lowering asked for.
 pub fn lowering_ir(inst: &Instance, e: &mut Emitted) -> String {
     let mut out = String::new();
     for l in &inst.lowers {
@@ -1547,15 +2039,74 @@ pub fn lowering_ir(inst: &Instance, e: &mut Emitted) -> String {
             Some(s) => format!("@{s}"),
             None => "null".to_string(),
         };
-        let mut args = vec![format!("ptr {mem}"), format!("ptr {realloc}")];
-        args.extend(l.params.iter().enumerate().map(|(i, p)| format!("{} %a{i}", p.ll())));
         e.rt_used.insert(l.helper);
-        if ret == "void" {
-            let _ = writeln!(out, "  call void @{}({})", l.helper, args.join(", "));
-            let _ = writeln!(out, "  ret void");
-        } else {
-            let _ = writeln!(out, "  %r = call {ret} @{}({})", l.helper, args.join(", "));
-            let _ = writeln!(out, "  ret {ret} %r");
+        let head = vec![format!("ptr {mem}"), format!("ptr {realloc}")];
+        let own: Vec<String> = l.params.iter().enumerate().map(|(i, p)| format!("{} %a{i}", p.ll())).collect();
+        match &l.body {
+            Thunk::Direct { immediates } => {
+                let mut args = head;
+                args.extend(immediates.iter().map(|i| format!("i32 {i}")));
+                args.extend(own);
+                call_and_return(&mut out, &ret, l.helper, &args);
+            }
+            Thunk::Blocking => {
+                let mut args = head;
+                args.extend(own);
+                let _ = writeln!(out, "  %s = call i32 @{}({})", l.helper, args.join(", "));
+                e.rt_used.insert("ts_wasi3_block");
+                let _ = writeln!(out, "  call void @ts_wasi3_block(ptr {mem}, ptr {realloc}, i32 %s)");
+                let _ = writeln!(out, "  ret void");
+            }
+            Thunk::TaskReturn => {
+                let n = l.params.len();
+                let _ = writeln!(out, "  %vals = alloca [{} x i64]", n.max(1));
+                for (i, p) in l.params.iter().enumerate() {
+                    let _ = writeln!(out, "  %slot{i} = getelementptr i64, ptr %vals, i64 {i}");
+                    let v = widen_to_i64(&mut out, *p, &format!("%a{i}"), &format!("w{i}"));
+                    let _ = writeln!(out, "  store i64 {v}, ptr %slot{i}");
+                }
+                let _ = writeln!(out, "  call void @{}(ptr {mem}, ptr {realloc}, i32 {n}, ptr %vals)", l.helper);
+                let _ = writeln!(out, "  ret void");
+            }
+            Thunk::Async(a) => {
+                let values = a.helper_params.len() - usize::from(a.helper_retptr);
+                let has_retptr = l.params.len() == if a.spilled.is_some() { 2 } else { values + 1 };
+                let retptr = if has_retptr { format!("%a{}", l.params.len() - 1) } else { String::new() };
+                let mut args = head;
+                match &a.spilled {
+                    Some(types) => {
+                        let record = CTy::Tuple(types.clone());
+                        e.rt_used.insert("ts_wasi3_args");
+                        let _ = writeln!(out, "  %base = call ptr @ts_wasi3_args(ptr {mem}, ptr {realloc}, i32 %a0, i32 {})", elem_size(&record));
+                        let mut lift = Lifter { out: &mut out, n: 0 };
+                        let mut off = 0;
+                        for t in types {
+                            off = align_to(off, alignment(t));
+                            for (ty, name) in lift.value(t, off) {
+                                args.push(format!("{} {name}", ty.ll()));
+                            }
+                            off += elem_size(t);
+                        }
+                    }
+                    None => args.extend(own.iter().take(values).cloned()),
+                }
+                if a.helper_retptr {
+                    args.push(format!("i32 {retptr}"));
+                }
+                if a.status {
+                    let _ = writeln!(out, "  %s = call i32 @{}({})", l.helper, args.join(", "));
+                    let _ = writeln!(out, "  ret i32 %s");
+                } else if let Some((ty, width)) = a.store {
+                    let _ = writeln!(out, "  %v = call {} @{}({})", ty.ll(), l.helper, args.join(", "));
+                    let w = widen_to_i64(&mut out, ty, "%v", "w");
+                    e.rt_used.insert("ts_wasi3_store");
+                    let _ = writeln!(out, "  call void @ts_wasi3_store(ptr {mem}, ptr {realloc}, i32 {retptr}, i64 {w}, i32 {width})");
+                    let _ = writeln!(out, "  ret i32 2");
+                } else {
+                    let _ = writeln!(out, "  call void @{}({})", l.helper, args.join(", "));
+                    let _ = writeln!(out, "  ret i32 2");
+                }
+            }
         }
         let _ = writeln!(out, "}}");
         e.unwinds = true;
@@ -1563,11 +2114,46 @@ pub fn lowering_ir(inst: &Instance, e: &mut Emitted) -> String {
     if let Some(entry) = &inst.entry {
         let sym = inst.run_symbol();
         e.rt_used.insert("ts_wasi2_exit_exit");
+        e.rt_used.insert("ts_wasi3_task_enter");
+        e.rt_used.insert("ts_wasi3_task_leave");
         let _ = writeln!(out, "\ndefine internal void @{sym}() #3 {{\nentry:");
-        let _ = writeln!(out, "  %r = call i32 @{}()", entry.run);
-        if let Some(post) = &entry.post_return {
-            let _ = writeln!(out, "  call void @{post}(i32 %r)");
+        let _ = writeln!(out, "  call void @ts_wasi3_task_enter(ptr null, ptr null)");
+        match &entry.lift {
+            Lift::Sync => {
+                let _ = writeln!(out, "  %r = call i32 @{}()", entry.run);
+                if let Some(post) = &entry.post_return {
+                    let _ = writeln!(out, "  call void @{post}(i32 %r)");
+                }
+            }
+            Lift::Stackful => {
+                e.rt_used.insert("ts_wasi3_task_result");
+                let _ = writeln!(out, "  call void @{}()", entry.run);
+                let _ = writeln!(out, "  %r = call i32 @ts_wasi3_task_result(ptr null, ptr null)");
+            }
+            Lift::Callback(cb) => {
+                // The export answers a code, and the callback is called with
+                // each event until it answers `EXIT`.
+                e.rt_used.insert("ts_wasi3_task_result");
+                e.rt_used.insert("ts_wasi3_callback_event");
+                let _ = writeln!(out, "  %out = alloca [2 x i32]");
+                let _ = writeln!(out, "  %c0 = call i32 @{}()", entry.run);
+                let _ = writeln!(out, "  br label %loop");
+                let _ = writeln!(out, "loop:");
+                let _ = writeln!(out, "  %code = phi i32 [ %c0, %entry ], [ %cn, %turn ]");
+                let _ = writeln!(out, "  %exit = icmp eq i32 %code, 0");
+                let _ = writeln!(out, "  br i1 %exit, label %done, label %turn");
+                let _ = writeln!(out, "turn:");
+                let _ = writeln!(out, "  %ev = call i32 @ts_wasi3_callback_event(ptr null, ptr null, i32 %code, ptr %out)");
+                let _ = writeln!(out, "  %p1 = load i32, ptr %out");
+                let _ = writeln!(out, "  %p2p = getelementptr i32, ptr %out, i64 1");
+                let _ = writeln!(out, "  %p2 = load i32, ptr %p2p");
+                let _ = writeln!(out, "  %cn = call i32 @{cb}(i32 %ev, i32 %p1, i32 %p2)");
+                let _ = writeln!(out, "  br label %loop");
+                let _ = writeln!(out, "done:");
+                let _ = writeln!(out, "  %r = call i32 @ts_wasi3_task_result(ptr null, ptr null)");
+            }
         }
+        let _ = writeln!(out, "  call void @ts_wasi3_task_leave(ptr null, ptr null)");
         let _ = writeln!(out, "  %bad = icmp ne i32 %r, 0");
         let _ = writeln!(out, "  br i1 %bad, label %fail, label %ok");
         let _ = writeln!(out, "fail:");
@@ -1580,6 +2166,180 @@ pub fn lowering_ir(inst: &Instance, e: &mut Emitted) -> String {
         e.unwinds = true;
     }
     out
+}
+
+fn call_and_return(out: &mut String, ret: &str, helper: &str, args: &[String]) {
+    if ret == "void" {
+        let _ = writeln!(out, "  call void @{helper}({})", args.join(", "));
+        let _ = writeln!(out, "  ret void");
+    } else {
+        let _ = writeln!(out, "  %r = call {ret} @{helper}({})", args.join(", "));
+        let _ = writeln!(out, "  ret {ret} %r");
+    }
+}
+
+/// A core value as the `i64` a slot holds: integers widened without sign,
+/// floats by their bits.
+fn widen_to_i64(out: &mut String, ty: ValTy, v: &str, name: &str) -> String {
+    match ty {
+        ValTy::I64 => v.to_string(),
+        ValTy::I32 => {
+            let _ = writeln!(out, "  %{name} = zext i32 {v} to i64");
+            format!("%{name}")
+        }
+        ValTy::F32 => {
+            let _ = writeln!(out, "  %{name}b = bitcast float {v} to i32");
+            let _ = writeln!(out, "  %{name} = zext i32 %{name}b to i64");
+            format!("%{name}")
+        }
+        ValTy::F64 => {
+            let _ = writeln!(out, "  %{name} = bitcast double {v} to i64");
+            format!("%{name}")
+        }
+        _ => v.to_string(),
+    }
+}
+
+/// A value's flat words lifted out of memory: what an async lowering does
+/// with parameters that spilled to a record behind one pointer.
+///
+/// Every load is of a fixed offset within the record, so a variant's cases
+/// are all loaded and the discriminant picks between them with a `select`,
+/// which reads only bytes the record has whichever case it holds.
+struct Lifter<'a> {
+    out: &'a mut String,
+    n: usize,
+}
+
+impl Lifter<'_> {
+    fn tmp(&mut self) -> String {
+        self.n += 1;
+        format!("%l{}", self.n)
+    }
+
+    fn load(&mut self, ll: &str, off: u32) -> String {
+        let p = self.tmp();
+        let _ = writeln!(self.out, "  {p} = getelementptr i8, ptr %base, i32 {off}");
+        let v = self.tmp();
+        let _ = writeln!(self.out, "  {v} = load {ll}, ptr {p}, align 1");
+        v
+    }
+
+    fn load_int(&mut self, bytes: u32, off: u32, signed: bool) -> String {
+        if bytes == 4 {
+            return self.load("i32", off);
+        }
+        let narrow = self.load(if bytes == 1 { "i8" } else { "i16" }, off);
+        let v = self.tmp();
+        let _ = writeln!(self.out, "  {v} = {} i{} {narrow} to i32", if signed { "sext" } else { "zext" }, bytes * 8);
+        v
+    }
+
+    /// The flat words of a value of `t` at `off`, in the record.
+    fn value(&mut self, t: &CTy, off: u32) -> Vec<(ValTy, String)> {
+        match t {
+            CTy::Bool | CTy::U8 => vec![(ValTy::I32, self.load_int(1, off, false))],
+            CTy::S8 => vec![(ValTy::I32, self.load_int(1, off, true))],
+            CTy::U16 => vec![(ValTy::I32, self.load_int(2, off, false))],
+            CTy::S16 => vec![(ValTy::I32, self.load_int(2, off, true))],
+            CTy::U32 | CTy::S32 | CTy::Char => vec![(ValTy::I32, self.load("i32", off))],
+            CTy::U64 | CTy::S64 => vec![(ValTy::I64, self.load("i64", off))],
+            CTy::F32 => vec![(ValTy::F32, self.load("float", off))],
+            CTy::F64 => vec![(ValTy::F64, self.load("double", off))],
+            CTy::String | CTy::List(_) => vec![(ValTy::I32, self.load("i32", off)), (ValTy::I32, self.load("i32", off + 4))],
+            CTy::FixedList(t, n) => {
+                let mut v = Vec::new();
+                for i in 0..*n {
+                    v.extend(self.value(t, off + i * elem_size(t)));
+                }
+                v
+            }
+            CTy::Record(fs) | CTy::Tuple(fs) => {
+                let mut v = Vec::new();
+                let mut at = off;
+                for f in fs {
+                    at = align_to(at, alignment(f));
+                    v.extend(self.value(f, at));
+                    at += elem_size(f);
+                }
+                v
+            }
+            CTy::Flags(n) => vec![(ValTy::I32, self.load_int(flags_size(*n), off, false))],
+            CTy::Enum(n) => vec![(ValTy::I32, self.load_int(discriminant_size(*n), off, false))],
+            CTy::Own(_) | CTy::Borrow(_) | CTy::Resource(_) | CTy::Stream(_) | CTy::Future(_) | CTy::ErrorContext => {
+                vec![(ValTy::I32, self.load("i32", off))]
+            }
+            CTy::Variant(cases) => self.variant(t, cases.iter().map(|c| c.as_ref()).collect(), off),
+            CTy::Option(inner) => self.variant(t, vec![None, Some(&**inner)], off),
+            CTy::Result(ok, err) => self.variant(t, vec![ok.as_deref(), err.as_deref()], off),
+        }
+    }
+
+    fn variant(&mut self, whole: &CTy, cases: Vec<Option<&CTy>>, off: u32) -> Vec<(ValTy, String)> {
+        let n = cases.len() as u32;
+        let disc_size = discriminant_size(n);
+        let disc = self.load_int(disc_size, off, false);
+        let payload_align = cases.iter().flatten().map(|t| alignment(t)).max().unwrap_or(1);
+        let payload_off = off + align_to(disc_size, payload_align);
+        let mut shape = Vec::new();
+        flatten_type(whole, &mut shape);
+        let mut result = vec![(ValTy::I32, disc.clone())];
+        let loaded: Vec<Option<Vec<(ValTy, String)>>> = cases.iter().map(|c| c.map(|t| self.value(t, payload_off))).collect();
+        for (k, want) in shape.iter().enumerate().skip(1) {
+            let slot = k - 1;
+            let mut acc: Option<String> = None;
+            for (c, vals) in loaded.iter().enumerate() {
+                let Some(vals) = vals else { continue };
+                let Some((ty, name)) = vals.get(slot) else { continue };
+                let v = self.convert(*ty, *want, name);
+                acc = Some(match acc {
+                    None => v,
+                    Some(prev) => {
+                        let is = self.tmp();
+                        let _ = writeln!(self.out, "  {is} = icmp eq i32 {disc}, {c}");
+                        let sel = self.tmp();
+                        let _ = writeln!(self.out, "  {sel} = select i1 {is}, {} {v}, {} {prev}", want.ll(), want.ll());
+                        sel
+                    }
+                });
+            }
+            let zero = if *want == ValTy::F32 || *want == ValTy::F64 { "0.0" } else { "0" };
+            result.push((*want, acc.unwrap_or_else(|| zero.to_string())));
+        }
+        result
+    }
+
+    /// A case's word as the joined type its slot has.
+    fn convert(&mut self, from: ValTy, to: ValTy, v: &str) -> String {
+        if from == to {
+            return v.to_string();
+        }
+        match (from, to) {
+            (ValTy::F32, ValTy::I32) => {
+                let t = self.tmp();
+                let _ = writeln!(self.out, "  {t} = bitcast float {v} to i32");
+                t
+            }
+            (ValTy::I32, ValTy::I64) => {
+                let t = self.tmp();
+                let _ = writeln!(self.out, "  {t} = zext i32 {v} to i64");
+                t
+            }
+            (ValTy::F32, ValTy::I64) => {
+                let b = self.tmp();
+                let _ = writeln!(self.out, "  {b} = bitcast float {v} to i32");
+                let t = self.tmp();
+                let _ = writeln!(self.out, "  {t} = zext i32 {b} to i64");
+                t
+            }
+            (ValTy::F64, ValTy::I64) => {
+                let t = self.tmp();
+                let _ = writeln!(self.out, "  {t} = bitcast double {v} to i64");
+                t
+            }
+            _ => v.to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1598,10 +2358,48 @@ mod tests {
 
     #[test]
     fn a_wide_result_is_a_pointer_parameter_when_lowered() {
-        let ft = CFuncTy { params: vec![CTy::Borrow(0), CTy::U64], result: Some(CTy::Result(Some(Box::new(CTy::List(Box::new(CTy::U8)))), None)) };
+        let ft = CFuncTy { params: vec![CTy::Borrow(0), CTy::U64], result: Some(CTy::Result(Some(Box::new(CTy::List(Box::new(CTy::U8)))), None)), is_async: false };
         let flat = flatten_lower(&ft);
         assert_eq!(flat.params, vec![ValTy::I32, ValTy::I64, ValTy::I32]);
         assert!(flat.results.is_empty());
+    }
+
+    #[test]
+    fn an_async_lower_spills_past_four_and_answers_a_status() {
+        // `tcp-socket.connect(self, addr)`: thirteen flat words spill to one
+        // pointer, the result takes a second, and the status comes back.
+        let ipv4 = CTy::Record(vec![CTy::U16, CTy::Tuple(vec![CTy::U8; 4])]);
+        let ipv6 = CTy::Record(vec![CTy::U16, CTy::U32, CTy::Tuple(vec![CTy::U16; 8]), CTy::U32]);
+        let addr = CTy::Variant(vec![Some(ipv4), Some(ipv6)]);
+        let ft = CFuncTy { params: vec![CTy::Borrow(0), addr], result: Some(CTy::Result(None, Some(Box::new(CTy::Enum(3))))), is_async: true };
+        let flat = flatten_lower_async(&ft);
+        assert_eq!(flat.params, vec![ValTy::I32, ValTy::I32]);
+        assert_eq!(flat.results, vec![ValTy::I32]);
+        // `wait-for(how-long: u64)`: one word stays flat, no result pointer.
+        let ft = CFuncTy { params: vec![CTy::U64], result: None, is_async: true };
+        let flat = flatten_lower_async(&ft);
+        assert_eq!(flat.params, vec![ValTy::I64]);
+        assert_eq!(flat.results, vec![ValTy::I32]);
+    }
+
+    #[test]
+    fn sizes_and_alignments_are_the_canonical_abi_s() {
+        let ipv4 = CTy::Record(vec![CTy::U16, CTy::Tuple(vec![CTy::U8; 4])]);
+        let ipv6 = CTy::Record(vec![CTy::U16, CTy::U32, CTy::Tuple(vec![CTy::U16; 8]), CTy::U32]);
+        let addr = CTy::Variant(vec![Some(ipv4), Some(ipv6)]);
+        assert_eq!((elem_size(&addr), alignment(&addr)), (32, 4));
+        // 0.3's `error-code`, a variant whose last case is `other(option<string>)`,
+        // and a `result<_, error-code>` over it.
+        let mut cases: Vec<Option<CTy>> = vec![None; 36];
+        cases.push(Some(CTy::Option(Box::new(CTy::String))));
+        let code = CTy::Variant(cases);
+        assert_eq!((elem_size(&code), alignment(&code)), (16, 4));
+        let res = CTy::Result(None, Some(Box::new(code)));
+        assert_eq!((elem_size(&res), alignment(&res)), (20, 4));
+        // 0.2's `error-code` is an enum, so the same result is two bytes.
+        let res2 = CTy::Result(None, Some(Box::new(CTy::Enum(37))));
+        assert_eq!((elem_size(&res2), alignment(&res2)), (2, 1));
+        assert_eq!(elem_size(&CTy::Result(Some(Box::new(CTy::U64)), Some(Box::new(CTy::Enum(3))))), 16);
     }
 
     #[test]

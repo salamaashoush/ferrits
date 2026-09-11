@@ -136,11 +136,11 @@ found through `WASI_SDK_PATH`; `docs/design/wasm.md` has why, what the runtime
 carries there, and what it costs, which is within fifteen percent of native on
 compute and under half of node on every core benchmark. `tsllvm run` under any
 of them runs the module with wasmtime. `just wasm` is the gate that holds every
-example and every conformance fixture to node's output five times: under
+example and every conformance fixture to node's output six times: under
 wasmtime as a preview 1 module, hosted by the compiler's own WebAssembly
 reader, under wasmtime as a preview 2 and a preview 3 component, and hosted
-by the reader again as the preview 2 component. Every threaded program is held
-twice more on the threaded triple, under wasmtime and hosted by the reader.
+by the reader again as each. Every threaded program is held twice more on
+the threaded triple, under wasmtime and hosted by the reader.
 
 `<arch>-linux-gnu` and `<arch>-linux-musl` are built; a musl binary is static
 and runs wherever the architecture does. macOS is refused by name because the
@@ -836,10 +836,14 @@ was already decided about each.
 `node:wasi` is complete for `wasi_snapshot_preview1`. The preopens table is the
 sandbox: a module reaches nothing it cannot name from a descriptor it was
 given, an absolute path is refused, and a `..` that would climb past the root
-is refused rather than followed. A WASI 0.2 component is read the same way:
-its instances are linked where the program is compiled, its `wasi:*` imports
-are lowered onto the same host, and `start` calls its `wasi:cli/run`. Every
-program this compiler builds for `wasm32-wasip2` is fed back through it.
+is refused rather than followed. A WASI 0.2 or 0.3 component is read the
+same way: its instances are linked where the program is compiled, its
+`wasi:*` imports are lowered onto the same host, and `start` calls its
+`wasi:cli/run`. There is one host and three ABIs over it: preview 1's flat
+calls, 0.2's resources and pollables, and 0.3's subtasks, streams, futures
+and waitable sets, the last of which the reader drives while the guest is
+inside a call. Every program this compiler builds for `wasm32-wasip2` and
+`wasm32-wasip3` is fed back through it.
 
 A module's own imports are bound where the program is compiled.
 `(import "./env.ts" "log")` names a file, node's ESM integration resolving

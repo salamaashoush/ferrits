@@ -29,15 +29,31 @@ char *tsi_wasi_guest(TsWasmMemory *m, int64_t off, int64_t len) {
 
 char *tsi_wasi_area(TsWasmMemory *m, int32_t ptr, int64_t n) {
   char *p = tsi_wasi_guest(m, ptr, n);
-  if (!p) ts_wasm_trap("memory access out of bounds");
+  if (!p) {
+    char msg[128];
+    snprintf(msg, sizeof msg, "a WASI call reaching past the module's memory: %lld bytes at %u", (long long)n, (unsigned)ptr);
+    ts_wasm_trap(msg);
+  }
   return p;
+}
+
+static _Thread_local int32_t context[2];
+
+int32_t *tsi_wasi_context(void) {
+  return context;
 }
 
 int32_t tsi_wasi_galloc(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t align, int64_t size) {
   (void)m;
   if (!realloc_fn) ts_wasm_trap("a host result with nowhere in the guest to put it");
   if (size < 0 || size > INT32_MAX) ts_wasm_trap("a host result too large for the guest's memory");
-  return realloc_fn(0, 0, align, (int32_t)size);
+  int32_t saved[2] = { context[0], context[1] };
+  context[0] = 0;
+  context[1] = 0;
+  int32_t r = realloc_fn(0, 0, align, (int32_t)size);
+  context[0] = saved[0];
+  context[1] = saved[1];
+  return r;
 }
 
 void tsi_wasi_put_bytes(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t at, const char *s, int64_t n) {

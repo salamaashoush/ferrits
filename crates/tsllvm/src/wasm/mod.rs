@@ -854,9 +854,11 @@ pub struct ForeignElem {
     pub entries: Vec<Option<(String, FuncTy)>>,
 }
 
-/// A host function lowered under the canonical ABI: the thunk the module
-/// calls, and the runtime helper it hands the memory, the realloc and the
-/// flat arguments to.
+/// A host function or a canonical built-in lowered into a core function.
+///
+/// The thunk the module calls, with the core signature it calls it by, and
+/// the runtime helper it hands the memory, the realloc and the arguments
+/// to, in one of a few shapes.
 #[derive(Clone, Debug)]
 pub struct Lowering {
     pub sym: String,
@@ -865,6 +867,41 @@ pub struct Lowering {
     pub helper: &'static str,
     pub mem: Option<String>,
     pub realloc: Option<String>,
+    pub body: Thunk,
+}
+
+/// How a thunk reaches its helper.
+#[derive(Clone, Debug)]
+pub enum Thunk {
+    /// The helper takes the memory, the realloc, these constants and then
+    /// the thunk's own arguments, and answers what the thunk answers.
+    Direct { immediates: Vec<i32> },
+    /// A synchronous lowering of an `async func`: the helper answers a
+    /// subtask status, which is waited out before the thunk returns.
+    Blocking,
+    /// A lowering under the `async` option: the arguments arrive as the
+    /// async ABI packs them and the status goes back as the one result.
+    Async(AsyncThunk),
+    /// `task.return`: the flat results are gathered into one array for the
+    /// helper.
+    TaskReturn,
+}
+
+#[derive(Clone, Debug)]
+pub struct AsyncThunk {
+    /// The component-level parameter types where they arrive in memory
+    /// behind the thunk's first argument, laid out as a record, rather than
+    /// as the thunk's own arguments.
+    pub spilled: Option<Vec<component::CTy>>,
+    /// The parameters as the helper takes them: the synchronous flat form.
+    pub helper_params: Vec<ValTy>,
+    /// Whether the helper takes the result pointer the thunk was handed.
+    pub helper_retptr: bool,
+    /// Whether the helper answers a subtask status.
+    pub status: bool,
+    /// A value the helper answers, and how wide it is stored at the result
+    /// pointer.
+    pub store: Option<(ValTy, u32)>,
 }
 
 /// A component's `wasi:cli/run`, lifted: what `WASI.start` calls.
@@ -872,6 +909,20 @@ pub struct Lowering {
 pub struct Entry {
     pub run: String,
     pub post_return: Option<String>,
+    pub lift: Lift,
+}
+
+/// How an export was lifted, which is how the host has to call it.
+#[derive(Clone, Debug)]
+pub enum Lift {
+    /// The core function answers its result.
+    Sync,
+    /// The core function answers through `task.return`, waiting inside its
+    /// own calls to the built-ins.
+    Stackful,
+    /// The core function answers codes, and this callback is called with
+    /// each event until it exits.
+    Callback(String),
 }
 
 /// What a file a program imports turned out to hold: one core module, or a
