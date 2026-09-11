@@ -1,3 +1,4 @@
+// engine-lacks: browser a file system that notifies, the one in a page being memory
 // bun-diverges: bun's `StatWatcher.unref` answers `undefined` where node's and
 // this one answer the watcher, so the chain on the last line throws there.
 //

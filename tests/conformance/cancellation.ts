@@ -1,3 +1,4 @@
+// engine-lacks: browser a task group's join, which pumps the loop inline where a page cannot wait
 // Cancellation, which is the first thing here JavaScript does not have.
 //
 // Swift's model is the one that fits a state machine: a task carries a flag,

@@ -1,3 +1,4 @@
+// engine-lacks: browser a thread to wait on, `Atomics.wait` being a wait a page cannot make
 // `SharedArrayBuffer` and `Atomics` on one thread, where every answer is
 // decided by the specification rather than by a schedule.
 //

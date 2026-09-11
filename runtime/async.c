@@ -2123,10 +2123,20 @@ void tsi_loop_turn(void) {
   check_unhandled();
 }
 
+#if TS_BROWSER
+// When the last turn ended, so the time the page held between two turns
+// is counted as the loop's idle time, which is what a native loop spends
+// inside its wait and what `eventLoopUtilization` reads.
+static double web_turn_ended;
+#endif
+
 void ts_run_loop(void) {
   // The top-level body has just finished, which ends the first turn.
   check_unhandled();
-#if !TS_BROWSER
+#if TS_BROWSER
+  loop_started(cur_loop());
+  web_turn_ended = now_ms_f();
+#else
   while (tsi_loop_alive()) tsi_loop_turn();
 #endif
 }
@@ -2148,7 +2158,10 @@ void ts_run_loop(void) {
 // the page as a `WebAssembly.Exception`.
 double tsi_web_turn(void) {
   TsLoop *lp = cur_loop();
+  double now = now_ms_f();
+  if (web_turn_ended != 0.0) lp->idle_ms += now - web_turn_ended;
   ts_loop_pump(0);
+  web_turn_ended = now_ms_f();
   if (lp->tick_head || lp->ready_head || immediates_live(lp)) return 0;
   if (timers_live(lp)) {
     double d = lp->timers[0]->due_ms - now_ms_f();

@@ -72,19 +72,21 @@ fn run_in_page(ctx: &Ctx, p: &Program, args: &[String]) -> Result<crate::proc::O
     }
     cmd.env("TSLLVM_HEADLESS", "1");
     let timeout = ctx.timeout + Duration::from_secs(30);
-    let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Split, timeout);
+    // Merged, in write order, which is what the other groups compare and
+    // what a page's posts keep: the two streams share one queue.
+    let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, timeout);
     if out.timed_out {
         return Err(Outcome::Fail(format!("timed out after {}s", timeout.as_secs())));
     }
-    let err = String::from_utf8_lossy(&out.stderr);
+    let text = String::from_utf8_lossy(&out.stdout);
     let refused = "--target wasm32-browser:";
     if out.status != Some(0)
-        && let Some(line) = err.lines().find(|l| l.contains(refused))
+        && let Some(line) = text.lines().find(|l| l.contains(refused))
     {
         return Err(Outcome::Pass(format!("refused: {}", line.split_once(refused).map_or(line, |(_, r)| r.trim()))));
     }
-    if err.contains("tsllvm: ") && out.stdout.is_empty() && out.status != Some(0) {
-        return Err(Outcome::Fail(format!("compile: {}", crate::build::head(&err, 3))));
+    if out.status != Some(0) && text.lines().next().is_some_and(|l| l.starts_with("tsllvm: ")) {
+        return Err(Outcome::Fail(format!("compile: {}", crate::build::head(&text, 3))));
     }
     Ok(out)
 }
@@ -138,7 +140,7 @@ fn against_node(ctx: &Ctx, p: &Program) -> Outcome {
             "exit {} where node exits {}\n{}",
             mine.shell_status(),
             theirs.shell_status(),
-            crate::build::head(&String::from_utf8_lossy(&mine.stderr), 6)
+            crate::build::head(&String::from_utf8_lossy(&mine.stdout), 6)
         ));
     }
     Outcome::Pass(String::new())
@@ -156,11 +158,7 @@ fn on_its_own(ctx: &Ctx, p: &Program, verdict: &str) -> Outcome {
     let text = String::from_utf8_lossy(&out.stdout);
     if out.status != Some(0) {
         let fails: Vec<&str> = text.lines().filter(|l| l.starts_with("FAIL")).take(6).collect();
-        let shown = if fails.is_empty() {
-            crate::build::head(&String::from_utf8_lossy(&out.stderr), 6)
-        } else {
-            fails.join("\n")
-        };
+        let shown = if fails.is_empty() { crate::build::head(&text, 6) } else { fails.join("\n") };
         return Outcome::Fail(format!("exit {}\n{shown}", out.shell_status()));
     }
     if !text.lines().any(|l| l.contains(verdict)) {

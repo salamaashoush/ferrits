@@ -992,8 +992,11 @@ turns from there. The top level itself is a coroutine under this target,
 `main.body` spawned by `main`, because a module's top-level `await` is
 otherwise `ts_await`, a nested pump that waits for a promise only a frame
 can settle. `benchmarks/gfx/pace.ts` is the claim: 181 frames in 3.04
-seconds at 59.6 fps in a page while a 16 ms interval ticked 182 times of
-188 expected, against 60.0 and 180 of 187 on the desktop. Neither ASYNCIFY
+seconds at 59.6 fps in a headless page while a 16 ms interval ticked 182
+times of 188 expected, against 60.0 and 180 of 187 on the desktop. In a
+Chrome window with the GPU, `examples/gfx/bounce.ts` shows 60 FPS by
+raylib's own counter, and 10 under SwiftShader, which is why the pacing
+check is held at thirty and a headed run gets the GPU. Neither ASYNCIFY
 nor JSPI is used: the first doubles the code it touches, the second ships
 in Chrome alone, and the re-entrant turn needs neither. What JSPI would buy
 is the three nested pumps left, `Promise.any`, a task group's join and

@@ -178,10 +178,12 @@ class Host {
 
   // In order, one after another, and only where a server is there to take
   // them: a page opened from a file has none, and the console has it all.
+  // Not `keepalive`, whose bodies stop at 64 KB and drop the rest without a
+  // word; the page stays open until the server has everything.
   post(path, body) {
     if (location.protocol !== "http:" && location.protocol !== "https:") return;
     this.transport = this.transport.then(() =>
-      fetch(path, { method: "POST", body, keepalive: true }).catch(() => {}));
+      fetch(path, { method: "POST", body }).catch(() => {}));
   }
 
   // ----------------------------------------------------------------- WASI
@@ -280,6 +282,32 @@ class Host {
           total += n;
         }
         v.setUint32(read, total, true);
+        return ERRNO.SUCCESS;
+      },
+      fd_pread: (fd, iovs, count, offset, read) => {
+        const f = self.fds.get(fd);
+        if (!f || f.node.kind !== "file") return ERRNO.EBADF;
+        const v = self.view();
+        let at = Number(offset);
+        let total = 0;
+        for (let i = 0; i < count; i++) {
+          const ptr = v.getUint32(iovs + 8 * i, true);
+          const len = v.getUint32(iovs + 8 * i + 4, true);
+          const n = Math.max(0, Math.min(len, f.node.size - at));
+          if (n === 0) break;
+          self.bytes().set(f.node.data.subarray(at, at + n), ptr);
+          at += n;
+          total += n;
+        }
+        v.setUint32(read, total, true);
+        return ERRNO.SUCCESS;
+      },
+      fd_pwrite: (fd, iovs, count, offset, written) => {
+        const f = self.fds.get(fd);
+        if (!f || f.node.kind !== "file") return ERRNO.EBADF;
+        const all = self.gather(iovs, count);
+        f.node.write(Number(offset), all);
+        self.view().setUint32(written, all.length, true);
         return ERRNO.SUCCESS;
       },
       fd_close: (fd) => {
@@ -441,10 +469,42 @@ class Host {
       path_readlink: () => ERRNO.EINVAL,
       path_symlink: () => ERRNO.ENOTSUP,
       path_link: () => ERRNO.ENOTSUP,
-      poll_oneoff: () => {
-        // The loop never waits under a page; reaching this is a fault in
-        // the runtime, not in the program, and it is said so.
-        throw new Error("tsllvm: the loop tried to wait under a browser");
+      // A poll with nothing to wait for: a zero timeout, or a file that
+      // is always ready, is answered; a wait for time or for a byte that
+      // has not arrived is what a page cannot do, and reaching one is a
+      // fault in the runtime rather than in the program, and is said so.
+      poll_oneoff: (subs, events, count, out) => {
+        const v = self.view();
+        let n = 0;
+        let waits = false;
+        for (let i = 0; i < count; i++) {
+          const at = subs + 48 * i;
+          const userdata = v.getBigUint64(at, true);
+          const type = v.getUint8(at + 8);
+          let ready = false;
+          if (type === 0) {
+            const timeout = v.getBigUint64(at + 24, true);
+            const absolute = (v.getUint16(at + 40, true) & 1) !== 0;
+            const now = BigInt(Math.round(performance.now() * 1e6));
+            ready = absolute ? timeout <= now : timeout === 0n;
+          } else {
+            const fd = v.getUint32(at + 16, true);
+            ready = fd <= 2 || self.fds.has(fd);
+          }
+          if (!ready) {
+            waits = true;
+            continue;
+          }
+          const e = events + 32 * n++;
+          v.setBigUint64(e, userdata, true);
+          v.setUint16(e + 8, 0, true);
+          v.setUint8(e + 10, type);
+          v.setBigUint64(e + 16, 0n, true);
+          v.setUint16(e + 24, 0, true);
+        }
+        if (n === 0 && waits) throw new Error("tsllvm: the loop tried to wait under a browser");
+        v.setUint32(out, n, true);
+        return ERRNO.SUCCESS;
       },
       proc_exit: (code) => {
         throw new ExitStatus(code);

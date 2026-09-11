@@ -337,6 +337,7 @@ int InitPlatform(void) {
     TRACELOG(LOG_FATAL, "PLATFORM: the page has no canvas or no WebGL 2 context");
     return -1;
   }
+  if (CORE.Window.title != NULL) tsi_web_set_title(CORE.Window.title);
   int32_t dw = 0, dh = 0;
   tsi_web_screen_size(&dw, &dh);
   CORE.Window.display.width = dw;

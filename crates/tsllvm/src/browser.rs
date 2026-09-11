@@ -66,8 +66,7 @@ pub fn run(module: &Path, args: &[String]) -> ! {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| fail(&format!("binding a local port: {e}")));
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let (tx, rx) = mpsc::channel::<i32>();
-    let serve_dir = dir.clone();
-    std::thread::spawn(move || serve(listener, &serve_dir, tx));
+    std::thread::spawn(move || serve(listener, &dir, tx));
 
     let query: String = args
         .iter()
@@ -80,14 +79,19 @@ pub fn run(module: &Path, args: &[String]) -> ! {
     let mut cmd = Command::new(&chrome);
     cmd.arg(format!("--user-data-dir={}", profile.display()))
         .args(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync"])
-        .args(["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
         .arg("--disable-dev-shm-usage")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // A window gets the machine's GPU, which is what a person's browser
+    // would give the page; headless gets ANGLE over SwiftShader, the same
+    // pixels on every machine and ten frames a second where the GPU gives
+    // sixty, which is why the pacing check is held at thirty.
     if headed(module) {
         cmd.arg(format!("--app={url}"));
     } else {
-        cmd.args(["--headless=new", "--hide-scrollbars", "--mute-audio"]).arg(&url);
+        cmd.args(["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
+            .args(["--headless=new", "--hide-scrollbars", "--mute-audio"])
+            .arg(&url);
     }
     let mut child: Child = cmd.spawn().unwrap_or_else(|e| fail(&format!("could not run {}: {e}", chrome.display())));
     let code = loop {
