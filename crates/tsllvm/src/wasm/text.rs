@@ -60,7 +60,8 @@ pub fn text(m: &Module) -> String {
     for e in &m.elems {
         let at = match e.offset {
             Some(o) => format!("({})", constant(o)),
-            None => "passive".to_string(),
+            None if e.passive => "passive".to_string(),
+            None => "declarative".to_string(),
         };
         let list: Vec<String> = e
             .funcs

@@ -10757,6 +10757,11 @@ impl Infer<'_> {
                 }
                 match inst.func_sig(&name) {
                     Ok(s) => {
+                        // Several results are a tuple, laid out with the
+                        // program's own so the wrapper can build one.
+                        if let Ty::Tuple(items) = &s.ret {
+                            self.tuple_shape(items.as_slice());
+                        }
                         let key = crate::wasm::fn_key(inst.id, &name);
                         self.a.wasm_fns.insert(key.clone());
                         self.a.fns.insert(

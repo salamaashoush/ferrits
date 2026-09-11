@@ -443,6 +443,14 @@ impl<'a> Emitter<'a> {
         (self.tbaa("ts.elem.view"), self.tbaa("ts.wasm.header"))
     }
 
+    /// Where a tuple of these element types lives, for the wasm emitter,
+    /// which writes an export's several results into one without the MIR.
+    pub fn tuple_layout(&self, items: &[Ty]) -> Option<crate::wasm::TupleLayout> {
+        let shape = *self.a.tuple_shape.get(items)?;
+        let owner = FieldOwner::Tuple(shape);
+        Some(crate::wasm::TupleLayout { shape, size: self.layout_size(&owner), kind: self.kind_word(&owner) })
+    }
+
     pub fn set_wasm(&mut self, w: crate::wasm::Emitted, inits: Vec<String>) {
         self.wasm_ir = w.ir;
         self.wasm_inits = inits;
@@ -7889,6 +7897,7 @@ pub const PRELUDE: &str = r#"
 ; and a call for each would cost more than the access.
 %TsBuffer = type { i32, i32, i64, i64, ptr, ptr, i64, i64, i32, i32, i32 }
 %TsWasmMemory = type { i32, i32, ptr, i64 }
+%TsWasmTable = type { ptr, ptr, ptr, i64, i64, i32 }
 
 ; `undefined` is the null pointer and `null` is this singleton, so the two
 ; compare unequal exactly as they do in JavaScript. It is shaped like a string

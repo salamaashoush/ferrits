@@ -767,7 +767,28 @@ fn imports(r: &mut Reader<'_>, c: &mut Component, cx: &mut Cx<'_>) -> WResult<()
             }
             0x00 => return Err(Refusal::at(at, format!("`{name}`: a core module imported by a component"))),
             0x02 => return Err(Refusal::at(at, format!("`{name}`: a value imported by a component"))),
-            0x03 => return Err(Refusal::at(at, format!("`{name}`: a type imported by a component"))),
+            // A type imported by name: one equal to a type already in the
+            // index space, which is how an exported interface names a
+            // resource of an imported one, or a fresh resource nothing here
+            // can supply.
+            0x03 => {
+                let bound = r.byte("a type bound")?;
+                match bound {
+                    0x00 => {
+                        let idx = r.u32("a type index")?;
+                        let Some(t) = c.types.get(idx as usize).cloned() else {
+                            return Err(Refusal::at(at, format!("`{name}` imported as type {idx}, which this component does not have")));
+                        };
+                        c.types.push(t);
+                    }
+                    0x01 => {
+                        let id = cx.resources.len() as u32;
+                        cx.resources.push(ResourceInfo { name: name.clone(), iface: None });
+                        c.types.push(CDef::Val(CTy::Resource(id)));
+                    }
+                    other => return Err(Refusal::at(at, format!("a type bound this reader does not know: 0x{other:02x}"))),
+                }
+            }
             0x04 => return Err(Refusal::at(at, format!("`{name}`: a component imported by a component"))),
             other => return Err(Refusal::at(at, format!("an import kind this reader does not know: 0x{other:02x}"))),
         }
@@ -1779,7 +1800,7 @@ impl Linker<'_> {
                 }
                 ExternTy::Table(t, want) => {
                     let (oli, idx) = self.core_export(*arg, &imp.name, CoreSort::Table, imp.offset)?;
-                    let (ht, have) = self.out[oli].module.table(idx).ok_or_else(|| Refusal::at(imp.offset, "a table export the module does not have"))?;
+                    let (ht, have) = self.out[oli].module.table_at(idx).ok_or_else(|| Refusal::at(imp.offset, "a table export the module does not have"))?;
                     if ht != *t {
                         return Err(Refusal::at(imp.offset, "a table imported with an element type its export does not have"));
                     }
@@ -1903,8 +1924,8 @@ pub fn link(c: &Component, base: u32) -> WResult<Linked> {
     l.move_elems()?;
 
     // The primary is the instance whose exports the component exports
-    // reach: the one carrying `wasi:cli/run`, or failing that the first
-    // module that is not one of the linker's own.
+    // reach: the one carrying `wasi:cli/run` or `wasi:http/handler`, or
+    // failing that the first module that is not one of the linker's own.
     let mut primary = None;
     let mut entry = None;
     for (name, s, idx) in &c.exports {
@@ -1912,15 +1933,28 @@ pub fn link(c: &Component, base: u32) -> WResult<Linked> {
             continue;
         }
         let Some((short, _)) = iface_parts(name) else { continue };
-        if short != "cli/run" {
-            continue;
-        }
-        let Def::Func(f) = instance_export(c, *idx, "run", Sort::Func, 0)? else { continue };
-        let CFunc::Lift { core, ty, opts, offset } = f else {
-            return Err(Refusal::at(0, "a `run` that is not a lifted core function"));
+        let (kind, fname) = match short {
+            "cli/run" => (EntryKind::Run, "run"),
+            "http/handler" => (EntryKind::Handle, "handle"),
+            _ => continue,
         };
-        if !ty.params.is_empty() || !matches!(ty.result, Some(CTy::Result(None, None))) {
-            return Err(Refusal::at(offset, "a `run` whose type is not `func() -> result`"));
+        let Def::Func(f) = instance_export(c, *idx, fname, Sort::Func, 0)? else { continue };
+        let CFunc::Lift { core, ty, opts, offset } = f else {
+            return Err(Refusal::at(0, format!("a `{fname}` that is not a lifted core function")));
+        };
+        let shape_ok = match kind {
+            EntryKind::Run => ty.params.is_empty() && matches!(ty.result, Some(CTy::Result(None, None))),
+            EntryKind::Handle => {
+                matches!(ty.params.as_slice(), [CTy::Own(_)])
+                    && matches!(&ty.result, Some(CTy::Result(Some(ok), Some(err))) if matches!(**ok, CTy::Own(_)) && matches!(**err, CTy::Variant(_)))
+            }
+        };
+        if !shape_ok {
+            let want = match kind {
+                EntryKind::Run => "func() -> result",
+                EntryKind::Handle => "func(request) -> result<response, error-code>",
+            };
+            return Err(Refusal::at(offset, format!("a `{fname}` whose type is not `{want}`")));
         }
         let (sym, got) = l.core_func_sym(core, offset)?;
         let lift = if !opts.is_async {
@@ -1937,7 +1971,7 @@ pub fn link(c: &Component, base: u32) -> WResult<Linked> {
             Lift::Callback(_) => flatten_lift_async(&ty, true),
         };
         if got != want {
-            return Err(Refusal::at(offset, "`run` lifted from a core function of the wrong type"));
+            return Err(Refusal::at(offset, format!("`{fname}` lifted from a core function of the wrong type")));
         }
         if opts.is_async && opts.post_return.is_some() {
             return Err(Refusal::at(offset, "a `post-return` on an async lift, which the component model forbids"));
@@ -1946,7 +1980,21 @@ pub fn link(c: &Component, base: u32) -> WResult<Linked> {
             Some(f) => Some(l.core_func_sym(f, offset)?.0),
             None => None,
         };
-        entry = Some(Entry { run: sym, post_return: post, lift });
+        let mem = match opts.memory {
+            Some(m) => Some(l.memory_sym(m, offset)?),
+            None => None,
+        };
+        let realloc = match opts.realloc {
+            Some(f) => Some(l.core_func_sym(f, offset)?.0),
+            None => None,
+        };
+        // A synchronous `handle` answers a pointer into its memory, which
+        // the host has to be told; an async one answers through
+        // `task.return`, and needs nothing.
+        if kind == EntryKind::Handle && matches!(lift, Lift::Sync) && mem.is_none() {
+            return Err(Refusal::at(offset, "a `handle` lifted without a memory, which its result is read from"));
+        }
+        entry = Some(Entry { kind, run: sym, post_return: post, lift, mem, realloc });
         // Which instance owns the core function is which the export names.
         if let Some(CoreFn::Export { inst, .. }) = c.core_funcs.get(core as usize) {
             primary = l.inst_of.get(*inst as usize).copied().flatten();
@@ -2112,47 +2160,94 @@ pub fn lowering_ir(inst: &Instance, e: &mut Emitted) -> String {
         e.unwinds = true;
     }
     if let Some(entry) = &inst.entry {
-        let sym = inst.run_symbol();
+        entry_ir(inst, entry, e, &mut out);
+    }
+    out
+}
+
+/// The driver of a component's entry: what `WASI.start` or `WASI.handle`
+/// calls. A `run` takes nothing and answers through the process's exit
+/// status; a `handle` takes the program's `Request`, made into the
+/// resource the export takes by `ts_wasi3_http_begin`, and answers the
+/// promise `ts_wasi3_http_end` makes of what the export returned.
+///
+/// Either way the export is driven to its end here: called once for a
+/// synchronous lift, called and then waited for through the built-ins for
+/// a stackful one, and called and then fed events until it exits for a
+/// callback one.
+fn entry_ir(inst: &Instance, entry: &Entry, e: &mut Emitted, out: &mut String) {
+    let handle = entry.kind == EntryKind::Handle;
+    let sym = if handle { inst.handle_symbol() } else { inst.run_symbol() };
+    e.rt_used.insert("ts_wasi3_task_enter");
+    e.rt_used.insert("ts_wasi3_task_leave");
+    let (mem, realloc) = if handle {
+        e.rt_used.insert("ts_wasi3_http_begin");
+        e.rt_used.insert("ts_wasi3_http_end");
+        let mem = if entry.mem.is_some() { "%m".to_string() } else { "null".to_string() };
+        (mem, entry.realloc.as_deref().map_or("null".to_string(), |r| format!("@{r}")))
+    } else {
         e.rt_used.insert("ts_wasi2_exit_exit");
-        e.rt_used.insert("ts_wasi3_task_enter");
-        e.rt_used.insert("ts_wasi3_task_leave");
+        ("null".to_string(), "null".to_string())
+    };
+    if handle {
+        let _ = writeln!(out, "\ndefine internal ptr @{sym}(ptr %req) #3 {{\nentry:");
+        if let Some(m) = &entry.mem {
+            let _ = writeln!(out, "  %m = load ptr, ptr @{m}");
+        }
+        let _ = writeln!(out, "  call void @ts_wasi3_task_enter(ptr null, ptr null)");
+        let _ = writeln!(out, "  %h = call i32 @ts_wasi3_http_begin(ptr {mem}, ptr {realloc}, ptr %req)");
+    } else {
         let _ = writeln!(out, "\ndefine internal void @{sym}() #3 {{\nentry:");
         let _ = writeln!(out, "  call void @ts_wasi3_task_enter(ptr null, ptr null)");
-        match &entry.lift {
-            Lift::Sync => {
-                let _ = writeln!(out, "  %r = call i32 @{}()", entry.run);
-                if let Some(post) = &entry.post_return {
-                    let _ = writeln!(out, "  call void @{post}(i32 %r)");
-                }
+    }
+    let arg = if handle { "i32 %h" } else { "" };
+    match &entry.lift {
+        Lift::Sync => {
+            let _ = writeln!(out, "  %r = call i32 @{}({arg})", entry.run);
+            if let Some(post) = &entry.post_return {
+                let _ = writeln!(out, "  call void @{post}(i32 %r)");
             }
-            Lift::Stackful => {
-                e.rt_used.insert("ts_wasi3_task_result");
-                let _ = writeln!(out, "  call void @{}()", entry.run);
-                let _ = writeln!(out, "  %r = call i32 @ts_wasi3_task_result(ptr null, ptr null)");
-            }
-            Lift::Callback(cb) => {
-                // The export answers a code, and the callback is called with
-                // each event until it answers `EXIT`.
-                e.rt_used.insert("ts_wasi3_task_result");
-                e.rt_used.insert("ts_wasi3_callback_event");
-                let _ = writeln!(out, "  %out = alloca [2 x i32]");
-                let _ = writeln!(out, "  %c0 = call i32 @{}()", entry.run);
-                let _ = writeln!(out, "  br label %loop");
-                let _ = writeln!(out, "loop:");
-                let _ = writeln!(out, "  %code = phi i32 [ %c0, %entry ], [ %cn, %turn ]");
-                let _ = writeln!(out, "  %exit = icmp eq i32 %code, 0");
-                let _ = writeln!(out, "  br i1 %exit, label %done, label %turn");
-                let _ = writeln!(out, "turn:");
-                let _ = writeln!(out, "  %ev = call i32 @ts_wasi3_callback_event(ptr null, ptr null, i32 %code, ptr %out)");
-                let _ = writeln!(out, "  %p1 = load i32, ptr %out");
-                let _ = writeln!(out, "  %p2p = getelementptr i32, ptr %out, i64 1");
-                let _ = writeln!(out, "  %p2 = load i32, ptr %p2p");
-                let _ = writeln!(out, "  %cn = call i32 @{cb}(i32 %ev, i32 %p1, i32 %p2)");
-                let _ = writeln!(out, "  br label %loop");
-                let _ = writeln!(out, "done:");
+        }
+        Lift::Stackful => {
+            e.rt_used.insert("ts_wasi3_task_result");
+            let _ = writeln!(out, "  call void @{}({arg})", entry.run);
+            if !handle {
                 let _ = writeln!(out, "  %r = call i32 @ts_wasi3_task_result(ptr null, ptr null)");
             }
         }
+        Lift::Callback(cb) => {
+            // The export answers a code, and the callback is called with
+            // each event until it answers `EXIT`.
+            e.rt_used.insert("ts_wasi3_task_result");
+            e.rt_used.insert("ts_wasi3_callback_event");
+            let _ = writeln!(out, "  %out = alloca [2 x i32]");
+            let _ = writeln!(out, "  %c0 = call i32 @{}({arg})", entry.run);
+            let _ = writeln!(out, "  br label %loop");
+            let _ = writeln!(out, "loop:");
+            let _ = writeln!(out, "  %code = phi i32 [ %c0, %entry ], [ %cn, %turn ]");
+            let _ = writeln!(out, "  %exit = icmp eq i32 %code, 0");
+            let _ = writeln!(out, "  br i1 %exit, label %done, label %turn");
+            let _ = writeln!(out, "turn:");
+            let _ = writeln!(out, "  %ev = call i32 @ts_wasi3_callback_event(ptr null, ptr null, i32 %code, ptr %out)");
+            let _ = writeln!(out, "  %p1 = load i32, ptr %out");
+            let _ = writeln!(out, "  %p2p = getelementptr i32, ptr %out, i64 1");
+            let _ = writeln!(out, "  %p2 = load i32, ptr %p2p");
+            let _ = writeln!(out, "  %cn = call i32 @{cb}(i32 %ev, i32 %p1, i32 %p2)");
+            let _ = writeln!(out, "  br label %loop");
+            let _ = writeln!(out, "done:");
+            if !handle {
+                let _ = writeln!(out, "  %r = call i32 @ts_wasi3_task_result(ptr null, ptr null)");
+            }
+        }
+    }
+    if handle {
+        // A synchronous lift answered a pointer to its result; an async one
+        // answered through `task.return`, which `_end` reads.
+        let (sync, result) = if matches!(entry.lift, Lift::Sync) { ("1", "%r") } else { ("0", "0") };
+        let _ = writeln!(out, "  %p = call ptr @ts_wasi3_http_end(ptr {mem}, ptr {realloc}, i32 {sync}, i32 {result})");
+        let _ = writeln!(out, "  call void @ts_wasi3_task_leave(ptr null, ptr null)");
+        let _ = writeln!(out, "  ret ptr %p");
+    } else {
         let _ = writeln!(out, "  call void @ts_wasi3_task_leave(ptr null, ptr null)");
         let _ = writeln!(out, "  %bad = icmp ne i32 %r, 0");
         let _ = writeln!(out, "  br i1 %bad, label %fail, label %ok");
@@ -2161,11 +2256,10 @@ pub fn lowering_ir(inst: &Instance, e: &mut Emitted) -> String {
         let _ = writeln!(out, "  unreachable");
         let _ = writeln!(out, "ok:");
         let _ = writeln!(out, "  ret void");
-        let _ = writeln!(out, "}}");
-        e.unwinding.push(sym);
-        e.unwinds = true;
     }
-    out
+    let _ = writeln!(out, "}}");
+    e.unwinding.push(sym);
+    e.unwinds = true;
 }
 
 fn call_and_return(out: &mut String, ret: &str, helper: &str, args: &[String]) {

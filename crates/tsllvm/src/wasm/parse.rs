@@ -497,7 +497,7 @@ fn elems(r: &mut Reader<'_>, m: &mut Module) -> WResult<()> {
                 funcs.push(r.u32("a function index")?);
             }
         }
-        m.elems.push(Elem { table, offset, funcs });
+        m.elems.push(Elem { table, offset, passive: matches!(flags, 1 | 5), funcs });
     }
     Ok(())
 }

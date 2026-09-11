@@ -26,12 +26,14 @@ use super::*;
 
 const PAGE: u64 = 65536;
 
-/// The largest table this compiler lays out, in entries.
+/// The most entries a table may hold, which is node's own limit: V8 refuses
+/// to instantiate a table declared larger and answers -1 to a `table.grow`
+/// that would pass it, whatever the table's own maximum says.
 ///
-/// A table is three arrays in the module's own storage rather than an
-/// allocation, so its size is a compile-time number. A module wanting more is
-/// refused by name rather than given a smaller table than it asked for.
-const MAX_TABLE: u64 = 1 << 20;
+/// A table's initial entries are three arrays in the module's own storage,
+/// written out while compiling so an element segment costs nothing at
+/// instantiation, and a grow past them moves to the heap, up to this.
+const MAX_TABLE: u64 = 10_000_000;
 
 /// What one export gives the TypeScript that imports the module.
 #[derive(Clone, Debug)]
@@ -121,6 +123,12 @@ impl Instance {
     /// What `WASI.start` calls for a component: its `run`, checked.
     pub fn run_symbol(&self) -> String {
         format!("ts.wasm.{}.run", self.id)
+    }
+
+    /// The symbol `WASI.handle` calls for a component exporting
+    /// `wasi:http/handler`: the driver that takes the program's `Request`.
+    pub fn handle_symbol(&self) -> String {
+        format!("ts.wasm.{}.handle", self.id)
     }
 
     /// Whether this instance allocates memory `k`: its own, or an imported
@@ -256,6 +264,7 @@ const TRAPS: &[(&str, &str)] = &[
     ("divrange", "divide result unrepresentable"),
     ("badconv", "float unrepresentable in integer range"),
     ("tableoob", "table index is out of bounds"),
+    ("elemoob", "element segment out of bounds"),
     ("nullfn", "null function or function signature mismatch"),
     ("sig", "function signature mismatch"),
     ("uninit", "uninitialized element"),
@@ -284,28 +293,52 @@ pub fn preamble() -> String {
 /// the module's export is declared under and its signature.
 pub type Resolve<'a> = &'a dyn Fn(u32, &str) -> Option<(String, crate::infer::FnSig)>;
 
-pub fn module_ir(inst: &Instance, tags: (&str, &str), resolve: Resolve<'_>) -> WResult<Emitted> {
+/// A table's initial entries as the storage section writes them: the
+/// symbol, the function number and the type word of each filled slot.
+struct InitialTable {
+    k: u32,
+    min: u64,
+    entries: Vec<Option<(String, i64, u32)>>,
+    filled: bool,
+}
+
+/// The function types every module of a program has named, numbered once.
+///
+/// A `call_indirect` compares the entry's type number against its own, and
+/// an entry another instance of a component wrote carries that instance's
+/// number, so one numbering has to hold across a program: wasm's type
+/// equality is structural, and this is the structure in the order it was
+/// first met.
+#[derive(Default)]
+pub struct TypeIds {
+    types: Vec<FuncTy>,
+}
+
+impl TypeIds {
+    pub fn id(&mut self, ty: &FuncTy) -> u32 {
+        if let Some(i) = self.types.iter().position(|t| t == ty) {
+            return i as u32;
+        }
+        self.types.push(ty.clone());
+        self.types.len() as u32 - 1
+    }
+}
+
+pub fn module_ir(
+    inst: &Instance,
+    tags: (&str, &str),
+    resolve: Resolve<'_>,
+    tuples: Tuples<'_>,
+    ids: &mut TypeIds,
+) -> WResult<Emitted> {
     let m = &inst.module;
     let mut e = Emitted::new();
 
-    // The canonical numbering `call_indirect` compares against: wasm's type
-    // equality is structural, so one type written twice is one type at a call
-    // site.
-    let mut canon: Vec<u32> = Vec::with_capacity(m.types.len());
-    let mut seen: Vec<&FuncTy> = Vec::new();
-    for t in &m.types {
-        match seen.iter().position(|s| *s == t) {
-            Some(i) => canon.push(i as u32),
-            None => {
-                seen.push(t);
-                canon.push(seen.len() as u32 - 1);
-            }
-        }
-    }
+    let canon: Vec<u32> = m.types.iter().map(|t| ids.id(t)).collect();
 
     let mut ir = String::new();
     let _ = writeln!(ir, "\n; {}", inst.path);
-    storage(inst, &mut ir)?;
+    storage(inst, &canon, ids, &mut ir)?;
 
     for k in 0..m.funcs.len() {
         let index = m.imported_funcs + k as u32;
@@ -315,7 +348,7 @@ pub fn module_ir(inst: &Instance, tags: (&str, &str), resolve: Resolve<'_>) -> W
 
     ir.push_str(&init_fn(inst, &mut e)?);
     for k in 0..m.exports.len() {
-        ir.push_str(&wrapper(inst, k, &mut e)?);
+        ir.push_str(&wrapper(inst, k, tuples, &mut e)?);
     }
     ir.push_str(&super::component::lowering_ir(inst, &mut e));
     ir.push_str(&threads_ir(inst, &mut e)?);
@@ -339,7 +372,7 @@ pub fn mem_pages(m: &Module, index: u32) -> Option<(u64, u64)> {
     Some((l.min, max.max(l.min)))
 }
 
-fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
+fn storage(inst: &Instance, canon: &[u32], ids: &mut TypeIds, ir: &mut String) -> WResult<()> {
     let m = &inst.module;
     let id = inst.id;
     for k in 0..m.total_memories() {
@@ -371,35 +404,39 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
         let _ = writeln!(ir, "@ts.wasm.{id}.g{index} = internal {tls}global {} {init}", g.ty.ll());
     }
 
-    // Every function's canonical type and address. A `funcref` value is the
-    // function's own index, so `ref.func` allocates nothing and a table entry
-    // is three words this already knows.
+    // Every function's canonical type and address, and after the module's
+    // own the functions other instances of a component put in its tables,
+    // numbered on from the end. A `funcref` value is a number in that space,
+    // so `ref.func` allocates nothing, a table entry is three words this
+    // already knows, and an entry read out of a table and written back is
+    // the same entry wherever it came from.
     let total = m.total_funcs();
-    if total > 0 && (!m.elems.is_empty() || uses_funcrefs(m)) {
-        let tys: Vec<String> = (0..total).map(|f| format!("i32 {}", canonical_of(m, f))).collect();
-        let ptrs: Vec<String> =
-            (0..total).map(|f| format!("ptr @{}", inst.func_sym(f))).collect();
-        let _ = writeln!(ir, "@ts.wasm.{id}.ftype = internal unnamed_addr constant [{total} x i32] [{}]", tys.join(", "));
-        let _ = writeln!(ir, "@ts.wasm.{id}.fptr = internal unnamed_addr constant [{total} x ptr] [{}]", ptrs.join(", "));
-    }
-
+    let mut foreign: Vec<(String, FuncTy)> = Vec::new();
+    let mut foreign_index = |sym: &str, ty: &FuncTy| -> u32 {
+        let at = match foreign.iter().position(|(s, t)| s == sym && t == ty) {
+            Some(i) => i,
+            None => {
+                foreign.push((sym.to_string(), ty.clone()));
+                foreign.len() - 1
+            }
+        };
+        total + at as u32
+    };
+    let mut tables: Vec<InitialTable> = Vec::new();
     for (own, (_, l)) in m.tables.iter().enumerate() {
         let k = m.imported_tables + own as u32;
-        let n = l.max.unwrap_or(l.min).max(l.min);
-        if n > MAX_TABLE {
+        if l.min > MAX_TABLE {
             return Err(Refusal::at(
                 0,
-                format!("a table of {n} entries, where this compiler lays out at most {MAX_TABLE}"),
+                format!("a table of {} entries, past the {MAX_TABLE} node allows a table", l.min),
             ));
         }
-        let n = n.max(1) as usize;
         // What the element segments put there, worked out here rather than at
         // instantiation: every offset is a constant and every entry is a
         // function index, so the three arrays are known before the program
-        // runs and cost nothing when it does. An entry another instance of
-        // the component wrote is a symbol and a type rather than an index,
-        // which `call_indirect` never reads.
-        let mut entries: Vec<Option<(String, i64, u32)>> = vec![None; n];
+        // runs and cost nothing when it does.
+        let n = l.min as usize;
+        let mut entries: Vec<Option<(String, i64, u32)>> = vec![None; n.max(1)];
         let mut filled = false;
         for e in &m.elems {
             if e.table != k {
@@ -415,7 +452,7 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
             }
             for (j, f) in e.funcs.iter().enumerate() {
                 entries[at as usize + j] =
-                    if *f == u32::MAX { None } else { Some((inst.func_sym(*f), i64::from(*f), canonical_of(m, *f) + 1)) };
+                    if *f == u32::MAX { None } else { Some((inst.func_sym(*f), i64::from(*f), canonical_of(m, canon, *f) + 1)) };
                 filled = true;
             }
         }
@@ -430,10 +467,30 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
                 ));
             }
             for (j, f) in e.entries.iter().enumerate() {
-                entries[e.offset as usize + j] = f.as_ref().map(|(sym, ty)| (sym.clone(), i64::from(i32::MIN), canonical_of_ty(m, ty)));
+                entries[e.offset as usize + j] =
+                    f.as_ref().map(|(sym, ty)| (sym.clone(), i64::from(foreign_index(sym, ty)), ids.id(ty) + 1));
                 filled = true;
             }
         }
+        tables.push(InitialTable { k, min: l.min, entries, filled });
+    }
+    let extra = foreign.len() as u32;
+    if total + extra > 0 && (!m.elems.is_empty() || uses_funcrefs(m) || extra > 0) {
+        let mut tys: Vec<String> = (0..total).map(|f| format!("i32 {}", canonical_of(m, canon, f))).collect();
+        let mut ptrs: Vec<String> = (0..total).map(|f| format!("ptr @{}", inst.func_sym(f))).collect();
+        for (sym, ty) in &foreign {
+            tys.push(format!("i32 {}", ids.id(ty)));
+            ptrs.push(format!("ptr @{sym}"));
+        }
+        let all = total + extra;
+        let _ = writeln!(ir, "@ts.wasm.{id}.ftype = internal unnamed_addr constant [{all} x i32] [{}]", tys.join(", "));
+        let _ = writeln!(ir, "@ts.wasm.{id}.fptr = internal unnamed_addr constant [{all} x ptr] [{}]", ptrs.join(", "));
+    }
+
+    // The initial entries in the module's own storage, and the table over
+    // them: a `%TsWasmTable` whose arrays point here until a grow moves them.
+    for InitialTable { k, min, entries, filled } in tables {
+        let room = entries.len();
         if filled {
             let idx: Vec<String> = entries
                 .iter()
@@ -450,16 +507,18 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
                     None => "ptr null".to_string(),
                 })
                 .collect();
-            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.idx = internal global [{n} x i32] [{}]", idx.join(", "));
-            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.ty = internal global [{n} x i32] [{}]", tys.join(", "));
-            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.fp = internal global [{n} x ptr] [{}]", fps.join(", "));
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.idx0 = internal global [{room} x i32] [{}]", idx.join(", "));
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.ty0 = internal global [{room} x i32] [{}]", tys.join(", "));
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.fp0 = internal global [{room} x ptr] [{}]", fps.join(", "));
         } else {
-            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.idx = internal global [{n} x i32] zeroinitializer");
-            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.ty = internal global [{n} x i32] zeroinitializer");
-            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.fp = internal global [{n} x ptr] zeroinitializer");
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.idx0 = internal global [{room} x i32] zeroinitializer");
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.ty0 = internal global [{room} x i32] zeroinitializer");
+            let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.fp0 = internal global [{room} x ptr] zeroinitializer");
         }
-        let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.n = internal global i64 {}", l.min);
-        let _ = writeln!(ir, "@ts.wasm.{id}.t{k}.cap = internal unnamed_addr constant i64 {n}");
+        let _ = writeln!(
+            ir,
+            "@ts.wasm.{id}.t{k} = internal global %TsWasmTable {{ ptr @ts.wasm.{id}.t{k}.idx0, ptr @ts.wasm.{id}.t{k}.ty0, ptr @ts.wasm.{id}.t{k}.fp0, i64 {min}, i64 {room}, i32 0 }}"
+        );
     }
 
     // A global export is the value it held when the module finished
@@ -490,6 +549,25 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
         let live = if d.offset.is_none() { d.bytes.len() } else { 0 };
         let _ = writeln!(ir, "@ts.wasm.{id}.dl{k} = internal global i64 {live}");
     }
+
+    // The same for an element segment: the entries `table.init` copies from,
+    // as function numbers, and how many of them are still there, which
+    // `elem.drop` sets to zero. An active or declarative segment is dropped
+    // at instantiation and holds nothing a `table.init` may read.
+    for (k, e) in m.elems.iter().enumerate() {
+        if e.passive && !e.funcs.is_empty() {
+            let list: Vec<String> =
+                e.funcs.iter().map(|f| format!("i32 {}", if *f == u32::MAX { -1 } else { i64::from(*f) })).collect();
+            let _ = writeln!(
+                ir,
+                "@ts.wasm.{id}.e{k} = private unnamed_addr constant [{} x i32] [{}]",
+                e.funcs.len(),
+                list.join(", ")
+            );
+        }
+        let live = if e.passive { e.funcs.len() } else { 0 };
+        let _ = writeln!(ir, "@ts.wasm.{id}.el{k} = internal global i64 {live}");
+    }
     Ok(())
 }
 
@@ -508,29 +586,9 @@ pub(super) fn uses_funcrefs(m: &Module) -> bool {
     })
 }
 
-/// The canonical type id of a function, by its index in the whole space.
-fn canonical_of(m: &Module, f: u32) -> u32 {
-    let Some(ty) = m.func_ty(f) else { return 0 };
-    let mut seen: Vec<&FuncTy> = Vec::new();
-    for t in &m.types {
-        if !seen.contains(&t) {
-            seen.push(t);
-        }
-    }
-    seen.iter().position(|t| *t == ty).unwrap_or(0) as u32
-}
-
-/// The table entry a function of a given type gets, which is one more than
-/// its canonical id, or zero where this module declares no such type and so
-/// no `call_indirect` in it could match the entry.
-fn canonical_of_ty(m: &Module, ty: &FuncTy) -> u32 {
-    let mut seen: Vec<&FuncTy> = Vec::new();
-    for t in &m.types {
-        if !seen.contains(&t) {
-            seen.push(t);
-        }
-    }
-    seen.iter().position(|t| *t == ty).map_or(0, |i| i as u32 + 1)
+/// The program-wide type id of a function, by its index in the whole space.
+fn canonical_of(m: &Module, canon: &[u32], f: u32) -> u32 {
+    m.func_type_index(f).and_then(|t| canon.get(t as usize)).copied().unwrap_or(0)
 }
 
 fn escape(bytes: &[u8]) -> String {
@@ -1203,18 +1261,17 @@ impl Gen<'_> {
             Instr::RefFunc(f) => self.push(format!("{f}"), ValTy::FuncRef),
             Instr::TableGet(t) => self.table_get(t)?,
             Instr::TableSet(t) => self.table_set(t)?,
-            Instr::TableSize(t) => {
-                let n = self.t();
-                self.line(format!("{n} = load i64, ptr @{}.n", self.inst.table_sym(t)));
-                let r = self.t();
-                self.line(format!("{r} = trunc i64 {n} to i32"));
-                self.push(r, ValTy::I32);
-            }
+            Instr::TableSize(t) => self.table_size(t)?,
             Instr::TableGrow(t) => self.table_grow(t)?,
             Instr::TableFill(t) => self.table_fill(t)?,
             Instr::TableCopy { dst, src } => self.table_copy(dst, src)?,
             Instr::TableInit { elem, table } => self.table_init(elem, table)?,
-            Instr::ElemDrop(_) => {}
+            Instr::ElemDrop(seg) => {
+                if seg as usize >= self.m.elems.len() {
+                    return Err(Refusal::at(self.code.offset, format!("`elem.drop` naming segment {seg}, which this module does not have")));
+                }
+                self.line(format!("store i64 0, ptr @ts.wasm.{}.el{seg}", self.inst.id));
+            }
             Instr::Throw(tag) => {
                 self.throw(tag)?;
                 self.reachable = false;
@@ -2006,21 +2063,12 @@ impl Gen<'_> {
     /// The address `call_indirect` and `return_call_indirect` both go through,
     /// with the bounds and signature checks either of them needs.
     fn indirect_target(&mut self, tyidx: u32, table: u32) -> WResult<String> {
-        if self.m.tables.is_empty() {
-            return Err(Refusal::at(self.code.offset, "an indirect call in a module with no table"));
-        }
         let want = self.canon[tyidx as usize] + 1;
-        let ts = self.inst.table_sym(table);
-        let idx = self.pop_t(ValTy::I32)?;
-        let n = self.t();
-        self.line(format!("{n} = load i64, ptr @{ts}.n"));
-        let i64v = self.t();
-        self.line(format!("{i64v} = zext i32 {} to i64", idx.v));
-        let oob = self.t();
-        self.line(format!("{oob} = icmp uge i64 {i64v}, {n}"));
-        self.guard(&oob, "tableoob");
+        let i = self.table_index(table)?;
+        self.table_bounds(table, &i);
+        let tb = self.table_base(table, 1);
         let tp = self.t();
-        self.line(format!("{tp} = getelementptr inbounds i32, ptr @{ts}.ty, i64 {i64v}"));
+        self.line(format!("{tp} = getelementptr inbounds i32, ptr {tb}, i64 {i}"));
         let got = self.t();
         self.line(format!("{got} = load i32, ptr {tp}"));
         let bad = self.t();
@@ -2030,8 +2078,9 @@ impl Gen<'_> {
         // node writes for either.
         self.line(format!("{bad} = icmp ne i32 {got}, {want}"));
         self.guard(&bad, "sig");
+        let fb = self.table_base(table, 2);
         let fp = self.t();
-        self.line(format!("{fp} = getelementptr inbounds ptr, ptr @{ts}.fp, i64 {i64v}"));
+        self.line(format!("{fp} = getelementptr inbounds ptr, ptr {fb}, i64 {i}"));
         let f = self.t();
         self.line(format!("{f} = load ptr, ptr {fp}"));
         Ok(f)
@@ -2967,35 +3016,127 @@ impl Gen<'_> {
 
 // --------------------------------------------------------------- tables
 
+/// The three arrays a table is, read once for an operation. A grow past the
+/// capacity moves all three, so nothing keeps them across one.
+struct Bases {
+    idx: String,
+    ty: String,
+    fp: String,
+}
+
 impl Gen<'_> {
-    fn table_bounds(&mut self, table: u32, idx: &str) -> String {
+    /// The type an index into a table is, which every operand naming one is
+    /// checked against: `i64` for a 64-bit table.
+    fn table_index_ty(&self, table: u32) -> ValTy {
+        if self.m.table_at(table).is_some_and(|(_, l)| l.index64) { ValTy::I64 } else { ValTy::I32 }
+    }
+
+    fn table_named(&self, table: u32) -> WResult<(ValTy, Limits)> {
+        self.m.table_at(table).ok_or_else(|| {
+            Refusal::at(self.code.offset, format!("an instruction naming table {table}, which this module does not have"))
+        })
+    }
+
+    /// A popped index into the table, as an `i64` whichever width it names.
+    fn table_index(&mut self, table: u32) -> WResult<String> {
+        self.table_named(table)?;
+        let v = self.pop_t(self.table_index_ty(table))?;
+        Ok(self.table_wide(table, &v.v))
+    }
+
+    fn table_wide(&mut self, table: u32, v: &str) -> String {
+        if self.table_index_ty(table) == ValTy::I64 {
+            return v.to_string();
+        }
+        let t = self.t();
+        self.line(format!("{t} = zext i32 {v} to i64"));
+        t
+    }
+
+    /// An `i64` answered at the table's own index width.
+    fn table_narrow(&mut self, table: u32, v: &str) -> (String, ValTy) {
+        if self.table_index_ty(table) == ValTy::I64 {
+            return (v.to_string(), ValTy::I64);
+        }
+        let t = self.t();
+        self.line(format!("{t} = trunc i64 {v} to i32"));
+        (t, ValTy::I32)
+    }
+
+    /// The most entries the table may hold: its own maximum where that is
+    /// under node's limit, and node's limit otherwise.
+    fn table_limit(&self, table: u32) -> i64 {
+        let Some((_, l)) = self.m.table_at(table) else { return 0 };
+        l.max.map_or(MAX_TABLE, |m| m.min(MAX_TABLE)) as i64
+    }
+
+    fn table_field(&mut self, table: u32, field: u32) -> String {
         let ts = self.inst.table_sym(table);
+        let p = self.t();
+        self.line(format!("{p} = getelementptr inbounds %TsWasmTable, ptr @{ts}, i32 0, i32 {field}"));
+        p
+    }
+
+    fn table_len(&mut self, table: u32) -> String {
+        let p = self.table_field(table, 3);
         let n = self.t();
-        self.line(format!("{n} = load i64, ptr @{ts}.n"));
-        let i = self.t();
-        self.line(format!("{i} = zext i32 {idx} to i64"));
+        self.line(format!("{n} = load i64, ptr {p}"));
+        n
+    }
+
+    fn table_base(&mut self, table: u32, field: u32) -> String {
+        let p = self.table_field(table, field);
+        let b = self.t();
+        self.line(format!("{b} = load ptr, ptr {p}"));
+        b
+    }
+
+    fn table_bases(&mut self, table: u32) -> Bases {
+        Bases { idx: self.table_base(table, 0), ty: self.table_base(table, 1), fp: self.table_base(table, 2) }
+    }
+
+    /// An index checked against the table's current size.
+    fn table_bounds(&mut self, table: u32, i: &str) {
+        let n = self.table_len(table);
         let bad = self.t();
         self.line(format!("{bad} = icmp uge i64 {i}, {n}"));
         self.guard(&bad, "tableoob");
-        i
+    }
+
+    /// `[at, at + n)` checked against a size, without forming the sum, which
+    /// two 64-bit operands could carry past what an `i64` holds.
+    fn table_range(&mut self, at: &str, n: &str, len: &str) {
+        self.range_within(at, n, len, "tableoob");
+    }
+
+    fn range_within(&mut self, at: &str, n: &str, len: &str, slug: &'static str) {
+        let past = self.t();
+        self.line(format!("{past} = icmp ugt i64 {at}, {len}"));
+        let room = self.t();
+        self.line(format!("{room} = sub i64 {len}, {at}"));
+        let over = self.t();
+        self.line(format!("{over} = icmp ugt i64 {n}, {room}"));
+        let bad = self.t();
+        self.line(format!("{bad} = or i1 {past}, {over}"));
+        self.guard(&bad, slug);
     }
 
     fn table_get(&mut self, table: u32) -> WResult<()> {
-        let idx = self.pop_t(ValTy::I32)?;
-        let i = self.table_bounds(table, &idx.v);
-        let ts = self.inst.table_sym(table);
+        let i = self.table_index(table)?;
+        self.table_bounds(table, &i);
+        let base = self.table_base(table, 0);
         let p = self.t();
-        self.line(format!("{p} = getelementptr inbounds i32, ptr @{ts}.idx, i64 {i}"));
+        self.line(format!("{p} = getelementptr inbounds i32, ptr {base}, i64 {i}"));
         let v = self.t();
         self.line(format!("{v} = load i32, ptr {p}"));
         self.push(v, ValTy::FuncRef);
         Ok(())
     }
 
-    /// Writing one entry: the function's index, its canonical type and its
+    /// Writing one entry: the function's number, its canonical type and its
     /// address, all read out of the module's own constant tables so a
-    /// `funcref` value stays the index and nothing is allocated for one.
-    fn write_entry(&mut self, table: u32, at: &str, f: &str) {
+    /// `funcref` value stays the number and nothing is allocated for one.
+    fn write_entry(&mut self, b: &Bases, at: &str, f: &str) {
         let id = self.inst.id;
         let null = self.t();
         self.line(format!("{null} = icmp eq i32 {f}, -1"));
@@ -3018,135 +3159,217 @@ impl Gen<'_> {
         let fv = self.t();
         self.line(format!("{fv} = load ptr, ptr {fpp}"));
 
-        let ts = self.inst.table_sym(table);
         let a = self.t();
-        self.line(format!("{a} = getelementptr inbounds i32, ptr @{ts}.idx, i64 {at}"));
+        self.line(format!("{a} = getelementptr inbounds i32, ptr {}, i64 {at}", b.idx));
         self.line(format!("store i32 {f}, ptr {a}"));
-        let b = self.t();
-        self.line(format!("{b} = getelementptr inbounds i32, ptr @{ts}.ty, i64 {at}"));
-        self.line(format!("store i32 {tw}, ptr {b}"));
         let c = self.t();
-        self.line(format!("{c} = getelementptr inbounds ptr, ptr @{ts}.fp, i64 {at}"));
-        self.line(format!("store ptr {fv}, ptr {c}"));
+        self.line(format!("{c} = getelementptr inbounds i32, ptr {}, i64 {at}", b.ty));
+        self.line(format!("store i32 {tw}, ptr {c}"));
+        let d = self.t();
+        self.line(format!("{d} = getelementptr inbounds ptr, ptr {}, i64 {at}", b.fp));
+        self.line(format!("store ptr {fv}, ptr {d}"));
+    }
+
+    /// One entry moved between two tables as its three words, which is what
+    /// keeps an entry another instance wrote the same entry.
+    fn copy_entry(&mut self, from: &Bases, at: &str, to: &Bases, dst: &str) {
+        for (ll, src, dest) in [("i32", &from.idx, &to.idx), ("i32", &from.ty, &to.ty), ("ptr", &from.fp, &to.fp)] {
+            let p = self.t();
+            self.line(format!("{p} = getelementptr inbounds {ll}, ptr {src}, i64 {at}"));
+            let v = self.t();
+            self.line(format!("{v} = load {ll}, ptr {p}"));
+            let q = self.t();
+            self.line(format!("{q} = getelementptr inbounds {ll}, ptr {dest}, i64 {dst}"));
+            self.line(format!("store {ll} {v}, ptr {q}"));
+        }
     }
 
     fn table_set(&mut self, table: u32) -> WResult<()> {
         let val = self.pop_t(ValTy::FuncRef)?;
-        let idx = self.pop_t(ValTy::I32)?;
-        let i = self.table_bounds(table, &idx.v);
-        self.write_entry(table, &i, &val.v);
+        let i = self.table_index(table)?;
+        self.table_bounds(table, &i);
+        let b = self.table_bases(table);
+        self.write_entry(&b, &i, &val.v);
+        Ok(())
+    }
+
+    fn table_size(&mut self, table: u32) -> WResult<()> {
+        self.table_named(table)?;
+        let n = self.table_len(table);
+        let (v, t) = self.table_narrow(table, &n);
+        self.push(v, t);
         Ok(())
     }
 
     fn table_grow(&mut self, table: u32) -> WResult<()> {
-        let n = self.pop_t(ValTy::I32)?;
+        let d = self.table_index(table)?;
         let val = self.pop_t(ValTy::FuncRef)?;
-        let ts = self.inst.table_sym(table);
-        let old = self.t();
-        self.line(format!("{old} = load i64, ptr @{ts}.n"));
-        let cap = self.t();
-        self.line(format!("{cap} = load i64, ptr @{ts}.cap"));
-        let d = self.t();
-        self.line(format!("{d} = zext i32 {} to i64", n.v));
-        let want = self.t();
-        self.line(format!("{want} = add nuw nsw i64 {old}, {d}"));
+        let limit = self.table_limit(table);
+        let old = self.table_len(table);
+        let room = self.t();
+        self.line(format!("{room} = sub i64 {limit}, {old}"));
         let over = self.t();
-        self.line(format!("{over} = icmp ugt i64 {want}, {cap}"));
+        self.line(format!("{over} = icmp ugt i64 {d}, {room}"));
         let no = self.label("nogrow");
+        let check = self.label("growcap");
+        let more = self.label("growmore");
         let yes = self.label("grow");
         let done = self.label("grown");
-        let slot = self.slot("i32");
-        self.line(format!("br i1 {over}, label %{no}, label %{yes}"));
+        let slot = self.slot("i64");
+        self.line(format!("br i1 {over}, label %{no}, label %{check}"));
+        self.open(&check);
+        let want = self.t();
+        self.line(format!("{want} = add nuw i64 {old}, {d}"));
+        let capp = self.table_field(table, 4);
+        let cap = self.t();
+        self.line(format!("{cap} = load i64, ptr {capp}"));
+        let fits = self.t();
+        self.line(format!("{fits} = icmp ule i64 {want}, {cap}"));
+        self.line(format!("br i1 {fits}, label %{yes}, label %{more}"));
+        // Twice the capacity, at least what is wanted and at most the
+        // limit, so a table grown an entry at a time is moved a logarithmic
+        // number of times rather than once per entry.
+        self.open(&more);
+        let twice = self.t();
+        self.line(format!("{twice} = shl i64 {cap}, 1"));
+        let enough = self.t();
+        self.line(format!("{enough} = icmp ugt i64 {twice}, {want}"));
+        let big = self.t();
+        self.line(format!("{big} = select i1 {enough}, i64 {twice}, i64 {want}"));
+        let capped = self.t();
+        self.line(format!("{capped} = icmp ugt i64 {big}, {limit}"));
+        let next = self.t();
+        self.line(format!("{next} = select i1 {capped}, i64 {limit}, i64 {big}"));
+        let ts = self.inst.table_sym(table);
+        self.rt.insert("ts_wasm_table_reserve");
+        let ok = self.t();
+        self.line(format!("{ok} = call i32 @ts_wasm_table_reserve(ptr @{ts}, i64 {next})"));
+        let got = self.t();
+        self.line(format!("{got} = icmp ne i32 {ok}, 0"));
+        self.line(format!("br i1 {got}, label %{yes}, label %{no}"));
         self.open(&no);
-        self.line(format!("store i32 -1, ptr {slot}"));
+        self.line(format!("store i64 -1, ptr {slot}"));
         self.line(format!("br label %{done}"));
         self.open(&yes);
-        self.line(format!("store i64 {want}, ptr @{ts}.n"));
-        let oldi = self.t();
-        self.line(format!("{oldi} = trunc i64 {old} to i32"));
-        self.line(format!("store i32 {oldi}, ptr {slot}"));
-        // The new entries hold the value the instruction was given.
-        let head = self.label("fillh");
-        let bodyl = self.label("fillb");
-        let iv = self.slot("i64");
-        self.line(format!("store i64 {old}, ptr {iv}"));
-        self.line(format!("br label %{head}"));
-        self.open(&head);
-        let cur = self.t();
-        self.line(format!("{cur} = load i64, ptr {iv}"));
-        let more = self.t();
-        self.line(format!("{more} = icmp ult i64 {cur}, {want}"));
-        self.line(format!("br i1 {more}, label %{bodyl}, label %{done}"));
-        self.open(&bodyl);
-        self.write_entry(table, &cur, &val.v);
-        let nx = self.t();
-        self.line(format!("{nx} = add nuw nsw i64 {cur}, 1"));
-        self.line(format!("store i64 {nx}, ptr {iv}"));
-        self.line(format!("br label %{head}"));
+        let np = self.table_field(table, 3);
+        self.line(format!("store i64 {want}, ptr {np}"));
+        self.line(format!("store i64 {old}, ptr {slot}"));
+        // The new entries hold the value the instruction was given, through
+        // the arrays as they are after the move.
+        let b = self.table_bases(table);
+        self.loop_over(&old, &want, |g, cur| g.write_entry(&b, cur, &val.v));
+        self.line(format!("br label %{done}"));
         self.open(&done);
         let r = self.t();
-        self.line(format!("{r} = load i32, ptr {slot}"));
-        self.push(r, ValTy::I32);
+        self.line(format!("{r} = load i64, ptr {slot}"));
+        let (v, t) = self.table_narrow(table, &r);
+        self.push(v, t);
         Ok(())
     }
 
     fn table_fill(&mut self, table: u32) -> WResult<()> {
-        let n = self.pop_t(ValTy::I32)?;
+        let n = self.table_index(table)?;
         let val = self.pop_t(ValTy::FuncRef)?;
-        let at = self.pop_t(ValTy::I32)?;
-        let ts = self.inst.table_sym(table);
-        let len = self.t();
-        self.line(format!("{len} = load i64, ptr @{ts}.n"));
-        self.range_ok(&at.v, &n.v, &len, "tableoob");
-        let start = self.t();
-        self.line(format!("{start} = zext i32 {} to i64", at.v));
-        let cnt = self.t();
-        self.line(format!("{cnt} = zext i32 {} to i64", n.v));
+        let at = self.table_index(table)?;
+        let len = self.table_len(table);
+        self.table_range(&at, &n, &len);
         let end = self.t();
-        self.line(format!("{end} = add nuw nsw i64 {start}, {cnt}"));
-        self.loop_over(&start, &end, |g, cur| {
-            g.write_entry(table, cur, &val.v.clone());
-        });
+        self.line(format!("{end} = add nuw i64 {at}, {n}"));
+        let b = self.table_bases(table);
+        self.loop_over(&at, &end, |g, cur| g.write_entry(&b, cur, &val.v));
         Ok(())
     }
 
     fn table_copy(&mut self, dst: u32, src: u32) -> WResult<()> {
-        let n = self.pop_t(ValTy::I32)?;
-        let s = self.pop_t(ValTy::I32)?;
-        let d = self.pop_t(ValTy::I32)?;
-        let dts = self.inst.table_sym(dst);
-        let sts = self.inst.table_sym(src);
-        let dl = self.t();
-        self.line(format!("{dl} = load i64, ptr @{dts}.n"));
-        self.range_ok(&d.v, &n.v, &dl, "tableoob");
-        let sl = self.t();
-        self.line(format!("{sl} = load i64, ptr @{sts}.n"));
-        self.range_ok(&s.v, &n.v, &sl, "tableoob");
-        let d0 = self.t();
-        self.line(format!("{d0} = zext i32 {} to i64", d.v));
-        let s0 = self.t();
-        self.line(format!("{s0} = zext i32 {} to i64", s.v));
-        let cnt = self.t();
-        self.line(format!("{cnt} = zext i32 {} to i64", n.v));
-        let zero = "0".to_string();
-        self.loop_over(&zero, &cnt, |g, k| {
+        // The count is at the narrower of the two widths.
+        let n = if self.table_index_ty(dst) == ValTy::I64 && self.table_index_ty(src) == ValTy::I64 {
+            self.table_index(dst)?
+        } else {
+            self.table_named(dst)?;
+            self.table_named(src)?;
+            let v = self.pop_t(ValTy::I32)?;
+            let t = self.t();
+            self.line(format!("{t} = zext i32 {} to i64", v.v));
+            t
+        };
+        let s = self.table_index(src)?;
+        let d = self.table_index(dst)?;
+        let dl = self.table_len(dst);
+        self.table_range(&d, &n, &dl);
+        let sl = self.table_len(src);
+        self.table_range(&s, &n, &sl);
+        let from = self.table_bases(src);
+        let to = self.table_bases(dst);
+        // Forwards where the destination is below the source and backwards
+        // otherwise, so two ranges of one table that overlap read every
+        // entry before it is written, which is what the specification asks
+        // and what a `memmove` does.
+        let fwd = self.label("cpyf");
+        let bwd = self.label("cpyb");
+        let done = self.label("cpyd");
+        let below = self.t();
+        self.line(format!("{below} = icmp ule i64 {d}, {s}"));
+        self.line(format!("br i1 {below}, label %{fwd}, label %{bwd}"));
+        self.open(&fwd);
+        self.loop_over("0", &n, |g, k| {
             let si = g.t();
-            g.line(format!("{si} = add nuw nsw i64 {s0}, {k}"));
+            g.line(format!("{si} = add nuw i64 {s}, {k}"));
             let di = g.t();
-            g.line(format!("{di} = add nuw nsw i64 {d0}, {k}"));
-            let p = g.t();
-            g.line(format!("{p} = getelementptr inbounds i32, ptr @{sts}.idx, i64 {si}"));
-            let v = g.t();
-            g.line(format!("{v} = load i32, ptr {p}"));
-            g.write_entry(dst, &di, &v);
+            g.line(format!("{di} = add nuw i64 {d}, {k}"));
+            g.copy_entry(&from, &si, &to, &di);
         });
+        self.line(format!("br label %{done}"));
+        self.open(&bwd);
+        let last = self.t();
+        self.line(format!("{last} = sub i64 {n}, 1"));
+        self.loop_over("0", &n, |g, k| {
+            let j = g.t();
+            g.line(format!("{j} = sub i64 {last}, {k}"));
+            let si = g.t();
+            g.line(format!("{si} = add nuw i64 {s}, {j}"));
+            let di = g.t();
+            g.line(format!("{di} = add nuw i64 {d}, {j}"));
+            g.copy_entry(&from, &si, &to, &di);
+        });
+        self.line(format!("br label %{done}"));
+        self.open(&done);
         Ok(())
     }
 
-    fn table_init(&mut self, elem: u32, table: u32) -> WResult<()> {
-        let _ = elem;
-        let _ = table;
-        Err(Refusal::at(self.code.offset, "`table.init`: this compiler copies an element segment at instantiation only"))
+    fn table_init(&mut self, seg: u32, table: u32) -> WResult<()> {
+        let Some(e) = self.m.elems.get(seg as usize) else {
+            return Err(Refusal::at(self.code.offset, format!("`table.init` naming segment {seg}, which this module does not have")));
+        };
+        let has = e.passive && !e.funcs.is_empty();
+        let n = self.pop_t(ValTy::I32)?;
+        let s = self.pop_t(ValTy::I32)?;
+        let d = self.table_index(table)?;
+        // The source is an offset into the segment, which is 32 bits
+        // whatever the table's indices are.
+        let cnt = self.t();
+        self.line(format!("{cnt} = zext i32 {} to i64", n.v));
+        let soff = self.t();
+        self.line(format!("{soff} = zext i32 {} to i64", s.v));
+        let len = self.table_len(table);
+        self.table_range(&d, &cnt, &len);
+        let id = self.inst.id;
+        let el = self.t();
+        self.line(format!("{el} = load i64, ptr @ts.wasm.{id}.el{seg}"));
+        self.range_within(&soff, &cnt, &el, "elemoob");
+        let base = if has { format!("@ts.wasm.{id}.e{seg}") } else { "null".to_string() };
+        let b = self.table_bases(table);
+        self.loop_over("0", &cnt, |g, k| {
+            let si = g.t();
+            g.line(format!("{si} = add nuw i64 {soff}, {k}"));
+            let p = g.t();
+            g.line(format!("{p} = getelementptr inbounds i32, ptr {base}, i64 {si}"));
+            let v = g.t();
+            g.line(format!("{v} = load i32, ptr {p}"));
+            let di = g.t();
+            g.line(format!("{di} = add nuw i64 {d}, {k}"));
+            g.write_entry(&b, &di, &v);
+        });
+        Ok(())
     }
 
     /// A counted loop over `[from, to)`, for the table operations that have to
@@ -3488,7 +3711,7 @@ pub fn js_ll(v: ValTy) -> &'static str {
     }
 }
 
-fn wrapper(inst: &Instance, k: usize, e: &mut Emitted) -> WResult<String> {
+fn wrapper(inst: &Instance, k: usize, tuples: Tuples<'_>, e: &mut Emitted) -> WResult<String> {
     let m = &inst.module;
     let id = inst.id;
     let ex = &m.exports[k];
@@ -3507,12 +3730,6 @@ fn wrapper(inst: &Instance, k: usize, e: &mut Emitted) -> WResult<String> {
                 .func_ty(ex.index)
                 .cloned()
                 .ok_or_else(|| Refusal::at(ex.offset, format!("`{}` names function {}, which this module does not have", ex.name, ex.index)))?;
-            if ty.results.len() > 1 {
-                return Err(Refusal::at(
-                    ex.offset,
-                    format!("`{}` answers {} values, and this compiler builds an export answering at most one", ex.name, ty.results.len()),
-                ));
-            }
             let params: Vec<String> = ty
                 .params
                 .iter()
@@ -3559,16 +3776,19 @@ fn wrapper(inst: &Instance, k: usize, e: &mut Emitted) -> WResult<String> {
                     let _ = writeln!(b, "x{k}ok:");
                 }
             };
-            let out = match ty.results.first() {
-                None => {
+            let no_type = |r: ValTy| {
+                Refusal::at(ex.offset, format!("`{}` answers a `{}`, which has no TypeScript type here", ex.name, r.name()))
+            };
+            // Named apart from the `%w` sequence the conversions use, because
+            // the closure that hands those out is borrowed for the whole of
+            // each arm.
+            let v = "%wret".to_string();
+            let out = match ty.results.as_slice() {
+                [] => {
                     call_to(&mut b, "", &format!("void @{inner}({})", args.join(", ")));
                     "void".to_string()
                 }
-                Some(r) => {
-                    // Named apart from the `%w` sequence the conversions use,
-                    // because the closure that hands those out is borrowed for
-                    // the whole of this arm.
-                    let v = "%wret".to_string();
+                [r] => {
                     call_to(&mut b, &format!("{v} = "), &format!("{} @{inner}({})", r.ll(), args.join(", ")));
                     let w = match r {
                         ValTy::I32 => t(&mut b, format!("sext i32 {v} to i64")),
@@ -3578,12 +3798,56 @@ fn wrapper(inst: &Instance, k: usize, e: &mut Emitted) -> WResult<String> {
                         }
                         ValTy::F32 => t(&mut b, format!("fpext float {v} to double")),
                         ValTy::F64 => v,
-                        ValTy::V128 | ValTy::FuncRef | ValTy::ExternRef | ValTy::ExnRef => {
-                            return Err(Refusal::at(ex.offset, format!("`{}` answers a `{}`, which has no TypeScript type here", ex.name, r.name())))
-                        }
+                        ValTy::V128 | ValTy::FuncRef | ValTy::ExternRef | ValTy::ExnRef => return Err(no_type(*r)),
                     };
                     let _ = writeln!(b, "  ret {} {w}", js_ll(*r));
                     js_ll(*r).to_string()
+                }
+                // More than one value is the array node's integration answers,
+                // built here as the tuple the program typed it as: the
+                // layout is the main emitter's, so a position is where the
+                // program reads it. Every position is a double or a bigint,
+                // which is how a tuple holds a number.
+                results => {
+                    let mut tys = Vec::with_capacity(results.len());
+                    for r in results {
+                        let Some((ty, _)) = ts_ty(*r) else { return Err(no_type(*r)) };
+                        tys.push(ty);
+                    }
+                    let Some(layout) = tuples(&tys) else {
+                        return Err(Refusal::at(
+                            ex.offset,
+                            format!("`{}` answers {} values, and the program laid out no tuple for them", ex.name, results.len()),
+                        ));
+                    };
+                    let shape = layout.shape;
+                    let rt = ret_ll(results);
+                    call_to(&mut b, &format!("{v} = "), &format!("{rt} @{inner}({})", args.join(", ")));
+                    e.rt_used.insert("ts_alloc");
+                    let obj = t(&mut b, format!("call ptr @ts_alloc(i64 {})", layout.size));
+                    if let Some(kind) = layout.kind {
+                        let kp = t(&mut b, format!("getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                        let _ = writeln!(b, "  store i32 {kind}, ptr {kp}");
+                    }
+                    for (i, r) in results.iter().enumerate() {
+                        let raw = t(&mut b, format!("extractvalue {rt} {v}, {i}"));
+                        let (w, ll) = match r {
+                            ValTy::I32 => (t(&mut b, format!("sitofp i32 {raw} to double")), "double"),
+                            ValTy::I64 => {
+                                e.rt_used.insert("ts_bigint_from_i64");
+                                (t(&mut b, format!("call ptr @ts_bigint_from_i64(i64 {raw})")), "ptr")
+                            }
+                            ValTy::F32 => (t(&mut b, format!("fpext float {raw} to double")), "double"),
+                            ValTy::F64 => (raw, "double"),
+                            ValTy::V128 | ValTy::FuncRef | ValTy::ExternRef | ValTy::ExnRef => return Err(no_type(*r)),
+                        };
+                        let p = t(&mut b, format!("getelementptr inbounds %T.{shape}, ptr {obj}, i32 0, i32 {i}"));
+                        let _ = writeln!(b, "  store {ll} {w}, ptr {p}");
+                    }
+                    let lp = t(&mut b, format!("getelementptr inbounds %T.{shape}, ptr {obj}, i32 0, i32 {}", results.len()));
+                    let _ = writeln!(b, "  store i64 {}, ptr {lp}", results.len());
+                    let _ = writeln!(b, "  ret ptr {obj}");
+                    "ptr".to_string()
                 }
             };
             if out == "void" {
@@ -3670,7 +3934,7 @@ mod tests {
             hidden: false,
             importer: None,
         };
-        module_ir(&inst, ("", ""), &|_, _| None).map(|_| ()).map_err(|r| r.what)
+        module_ir(&inst, ("", ""), &|_, _| None, &|_| None, &mut TypeIds::default()).map(|_| ()).map_err(|r| r.what)
     }
 
     const HEAD: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];

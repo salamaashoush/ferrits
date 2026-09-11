@@ -1,0 +1,10 @@
+export function size(): number;
+export function grow(n: number): number;
+export function growNull(n: number): number;
+export function call(i: number): number;
+export function init(d: number, s: number, n: number): void;
+export function drop(): void;
+export function copy(d: number, s: number, n: number): void;
+export function fill(at: number, n: number): void;
+export function set(d: number, s: number): void;
+export function isNull(i: number): number;

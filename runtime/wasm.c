@@ -116,6 +116,36 @@ int64_t ts_wasm_mem_grow(TsWasmMemory *m, int64_t delta) {
   return have;
 }
 
+int32_t ts_wasm_table_reserve(TsWasmTable *t, int64_t cap) {
+  if (cap <= t->cap) return 1;
+  if (cap > (int64_t)(SIZE_MAX / sizeof(void *))) return 0;
+  size_t room = (size_t)cap;
+  int32_t *idx = calloc(room, sizeof *idx);
+  int32_t *ty = calloc(room, sizeof *ty);
+  void **fp = calloc(room, sizeof *fp);
+  if (!idx || !ty || !fp) {
+    free(idx);
+    free(ty);
+    free(fp);
+    return 0;
+  }
+  size_t live = (size_t)t->n;
+  memcpy(idx, t->idx, live * sizeof *idx);
+  memcpy(ty, t->ty, live * sizeof *ty);
+  memcpy(fp, t->fp, live * sizeof *fp);
+  if (t->owned) {
+    free(t->idx);
+    free(t->ty);
+    free(t->fp);
+  }
+  t->idx = idx;
+  t->ty = ty;
+  t->fp = fp;
+  t->cap = cap;
+  t->owned = 1;
+  return 1;
+}
+
 TsWasmExn *ts_wasm_exn_new(int32_t tag, int32_t n) {
   TsWasmExn *e = tsi_xalloc_uninit_k(sizeof(TsWasmExn), TS_K_OBJECT);
   e->rc = 1;

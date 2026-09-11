@@ -418,7 +418,20 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     }
     if let Some(w) = &tc.wasm {
         let strip = !(sanitize || opts.rc_check || debug_symbols);
-        link_wasm(&WasmLink { objects: &objects, runtime: &runtime, asm_flags: &asm_flags, ldflags_user: &ldflags_user, strip, release: opts.release }, tc, w, exe);
+        link_wasm(
+            &WasmLink {
+                objects: &objects,
+                runtime: &runtime,
+                asm_flags: &asm_flags,
+                ldflags_user: &ldflags_user,
+                scratch: &dir,
+                strip,
+                release: opts.release,
+            },
+            tc,
+            w,
+            exe,
+        );
         drop_scratch(&dir);
         return;
     }
@@ -631,12 +644,19 @@ struct WasmLink<'a> {
     runtime: &'a [PathBuf],
     asm_flags: &'a [String],
     ldflags_user: &'a [String],
+    scratch: &'a Path,
     strip: bool,
     release: bool,
 }
 
 fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: &Path) {
     let mut cc = tc.command(false);
+    if link.release
+        && w.component()
+        && let Some(script) = wasm_ld_then_opt(link.scratch, tc)
+    {
+        cc.arg(format!("-Wl,--wasm-ld-path={}", script.display()));
+    }
     // The compile flags, less the `-mllvm` pairs, which the link has no
     // backend run to hand them to and warns about; `wasm_link_features` is
     // the same options in the spelling the linker takes.
@@ -686,9 +706,10 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
 /// binaryen's second pass over a core module, where the machine has it.
 ///
 /// After the link and only at `--release`, since a development build is
-/// timed by how fast it links. Not on a component, which `wasm-component-ld`
-/// has already wrapped and which `wasm-opt` does not read. Written beside
-/// the module and moved over it, so a failure leaves what wasm-ld wrote.
+/// timed by how fast it links. A component is wrapped by the time the link
+/// returns, and `wasm-opt` reads no component, so that target's pass is
+/// `wasm_ld_then_opt`, inside the link. Written beside the module and
+/// moved over it, so a failure leaves what wasm-ld wrote.
 fn wasm_opt(w: &crate::target::Wasm, exe: &Path) {
     let Some(tool) = crate::toolchain::wasm_opt() else { return };
     let staged = exe.with_extension("opt.wasm");
@@ -706,6 +727,37 @@ fn wasm_opt(w: &crate::target::Wasm, exe: &Path) {
     if let Err(e) = std::fs::rename(&staged, exe) {
         fail(&format!("moving the optimised module over {}: {e}", exe.display()));
     }
+}
+
+/// The same pass on a component, as the linker `wasm-component-ld` is told
+/// to run: a script that runs the SDK's own wasm-ld and then `wasm-opt` over
+/// what it wrote, before the component is wrapped around it.
+///
+/// `wasm-component-ld` takes a linker by path and nothing to run between
+/// the two steps, so the script is the seam. It is written into the link's
+/// scratch directory, which goes with the objects. The core module keeps
+/// the custom sections the wrapping reads, `wasm-opt` copying what it does
+/// not understand. None where the machine has no `wasm-opt`.
+fn wasm_ld_then_opt(scratch: &Path, tc: &Toolchain) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tool = crate::toolchain::wasm_opt()?;
+    let ld = Path::new(&tc.cc[0]).with_file_name("wasm-ld");
+    let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    let features = crate::toolchain::WASM_OPT_FEATURES.join(" ");
+    let script = format!(
+        "#!/bin/sh\nset -e\nout=\nprev=\nfor a in \"$@\"; do\n  [ \"$prev\" = -o ] && out=$a\n  prev=$a\ndone\n\
+         {ld} \"$@\"\n{opt} -O3 {features} \"$out\" -o \"$out.opt\"\nmv \"$out.opt\" \"$out\"\n",
+        ld = quote(&ld),
+        opt = quote(&tool),
+    );
+    let path = scratch.join("wasm-ld-opt.sh");
+    if let Err(e) = std::fs::write(&path, script) {
+        fail(&format!("writing {}: {e}", path.display()));
+    }
+    if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)) {
+        fail(&format!("marking {} executable: {e}", path.display()));
+    }
+    Some(path)
 }
 
 /// What a target refuses of a program, said by the surface's name while the
@@ -986,43 +1038,6 @@ fn build_via_mir(
     let strings = b.strings.clone();
     let mut e = emit::Emitter::new(analysis, &strings);
 
-    // The wasm modules, compiled before the emitter walks the bodies so that a
-    // construct one of them uses and this compiler does not build is an error
-    // naming it and the byte it was found at, reported against the `import`
-    // that reached it. A wasm binary has no lines, so the caret goes on the
-    // specifier.
-    let mut wasm = wasm::Emitted::empty();
-    let mut wasm_inits = Vec::new();
-    if !analysis.wasm.is_empty() {
-        let (mem, hdr) = e.wasm_tbaa();
-        wasm.ir.push_str(&wasm::preamble());
-        let resolve = |file: u32, name: &str| -> Option<(String, infer::FnSig)> {
-            let key = analysis.exports.get(file as usize)?.get(name)?.func.clone()?;
-            let sig = analysis.fns.get(&key)?.clone();
-            Some((key, sig))
-        };
-        for inst in &analysis.wasm {
-            match wasm::module_ir(inst, (&mem, &hdr), &resolve) {
-                Ok(one) => {
-                    wasm.absorb(one);
-                    // One instantiated where a file's top level asks for it
-                    // is placed by the builder rather than run here.
-                    if inst.importer.is_none() {
-                        wasm_inits.push(inst.init_symbol());
-                    }
-                }
-                Err(r) => {
-                    let (file, lo, hi) = inst.from;
-                    return Err(infer::Error {
-                        file,
-                        span: oxc_span::Span::new(lo, hi),
-                        msg: format!("{}: {r}", inst.path),
-                    });
-                }
-            }
-        }
-    }
-    e.set_wasm(wasm, wasm_inits);
     e.envs = std::mem::take(&mut b.envs);
     e.frames = frames;
     e.fn_thunks = std::mem::take(&mut b.fn_thunks);
@@ -1045,6 +1060,47 @@ fn build_via_mir(
             eprintln!("  candidate {n}");
         }
     }
+
+    // The wasm modules, compiled before the emitter walks the bodies so that a
+    // construct one of them uses and this compiler does not build is an error
+    // naming it and the byte it was found at, reported against the `import`
+    // that reached it. A wasm binary has no lines, so the caret goes on the
+    // specifier. After the cycle analysis, because a multi-value export
+    // answers a tuple whose header the emitter tags by what that found.
+    let mut wasm = wasm::Emitted::empty();
+    let mut wasm_inits = Vec::new();
+    if !analysis.wasm.is_empty() {
+        let (mem, hdr) = e.wasm_tbaa();
+        wasm.ir.push_str(&wasm::preamble());
+        let resolve = |file: u32, name: &str| -> Option<(String, infer::FnSig)> {
+            let key = analysis.exports.get(file as usize)?.get(name)?.func.clone()?;
+            let sig = analysis.fns.get(&key)?.clone();
+            Some((key, sig))
+        };
+        let tuples = |items: &[crate::ty::Ty]| e.tuple_layout(items);
+        let mut ids = wasm::TypeIds::default();
+        for inst in &analysis.wasm {
+            match wasm::module_ir(inst, (&mem, &hdr), &resolve, &tuples, &mut ids) {
+                Ok(one) => {
+                    wasm.absorb(one);
+                    // One instantiated where a file's top level asks for it
+                    // is placed by the builder rather than run here.
+                    if inst.importer.is_none() {
+                        wasm_inits.push(inst.init_symbol());
+                    }
+                }
+                Err(r) => {
+                    let (file, lo, hi) = inst.from;
+                    return Err(infer::Error {
+                        file,
+                        span: oxc_span::Span::new(lo, hi),
+                        msg: format!("{}: {r}", inst.path),
+                    });
+                }
+            }
+        }
+    }
+    e.set_wasm(wasm, wasm_inits);
     e.live_classes = live.classes;
     e.globals_of(&b.global_defs());
     let ir = e.module(&bodies, module_name);

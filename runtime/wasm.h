@@ -38,6 +38,24 @@ TsBuffer *ts_wasm_mem_buffer(TsWasmMemory *m);
 int64_t ts_wasm_mem_size(TsWasmMemory *m);
 int64_t ts_wasm_mem_grow(TsWasmMemory *m, int64_t delta);
 
+// A table: per entry the function's index, one past its canonical type and
+// its address, three arrays because `call_indirect` reads the type and the
+// address and a `table.get` reads the index. The module's own storage holds
+// the initial size, laid out while compiling so instantiation costs nothing;
+// a grow past it moves the three to the heap.
+typedef struct TsWasmTable {
+  int32_t *idx;
+  int32_t *ty;
+  void **fp;
+  int64_t n;
+  int64_t cap;
+  int32_t owned;
+} TsWasmTable;
+
+// Room for `cap` entries with the first `n` kept. 1 where the machine had
+// it, 0 where it had not, which `table.grow` answers as -1.
+int32_t ts_wasm_table_reserve(TsWasmTable *t, int64_t cap);
+
 [[noreturn]] void ts_wasm_trap(const char *message);
 
 // `memory.atomic.wait32` and `wait64` over an address in linear memory, and

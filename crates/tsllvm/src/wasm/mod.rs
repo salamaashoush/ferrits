@@ -30,7 +30,7 @@ mod text;
 pub mod host;
 
 pub use component::import_position;
-pub use emit::{module_ir, preamble, Emitted, Instance, Surface};
+pub use emit::{module_ir, preamble, Emitted, Instance, Surface, TypeIds};
 pub use text::text;
 pub use parse::parse;
 
@@ -202,6 +202,10 @@ pub struct Elem {
     /// `None` for a passive or declarative segment, which nothing copies until
     /// `table.init` asks.
     pub offset: Option<ConstExpr>,
+    /// Whether `table.init` may still read it once the module is running: a
+    /// passive segment until `elem.drop`, and never an active or declarative
+    /// one, which the specification drops at instantiation.
+    pub passive: bool,
     pub funcs: Vec<u32>,
 }
 
@@ -747,15 +751,19 @@ pub struct Module {
 impl Module {
     /// The type of a function by its index in the whole space, imports first.
     pub fn func_ty(&self, index: u32) -> Option<&FuncTy> {
-        let t = if index < self.imported_funcs {
-            match self.imports.iter().filter(|i| matches!(i.ty, ExternTy::Func(_))).nth(index as usize) {
-                Some(Import { ty: ExternTy::Func(t), .. }) => *t,
-                _ => return None,
-            }
-        } else {
-            *self.funcs.get((index - self.imported_funcs) as usize)?
-        };
-        self.types.get(t as usize)
+        self.types.get(self.func_type_index(index)? as usize)
+    }
+
+    /// The type section entry a function has, by its index in the whole
+    /// space, imports first.
+    pub fn func_type_index(&self, index: u32) -> Option<u32> {
+        if index < self.imported_funcs {
+            return match self.imports.iter().filter(|i| matches!(i.ty, ExternTy::Func(_))).nth(index as usize) {
+                Some(Import { ty: ExternTy::Func(t), .. }) => Some(*t),
+                _ => None,
+            };
+        }
+        self.funcs.get((index - self.imported_funcs) as usize).copied()
     }
 
     pub fn total_funcs(&self) -> u32 {
@@ -788,8 +796,18 @@ impl Module {
         self.exports.iter().find(|e| e.name == name)
     }
 
-    /// The type of a table by its index in the whole space.
-    pub fn table(&self, index: u32) -> Option<(ValTy, Limits)> {
+    /// The type of a table by its index in the whole space, imports first.
+    pub fn table_at(&self, index: u32) -> Option<(ValTy, Limits)> {
+        if index < self.imported_tables {
+            return self
+                .imports
+                .iter()
+                .filter_map(|i| match i.ty {
+                    ExternTy::Table(t, l) => Some((t, l)),
+                    _ => None,
+                })
+                .nth(index as usize);
+        }
         self.tables.get((index - self.imported_tables) as usize).copied()
     }
 
@@ -904,12 +922,26 @@ pub struct AsyncThunk {
     pub store: Option<(ValTy, u32)>,
 }
 
-/// A component's `wasi:cli/run`, lifted: what `WASI.start` calls.
+/// A component's entry, lifted: its `wasi:cli/run`, which `WASI.start`
+/// calls, or its `wasi:http/handler`, which `WASI.handle` calls with a
+/// request.
 #[derive(Clone, Debug)]
 pub struct Entry {
+    pub kind: EntryKind,
     pub run: String,
     pub post_return: Option<String>,
     pub lift: Lift,
+    /// The memory and the `cabi_realloc` the lift was declared with, which
+    /// the host needs to read a result the export wrote to memory and to
+    /// allocate what it hands the export.
+    pub mem: Option<String>,
+    pub realloc: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryKind {
+    Run,
+    Handle,
 }
 
 /// How an export was lifted, which is how the host has to call it.
@@ -995,6 +1027,25 @@ pub fn ts_ty(v: ValTy) -> Option<(Ty, Repr)> {
     }
 }
 
+/// Where a tuple lives in the program's own layouts.
+///
+/// The shape its `%T.{shape}` type is declared under, the bytes an
+/// allocation of it takes and the kind word its header carries, where the
+/// program tags one. A multi-value export answers one, and the wasm emitter writes the
+/// allocation itself rather than going through the MIR, which never sees a
+/// wasm body. The layout is the main emitter's answer, so the two cannot
+/// disagree about where a position is.
+#[derive(Clone, Copy, Debug)]
+pub struct TupleLayout {
+    pub shape: u32,
+    pub size: u64,
+    pub kind: Option<u32>,
+}
+
+/// The program's tuple layouts, by element types; `None` for a tuple the
+/// program never laid out.
+pub type Tuples<'a> = &'a dyn Fn(&[Ty]) -> Option<TupleLayout>;
+
 /// What a call to an exported function takes and answers.
 pub struct ExportSig {
     pub params: Vec<Ty>,
@@ -1019,20 +1070,19 @@ impl Instance {
             params.push(t);
             param_repr.push(r);
         }
-        if ty.results.len() > 1 {
-            return Err(format!(
-                "`{name}` answers {} values, and this compiler builds an export answering at most one",
-                ty.results.len()
-            ));
+        // More than one result is the array node's integration answers,
+        // typed as the tuple it is.
+        let mut results = Vec::with_capacity(ty.results.len());
+        for r in &ty.results {
+            let Some(x) = ts_ty(*r) else {
+                return Err(format!("`{name}` answers a `{}`, which has no TypeScript type here", r.name()));
+            };
+            results.push(x);
         }
-        let (ret, ret_repr) = match ty.results.first() {
-            None => (Ty::Void, Repr::F64),
-            Some(r) => match ts_ty(*r) {
-                Some(x) => x,
-                None => {
-                    return Err(format!("`{name}` answers a `{}`, which has no TypeScript type here", r.name()))
-                }
-            },
+        let (ret, ret_repr) = match results.len() {
+            0 => (Ty::Void, Repr::F64),
+            1 => results.remove(0),
+            _ => (Ty::tuple(results.into_iter().map(|(t, _)| t).collect()), Repr::F64),
         };
         Ok(ExportSig {
             params,

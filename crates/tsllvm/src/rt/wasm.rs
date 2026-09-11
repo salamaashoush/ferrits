@@ -20,6 +20,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // Answers the page count before the growth, or -1 where it cannot grow,
     // which is what the instruction answers and what node answers too.
     rt("ts_wasm_mem_grow", "i64", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_wasm_table_reserve", "i32", &["ptr", "i64"], Flag::NOUNWIND),
     // `WebAssembly.RuntimeError`, by the name node gives it and with the
     // message node writes. A trap is catchable, so this is a throw and not an
     // abort.
