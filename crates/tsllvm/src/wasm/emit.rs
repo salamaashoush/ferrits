@@ -67,6 +67,11 @@ pub struct Instance {
     pub entry: Option<Entry>,
     /// A linking module of a component, which nothing in the program names.
     pub hidden: bool,
+    /// The file whose top level instantiates this module, where one of its
+    /// imports is bound to a source module: the earliest importer in module
+    /// order, so that every module the imports name has run first. `None`
+    /// is instantiated before the program's first statement.
+    pub importer: Option<u32>,
 }
 
 impl Instance {
@@ -78,6 +83,9 @@ impl Instance {
             return match self.bind_of(ExternKind::Func, f) {
                 Some(Bind::Wasi1(call)) => call.symbol.to_string(),
                 Some(Bind::Func(sym)) => sym.clone(),
+                Some(Bind::Module { .. }) => {
+                    format!("ts.wasm.{}.imp{}", self.id, super::component::import_position(m, ExternKind::Func, f))
+                }
                 _ => format!("ts.wasm.{}.missing{f}", self.id),
             };
         }
@@ -117,9 +125,20 @@ impl Instance {
 
     /// Whether this instance allocates memory `k`: its own, or an imported
     /// one bound to storage of its own, which is what a shared memory the
-    /// host hands every thread is.
+    /// host hands every thread is. A memory bound to a source module's
+    /// export has the storage and not the allocation: the program made it.
     pub fn owns_memory(&self, k: u32) -> bool {
-        self.mem_sym(k) == format!("ts.wasm.{}.mem{k}", self.id)
+        self.mem_sym(k) == format!("ts.wasm.{}.mem{k}", self.id) && !self.memory_from_module(k)
+    }
+
+    pub fn memory_from_module(&self, k: u32) -> bool {
+        k < self.module.imported_memories && matches!(self.bind_of(ExternKind::Memory, k), Some(Bind::Module { .. }))
+    }
+
+    /// The thunk that hands a memory a source module exported to this
+    /// instance's storage.
+    pub fn bindmem_symbol(&self, k: u32) -> String {
+        format!("ts.wasm.{}.bindmem{k}", self.id)
     }
 
     /// A module built for the threaded triple: one with a shared memory.
@@ -261,7 +280,11 @@ pub fn preamble() -> String {
 
 // ------------------------------------------------------------- compiling
 
-pub fn module_ir(inst: &Instance, tags: (&str, &str)) -> WResult<Emitted> {
+/// What a function import bound to a source module resolves to: the key
+/// the module's export is declared under and its signature.
+pub type Resolve<'a> = &'a dyn Fn(u32, &str) -> Option<(String, crate::infer::FnSig)>;
+
+pub fn module_ir(inst: &Instance, tags: (&str, &str), resolve: Resolve<'_>) -> WResult<Emitted> {
     let m = &inst.module;
     let mut e = Emitted::new();
 
@@ -296,6 +319,7 @@ pub fn module_ir(inst: &Instance, tags: (&str, &str)) -> WResult<Emitted> {
     }
     ir.push_str(&super::component::lowering_ir(inst, &mut e));
     ir.push_str(&threads_ir(inst, &mut e)?);
+    ir.push_str(&imports_ir(inst, &mut e, resolve)?);
 
     e.ir = ir;
     Ok(e)
@@ -319,7 +343,7 @@ fn storage(inst: &Instance, ir: &mut String) -> WResult<()> {
     let m = &inst.module;
     let id = inst.id;
     for k in 0..m.total_memories() {
-        if inst.owns_memory(k) {
+        if inst.owns_memory(k) || inst.memory_from_module(k) {
             let _ = writeln!(ir, "@ts.wasm.{id}.mem{k} = internal global ptr null");
         }
     }
@@ -3327,6 +3351,126 @@ entry:");
     Ok(out)
 }
 
+/// The two things an import bound to a source module needs written: a thunk
+/// per imported function, calling the export through the value thunk every
+/// named function has, so the numbers cross as doubles and whichever
+/// representation the function keeps its parameters in is its own affair;
+/// and a binder per imported memory, which checks the memory the program
+/// made against the limits the module declared and puts it in the storage
+/// every access reads.
+fn imports_ir(inst: &Instance, e: &mut Emitted, resolve: Resolve<'_>) -> WResult<String> {
+    let m = &inst.module;
+    let id = inst.id;
+    let mut out = String::new();
+    let mut funcs = 0u32;
+    let mut mems = 0u32;
+    for (k, imp) in m.imports.iter().enumerate() {
+        let bind = inst.binds.get(k);
+        match imp.ty {
+            ExternTy::Func(t) => {
+                let f = funcs;
+                funcs += 1;
+                let Some(Bind::Module { file, name }) = bind else { continue };
+                let Some((key, sig)) = resolve(*file, name) else {
+                    return Err(Refusal::at(imp.offset, format!("`{}.{}` is not a function that module exports", imp.module, imp.name)));
+                };
+                let ty = m.types.get(t as usize).cloned().unwrap_or_default();
+                let sym = format!("ts.wasm.{id}.imp{k}");
+                let params: Vec<String> = ty.params.iter().enumerate().map(|(i, p)| format!("{} %a{i}", p.ll())).collect();
+                let _ = writeln!(out, "
+define internal {} @{sym}({}) #3 {{
+entry:", ret_ll(&ty.results), params.join(", "));
+                let mut args = vec!["ptr null".to_string()];
+                for (i, p) in ty.params.iter().enumerate() {
+                    let v = match p {
+                        ValTy::I32 => {
+                            let _ = writeln!(out, "  %d{i} = sitofp i32 %a{i} to double");
+                            format!("double %d{i}")
+                        }
+                        ValTy::I64 => {
+                            e.rt_used.insert("ts_bigint_from_i64");
+                            let _ = writeln!(out, "  %d{i} = call ptr @ts_bigint_from_i64(i64 %a{i})");
+                            format!("ptr %d{i}")
+                        }
+                        ValTy::F32 => {
+                            let _ = writeln!(out, "  %d{i} = fpext float %a{i} to double");
+                            format!("double %d{i}")
+                        }
+                        ValTy::F64 => format!("double %a{i}"),
+                        other => {
+                            return Err(Refusal::at(imp.offset, format!("`{}.{}` takes a `{}`, which has no TypeScript type here", imp.module, imp.name, other.name())))
+                        }
+                    };
+                    args.push(v);
+                }
+                args.push(format!("i64 {}", ty.params.len()));
+                let thunk = format!("ts.{key}.thunk");
+                let ret = sig.call_result();
+                let outer = if ret.is_num() { "double" } else { ret.ll_ret() };
+                match ty.results.first() {
+                    None => {
+                        if ret == crate::ty::Ty::Void {
+                            let _ = writeln!(out, "  call void @{thunk}({})", args.join(", "));
+                        } else {
+                            let _ = writeln!(out, "  %r = call {outer} @{thunk}({})", args.join(", "));
+                        }
+                        let _ = writeln!(out, "  ret void");
+                    }
+                    Some(r) => {
+                        let _ = writeln!(out, "  %r = call {outer} @{thunk}({})", args.join(", "));
+                        match r {
+                            ValTy::I32 => {
+                                e.intrinsics.insert("declare i64 @llvm.fptosi.sat.i64.f64(double)".into());
+                                let _ = writeln!(out, "  %w = call i64 @llvm.fptosi.sat.i64.f64(double %r)
+  %v = trunc i64 %w to i32
+  ret i32 %v");
+                            }
+                            ValTy::I64 => {
+                                e.rt_used.insert("ts_bigint_to_i64_wrap");
+                                let _ = writeln!(out, "  %v = call i64 @ts_bigint_to_i64_wrap(ptr %r)
+  ret i64 %v");
+                            }
+                            ValTy::F32 => {
+                                let _ = writeln!(out, "  %v = fptrunc double %r to float
+  ret float %v");
+                            }
+                            ValTy::F64 => {
+                                let _ = writeln!(out, "  ret double %r");
+                            }
+                            other => {
+                                return Err(Refusal::at(imp.offset, format!("`{}.{}` answers a `{}`, which has no TypeScript type here", imp.module, imp.name, other.name())))
+                            }
+                        }
+                    }
+                }
+                let _ = writeln!(out, "}}");
+                e.unwinding.push(sym);
+                e.unwinds = true;
+                let _ = f;
+            }
+            ExternTy::Memory(_) => {
+                let index = mems;
+                mems += 1;
+                let Some(Bind::Module { .. }) = bind else { continue };
+                let Some((min, max)) = mem_pages(m, index) else { continue };
+                let sym = inst.bindmem_symbol(index);
+                e.rt_used.insert("ts_wasm_mem_bind");
+                let _ = writeln!(out, "
+define internal void @{sym}(ptr %m) #3 {{
+entry:");
+                let _ = writeln!(out, "  call void @ts_wasm_mem_bind(ptr %m, i64 {min}, i64 {max})");
+                let _ = writeln!(out, "  store ptr %m, ptr @ts.wasm.{id}.mem{index}
+  ret void
+}}");
+                e.unwinding.push(sym);
+                e.unwinds = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 /// How a wasm value crosses into TypeScript.
 ///
 /// The mapping is the specification's and node's boundary both: `i32`, `f32`
@@ -3524,8 +3668,9 @@ mod tests {
             lowers: Vec::new(),
             entry: None,
             hidden: false,
+            importer: None,
         };
-        module_ir(&inst, ("", "")).map(|_| ()).map_err(|r| r.what)
+        module_ir(&inst, ("", ""), &|_, _| None).map(|_| ()).map_err(|r| r.what)
     }
 
     const HEAD: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];

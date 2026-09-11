@@ -1158,6 +1158,20 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     let sorted = order(&l.units);
     l.timing.order = t.elapsed();
     let entry = entry_file.unwrap_or(0);
+    // A module with an import bound to a source file is instantiated at the
+    // head of the earliest file that imports it, so that every file its
+    // imports name has run and no file that calls it has.
+    if let Ok((order, _)) = &sorted {
+        for w in 0..l.wasm.len() {
+            if !l.wasm[w].binds.iter().any(|b| matches!(b, crate::wasm::Bind::Module { .. })) {
+                continue;
+            }
+            l.wasm[w].importer = order
+                .iter()
+                .copied()
+                .find(|f| l.units[*f as usize].deps.iter().any(|(_, d)| matches!(d, Dep::Wasm(x) if *x as usize == w)));
+        }
+    }
     match sorted {
         Ok((order, cycle)) => (
             Graph {
@@ -1590,8 +1604,12 @@ impl<'a> Loader<'a> {
         match crate::wasm::load(&bytes, base) {
             Ok(loaded) => {
                 let id = base + loaded.primary as u32;
-                self.by_wasm.insert(path, id);
+                self.by_wasm.insert(path.clone(), id);
                 for (k, li) in loaded.instances.into_iter().enumerate() {
+                    let mut binds = li.binds;
+                    if k == loaded.primary {
+                        self.bind_module_imports(&path, &display, &mut binds, from, span);
+                    }
                     // Tags are numbered across the whole program: the
                     // unwinder carries one number and two modules may each
                     // declare a tag zero.
@@ -1602,11 +1620,12 @@ impl<'a> Loader<'a> {
                         path: display.clone(),
                         from: (from, span.start, span.end),
                         tag_base,
-                        binds: li.binds,
+                        binds,
                         elems_from: li.elems_from,
                         lowers: li.lowers,
                         entry: li.entry,
                         hidden: li.hidden,
+                        importer: None,
                     });
                 }
                 Some(id)
@@ -1615,6 +1634,47 @@ impl<'a> Loader<'a> {
                 self.err(from, span, format!("{display}: {r}"));
                 None
             }
+        }
+    }
+
+    /// A module's own imports, resolved the way node's ESM integration
+    /// resolves them: the module name is a specifier relative to the `.wasm`,
+    /// and what it names is a source file whose export the import is bound
+    /// to. That file becomes a dependency of the file that imported the
+    /// module, so it has run before the module is instantiated.
+    fn bind_module_imports(
+        &mut self,
+        wasm: &Path,
+        display: &str,
+        binds: &mut [crate::wasm::Bind],
+        from: FileId,
+        span: Span,
+    ) {
+        for bind in binds.iter_mut() {
+            let crate::wasm::Bind::Unbound { module, name } = bind else { continue };
+            let (module, name) = (module.clone(), name.clone());
+            if !(module.starts_with("./") || module.starts_with("../") || module.starts_with('/')) {
+                self.err(
+                    from,
+                    span,
+                    format!(
+                        "{display}: `{module}.{name}` is imported from a module nothing supplies: node resolves \
+                         a module's import names as specifiers relative to the `.wasm`, so `./env.ts` is the \
+                         spelling that names a file, and `wasi_snapshot_preview1` the one this runtime answers"
+                    ),
+                );
+                continue;
+            }
+            let resolved = match self.resolver.resolve_file(wasm, &module) {
+                Ok(r) => r.into_path_buf(),
+                Err(e) => {
+                    self.err(from, span, format!("cannot resolve `{module}` from {display}: {e}"));
+                    continue;
+                }
+            };
+            let Some(f) = self.add(&resolved, Some((from, span))) else { continue };
+            self.units[from as usize].deps.push((format!("\0wasm:{}:{module}", display), Dep::File(f)));
+            *bind = crate::wasm::Bind::Module { file: f, name };
         }
     }
 

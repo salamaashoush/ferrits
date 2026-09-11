@@ -10,6 +10,7 @@ use super::{Flag, Rt, rt, f};
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_wasm_mem_new", "ptr", &["i64", "i64"], Flag::NOUNWIND),
     rt("ts_wasm_mem_new_shared", "ptr", &["i64", "i64"], Flag::NOUNWIND),
+    rt("ts_wasm_mem_bind", "void", &["ptr", "i64", "i64"], Flag::NONE),
     rt("ts_wasm_mem_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_wasm_mem_drop", "void", &["ptr"], Flag::NOUNWIND),
     // `.buffer`, which is a question rather than a field: a grow detaches the

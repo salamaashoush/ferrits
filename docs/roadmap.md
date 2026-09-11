@@ -22,14 +22,14 @@ compiler tsllvm 0.1.0, surface from node 26.8.1 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    710       101          10       46          0       84    951
-Web APIs                      191        21          38      188          0      140    578
+Web APIs                      192        20          38      188          0      140    578
 node modules and globals      800        88        1398      186        164      481   3117
 tsllvm: modules              1147        28           0        0          0        0   1175
 
-wasm32-wasip1               1516 of 1654 built members compile, 138 refused by name, 0 failed
-wasm32-wasip2               1622 of 1654 built members compile, 32 refused by name, 0 failed
-wasm32-wasip3               1622 of 1654 built members compile, 32 refused by name, 0 failed
-wasm32-wasip1-threads       1536 of 1654 built members compile, 118 refused by name, 0 failed
+wasm32-wasip1               1516 of 1655 built members compile, 139 refused by name, 0 failed
+wasm32-wasip2               1622 of 1655 built members compile, 33 refused by name, 0 failed
+wasm32-wasip3               1622 of 1655 built members compile, 33 refused by name, 0 failed
+wasm32-wasip1-threads       1536 of 1655 built members compile, 119 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -156,7 +156,10 @@ everything over them, processes, threads, signals and a terminal.
 `tsllvm:sql` come back and what is refused is processes, threads and the
 terminal; `wasm32-wasip1-threads` is preview 1 with a shared memory, so
 `node:worker_threads` and `tsllvm:parallel` come back there
-([design/wasm.md](design/wasm.md)). `just wasm` holds every example and
+([design/wasm.md](design/wasm.md)). In the other direction a module's
+own imports are bound to the files its import names resolve to, which is
+node's ESM integration, and a module whose bytes arrive at run time is
+refused with the measurement beside it. `just wasm` holds every example and
 conformance fixture to node's output five times: under wasmtime as a
 preview 1 module, imported back into a native program by the compiler's own
 WebAssembly reader, under wasmtime as a preview 2 and a preview 3

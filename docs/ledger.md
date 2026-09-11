@@ -9,8 +9,8 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2848** built
-- **238** declared and refused by name
+- **2849** built
+- **237** declared and refused by name
 - **1446** refused, and not in the API table at all
 - **420** on a type that does not exist here
 - **164** on a module this compiler does not implement
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1516 of 1654 built members compile, 138 refused by name
+### `wasm32-wasip1`: 1516 of 1655 built members compile, 139 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -48,31 +48,31 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `Request`, 11: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
 - `Response`, 18: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
-- `WebAssembly`, 2: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 6: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
 
-### `wasm32-wasip2`: 1622 of 1654 built members compile, 32 refused by name
+### `wasm32-wasip2`: 1622 of 1655 built members compile, 33 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `WebAssembly`, 2: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 1622 of 1654 built members compile, 32 refused by name
+### `wasm32-wasip3`: 1622 of 1655 built members compile, 33 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `WebAssembly`, 2: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1536 of 1654 built members compile, 118 refused by name
+### `wasm32-wasip1-threads`: 1536 of 1655 built members compile, 119 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -87,7 +87,7 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `Headers`, 10: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
 - `Request`, 11: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
 - `Response`, 18: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
-- `WebAssembly`, 2: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 4: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
 
@@ -867,7 +867,7 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `URLSearchParams.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
 - `URLSearchParams.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `WebAssembly`: 2 of 48 built
+### `WebAssembly`: 3 of 48 built
 
 - `CompileError` no-type: unknown class `WebAssembly.CompileError`
 - `Exception` no-type: unknown class `WebAssembly.Exception`
@@ -875,7 +875,6 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `Instance` no-type: unknown class `WebAssembly.Instance`
 - `JSTag` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `LinkError` no-type: unknown class `WebAssembly.LinkError`
-- `Memory` declared: `WebAssembly.Memory` is declared but not implemented yet
 - `Module` no-type: unknown class `WebAssembly.Module`
 - `RuntimeError` no-type: unknown class `WebAssembly.RuntimeError`
 - `SuspendError` no-type: unknown class `WebAssembly.SuspendError`

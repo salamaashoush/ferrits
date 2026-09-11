@@ -10791,6 +10791,103 @@ impl Infer<'_> {
         &self.a.wasm[w as usize]
     }
 
+    /// Every import a module binds to a source file's export, held to the
+    /// type the module declared for it: a function's parameters and result
+    /// cross as node's boundary has them, `i32`, `f32` and `f64` a `number`
+    /// and `i64` a `bigint`, and a memory is a `WebAssembly.Memory`. The
+    /// error goes on the `import` that reached the module, a `.wasm` having
+    /// no lines of its own.
+    pub(super) fn check_wasm_imports(&mut self) {
+        let keep = self.file;
+        for w in 0..self.a.wasm.len() {
+            let (file, lo, hi) = self.a.wasm[w].from;
+            let path = self.a.wasm[w].path.clone();
+            let imports = self.a.wasm[w].module.imports.clone();
+            let types = self.a.wasm[w].module.types.clone();
+            let binds = self.a.wasm[w].binds.clone();
+            self.file = file;
+            let span = Span::new(lo, hi);
+            for (k, imp) in imports.iter().enumerate() {
+                let Some(crate::wasm::Bind::Module { file: dep, name }) = binds.get(k) else { continue };
+                let export = self.a.exports.get(*dep as usize).and_then(|e| e.get(name)).cloned();
+                let Some(export) = export else {
+                    self.err(span, format!("{path} imports `{name}` from `{}`, which exports no such name", imp.module));
+                    continue;
+                };
+                match imp.ty {
+                    crate::wasm::ExternTy::Func(t) => {
+                        let want = types.get(t as usize).cloned().unwrap_or_default();
+                        let Some(sig) = export.func.as_ref().and_then(|k| self.a.fns.get(k)).cloned() else {
+                            self.err(
+                                span,
+                                format!(
+                                    "{path} imports `{name}` from `{}` as a function, and that export is not a declared one: \
+                                     a module's import is bound to an `export function`, not to a value holding one",
+                                    imp.module
+                                ),
+                            );
+                            continue;
+                        };
+                        if sig.is_async || sig.is_generator {
+                            self.err(span, format!("{path} imports `{name}` from `{}`, which is async; a module calls a plain function", imp.module));
+                            continue;
+                        }
+                        if sig.params.len() != want.params.len() || sig.min_args != sig.params.len() || sig.rest {
+                            self.err(
+                                span,
+                                format!(
+                                    "{path} imports `{name}` from `{}` taking {} argument(s), and the function declares {}",
+                                    imp.module,
+                                    want.params.len(),
+                                    sig.params.len()
+                                ),
+                            );
+                            continue;
+                        }
+                        for (i, (wp, tp)) in want.params.iter().zip(&sig.params).enumerate() {
+                            if !wasm_crosses_as(*wp, tp) {
+                                self.err(
+                                    span,
+                                    format!(
+                                        "{path} imports `{name}` from `{}` with parameter {i} a `{}`, which crosses as a `{}`; the function declares `{}`",
+                                        imp.module,
+                                        wp.name(),
+                                        wasm_ts_name(*wp),
+                                        self.a.show(tp)
+                                    ),
+                                );
+                            }
+                        }
+                        if want.results.len() > 1 {
+                            self.err(span, format!("{path} imports `{name}` answering {} values, and this compiler binds an import answering at most one", want.results.len()));
+                        } else if let Some(r) = want.results.first()
+                            && !wasm_crosses_as(*r, &sig.ret)
+                        {
+                            self.err(
+                                span,
+                                format!(
+                                    "{path} imports `{name}` from `{}` answering a `{}`, which crosses as a `{}`; the function answers `{}`",
+                                    imp.module,
+                                    r.name(),
+                                    wasm_ts_name(*r),
+                                    self.a.show(&sig.ret)
+                                ),
+                            );
+                        }
+                    }
+                    crate::wasm::ExternTy::Memory(_) => {
+                        let ty = export.var.and_then(|s| self.a.var_ty.get(&s)).cloned();
+                        if ty.as_ref().map(Ty::inner) != Some(&Ty::WasmMemory) {
+                            self.err(span, format!("{path} imports `{name}` from `{}` as its memory, and that export is not a `WebAssembly.Memory`", imp.module));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.file = keep;
+    }
+
     /// `import { add } from "./add.wasm"`.
     fn bind_wasm_import(&mut self, w: u32, name: &str, local: &str, span: Span) {
         let inst = self.wasm_at(w);
@@ -11288,5 +11385,23 @@ fn type_kind(t: &TSType<'_>) -> &'static str {
         TSType::TSFunctionType(_) => "this function type",
         TSType::TSTypeLiteral(_) => "this type literal",
         _ => "this type",
+    }
+}
+
+/// Whether a wasm value of this type crosses into TypeScript as the type
+/// given, which is node's own boundary: the three numbers are a `number`
+/// and `i64` is a `bigint`.
+fn wasm_crosses_as(v: crate::wasm::ValTy, t: &Ty) -> bool {
+    match v {
+        crate::wasm::ValTy::I32 | crate::wasm::ValTy::F32 | crate::wasm::ValTy::F64 => t.inner().is_num(),
+        crate::wasm::ValTy::I64 => t.inner() == &Ty::BigInt,
+        _ => false,
+    }
+}
+
+fn wasm_ts_name(v: crate::wasm::ValTy) -> &'static str {
+    match v {
+        crate::wasm::ValTy::I64 => "bigint",
+        _ => "number",
     }
 }

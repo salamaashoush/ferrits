@@ -235,6 +235,7 @@ impl<'a> Builder<'a> {
         self.start_entry(entry);
         for f in files.iter().copied() {
             self.file = f;
+            self.instantiate_wasm_at(f)?;
             let body = &self.graph.unit(f).program.body;
             for top in crate::loader::top_level(body) {
                 // A class body is evaluated where it is written, and what that
@@ -290,6 +291,53 @@ impl<'a> Builder<'a> {
         }
         self.terminate(Term::Return(None));
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// The wasm modules whose instantiation belongs at the head of this
+    /// file's top level: those with an import bound to a source module's
+    /// export. Each exported memory is handed over first, then the module's
+    /// own initialisation runs, and each exported function it calls gets the
+    /// value thunk the call goes through.
+    fn instantiate_wasm_at(&mut self, f: FileId) -> R<()> {
+        for w in 0..self.a.wasm.len() {
+            if self.a.wasm[w].importer != Some(f) {
+                continue;
+            }
+            let (init, imports, binds) = {
+                let inst = &self.a.wasm[w];
+                (inst.init_symbol(), inst.module.imports.clone(), inst.binds.clone())
+            };
+            let mut mems = 0u32;
+            for (k, imp) in imports.iter().enumerate() {
+                let index = mems;
+                if matches!(imp.ty, crate::wasm::ExternTy::Memory(_)) {
+                    mems += 1;
+                }
+                let Some(crate::wasm::Bind::Module { file, name }) = binds.get(k) else { continue };
+                let export = self.a.exports.get(*file as usize).and_then(|e| e.get(name)).cloned().unwrap_or_default();
+                match imp.ty {
+                    crate::wasm::ExternTy::Func(_) => {
+                        if let Some(key) = export.func {
+                            self.fn_thunks.insert(key);
+                        }
+                    }
+                    crate::wasm::ExternTy::Memory(_) => {
+                        let Some(sym) = export.var else { continue };
+                        let Some((g, _, _)) = self.globals.get(&sym).cloned() else { continue };
+                        let bind = self.a.wasm[w].bindmem_symbol(index);
+                        let rv = RValue::Call {
+                            func: Callee::Static(bind),
+                            args: vec![Operand::Copy(Place::Global(g))],
+                        };
+                        self.emit(StmtKind::Eval(rv));
+                    }
+                    _ => {}
+                }
+            }
+            let rv = RValue::Call { func: Callee::Static(init), args: Vec::new() };
+            self.emit(StmtKind::Eval(rv));
+        }
+        Ok(())
     }
 
     /// Every function declaration in the module, as its own body. Nested

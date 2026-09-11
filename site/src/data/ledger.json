@@ -35,8 +35,8 @@
   ],
   "counts": {
     "all": {
-      "built": 2848,
-      "declared": 238,
+      "built": 2849,
+      "declared": 237,
       "undeclared": 1446,
       "no-type": 420,
       "no-module": 164,
@@ -54,8 +54,8 @@
         "total": 951
       },
       "web": {
-        "built": 191,
-        "declared": 21,
+        "built": 192,
+        "declared": 20,
         "undeclared": 38,
         "no-type": 188,
         "no-module": 0,
@@ -142,27 +142,27 @@
     "targets": {
       "wasm32-wasip1": {
         "built": 1516,
-        "refused": 138,
+        "refused": 139,
         "failed": 0,
-        "probed": 1654
+        "probed": 1655
       },
       "wasm32-wasip2": {
         "built": 1622,
-        "refused": 32,
+        "refused": 33,
         "failed": 0,
-        "probed": 1654
+        "probed": 1655
       },
       "wasm32-wasip3": {
         "built": 1622,
-        "refused": 32,
+        "refused": 33,
         "failed": 0,
-        "probed": 1654
+        "probed": 1655
       },
       "wasm32-wasip1-threads": {
         "built": 1536,
-        "refused": 118,
+        "refused": 119,
         "failed": 0,
-        "probed": 1654
+        "probed": 1655
       }
     }
   },
@@ -78617,12 +78617,17 @@
       "surface": "WebAssembly",
       "name": "Memory",
       "kind": "class",
-      "verdict": "declared",
-      "reason": "`WebAssembly.Memory` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: a WebAssembly module inside a WebAssembly build: not built yet",
+        "wasm32-wasip1-threads": "refused: a WebAssembly module inside a WebAssembly build: not built yet",
+        "wasm32-wasip2": "refused: a WebAssembly module inside a WebAssembly build: not built yet",
+        "wasm32-wasip3": "refused: a WebAssembly module inside a WebAssembly build: not built yet"
+      }
     },
     {
       "realm": "web",

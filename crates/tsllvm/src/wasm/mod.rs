@@ -834,6 +834,15 @@ pub enum Bind {
     Memory(String),
     Table(String),
     Global(String),
+    /// An import of a core module whose module name is a specifier: what
+    /// `link_module` leaves for the loader to resolve.
+    Unbound { module: String, name: String },
+    /// An import bound to a source module's export, resolved the way node's
+    /// ESM integration resolves it: the module name is a specifier relative
+    /// to the `.wasm`, the exported function is called through its value
+    /// thunk, and the exported memory is bound where the module is
+    /// instantiated, which is the head of the first file that imports it.
+    Module { file: u32, name: String },
 }
 
 /// An element segment another instance writes into one of this instance's

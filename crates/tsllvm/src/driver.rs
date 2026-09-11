@@ -996,11 +996,20 @@ fn build_via_mir(
     if !analysis.wasm.is_empty() {
         let (mem, hdr) = e.wasm_tbaa();
         wasm.ir.push_str(&wasm::preamble());
+        let resolve = |file: u32, name: &str| -> Option<(String, infer::FnSig)> {
+            let key = analysis.exports.get(file as usize)?.get(name)?.func.clone()?;
+            let sig = analysis.fns.get(&key)?.clone();
+            Some((key, sig))
+        };
         for inst in &analysis.wasm {
-            match wasm::module_ir(inst, (&mem, &hdr)) {
+            match wasm::module_ir(inst, (&mem, &hdr), &resolve) {
                 Ok(one) => {
                     wasm.absorb(one);
-                    wasm_inits.push(inst.init_symbol());
+                    // One instantiated where a file's top level asks for it
+                    // is placed by the builder rather than run here.
+                    if inst.importer.is_none() {
+                        wasm_inits.push(inst.init_symbol());
+                    }
                 }
                 Err(r) => {
                     let (file, lo, hi) = inst.from;

@@ -47,6 +47,20 @@ TsWasmMemory *ts_wasm_mem_new_shared(int64_t pages, int64_t max_pages) {
   return m;
 }
 
+void ts_wasm_mem_bind(TsWasmMemory *m, int64_t min_pages, int64_t max_pages) {
+  int64_t pages = ts_buffer_byte_length(m->buf) / TS_WASM_PAGE;
+  char msg[128];
+  if (pages < min_pages) {
+    snprintf(msg, sizeof msg, "memory import is smaller than initial %lld, got %lld", (long long)min_pages, (long long)pages);
+    tsi_throw_named("LinkError", msg);
+  }
+  if (m->max_pages > max_pages) {
+    snprintf(msg, sizeof msg, "memory import has a larger maximum size %lld than the module's declared maximum %lld", (long long)m->max_pages, (long long)max_pages);
+    tsi_throw_named("LinkError", msg);
+  }
+  ts_wasm_mem_dup(m);
+}
+
 void ts_wasm_mem_dup(TsWasmMemory *m) {
   if (!m || m->rc == TS_RC_PERSISTENT) return;
   m->rc++;

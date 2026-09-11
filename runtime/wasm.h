@@ -28,6 +28,10 @@ TsWasmMemory *ts_wasm_mem_new(int64_t pages, int64_t max_pages);
 // move, so a grow is a length that goes up in place rather than a new
 // buffer, and the space is reserved at the start.
 TsWasmMemory *ts_wasm_mem_new_shared(int64_t pages, int64_t max_pages);
+// A memory the program made, handed to a module that imports one: held to
+// the limits the module declared, as node's instantiation holds it, and
+// counted for the module.
+void ts_wasm_mem_bind(TsWasmMemory *m, int64_t min_pages, int64_t max_pages);
 void ts_wasm_mem_dup(TsWasmMemory *m);
 void ts_wasm_mem_drop(TsWasmMemory *m);
 TsBuffer *ts_wasm_mem_buffer(TsWasmMemory *m);

@@ -1475,23 +1475,26 @@ pub fn link(c: &Component, base: u32) -> WResult<Linked> {
 }
 
 /// What a plain core module's imports are bound to: preview 1's calls by
-/// name, `wasi.thread-spawn` to the thread entry the emitter writes, and a
+/// name, `wasi.thread-spawn` to the thread entry the emitter writes, a
 /// shared memory to storage the instance makes itself, since a threaded
-/// build imports its memory for the host to hand every thread.
+/// build imports its memory for the host to hand every thread, and any
+/// other function or memory to the module its name is a specifier for,
+/// which the loader resolves.
 pub fn link_module(m: &Module, id: u32) -> WResult<Vec<Bind>> {
     let mut binds = Vec::with_capacity(m.imports.len());
     let mut memories = 0;
     for i in &m.imports {
         let ExternTy::Func(t) = i.ty else {
-            if let ExternTy::Memory(l) = i.ty
-                && l.shared
-            {
-                binds.push(Bind::Memory(format!("ts.wasm.{id}.mem{memories}")));
+            if let ExternTy::Memory(l) = i.ty {
+                if l.shared {
+                    binds.push(Bind::Memory(format!("ts.wasm.{id}.mem{memories}")));
+                } else {
+                    binds.push(Bind::Unbound { module: i.module.clone(), name: i.name.clone() });
+                }
                 memories += 1;
                 continue;
             }
             let what = match i.ty {
-                ExternTy::Memory(_) => "memory",
                 ExternTy::Table(..) => "table",
                 _ => "global",
             };
@@ -1505,15 +1508,12 @@ pub fn link_module(m: &Module, id: u32) -> WResult<Vec<Bind>> {
             binds.push(Bind::Func(format!("ts.wasm.{id}.spawn")));
             continue;
         }
+        if !super::wasi::is_wasi(&i.module) {
+            binds.push(Bind::Unbound { module: i.module.clone(), name: i.name.clone() });
+            continue;
+        }
         let Some(call) = super::wasi::find(&i.module, &i.name) else {
-            return Err(Refusal::at(
-                i.offset,
-                if super::wasi::is_wasi(&i.module) {
-                    format!("`{}.{}` is not a call preview 1 has", i.module, i.name)
-                } else {
-                    format!("`{}.{}`: this compiler resolves an imported function only against `wasi_snapshot_preview1`", i.module, i.name)
-                },
-            ));
+            return Err(Refusal::at(i.offset, format!("`{}.{}` is not a call preview 1 has", i.module, i.name)));
         };
         if call.todo {
             return Err(Refusal::at(i.offset, format!("`{}.{}` is declared and not built yet", i.module, i.name)));

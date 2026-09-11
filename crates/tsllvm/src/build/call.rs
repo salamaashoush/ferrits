@@ -2790,7 +2790,7 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<Option<bool>> {
         let Some(e) = arg else { return Ok(None) };
-        let Expression::ObjectExpression(o) = e else {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
             return err(
                 self.file,
                 span,

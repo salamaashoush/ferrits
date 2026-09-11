@@ -841,10 +841,26 @@ its instances are linked where the program is compiled, its `wasi:*` imports
 are lowered onto the same host, and `start` calls its `wasi:cli/run`. Every
 program this compiler builds for `wasm32-wasip2` is fed back through it.
 
+A module's own imports are bound where the program is compiled.
+`(import "./env.ts" "log")` names a file, node's ESM integration resolving
+a module's import names as specifiers relative to the `.wasm`. The reader
+binds the import to that file's export: a function through the thunk
+every named function has, under the number boundary an export has, and a
+memory to the `WebAssembly.Memory` the file made with
+`new WebAssembly.Memory({ initial: 1 })`. The instance is made at the head
+of the file that imports it, after the file it imports from has run. An
+imported table or global is refused by name.
+
 Against node, the call boundary is eleven times faster and a one-shot run
 twice; a hot loop is a tie, which is the honest answer, since an optimiser and
 a warm JIT reach the same code. `benchmarks/micro/wasm.ts` is the measurement
-and `benchmarks/micro/wasm.mjs` beside it is the engines' half.
+and `benchmarks/micro/wasm.mjs` beside it is the engines' half. A module
+whose bytes arrive at run time is refused, and `docs/design/wasm.md` has
+the measurement behind that: wasmtime's C API reaches the reader's loop,
+is eight hundred times slower across the boundary, and puts 35 MB into a
+binary that starts it; wasm3 is 272 KB and thirteen times slower on the
+loop. What decides it is that the exports of bytes the compiler never saw
+have no types.
 
 The other direction is `--target wasm32-wasip1`, above, and the reader is
 what tests it: the gate imports every module the target builds into a native

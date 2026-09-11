@@ -231,6 +231,49 @@ a twelve-line core module wrapped by wasm-tools, writing one line through
 `wasi:io/streams`. What is not hosted is a preview 3 component, whose
 imports are the async half of WASI.
 
+## An import is a source file's export
+
+`(import "./env.ts" "log" (func ...))` names a file. Node's ESM integration
+resolves a module's import names as specifiers relative to the `.wasm`, so
+a module that wants something of the program spells the program's file as
+its module name and the export under it. The loader here reads it the same
+way. The name goes through the resolver from the `.wasm`, the file it lands
+on becomes a dependency of the file that imported the module, and the
+import is bound to that file's export. A function import is a thunk with
+the module's own signature calling the function's value thunk, an `i32`,
+`f32` or `f64` crossing as a `number` and an `i64` as a `bigint`, the
+boundary an export has in the other direction. `check_wasm_imports` holds
+the two signatures against each other where the program is compiled: the
+count of parameters, none of them rest or defaulted, the function neither
+async nor a generator, and each parameter and the result the type the wasm
+type crosses as. A memory import is bound to a `WebAssembly.Memory` the
+file exports, which is why the constructor is built,
+`new WebAssembly.Memory({ initial, maximum, shared })` over a descriptor
+written out at the call. The module's memory instructions read that
+buffer: `ts_wasm_mem_bind` holds the memory's pages to the module's
+limits, throwing the `LinkError` node throws where they disagree, and the
+instance then holds a second count on one `TsWasmMemory`.
+
+When the module is instantiated is what the integration fixes, and it is
+where a module with imports differs from one without. A module whose
+imports are all the runtime's is instantiated before `main`. One bound to
+a file's exports is instantiated at the head of the importing file's top
+level, `instantiate_wasm_at`, after every file it depends on has run and
+before anything in the importer can call it. The memory it imports is a
+value that file's top level makes, which is why. The importer is the earliest file
+in module order that imports the module, so two files importing one
+module share one instance, as node's module cache gives them one.
+
+An imported table or global is still refused by name, `WebAssembly.Table`
+and `WebAssembly.Global` not being built to supply one. A module name that
+is not a relative specifier, `env`, is refused with the two spellings that
+mean something: a relative one names a file, and `wasi_snapshot_preview1`
+names the runtime. An export that is a value holding a function rather
+than an `export function` is refused too, the thunk being a declared
+function's. `tests/wasm/imports/` is the fixture, a module importing two
+functions and a memory from `env.ts`, byte-identical to node 26, which
+runs the integration behind an experimental warning.
+
 ## What it costs
 
 `benchmarks/micro/wasm.ts` is the measurement and `wasm.mjs` beside it the
@@ -238,6 +281,58 @@ engines' half. Against node the call boundary is eleven times faster, a
 one-shot run twice, startup nothing against eleven milliseconds, and a hot loop
 a tie, which is the honest answer, since an optimiser and a warm JIT reach the
 same code.
+
+## Bytes at run time
+
+`WebAssembly.compile`, `WebAssembly.instantiate` over a buffer and
+`new WebAssembly.Module(bytes)` are refused, and this is the measurement
+behind the refusal, taken so that it is a decision rather than a reflex.
+Two questions: what a program pays for an engine it may never call, and
+what an engine's answer costs against the reader's. The second is
+`benchmarks/micro/wasm.ts`'s three shapes, best of five interleaved on a
+quiet machine, in milliseconds, with the time to bring the engine up
+beside them:
+
+```
+                          startup   boundary   collatz   hash
+reader, this compiler           0          3        27     19
+wasmtime 48, cranelift        1.2      2,463        47     18
+wasmtime 48, winch                     2,468       156     19
+wasmtime 48, pulley          1.05      3,527       434    287
+wasm3                        0.07        314       349     68
+```
+
+wasmtime's C API, `libwasmtime.a` at 68 MiB with cranelift, winch and the
+pulley interpreter behind one `wasm_engine_new`, reaches the reader's loop
+and the reader's hash, a JIT's optimiser and LLVM's being the same
+optimiser twice. Its boundary is eight hundred times slower, a call
+through `wasmtime_func_call` being a trampoline and a vector of tagged
+values where the reader's is a direct call the optimiser inlined away.
+What a program pays for it is what a static archive charges for what is
+referenced: a hello world linked against the archive and naming nothing in
+it is 15,984 bytes, the size it is without the archive, and one that
+creates an engine is 35.7 MB. wasm3 is the other shape, an interpreter in
+twenty-seven thousand lines of C that vendoring would put under `runtime/`,
+272 KB linked and up in seventy microseconds, thirteen times slower than
+the reader on the loop and a hundred on the boundary. The reader itself at
+run time would be LLVM in every binary, which is the compiler and not a
+program.
+
+The refusal stands, and the reason the numbers put beside the size is the
+types. The exports of bytes the compiler never saw have none, so every call
+through them would be an `any`, of which this compiler has none; and what
+a program reaching for `instantiate` has wanted, everywhere this compiler
+has met one, is a module on disk with imports the program supplies, which
+is the section above. Should a run-time engine ever be wanted, wasm3 is
+the shape: an interpreter behind `WebAssembly.instantiate` over a buffer,
+answering exports typed `any`, at 272 KB and the numbers above.
+`new WebAssembly.Instance(mod, imports)` over a module the program imports
+would be the reader's own path with the program's imports, and it has no
+spelling tsc accepts: the module value it needs is a source-phase import,
+`import source m from "./x.wasm"`, which node 26 runs and tsc 7.0.2
+rejects. The import binding above is that path under the spelling that
+exists, and the engine, were there one, would see only bytes the compiler
+never saw.
 
 ## What is refused, and why
 
@@ -258,14 +353,16 @@ byte.
   shape here.
 - **A module whose bytes arrive at run time.** `WebAssembly.compile` and
   `WebAssembly.instantiate` over a buffer have no type section when the
-  program is compiled and no code to call. An interpreter is two thousand lines
-  and slow by construction, and vendoring one is a positioning decision the
-  first paragraph of `README.md` has already made.
-- **The smaller ones.** An imported memory, table or global in a core module
-  a program imports directly, nothing being there to supply one; inside a
-  component each is bound to the instance that defines it, and a shared
-  memory is the host's to make. A shared memory with no maximum, which the
-  proposal forbids. `table.init`,
+  program is compiled and no code to call. The section above is the
+  measurement, and names wasm3 as the shape should that ever change.
+- **The smaller ones.** An imported table or global in a core module a
+  program imports directly, `WebAssembly.Table` and `WebAssembly.Global`
+  not being built to supply one, and an import from a module name that is
+  not a relative specifier; a function or a memory import is bound to the
+  export of the file the name resolves to. Inside a component each import
+  is bound to the instance that defines it, and a shared memory is the
+  host's to make. A shared memory with no maximum, which the proposal
+  forbids. `table.init`,
   since an element segment is laid out at compile time, which is why a table
   costs nothing to instantiate. A table of more than 2^20 entries, and a
   64-bit table, a table being three arrays in the module's own storage. An
@@ -294,7 +391,8 @@ this is the one that is not.
 ## How it is held
 
 `tests/wasm/*/main.ts`, one directory per area (`compute`, `memory`,
-`memories`, `simd`, `exceptions`, `traps`, `wasi`), byte-identical to node; the
+`memories`, `simd`, `exceptions`, `traps`, `wasi`, `imports`, `component`),
+byte-identical to node; the
 WASI case has a `main.reference.ts` beside it, node having no way to hand an
 import object through the ESM integration. `tests/leaks/wasm_memory.ts` and
 `wasm_exceptions.ts` hold `live=` flat in the turn count, the second covering
@@ -734,5 +832,9 @@ own web platform under Emscripten and a different host from WASI. A `.wasm`
 inside a `.wasm` build is refused, the reader's IR being the native
 personality's shape.
 
-Under the reader, the guard-page measurement, and the GC proposal as its
-own heap, in that order.
+Under the reader, the smaller refusals in the order a program meets them:
+an export answering more than one value, a `v128` or a reference crossing
+the boundary, `table.init`, a table past 2^20 entries or 64-bit, and an
+imported table or global once `WebAssembly.Table` and `WebAssembly.Global`
+exist to supply one. Then the guard-page measurement, and the GC proposal
+as its own heap.

@@ -3723,6 +3723,7 @@ fn analyze_once<'a>(
             );
         }
     }
+    inf.check_wasm_imports();
     if !inf.errors.is_empty() {
         return Err(inf.errors);
     }

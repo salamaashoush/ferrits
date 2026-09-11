@@ -2060,6 +2060,54 @@ impl<'a> Infer<'a> {
             }
             return Ty::Controller;
         }
+        // `new WebAssembly.Memory({ initial, maximum, shared })`, the
+        // descriptor written out here so the pages are numbers the builder
+        // reads: a memory a program makes is what a module imports through
+        // a source file's export.
+        if cname == "WebAssembly.Memory" {
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                self.err(n.span, "`new WebAssembly.Memory` takes a descriptor: `{ initial, maximum }`");
+                return Ty::WasmMemory;
+            };
+            let Expression::ObjectExpression(o) = unparen(e) else {
+                self.err(e.span(), "a `WebAssembly.Memory` descriptor has to be written out here, as `{ initial: 1 }`");
+                return Ty::WasmMemory;
+            };
+            let mut initial = false;
+            let mut maximum = false;
+            let mut shared = false;
+            for p in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    self.err(e.span(), "a `WebAssembly.Memory` descriptor with a spread in it cannot be read here");
+                    continue;
+                };
+                let name = p.key.static_name().map(|n| n.to_string()).unwrap_or_default();
+                match name.as_str() {
+                    "initial" | "maximum" => {
+                        let got = self.tc_expr(&p.value, Some(&Ty::Num));
+                        if !got.inner().is_num() {
+                            self.err(p.value.span(), format!("`{name}` is a number of pages; this is a {}", self.a.show(&got)));
+                        }
+                        if name == "initial" { initial = true } else { maximum = true }
+                    }
+                    "shared" => {
+                        let got = self.tc_expr(&p.value, Some(&Ty::Bool));
+                        if got.inner() != &Ty::Bool {
+                            self.err(p.value.span(), "`shared` is a boolean");
+                        }
+                        shared = matches!(&p.value, Expression::BooleanLiteral(b) if b.value);
+                    }
+                    other => self.err(p.span, format!("`{other}` is not a `WebAssembly.Memory` descriptor field")),
+                }
+            }
+            if !initial {
+                self.err(e.span(), "a `WebAssembly.Memory` descriptor needs `initial`");
+            }
+            if shared && !maximum {
+                self.err(e.span(), "a shared `WebAssembly.Memory` needs a `maximum`, as node requires");
+            }
+            return Ty::WasmMemory;
+        }
         // `new TextDecoder(label, { fatal, ignoreBOM })`. The label is checked
         // at run time against the Encoding Standard's own table, because a
         // program may compute one; what is checked here is that it is a string

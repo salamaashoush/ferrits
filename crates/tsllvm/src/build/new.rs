@@ -247,6 +247,15 @@ impl<'a> Builder<'a> {
         Ok(Operand::Const(Const::Undef))
     }
 
+    /// A page count off a descriptor written out at the call, as the integer
+    /// the runtime takes, or nothing where it was not written.
+    fn pages_option(&mut self, opts: Option<&'a Expression<'a>>, key: &str) -> R<Option<Operand>> {
+        let Some(v) = opts.and_then(|e| self.named_option(e, key)) else { return Ok(None) };
+        let (rv, ty, repr) = self.expr(v)?;
+        let (rv, ty, repr) = self.convert(rv, ty, repr, &Ty::Num, Repr::Int);
+        Ok(Some(self.materialise(rv, ty, repr)))
+    }
+
     /// One named property off an options object written out at the call, or
     /// nothing where it was not written.
     ///
@@ -552,6 +561,18 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call_pure("ts_signal_new");
             self.used_rt.insert("ts_signal_new");
             return Ok((rv, Ty::Controller, Repr::F64));
+        }
+        // `new WebAssembly.Memory({ initial, maximum, shared })`: the pages
+        // as integers, a maximum left off being the whole 32-bit space,
+        // which is what the reader gives a module's own memory too.
+        if cname == "WebAssembly.Memory" {
+            let opts = n.arguments.first().and_then(|a| a.as_expression());
+            let initial = self.pages_option(opts, "initial")?.unwrap_or(Operand::Const(Const::Int(0)));
+            let maximum = self.pages_option(opts, "maximum")?.unwrap_or(Operand::Const(Const::Int(65536)));
+            let shared = self.literal_flag(opts, "shared", n.span)?;
+            let helper = if shared { "ts_wasm_mem_new_shared" } else { "ts_wasm_mem_new" };
+            let rv = self.rt_call(helper, vec![initial, maximum], Ty::WasmMemory, Repr::F64);
+            return Ok((rv, Ty::WasmMemory, Repr::F64));
         }
         // `new TextDecoder(label, { fatal, ignoreBOM })`. The options are read
         // off the literal here and passed as the two flags they are, so the
