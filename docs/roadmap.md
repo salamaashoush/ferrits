@@ -22,9 +22,14 @@ compiler tsllvm 0.1.0, surface from node 26.8.1 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    710       101          10       46          0       84    951
-Web APIs                      189        21          36      188          0      144    578
-node modules and globals      798        88        1398      186        164      483   3117
+Web APIs                      191        21          38      188          0      140    578
+node modules and globals      800        88        1398      186        164      481   3117
 tsllvm: modules              1147        28           0        0          0        0   1175
+
+wasm32-wasip1               1516 of 1654 built members compile, 138 refused by name, 0 failed
+wasm32-wasip2               1622 of 1654 built members compile, 32 refused by name, 0 failed
+wasm32-wasip3               1622 of 1654 built members compile, 32 refused by name, 0 failed
+wasm32-wasip1-threads       1536 of 1654 built members compile, 118 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -92,7 +97,7 @@ node:url                       2 of 19 built
 node:util                     52 of 90 built
 node:v8                        0 of 50 built
 node:vm                        0 of 14 built
-node:wasi                      1 of 5 built
+node:wasi                      3 of 5 built
 node:worker_threads           14 of 37 built
 node:zlib                     29 of 358 built
 
@@ -139,8 +144,10 @@ internal-looking export node lists, so `node:zlib`'s 358 are mostly the
 `constants` namespace and `node:http2`'s 316 mostly its settings and error
 codes.
 
-The counts are the native build's. `--target wasm32-wasip1` carries the
-language and the standard library whole, `node:fs`, `node:path`, `node:os`,
+The counts are the native build's, and the block above ends with what each
+WebAssembly target carries of the members the native build has, measured
+by the same probes. `--target wasm32-wasip1` carries the language and the
+standard library whole, `node:fs`, `node:path`, `node:os`,
 streams, timers, `node:zlib`, `Intl`, `node:crypto` and `node:sqlite`, and
 refuses by name what WASI preview 1 has no syscall for: sockets and
 everything over them, processes, threads, signals and a terminal.

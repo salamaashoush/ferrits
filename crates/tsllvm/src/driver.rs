@@ -306,24 +306,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     }).unwrap_or(false);
     let ldflags_user: Vec<String> = build.ldflags.iter().chain(&opts.ldflags).cloned().collect();
 
-    // raylib is not in a cross build's archive, its own headers belonging to
-    // the window system rather than to any compiler. Said here, where the
-    // program that reached it is still the subject and before 449 translation
-    // units are compiled for a link that cannot happen.
-    if let Some(t) = &tc.target
-        && ir.contains("@ts_gfx_")
-    {
-        fail(&format!(
-            "--target {t}: `tsllvm:gfx` needs that platform's X11 or Cocoa headers, which no compiler bundles"
-        ));
-    }
-    // The same, for everything a WebAssembly build leaves out: said by the
-    // surface's name while the program is still the subject.
-    if let Some(w) = &tc.wasm
-        && let Some(why) = wasm_refusal(ir, w)
-    {
-        fail(&format!("--target {}: {why}", w.triple()));
-    }
+    refusals(ir, tc.target.as_deref());
 
     let dir = scratch_dir();
 
@@ -722,6 +705,30 @@ fn wasm_opt(w: &crate::target::Wasm, exe: &Path) {
     }
     if let Err(e) = std::fs::rename(&staged, exe) {
         fail(&format!("moving the optimised module over {}: {e}", exe.display()));
+    }
+}
+
+/// What a target refuses of a program, said by the surface's name while the
+/// program is still the subject, and before anything is compiled.
+///
+/// raylib is not in a cross build's archive, its own headers belonging to
+/// the window system rather than to any compiler, so `tsllvm:gfx` is refused
+/// under every target before 449 translation units are compiled for a link
+/// that cannot happen. A WebAssembly build leaves out more, which
+/// `wasm_refusal` reads off the module. `link` asks this, and so does
+/// `tsllvm check` with a `--target`, so what a check accepts is what a build
+/// would link.
+pub fn refusals(ir: &str, target: Option<&str>) {
+    let Some(t) = target else { return };
+    if ir.contains("@ts_gfx_") {
+        fail(&format!(
+            "--target {t}: `tsllvm:gfx` needs that platform's X11 or Cocoa headers, which no compiler bundles"
+        ));
+    }
+    if let Some(w) = crate::target::Wasm::of(t)
+        && let Some(why) = wasm_refusal(ir, &w)
+    {
+        fail(&format!("--target {}: {why}", w.triple()));
     }
 }
 

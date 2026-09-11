@@ -195,6 +195,9 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:util.MIMEType.prototype", "new util.MIMEType(\"text/plain\")");
     m.insert("node:assert.AssertionError.prototype", "new assert.AssertionError({ message: \"m\" })");
     m.insert("node:wasi.WASI.prototype", "new WASI({ version: \"preview1\" })");
+    // The memory a `.wasm` import exports, `files` putting the module beside
+    // the probe and `imports_for` naming it.
+    m.insert("WebAssembly.Memory.prototype", "(m.memory)");
     m.insert("node:ffi.DynamicLibrary.prototype", "dlopen(null, {})");
     m
 }
@@ -212,11 +215,31 @@ pub fn wrapper(surface: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// A file the probe directory needs beside the program.
-pub fn files(surface: &str) -> &'static [(&'static str, &'static str)] {
+pub fn files(surface: &str) -> &'static [(&'static str, &'static [u8])] {
     if surface.starts_with("node:worker_threads") {
-        &[("w.ts", "export {};\n")]
+        &[("w.ts", b"export {};\n")]
     } else if surface == "(syntax)" {
-        &[("data.json", "{ \"a\": 1 }\n"), ("m.ts", "export const m = 1;\n")]
+        &[("data.json", b"{ \"a\": 1 }\n"), ("m.ts", b"export const m = 1;\n")]
+    } else if surface == "WebAssembly.Memory.prototype" {
+        // A memory is only ever a module's own, so the receiver is one a
+        // module exports: the `tests/wasm/memory` fixture, imported beside
+        // the probe the way a program imports one.
+        &[
+            ("memory.wasm", include_bytes!("../../../../tests/wasm/memory/memory.wasm")),
+            ("memory.wasm.d.ts", include_bytes!("../../../../tests/wasm/memory/memory.wasm.d.ts")),
+        ]
+    } else if surface.starts_with("node:wasi") {
+        // `start` and `initialize` take a module imported as a namespace:
+        // the `tests/wasm/wasi` command for the first and, since a command
+        // has no `_initialize`, the reactor beside it for the second, which
+        // was built from a three-line C reactor with
+        // `clang -target wasm32-wasip1 -mexec-model=reactor -O2`.
+        &[
+            ("wasi.wasm", include_bytes!("../../../../tests/wasm/wasi/wasi.wasm")),
+            ("wasi.wasm.d.ts", include_bytes!("../../../../tests/wasm/wasi/wasi.wasm.d.ts")),
+            ("reactor.wasm", include_bytes!("../../../../tests/wasm/wasi/reactor.wasm")),
+            ("reactor.wasm.d.ts", include_bytes!("../../../../tests/wasm/wasi/reactor.wasm.d.ts")),
+        ]
     } else {
         &[]
     }
@@ -323,6 +346,7 @@ pub fn palette(surface: &str) -> Vec<&'static str> {
         "node:perf_hooks" | "performance" => &["\"a\""],
         "node:diagnostics_channel" => &["\"x\"", "() => {}"],
         "node:sqlite" => &["\":memory:\""],
+        "node:wasi.WASI.prototype" => &["prog"],
         "node:ffi" => &["null", "({})"],
         "console" => &["\"a\"", "\"b\""],
         "crypto" | "WebAssembly" => &["new Uint8Array(4)"],
@@ -370,6 +394,7 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
     };
     match (surface, name) {
         ("Iterator", "zip") => return Some(vec!["[[1, 2], [\"a\", \"b\"]]"]),
+        ("node:wasi.WASI.prototype", "initialize") => return Some(vec!["reactor"]),
         ("AbortSignal", "any") => return Some(vec!["[new AbortController().signal]"]),
         ("AbortSignal", "abort") => return Some(vec!["new Error(\"x\")"]),
         ("Object", "is") => return Some(vec!["1", "2"]),
@@ -526,10 +551,20 @@ pub fn binding_of(module: &str) -> String {
 
 /// The import lines a probe of this surface needs.
 pub fn imports_for(surface: &str) -> Vec<String> {
-    let Some(module) = module_of(surface) else { return Vec::new() };
-    let mut lines = vec![format!("import * as {} from \"{module}\";", binding_of(module))];
-    if let Some(class) = class_of(surface) {
-        lines.push(format!("import {{ {class} }} from \"{module}\";"));
+    let mut lines = Vec::new();
+    if let Some(module) = module_of(surface) {
+        lines.push(format!("import * as {} from \"{module}\";", binding_of(module)));
+        if let Some(class) = class_of(surface) {
+            lines.push(format!("import {{ {class} }} from \"{module}\";"));
+        }
+    }
+    // The two surfaces whose receiver or argument is a `.wasm` module, which
+    // `files` writes beside the probe.
+    if surface == "WebAssembly.Memory.prototype" {
+        lines.push("import * as m from \"./memory.wasm\";".to_string());
+    } else if surface.starts_with("node:wasi") {
+        lines.push("import * as prog from \"./wasi.wasm\";".to_string());
+        lines.push("import * as reactor from \"./reactor.wasm\";".to_string());
     }
     lines
 }

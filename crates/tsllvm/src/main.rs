@@ -306,11 +306,22 @@ impl Run for Check {
     type Output = ();
     fn run(self) {
         let opts = self.options.resolve();
-        Toolchain::select(opts.target.clone());
+        // A check compiles no C, so a WebAssembly triple needs no wasi-sdk
+        // here: the spelling is held to and what the target refuses is read
+        // off the module below.
+        match opts.target.as_deref() {
+            Some(t) if tsllvm::target::is_wasm(t) => {
+                tsllvm::toolchain::wasm_of(t);
+            }
+            _ => {
+                Toolchain::select(opts.target.clone());
+            }
+        }
         let allocator = Allocator::default();
         let graph = driver::load(&self.file, &allocator);
         let analysis = driver::analyze(&graph, &opts);
-        driver::module(&graph, &analysis, &self.file, &opts);
+        let module = driver::module(&graph, &analysis, &self.file, &opts);
+        driver::refusals(&module.ir, opts.target.as_deref());
         eprintln!("{}: ok", self.file.display());
     }
 }

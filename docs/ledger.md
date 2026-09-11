@@ -9,18 +9,87 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2844** built
+- **2848** built
 - **238** declared and refused by name
-- **1444** refused, and not in the API table at all
+- **1446** refused, and not in the API table at all
 - **420** on a type that does not exist here
 - **164** on a module this compiler does not implement
-- **711** known to the checker, no probe could call them
+- **705** known to the checker, no probe could call them
 - 5821 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
 What no probe can see is a member this compiler accepts and gets wrong,
 which is the `conformance` group's question.
+
+## Under the WebAssembly targets
+
+Every probed member the native build has is checked again under each
+target, with the same probe: `tsllvm check --target <triple>`, which reads
+off the module what the target's runtime leaves out and refuses it by the
+surface's name. The `tsllvm:` realm is the table's word and is not on this
+axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
+`tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
+
+### `wasm32-wasip1`: 1516 of 1654 built members compile, 138 refused by name
+
+- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
+- `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:http`, 9: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
+- `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `node:https`, 2: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
+- `node:net`, 15: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:tls`, 3: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
+- `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `Headers`, 10: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
+- `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `Request`, 11: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
+- `Response`, 18: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
+- `WebAssembly`, 2: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `globals`, 6: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
+
+### `wasm32-wasip2`: 1622 of 1654 built members compile, 32 refused by name
+
+- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
+- `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `WebAssembly`, 2: a WebAssembly module inside a WebAssembly build: not built yet
+- `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+
+### `wasm32-wasip3`: 1622 of 1654 built members compile, 32 refused by name
+
+- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
+- `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `WebAssembly`, 2: a WebAssembly module inside a WebAssembly build: not built yet
+- `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+
+### `wasm32-wasip1-threads`: 1536 of 1654 built members compile, 118 refused by name
+
+- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
+- `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:http`, 9: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
+- `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `node:https`, 2: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
+- `node:net`, 15: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:tls`, 3: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
+- `Headers`, 10: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
+- `Request`, 11: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
+- `Response`, 18: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
+- `WebAssembly`, 2: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `globals`, 4: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
 
 ## ECMAScript
 
@@ -798,7 +867,7 @@ which is the `conformance` group's question.
 - `URLSearchParams.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
 - `URLSearchParams.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `WebAssembly`: 0 of 48 built
+### `WebAssembly`: 2 of 48 built
 
 - `CompileError` no-type: unknown class `WebAssembly.CompileError`
 - `Exception` no-type: unknown class `WebAssembly.Exception`
@@ -831,11 +900,9 @@ which is the `conformance` group's question.
 - `WebAssembly.Instance.prototype.Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `WebAssembly.Instance.prototype.exports` unclear: no receiver could be written for this surface
 - `WebAssembly.LinkError.prototype.message` unclear: no receiver could be written for this surface
-- `WebAssembly.Memory.prototype.Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `WebAssembly.Memory.prototype.buffer` unclear: no receiver could be written for this surface
-- `WebAssembly.Memory.prototype.grow` unclear: no receiver could be written for this surface
-- `WebAssembly.Memory.prototype.toFixedLengthBuffer` unclear: no receiver could be written for this surface
-- `WebAssembly.Memory.prototype.toResizableBuffer` unclear: no receiver could be written for this surface
+- `WebAssembly.Memory.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `WebAssembly.Memory.prototype.toFixedLengthBuffer` undeclared: `WebAssembly.Memory` has no method `toFixedLengthBuffer`
+- `WebAssembly.Memory.prototype.toResizableBuffer` undeclared: `WebAssembly.Memory` has no method `toResizableBuffer`
 - `WebAssembly.Module.customSections` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `WebAssembly.Module.exports` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `WebAssembly.Module.imports` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
@@ -2881,12 +2948,10 @@ which is the `conformance` group's question.
 
 14 members, one reason: `node:vm` is not one of the node modules this compiler implements
 
-### `node:wasi`: 1 of 5 built
+### `node:wasi`: 3 of 5 built
 
 - `node:wasi.WASI.prototype.finalizeBindings` undeclared: `WASI` has no method `finalizeBindings`
 - `node:wasi.WASI.prototype.getImportObject` declared: `WASI.prototype.getImportObject` is declared and not built yet
-- `node:wasi.WASI.prototype.initialize` unclear: `initialize` takes a `.wasm` module imported as a namespace
-- `node:wasi.WASI.prototype.start` unclear: `start` takes a `.wasm` module imported as a namespace
 
 ### `node:worker_threads`: 14 of 37 built
 

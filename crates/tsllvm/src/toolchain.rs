@@ -107,12 +107,7 @@ impl Toolchain {
     /// Found through `WASI_SDK_PATH`, which is the variable wasi-sdk's own
     /// documentation names, then the two places it is usually unpacked.
     pub fn wasm(t: &str) -> Toolchain {
-        let Some(wasm) = Wasm::of(t) else {
-            fail(&format!(
-                "--target {t}: the WebAssembly targets this compiler builds are `wasm32-wasip1`, \
-                 `wasm32-wasip2`, `wasm32-wasip3` and `wasm32-wasip1-threads`"
-            ));
-        };
+        let wasm = wasm_of(t);
         let Some(sdk) = wasi_sdk() else {
             fail(&format!(
                 "--target {t} needs wasi-sdk, which carries clang, wasm-ld, a libc for WebAssembly and \
@@ -327,6 +322,20 @@ pub const WASM_OPT_FEATURES: &[&str] = &[
     "--enable-multivalue",
     "--enable-reference-types",
 ];
+
+/// The WebAssembly build a triple names, or a refusal by name.
+///
+/// What `tsllvm check` needs of a wasm triple, since a check compiles no C
+/// and so needs no wasi-sdk: which units the target leaves out is read off
+/// the module, and a machine without the SDK can still be told.
+pub fn wasm_of(t: &str) -> Wasm {
+    Wasm::of(t).unwrap_or_else(|| {
+        fail(&format!(
+            "--target {t}: the WebAssembly targets this compiler builds are `wasm32-wasip1`, \
+             `wasm32-wasip2`, `wasm32-wasip3` and `wasm32-wasip1-threads`"
+        ))
+    })
+}
 
 /// Where wasi-sdk is, if it is anywhere this compiler looks.
 pub fn wasi_sdk() -> Option<PathBuf> {

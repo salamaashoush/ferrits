@@ -35,6 +35,13 @@
 //! `HEAD` past the value just written, so the next run disagreed with the file
 //! it had itself produced. What identifies the answer is the compiler and the
 //! engines, both of which the documents still carry.
+//!
+//! A second axis is the WebAssembly targets. Every probed member the native
+//! compiler builds is checked again under each of `WASM_TARGETS`, which is
+//! the same `tsllvm check` with a `--target`: what the target refuses it
+//! refuses by the surface's name, which is read off the module rather than
+//! linked, so the axis needs no wasi-sdk and answers the same on every
+//! machine. The `tsllvm:` realm is the table's word and is not on it.
 
 mod editions;
 mod probes;
@@ -54,6 +61,20 @@ use crate::ctx::Ctx;
 use crate::proc::{Capture, Output, Stdin, command};
 use verdicts::Verdict;
 
+/// The triples every built member is checked under.
+pub const WASM_TARGETS: [&str; 4] = ["wasm32-wasip1", "wasm32-wasip2", "wasm32-wasip3", "wasm32-wasip1-threads"];
+
+/// What a target answered for a member the native build has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetVerdict {
+    Built,
+    /// Refused by name, with the reason after `--target <triple>:`.
+    Refused(String),
+    /// Anything else, which is a bug: a member the native build has and
+    /// the target neither builds nor refuses by name.
+    Failed(String),
+}
+
 /// One member of the surface and the compiler's answer for it.
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -72,6 +93,9 @@ pub struct Row {
     pub engines: Vec<String>,
     /// `probe`, `table` or `package`: how the verdict was reached.
     pub source: &'static str,
+    /// What each of `WASM_TARGETS` answered, for a probed member the native
+    /// build has; empty otherwise.
+    pub targets: BTreeMap<&'static str, TargetVerdict>,
 }
 
 /// A member as the enumerator reported it.
@@ -168,6 +192,12 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
     true
 }
 
+fn write_bytes(path: &Path, bytes: &[u8]) {
+    if let Err(e) = std::fs::write(path, bytes) {
+        eprintln!("ledger: writing {}: {e}", path.display());
+    }
+}
+
 fn write(path: &Path, text: &str) {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -185,6 +215,21 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// Built, refused and failed under a target, over the members on the
+    /// axis.
+    pub fn target_counts(&self, triple: &str) -> (usize, usize, usize) {
+        let mut c = (0, 0, 0);
+        for r in &self.rows {
+            match r.targets.get(triple) {
+                Some(TargetVerdict::Built) => c.0 += 1,
+                Some(TargetVerdict::Refused(_)) => c.1 += 1,
+                Some(TargetVerdict::Failed(_)) => c.2 += 1,
+                None => {}
+            }
+        }
+        c
+    }
+
     pub fn counts(&self, realm: Option<&str>) -> BTreeMap<Verdict, usize> {
         let mut c = BTreeMap::new();
         for r in &self.rows {
@@ -270,8 +315,8 @@ fn probe(ctx: &Ctx, surface: &str, source: &str, run: bool) -> (bool, String) {
     let dir = ctx.scratch.dir("ledger-probe");
     let path = dir.join("probe.ts");
     write(&path, source);
-    for (name, text) in probes::files(surface) {
-        write(&dir.join(name), text);
+    for (name, bytes) in probes::files(surface) {
+        write_bytes(&dir.join(name), bytes);
     }
     let mut cmd = ctx.tsllvm_bare();
     cmd.current_dir(&dir).arg("check").arg(&path);
@@ -291,6 +336,44 @@ fn probe(ctx: &Ctx, surface: &str, source: &str, run: bool) -> (bool, String) {
     let stored = Output { status: Some(i32::from(!ok)), stdout: out.stdout.clone(), ..Output::default() };
     ctx.cache.put("ledger", key, &encode_output(&stored));
     (ok, out.stdout_str())
+}
+
+/// The same probe under a WebAssembly target, cached the same way. A
+/// refusal is read off the compiler's own sentence, which names the triple.
+fn probe_target(ctx: &Ctx, surface: &str, source: &str, triple: &'static str) -> TargetVerdict {
+    let key = Key::of(&(ctx.compiler_id, source, triple, 2u8));
+    let text = if ctx.use_cache
+        && let Some(bytes) = ctx.cache.get("ledger", key)
+        && let Some(out) = decode_output(&bytes)
+    {
+        if out.ok() {
+            return TargetVerdict::Built;
+        }
+        out.stdout_str()
+    } else {
+        let dir = ctx.scratch.dir("ledger-target");
+        let path = dir.join("probe.ts");
+        write(&path, source);
+        for (name, bytes) in probes::files(surface) {
+            write_bytes(&dir.join(name), bytes);
+        }
+        let mut cmd = ctx.tsllvm_bare();
+        cmd.current_dir(&dir).arg("check").arg("--target").arg(triple).arg(&path);
+        let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(120));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ok = out.ok() && !out.stdout_str().contains("error:");
+        let stored = Output { status: Some(i32::from(!ok)), stdout: out.stdout.clone(), ..Output::default() };
+        ctx.cache.put("ledger", key, &encode_output(&stored));
+        if ok {
+            return TargetVerdict::Built;
+        }
+        out.stdout_str()
+    };
+    let prefix = format!("--target {triple}: ");
+    match text.lines().find_map(|l| l.split_once(&prefix).map(|(_, why)| why.trim().to_string())) {
+        Some(why) => TargetVerdict::Refused(why),
+        None => TargetVerdict::Failed(verdicts::first_error(&text)),
+    }
 }
 
 /// Why a whole surface is out of reach, where it is: the module is not
@@ -360,7 +443,11 @@ fn check_surfaces(ctx: &Ctx, members: &[Member], receivers: &BTreeMap<&str, &str
     out
 }
 
-fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> (Verdict, String) {
+/// The verdict, its reason, and for a member that is built the probe that
+/// built it, which the WebAssembly axis checks again.
+type Answer = (Verdict, String, Option<String>);
+
+fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> Answer {
     let surface = m.surface.as_str();
     let run = probes::module_of(surface).is_some_and(|mo| LIB_MODULES.contains(&mo));
 
@@ -370,12 +457,16 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> (Ver
             format!("const v = {inner};\nconsole.log(typeof v);\n")
         } else {
             let Some(recv) = receivers.get(surface) else {
-                return (Verdict::Unclear, "no receiver could be written for this surface".to_string());
+                return (Verdict::Unclear, "no receiver could be written for this surface".to_string(), None);
             };
             probes::program(surface, &format!("const v = ({recv})[{inner}];"))
         };
         let (ok, text) = probe(ctx, surface, &src, false);
-        return if ok { (Verdict::Built, String::new()) } else { (verdicts::classify(&text), verdicts::first_error(&text)) };
+        return if ok {
+            (Verdict::Built, String::new(), Some(src))
+        } else {
+            (verdicts::classify(&text), verdicts::first_error(&text), None)
+        };
     }
 
     if m.callable_module {
@@ -391,7 +482,7 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> (Ver
             );
             let (ok, text) = probe(ctx, surface, &src, run);
             if ok {
-                return (Verdict::Built, String::new());
+                return (Verdict::Built, String::new(), Some(src));
             }
             let v = verdicts::classify(&text);
             if Verdict::better(best, v) != best.unwrap_or(v) || best.is_none() {
@@ -399,7 +490,7 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> (Ver
                 why = verdicts::first_error(&text);
             }
         }
-        return (best.unwrap_or(Verdict::Unclear), why);
+        return (best.unwrap_or(Verdict::Unclear), why, None);
     }
 
     let Some(target) = probes::target_of(surface, &m.name, receivers) else {
@@ -408,7 +499,7 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> (Ver
         } else {
             "no probe could be written for this name"
         };
-        return (Verdict::Unclear, why.to_string());
+        return (Verdict::Unclear, why.to_string(), None);
     };
 
     let looks_like_class = surface == "globals" && receivers.contains_key(format!("{}.prototype", m.name).as_str());
@@ -427,9 +518,10 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> (Ver
         let mut best: Option<Verdict> = None;
         let mut why = String::new();
         for stmt in candidates {
-            let (ok, text) = probe(ctx, surface, &probes::program(surface, &stmt), false);
+            let src = probes::program(surface, &stmt);
+            let (ok, text) = probe(ctx, surface, &src, false);
             if ok {
-                return (Verdict::Built, String::new());
+                return (Verdict::Built, String::new(), Some(src));
             }
             let v = verdicts::classify(&text);
             let b = Verdict::better(best, v);
@@ -441,20 +533,21 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> (Ver
                 break;
             }
         }
-        return (best.unwrap_or(Verdict::Unclear), why);
+        return (best.unwrap_or(Verdict::Unclear), why, None);
     }
 
     let mut best: Option<Verdict> = None;
     let mut why = String::new();
     if m.kind == "value" || m.kind == "accessor" {
-        let (ok, text) = probe(ctx, surface, &probes::program(surface, &format!("const v = {target};")), false);
+        let src = probes::program(surface, &format!("const v = {target};"));
+        let (ok, text) = probe(ctx, surface, &src, false);
         if ok {
-            return (Verdict::Built, String::new());
+            return (Verdict::Built, String::new(), Some(src));
         }
         best = Some(verdicts::classify(&text));
         why = verdicts::first_error(&text);
         if best == Some(Verdict::Declared) || m.kind == "value" {
-            return (best.unwrap_or(Verdict::Unclear), why);
+            return (best.unwrap_or(Verdict::Unclear), why, None);
         }
     }
 
@@ -467,9 +560,10 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> (Ver
         let mut last_error = String::new();
         for args in std::mem::take(&mut pending) {
             let stmt = format!("{target}({});", args.join(", "));
-            let (ok, text) = probe(ctx, surface, &probes::program(surface, &stmt), run);
+            let src = probes::program(surface, &stmt);
+            let (ok, text) = probe(ctx, surface, &src, run);
             if ok {
-                return (Verdict::Built, String::new());
+                return (Verdict::Built, String::new(), Some(src));
             }
             tried.push(args);
             let v = verdicts::classify(&text);
@@ -482,7 +576,7 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> (Ver
             }
             best = Some(b);
             if v == Verdict::Declared {
-                return (Verdict::Declared, why);
+                return (Verdict::Declared, why, None);
             }
             if v == Verdict::Unclear {
                 last_error = text;
@@ -492,7 +586,7 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> (Ver
             pending = probes::next_round(surface, &last_error, &tried);
         }
     }
-    (best.unwrap_or(Verdict::Unclear), why)
+    (best.unwrap_or(Verdict::Unclear), why, None)
 }
 
 fn realm_of(m: &Member) -> &'static str {
@@ -526,7 +620,7 @@ pub fn measure(ctx: &Ctx) -> Ledger {
     let (engines, members) = enumerate(ctx);
     let absent = check_surfaces(ctx, &members, &receivers);
 
-    let results: Mutex<Vec<Option<(Verdict, String)>>> = Mutex::new(vec![None; members.len()]);
+    let results: Mutex<Vec<Option<Answer>>> = Mutex::new(vec![None; members.len()]);
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..ctx.jobs.max(1) {
@@ -535,8 +629,8 @@ pub fn measure(ctx: &Ctx) -> Ledger {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(m) = members.get(i) else { break };
                     let answer = match absent.get(&m.surface) {
-                        Some(Absent::Module(why)) => (Verdict::NoModule, why.clone()),
-                        Some(Absent::Type(why)) => (Verdict::NoType, why.clone()),
+                        Some(Absent::Module(why)) => (Verdict::NoModule, why.clone(), None),
+                        Some(Absent::Type(why)) => (Verdict::NoType, why.clone(), None),
                         None => check_member(ctx, m, &receivers),
                     };
                     if let Ok(mut r) = results.lock() {
@@ -548,9 +642,38 @@ pub fn measure(ctx: &Ctx) -> Ledger {
     });
     let results = results.into_inner().unwrap_or_default();
 
+    // The WebAssembly axis: every probe that built, once more under each
+    // target. The same probe text, so a member's answer is about the target
+    // and nothing else.
+    let built: Vec<(usize, &str, String)> = members
+        .iter()
+        .zip(&results)
+        .enumerate()
+        .filter_map(|(i, (m, a))| a.as_ref().and_then(|(_, _, src)| src.as_ref().map(|s| (i, m.surface.as_str(), s.clone()))))
+        .collect();
+    let work: Vec<(usize, &str, &str, &'static str)> =
+        built.iter().flat_map(|(i, surface, src)| WASM_TARGETS.iter().map(move |t| (*i, *surface, src.as_str(), *t))).collect();
+    let targets: Mutex<Vec<BTreeMap<&'static str, TargetVerdict>>> = Mutex::new(vec![BTreeMap::new(); members.len()]);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..ctx.jobs.max(1) {
+            s.spawn(|| {
+                loop {
+                    let j = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((i, surface, src, triple)) = work.get(j) else { break };
+                    let v = probe_target(ctx, surface, src, triple);
+                    if let Ok(mut t) = targets.lock() {
+                        t[*i].insert(triple, v);
+                    }
+                }
+            });
+        }
+    });
+    let targets = targets.into_inner().unwrap_or_default();
+
     let mut rows: Vec<Row> = Vec::new();
-    for (m, answer) in members.iter().zip(results) {
-        let (verdict, reason) = answer.unwrap_or((Verdict::Unclear, "the probe was never run".to_string()));
+    for ((m, answer), targets) in members.iter().zip(results).zip(targets) {
+        let (verdict, reason, _) = answer.unwrap_or((Verdict::Unclear, "the probe was never run".to_string(), None));
         let (edition, proposal) = match editions::edition_of(&qualified(m)) {
             Some((y, p)) => (Some(y), Some(p)),
             None => (None, None),
@@ -567,6 +690,7 @@ pub fn measure(ctx: &Ctx) -> Ledger {
             proposal: if m.realm == "ecmascript" { proposal } else { None },
             engines: m.engines.clone(),
             source: "probe",
+            targets,
         });
     }
 
@@ -589,6 +713,7 @@ pub fn measure(ctx: &Ctx) -> Ledger {
             proposal: Some(feature),
             engines: Vec::new(),
             source: "probe",
+            targets: BTreeMap::new(),
         });
     }
 

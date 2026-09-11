@@ -12,7 +12,7 @@ use std::path::Path;
 
 use super::report::{edition_totals, group_totals};
 use super::verdicts::Verdict;
-use super::Ledger;
+use super::{Ledger, WASM_TARGETS};
 
 /// The line the document puts immediately before the block to rewrite.
 pub const ANCHOR: &str = "<!-- ledger:counts -->";
@@ -55,6 +55,11 @@ pub fn block(l: &Ledger) -> String {
             n(Verdict::Unclear),
             total
         );
+    }
+    s.push('\n');
+    for triple in WASM_TARGETS {
+        let (built, refused, failed) = l.target_counts(triple);
+        let _ = writeln!(s, "{triple:<26} {built:>5} of {} built members compile, {refused} refused by name, {failed} failed", built + refused + failed);
     }
     s.push('\n');
     for (label, (built, total)) in edition_totals(l) {

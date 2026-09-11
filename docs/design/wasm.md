@@ -566,6 +566,16 @@ wide. The group skips with a sentence where wasmtime or wasi-sdk is
 missing, the preview 3 checks where wasmtime is older than 48, and the
 threaded checks where no wasmtime between 37 and 44 can be found.
 
+The ledger holds the other half of the question, which is how much of the
+surface each target carries. Every probed member the native build has is
+checked again under each of the four triples with the same probe.
+`tsllvm check --target` answers the refusal without a wasi-sdk, since what
+a target leaves out is read off the module rather than linked. The counts
+are in `docs/ledger.md` under *Under the WebAssembly targets* and in the
+block `just ledger` writes into `docs/roadmap.md`. A member the native
+build has that a target neither builds nor refuses by name is listed there
+as a failure, and there are none.
+
 Running the compiler's output through its own reader found three faults
 in the reader that its own fixtures had not. A body reaching its `throw`
 through a `return_call` kept `nounwind`, and LLVM deleted the `try_table`
