@@ -709,7 +709,7 @@ await frame(() => {
 });
 ```
 
-**843 entry points, 780 of them generated.** raylib passes structs by value and
+**843 entry points, 779 of them generated.** raylib passes structs by value and
 more than half its surface takes or returns one, over 35 struct types, while
 the runtime table's whole vocabulary is `ptr`, `double`, `i64` and `void`. So
 `runtime/vendor/raylib/genshim.py` reads the three headers once and writes the

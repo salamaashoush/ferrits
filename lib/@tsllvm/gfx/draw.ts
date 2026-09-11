@@ -195,7 +195,7 @@ class Draw {
     // layout holding none of them: size 20 and its tenth for spacing, which is
     // what the general path below computes.
     if (opts === undefined) {
-      textmod.drawTextEx(textmod.getFontDefault(), text, at, 20, 2, BLACK);
+      textmod.drawTextDefault(text, at, 20, 2, BLACK);
       return;
     }
     const size = opts.size ?? 20;
@@ -222,7 +222,7 @@ class Draw {
   /// with what appears.
   measure(text: string, opts?: TextOptions): Vector2 {
     if (opts === undefined) {
-      return textmod.measureTextEx(textmod.getFontDefault(), text, 20, 2);
+      return textmod.measureTextDefault(text, 20, 2);
     }
     const size = opts.size ?? 20;
     return textmod.measureTextEx(

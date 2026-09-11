@@ -48,7 +48,7 @@ BIN=./target/release/tsllvm
 # what is compared is what the loop added. Counting them raw once read as a
 # regression that was not there.
 allocs() {
-  "$BIN" emit --release "$1" 2>/dev/null \
+  "$BIN" build --release --emit llvm-ir "$1" 2>/dev/null \
     | awk '/^define.*@main/,/^}/' | grep -c "ts_alloc" || true
 }
 chain=$(allocs benchmarks/gfx/alloc_chain.ts)
@@ -58,6 +58,27 @@ if [ "$chain" != "$base" ]; then
   exit 1
 fi
 echo "ok    chaining Vector2 and Color allocates nothing ($base at module load, 0 in the loop)"
+
+# And the shaped layer held to the table, which needs no screen either.
+# `overhead_shaped.ts` draws a frame through `tsllvm:gfx` and `overhead_raw.ts`
+# the same frame through raylib's own names; `docs/design/gfx.md` has the
+# instruction counts, which are the bar and need a quiet machine. What can be
+# held here is what the counts came down to: the frame body allocates nothing
+# on the heap for a vector or a rectangle it hands to a draw call, and asks
+# the runtime for no object at all. A `new` left on the heap there is the
+# escape analysis no longer seeing through the method, which is the first
+# thing that went wrong.
+frame_body() { # <file> -> the MIR of the frame callback, the lambda that clears
+  "$BIN" build --release --emit mir "$1" 2>/dev/null \
+    | awk '/^fn lambda/{on=1; body=""} on{body=body"\n"$0} /^}/{ if (on && body ~ /Draw\.clear/) print body; on=0 }'
+}
+heap=$(frame_body benchmarks/gfx/overhead_shaped.ts | grep -c " = new " || true)
+stack=$(frame_body benchmarks/gfx/overhead_shaped.ts | grep -c " = stack new " || true)
+if [ "$heap" != 0 ] || [ "$stack" = 0 ]; then
+  echo "FAIL  the shaped frame keeps $heap values on the heap and $stack in the frame"
+  exit 1
+fi
+echo "ok    the shaped frame keeps every vector and rectangle in the frame ($stack of them)"
 
 # And the maths, which needs no screen either. `lib/@tsllvm/gfx/math.ts` is a port of
 # raymath rather than a binding to it -- raymath is `static inline` in C, so

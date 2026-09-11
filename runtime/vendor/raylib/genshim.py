@@ -262,6 +262,12 @@ HAND = {
     "CloseWindow": Hand(
         "core", "closeWindow", [], "Void", "void", [],
         "export function closeWindow(): void { raw.closeWindow(); }"),
+    # The default font, boxed once. `GetFontDefault` answers the same struct
+    # on every call, and a box per call was a malloc, a registry insert and a
+    # leak on every label drawn without a font.
+    "GetFontDefault": Hand(
+        "text", "getFontDefault", [], "Num", "i64", [],
+        "export function getFontDefault(): Font { return Font.of(raw.getFontDefault()); }"),
     "InitAudioDevice": Hand(
         "audio", "initAudioDevice", [], "Void", "void", [],
         "export function initAudioDevice(): void { raw.initAudioDevice(); }"),
@@ -499,6 +505,27 @@ EXTRA = [
           "something a C API can be called for. It takes the glyph and "
           "rectangle arrays over: `unloadFont` frees them and "
           "`unloadFontData` must not also be called."),
+    # The default font without the handle: what `draw.text` and
+    # `draw.measure` with no font are, in the one call the raw layer makes.
+    # raylib's own `DrawText` is this with the position and the spacing
+    # rounded to whole pixels.
+    Extra("text", "drawTextDefault", ["Str", "Num", "Num", "Num", "Num", "Num"],
+          "Void", "void", ["ptr", "double", "double", "double", "double", "i64"],
+          "ts_gfx_draw_text_default",
+          "`drawTextEx` with the default font, in one call and with no font "
+          "handle fetched first.",
+          ts="export function drawTextDefault(text: string, position: Vector2, "
+             "fontSize: number, spacing: number, tint: Color): void "
+             "{ raw.drawTextDefault(text, position.x, position.y, fontSize, "
+             "spacing, tint.rgba); }"),
+    Extra("text", "measureTextDefault", ["Str", "Num", "Num", "(Prim<F64>)"],
+          "Void", "void", ["ptr", "double", "double", "ptr"],
+          "ts_gfx_measure_text_default",
+          "`measureTextEx` with the default font, in one call.",
+          ts="export function measureTextDefault(text: string, fontSize: number, "
+             "spacing: number): Vector2 "
+             "{ raw.measureTextDefault(text, fontSize, spacing, RW); "
+             "return T.readVector2(RW); }"),
     Extra("core", "isWindowOpen", [], "Bool", "i32", [], "ts_gfx_is_window_open",
           "Whether a window is open, which `windowShouldClose` cannot answer "
           "before one is: raylib returns true there and a frame loop written "

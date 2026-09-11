@@ -27,6 +27,11 @@ members! {
         fn makeFont(Num, Num, Num, Num, Num, Num, Num, Num, Num, Num) -> Num =
             Lower::Rt("ts_gfx_make_font", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
 
+        // `drawTextEx` with the default font, in one call and with no font
+        // handle fetched first.
+        fn drawTextDefault(Str, Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_gfx_draw_text_default", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+
         // `loadCodepoints` answers an `Int32Array` this runtime owns
         fn unloadCodepoints() -> Void = Lower::Todo;
 
@@ -35,6 +40,10 @@ members! {
 
         // `loadUTF8` answers a string this runtime owns
         fn unloadUTF8() -> Void = Lower::Todo;
+
+        // `measureTextEx` with the default font, in one call.
+        fn measureTextDefault(Str, Num, Num, ((Prim<F64>))) -> Void =
+            Lower::Rt("ts_gfx_measure_text_default", &[At(0), At(1), At(2), At(3)]);
 
         // variadic; a template literal is what TypeScript formats with
         fn textFormat() -> Void = Lower::Todo;
