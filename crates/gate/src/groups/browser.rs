@@ -110,10 +110,12 @@ fn run_in_page(ctx: &Ctx, p: &Program, args: &[String]) -> Result<crate::proc::O
     // Merged, in write order, which is what the other groups compare and
     // what a page's posts keep: the two streams share one queue.
     let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, timeout);
-    if out.timed_out {
-        return Err(Outcome::Fail(format!("timed out after {}s", timeout.as_secs())));
-    }
     let text = String::from_utf8_lossy(&out.stdout);
+    if out.timed_out {
+        let said: Vec<&str> = text.lines().filter(|l| !l.starts_with("INFO:") && !l.trim().is_empty()).collect();
+        let tail = said.iter().rev().take(4).rev().copied().collect::<Vec<_>>().join("\n");
+        return Err(Outcome::Fail(format!("timed out after {}s\n{tail}", timeout.as_secs())));
+    }
     let refused = "--target wasm32-browser:";
     if out.status != Some(0)
         && let Some(line) = text.lines().find(|l| l.contains(refused))

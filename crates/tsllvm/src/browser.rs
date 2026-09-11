@@ -19,7 +19,13 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
+
+/// How many output posts the page has made, for the message a page that
+/// never exits gets: one that posted nothing never loaded, one that posted
+/// and stopped is the program's own wait.
+static POSTS: AtomicUsize = AtomicUsize::new(0);
 
 use crate::fail;
 
@@ -94,6 +100,8 @@ pub fn run(module: &Path, args: &[String]) -> ! {
             .arg(&url);
     }
     let mut child: Child = cmd.spawn().unwrap_or_else(|e| fail(&format!("could not run {}: {e}", chrome.display())));
+    let started = std::time::Instant::now();
+    let mut said = false;
     let code = loop {
         match rx.recv_timeout(std::time::Duration::from_millis(200)) {
             Ok(code) => break code,
@@ -101,6 +109,13 @@ pub fn run(module: &Path, args: &[String]) -> ! {
                 if let Ok(Some(status)) = child.try_wait() {
                     eprintln!("the browser exited before the program did ({status})");
                     break 1;
+                }
+                if !said && started.elapsed() > std::time::Duration::from_secs(30) {
+                    said = true;
+                    eprintln!(
+                        "tsllvm: the page has not exited after 30 s; {} output posts received",
+                        POSTS.load(Ordering::Relaxed)
+                    );
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break 1,
@@ -177,6 +192,7 @@ fn answer(stream: &mut TcpStream, dir: &Path) -> Option<i32> {
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if method == "POST" && path == "/tsllvm/out" {
+        POSTS.fetch_add(1, Ordering::Relaxed);
         let fd: u32 = query.strip_prefix("fd=").and_then(|v| v.parse().ok()).unwrap_or(1);
         if fd == 2 {
             let _ = std::io::stderr().write_all(&body);
