@@ -5652,13 +5652,27 @@ impl<'a> Infer<'a> {
             if let Some(t) = self.tc_generic_method_call(c, &cname, &prop, hint) {
                 return t;
             }
-            self.check_overload_set(c, &prop, &format!("{cname}.{prop}"));
             let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
             else {
+                self.check_overload_set(c, &prop, &format!("{cname}.{prop}"));
                 self.err(m.span, format!("`{cname}` has no method `{prop}`"));
                 return Ty::Error;
             };
             let what = format!("`{cname}.{prop}`");
+            // The overload the call matched answers, as a function's does:
+            // `createElement("button")` is an `HTMLButtonElement` by its own
+            // declaration and an `HTMLElement` by the implementation's, and
+            // the implementation's is the one with a body to call.
+            if let Some(picked) = self.matching_overload_set(c, &prop, &format!("{cname}.{prop}")) {
+                self.tc_arguments_with_abi(&c.arguments, c.span,
+                    ArgumentTypes { params: &picked.params, min_args: picked.min_args, rest: picked.rest },
+                    Some(ArgumentTypes { params: &sig.params, min_args: sig.min_args, rest: sig.rest }), &what);
+                let ret = self.inferred_call_result(&sig);
+                if picked.ret != ret {
+                    self.record_narrow_result(c.node_id(), c.span, &ret, &picked.ret);
+                }
+                return if make_opt { picked.ret.opt() } else { picked.ret };
+            }
             return self.tc_sig_call(c, &sig, &what);
         }
 
