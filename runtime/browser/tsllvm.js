@@ -53,6 +53,7 @@ class Host {
     this.transport = Promise.resolve();
     this.timer = null;
     this.pending = 0;
+    this.depth = 0;
     this.finished = false;
     this.exitCode = null;
     this.gl = null;
@@ -63,6 +64,9 @@ class Host {
     this.frameRequested = false;
     this.audio = null;
     this.fetches = new Map();
+    this.values = [null];
+    this.spare = [];
+    this.listeners = new Map();
     this.trace = null;
     this.nextIno = 1;
     this.root = this.mkdir();
@@ -73,7 +77,20 @@ class Host {
 
   // ----------------------------------------------------------------- start
 
+  // A failure before the program has run has nowhere of its own to report:
+  // the module is what posts to the terminal and there is no module yet. So
+  // the page reports it the same way, which is what turns "the page has not
+  // exited" into the line that says why.
   async start() {
+    try {
+      await this.load();
+    } catch (e) {
+      this.write(2, new TextEncoder().encode(`tsllvm: the page could not start the module: ${e}\n`));
+      this.finish(1);
+    }
+  }
+
+  async load() {
     // `?trace=wasi` on the page's URL writes every WASI call and its errno
     // to the program's standard error, which is what a file that will not
     // open is diagnosed from; `?trace=audio` writes the audio device's depth
@@ -98,8 +115,14 @@ class Host {
       tsllvm: this.tsllvm(),
       gl: this.glImports(),
     };
-    const response = await fetch(this.url);
-    const { instance } = await WebAssembly.instantiateStreaming(response, imports);
+    // Compiled first and instantiated after, so that the page can see what
+    // the module asks for: the DOM's imports are a generated file of their
+    // own and a program that reaches no `tsllvm:dom` never fetches it.
+    const module = await WebAssembly.compileStreaming(fetch(this.url));
+    if (WebAssembly.Module.imports(module).some((i) => i.module === "dom")) {
+      imports.dom = (await import("./tsllvm-dom.js")).imports(this);
+    }
+    const instance = await WebAssembly.instantiate(module, imports);
     this.exports = instance.exports;
     this.memory = instance.exports.memory;
     this.guard(() => {
@@ -115,6 +138,7 @@ class Host {
   // way node reports it.
   guard(f) {
     if (this.finished) return;
+    this.depth++;
     try {
       f();
     } catch (e) {
@@ -125,6 +149,8 @@ class Host {
         this.write(2, new TextEncoder().encode(String(e && e.stack ? e.stack : e) + "\n"));
         this.finish(1);
       }
+    } finally {
+      this.depth--;
     }
   }
 
@@ -1000,6 +1026,72 @@ class Host {
     });
     if (samples === null) samples = new Float32Array(a.chunk * a.channels);
     a.node.port.postMessage(samples, [samples.buffer]);
+  }
+
+  // ------------------------------------------------------------------ dom
+
+  // The page's values, held by number for a module that cannot hold one.
+  //
+  // `runtime/dom.c` is the other half: a handle there is a counted object
+  // with an index in it, and its drop is `release` here, so an element a
+  // program stops holding is one this table stops holding. Index 0 is the
+  // `null` a nullable member answers and is never taken.
+  hold(value) {
+    if (value === null || value === undefined) return 0;
+    const idx = this.spare.pop() ?? this.values.length;
+    this.values[idx] = value;
+    return idx;
+  }
+
+  value(idx) { return idx === 0 ? null : this.values[idx] ?? null; }
+
+  release(idx) {
+    if (idx === 0) return;
+    this.values[idx] = null;
+    this.spare.push(idx);
+  }
+
+  // A string answered, which goes through the room the module hands out:
+  // this is the one place a page writes into the module's memory, and it is
+  // the module it asks for the room, so nothing here decides where.
+  give(text) {
+    if (text === null || text === undefined) return -1;
+    const bytes = new TextEncoder().encode(String(text));
+    const ptr = this.exports.tsllvm_dom_room(bytes.length);
+    if (ptr === 0) throw new Error("tsllvm: no room for a string that size");
+    new Uint8Array(this.memory.buffer, ptr, bytes.length).set(bytes);
+    return bytes.length;
+  }
+
+  // A listener, by the number the module gave it. The event is held for the
+  // call and released after it unless the program kept it, and a turn runs
+  // after every one, exactly as it does after an input event.
+  listen(target, type, id, once) {
+    const node = this.value(target);
+    if (!node) return;
+    const f = (event) => {
+      // Dispatched by the program itself, `button.click()` inside one of
+      // its own calls: the module is running, so the listener runs inside
+      // that call and no turn is due until it returns. Scheduling one here
+      // ran the loop empty and ended the program mid-call.
+      if (this.depth > 0) {
+        this.exports.tsllvm_dom_fire(id, this.hold(event));
+        return;
+      }
+      this.guard(() => {
+        this.exports.tsllvm_dom_fire(id, this.hold(event));
+        this.schedule(this.exports.tsllvm_turn());
+      });
+    };
+    this.listeners.set(id, { node, type, f });
+    node.addEventListener(type, f, { once: once !== 0 });
+  }
+
+  unlisten(target, type, id) {
+    const had = this.listeners.get(id);
+    if (!had) return;
+    this.listeners.delete(id);
+    had.node.removeEventListener(had.type, had.f);
   }
 
   // ------------------------------------------------------------------- gl

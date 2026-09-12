@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2849** built
-- **237** declared and refused by name
+- **3350** built
+- **982** declared and refused by name
 - **1446** refused, and not in the API table at all
 - **420** on a type that does not exist here
 - **164** on a module this compiler does not implement
 - **705** known to the checker, no probe could call them
-- 5821 members in all
+- 7067 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1516 of 1655 built members compile, 139 refused by name
+### `wasm32-wasip1`: 1558 of 1655 built members compile, 97 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -44,13 +44,10 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `node:tls`, 3: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `Headers`, 10: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `Request`, 11: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
-- `Response`, 18: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
-- `globals`, 6: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
+- `globals`, 3: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
 ### `wasm32-wasip2`: 1622 of 1655 built members compile, 33 refused by name
 
@@ -72,7 +69,7 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1536 of 1655 built members compile, 119 refused by name
+### `wasm32-wasip1-threads`: 1578 of 1655 built members compile, 77 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -84,12 +81,9 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `node:net`, 15: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:tls`, 3: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `Headers`, 10: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
-- `Request`, 11: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
-- `Response`, 18: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
-- `globals`, 4: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it
+- `globals`, 1: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 
 ## ECMAScript
 
@@ -3313,6 +3307,757 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 
 ## tsllvm:
 
+### `tsllvm:dom`: 25 of 25 built
+
+
+### `tsllvm:dom/raw`: 471 of 1216 built
+
+- `cSSStyleDeclarationItem` declared: `dom/raw.cSSStyleDeclarationItem` is declared and not built yet
+- `cSSStyleDeclarationParentRuleGet` declared: `dom/raw.cSSStyleDeclarationParentRuleGet` is declared and not built yet
+- `dOMRectReadOnlyToJSON` declared: `dom/raw.dOMRectReadOnlyToJSON` is declared and not built yet
+- `dOMTokenListAdd` declared: `dom/raw.dOMTokenListAdd` is declared and not built yet
+- `dOMTokenListItem` declared: `dom/raw.dOMTokenListItem` is declared and not built yet
+- `dOMTokenListRemove` declared: `dom/raw.dOMTokenListRemove` is declared and not built yet
+- `documentAppend` declared: `dom/raw.documentAppend` is declared and not built yet
+- `documentCaretPositionFromPoint` declared: `dom/raw.documentCaretPositionFromPoint` is declared and not built yet
+- `documentConvertPointFromNode` declared: `dom/raw.documentConvertPointFromNode` is declared and not built yet
+- `documentConvertQuadFromNode` declared: `dom/raw.documentConvertQuadFromNode` is declared and not built yet
+- `documentConvertRectFromNode` declared: `dom/raw.documentConvertRectFromNode` is declared and not built yet
+- `documentCreateAttribute` declared: `dom/raw.documentCreateAttribute` is declared and not built yet
+- `documentCreateAttributeNS` declared: `dom/raw.documentCreateAttributeNS` is declared and not built yet
+- `documentCreateCDATASection` declared: `dom/raw.documentCreateCDATASection` is declared and not built yet
+- `documentCreateComment` declared: `dom/raw.documentCreateComment` is declared and not built yet
+- `documentCreateDocumentFragment` declared: `dom/raw.documentCreateDocumentFragment` is declared and not built yet
+- `documentCreateNodeIterator` declared: `dom/raw.documentCreateNodeIterator` is declared and not built yet
+- `documentCreateProcessingInstruction` declared: `dom/raw.documentCreateProcessingInstruction` is declared and not built yet
+- `documentCreateRange` declared: `dom/raw.documentCreateRange` is declared and not built yet
+- `documentCreateTextNode` declared: `dom/raw.documentCreateTextNode` is declared and not built yet
+- `documentCreateTreeWalker` declared: `dom/raw.documentCreateTreeWalker` is declared and not built yet
+- `documentDefaultViewGet` declared: `dom/raw.documentDefaultViewGet` is declared and not built yet
+- `documentDoctypeGet` declared: `dom/raw.documentDoctypeGet` is declared and not built yet
+- `documentDocumentURIObjectGet` declared: `dom/raw.documentDocumentURIObjectGet` is declared and not built yet
+- `documentGetSelection` declared: `dom/raw.documentGetSelection` is declared and not built yet
+- `documentHeadGet` declared: `dom/raw.documentHeadGet` is declared and not built yet
+- `documentImplementationGet` declared: `dom/raw.documentImplementationGet` is declared and not built yet
+- `documentInsertAnonymousContent` declared: `dom/raw.documentInsertAnonymousContent` is declared and not built yet
+- `documentOnabortGet` declared: `dom/raw.documentOnabortGet` is declared and not built yet
+- `documentOnabortSet` declared: `dom/raw.documentOnabortSet` is declared and not built yet
+- `documentOnafterscriptexecuteGet` declared: `dom/raw.documentOnafterscriptexecuteGet` is declared and not built yet
+- `documentOnafterscriptexecuteSet` declared: `dom/raw.documentOnafterscriptexecuteSet` is declared and not built yet
+- `documentOnanimationcancelGet` declared: `dom/raw.documentOnanimationcancelGet` is declared and not built yet
+- `documentOnanimationcancelSet` declared: `dom/raw.documentOnanimationcancelSet` is declared and not built yet
+- `documentOnanimationendGet` declared: `dom/raw.documentOnanimationendGet` is declared and not built yet
+- `documentOnanimationendSet` declared: `dom/raw.documentOnanimationendSet` is declared and not built yet
+- `documentOnanimationiterationGet` declared: `dom/raw.documentOnanimationiterationGet` is declared and not built yet
+- `documentOnanimationiterationSet` declared: `dom/raw.documentOnanimationiterationSet` is declared and not built yet
+- `documentOnanimationstartGet` declared: `dom/raw.documentOnanimationstartGet` is declared and not built yet
+- `documentOnanimationstartSet` declared: `dom/raw.documentOnanimationstartSet` is declared and not built yet
+- `documentOnauxclickGet` declared: `dom/raw.documentOnauxclickGet` is declared and not built yet
+- `documentOnauxclickSet` declared: `dom/raw.documentOnauxclickSet` is declared and not built yet
+- `documentOnbeforeinputGet` declared: `dom/raw.documentOnbeforeinputGet` is declared and not built yet
+- `documentOnbeforeinputSet` declared: `dom/raw.documentOnbeforeinputSet` is declared and not built yet
+- `documentOnbeforescriptexecuteGet` declared: `dom/raw.documentOnbeforescriptexecuteGet` is declared and not built yet
+- `documentOnbeforescriptexecuteSet` declared: `dom/raw.documentOnbeforescriptexecuteSet` is declared and not built yet
+- `documentOnbeforetoggleGet` declared: `dom/raw.documentOnbeforetoggleGet` is declared and not built yet
+- `documentOnbeforetoggleSet` declared: `dom/raw.documentOnbeforetoggleSet` is declared and not built yet
+- `documentOnblurGet` declared: `dom/raw.documentOnblurGet` is declared and not built yet
+- `documentOnblurSet` declared: `dom/raw.documentOnblurSet` is declared and not built yet
+- `documentOncancelGet` declared: `dom/raw.documentOncancelGet` is declared and not built yet
+- `documentOncancelSet` declared: `dom/raw.documentOncancelSet` is declared and not built yet
+- `documentOncanplayGet` declared: `dom/raw.documentOncanplayGet` is declared and not built yet
+- `documentOncanplaySet` declared: `dom/raw.documentOncanplaySet` is declared and not built yet
+- `documentOncanplaythroughGet` declared: `dom/raw.documentOncanplaythroughGet` is declared and not built yet
+- `documentOncanplaythroughSet` declared: `dom/raw.documentOncanplaythroughSet` is declared and not built yet
+- `documentOnchangeGet` declared: `dom/raw.documentOnchangeGet` is declared and not built yet
+- `documentOnchangeSet` declared: `dom/raw.documentOnchangeSet` is declared and not built yet
+- `documentOnclickGet` declared: `dom/raw.documentOnclickGet` is declared and not built yet
+- `documentOnclickSet` declared: `dom/raw.documentOnclickSet` is declared and not built yet
+- `documentOncloseGet` declared: `dom/raw.documentOncloseGet` is declared and not built yet
+- `documentOncloseSet` declared: `dom/raw.documentOncloseSet` is declared and not built yet
+- `documentOncontextmenuGet` declared: `dom/raw.documentOncontextmenuGet` is declared and not built yet
+- `documentOncontextmenuSet` declared: `dom/raw.documentOncontextmenuSet` is declared and not built yet
+- `documentOncopyGet` declared: `dom/raw.documentOncopyGet` is declared and not built yet
+- `documentOncopySet` declared: `dom/raw.documentOncopySet` is declared and not built yet
+- `documentOncutGet` declared: `dom/raw.documentOncutGet` is declared and not built yet
+- `documentOncutSet` declared: `dom/raw.documentOncutSet` is declared and not built yet
+- `documentOndblclickGet` declared: `dom/raw.documentOndblclickGet` is declared and not built yet
+- `documentOndblclickSet` declared: `dom/raw.documentOndblclickSet` is declared and not built yet
+- `documentOndragGet` declared: `dom/raw.documentOndragGet` is declared and not built yet
+- `documentOndragSet` declared: `dom/raw.documentOndragSet` is declared and not built yet
+- `documentOndragendGet` declared: `dom/raw.documentOndragendGet` is declared and not built yet
+- `documentOndragendSet` declared: `dom/raw.documentOndragendSet` is declared and not built yet
+- `documentOndragenterGet` declared: `dom/raw.documentOndragenterGet` is declared and not built yet
+- `documentOndragenterSet` declared: `dom/raw.documentOndragenterSet` is declared and not built yet
+- `documentOndragexitGet` declared: `dom/raw.documentOndragexitGet` is declared and not built yet
+- `documentOndragexitSet` declared: `dom/raw.documentOndragexitSet` is declared and not built yet
+- `documentOndragleaveGet` declared: `dom/raw.documentOndragleaveGet` is declared and not built yet
+- `documentOndragleaveSet` declared: `dom/raw.documentOndragleaveSet` is declared and not built yet
+- `documentOndragoverGet` declared: `dom/raw.documentOndragoverGet` is declared and not built yet
+- `documentOndragoverSet` declared: `dom/raw.documentOndragoverSet` is declared and not built yet
+- `documentOndragstartGet` declared: `dom/raw.documentOndragstartGet` is declared and not built yet
+- `documentOndragstartSet` declared: `dom/raw.documentOndragstartSet` is declared and not built yet
+- `documentOndropGet` declared: `dom/raw.documentOndropGet` is declared and not built yet
+- `documentOndropSet` declared: `dom/raw.documentOndropSet` is declared and not built yet
+- `documentOndurationchangeGet` declared: `dom/raw.documentOndurationchangeGet` is declared and not built yet
+- `documentOndurationchangeSet` declared: `dom/raw.documentOndurationchangeSet` is declared and not built yet
+- `documentOnemptiedGet` declared: `dom/raw.documentOnemptiedGet` is declared and not built yet
+- `documentOnemptiedSet` declared: `dom/raw.documentOnemptiedSet` is declared and not built yet
+- `documentOnendedGet` declared: `dom/raw.documentOnendedGet` is declared and not built yet
+- `documentOnendedSet` declared: `dom/raw.documentOnendedSet` is declared and not built yet
+- `documentOnerrorGet` declared: `dom/raw.documentOnerrorGet` is declared and not built yet
+- `documentOnerrorSet` declared: `dom/raw.documentOnerrorSet` is declared and not built yet
+- `documentOnfocusGet` declared: `dom/raw.documentOnfocusGet` is declared and not built yet
+- `documentOnfocusSet` declared: `dom/raw.documentOnfocusSet` is declared and not built yet
+- `documentOnfullscreenchangeGet` declared: `dom/raw.documentOnfullscreenchangeGet` is declared and not built yet
+- `documentOnfullscreenchangeSet` declared: `dom/raw.documentOnfullscreenchangeSet` is declared and not built yet
+- `documentOnfullscreenerrorGet` declared: `dom/raw.documentOnfullscreenerrorGet` is declared and not built yet
+- `documentOnfullscreenerrorSet` declared: `dom/raw.documentOnfullscreenerrorSet` is declared and not built yet
+- `documentOngotpointercaptureGet` declared: `dom/raw.documentOngotpointercaptureGet` is declared and not built yet
+- `documentOngotpointercaptureSet` declared: `dom/raw.documentOngotpointercaptureSet` is declared and not built yet
+- `documentOninputGet` declared: `dom/raw.documentOninputGet` is declared and not built yet
+- `documentOninputSet` declared: `dom/raw.documentOninputSet` is declared and not built yet
+- `documentOninvalidGet` declared: `dom/raw.documentOninvalidGet` is declared and not built yet
+- `documentOninvalidSet` declared: `dom/raw.documentOninvalidSet` is declared and not built yet
+- `documentOnkeydownGet` declared: `dom/raw.documentOnkeydownGet` is declared and not built yet
+- `documentOnkeydownSet` declared: `dom/raw.documentOnkeydownSet` is declared and not built yet
+- `documentOnkeypressGet` declared: `dom/raw.documentOnkeypressGet` is declared and not built yet
+- `documentOnkeypressSet` declared: `dom/raw.documentOnkeypressSet` is declared and not built yet
+- `documentOnkeyupGet` declared: `dom/raw.documentOnkeyupGet` is declared and not built yet
+- `documentOnkeyupSet` declared: `dom/raw.documentOnkeyupSet` is declared and not built yet
+- `documentOnloadGet` declared: `dom/raw.documentOnloadGet` is declared and not built yet
+- `documentOnloadSet` declared: `dom/raw.documentOnloadSet` is declared and not built yet
+- `documentOnloadeddataGet` declared: `dom/raw.documentOnloadeddataGet` is declared and not built yet
+- `documentOnloadeddataSet` declared: `dom/raw.documentOnloadeddataSet` is declared and not built yet
+- `documentOnloadedmetadataGet` declared: `dom/raw.documentOnloadedmetadataGet` is declared and not built yet
+- `documentOnloadedmetadataSet` declared: `dom/raw.documentOnloadedmetadataSet` is declared and not built yet
+- `documentOnloadendGet` declared: `dom/raw.documentOnloadendGet` is declared and not built yet
+- `documentOnloadendSet` declared: `dom/raw.documentOnloadendSet` is declared and not built yet
+- `documentOnloadstartGet` declared: `dom/raw.documentOnloadstartGet` is declared and not built yet
+- `documentOnloadstartSet` declared: `dom/raw.documentOnloadstartSet` is declared and not built yet
+- `documentOnlostpointercaptureGet` declared: `dom/raw.documentOnlostpointercaptureGet` is declared and not built yet
+- `documentOnlostpointercaptureSet` declared: `dom/raw.documentOnlostpointercaptureSet` is declared and not built yet
+- `documentOnmousedownGet` declared: `dom/raw.documentOnmousedownGet` is declared and not built yet
+- `documentOnmousedownSet` declared: `dom/raw.documentOnmousedownSet` is declared and not built yet
+- `documentOnmouseenterGet` declared: `dom/raw.documentOnmouseenterGet` is declared and not built yet
+- `documentOnmouseenterSet` declared: `dom/raw.documentOnmouseenterSet` is declared and not built yet
+- `documentOnmouseleaveGet` declared: `dom/raw.documentOnmouseleaveGet` is declared and not built yet
+- `documentOnmouseleaveSet` declared: `dom/raw.documentOnmouseleaveSet` is declared and not built yet
+- `documentOnmousemoveGet` declared: `dom/raw.documentOnmousemoveGet` is declared and not built yet
+- `documentOnmousemoveSet` declared: `dom/raw.documentOnmousemoveSet` is declared and not built yet
+- `documentOnmouseoutGet` declared: `dom/raw.documentOnmouseoutGet` is declared and not built yet
+- `documentOnmouseoutSet` declared: `dom/raw.documentOnmouseoutSet` is declared and not built yet
+- `documentOnmouseoverGet` declared: `dom/raw.documentOnmouseoverGet` is declared and not built yet
+- `documentOnmouseoverSet` declared: `dom/raw.documentOnmouseoverSet` is declared and not built yet
+- `documentOnmouseupGet` declared: `dom/raw.documentOnmouseupGet` is declared and not built yet
+- `documentOnmouseupSet` declared: `dom/raw.documentOnmouseupSet` is declared and not built yet
+- `documentOnpasteGet` declared: `dom/raw.documentOnpasteGet` is declared and not built yet
+- `documentOnpasteSet` declared: `dom/raw.documentOnpasteSet` is declared and not built yet
+- `documentOnpauseGet` declared: `dom/raw.documentOnpauseGet` is declared and not built yet
+- `documentOnpauseSet` declared: `dom/raw.documentOnpauseSet` is declared and not built yet
+- `documentOnplayGet` declared: `dom/raw.documentOnplayGet` is declared and not built yet
+- `documentOnplaySet` declared: `dom/raw.documentOnplaySet` is declared and not built yet
+- `documentOnplayingGet` declared: `dom/raw.documentOnplayingGet` is declared and not built yet
+- `documentOnplayingSet` declared: `dom/raw.documentOnplayingSet` is declared and not built yet
+- `documentOnpointercancelGet` declared: `dom/raw.documentOnpointercancelGet` is declared and not built yet
+- `documentOnpointercancelSet` declared: `dom/raw.documentOnpointercancelSet` is declared and not built yet
+- `documentOnpointerdownGet` declared: `dom/raw.documentOnpointerdownGet` is declared and not built yet
+- `documentOnpointerdownSet` declared: `dom/raw.documentOnpointerdownSet` is declared and not built yet
+- `documentOnpointerenterGet` declared: `dom/raw.documentOnpointerenterGet` is declared and not built yet
+- `documentOnpointerenterSet` declared: `dom/raw.documentOnpointerenterSet` is declared and not built yet
+- `documentOnpointerleaveGet` declared: `dom/raw.documentOnpointerleaveGet` is declared and not built yet
+- `documentOnpointerleaveSet` declared: `dom/raw.documentOnpointerleaveSet` is declared and not built yet
+- `documentOnpointerlockchangeGet` declared: `dom/raw.documentOnpointerlockchangeGet` is declared and not built yet
+- `documentOnpointerlockchangeSet` declared: `dom/raw.documentOnpointerlockchangeSet` is declared and not built yet
+- `documentOnpointerlockerrorGet` declared: `dom/raw.documentOnpointerlockerrorGet` is declared and not built yet
+- `documentOnpointerlockerrorSet` declared: `dom/raw.documentOnpointerlockerrorSet` is declared and not built yet
+- `documentOnpointermoveGet` declared: `dom/raw.documentOnpointermoveGet` is declared and not built yet
+- `documentOnpointermoveSet` declared: `dom/raw.documentOnpointermoveSet` is declared and not built yet
+- `documentOnpointeroutGet` declared: `dom/raw.documentOnpointeroutGet` is declared and not built yet
+- `documentOnpointeroutSet` declared: `dom/raw.documentOnpointeroutSet` is declared and not built yet
+- `documentOnpointeroverGet` declared: `dom/raw.documentOnpointeroverGet` is declared and not built yet
+- `documentOnpointeroverSet` declared: `dom/raw.documentOnpointeroverSet` is declared and not built yet
+- `documentOnpointerupGet` declared: `dom/raw.documentOnpointerupGet` is declared and not built yet
+- `documentOnpointerupSet` declared: `dom/raw.documentOnpointerupSet` is declared and not built yet
+- `documentOnprogressGet` declared: `dom/raw.documentOnprogressGet` is declared and not built yet
+- `documentOnprogressSet` declared: `dom/raw.documentOnprogressSet` is declared and not built yet
+- `documentOnratechangeGet` declared: `dom/raw.documentOnratechangeGet` is declared and not built yet
+- `documentOnratechangeSet` declared: `dom/raw.documentOnratechangeSet` is declared and not built yet
+- `documentOnreadystatechangeGet` declared: `dom/raw.documentOnreadystatechangeGet` is declared and not built yet
+- `documentOnreadystatechangeSet` declared: `dom/raw.documentOnreadystatechangeSet` is declared and not built yet
+- `documentOnresetGet` declared: `dom/raw.documentOnresetGet` is declared and not built yet
+- `documentOnresetSet` declared: `dom/raw.documentOnresetSet` is declared and not built yet
+- `documentOnresizeGet` declared: `dom/raw.documentOnresizeGet` is declared and not built yet
+- `documentOnresizeSet` declared: `dom/raw.documentOnresizeSet` is declared and not built yet
+- `documentOnscrollGet` declared: `dom/raw.documentOnscrollGet` is declared and not built yet
+- `documentOnscrollSet` declared: `dom/raw.documentOnscrollSet` is declared and not built yet
+- `documentOnseekedGet` declared: `dom/raw.documentOnseekedGet` is declared and not built yet
+- `documentOnseekedSet` declared: `dom/raw.documentOnseekedSet` is declared and not built yet
+- `documentOnseekingGet` declared: `dom/raw.documentOnseekingGet` is declared and not built yet
+- `documentOnseekingSet` declared: `dom/raw.documentOnseekingSet` is declared and not built yet
+- `documentOnselectGet` declared: `dom/raw.documentOnselectGet` is declared and not built yet
+- `documentOnselectSet` declared: `dom/raw.documentOnselectSet` is declared and not built yet
+- `documentOnselectionchangeGet` declared: `dom/raw.documentOnselectionchangeGet` is declared and not built yet
+- `documentOnselectionchangeSet` declared: `dom/raw.documentOnselectionchangeSet` is declared and not built yet
+- `documentOnselectstartGet` declared: `dom/raw.documentOnselectstartGet` is declared and not built yet
+- `documentOnselectstartSet` declared: `dom/raw.documentOnselectstartSet` is declared and not built yet
+- `documentOnshowGet` declared: `dom/raw.documentOnshowGet` is declared and not built yet
+- `documentOnshowSet` declared: `dom/raw.documentOnshowSet` is declared and not built yet
+- `documentOnstalledGet` declared: `dom/raw.documentOnstalledGet` is declared and not built yet
+- `documentOnstalledSet` declared: `dom/raw.documentOnstalledSet` is declared and not built yet
+- `documentOnsubmitGet` declared: `dom/raw.documentOnsubmitGet` is declared and not built yet
+- `documentOnsubmitSet` declared: `dom/raw.documentOnsubmitSet` is declared and not built yet
+- `documentOnsuspendGet` declared: `dom/raw.documentOnsuspendGet` is declared and not built yet
+- `documentOnsuspendSet` declared: `dom/raw.documentOnsuspendSet` is declared and not built yet
+- `documentOntimeupdateGet` declared: `dom/raw.documentOntimeupdateGet` is declared and not built yet
+- `documentOntimeupdateSet` declared: `dom/raw.documentOntimeupdateSet` is declared and not built yet
+- `documentOntoggleGet` declared: `dom/raw.documentOntoggleGet` is declared and not built yet
+- `documentOntoggleSet` declared: `dom/raw.documentOntoggleSet` is declared and not built yet
+- `documentOntouchcancelGet` declared: `dom/raw.documentOntouchcancelGet` is declared and not built yet
+- `documentOntouchcancelSet` declared: `dom/raw.documentOntouchcancelSet` is declared and not built yet
+- `documentOntouchendGet` declared: `dom/raw.documentOntouchendGet` is declared and not built yet
+- `documentOntouchendSet` declared: `dom/raw.documentOntouchendSet` is declared and not built yet
+- `documentOntouchmoveGet` declared: `dom/raw.documentOntouchmoveGet` is declared and not built yet
+- `documentOntouchmoveSet` declared: `dom/raw.documentOntouchmoveSet` is declared and not built yet
+- `documentOntouchstartGet` declared: `dom/raw.documentOntouchstartGet` is declared and not built yet
+- `documentOntouchstartSet` declared: `dom/raw.documentOntouchstartSet` is declared and not built yet
+- `documentOntransitioncancelGet` declared: `dom/raw.documentOntransitioncancelGet` is declared and not built yet
+- `documentOntransitioncancelSet` declared: `dom/raw.documentOntransitioncancelSet` is declared and not built yet
+- `documentOntransitionendGet` declared: `dom/raw.documentOntransitionendGet` is declared and not built yet
+- `documentOntransitionendSet` declared: `dom/raw.documentOntransitionendSet` is declared and not built yet
+- `documentOntransitionrunGet` declared: `dom/raw.documentOntransitionrunGet` is declared and not built yet
+- `documentOntransitionrunSet` declared: `dom/raw.documentOntransitionrunSet` is declared and not built yet
+- `documentOntransitionstartGet` declared: `dom/raw.documentOntransitionstartGet` is declared and not built yet
+- `documentOntransitionstartSet` declared: `dom/raw.documentOntransitionstartSet` is declared and not built yet
+- `documentOnvisibilitychangeGet` declared: `dom/raw.documentOnvisibilitychangeGet` is declared and not built yet
+- `documentOnvisibilitychangeSet` declared: `dom/raw.documentOnvisibilitychangeSet` is declared and not built yet
+- `documentOnvolumechangeGet` declared: `dom/raw.documentOnvolumechangeGet` is declared and not built yet
+- `documentOnvolumechangeSet` declared: `dom/raw.documentOnvolumechangeSet` is declared and not built yet
+- `documentOnwaitingGet` declared: `dom/raw.documentOnwaitingGet` is declared and not built yet
+- `documentOnwaitingSet` declared: `dom/raw.documentOnwaitingSet` is declared and not built yet
+- `documentOnwebkitanimationendGet` declared: `dom/raw.documentOnwebkitanimationendGet` is declared and not built yet
+- `documentOnwebkitanimationendSet` declared: `dom/raw.documentOnwebkitanimationendSet` is declared and not built yet
+- `documentOnwebkitanimationiterationGet` declared: `dom/raw.documentOnwebkitanimationiterationGet` is declared and not built yet
+- `documentOnwebkitanimationiterationSet` declared: `dom/raw.documentOnwebkitanimationiterationSet` is declared and not built yet
+- `documentOnwebkitanimationstartGet` declared: `dom/raw.documentOnwebkitanimationstartGet` is declared and not built yet
+- `documentOnwebkitanimationstartSet` declared: `dom/raw.documentOnwebkitanimationstartSet` is declared and not built yet
+- `documentOnwebkittransitionendGet` declared: `dom/raw.documentOnwebkittransitionendGet` is declared and not built yet
+- `documentOnwebkittransitionendSet` declared: `dom/raw.documentOnwebkittransitionendSet` is declared and not built yet
+- `documentOnwheelGet` declared: `dom/raw.documentOnwheelGet` is declared and not built yet
+- `documentOnwheelSet` declared: `dom/raw.documentOnwheelSet` is declared and not built yet
+- `documentPrepend` declared: `dom/raw.documentPrepend` is declared and not built yet
+- `documentRemoveAnonymousContent` declared: `dom/raw.documentRemoveAnonymousContent` is declared and not built yet
+- `documentReplaceChildren` declared: `dom/raw.documentReplaceChildren` is declared and not built yet
+- `documentRootElementGet` declared: `dom/raw.documentRootElementGet` is declared and not built yet
+- `documentStyleSheetSetsGet` declared: `dom/raw.documentStyleSheetSetsGet` is declared and not built yet
+- `documentStyleSheetsGet` declared: `dom/raw.documentStyleSheetsGet` is declared and not built yet
+- `documentTimelineGet` declared: `dom/raw.documentTimelineGet` is declared and not built yet
+- `elementAfter` declared: `dom/raw.elementAfter` is declared and not built yet
+- `elementAppend` declared: `dom/raw.elementAppend` is declared and not built yet
+- `elementAssignedSlotGet` declared: `dom/raw.elementAssignedSlotGet` is declared and not built yet
+- `elementAttachShadow` declared: `dom/raw.elementAttachShadow` is declared and not built yet
+- `elementAttributesGet` declared: `dom/raw.elementAttributesGet` is declared and not built yet
+- `elementBefore` declared: `dom/raw.elementBefore` is declared and not built yet
+- `elementConvertPointFromNode` declared: `dom/raw.elementConvertPointFromNode` is declared and not built yet
+- `elementConvertQuadFromNode` declared: `dom/raw.elementConvertQuadFromNode` is declared and not built yet
+- `elementConvertRectFromNode` declared: `dom/raw.elementConvertRectFromNode` is declared and not built yet
+- `elementGetAsFlexContainer` declared: `dom/raw.elementGetAsFlexContainer` is declared and not built yet
+- `elementGetAttributeNode` declared: `dom/raw.elementGetAttributeNode` is declared and not built yet
+- `elementGetAttributeNodeNS` declared: `dom/raw.elementGetAttributeNodeNS` is declared and not built yet
+- `elementGetClientRects` declared: `dom/raw.elementGetClientRects` is declared and not built yet
+- `elementGetTransformToAncestor` declared: `dom/raw.elementGetTransformToAncestor` is declared and not built yet
+- `elementGetTransformToParent` declared: `dom/raw.elementGetTransformToParent` is declared and not built yet
+- `elementGetTransformToViewport` declared: `dom/raw.elementGetTransformToViewport` is declared and not built yet
+- `elementInnerHTMLGet` declared: `dom/raw.elementInnerHTMLGet` is declared and not built yet
+- `elementInnerHTMLSet` declared: `dom/raw.elementInnerHTMLSet` is declared and not built yet
+- `elementInsertAdjacentHTML` declared: `dom/raw.elementInsertAdjacentHTML` is declared and not built yet
+- `elementOpenOrClosedShadowRootGet` declared: `dom/raw.elementOpenOrClosedShadowRootGet` is declared and not built yet
+- `elementOuterHTMLGet` declared: `dom/raw.elementOuterHTMLGet` is declared and not built yet
+- `elementOuterHTMLSet` declared: `dom/raw.elementOuterHTMLSet` is declared and not built yet
+- `elementPrepend` declared: `dom/raw.elementPrepend` is declared and not built yet
+- `elementRemoveAttributeNode` declared: `dom/raw.elementRemoveAttributeNode` is declared and not built yet
+- `elementReplaceChildren` declared: `dom/raw.elementReplaceChildren` is declared and not built yet
+- `elementReplaceWith` declared: `dom/raw.elementReplaceWith` is declared and not built yet
+- `elementSetAttributeNode` declared: `dom/raw.elementSetAttributeNode` is declared and not built yet
+- `elementSetAttributeNodeNS` declared: `dom/raw.elementSetAttributeNodeNS` is declared and not built yet
+- `elementShadowRootGet` declared: `dom/raw.elementShadowRootGet` is declared and not built yet
+- `eventTargetOptional` declared: `dom/raw.eventTargetOptional` is declared and not built yet
+- `hTMLCanvasElementCaptureStream` declared: `dom/raw.hTMLCanvasElementCaptureStream` is declared and not built yet
+- `hTMLCanvasElementGetContext` declared: `dom/raw.hTMLCanvasElementGetContext` is declared and not built yet
+- `hTMLCanvasElementTransferControlToOffscreen` declared: `dom/raw.hTMLCanvasElementTransferControlToOffscreen` is declared and not built yet
+- `hTMLCollectionItem` declared: `dom/raw.hTMLCollectionItem` is declared and not built yet
+- `hTMLCollectionNamedItem` declared: `dom/raw.hTMLCollectionNamedItem` is declared and not built yet
+- `hTMLElementDatasetGet` declared: `dom/raw.hTMLElementDatasetGet` is declared and not built yet
+- `hTMLElementOnabortGet` declared: `dom/raw.hTMLElementOnabortGet` is declared and not built yet
+- `hTMLElementOnabortSet` declared: `dom/raw.hTMLElementOnabortSet` is declared and not built yet
+- `hTMLElementOnanimationcancelGet` declared: `dom/raw.hTMLElementOnanimationcancelGet` is declared and not built yet
+- `hTMLElementOnanimationcancelSet` declared: `dom/raw.hTMLElementOnanimationcancelSet` is declared and not built yet
+- `hTMLElementOnanimationendGet` declared: `dom/raw.hTMLElementOnanimationendGet` is declared and not built yet
+- `hTMLElementOnanimationendSet` declared: `dom/raw.hTMLElementOnanimationendSet` is declared and not built yet
+- `hTMLElementOnanimationiterationGet` declared: `dom/raw.hTMLElementOnanimationiterationGet` is declared and not built yet
+- `hTMLElementOnanimationiterationSet` declared: `dom/raw.hTMLElementOnanimationiterationSet` is declared and not built yet
+- `hTMLElementOnanimationstartGet` declared: `dom/raw.hTMLElementOnanimationstartGet` is declared and not built yet
+- `hTMLElementOnanimationstartSet` declared: `dom/raw.hTMLElementOnanimationstartSet` is declared and not built yet
+- `hTMLElementOnauxclickGet` declared: `dom/raw.hTMLElementOnauxclickGet` is declared and not built yet
+- `hTMLElementOnauxclickSet` declared: `dom/raw.hTMLElementOnauxclickSet` is declared and not built yet
+- `hTMLElementOnbeforeinputGet` declared: `dom/raw.hTMLElementOnbeforeinputGet` is declared and not built yet
+- `hTMLElementOnbeforeinputSet` declared: `dom/raw.hTMLElementOnbeforeinputSet` is declared and not built yet
+- `hTMLElementOnbeforetoggleGet` declared: `dom/raw.hTMLElementOnbeforetoggleGet` is declared and not built yet
+- `hTMLElementOnbeforetoggleSet` declared: `dom/raw.hTMLElementOnbeforetoggleSet` is declared and not built yet
+- `hTMLElementOnblurGet` declared: `dom/raw.hTMLElementOnblurGet` is declared and not built yet
+- `hTMLElementOnblurSet` declared: `dom/raw.hTMLElementOnblurSet` is declared and not built yet
+- `hTMLElementOncancelGet` declared: `dom/raw.hTMLElementOncancelGet` is declared and not built yet
+- `hTMLElementOncancelSet` declared: `dom/raw.hTMLElementOncancelSet` is declared and not built yet
+- `hTMLElementOncanplayGet` declared: `dom/raw.hTMLElementOncanplayGet` is declared and not built yet
+- `hTMLElementOncanplaySet` declared: `dom/raw.hTMLElementOncanplaySet` is declared and not built yet
+- `hTMLElementOncanplaythroughGet` declared: `dom/raw.hTMLElementOncanplaythroughGet` is declared and not built yet
+- `hTMLElementOncanplaythroughSet` declared: `dom/raw.hTMLElementOncanplaythroughSet` is declared and not built yet
+- `hTMLElementOnchangeGet` declared: `dom/raw.hTMLElementOnchangeGet` is declared and not built yet
+- `hTMLElementOnchangeSet` declared: `dom/raw.hTMLElementOnchangeSet` is declared and not built yet
+- `hTMLElementOnclickGet` declared: `dom/raw.hTMLElementOnclickGet` is declared and not built yet
+- `hTMLElementOnclickSet` declared: `dom/raw.hTMLElementOnclickSet` is declared and not built yet
+- `hTMLElementOncloseGet` declared: `dom/raw.hTMLElementOncloseGet` is declared and not built yet
+- `hTMLElementOncloseSet` declared: `dom/raw.hTMLElementOncloseSet` is declared and not built yet
+- `hTMLElementOncontextmenuGet` declared: `dom/raw.hTMLElementOncontextmenuGet` is declared and not built yet
+- `hTMLElementOncontextmenuSet` declared: `dom/raw.hTMLElementOncontextmenuSet` is declared and not built yet
+- `hTMLElementOncopyGet` declared: `dom/raw.hTMLElementOncopyGet` is declared and not built yet
+- `hTMLElementOncopySet` declared: `dom/raw.hTMLElementOncopySet` is declared and not built yet
+- `hTMLElementOncutGet` declared: `dom/raw.hTMLElementOncutGet` is declared and not built yet
+- `hTMLElementOncutSet` declared: `dom/raw.hTMLElementOncutSet` is declared and not built yet
+- `hTMLElementOndblclickGet` declared: `dom/raw.hTMLElementOndblclickGet` is declared and not built yet
+- `hTMLElementOndblclickSet` declared: `dom/raw.hTMLElementOndblclickSet` is declared and not built yet
+- `hTMLElementOndragGet` declared: `dom/raw.hTMLElementOndragGet` is declared and not built yet
+- `hTMLElementOndragSet` declared: `dom/raw.hTMLElementOndragSet` is declared and not built yet
+- `hTMLElementOndragendGet` declared: `dom/raw.hTMLElementOndragendGet` is declared and not built yet
+- `hTMLElementOndragendSet` declared: `dom/raw.hTMLElementOndragendSet` is declared and not built yet
+- `hTMLElementOndragenterGet` declared: `dom/raw.hTMLElementOndragenterGet` is declared and not built yet
+- `hTMLElementOndragenterSet` declared: `dom/raw.hTMLElementOndragenterSet` is declared and not built yet
+- `hTMLElementOndragexitGet` declared: `dom/raw.hTMLElementOndragexitGet` is declared and not built yet
+- `hTMLElementOndragexitSet` declared: `dom/raw.hTMLElementOndragexitSet` is declared and not built yet
+- `hTMLElementOndragleaveGet` declared: `dom/raw.hTMLElementOndragleaveGet` is declared and not built yet
+- `hTMLElementOndragleaveSet` declared: `dom/raw.hTMLElementOndragleaveSet` is declared and not built yet
+- `hTMLElementOndragoverGet` declared: `dom/raw.hTMLElementOndragoverGet` is declared and not built yet
+- `hTMLElementOndragoverSet` declared: `dom/raw.hTMLElementOndragoverSet` is declared and not built yet
+- `hTMLElementOndragstartGet` declared: `dom/raw.hTMLElementOndragstartGet` is declared and not built yet
+- `hTMLElementOndragstartSet` declared: `dom/raw.hTMLElementOndragstartSet` is declared and not built yet
+- `hTMLElementOndropGet` declared: `dom/raw.hTMLElementOndropGet` is declared and not built yet
+- `hTMLElementOndropSet` declared: `dom/raw.hTMLElementOndropSet` is declared and not built yet
+- `hTMLElementOndurationchangeGet` declared: `dom/raw.hTMLElementOndurationchangeGet` is declared and not built yet
+- `hTMLElementOndurationchangeSet` declared: `dom/raw.hTMLElementOndurationchangeSet` is declared and not built yet
+- `hTMLElementOnemptiedGet` declared: `dom/raw.hTMLElementOnemptiedGet` is declared and not built yet
+- `hTMLElementOnemptiedSet` declared: `dom/raw.hTMLElementOnemptiedSet` is declared and not built yet
+- `hTMLElementOnendedGet` declared: `dom/raw.hTMLElementOnendedGet` is declared and not built yet
+- `hTMLElementOnendedSet` declared: `dom/raw.hTMLElementOnendedSet` is declared and not built yet
+- `hTMLElementOnerrorGet` declared: `dom/raw.hTMLElementOnerrorGet` is declared and not built yet
+- `hTMLElementOnerrorSet` declared: `dom/raw.hTMLElementOnerrorSet` is declared and not built yet
+- `hTMLElementOnfocusGet` declared: `dom/raw.hTMLElementOnfocusGet` is declared and not built yet
+- `hTMLElementOnfocusSet` declared: `dom/raw.hTMLElementOnfocusSet` is declared and not built yet
+- `hTMLElementOngotpointercaptureGet` declared: `dom/raw.hTMLElementOngotpointercaptureGet` is declared and not built yet
+- `hTMLElementOngotpointercaptureSet` declared: `dom/raw.hTMLElementOngotpointercaptureSet` is declared and not built yet
+- `hTMLElementOninputGet` declared: `dom/raw.hTMLElementOninputGet` is declared and not built yet
+- `hTMLElementOninputSet` declared: `dom/raw.hTMLElementOninputSet` is declared and not built yet
+- `hTMLElementOninvalidGet` declared: `dom/raw.hTMLElementOninvalidGet` is declared and not built yet
+- `hTMLElementOninvalidSet` declared: `dom/raw.hTMLElementOninvalidSet` is declared and not built yet
+- `hTMLElementOnkeydownGet` declared: `dom/raw.hTMLElementOnkeydownGet` is declared and not built yet
+- `hTMLElementOnkeydownSet` declared: `dom/raw.hTMLElementOnkeydownSet` is declared and not built yet
+- `hTMLElementOnkeypressGet` declared: `dom/raw.hTMLElementOnkeypressGet` is declared and not built yet
+- `hTMLElementOnkeypressSet` declared: `dom/raw.hTMLElementOnkeypressSet` is declared and not built yet
+- `hTMLElementOnkeyupGet` declared: `dom/raw.hTMLElementOnkeyupGet` is declared and not built yet
+- `hTMLElementOnkeyupSet` declared: `dom/raw.hTMLElementOnkeyupSet` is declared and not built yet
+- `hTMLElementOnloadGet` declared: `dom/raw.hTMLElementOnloadGet` is declared and not built yet
+- `hTMLElementOnloadSet` declared: `dom/raw.hTMLElementOnloadSet` is declared and not built yet
+- `hTMLElementOnloadeddataGet` declared: `dom/raw.hTMLElementOnloadeddataGet` is declared and not built yet
+- `hTMLElementOnloadeddataSet` declared: `dom/raw.hTMLElementOnloadeddataSet` is declared and not built yet
+- `hTMLElementOnloadedmetadataGet` declared: `dom/raw.hTMLElementOnloadedmetadataGet` is declared and not built yet
+- `hTMLElementOnloadedmetadataSet` declared: `dom/raw.hTMLElementOnloadedmetadataSet` is declared and not built yet
+- `hTMLElementOnloadendGet` declared: `dom/raw.hTMLElementOnloadendGet` is declared and not built yet
+- `hTMLElementOnloadendSet` declared: `dom/raw.hTMLElementOnloadendSet` is declared and not built yet
+- `hTMLElementOnloadstartGet` declared: `dom/raw.hTMLElementOnloadstartGet` is declared and not built yet
+- `hTMLElementOnloadstartSet` declared: `dom/raw.hTMLElementOnloadstartSet` is declared and not built yet
+- `hTMLElementOnlostpointercaptureGet` declared: `dom/raw.hTMLElementOnlostpointercaptureGet` is declared and not built yet
+- `hTMLElementOnlostpointercaptureSet` declared: `dom/raw.hTMLElementOnlostpointercaptureSet` is declared and not built yet
+- `hTMLElementOnmousedownGet` declared: `dom/raw.hTMLElementOnmousedownGet` is declared and not built yet
+- `hTMLElementOnmousedownSet` declared: `dom/raw.hTMLElementOnmousedownSet` is declared and not built yet
+- `hTMLElementOnmouseenterGet` declared: `dom/raw.hTMLElementOnmouseenterGet` is declared and not built yet
+- `hTMLElementOnmouseenterSet` declared: `dom/raw.hTMLElementOnmouseenterSet` is declared and not built yet
+- `hTMLElementOnmouseleaveGet` declared: `dom/raw.hTMLElementOnmouseleaveGet` is declared and not built yet
+- `hTMLElementOnmouseleaveSet` declared: `dom/raw.hTMLElementOnmouseleaveSet` is declared and not built yet
+- `hTMLElementOnmousemoveGet` declared: `dom/raw.hTMLElementOnmousemoveGet` is declared and not built yet
+- `hTMLElementOnmousemoveSet` declared: `dom/raw.hTMLElementOnmousemoveSet` is declared and not built yet
+- `hTMLElementOnmouseoutGet` declared: `dom/raw.hTMLElementOnmouseoutGet` is declared and not built yet
+- `hTMLElementOnmouseoutSet` declared: `dom/raw.hTMLElementOnmouseoutSet` is declared and not built yet
+- `hTMLElementOnmouseoverGet` declared: `dom/raw.hTMLElementOnmouseoverGet` is declared and not built yet
+- `hTMLElementOnmouseoverSet` declared: `dom/raw.hTMLElementOnmouseoverSet` is declared and not built yet
+- `hTMLElementOnmouseupGet` declared: `dom/raw.hTMLElementOnmouseupGet` is declared and not built yet
+- `hTMLElementOnmouseupSet` declared: `dom/raw.hTMLElementOnmouseupSet` is declared and not built yet
+- `hTMLElementOnpasteGet` declared: `dom/raw.hTMLElementOnpasteGet` is declared and not built yet
+- `hTMLElementOnpasteSet` declared: `dom/raw.hTMLElementOnpasteSet` is declared and not built yet
+- `hTMLElementOnpauseGet` declared: `dom/raw.hTMLElementOnpauseGet` is declared and not built yet
+- `hTMLElementOnpauseSet` declared: `dom/raw.hTMLElementOnpauseSet` is declared and not built yet
+- `hTMLElementOnplayGet` declared: `dom/raw.hTMLElementOnplayGet` is declared and not built yet
+- `hTMLElementOnplaySet` declared: `dom/raw.hTMLElementOnplaySet` is declared and not built yet
+- `hTMLElementOnplayingGet` declared: `dom/raw.hTMLElementOnplayingGet` is declared and not built yet
+- `hTMLElementOnplayingSet` declared: `dom/raw.hTMLElementOnplayingSet` is declared and not built yet
+- `hTMLElementOnpointercancelGet` declared: `dom/raw.hTMLElementOnpointercancelGet` is declared and not built yet
+- `hTMLElementOnpointercancelSet` declared: `dom/raw.hTMLElementOnpointercancelSet` is declared and not built yet
+- `hTMLElementOnpointerdownGet` declared: `dom/raw.hTMLElementOnpointerdownGet` is declared and not built yet
+- `hTMLElementOnpointerdownSet` declared: `dom/raw.hTMLElementOnpointerdownSet` is declared and not built yet
+- `hTMLElementOnpointerenterGet` declared: `dom/raw.hTMLElementOnpointerenterGet` is declared and not built yet
+- `hTMLElementOnpointerenterSet` declared: `dom/raw.hTMLElementOnpointerenterSet` is declared and not built yet
+- `hTMLElementOnpointerleaveGet` declared: `dom/raw.hTMLElementOnpointerleaveGet` is declared and not built yet
+- `hTMLElementOnpointerleaveSet` declared: `dom/raw.hTMLElementOnpointerleaveSet` is declared and not built yet
+- `hTMLElementOnpointermoveGet` declared: `dom/raw.hTMLElementOnpointermoveGet` is declared and not built yet
+- `hTMLElementOnpointermoveSet` declared: `dom/raw.hTMLElementOnpointermoveSet` is declared and not built yet
+- `hTMLElementOnpointeroutGet` declared: `dom/raw.hTMLElementOnpointeroutGet` is declared and not built yet
+- `hTMLElementOnpointeroutSet` declared: `dom/raw.hTMLElementOnpointeroutSet` is declared and not built yet
+- `hTMLElementOnpointeroverGet` declared: `dom/raw.hTMLElementOnpointeroverGet` is declared and not built yet
+- `hTMLElementOnpointeroverSet` declared: `dom/raw.hTMLElementOnpointeroverSet` is declared and not built yet
+- `hTMLElementOnpointerupGet` declared: `dom/raw.hTMLElementOnpointerupGet` is declared and not built yet
+- `hTMLElementOnpointerupSet` declared: `dom/raw.hTMLElementOnpointerupSet` is declared and not built yet
+- `hTMLElementOnprogressGet` declared: `dom/raw.hTMLElementOnprogressGet` is declared and not built yet
+- `hTMLElementOnprogressSet` declared: `dom/raw.hTMLElementOnprogressSet` is declared and not built yet
+- `hTMLElementOnratechangeGet` declared: `dom/raw.hTMLElementOnratechangeGet` is declared and not built yet
+- `hTMLElementOnratechangeSet` declared: `dom/raw.hTMLElementOnratechangeSet` is declared and not built yet
+- `hTMLElementOnresetGet` declared: `dom/raw.hTMLElementOnresetGet` is declared and not built yet
+- `hTMLElementOnresetSet` declared: `dom/raw.hTMLElementOnresetSet` is declared and not built yet
+- `hTMLElementOnresizeGet` declared: `dom/raw.hTMLElementOnresizeGet` is declared and not built yet
+- `hTMLElementOnresizeSet` declared: `dom/raw.hTMLElementOnresizeSet` is declared and not built yet
+- `hTMLElementOnscrollGet` declared: `dom/raw.hTMLElementOnscrollGet` is declared and not built yet
+- `hTMLElementOnscrollSet` declared: `dom/raw.hTMLElementOnscrollSet` is declared and not built yet
+- `hTMLElementOnseekedGet` declared: `dom/raw.hTMLElementOnseekedGet` is declared and not built yet
+- `hTMLElementOnseekedSet` declared: `dom/raw.hTMLElementOnseekedSet` is declared and not built yet
+- `hTMLElementOnseekingGet` declared: `dom/raw.hTMLElementOnseekingGet` is declared and not built yet
+- `hTMLElementOnseekingSet` declared: `dom/raw.hTMLElementOnseekingSet` is declared and not built yet
+- `hTMLElementOnselectGet` declared: `dom/raw.hTMLElementOnselectGet` is declared and not built yet
+- `hTMLElementOnselectSet` declared: `dom/raw.hTMLElementOnselectSet` is declared and not built yet
+- `hTMLElementOnselectstartGet` declared: `dom/raw.hTMLElementOnselectstartGet` is declared and not built yet
+- `hTMLElementOnselectstartSet` declared: `dom/raw.hTMLElementOnselectstartSet` is declared and not built yet
+- `hTMLElementOnshowGet` declared: `dom/raw.hTMLElementOnshowGet` is declared and not built yet
+- `hTMLElementOnshowSet` declared: `dom/raw.hTMLElementOnshowSet` is declared and not built yet
+- `hTMLElementOnstalledGet` declared: `dom/raw.hTMLElementOnstalledGet` is declared and not built yet
+- `hTMLElementOnstalledSet` declared: `dom/raw.hTMLElementOnstalledSet` is declared and not built yet
+- `hTMLElementOnsubmitGet` declared: `dom/raw.hTMLElementOnsubmitGet` is declared and not built yet
+- `hTMLElementOnsubmitSet` declared: `dom/raw.hTMLElementOnsubmitSet` is declared and not built yet
+- `hTMLElementOnsuspendGet` declared: `dom/raw.hTMLElementOnsuspendGet` is declared and not built yet
+- `hTMLElementOnsuspendSet` declared: `dom/raw.hTMLElementOnsuspendSet` is declared and not built yet
+- `hTMLElementOntimeupdateGet` declared: `dom/raw.hTMLElementOntimeupdateGet` is declared and not built yet
+- `hTMLElementOntimeupdateSet` declared: `dom/raw.hTMLElementOntimeupdateSet` is declared and not built yet
+- `hTMLElementOntoggleGet` declared: `dom/raw.hTMLElementOntoggleGet` is declared and not built yet
+- `hTMLElementOntoggleSet` declared: `dom/raw.hTMLElementOntoggleSet` is declared and not built yet
+- `hTMLElementOntouchcancelGet` declared: `dom/raw.hTMLElementOntouchcancelGet` is declared and not built yet
+- `hTMLElementOntouchcancelSet` declared: `dom/raw.hTMLElementOntouchcancelSet` is declared and not built yet
+- `hTMLElementOntouchendGet` declared: `dom/raw.hTMLElementOntouchendGet` is declared and not built yet
+- `hTMLElementOntouchendSet` declared: `dom/raw.hTMLElementOntouchendSet` is declared and not built yet
+- `hTMLElementOntouchmoveGet` declared: `dom/raw.hTMLElementOntouchmoveGet` is declared and not built yet
+- `hTMLElementOntouchmoveSet` declared: `dom/raw.hTMLElementOntouchmoveSet` is declared and not built yet
+- `hTMLElementOntouchstartGet` declared: `dom/raw.hTMLElementOntouchstartGet` is declared and not built yet
+- `hTMLElementOntouchstartSet` declared: `dom/raw.hTMLElementOntouchstartSet` is declared and not built yet
+- `hTMLElementOntransitioncancelGet` declared: `dom/raw.hTMLElementOntransitioncancelGet` is declared and not built yet
+- `hTMLElementOntransitioncancelSet` declared: `dom/raw.hTMLElementOntransitioncancelSet` is declared and not built yet
+- `hTMLElementOntransitionendGet` declared: `dom/raw.hTMLElementOntransitionendGet` is declared and not built yet
+- `hTMLElementOntransitionendSet` declared: `dom/raw.hTMLElementOntransitionendSet` is declared and not built yet
+- `hTMLElementOntransitionrunGet` declared: `dom/raw.hTMLElementOntransitionrunGet` is declared and not built yet
+- `hTMLElementOntransitionrunSet` declared: `dom/raw.hTMLElementOntransitionrunSet` is declared and not built yet
+- `hTMLElementOntransitionstartGet` declared: `dom/raw.hTMLElementOntransitionstartGet` is declared and not built yet
+- `hTMLElementOntransitionstartSet` declared: `dom/raw.hTMLElementOntransitionstartSet` is declared and not built yet
+- `hTMLElementOnvolumechangeGet` declared: `dom/raw.hTMLElementOnvolumechangeGet` is declared and not built yet
+- `hTMLElementOnvolumechangeSet` declared: `dom/raw.hTMLElementOnvolumechangeSet` is declared and not built yet
+- `hTMLElementOnwaitingGet` declared: `dom/raw.hTMLElementOnwaitingGet` is declared and not built yet
+- `hTMLElementOnwaitingSet` declared: `dom/raw.hTMLElementOnwaitingSet` is declared and not built yet
+- `hTMLElementOnwebkitanimationendGet` declared: `dom/raw.hTMLElementOnwebkitanimationendGet` is declared and not built yet
+- `hTMLElementOnwebkitanimationendSet` declared: `dom/raw.hTMLElementOnwebkitanimationendSet` is declared and not built yet
+- `hTMLElementOnwebkitanimationiterationGet` declared: `dom/raw.hTMLElementOnwebkitanimationiterationGet` is declared and not built yet
+- `hTMLElementOnwebkitanimationiterationSet` declared: `dom/raw.hTMLElementOnwebkitanimationiterationSet` is declared and not built yet
+- `hTMLElementOnwebkitanimationstartGet` declared: `dom/raw.hTMLElementOnwebkitanimationstartGet` is declared and not built yet
+- `hTMLElementOnwebkitanimationstartSet` declared: `dom/raw.hTMLElementOnwebkitanimationstartSet` is declared and not built yet
+- `hTMLElementOnwebkittransitionendGet` declared: `dom/raw.hTMLElementOnwebkittransitionendGet` is declared and not built yet
+- `hTMLElementOnwebkittransitionendSet` declared: `dom/raw.hTMLElementOnwebkittransitionendSet` is declared and not built yet
+- `hTMLElementOnwheelGet` declared: `dom/raw.hTMLElementOnwheelGet` is declared and not built yet
+- `hTMLElementOnwheelSet` declared: `dom/raw.hTMLElementOnwheelSet` is declared and not built yet
+- `hTMLInputElementFilesGet` declared: `dom/raw.hTMLInputElementFilesGet` is declared and not built yet
+- `hTMLInputElementFilesSet` declared: `dom/raw.hTMLInputElementFilesSet` is declared and not built yet
+- `hTMLInputElementFormGet` declared: `dom/raw.hTMLInputElementFormGet` is declared and not built yet
+- `hTMLInputElementGetDateTimeInputBoxValue` declared: `dom/raw.hTMLInputElementGetDateTimeInputBoxValue` is declared and not built yet
+- `hTMLInputElementValidityGet` declared: `dom/raw.hTMLInputElementValidityGet` is declared and not built yet
+- `hTMLInputElementValueAsDateGet` declared: `dom/raw.hTMLInputElementValueAsDateGet` is declared and not built yet
+- `hTMLInputElementValueAsDateSet` declared: `dom/raw.hTMLInputElementValueAsDateSet` is declared and not built yet
+- `historyPushState` declared: `dom/raw.historyPushState` is declared and not built yet
+- `historyReplaceState` declared: `dom/raw.historyReplaceState` is declared and not built yet
+- `historyStateGet` declared: `dom/raw.historyStateGet` is declared and not built yet
+- `inputEventDataTransferGet` declared: `dom/raw.inputEventDataTransferGet` is declared and not built yet
+- `keyboardEventInitDictGet` declared: `dom/raw.keyboardEventInitDictGet` is declared and not built yet
+- `nodeListItem` declared: `dom/raw.nodeListItem` is declared and not built yet
+- `performanceGetEntries` declared: `dom/raw.performanceGetEntries` is declared and not built yet
+- `performanceGetEntriesByType` declared: `dom/raw.performanceGetEntriesByType` is declared and not built yet
+- `performanceNavigationGet` declared: `dom/raw.performanceNavigationGet` is declared and not built yet
+- `performanceOnresourcetimingbufferfullGet` declared: `dom/raw.performanceOnresourcetimingbufferfullGet` is declared and not built yet
+- `performanceOnresourcetimingbufferfullSet` declared: `dom/raw.performanceOnresourcetimingbufferfullSet` is declared and not built yet
+- `performanceTimingGet` declared: `dom/raw.performanceTimingGet` is declared and not built yet
+- `performanceToJSON` declared: `dom/raw.performanceToJSON` is declared and not built yet
+- `storageGetItem` declared: `dom/raw.storageGetItem` is declared and not built yet
+- `storageRemoveItem` declared: `dom/raw.storageRemoveItem` is declared and not built yet
+- `storageSetItem` declared: `dom/raw.storageSetItem` is declared and not built yet
+- `uIEventViewGet` declared: `dom/raw.uIEventViewGet` is declared and not built yet
+- `windowApplicationCacheGet` declared: `dom/raw.windowApplicationCacheGet` is declared and not built yet
+- `windowCustomElementsGet` declared: `dom/raw.windowCustomElementsGet` is declared and not built yet
+- `windowEventGet` declared: `dom/raw.windowEventGet` is declared and not built yet
+- `windowExternalGet` declared: `dom/raw.windowExternalGet` is declared and not built yet
+- `windowFramesGet` declared: `dom/raw.windowFramesGet` is declared and not built yet
+- `windowGetSelection` declared: `dom/raw.windowGetSelection` is declared and not built yet
+- `windowInnerHeightGet` declared: `dom/raw.windowInnerHeightGet` is declared and not built yet
+- `windowInnerHeightSet` declared: `dom/raw.windowInnerHeightSet` is declared and not built yet
+- `windowInnerWidthGet` declared: `dom/raw.windowInnerWidthGet` is declared and not built yet
+- `windowInnerWidthSet` declared: `dom/raw.windowInnerWidthSet` is declared and not built yet
+- `windowLocationbarGet` declared: `dom/raw.windowLocationbarGet` is declared and not built yet
+- `windowMatchMedia` declared: `dom/raw.windowMatchMedia` is declared and not built yet
+- `windowMenubarGet` declared: `dom/raw.windowMenubarGet` is declared and not built yet
+- `windowNavigationGet` declared: `dom/raw.windowNavigationGet` is declared and not built yet
+- `windowNavigatorGet` declared: `dom/raw.windowNavigatorGet` is declared and not built yet
+- `windowObject` declared: `dom/raw.windowObject` is declared and not built yet
+- `windowOnabortGet` declared: `dom/raw.windowOnabortGet` is declared and not built yet
+- `windowOnabortSet` declared: `dom/raw.windowOnabortSet` is declared and not built yet
+- `windowOnafterprintGet` declared: `dom/raw.windowOnafterprintGet` is declared and not built yet
+- `windowOnafterprintSet` declared: `dom/raw.windowOnafterprintSet` is declared and not built yet
+- `windowOnanimationcancelGet` declared: `dom/raw.windowOnanimationcancelGet` is declared and not built yet
+- `windowOnanimationcancelSet` declared: `dom/raw.windowOnanimationcancelSet` is declared and not built yet
+- `windowOnanimationendGet` declared: `dom/raw.windowOnanimationendGet` is declared and not built yet
+- `windowOnanimationendSet` declared: `dom/raw.windowOnanimationendSet` is declared and not built yet
+- `windowOnanimationiterationGet` declared: `dom/raw.windowOnanimationiterationGet` is declared and not built yet
+- `windowOnanimationiterationSet` declared: `dom/raw.windowOnanimationiterationSet` is declared and not built yet
+- `windowOnanimationstartGet` declared: `dom/raw.windowOnanimationstartGet` is declared and not built yet
+- `windowOnanimationstartSet` declared: `dom/raw.windowOnanimationstartSet` is declared and not built yet
+- `windowOnappinstalledGet` declared: `dom/raw.windowOnappinstalledGet` is declared and not built yet
+- `windowOnappinstalledSet` declared: `dom/raw.windowOnappinstalledSet` is declared and not built yet
+- `windowOnauxclickGet` declared: `dom/raw.windowOnauxclickGet` is declared and not built yet
+- `windowOnauxclickSet` declared: `dom/raw.windowOnauxclickSet` is declared and not built yet
+- `windowOnbeforeinputGet` declared: `dom/raw.windowOnbeforeinputGet` is declared and not built yet
+- `windowOnbeforeinputSet` declared: `dom/raw.windowOnbeforeinputSet` is declared and not built yet
+- `windowOnbeforeprintGet` declared: `dom/raw.windowOnbeforeprintGet` is declared and not built yet
+- `windowOnbeforeprintSet` declared: `dom/raw.windowOnbeforeprintSet` is declared and not built yet
+- `windowOnbeforetoggleGet` declared: `dom/raw.windowOnbeforetoggleGet` is declared and not built yet
+- `windowOnbeforetoggleSet` declared: `dom/raw.windowOnbeforetoggleSet` is declared and not built yet
+- `windowOnbeforeunloadGet` declared: `dom/raw.windowOnbeforeunloadGet` is declared and not built yet
+- `windowOnbeforeunloadSet` declared: `dom/raw.windowOnbeforeunloadSet` is declared and not built yet
+- `windowOnblurGet` declared: `dom/raw.windowOnblurGet` is declared and not built yet
+- `windowOnblurSet` declared: `dom/raw.windowOnblurSet` is declared and not built yet
+- `windowOncancelGet` declared: `dom/raw.windowOncancelGet` is declared and not built yet
+- `windowOncancelSet` declared: `dom/raw.windowOncancelSet` is declared and not built yet
+- `windowOncanplayGet` declared: `dom/raw.windowOncanplayGet` is declared and not built yet
+- `windowOncanplaySet` declared: `dom/raw.windowOncanplaySet` is declared and not built yet
+- `windowOncanplaythroughGet` declared: `dom/raw.windowOncanplaythroughGet` is declared and not built yet
+- `windowOncanplaythroughSet` declared: `dom/raw.windowOncanplaythroughSet` is declared and not built yet
+- `windowOnchangeGet` declared: `dom/raw.windowOnchangeGet` is declared and not built yet
+- `windowOnchangeSet` declared: `dom/raw.windowOnchangeSet` is declared and not built yet
+- `windowOnclickGet` declared: `dom/raw.windowOnclickGet` is declared and not built yet
+- `windowOnclickSet` declared: `dom/raw.windowOnclickSet` is declared and not built yet
+- `windowOncloseGet` declared: `dom/raw.windowOncloseGet` is declared and not built yet
+- `windowOncloseSet` declared: `dom/raw.windowOncloseSet` is declared and not built yet
+- `windowOncontextmenuGet` declared: `dom/raw.windowOncontextmenuGet` is declared and not built yet
+- `windowOncontextmenuSet` declared: `dom/raw.windowOncontextmenuSet` is declared and not built yet
+- `windowOndblclickGet` declared: `dom/raw.windowOndblclickGet` is declared and not built yet
+- `windowOndblclickSet` declared: `dom/raw.windowOndblclickSet` is declared and not built yet
+- `windowOndragGet` declared: `dom/raw.windowOndragGet` is declared and not built yet
+- `windowOndragSet` declared: `dom/raw.windowOndragSet` is declared and not built yet
+- `windowOndragendGet` declared: `dom/raw.windowOndragendGet` is declared and not built yet
+- `windowOndragendSet` declared: `dom/raw.windowOndragendSet` is declared and not built yet
+- `windowOndragenterGet` declared: `dom/raw.windowOndragenterGet` is declared and not built yet
+- `windowOndragenterSet` declared: `dom/raw.windowOndragenterSet` is declared and not built yet
+- `windowOndragexitGet` declared: `dom/raw.windowOndragexitGet` is declared and not built yet
+- `windowOndragexitSet` declared: `dom/raw.windowOndragexitSet` is declared and not built yet
+- `windowOndragleaveGet` declared: `dom/raw.windowOndragleaveGet` is declared and not built yet
+- `windowOndragleaveSet` declared: `dom/raw.windowOndragleaveSet` is declared and not built yet
+- `windowOndragoverGet` declared: `dom/raw.windowOndragoverGet` is declared and not built yet
+- `windowOndragoverSet` declared: `dom/raw.windowOndragoverSet` is declared and not built yet
+- `windowOndragstartGet` declared: `dom/raw.windowOndragstartGet` is declared and not built yet
+- `windowOndragstartSet` declared: `dom/raw.windowOndragstartSet` is declared and not built yet
+- `windowOndropGet` declared: `dom/raw.windowOndropGet` is declared and not built yet
+- `windowOndropSet` declared: `dom/raw.windowOndropSet` is declared and not built yet
+- `windowOndurationchangeGet` declared: `dom/raw.windowOndurationchangeGet` is declared and not built yet
+- `windowOndurationchangeSet` declared: `dom/raw.windowOndurationchangeSet` is declared and not built yet
+- `windowOnemptiedGet` declared: `dom/raw.windowOnemptiedGet` is declared and not built yet
+- `windowOnemptiedSet` declared: `dom/raw.windowOnemptiedSet` is declared and not built yet
+- `windowOnendedGet` declared: `dom/raw.windowOnendedGet` is declared and not built yet
+- `windowOnendedSet` declared: `dom/raw.windowOnendedSet` is declared and not built yet
+- `windowOnerrorGet` declared: `dom/raw.windowOnerrorGet` is declared and not built yet
+- `windowOnerrorSet` declared: `dom/raw.windowOnerrorSet` is declared and not built yet
+- `windowOnfocusGet` declared: `dom/raw.windowOnfocusGet` is declared and not built yet
+- `windowOnfocusSet` declared: `dom/raw.windowOnfocusSet` is declared and not built yet
+- `windowOngotpointercaptureGet` declared: `dom/raw.windowOngotpointercaptureGet` is declared and not built yet
+- `windowOngotpointercaptureSet` declared: `dom/raw.windowOngotpointercaptureSet` is declared and not built yet
+- `windowOnhashchangeGet` declared: `dom/raw.windowOnhashchangeGet` is declared and not built yet
+- `windowOnhashchangeSet` declared: `dom/raw.windowOnhashchangeSet` is declared and not built yet
+- `windowOninputGet` declared: `dom/raw.windowOninputGet` is declared and not built yet
+- `windowOninputSet` declared: `dom/raw.windowOninputSet` is declared and not built yet
+- `windowOninvalidGet` declared: `dom/raw.windowOninvalidGet` is declared and not built yet
+- `windowOninvalidSet` declared: `dom/raw.windowOninvalidSet` is declared and not built yet
+- `windowOnkeydownGet` declared: `dom/raw.windowOnkeydownGet` is declared and not built yet
+- `windowOnkeydownSet` declared: `dom/raw.windowOnkeydownSet` is declared and not built yet
+- `windowOnkeypressGet` declared: `dom/raw.windowOnkeypressGet` is declared and not built yet
+- `windowOnkeypressSet` declared: `dom/raw.windowOnkeypressSet` is declared and not built yet
+- `windowOnkeyupGet` declared: `dom/raw.windowOnkeyupGet` is declared and not built yet
+- `windowOnkeyupSet` declared: `dom/raw.windowOnkeyupSet` is declared and not built yet
+- `windowOnlanguagechangeGet` declared: `dom/raw.windowOnlanguagechangeGet` is declared and not built yet
+- `windowOnlanguagechangeSet` declared: `dom/raw.windowOnlanguagechangeSet` is declared and not built yet
+- `windowOnloadGet` declared: `dom/raw.windowOnloadGet` is declared and not built yet
+- `windowOnloadSet` declared: `dom/raw.windowOnloadSet` is declared and not built yet
+- `windowOnloadeddataGet` declared: `dom/raw.windowOnloadeddataGet` is declared and not built yet
+- `windowOnloadeddataSet` declared: `dom/raw.windowOnloadeddataSet` is declared and not built yet
+- `windowOnloadedmetadataGet` declared: `dom/raw.windowOnloadedmetadataGet` is declared and not built yet
+- `windowOnloadedmetadataSet` declared: `dom/raw.windowOnloadedmetadataSet` is declared and not built yet
+- `windowOnloadendGet` declared: `dom/raw.windowOnloadendGet` is declared and not built yet
+- `windowOnloadendSet` declared: `dom/raw.windowOnloadendSet` is declared and not built yet
+- `windowOnloadstartGet` declared: `dom/raw.windowOnloadstartGet` is declared and not built yet
+- `windowOnloadstartSet` declared: `dom/raw.windowOnloadstartSet` is declared and not built yet
+- `windowOnlostpointercaptureGet` declared: `dom/raw.windowOnlostpointercaptureGet` is declared and not built yet
+- `windowOnlostpointercaptureSet` declared: `dom/raw.windowOnlostpointercaptureSet` is declared and not built yet
+- `windowOnmessageGet` declared: `dom/raw.windowOnmessageGet` is declared and not built yet
+- `windowOnmessageSet` declared: `dom/raw.windowOnmessageSet` is declared and not built yet
+- `windowOnmessageerrorGet` declared: `dom/raw.windowOnmessageerrorGet` is declared and not built yet
+- `windowOnmessageerrorSet` declared: `dom/raw.windowOnmessageerrorSet` is declared and not built yet
+- `windowOnmousedownGet` declared: `dom/raw.windowOnmousedownGet` is declared and not built yet
+- `windowOnmousedownSet` declared: `dom/raw.windowOnmousedownSet` is declared and not built yet
+- `windowOnmouseenterGet` declared: `dom/raw.windowOnmouseenterGet` is declared and not built yet
+- `windowOnmouseenterSet` declared: `dom/raw.windowOnmouseenterSet` is declared and not built yet
+- `windowOnmouseleaveGet` declared: `dom/raw.windowOnmouseleaveGet` is declared and not built yet
+- `windowOnmouseleaveSet` declared: `dom/raw.windowOnmouseleaveSet` is declared and not built yet
+- `windowOnmousemoveGet` declared: `dom/raw.windowOnmousemoveGet` is declared and not built yet
+- `windowOnmousemoveSet` declared: `dom/raw.windowOnmousemoveSet` is declared and not built yet
+- `windowOnmouseoutGet` declared: `dom/raw.windowOnmouseoutGet` is declared and not built yet
+- `windowOnmouseoutSet` declared: `dom/raw.windowOnmouseoutSet` is declared and not built yet
+- `windowOnmouseoverGet` declared: `dom/raw.windowOnmouseoverGet` is declared and not built yet
+- `windowOnmouseoverSet` declared: `dom/raw.windowOnmouseoverSet` is declared and not built yet
+- `windowOnmouseupGet` declared: `dom/raw.windowOnmouseupGet` is declared and not built yet
+- `windowOnmouseupSet` declared: `dom/raw.windowOnmouseupSet` is declared and not built yet
+- `windowOnofflineGet` declared: `dom/raw.windowOnofflineGet` is declared and not built yet
+- `windowOnofflineSet` declared: `dom/raw.windowOnofflineSet` is declared and not built yet
+- `windowOnonlineGet` declared: `dom/raw.windowOnonlineGet` is declared and not built yet
+- `windowOnonlineSet` declared: `dom/raw.windowOnonlineSet` is declared and not built yet
+- `windowOnorientationchangeGet` declared: `dom/raw.windowOnorientationchangeGet` is declared and not built yet
+- `windowOnorientationchangeSet` declared: `dom/raw.windowOnorientationchangeSet` is declared and not built yet
+- `windowOnpagehideGet` declared: `dom/raw.windowOnpagehideGet` is declared and not built yet
+- `windowOnpagehideSet` declared: `dom/raw.windowOnpagehideSet` is declared and not built yet
+- `windowOnpageshowGet` declared: `dom/raw.windowOnpageshowGet` is declared and not built yet
+- `windowOnpageshowSet` declared: `dom/raw.windowOnpageshowSet` is declared and not built yet
+- `windowOnpauseGet` declared: `dom/raw.windowOnpauseGet` is declared and not built yet
+- `windowOnpauseSet` declared: `dom/raw.windowOnpauseSet` is declared and not built yet
+- `windowOnplayGet` declared: `dom/raw.windowOnplayGet` is declared and not built yet
+- `windowOnplaySet` declared: `dom/raw.windowOnplaySet` is declared and not built yet
+- `windowOnplayingGet` declared: `dom/raw.windowOnplayingGet` is declared and not built yet
+- `windowOnplayingSet` declared: `dom/raw.windowOnplayingSet` is declared and not built yet
+- `windowOnpointercancelGet` declared: `dom/raw.windowOnpointercancelGet` is declared and not built yet
+- `windowOnpointercancelSet` declared: `dom/raw.windowOnpointercancelSet` is declared and not built yet
+- `windowOnpointerdownGet` declared: `dom/raw.windowOnpointerdownGet` is declared and not built yet
+- `windowOnpointerdownSet` declared: `dom/raw.windowOnpointerdownSet` is declared and not built yet
+- `windowOnpointerenterGet` declared: `dom/raw.windowOnpointerenterGet` is declared and not built yet
+- `windowOnpointerenterSet` declared: `dom/raw.windowOnpointerenterSet` is declared and not built yet
+- `windowOnpointerleaveGet` declared: `dom/raw.windowOnpointerleaveGet` is declared and not built yet
+- `windowOnpointerleaveSet` declared: `dom/raw.windowOnpointerleaveSet` is declared and not built yet
+- `windowOnpointermoveGet` declared: `dom/raw.windowOnpointermoveGet` is declared and not built yet
+- `windowOnpointermoveSet` declared: `dom/raw.windowOnpointermoveSet` is declared and not built yet
+- `windowOnpointeroutGet` declared: `dom/raw.windowOnpointeroutGet` is declared and not built yet
+- `windowOnpointeroutSet` declared: `dom/raw.windowOnpointeroutSet` is declared and not built yet
+- `windowOnpointeroverGet` declared: `dom/raw.windowOnpointeroverGet` is declared and not built yet
+- `windowOnpointeroverSet` declared: `dom/raw.windowOnpointeroverSet` is declared and not built yet
+- `windowOnpointerupGet` declared: `dom/raw.windowOnpointerupGet` is declared and not built yet
+- `windowOnpointerupSet` declared: `dom/raw.windowOnpointerupSet` is declared and not built yet
+- `windowOnpopstateGet` declared: `dom/raw.windowOnpopstateGet` is declared and not built yet
+- `windowOnpopstateSet` declared: `dom/raw.windowOnpopstateSet` is declared and not built yet
+- `windowOnprogressGet` declared: `dom/raw.windowOnprogressGet` is declared and not built yet
+- `windowOnprogressSet` declared: `dom/raw.windowOnprogressSet` is declared and not built yet
+- `windowOnratechangeGet` declared: `dom/raw.windowOnratechangeGet` is declared and not built yet
+- `windowOnratechangeSet` declared: `dom/raw.windowOnratechangeSet` is declared and not built yet
+- `windowOnresetGet` declared: `dom/raw.windowOnresetGet` is declared and not built yet
+- `windowOnresetSet` declared: `dom/raw.windowOnresetSet` is declared and not built yet
+- `windowOnresizeGet` declared: `dom/raw.windowOnresizeGet` is declared and not built yet
+- `windowOnresizeSet` declared: `dom/raw.windowOnresizeSet` is declared and not built yet
+- `windowOnscrollGet` declared: `dom/raw.windowOnscrollGet` is declared and not built yet
+- `windowOnscrollSet` declared: `dom/raw.windowOnscrollSet` is declared and not built yet
+- `windowOnseekedGet` declared: `dom/raw.windowOnseekedGet` is declared and not built yet
+- `windowOnseekedSet` declared: `dom/raw.windowOnseekedSet` is declared and not built yet
+- `windowOnseekingGet` declared: `dom/raw.windowOnseekingGet` is declared and not built yet
+- `windowOnseekingSet` declared: `dom/raw.windowOnseekingSet` is declared and not built yet
+- `windowOnselectGet` declared: `dom/raw.windowOnselectGet` is declared and not built yet
+- `windowOnselectSet` declared: `dom/raw.windowOnselectSet` is declared and not built yet
+- `windowOnselectstartGet` declared: `dom/raw.windowOnselectstartGet` is declared and not built yet
+- `windowOnselectstartSet` declared: `dom/raw.windowOnselectstartSet` is declared and not built yet
+- `windowOnshowGet` declared: `dom/raw.windowOnshowGet` is declared and not built yet
+- `windowOnshowSet` declared: `dom/raw.windowOnshowSet` is declared and not built yet
+- `windowOnstalledGet` declared: `dom/raw.windowOnstalledGet` is declared and not built yet
+- `windowOnstalledSet` declared: `dom/raw.windowOnstalledSet` is declared and not built yet
+- `windowOnstorageGet` declared: `dom/raw.windowOnstorageGet` is declared and not built yet
+- `windowOnstorageSet` declared: `dom/raw.windowOnstorageSet` is declared and not built yet
+- `windowOnsubmitGet` declared: `dom/raw.windowOnsubmitGet` is declared and not built yet
+- `windowOnsubmitSet` declared: `dom/raw.windowOnsubmitSet` is declared and not built yet
+- `windowOnsuspendGet` declared: `dom/raw.windowOnsuspendGet` is declared and not built yet
+- `windowOnsuspendSet` declared: `dom/raw.windowOnsuspendSet` is declared and not built yet
+- `windowOntimeupdateGet` declared: `dom/raw.windowOntimeupdateGet` is declared and not built yet
+- `windowOntimeupdateSet` declared: `dom/raw.windowOntimeupdateSet` is declared and not built yet
+- `windowOntoggleGet` declared: `dom/raw.windowOntoggleGet` is declared and not built yet
+- `windowOntoggleSet` declared: `dom/raw.windowOntoggleSet` is declared and not built yet
+- `windowOntouchcancelGet` declared: `dom/raw.windowOntouchcancelGet` is declared and not built yet
+- `windowOntouchcancelSet` declared: `dom/raw.windowOntouchcancelSet` is declared and not built yet
+- `windowOntouchendGet` declared: `dom/raw.windowOntouchendGet` is declared and not built yet
+- `windowOntouchendSet` declared: `dom/raw.windowOntouchendSet` is declared and not built yet
+- `windowOntouchmoveGet` declared: `dom/raw.windowOntouchmoveGet` is declared and not built yet
+- `windowOntouchmoveSet` declared: `dom/raw.windowOntouchmoveSet` is declared and not built yet
+- `windowOntouchstartGet` declared: `dom/raw.windowOntouchstartGet` is declared and not built yet
+- `windowOntouchstartSet` declared: `dom/raw.windowOntouchstartSet` is declared and not built yet
+- `windowOntransitioncancelGet` declared: `dom/raw.windowOntransitioncancelGet` is declared and not built yet
+- `windowOntransitioncancelSet` declared: `dom/raw.windowOntransitioncancelSet` is declared and not built yet
+- `windowOntransitionendGet` declared: `dom/raw.windowOntransitionendGet` is declared and not built yet
+- `windowOntransitionendSet` declared: `dom/raw.windowOntransitionendSet` is declared and not built yet
+- `windowOntransitionrunGet` declared: `dom/raw.windowOntransitionrunGet` is declared and not built yet
+- `windowOntransitionrunSet` declared: `dom/raw.windowOntransitionrunSet` is declared and not built yet
+- `windowOntransitionstartGet` declared: `dom/raw.windowOntransitionstartGet` is declared and not built yet
+- `windowOntransitionstartSet` declared: `dom/raw.windowOntransitionstartSet` is declared and not built yet
+- `windowOnunloadGet` declared: `dom/raw.windowOnunloadGet` is declared and not built yet
+- `windowOnunloadSet` declared: `dom/raw.windowOnunloadSet` is declared and not built yet
+- `windowOnvolumechangeGet` declared: `dom/raw.windowOnvolumechangeGet` is declared and not built yet
+- `windowOnvolumechangeSet` declared: `dom/raw.windowOnvolumechangeSet` is declared and not built yet
+- `windowOnvrdisplayactivateGet` declared: `dom/raw.windowOnvrdisplayactivateGet` is declared and not built yet
+- `windowOnvrdisplayactivateSet` declared: `dom/raw.windowOnvrdisplayactivateSet` is declared and not built yet
+- `windowOnvrdisplayconnectGet` declared: `dom/raw.windowOnvrdisplayconnectGet` is declared and not built yet
+- `windowOnvrdisplayconnectSet` declared: `dom/raw.windowOnvrdisplayconnectSet` is declared and not built yet
+- `windowOnvrdisplaydeactivateGet` declared: `dom/raw.windowOnvrdisplaydeactivateGet` is declared and not built yet
+- `windowOnvrdisplaydeactivateSet` declared: `dom/raw.windowOnvrdisplaydeactivateSet` is declared and not built yet
+- `windowOnvrdisplaydisconnectGet` declared: `dom/raw.windowOnvrdisplaydisconnectGet` is declared and not built yet
+- `windowOnvrdisplaydisconnectSet` declared: `dom/raw.windowOnvrdisplaydisconnectSet` is declared and not built yet
+- `windowOnvrdisplaypresentchangeGet` declared: `dom/raw.windowOnvrdisplaypresentchangeGet` is declared and not built yet
+- `windowOnvrdisplaypresentchangeSet` declared: `dom/raw.windowOnvrdisplaypresentchangeSet` is declared and not built yet
+- `windowOnwaitingGet` declared: `dom/raw.windowOnwaitingGet` is declared and not built yet
+- `windowOnwaitingSet` declared: `dom/raw.windowOnwaitingSet` is declared and not built yet
+- `windowOnwebkitanimationendGet` declared: `dom/raw.windowOnwebkitanimationendGet` is declared and not built yet
+- `windowOnwebkitanimationendSet` declared: `dom/raw.windowOnwebkitanimationendSet` is declared and not built yet
+- `windowOnwebkitanimationiterationGet` declared: `dom/raw.windowOnwebkitanimationiterationGet` is declared and not built yet
+- `windowOnwebkitanimationiterationSet` declared: `dom/raw.windowOnwebkitanimationiterationSet` is declared and not built yet
+- `windowOnwebkitanimationstartGet` declared: `dom/raw.windowOnwebkitanimationstartGet` is declared and not built yet
+- `windowOnwebkitanimationstartSet` declared: `dom/raw.windowOnwebkitanimationstartSet` is declared and not built yet
+- `windowOnwebkittransitionendGet` declared: `dom/raw.windowOnwebkittransitionendGet` is declared and not built yet
+- `windowOnwebkittransitionendSet` declared: `dom/raw.windowOnwebkittransitionendSet` is declared and not built yet
+- `windowOnwheelGet` declared: `dom/raw.windowOnwheelGet` is declared and not built yet
+- `windowOnwheelSet` declared: `dom/raw.windowOnwheelSet` is declared and not built yet
+- `windowOpen` declared: `dom/raw.windowOpen` is declared and not built yet
+- `windowOpenerGet` declared: `dom/raw.windowOpenerGet` is declared and not built yet
+- `windowOpenerSet` declared: `dom/raw.windowOpenerSet` is declared and not built yet
+- `windowOuterHeightGet` declared: `dom/raw.windowOuterHeightGet` is declared and not built yet
+- `windowOuterHeightSet` declared: `dom/raw.windowOuterHeightSet` is declared and not built yet
+- `windowOuterWidthGet` declared: `dom/raw.windowOuterWidthGet` is declared and not built yet
+- `windowOuterWidthSet` declared: `dom/raw.windowOuterWidthSet` is declared and not built yet
+- `windowPaintWorkletGet` declared: `dom/raw.windowPaintWorkletGet` is declared and not built yet
+- `windowParentGet` declared: `dom/raw.windowParentGet` is declared and not built yet
+- `windowPersonalbarGet` declared: `dom/raw.windowPersonalbarGet` is declared and not built yet
+- `windowPostMessage` declared: `dom/raw.windowPostMessage` is declared and not built yet
+- `windowScreenGet` declared: `dom/raw.windowScreenGet` is declared and not built yet
+- `windowScreenXGet` declared: `dom/raw.windowScreenXGet` is declared and not built yet
+- `windowScreenXSet` declared: `dom/raw.windowScreenXSet` is declared and not built yet
+- `windowScreenYGet` declared: `dom/raw.windowScreenYGet` is declared and not built yet
+- `windowScreenYSet` declared: `dom/raw.windowScreenYSet` is declared and not built yet
+- `windowScrollbarsGet` declared: `dom/raw.windowScrollbarsGet` is declared and not built yet
+- `windowSpeechSynthesisGet` declared: `dom/raw.windowSpeechSynthesisGet` is declared and not built yet
+- `windowStatusbarGet` declared: `dom/raw.windowStatusbarGet` is declared and not built yet
+- `windowToolbarGet` declared: `dom/raw.windowToolbarGet` is declared and not built yet
+- `windowTopGet` declared: `dom/raw.windowTopGet` is declared and not built yet
+- `windowVisualViewportGet` declared: `dom/raw.windowVisualViewportGet` is declared and not built yet
+
 ### `tsllvm:gfx`: 32 of 32 built
 
 
@@ -3334,7 +4079,7 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `setAudioStreamCallback` declared: `gfx/raw/audio.setAudioStreamCallback` is declared and not built yet
 - `unloadWaveSamples` declared: `gfx/raw/audio.unloadWaveSamples` is declared and not built yet
 
-### `tsllvm:gfx/raw/core`: 217 of 230 built
+### `tsllvm:gfx/raw/core`: 219 of 232 built
 
 - `getWindowHandle` declared: `gfx/raw/core.getWindowHandle` is declared and not built yet
 - `memAlloc` declared: `gfx/raw/core.memAlloc` is declared and not built yet
@@ -3364,14 +4109,14 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 ### `tsllvm:gfx/raw/shapes`: 75 of 75 built
 
 
-### `tsllvm:gfx/raw/text`: 75 of 79 built
+### `tsllvm:gfx/raw/text`: 77 of 81 built
 
 - `textFormat` declared: `gfx/raw/text.textFormat` is declared and not built yet
 - `unloadCodepoints` declared: `gfx/raw/text.unloadCodepoints` is declared and not built yet
 - `unloadTextLines` declared: `gfx/raw/text.unloadTextLines` is declared and not built yet
 - `unloadUTF8` declared: `gfx/raw/text.unloadUTF8` is declared and not built yet
 
-### `tsllvm:gfx/raw/textures`: 130 of 132 built
+### `tsllvm:gfx/raw/textures`: 131 of 133 built
 
 - `unloadImageColors` declared: `gfx/raw/textures.unloadImageColors` is declared and not built yet
 - `unloadImagePalette` declared: `gfx/raw/textures.unloadImagePalette` is declared and not built yet

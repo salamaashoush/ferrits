@@ -740,9 +740,14 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
 fn write_browser_host(exe: &Path) {
     let host = crate::runtime_dir().join("browser");
     let dir = exe.parent().unwrap_or(Path::new("."));
-    let js = dir.join("tsllvm.js");
-    if let Err(e) = std::fs::copy(host.join("tsllvm.js"), &js) {
-        fail(&format!("writing {}: {e}", js.display()));
+    // The host, and the DOM's imports beside it: `tsllvm.js` loads the
+    // second only where the module asks for one, so a program that reaches
+    // no `tsllvm:dom` never fetches it and every program has it to hand.
+    for (from, to) in [("tsllvm.js", "tsllvm.js"), ("dom.js", "tsllvm-dom.js")] {
+        let at = dir.join(to);
+        if let Err(e) = std::fs::copy(host.join(from), &at) {
+            fail(&format!("writing {}: {e}", at.display()));
+        }
     }
     let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
     let html = dir.join(format!("{stem}.html"));
@@ -826,11 +831,17 @@ fn wasm_ld_then_opt(scratch: &Path, tc: &Toolchain) -> Option<PathBuf> {
 /// `tsllvm check` with a `--target`, so what a check accepts is what a build
 /// would link.
 pub fn refusals(ir: &str, target: Option<&str>) {
-    let Some(t) = target else { return };
     // The spelling a person wrote: `wasm32-browser` is compiled as the
     // preview 1 triple, and the difference is the whole of this question.
-    let wasm = crate::target::Wasm::of(t);
+    let wasm = target.and_then(crate::target::Wasm::of);
     let browser = wasm.is_some_and(|w| w.browser);
+    // `tsllvm:dom` is a page's alone. Every other build, the native one
+    // first, has no document, and its link would say so as four hundred
+    // undefined symbols rather than as the sentence.
+    if (ir.contains("@ts_dom_") || ir.contains("@ts_js_")) && !browser {
+        fail("`tsllvm:dom`: a document is a page's, and this build is not `--target wasm32-browser`");
+    }
+    let Some(t) = target else { return };
     if ir.contains("@ts_gfx_") && !browser {
         fail(&format!(
             "--target {t}: `tsllvm:gfx` needs that platform's X11 or Cocoa headers, which no compiler bundles"

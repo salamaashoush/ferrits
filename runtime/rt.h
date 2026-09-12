@@ -237,6 +237,7 @@ enum {
   // through another view can find the table for it from the header.
   TS_OBJ_IFACE = 0x9B,
   TS_OBJ_FORMDATA = 0x9C,
+  TS_OBJ_JS = 0x9D,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

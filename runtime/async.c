@@ -2048,8 +2048,16 @@ void ts_loop_pump(double ms) {
     for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
       w->done(w);
     }
+    // The ticks and microtasks between two timer callbacks, which is where
+    // node drains them: a second timer due at the same moment runs after
+    // what the first queued, not before it. Firing every due timer and
+    // draining once after printed `t1 t2 m1 m2` for node's `t1 m1 t2 m2`,
+    // and a page under load has two timers due together on most turns.
     while (timers_live(lp) && lp->timers[0]->due_ms <= now_ms_f()) {
       fire_one_timer();
+      for (int i = 0; i < 1024 && (lp->tick_head || lp->ready_head); i++) {
+        pump_once(0);
+      }
     }
     if (lp->tick_head || lp->ready_head || immediates_live(lp)) continue;
     check_unhandled();

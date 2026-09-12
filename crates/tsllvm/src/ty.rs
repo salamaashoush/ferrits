@@ -698,6 +698,17 @@ pub enum Ty {
     /// is; the difference is that a channel has no file to key it by, so it is
     /// keyed by the `new` expression that made it.
     MessageChannel(Box<Ty>, Box<Ty>),
+    /// A value the page holds, which is what every `tsllvm:dom` call takes
+    /// and answers ([../../../docs/design/wasm.md](../../../docs/design/wasm.md)).
+    ///
+    /// A JavaScript value has no shape a module can hold, so what crosses is
+    /// an index into a table the page keeps and what this side holds is a
+    /// counted object with that index in it, whose drop tells the page to
+    /// forget the entry. One type for every interface rather than one per
+    /// interface: which interface a handle is, is the TypeScript over it in
+    /// `lib/@tsllvm/dom/`, where an `Element` is a class holding one of
+    /// these, exactly as a `Texture` is a class holding raylib's handle.
+    JsValue,
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -1882,6 +1893,7 @@ impl Ty {
             | Ty::ParScope
             | Ty::MessagePort(..)
             | Ty::MessageChannel(..)
+            | Ty::JsValue
             | Ty::Blob
             | Ty::File
             | Ty::WebSocket
@@ -2140,6 +2152,7 @@ impl std::fmt::Display for Ty {
             Ty::EventTarget => f.write_str("EventTarget"),
             Ty::ServerSentEvents => f.write_str("ServerSentEvents"),
             Ty::EventSource => f.write_str("EventSource"),
+            Ty::JsValue => f.write_str("JsValue"),
             Ty::Blob => f.write_str("Blob"),
             Ty::File => f.write_str("File"),
             Ty::Timeout => f.write_str("Timeout"),
@@ -2574,6 +2587,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::ErrorEvent, Some("ErrorEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
     b(Ty::CustomEvent, Some("CustomEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
     b(Ty::EventTarget, Some("EventTarget.prototype"), ("ts_target_dup", "ts_target_drop"), "@ts_elem_target"),
+    b(Ty::JsValue, Some("JsValue.prototype"), ("ts_js_dup", "ts_js_drop"), "@ts_elem_js"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     // The same object and the same pair: a file is a blob with two more
     // fields, and what tells them apart is the surface.

@@ -24,12 +24,12 @@ compiler tsllvm 0.1.0, surface from node 26.8.1 and bun 1.4.0
 ECMAScript                    710       101          10       46          0       84    951
 Web APIs                      192        20          38      188          0      140    578
 node modules and globals      800        88        1398      186        164      481   3117
-tsllvm: modules              1147        28           0        0          0        0   1175
+tsllvm: modules              1648       773           0        0          0        0   2421
 
-wasm32-wasip1               1516 of 1655 built members compile, 139 refused by name, 0 failed
+wasm32-wasip1               1558 of 1655 built members compile, 97 refused by name, 0 failed
 wasm32-wasip2               1622 of 1655 built members compile, 33 refused by name, 0 failed
 wasm32-wasip3               1622 of 1655 built members compile, 33 refused by name, 0 failed
-wasm32-wasip1-threads       1536 of 1655 built members compile, 119 refused by name, 0 failed
+wasm32-wasip1-threads       1578 of 1655 built members compile, 77 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -101,18 +101,20 @@ node:wasi                      3 of 5 built
 node:worker_threads           14 of 37 built
 node:zlib                     29 of 358 built
 
+tsllvm:dom                    25 of 25 built
+tsllvm:dom/raw               471 of 1216 built
 tsllvm:gfx                    32 of 32 built
 tsllvm:gfx/gui                 3 of 3 built
 tsllvm:gfx/loop                6 of 6 built
 tsllvm:gfx/math               40 of 40 built
 tsllvm:gfx/raw/audio          84 of 90 built
-tsllvm:gfx/raw/core          217 of 230 built
+tsllvm:gfx/raw/core          219 of 232 built
 tsllvm:gfx/raw/gl            162 of 163 built
 tsllvm:gfx/raw/gui            61 of 61 built
 tsllvm:gfx/raw/models        110 of 111 built
 tsllvm:gfx/raw/shapes         75 of 75 built
-tsllvm:gfx/raw/text           75 of 79 built
-tsllvm:gfx/raw/textures      130 of 132 built
+tsllvm:gfx/raw/text           77 of 81 built
+tsllvm:gfx/raw/textures      131 of 133 built
 tsllvm:parallel               16 of 16 built
 tsllvm:pty                     7 of 7 built
 tsllvm:sql                    20 of 21 built
@@ -157,8 +159,9 @@ everything over them, processes, threads, signals and a terminal.
 terminal; `wasm32-wasip1-threads` is preview 1 with a shared memory, so
 `node:worker_threads` and `tsllvm:parallel` come back there.
 `wasm32-browser` is preview 1 hosted by a page, where `tsllvm:gfx` comes
-back over WebGL 2 and what is refused is the sockets, processes, the
-terminal and audio
+back over WebGL 2 with its audio over a worklet, `fetch` is the page's
+own, `tsllvm:dom` is the page's document over one handle type, and what
+is refused is the sockets, processes and the terminal
 ([design/wasm.md](design/wasm.md)). In the other direction a module's
 own imports are bound to the files its import names resolve to, which is
 node's ESM integration, and a module whose bytes arrive at run time is

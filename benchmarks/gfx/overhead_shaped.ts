@@ -8,12 +8,14 @@
 //     ./overhead_shaped               every kind of draw
 //     ./overhead_shaped tex           one kind: tex, circle, rect or text
 //     ./overhead_shaped empty         the loop alone
+//     ./overhead_shaped empty 200     the same, for that many frames
 
 import { window, draw, frame, setFps, Texture, Image, Vector2, Rectangle,
          Color, RAYWHITE, RED, BLACK } from "tsllvm:gfx";
 
 const kind = process.argv[2] ?? "all";
-const frames = kind === "empty" ? 2000 : 100;
+const given = process.argv[3];
+const frames = given !== undefined ? Number(given) : kind === "empty" ? 2000 : 100;
 window.open(320, 240, "overhead");
 setFps(0);
 const tex = Texture.fromImage(Image.checked(32, 32, 8, 8, RED, BLACK));

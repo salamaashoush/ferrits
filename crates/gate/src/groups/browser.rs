@@ -74,8 +74,8 @@ const GFX: &[(&str, &str)] = &[
 
 /// The programs only a page can run, each held to its own verdict. What
 /// they reach for is the page: a relative URL is the page's own, and node
-/// has no page to resolve one against.
-const PAGE: &[(&str, &str)] = &[("tests/browser/fetch.ts", "fetch: ok")];
+/// has no page to resolve one against, nor a document to mutate.
+const PAGE: &[(&str, &str)] = &[("tests/browser/fetch.ts", "fetch: ok"), ("tests/browser/dom.ts", "dom: ok")];
 
 pub fn checks(ctx: &Ctx) -> Vec<Check> {
     let mut out = Vec::new();
@@ -109,6 +109,22 @@ fn tools(ctx: &Ctx) -> Result<(), Outcome> {
 /// The program's output under the target, or the outcome that stands in
 /// for a run: a refusal by name is the target working as designed.
 fn run_in_page(ctx: &Ctx, p: &Program, args: &[String]) -> Result<crate::proc::Output, Outcome> {
+    // Built first, untimed and under the build lock like every other
+    // group's programs, so that what the timeout below measures is the
+    // page. `tsllvm run` builds again, which is the driver's own cache
+    // answering in seconds; what it is not is the first browser build of
+    // a fresh compiler compiling the whole runtime for wasm32 inside a
+    // check's ninety seconds, with seven other checks queued behind the
+    // archive it makes. Four checks timed out that way with the program
+    // never reached, each passing alone in a second.
+    if let Err(e) = crate::build::build(ctx, p, &["--target", "wasm32-browser"]) {
+        if e.contains("--target wasm32-browser:") {
+            // The refusal is read off the run below, whose wording is the
+            // note the check passes with.
+        } else if e.starts_with("tsllvm: ") {
+            return Err(Outcome::Fail(format!("compile: {}", crate::build::head(&e, 3))));
+        }
+    }
     let mut cmd = Command::new(&ctx.tsllvm);
     cmd.arg("run").arg("--target").arg(Wasm::of("wasm32-browser").map_or("wasm32-browser", |w| w.name()));
     cmd.args(ctx.opt_flags());
@@ -199,7 +215,12 @@ fn on_its_own(ctx: &Ctx, p: &Program, verdict: &str) -> Outcome {
     if let Err(o) = tools(ctx) {
         return o;
     }
-    let args: Vec<String> = if p.name.ends_with("overhead_shaped.ts") { vec!["empty".into()] } else { Vec::new() };
+    // The frame benchmark at two hundred frames rather than its two
+    // thousand: the check is that the loop runs in a page, `pace.ts` under
+    // `just gfx` is the rate, and two thousand under SwiftShader is thirty
+    // seconds alone and past the timeout beside seven other pages.
+    let args: Vec<String> =
+        if p.name.ends_with("overhead_shaped.ts") { vec!["empty".into(), "200".into()] } else { Vec::new() };
     let out = match run_in_page(ctx, p, &args) {
         Ok(o) => o,
         Err(o) => return o,

@@ -278,8 +278,16 @@ browser's rules are the page's ([wasm.md](wasm.md)):
   with status 0 and no headers, where node answers the 3xx itself. A page
   cannot see a redirect it did not follow.
 - A cross-origin request is the browser's to allow, so a fetch that would
-  have connected natively fails with the browser's own message. A relative
-  URL, which every other target refuses, resolves against the page.
+  have connected natively fails with `fetch failed`, the browser's reason
+  going to the console; node names some of those reasons itself, a GET
+  with a body among them. A browser also keeps `set-cookie` out of a
+  response's headers. A relative URL, which every other target refuses,
+  resolves against the page.
+- `tsllvm:dom` hands the same node over as a new handle each time, so
+  `===` on two handles to one node is false; `isSameNode` is the answer.
+  A program's exception thrown inside a listener the program itself
+  dispatched synchronously is swallowed by the browser's `dispatchEvent`,
+  as it is for any listener there.
 - The time zone database, the file system and the sockets are the page's,
   which is the list above under preview 1 with the page's own reasons; a
   fixture that needs one carries `engine-lacks: browser`.

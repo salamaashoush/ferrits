@@ -5296,6 +5296,11 @@ impl<'a> Infer<'a> {
                 "FormData" => return self.formdata_ty(),
                 "FormDataEntryValue" => return Ty::Sum(self.intern_sum(vec![Ty::Str, Ty::File])),
                 "Headers" => return Ty::Headers,
+                // A value the page holds, which is what every `tsllvm:dom`
+                // call takes and answers: `lib/@tsllvm/dom/` writes it in
+                // every class it generates, and a program that reaches past
+                // those classes names it too.
+                "JsValue" => return Ty::JsValue,
                 "Blob" => return Ty::Blob,
                 // A blob with a name and a modification time, which is what
                 // `formData` hands back and what a program writing one out

@@ -1091,6 +1091,59 @@ connected. `redirect: "manual"` is the second, and it is a divergence
 [contract.md](contract.md) names: a browser answers an opaque redirect,
 status 0 and no headers, where node answers the 3xx itself.
 
+**The DOM is the page's objects held by number.** `tsllvm:dom` is the Web
+platform's own interfaces, generated from its WebIDL by
+`runtime/browser/genidl.py` the way `tsllvm:gfx` is from `raylib.h`, and
+what it stands on is one type: `JsValue`, a value the page holds by an
+index into a table the page keeps. A JavaScript object has no shape a
+module can hold, so what crosses is the index, what this side holds is a
+counted object with the index in it (`runtime/dom.c`), and its drop is the
+page forgetting the entry, so an element nobody holds is one the page can
+collect. One type for every interface rather than one per interface: which
+interface a handle is, is the class over it in `lib/@tsllvm/dom/`, where an
+`Element` is a class holding one exactly as a `Texture` is a class holding
+raylib's handle, and `new HTMLElement(el.raw)` is how a program says the
+handle `createElement` answered as an `Element` is the `HTMLElement` it
+knows it to be, which is the standard's own signature and not a loss here.
+
+Three things cross beside a handle and each has one rule. A string in is
+its bytes and their length. A string out is written by the page into a
+room the module hands out, `tsllvm_dom_room`, called from inside the import
+(a module re-entered from the page, which is wasm-bindgen's own allocator
+call), and the import answers the length, or -1 for a nullable member's
+`null`, which becomes the runtime's own `null` on this side. A listener is a
+closure this side keeps and a number the page holds: `addEventListener`
+answers that number, `removeEventListener` takes it, and an event arrives
+through `tsllvm_dom_fire` as a handle. The number is never reused, so an
+event in flight cannot land on a listener added after its own was removed.
+
+One rule about the loop, found by the fixture: a listener the program
+fires itself, `button.click()` inside one of its own calls, runs inside
+that call, and the page must not run a turn after it. It did, the loop was
+empty, and the page ended the program mid-call. `tsllvm.js` counts its
+depth in the module and schedules a turn after a listener only at depth
+zero, which is a click from a person.
+
+The generator reads the vendored files under `runtime/browser/webidl/`
+and writes five halves from one parse: the imports (`browser/dom.h`), the
+wrappers (`dom_api.c`), the runtime table, the member table under
+`tsllvm:dom/raw`, the page's side (`browser/dom.js`, loaded only where the
+module imports it) and the classes. 23 interfaces, 467 members built and
+745 declared and refused by name, each with its reason: 600 of those are
+the `on*` event-handler attributes, which `addEventListener` is the
+spelling of, and the rest are types the table cannot spell yet, `any`,
+sequences, dictionaries and promises. A member the parser cannot read
+stops the generator rather than going missing, and an `includes` naming a
+mixin not vendored does the same unless the mixin is named absent with a
+reason. Two things the model does not do: preserve identity, since the same
+node handed over twice is two handles (`isSameNode` is the DOM's own
+answer), and hold a program's exception thrown inside a listener the
+program dispatched synchronously, which the browser's `dispatchEvent`
+swallows as it does for any listener. `innerHTML` and its two siblings are
+refused on purpose: a string the page parses as markup is how a page is
+broken into. `tests/browser/dom.ts` mutates the document and reads it back,
+and every other target refuses the module by name before anything links.
+
 **What the target refuses by name** is what a page has not got: the socket
 units and everything over them, which is `node:net`, `node:http`,
 `node:http2`, `node:dgram`, `node:dns`, `node:tls`, `WebSocket`,
@@ -1156,12 +1209,11 @@ shape.
 Under the browser. `WebSocket` and `EventSource` over the page's own, which
 is the same shape `fetch` took and the same two ends: `ws.c` and
 `eventsource.c` are socket units and a page has neither the socket nor the
-need. The DOM as a surface,
-`tsllvm:dom` generated from WebIDL the way `tsllvm:gfx` is from
-`raylib.h`. It would sit over one builtin type holding a JavaScript value
-by index in a table the page keeps, a string crossing as bytes and a
-closure as a proxy that calls back through an export; the value model is
-the whole question and the generator is the rest. JSPI for the three nested pumps.
+need. The rest of the DOM: the 745 members refused by name, of which the
+types worth spelling first are `sequence`, the dictionaries an init takes
+and a `Promise` answered by the page, then the interfaces past the 23
+vendored, `HTMLButtonElement` and its siblings above all, since a program
+reaches them through `new` over a handle today. JSPI for the three nested pumps.
 High-DPI canvases, gamepads and dropped files, which the platform answers
 with nothing yet. And a run in Firefox and Safari, which nothing here has
 tried: the page uses no API either lacks, and that is a claim rather than
