@@ -530,10 +530,13 @@ impl<'a> Builder<'a> {
     /// Whether a layout records which of its properties were written, and the
     /// index of the word it records them in.
     ///
-    /// `infer::tracks_presence` says which layouts have one. The index is past
-    /// the declared fields, so the emitter's own bias for a vtable pointer
-    /// still applies and no index the MIR already names moves.
+    /// Logical metadata indices follow data fields. Class layout helpers map
+    /// them to the shared family prefix; shapes keep their trailing word.
     pub(in crate::build) fn presence_of(&self, owner: &FieldOwner) -> Option<u32> {
+        if let FieldOwner::Class(name) = owner {
+            let class = self.a.classes.get(name)?;
+            return (class.presence_words != 0).then_some(class.fields.len() as u32);
+        }
         let FieldOwner::Shape(i) = owner else { return None };
         if !crate::infer::shape_tracks_presence(self.a, *i) {
             return None;
@@ -551,14 +554,19 @@ impl<'a> Builder<'a> {
         owner: &FieldOwner,
         index: u32,
     ) -> Option<Operand> {
-        let at = self.presence_of(owner)?;
+        if let FieldOwner::Class(name) = owner
+            && !self.a.classes[name].fields[index as usize].may_be_absent()
+        {
+            return Some(Operand::Const(Const::Bool(true)));
+        }
+        let at = self.presence_of(owner)? + index / 32;
         let bits = self.into_temp(
             RValue::Load(Place::Field { base, index: at, owner: owner.clone() }),
             Ty::Num,
             Repr::Int,
         );
         let shifted = self.into_temp(
-            RValue::Binary(BinOp::Shr, bits, Operand::Const(Const::Int(i64::from(index)))),
+            RValue::Binary(BinOp::Shr, bits, Operand::Const(Const::Int(i64::from(index % 32)))),
             Ty::Num,
             Repr::Int,
         );

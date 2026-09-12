@@ -329,12 +329,7 @@ impl<'a> Builder<'a> {
             let now = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
             let now = self.into_temp(now, Ty::Unknown, Repr::F64);
             let combined = if seeded {
-                self.rt_call(
-                    "ts_suppress",
-                    vec![now],
-                    Ty::Unknown,
-                    Repr::F64,
-                )
+                self.suppressed_error(now, Operand::Copy(Place::Local(saved)))?
             } else {
                 RValue::Use(now)
             };

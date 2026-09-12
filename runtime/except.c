@@ -123,29 +123,6 @@ void ts_discard_exc(void) {
   if (e && ops && ops->drop) ops->drop(e);
 }
 
-// A disposal that threw while an exception was already in flight.
-//
-// Node makes a `SuppressedError` out of the two, whose `error` is the later of
-// them and whose `suppressed` is the earlier. There is one `Error` class here,
-// so what this builds is that class with its `name` set, which is the choice
-// `JSON.parse` already makes for a `SyntaxError`: `e.name`, `e.message` and
-// what an uncaught one prints are node's, and `e.error` and `e.suppressed` are
-// a compile error naming them rather than fields this class has slots for.
-// `crates/tsllvm/src/api/dispose.rs` is where both are declared and refused.
-//
-// The argument is borrowed: what lets it go is the release the emitted
-// code already owes. A program with no `Error` class of its own has
-// nothing to build, and the later error is what carries on, that being the one
-// a program with no error class could still have thrown.
-void *ts_suppress(void *newer) {
-  void *e = tsi_error_named("SuppressedError", "An error was suppressed during disposal");
-  if (!e) {
-    if (newer && tsi_unknown_ops && tsi_unknown_ops->dup) tsi_unknown_ops->dup(newer);
-    return newer;
-  }
-  return tsi_unknown_desc(e, tsi_error_ops ? tsi_error_ops->desc : -1);
-}
-
 // A catch pad's first act, and the reason libc++abi's own handler stack is
 // deliberately not involved. `__cxa_begin_catch` held across a handler body
 // calls `std::terminate` as soon as that body raises again, and

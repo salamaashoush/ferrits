@@ -261,6 +261,7 @@ pub trait Ret {
     /// Whether the program declares a class, for a member that rejects with
     /// one: `Promise.any` needs an `AggregateError` to exist.
     fn has_class(&self, name: &str) -> bool;
+    fn observe_class_properties(&mut self, _name: &str) {}
     fn intern_shape(&mut self, fields: Vec<crate::infer::Field>) -> u32;
     /// The same, for a layout standing for an object made without a
     /// prototype: a `SELECT`'s row is one and `console.log` prints
@@ -376,9 +377,19 @@ pub struct Member {
     pub params_from: Option<ParamsFrom>,
     pub tuple_args: &'static [usize],
     pub lower: Lower,
+    pub value: Option<crate::build::lower::ValueLowering>,
 }
 
 impl Member {
+    pub fn value_type(&self) -> Option<Ty> {
+        self.value?;
+        let params = (self.params)(&Ty::Void).into_iter()
+            .map(|ty| if ty == Ty::Void { Ty::Unknown } else { ty }).collect();
+        Some(Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
+            params, (self.ret)(&Ty::Void), self.min, false,
+        ))))
+    }
+
     /// `Ty::Void` is the receiver for a module function, which has none.
     pub fn sig(&self, recv: &Ty) -> Sig {
         Sig {
@@ -772,12 +783,14 @@ macro_rules! members {
     // word, and one written after `from` would be exactly that.
     (@hint) => { None };
     (@hint $p:ident) => { Some($p) };
+    (@value) => { None };
+    (@value $p:path) => { Some($p) };
     ($(
         $module:literal {
             $(
                 $(#[$meta:meta])*
                 $kind:ident $name:ident ( $($ptype:tt),* ) -> $ret:tt
-                    $(tuples [$($tuple:literal),*])? $(hint $hint:ident)? $(from $from:ident)? = $lower:expr ;
+                    $(tuples [$($tuple:literal),*])? $(hint $hint:ident)? $(from $from:ident)? $(value $value:path)? = $lower:expr ;
             )*
         }
     )*) => {
@@ -797,6 +810,7 @@ macro_rules! members {
                     params_from: members!(@hint $($hint)?),
                     tuple_args: &[$($($tuple),*)?],
                     lower: $lower,
+                    value: members!(@value $($value)?),
                 },
             )*)*
         ];

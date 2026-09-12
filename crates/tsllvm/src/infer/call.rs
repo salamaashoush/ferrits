@@ -128,6 +128,9 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     fn has_class(&self, name: &str) -> bool {
         self.inf.a.classes.contains_key(name)
     }
+    fn observe_class_properties(&mut self, name: &str) {
+        self.inf.a.observed_class_properties.insert(name.to_string());
+    }
     fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
         self.inf.intern_shape(fields)
     }
@@ -4296,7 +4299,7 @@ impl<'a> Infer<'a> {
             // called through it.
             if let Some((ft, declared_opt)) = self.callable_field(recv.inner(), &name) {
                 self.tc_expr(&m.object, None);
-                if ft.construct {
+                if ft.construct && !ft.callable_constructor {
                     self.err(c.span, "a constructor must be invoked with `new`");
                     return Ty::Error;
                 }
@@ -4532,24 +4535,6 @@ impl<'a> Infer<'a> {
                     // declares what its parameter is, and this one accepts
                     // every type there is. What it buys is the narrowing, and
                     // that is where the answer is actually used.
-                    // Like `Array.isArray`, this is here rather than in the
-                    // table because it accepts every type there is, and a
-                    // table member declares what its parameters are.
-                    "Object" if prop == "is" => {
-                        if c.arguments.len() != 2 {
-                            self.err(c.span, "`Object.is` takes two arguments");
-                        }
-                        let mut seen: Option<Ty> = None;
-                        for a in &c.arguments {
-                            let Some(e) = a.as_expression() else { continue };
-                            let t = self.tc_expr(e, seen.as_ref());
-                            match &seen {
-                                Some(w) => self.check(e.span(), &t, w),
-                                None => seen = Some(t),
-                            }
-                        }
-                        return Ty::Bool;
-                    }
                     // Joint Iteration, which is ES2027. It is here rather
                     // than in the table for the reason `Array.of` is: what it
                     // answers is read off the argument's own elements, one
@@ -5560,7 +5545,7 @@ impl<'a> Infer<'a> {
                     _ => None,
                 });
             if let Some((ft, declared_opt)) = proved.or_else(|| self.callable_field(&recv, &prop)) {
-                if ft.construct {
+                if ft.construct && !ft.callable_constructor {
                     self.err(c.span, "a constructor must be invoked with `new`");
                     return Ty::Error;
                 }
@@ -6043,7 +6028,7 @@ impl<'a> Infer<'a> {
         if callee.is_opt() && !c.optional {
             self.err(c.span, "this value may be null; narrow it before calling");
         }
-        if ft.construct {
+        if ft.construct && !ft.callable_constructor {
             self.err(c.span, "a constructor must be invoked with `new`");
             return Ty::Error;
         }

@@ -203,6 +203,16 @@ impl<'a> Builder<'a> {
         let (lt, rt) = (l.ty.clone(), r.ty.clone());
         let (lr, rr) = (l.repr, r.repr);
         let (l, r) = (l.o, r.o);
+        if lt.is_opt() || rt.is_opt()
+            || matches!(a, Ty::Unknown | Ty::Sum(_)) || matches!(b, Ty::Unknown | Ty::Sum(_))
+        {
+            let (lv, lt, lr) = self.convert(RValue::Use(l), lt, lr, &Ty::Unknown, Repr::F64);
+            let left = self.into_temp(lv, lt, lr);
+            let (rv, rt, rr) = self.convert(RValue::Use(r), rt, rr, &Ty::Unknown, Repr::F64);
+            let right = self.into_temp(rv, rt, rr);
+            let equal = self.sum_compare_call(left, &Ty::Unknown, right, &Ty::Unknown, 2);
+            return Ok(self.into_temp(equal, Ty::Bool, Repr::Int));
+        }
         // Two types with no value in common. The comparison is a constant and
         // the assertion is a compile-time failure waiting to happen, which is
         // still what node answers: `strictEqual(1, "1")` throws.
@@ -217,7 +227,7 @@ impl<'a> Builder<'a> {
             (Ty::Num | Ty::NumSet(_), Ty::Num | Ty::NumSet(_)) => {
                 let l = self.coerce(l, Ty::Num, lr, Repr::F64);
                 let r = self.coerce(r, Ty::Num, rr, Repr::F64);
-                let e = self.rt_call("ts_assert_num_is", vec![l, r], Ty::Bool, Repr::Int);
+                let e = self.rt_call("ts_num_same_value", vec![l, r], Ty::Bool, Repr::Int);
                 self.into_temp(e, Ty::Bool, Repr::Int)
             }
             (Ty::BigInt, Ty::BigInt) => {
@@ -239,7 +249,9 @@ impl<'a> Builder<'a> {
             // identity. That is exactly what node answers for two objects, two
             // arrays and two class instances.
             _ if a.is_ptr() && b.is_ptr() => {
-                self.into_temp(RValue::Binary(BinOp::Eq, l, r), Ty::Bool, Repr::Int)
+                let left = self.reference_identity(l, &lt);
+                let right = self.reference_identity(r, &rt);
+                self.into_temp(RValue::Binary(BinOp::Eq, left, right), Ty::Bool, Repr::Int)
             }
             _ => {
                 return err(
@@ -395,7 +407,7 @@ impl<'a> Builder<'a> {
                 let ta = self.into_temp(ta, Ty::Num, Repr::F64);
                 let tb = self.rt_call("ts_date_time", vec![r.o], Ty::Num, Repr::F64);
                 let tb = self.into_temp(tb, Ty::Num, Repr::F64);
-                let e = self.rt_call("ts_assert_num_is", vec![ta, tb], Ty::Bool, Repr::Int);
+                let e = self.rt_call("ts_num_same_value", vec![ta, tb], Ty::Bool, Repr::Int);
                 Ok(self.into_temp(e, Ty::Bool, Repr::Int))
             }
             // Two views of the same width: the length and then the bytes. One
@@ -950,6 +962,7 @@ fn same_kind(a: &Ty, b: &Ty) -> bool {
             Ty::Map(_, _) => 12,
             Ty::Set(_) => 13,
             Ty::Dict(_) => 14,
+            Ty::Fn(_) => 15,
             _ => return None,
         })
     };
@@ -1051,6 +1064,37 @@ pub fn if_error<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.terminate(Term::Unreachable);
     b.start(ok);
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+pub fn same_value_call<'a>(
+    b: &mut Builder<'a>, values: &[(Operand, Ty, Repr)], span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let side = |index: usize| {
+        let (o, ty, repr) = &values[index];
+        Side { o: o.clone(), ty: ty.clone(), repr: *repr }
+    };
+    let result = b.strict_eq(side(0), side(1), span)?;
+    Ok((RValue::Use(result), Ty::Bool, Repr::Int))
+}
+
+pub fn same_value<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let mut values = Vec::with_capacity(2);
+    for (index, argument) in cx.call.arguments.iter().enumerate() {
+        let Some(expression) = argument.as_expression() else {
+            return err(b.file, cx.span, "Object.is with spread arguments is not supported yet");
+        };
+        let (rv, ty, repr) = if b.node_ty(expression.node_id()).is_num() {
+            b.expr_as(expression, &Ty::Num, Repr::F64)?
+        } else {
+            b.expr(expression)?
+        };
+        let value = b.materialise(rv, ty.clone(), repr);
+        if index < 2 { values.push((value, ty, repr)); }
+    }
+    while values.len() < 2 {
+        values.push((Operand::Const(Const::Undef), Ty::Undef, Repr::F64));
+    }
+    same_value_call(b, &values, cx.span)
 }
 
 /// `equal`, `notEqual`, `strictEqual` and `notStrictEqual`.

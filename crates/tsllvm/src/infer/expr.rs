@@ -1533,6 +1533,9 @@ impl<'a> Infer<'a> {
                         let ObjectPropertyKind::ObjectProperty(pr) = prop else {
                             let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
                             let from = self.tc_expr(&sp.argument, Some(&Ty::Dict(Box::new(v.clone()))));
+                            if let Ty::Class(name) = from.inner() {
+                                self.a.observed_class_properties.insert(name.clone());
+                            }
                             match from.inner() {
                                 Ty::Dict(w) => {
                                     let w = (**w).clone();
@@ -1619,6 +1622,9 @@ impl<'a> Infer<'a> {
                     let ObjectPropertyKind::ObjectProperty(pr) = prop else {
                         let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
                         let from = self.tc_expr(&sp.argument, None);
+                        if let Ty::Class(name) = from.inner() {
+                            self.a.observed_class_properties.insert(name.clone());
+                        }
                         let Some(order) = self.a.enumerable_fields(from.inner()) else {
                             self.err(
                                 sp.span,
@@ -2845,6 +2851,7 @@ impl<'a> Infer<'a> {
             return Ty::Fn(Box::new(sg.as_value()));
         }
         if let Some(entry) = crate::api::find(class, prop) {
+            if let Some(ty) = entry.value_type() { return ty; }
             // Only where the table says so. This used to fire for every member
             // it found, so a class that is also a surface reported its built
             // members as unimplemented: `Error.isError` is a line in
@@ -2908,13 +2915,12 @@ impl<'a> Infer<'a> {
             Expression::StaticMemberExpression(m) => {
                 let obj = self.tc_expr(&m.object, None);
                 let name = m.property.name.as_str();
-                let Ty::Shape(idx) = obj.inner() else {
-                    return DeleteTarget::Other;
+                let fields = match obj.inner() {
+                    Ty::Shape(idx) => self.a.shapes.get(*idx as usize).map(|s| &s.fields),
+                    Ty::Class(class) => self.a.classes.get(class).map(|c| &c.fields),
+                    _ => None,
                 };
-                let Some(sh) = self.a.shapes.get(*idx as usize) else {
-                    return DeleteTarget::Other;
-                };
-                let Some(f) = sh.fields.iter().find(|f| f.name == name) else {
+                let Some(f) = fields.and_then(|fields| fields.iter().find(|f| f.name == name)) else {
                     return DeleteTarget::Other;
                 };
                 if f.ty.nullish().is_some_and(|n| n.undef) {
@@ -3057,6 +3063,9 @@ impl<'a> Infer<'a> {
             return self.static_member_ty(&c, &prop, m.span);
         }
         if let Some(g) = self.global_name(&m.object) {
+            if let Some(ty) = crate::api::find(&g, &prop).and_then(crate::api::Member::value_type) {
+                return ty;
+            }
             if g == "Math" {
                 return match prop.as_str() {
                     "PI" | "E" | "LN2" | "LN10" | "SQRT2" | "SQRT1_2" | "LOG2E" | "LOG10E" => {

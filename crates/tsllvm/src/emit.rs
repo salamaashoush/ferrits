@@ -530,6 +530,7 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(m, "@tsi_desc_ops = constant [{} x ptr] [{}]", desc_ops.len(), desc_ops.join(", "));
 
         m.push_str(&self.desc_resolve_body());
+        m.push_str(&self.desc_identity_body());
 
         // String literals are constants in read-only memory with a count of
         // zero, which is what marks them persistent so a release leaves them
@@ -588,6 +589,7 @@ impl<'a> Emitter<'a> {
             if c.polymorphic {
                 fields.push("ptr");
             }
+            fields.extend(std::iter::repeat_n("i32", c.presence_words as usize));
             fields.extend(c.fields.iter().map(|f| f.ty.ll_repr(f.repr)));
             let _ = writeln!(m, "%C.{} = type {{ {} }}", c.name, fields.join(", "));
         }
@@ -728,6 +730,7 @@ impl<'a> Emitter<'a> {
             // `new RangeError("x").name` is `"RangeError"` rather than the
             // `"Error"` an inherited constructor would have written.
             for sub in subs {
+                if sub == "SuppressedError" { continue; }
                 self.rt_used("ts_str_dup");
                 let slot = self.field_bias(&FieldOwner::Class(sub.clone()));
                 let name = self
@@ -1885,7 +1888,12 @@ impl<'a> Emitter<'a> {
                 while let Some(b) = self.a.classes.get(&root).and_then(|i| i.base.clone()) {
                     root = b;
                 }
-                format!("ts.field.{root}.{index}")
+                let info = &self.a.classes[c];
+                if index >= info.fields.len() as u32 && info.presence_words != 0 {
+                    format!("ts.presence.{root}.{}", index - info.fields.len() as u32)
+                } else {
+                    format!("ts.field.{root}.{index}")
+                }
             }
             // A tuple layout is an interned shape, from the same table, so the
             // two have to share a naming or one index would mean two sets.
@@ -3476,6 +3484,22 @@ impl<'a> Emitter<'a> {
             "\ndefine hidden i64 @tsi_desc_resolve(ptr %value, i64 %id) #0 {{\nentry:\n  %null = icmp eq ptr %value, null\n  br i1 %null, label %keep, label %type\ntype:\n  switch i64 %id, label %keep [ {} ]\nclass:\n  %at = getelementptr inbounds i8, ptr %value, i64 -4\n  %kind = load i32, ptr %at\n  %shifted = lshr i32 %kind, 8\n  %layout = and i32 %shifted, 1048575\n  switch i32 %layout, label %keep [ {} ]\n{results}keep:\n  ret i64 %id\n}}\n",
             input.join(" "), layouts.join(" ")
         )
+    }
+
+    fn desc_identity_body(&mut self) -> String {
+        let mut cases = Vec::new();
+        let mut bodies = String::new();
+        for (id, ty) in self.desc_types.clone().iter().enumerate() {
+            let helper = match ty {
+                Ty::Fn(_) => "ts_closure_identity",
+                Ty::Iface(_) => "ts_iface_identity",
+                _ => continue,
+            };
+            self.rt_used(helper);
+            cases.push(format!("i64 {id}, label %id{id}"));
+            let _ = writeln!(bodies, "id{id}:\n  %v{id} = call ptr @{helper}(ptr %value)\n  ret ptr %v{id}");
+        }
+        format!("\ndefine hidden ptr @tsi_desc_identity(ptr %value, i64 %id) #0 {{\nentry:\n  switch i64 %id, label %keep [ {} ]\n{bodies}keep:\n  ret ptr %value\n}}\n", cases.join(" "))
     }
 
     /// A `TsString` this file wrote for itself, persistent the way an interned
@@ -5414,7 +5438,14 @@ impl<'a> Emitter<'a> {
 
     fn field_ptr(&mut self, obj: &str, index: u32, owner: &FieldOwner) -> String {
         let ty = self.layout_name(owner);
-        let index = index + self.field_bias(owner);
+        let index = match owner {
+            FieldOwner::Class(class) if index >= self.a.classes[class].fields.len() as u32 => {
+                let info = &self.a.classes[class];
+                assert!(index < info.fields.len() as u32 + info.presence_words);
+                u32::from(info.polymorphic) + index - info.fields.len() as u32
+            }
+            _ => index + self.field_bias(owner),
+        };
         let p = self.t();
         self.line(format!(
             "{p} = getelementptr inbounds {ty}, ptr {obj}, i32 0, i32 {index}"
@@ -5468,7 +5499,8 @@ impl<'a> Emitter<'a> {
         let t = self.a.target;
         let vt = info.polymorphic.then(|| ll_layout("ptr", t));
         let fields = info.fields.iter().map(|f| ll_layout(f.ty.ll_repr(f.repr), t));
-        struct_layout(vt.into_iter().chain(fields)).0
+        let presence = std::iter::repeat_n(ll_layout("i32", t), info.presence_words as usize);
+        struct_layout(vt.into_iter().chain(presence).chain(fields)).0
     }
 
     /// `TsIface`, two pointers: the value and its table.
@@ -5510,16 +5542,19 @@ impl<'a> Emitter<'a> {
     fn field_bias(&self, owner: &FieldOwner) -> u32 {
         match owner {
             FieldOwner::Class(c) => {
-                u32::from(self.a.classes.get(c).is_some_and(|i| i.polymorphic))
+                self.a.classes.get(c).map_or(0, |i| u32::from(i.polymorphic) + i.presence_words)
             }
             _ => 0,
         }
     }
 
-    /// The struct index of a layout's presence word, or `None` where it has
-    /// none. It sits after the declared fields, so no index the MIR names
-    /// moves when one appears.
+    /// The physical index of the first presence word. A class family shares
+    /// its prefix; structural layouts keep metadata after their fields.
     fn presence_slot(&self, owner: &FieldOwner) -> Option<u32> {
+        if let FieldOwner::Class(class) = owner {
+            let info = self.a.classes.get(class)?;
+            return (info.presence_words != 0).then_some(u32::from(info.polymorphic));
+        }
         let FieldOwner::Shape(i) = owner else { return None };
         crate::infer::shape_tracks_presence(self.a, *i)
             .then(|| self.a.shapes.get(*i as usize).map(|sh| sh.fields.len() as u32))
@@ -5531,7 +5566,8 @@ impl<'a> Emitter<'a> {
     /// A no-op for a layout that records nothing, which is most of them, and
     /// for a field whose type cannot be `undefined`, which cannot be absent.
     fn mark_present(&mut self, obj: &str, index: u32, owner: &FieldOwner) {
-        let Some(slot) = self.presence_slot(owner) else { return };
+        let Some(first) = self.presence_slot(owner) else { return };
+        let slot = first + index / 32;
         if !self.optional_field(owner, index) {
             return;
         }
@@ -5543,7 +5579,7 @@ impl<'a> Emitter<'a> {
         let cur = self.t();
         self.line(format!("{cur} = load i32, ptr {pp}"));
         let set = self.t();
-        self.line(format!("{set} = or i32 {cur}, {}", 1u32 << index));
+        self.line(format!("{set} = or i32 {cur}, {}", 1u32 << (index % 32)));
         self.line(format!("store i32 {set}, ptr {pp}"));
     }
 
@@ -6360,6 +6396,7 @@ impl<'a> Emitter<'a> {
             FieldOwner::Class(c) => match self.a.classes.get(c) {
                 Some(info) => match info.fields.get(index as usize) {
                     Some(f) => f.ty.ll_repr(f.repr).to_string(),
+                    None if index < info.fields.len() as u32 + info.presence_words => "i32".into(),
                     None => "ptr".into(),
                 },
                 None => "ptr".into(),

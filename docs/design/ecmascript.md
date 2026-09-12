@@ -20,6 +20,31 @@ in the proposals repository do not override the published specification.
 [Ecma's publication page](https://ecma-international.org/publications-and-standards/standards/ecma-262/)
 identifies the normative HTML and edition.
 
+## Test262 execution
+
+The gate's Test262 command attempts the complete local corpus, including
+staging and ECMA-402, without a feature allowlist. Test262's own metadata
+parser supplies flags, includes, negative expectations and feature labels.
+The Rust gate owns scheduling, compilation, execution, timeouts and reports.
+Each variant has a fresh process and scratch source directory. The upstream
+assertion harness is retained, and every compiled executable is run.
+
+This first integration is diagnostic. The loader treats JavaScript files as
+modules, and cannot yet establish Test262's separate global script environment
+or install its complete host bindings. Concatenating harness files also cannot
+preserve separate script declaration instantiation and directive prologues.
+Successful execution under that environment is reported as host-incomplete,
+not conformance. Compiler refusals are failures, including negative tests:
+the compiler does not yet expose enough structured phase and exception-type
+information to certify their expected errors. Runtime negative tests likewise
+need exact constructor identity, not a match on printed error text.
+
+The report retains the corpus revision, metadata, variants and diagnostics.
+It distinguishes compilation failures, runtime failures, timeouts, unmet
+negative expectations and successful executions with host limitations. These
+counts measure attempts and execution, not an ECMAScript support percentage.
+The full corpus includes proposals outside the edition acceptance scope.
+
 ## Property enumeration
 
 `OrdinaryOwnPropertyKeys` orders array indices numerically, other strings by
@@ -48,6 +73,48 @@ This addresses string-key ordering in records. Runtime creation order for
 optional fixed-layout fields and Symbol-key enumeration require further work.
 The permutation is not a property-descriptor or Proxy implementation.
 
+## Builtin function values
+
+Direct API calls retain their existing lowering and typed fast paths. A builtin
+used as a value needs the same static closure representation as a program
+function, including one stable identity per execution agent. The canonical
+member row can supply a value-body lowering alongside its direct-call lowering.
+Its formal parameter types and result still come from that row; no second
+surface or signature table is introduced. Unconstrained direct parameters
+become unknown-valued parameters in the callable body.
+
+The callable body is ordinary MIR with the existing argument adapter and
+ownership passes. Object.is and strict assertions share SameValue comparison;
+typed numbers use the existing numeric helper, and tagged values use the
+existing sum-kind tables. Reification allocates no closure on each read.
+Methods whose callable bodies or dynamic result types are not implemented
+must remain named refusals. Function property descriptors and metadata still
+need separate conformance coverage.
+
+Function argument adapters retain the original function's identity. Tagged
+comparison and Map hashing must normalize that identity as typed comparison
+already does. Described values use a compiler-emitted switch over existing
+descriptor IDs; directly tagged functions and interface witnesses have their
+own comparison kinds. Neither path changes the callable payload or its ABI.
+Static field access and direct numeric comparisons need no descriptor lookup.
+
+## Class property presence
+
+A class field without an initializer creates an own property holding undefined;
+a TypeScript `declare` field creates none. Assignment creates an absent
+property, while deletion removes it even if reading the slot still answers
+undefined. Enumeration must distinguish those states.
+
+Presence storage must preserve the base-prefix layout invariant described in
+`classes.md`. The representation places bitmap words after a family's
+vtable pointer and before its data fields, with the same width throughout that
+family. Logical field indices continue to name data fields; shared layout
+helpers translate them to physical indices. Inference records classes reached by key enumeration and property copying.
+Families without such observations or potentially absent fields retain their
+existing layout. The bitmap is ownership-free and
+travels with object copies. It is separate from property creation order, which
+also needs tracking when deletion and reinsertion can reorder string keys.
+
 ## Remaining architectural requirements
 
 A completion's kind is independent of its value. In particular,
@@ -57,7 +124,17 @@ disposal to a throw, without testing the saved exception against undefined.
 The existing separate normal and unwind blocks can carry this distinction;
 no tagged completion allocation is needed. Suppression combines two throws
 even when either value is undefined. The distinct SuppressedError class and
-its two observable fields remain separate work.
+its two observable fields require the ordinary class and ownership machinery.
+
+SuppressedError is synthesized beside the existing native Error subclasses,
+with two hidden unknown-valued fields. Its constructor is a MIR body, so
+message coercion, throwing conversions and field ownership use the same paths
+as program constructors. Disposal allocates this class through MIR and boxes
+that typed result, replacing the C helper that discarded the earlier error.
+Reachability includes actual resource declarations, so unrelated programs do
+not gain an Error subclass merely because a comment mentions disposal.
+The broader Error property/prototype model and shadowed intrinsic bindings
+remain cumulative requirements; fixed field storage alone does not prove them.
 
 Disposal during a return, break or continue also leaves its own handler scope.
 That cleanup records the enclosing unwind depth, as a finally block already

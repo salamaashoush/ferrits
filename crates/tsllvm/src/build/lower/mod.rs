@@ -68,6 +68,10 @@ impl<'a> Cx<'a> {
 /// one `'a` and cannot be named by a `'static` table.
 pub type Lowering = for<'a> fn(&mut Builder<'a>, Cx<'a>) -> R<(RValue, Ty, Repr)>;
 
+pub type ValueLowering = for<'a> fn(
+    &mut Builder<'a>, &[(Operand, Ty, Repr)], Span,
+) -> R<(RValue, Ty, Repr)>;
+
 /// A property whose value the compiler builds. There is no call to read one
 /// from, so it takes the receiver rather than a `Cx`.
 ///

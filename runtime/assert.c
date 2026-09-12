@@ -516,12 +516,6 @@ TsString *ts_assert_error_text(void *e) {
   return m;
 }
 
-int32_t ts_assert_num_is(double a, double b) {
-  if (isnan(a) && isnan(b)) return 1;
-  if (a == 0 && b == 0) return signbit(a) == signbit(b);
-  return a == b;
-}
-
 int32_t ts_assert_bytes_eq(TsArray *a, TsArray *b) {
   if (!a || !b) return a == b;
   if (a->len != b->len || a->elem_size != b->elem_size) return 0;
@@ -559,7 +553,7 @@ static int32_t deep(void *av, void *bv, int32_t strict, int depth) {
       double x, y;
       memcpy(&x, a, sizeof x);
       memcpy(&y, b, sizeof y);
-      return ts_assert_num_is(x, y);
+      return ts_num_same_value(x, y);
     }
     case TSI_UNK_BOOL: return a == b;
     case TSI_UNK_ARR: {

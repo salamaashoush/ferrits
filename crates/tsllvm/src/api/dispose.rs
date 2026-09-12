@@ -21,11 +21,8 @@
 //! builder walks as one, and a block is. And `for (using x of xs)` binds
 //! outside the turn the disposal belongs to.
 //!
-//! `SuppressedError` is the program's own `Error` with its `name` set, which
-//! is the choice `JSON.parse` makes for a `SyntaxError`. Its `error` and
-//! `suppressed` are own properties of the instance and that class has no slots
-//! for them, so both are declared here and refused by name; `name`, `message`
-//! and what an uncaught one prints are node's.
+//! `SuppressedError` is synthesized with the native Error subclasses. Its
+//! fields and constructor use the ordinary class and MIR ownership paths.
 //!
 //! The two stacks are declared so that `new DisposableStack()` names what it
 //! is waiting on rather than reading as a class nobody wrote.
@@ -51,12 +48,4 @@ members! {
         fn disposeAsync() -> Void = Lower::Todo;
     }
 
-    // What a `dispose` that throws while an exception is already in flight
-    // produces. `error` and `suppressed` are own properties of the instance
-    // rather than of the prototype, which is why an engine dump walks past
-    // them and why they are written out here.
-    "SuppressedError" {
-        prop error() -> _ = Lower::Todo;
-        prop suppressed() -> _ = Lower::Todo;
-    }
 }

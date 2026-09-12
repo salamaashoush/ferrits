@@ -64,7 +64,14 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         // property is the only kind there is here, which is what makes
         // `ownKeys` and `Object.keys` one list rather than two.
         "has" => b.object_static(cx.call, "hasOwn", cx.ty, cx.repr),
-        "ownKeys" => b.object_static(cx.call, "keys", cx.ty, cx.repr),
+        "ownKeys" => {
+            if cx.call.arguments.first().and_then(|a| a.as_expression())
+                .is_some_and(|e| matches!(b.node_ty(e.node_id()).inner(), Ty::Class(_)))
+            {
+                return err(b.file, cx.span, "Reflect.ownKeys over classes needs complete own-property metadata");
+            }
+            b.object_static(cx.call, "keys", cx.ty, cx.repr)
+        }
         "get" => {
             let (o, ot, name) = b.reflect_target(&cx, true)?;
             if let Ty::Dict(v) = ot.inner().clone() {
@@ -161,6 +168,7 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                     ),
                 );
             };
+            let at = at + index as u32 / 32;
             let (undef, ut, ur) = b.convert(
                 RValue::Use(Operand::Const(Const::Undef)),
                 Ty::Undef,
@@ -178,7 +186,7 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 Repr::Int,
             );
             let gone = b.into_temp(
-                RValue::Binary(BinOp::BitAnd, bits, Operand::Const(Const::Int(!(1i64 << index)))),
+                RValue::Binary(BinOp::BitAnd, bits, Operand::Const(Const::Int(!(1i64 << (index % 32))))),
                 Ty::Num,
                 Repr::Int,
             );

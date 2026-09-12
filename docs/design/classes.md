@@ -44,6 +44,17 @@ and `just sanitize` rather than by `cargo build`, because two of the three
 places that agree about a class's size (`finish_layouts`, the emitter's
 struct, `field_bias`) is a build that compiles and frees the wrong bytes.
 
+Class families whose potentially absent enumerable fields are observed by key
+enumeration or property copying also reserve presence words after the vtable and before data fields. Every member of an affected
+family reserves the same number of words, including space for the largest
+layout. Base and derived accesses therefore retain constant offsets. The
+emitter, size calculation, copy path and alias metadata use that shared
+layout. Families without such fields retain their existing representation.
+An uninitialized optional field is created by its constructor; a TypeScript
+`declare` field is not. Assignment sets its bit and deletion clears it.
+Runtime reinsertion order and deletion of fields whose types exclude undefined
+remain outside this representation's current coverage.
+
 **The vtable is release-first.** The emitter writes
 `@vt.C = [ptr @ts.drop.C.C, ptr @ts.fin.C.C, ...methods]`. Slot zero is the
 exact release and slot one the same work with the count already spent,

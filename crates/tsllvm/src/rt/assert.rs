@@ -22,7 +22,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_assert_error_text", "ptr", &["ptr"], Flag::NOUNWIND),
     // `/source/flags` for a pattern the call did not write down, which is how
     // one appears in the message.
-    rt("ts_assert_num_is", "i32", &["double", "double"], Flag::NOUNWIND),
     rt("ts_assert_bytes_eq", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     // The one comparison written here rather than emitted: two of an
     // `unknown`'s six shapes are made of `unknown`, so the switch the builder

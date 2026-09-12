@@ -1481,7 +1481,7 @@ impl<'a> Builder<'a> {
         (RValue::IfaceNew { value, vtable }, want.clone(), wr)
     }
 
-    fn reference_identity(&mut self, value: Operand, ty: &Ty) -> Operand {
+    pub(in crate::build) fn reference_identity(&mut self, value: Operand, ty: &Ty) -> Operand {
         let rv = match ty.inner() {
             Ty::Iface(_) => RValue::IfaceIdentity(value),
             Ty::Fn(_) => self.rt_call("ts_closure_identity", vec![value], Ty::Undef, Repr::F64),
@@ -1614,13 +1614,24 @@ impl<'a> Builder<'a> {
         rt: &Ty,
         same: bool,
     ) -> RValue {
+        self.sum_compare_call(l, lt, r, rt, i64::from(same))
+    }
+
+    pub(in crate::build) fn sum_compare_call(
+        &mut self,
+        l: Operand,
+        lt: &Ty,
+        r: Operand,
+        rt: &Ty,
+        mode: i64,
+    ) -> RValue {
         let table = |b: &Self, t: &Ty| {
             Operand::Const(Const::Int(
                 b.a.tagged_slots(t.inner()).map_or(0, |s| crate::ty::sum_kinds(&s)),
             ))
         };
         let (ls, rs) = (table(self, lt), table(self, rt));
-        let nan = Operand::Const(Const::Bool(same));
+        let nan = Operand::Const(Const::Int(mode));
         self.rt_call("ts_sum_eq", vec![l, r, ls, rs, nan], Ty::Bool, Repr::Int)
     }
 
@@ -2918,8 +2929,9 @@ impl<'a> Builder<'a> {
                 // bit is what makes `Object.keys` and the printer agree with
                 // node about a property that is gone rather than empty.
                 if let Place::Field { base, index, owner } = &cleared
-                    && let Some(at) = self.presence_of(owner)
+                    && let Some(first) = self.presence_of(owner)
                 {
+                    let at = first + index / 32;
                     let bits = self.into_temp(
                         RValue::Load(Place::Field {
                             base: *base,
@@ -2929,7 +2941,7 @@ impl<'a> Builder<'a> {
                         Ty::Num,
                         Repr::Int,
                     );
-                    let mask = !(1i64 << index);
+                    let mask = !(1i64 << (index % 32));
                     let gone = self.into_temp(
                         RValue::Binary(BinOp::BitAnd, bits, Operand::Const(Const::Int(mask))),
                         Ty::Num,

@@ -1005,8 +1005,11 @@ uint32_t tsi_sum_hash(void *p, int64_t slots) {
       memcpy(&id, x, sizeof id);
       memcpy(&held, (const char *)x + 8, sizeof held);
       if (id == tsi_bigint_desc) return tsi_bigint_hash((const TsBigInt *)held);
+      if (tsi_desc_identity) held = tsi_desc_identity(held, id);
       return addr_hash(held);
     }
+    case TSI_SUM_FN: return addr_hash(ts_closure_identity(x));
+    case TSI_SUM_IFACE: return addr_hash(ts_iface_identity(x));
     default: return addr_hash(x);
   }
 }

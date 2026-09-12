@@ -62,8 +62,24 @@ throwing undefined. The corrected disposal control flow distinguishes a throw
 from normal completion without inspecting its value. The regression also
 found that disposal during return, break or continue could enter its own
 handler and dispose twice; cleanup now uses the enclosing unwind depth.
-`tests/conformance/using_undefined.ts` covers both failures. SuppressedError's
-distinct class and observable `error` and `suppressed` fields remain missing.
+`tests/conformance/using_undefined.ts` covers both failures. The current
+SuppressedError implementation synthesizes an Error subclass and constructs
+its payload fields through MIR. Its focused native conformance and TypeScript
+checks pass in `/tmp/tsllvm-suppressed-third.log`. The next focused run passed
+11 checks across native, real browser, Wasm, RC, sanitizers and TypeScript;
+its log is `/tmp/tsllvm-suppressed-focused.log`. The regression also exposed an unrelated tagged-value identity
+bug in `assert.strictEqual`, now routed through the shared comparison helper.
+Its dedicated fixture passed the same 11 target and ownership checks in
+`/tmp/tsllvm-assert-unknown-focused.log`. These runs used compiler `c02c3bf771`;
+later constructor-value and class-layout changes still require verification.
+
+`tests/conformance/class_property_order.ts` exposes missing class property
+presence: an uninitialized optional field exists, a `declare` field does not,
+and deletion must remove the former. Class presence storage and deletion now
+pass the focused native, browser, Wasm, RC, sanitizer and TypeScript checks
+recorded in `/tmp/tsllvm-class-presence-focused.log`. Later changes restrict
+presence metadata to observed class families. None of these changes is covered
+by the earlier full gate result below.
 
 The ledger enumerates engine-visible members and compile probes. It does not
 prove algorithms, early errors or complete syntax. The ES2026 reviver-context
@@ -120,12 +136,42 @@ Leak and commit-message lint passed. Prose lint retained findings already
 present in the previous documents and generated lists, plus a cadence
 advisory on the new design document, reviewed as reference prose.
 
-No Test262 harness test was executed. One Object.keys ordering scenario was
-adapted into the typed regression. The pinned checkout contains 23,726
-JavaScript files under `language`, 23,814 under `built-ins` and 1,086 under
-`annexB`, excluding files ending in `_FIXTURE.js`. These raw file counts do
-not account for flags, editions or harness requirements. The 3,357 `intl402`
-and 1,483 `staging` files are separate inventory scope.
+The diagnostic Test262 runner enumerates 53,582 test files and 102,926
+variants from the pinned checkout, excluding filenames containing `_FIXTURE`.
+It includes staging and ECMA-402 without treating them as edition requirements.
+A focused numeric run attempted 301 variants; all failed compilation, including
+unannotated parameters in the upstream assertion harness. Its report is
+`/tmp/tsllvm-test262-numeric.json`.
+
+The unfiltered run was stopped at the user's request before completion. Its
+log is `/tmp/tsllvm-test262-full.log`; it produced no completed JSON report.
+Eight compiler processes were stuck on inheritance cycles reached while
+checking catch bindings. The existing inheritance diagnostic could not finish
+because `derives_from` walked the cycle indefinitely. The walk is now bounded,
+and `tests/types/t_class_cycle_catch.ts` retains the regression. This fix has
+not been rebuilt or executed since the stop request.
+
+Test262 is never included by default. `cargo gate ready --test262 PATH`
+explicitly opts in; `cargo gate test262 PATH` runs only the diagnostic corpus.
+There are no certified Test262 passes. Script environments, host bindings and
+negative-error phase/type reporting remain incomplete.
+
+## Requested stopping point
+
+The user requested a local commit and push, then explicitly stopped further
+Test262 runs. No further test runs were started. The latest function-identity
+and inheritance-cycle fixes, and the explicit Test262 flag, remain unverified.
+The last completed release rebuild is logged in
+`/tmp/tsllvm-same-value-optional-build.log`. Subsequent native execution exposed
+function identity differences between argument adapters; the shared comparison
+and Map hashing changes address that failure but have not been rebuilt.
+
+The new Test262 runner initially passed four unit tests. Raw-module handling
+and the later opt-in flag changed after that run. No final `just ready` was
+run on this stopping-point tree. Earlier full-gate results below apply only
+to their recorded compiler state. The ledger also needs regeneration after
+the unverified compiler changes; its committed counts are the earlier probe
+results, not evidence for the new work.
 
 ## Performance
 

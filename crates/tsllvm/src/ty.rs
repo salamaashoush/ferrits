@@ -1191,9 +1191,10 @@ pub struct FnTy {
     pub properties: Option<u32>,
     pub params: Vec<Ty>,
     pub ret: Ty,
-    /// A construct signature is invoked with `new`, not an ordinary call.
+    /// A construct signature has a `new` entry.
     /// Its runtime entry returns the newly constructed instance.
     pub construct: bool,
+    pub callable_constructor: bool,
     /// An abstract constructor may be used as a base but cannot be invoked.
     pub abstract_construct: bool,
     /// How few arguments a call may pass. `.opt()` is `opt_with(Nullish::UNDEF)`,
@@ -1304,6 +1305,13 @@ impl<'s> ArgumentTypes<'s> {
 }
 
 impl FnTy {
+    pub fn invocation_assignable_to(&self, target: &Self) -> bool {
+        (!target.construct || self.construct)
+            && (target.construct || !self.construct || self.callable_constructor)
+            && (!target.callable_constructor || self.callable_constructor)
+            && (!self.abstract_construct || target.abstract_construct)
+    }
+
     pub fn parameter_tuple(&self, start: usize) -> TupleTy {
         let mut tuple = TupleTy::default();
         for (i, ty) in self.params.iter().enumerate().skip(start) {
@@ -1349,14 +1357,14 @@ impl FnTy {
     /// Every parameter required, which is what a type says where nothing has
     /// told it which ones were written with a `?`.
     pub fn new(params: Vec<Ty>, ret: Ty) -> FnTy {
-        FnTy { properties: None, min_args: params.len(), params, ret, construct: false, abstract_construct: false, rest: false, overloads: None, any: false, this_param: None }
+        FnTy { properties: None, min_args: params.len(), params, ret, construct: false, callable_constructor: false, abstract_construct: false, rest: false, overloads: None, any: false, this_param: None }
     }
 
     /// For a parameter list read off the source, which is the only place that
     /// knows either of these: how few arguments a call may pass, and whether
     /// the last parameter collects the rest of them.
     pub fn with_rest(params: Vec<Ty>, ret: Ty, min_args: usize, rest: bool) -> FnTy {
-        FnTy { properties: None, params, ret, construct: false, abstract_construct: false, min_args, rest, overloads: None, any: false, this_param: None }
+        FnTy { properties: None, params, ret, construct: false, callable_constructor: false, abstract_construct: false, min_args, rest, overloads: None, any: false, this_param: None }
     }
 
     /// `Function`: everything in, packed into one array, and a tagged word
@@ -1367,7 +1375,7 @@ impl FnTy {
             params: vec![Ty::Array(Box::new(Ty::Unknown))],
             ret: Ty::Unknown,
             properties: None,
-            construct: false, abstract_construct: false,
+            construct: false, callable_constructor: false, abstract_construct: false,
             min_args: 0,
             rest: true,
             overloads: None,
@@ -1378,8 +1386,8 @@ impl FnTy {
 }
 
 impl FnTy {
-    fn storage_key(&self) -> (&[Ty], &Ty, bool, bool, bool, bool, Option<u32>) {
-        (&self.params, &self.ret, self.rest, self.construct, self.abstract_construct,
+    fn storage_key(&self) -> (&[Ty], &Ty, bool, bool, bool, bool, bool, Option<u32>) {
+        (&self.params, &self.ret, self.rest, self.construct, self.callable_constructor, self.abstract_construct,
             self.this_param.is_some(), self.properties)
     }
 }
@@ -2010,7 +2018,7 @@ impl Ty {
             // asks for. That is ordinary return covariance and it is the only
             // direction that is sound: the parameters have to match exactly,
             // because a caller passes what the target's type promised.
-            (Ty::Fn(a), Ty::Fn(b)) if a.construct != b.construct || (a.abstract_construct && !b.abstract_construct) => false,
+            (Ty::Fn(a), Ty::Fn(b)) if !a.invocation_assignable_to(b) => false,
             (Ty::Fn(a), Ty::Fn(b)) if b.properties.is_some() && a.properties != b.properties => false,
             (Ty::Fn(a), Ty::Fn(b)) if a.params == b.params => a.ret.assignable_to(&b.ret),
             // `Function` is every function, which is the one place a
@@ -3135,6 +3143,8 @@ pub const SUM_KIND_STR: i64 = 1;
 pub const SUM_KIND_NUM: i64 = 2;
 pub const SUM_KIND_DESC: i64 = 3;
 pub const SUM_KIND_BIGINT: i64 = 4;
+pub const SUM_KIND_FN: i64 = 5;
+pub const SUM_KIND_IFACE: i64 = 6;
 
 pub fn sum_kinds(slots: &[(Ty, SumSlot, u8)]) -> i64 {
     let mut table = SUM_IS_TAGGED;
@@ -3145,6 +3155,8 @@ pub fn sum_kinds(slots: &[(Ty, SumSlot, u8)]) -> i64 {
             SumSlot::Ptr => match m {
                 Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => SUM_KIND_STR,
                 Ty::BigInt => SUM_KIND_BIGINT,
+                Ty::Fn(_) => SUM_KIND_FN,
+                Ty::Iface(_) => SUM_KIND_IFACE,
                 _ => SUM_KIND_WORD,
             },
             SumSlot::Null | SumSlot::Bool => SUM_KIND_WORD,

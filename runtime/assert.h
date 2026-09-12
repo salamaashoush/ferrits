@@ -67,7 +67,6 @@ TsString *ts_assert_error_text(void *e);
 // `Object.is`, which is what `strictEqual` compares two numbers with: `NaN` is
 // equal to itself and `0` is not equal to `-0`. Both were measured against
 // node rather than read off documentation that says `===`.
-int32_t ts_assert_num_is(double a, double b);
 
 // Two views of one width, by length and then by bytes.
 int32_t ts_assert_bytes_eq(TsArray *a, TsArray *b);

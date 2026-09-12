@@ -251,6 +251,12 @@ impl<'a> Builder<'a> {
             };
             return Ok((rv, ty, repr));
         }
+        if let Ty::Class(class) = at.inner()
+            && prop == "keys" && !own_names
+        {
+            let rv = self.class_keys(&o, class, ty.clone(), c.span)?;
+            return Ok((rv, ty, Repr::F64));
+        }
         let Ty::Shape(idx) = at.inner().clone() else {
             return err(self.file, 
                 c.span,
@@ -279,7 +285,7 @@ impl<'a> Builder<'a> {
             .filter_map(|k| shape.fields.iter().position(|f| &f.name == k))
             .collect();
         if prop == "keys" {
-            let rv = self.shape_keys(&o, idx, &order, &shape, ty.clone(), c.span)?;
+            let rv = self.layout_keys(&o, FieldOwner::Shape(idx), &order, &shape.fields, ty.clone(), c.span)?;
             return Ok((rv, ty, Repr::F64));
         }
         let Some(base) = o.local() else {
@@ -584,17 +590,66 @@ impl<'a> Builder<'a> {
     /// not a constant: `Object.keys({ y: 2 } as { x?: number; y: number })` is
     /// `["y"]`, and only the object knows. Everything else keeps the constant
     /// array, which is most objects.
-    fn shape_keys(
+    fn class_keys(&mut self, object: &Operand, class: &str, ty: Ty, span: Span) -> R<RValue> {
+        let mut variants = Vec::new();
+        for candidate in &self.a.class_order {
+            if !self.a.instantiated.contains(candidate)
+                || !crate::infer::Infer::derives_from(self.a, candidate, class)
+            { continue; }
+            let fields = self.a.classes[candidate].fields.clone();
+            let order: Vec<_> = self.a.enumerable_fields(&Ty::Class(candidate.clone())).unwrap_or_default()
+                .iter().filter(|field| !field.name.starts_with("@@"))
+                .filter_map(|field| fields.iter().position(|f| f.name == field.name)).collect();
+            variants.push((FieldOwner::Class(candidate.clone()), fields, order));
+        }
+        if variants.is_empty() {
+            return err(self.file, span, "Object.keys has no reachable class instance");
+        }
+        let names = |fields: &[crate::infer::Field], order: &[usize]| {
+            order.iter().map(|&i| (fields[i].name.clone(), fields[i].may_be_absent())).collect::<Vec<_>>()
+        };
+        let first = names(&variants[0].1, &variants[0].2);
+        if variants.len() == 1 || (!first.iter().any(|(_, optional)| *optional)
+            && variants.iter().all(|(_, fields, order)| names(fields, order) == first))
+        {
+            let (owner, fields, order) = variants.remove(0);
+            return self.layout_keys(object, owner, &order, &fields, ty, span);
+        }
+        let out = self.temp(ty.clone(), Repr::F64);
+        let join = self.fresh();
+        let default = self.fresh();
+        let mut arms = Vec::new();
+        let mut plan = Vec::new();
+        for (owner, fields, order) in variants {
+            let id = self.a.layout_id(&owner).expect("numbered class layout");
+            let block = self.fresh();
+            arms.push((Const::Int(i64::from(id)), block));
+            plan.push((block, owner, fields, order));
+        }
+        let tag = self.into_temp(RValue::UnionIndex(object.clone()), Ty::Num, Repr::Int);
+        self.terminate(Term::Switch { scrutinee: tag, arms, default });
+        for (block, owner, fields, order) in plan {
+            self.start(block);
+            let keys = self.layout_keys(object, owner, &order, &fields, ty.clone(), span)?;
+            self.emit(StmtKind::Assign(Place::Local(out), keys));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
+        self.terminate(Term::Unreachable);
+        self.start(join);
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    }
+
+    fn layout_keys(
         &mut self,
         o: &Operand,
-        idx: u32,
+        owner: FieldOwner,
         order: &[usize],
-        shape: &crate::infer::Shape,
+        fields: &[crate::infer::Field],
         ty: Ty,
         span: Span,
     ) -> R<RValue> {
-        let owner = FieldOwner::Shape(idx);
-        if self.presence_of(&owner).is_some() {
+        if order.iter().any(|&i| fields[i].may_be_absent()) && self.presence_of(&owner).is_some() {
             let Some(base) = o.local() else {
                 return err(self.file, span, "this object is not supported yet in the MIR builder");
             };
@@ -604,7 +659,7 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             );
             for &i in order {
-                let name = self.intern(&shape.fields[i].name);
+                let name = self.intern(&fields[i].name);
                 let name = Operand::Const(Const::Str(name));
                 let Some(cond) = self.is_present(base, &owner, i as u32) else { continue };
                 let then_b = self.fresh();
@@ -619,7 +674,7 @@ impl<'a> Builder<'a> {
         }
         let mut items = Vec::new();
         for &i in order {
-            let s = self.intern(&shape.fields[i].name);
+            let s = self.intern(&fields[i].name);
             items.push(Operand::Const(Const::Str(s)));
         }
         Ok(RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false })

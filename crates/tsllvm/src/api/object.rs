@@ -64,6 +64,8 @@ members! {
     }
 
     "Object" {
+        rest is(_, _) -> Bool value crate::build::lower::assert::same_value_call =
+            Lower::Custom(crate::build::lower::assert::same_value);
         // The property order these three agree on is the layout order, which
         // is what `for...in` walks too.
         fn keys(_) -> _ from keys_ty = Lower::Custom(crate::build::lower::object::statik);
@@ -236,7 +238,13 @@ fn applied_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 fn keys_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    if dict_value(r).is_none() {
+    let class = if let Some(Ty::Class(name)) = r.args().first().map(Ty::inner).cloned() {
+        if r.has_class(&name) {
+            r.observe_class_properties(&name);
+            true
+        } else { false }
+    } else { false };
+    if dict_value(r).is_none() && !class {
         shape_of(r, "keys")?;
     }
     Ok(Ty::Array(Box::new(Ty::Str)))
@@ -262,6 +270,9 @@ fn entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// the divergence this pair of forms exists to avoid.
 fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let args = r.args().to_vec();
+    for source in args.iter().skip(1) {
+        if let Ty::Class(name) = source.inner() { r.observe_class_properties(name); }
+    }
     let Some(target) = args.first() else {
         return Err("`Object.assign` needs a target".into());
     };

@@ -1653,6 +1653,31 @@ impl<'a> Builder<'a> {
     /// Split out so a class whose name a builtin also has can reach it before
     /// the arms above, which is the same rule `tc_new` follows: the two halves
     /// are written by hand and have to agree about which one a name means.
+    pub(in crate::build) fn suppressed_error(&mut self, error: Operand, suppressed: Operand) -> R<RValue> {
+        let class = "SuppressedError";
+        if !self.a.synth_errors.iter().any(|name| name == class) {
+            return err(self.file, self.span, "disposal requires the intrinsic SuppressedError class");
+        }
+        let ty = Ty::Class(class.into());
+        let object = self.into_temp(
+            RValue::New { class: class.into(), args: Vec::new(), on_stack: false, ctor: false },
+            ty.clone(), Repr::F64,
+        );
+        let message = self.intern("An error was suppressed during disposal");
+        let (message, mt, mr) = self.convert(
+            RValue::Use(Operand::Const(Const::Str(message))), Ty::Str, Repr::F64,
+            &Ty::Unknown, Repr::F64,
+        );
+        let message = self.materialise(message, mt, mr);
+        let call = self.call_with(
+            Callee::Static(format!("ts.{class}.ctor")),
+            vec![object.clone(), error, suppressed, message, Operand::Const(Const::Int(3))],
+            Ty::Void, Repr::Int,
+        );
+        self.emit(StmtKind::Eval(call));
+        Ok(self.convert(RValue::Use(object), ty, Repr::F64, &Ty::Unknown, Repr::F64).0)
+    }
+
     fn new_class_expr(
         &mut self,
         cname: String,
@@ -1786,13 +1811,21 @@ impl<'a> Builder<'a> {
                 RValue::Use(load),
             ));
         }
-        if let Some(at) = self.presence_of(&owner) {
-            let bits = self.into_temp(
-                RValue::Load(Place::Field { base, index: at, owner: owner.clone() }),
-                Ty::Num,
-                Repr::Int,
-            );
-            self.emit(StmtKind::Assign(Place::Field { base: slot, index: at, owner }, RValue::Use(bits)));
+        if let Some(first) = self.presence_of(&owner) {
+            let words = match &owner {
+                FieldOwner::Class(class) => self.a.classes[class].presence_words,
+                _ => 1,
+            };
+            for at in first..first + words {
+                let bits = self.into_temp(
+                    RValue::Load(Place::Field { base, index: at, owner: owner.clone() }),
+                    Ty::Num,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: slot, index: at, owner: owner.clone() }, RValue::Use(bits),
+                ));
+            }
         }
         Ok(())
     }

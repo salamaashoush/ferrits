@@ -927,48 +927,6 @@ impl<'a> Builder<'a> {
                     // is one compare. Anything else settles it at compile
                     // time, and the argument is still evaluated because
                     // `Array.isArray(f())` calls `f`.
-                    // `===` everywhere but the two places the
-                    // specification calls SameValue and StrictEquals
-                    // apart, and both of them are about numbers: NaN is
-                    // the same value as itself and +0 is not the same
-                    // value as -0. Every other type answers the comparison
-                    // it already had.
-                    "Object" if prop == "is" => {
-                        let Some(a) = c.arguments.first().and_then(|x| x.as_expression())
-                        else {
-                            return err(self.file, m.span, "`Object.is` takes two arguments");
-                        };
-                        let Some(b) = c.arguments.get(1).and_then(|x| x.as_expression())
-                        else {
-                            return err(self.file, m.span, "`Object.is` takes two arguments");
-                        };
-                        let want = self.node_ty(a.node_id()).inner().clone();
-                        // Both sides as doubles where either is a number,
-                        // and not through whatever representation the
-                        // operands happened to have: the integer form has
-                        // no negative zero, so `Object.is(0, -0)` would
-                        // have compared 0 against 0 and answered `true`.
-                        let (arv, at, ar) = if want.is_num() {
-                            self.expr_as(a, &Ty::Num, Repr::F64)?
-                        } else {
-                            self.expr(a)?
-                        };
-                        let ao = self.materialise(arv, at, ar);
-                        let (brv, bt, br) = if want.is_num() {
-                            self.expr_as(b, &Ty::Num, Repr::F64)?
-                        } else {
-                            self.expr_as(b, &want, ar)?
-                        };
-                        let bo = self.materialise(brv, bt, br);
-                        let rv = if want.is_num() {
-                            self.rt_call("ts_num_same_value", vec![ao, bo], Ty::Bool, Repr::Int)
-                        } else if want == Ty::Str {
-                            self.rt_call("ts_str_eq", vec![ao, bo], Ty::Bool, Repr::Int)
-                        } else {
-                            RValue::Binary(BinOp::Eq, ao, bo)
-                        };
-                        return Ok((rv, Ty::Bool, Repr::Int));
-                    }
                     "Array" if prop == "isArray" => {
                         let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
                         else {
@@ -2138,6 +2096,11 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn fn_as_value(&mut self, key: &str, sig: &FnSig) -> (RValue, Ty, Repr) {
         self.fn_thunks.insert(key.to_string());
         let ty = Ty::Fn(Box::new(sig.as_value()));
+        let value = self.static_closure(format!("ts.{key}.thunk"), sig.function_kind);
+        (value, ty, Repr::F64)
+    }
+
+    fn static_closure(&mut self, func: String, function_kind: crate::ty::FunctionKind) -> RValue {
         let env_shape = match self.envs.iter().position(|s| s.is_empty()) {
             Some(i) => i as u32,
             None => {
@@ -2145,11 +2108,45 @@ impl<'a> Builder<'a> {
                 (self.envs.len() - 1) as u32
             }
         };
-        (
-            RValue::Closure { func: format!("ts.{key}.thunk"), env: Vec::new(), env_shape, kind: ClosureKind::Static, function_kind: sig.function_kind },
-            ty,
-            Repr::F64,
-        )
+        RValue::Closure { func, env: Vec::new(), env_shape, kind: ClosureKind::Static, function_kind }
+    }
+
+    pub(in crate::build) fn api_as_value(
+        &mut self, member: &'static crate::api::Member, span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(Ty::Fn(signature)) = member.value_type() else {
+            return err(self.file, span, format!("{}.{} is not available as a function value", member.surface, member.name));
+        };
+        let lower = member.value.expect("callable API member");
+        let symbol = format!("ts.api.{}.{}.value", sanitise(member.surface), sanitise(member.name));
+        if !self.extra.iter().any(|body| body.name == symbol) {
+            let saved = self.swap_out();
+            self.unwind_entry.clear();
+            self.body = Body::new(symbol.clone(), (signature.ret.clone(), Repr::F64));
+            let env = self.body.new_local(Ty::Undef, Repr::F64, None);
+            self.body.params.push(env);
+            let mut values = Vec::new();
+            for ty in &signature.params {
+                let local = self.body.new_local(ty.clone(), Repr::F64, None);
+                self.body.params.push(local);
+                values.push((Operand::Copy(Place::Local(local)), ty.clone(), Repr::F64));
+            }
+            self.reserve_argc(signature.min_args < signature.params.len());
+            let entry = self.fresh();
+            self.start_entry(entry);
+            let result = lower(self, &values, span);
+            if let Ok((rv, ty, repr)) = &result {
+                let (rv, ty, repr) = self.convert(rv.clone(), ty.clone(), *repr, &signature.ret, Repr::F64);
+                let value = self.into_temp(rv, ty, repr);
+                self.terminate(Term::Return(Some(value)));
+            }
+            let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.swap_in(saved);
+            result?;
+            self.extra.push(body);
+        }
+        let value = self.static_closure(symbol, crate::ty::FunctionKind::NonConstructor);
+        Ok((value, Ty::Fn(signature), Repr::F64))
     }
 
     fn module_call(
@@ -2907,6 +2904,7 @@ impl<'a> Builder<'a> {
         let Some(m) = crate::api::find(module, name) else {
             return err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"));
         };
+        if m.value.is_some() { return self.api_as_value(m, span); }
         // The one property whose type is the asking file's rather than the
         // table's, through the same helper the checker asks.
         let ret = crate::infer::port_property(self.a, self.file, module, name)

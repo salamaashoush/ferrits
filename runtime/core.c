@@ -644,10 +644,9 @@ static void desc_parts(const void *bare, int64_t *id, void **held) {
 // makes this one function rather than a family: `unknown` and `string | number`
 // hand the string different tags and the same kind.
 //
-// `nan_eq` picks between the two comparisons the language has. `===` says
-// `NaN` is not itself; `SameValueZero`, which is what a collection looks a key
-// up by and what `Array.prototype.includes` scans with, says it is.
-int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t nan_eq) {
+// Mode zero is strict equality, one is SameValueZero, and two is SameValue.
+// The latter distinguishes signed zeros; both consider NaN equal to itself.
+int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t mode) {
   uintptr_t aw = (uintptr_t)a;
   uintptr_t bw = (uintptr_t)b;
   // `undefined` is the null pointer, and it is equal to nothing else.
@@ -656,19 +655,23 @@ int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t nan_eq) {
   int kb = TSI_SUM_KIND(sb, bw & 7);
   void *x = (void *)(aw & ~(uintptr_t)7);
   void *y = (void *)(bw & ~(uintptr_t)7);
-  // A described box against a member the other sum names outright. `Date` has
-  // a tag of its own in `Date | string` and no word to name it in an
-  // `unknown`, so one side is a box and the other is the object itself. Only
-  // the two kinds a box can hold are unwrapped into: a string and a number are
-  // members in their own right and never reach one.
-  if (ka == TSI_SUM_DESC && (kb == TSI_SUM_WORD || kb == TSI_SUM_BIGINT)) {
+  if (ka == TSI_SUM_DESC) {
     int64_t id;
     desc_parts(x, &id, &x);
-    ka = kb;
-  } else if (kb == TSI_SUM_DESC && (ka == TSI_SUM_WORD || ka == TSI_SUM_BIGINT)) {
+    if (tsi_desc_identity) x = tsi_desc_identity(x, id);
+    ka = id == tsi_bigint_desc ? TSI_SUM_BIGINT : TSI_SUM_WORD;
+  } else if (ka == TSI_SUM_FN || ka == TSI_SUM_IFACE) {
+    x = ka == TSI_SUM_FN ? ts_closure_identity(x) : ts_iface_identity(x);
+    ka = TSI_SUM_WORD;
+  }
+  if (kb == TSI_SUM_DESC) {
     int64_t id;
     desc_parts(y, &id, &y);
-    kb = ka;
+    if (tsi_desc_identity) y = tsi_desc_identity(y, id);
+    kb = id == tsi_bigint_desc ? TSI_SUM_BIGINT : TSI_SUM_WORD;
+  } else if (kb == TSI_SUM_FN || kb == TSI_SUM_IFACE) {
+    y = kb == TSI_SUM_FN ? ts_closure_identity(y) : ts_iface_identity(y);
+    kb = TSI_SUM_WORD;
   }
   if (ka != kb) return 0;
   switch (ka) {
@@ -681,18 +684,10 @@ int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t nan_eq) {
       // already. Comparing the cells instead would answer the first one true
       // for a value copied from a variable. A collection asks the other
       // question, `SameValueZero`, where a key of `NaN` does find itself.
-      return p == q || (nan_eq && p != p && q != q);
+      if (mode == 2) return ts_num_same_value(p, q);
+      return p == q || (mode && p != p && q != q);
     }
     case TSI_SUM_BIGINT: return ts_bigint_cmp(x, y) == 0;
-    case TSI_SUM_DESC: {
-      int64_t ia, ib;
-      void *va, *vb;
-      desc_parts(x, &ia, &va);
-      desc_parts(y, &ib, &vb);
-      if (va == vb) return 1;
-      if (ia != ib || ia != tsi_bigint_desc) return 0;
-      return ts_bigint_cmp(va, vb) == 0;
-    }
     default: return x == y;
   }
 }

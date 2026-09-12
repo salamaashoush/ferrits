@@ -263,10 +263,8 @@ impl Field {
 /// with no such property has nothing that can be absent and pays nothing,
 /// which is most of them.
 ///
-/// Only a structural layout. A class declares its fields, and a declared field
-/// is an own property in JavaScript whether or not the constructor assigned
-/// it: `class C { x?: number }` answers `["x"]` to `Object.keys`. So a class
-/// has nothing to record and carries no word.
+/// Classes use family-wide presence storage so inherited fields keep their
+/// offsets across the hierarchy.
 pub fn tracks_presence(fields: &[Field]) -> bool {
     fields.len() <= 32 && fields.iter().any(Field::may_be_absent)
 }
@@ -325,6 +323,7 @@ pub struct StackCall {
 
 #[derive(Clone)]
 pub struct ClassInfo {
+    pub presence_words: u32,
     pub name: String,
     pub base: Option<String>,
     pub fields: Vec<Field>,
@@ -1320,7 +1319,9 @@ impl Analysis {
             }
             Ty::Class(c) => {
                 let ci = self.classes.get(c)?;
-                Some(ci.fields.iter().filter(|f| ci.enumerable(&f.name)).cloned().collect())
+                let mut fields: Vec<_> = ci.fields.iter().filter(|f| ci.enumerable(&f.name)).cloned().collect();
+                fields.sort_by_key(|field| decl::key_index(&field.name).unwrap_or(u64::MAX));
+                Some(fields)
             }
             _ => None,
         }
@@ -1396,6 +1397,7 @@ pub struct Analysis {
     pub fns: HashMap<String, FnSig>,
     pub classes: HashMap<String, ClassInfo>,
     pub class_order: Vec<String>,
+    pub observed_class_properties: HashSet<String>,
     /// Computed-member nodes whose index is provably within bounds.
     pub unchecked: HashSet<NodeId>,
     /// The `Boolean` of `filter(Boolean)`, at the nodes where it stands for a

@@ -333,6 +333,9 @@ impl<'a> Builder<'a> {
             {
                 return Ok(self.fn_as_value(&key, &sig));
             }
+            if let Some(member) = crate::api::find(&c, prop).filter(|m| m.value.is_some()) {
+                return self.api_as_value(member, m.span);
+            }
             return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));
         }
         if matches!(&m.object, Expression::ImportMeta(_)) {
@@ -367,6 +370,11 @@ impl<'a> Builder<'a> {
         // `Int32Array.BYTES_PER_ELEMENT` is. Reached through the same path a
         // module's property is, because a static surface and a module differ
         // only in whether a program may import one.
+        if let Some(global) = self.global_name(&m.object)
+            && let Some(member) = crate::api::find(&global, prop).filter(|m| m.value.is_some())
+        {
+            return self.api_as_value(member, m.span);
+        }
         if let Some(global) = self.global_name(&m.object)
             && crate::api::property(&global, prop).is_some()
             && let Some(surface) = crate::api::surface_name(&global)

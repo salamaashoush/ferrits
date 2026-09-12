@@ -349,7 +349,7 @@ impl TypeRelation<'_> {
             (Ty::Promise(a), Ty::Promise(b)) if **a == Ty::Never || **b == Ty::Never => true,
             (Ty::Promise(a), Ty::Promise(b)) => self.compatible(a, b),
             (Ty::Fn(a), Ty::Fn(b)) => {
-                if a.construct != b.construct || (a.abstract_construct && !b.abstract_construct) {
+                if !a.invocation_assignable_to(b) {
                     return false;
                 }
                 if let Some(want) = b.properties {

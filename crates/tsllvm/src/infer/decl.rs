@@ -805,6 +805,7 @@ impl<'a> Infer<'a> {
         match dep {
             Dep::Builtin(m) => match crate::infer::port_property(&self.a, self.file, m, prop)
                 .or_else(|| crate::api::property(m, prop))
+                .or_else(|| crate::api::find(m, prop).and_then(crate::api::Member::value_type))
             {
                 Some(t) => t,
                 None => {
@@ -5466,7 +5467,7 @@ impl<'a> Infer<'a> {
                         self.err(span, format!("`{n}` needs a function, got `{}`", self.a.show(&t)));
                         return Ty::Error;
                     };
-                    if f.construct {
+                    if f.construct && !f.callable_constructor {
                         self.err(span, format!("`{n}` needs a call signature, not a construct signature"));
                         return Ty::Error;
                     }
@@ -7123,6 +7124,7 @@ impl<'a> Infer<'a> {
         self.a.classes.insert(
             "Error".into(),
             ClassInfo {
+                presence_words: 0,
                 field_origins: HashMap::default(),
                 constructor_surface: None,
                 name: "Error".into(),
@@ -7171,6 +7173,10 @@ impl<'a> Infer<'a> {
             },
         );
         self.a.error_string_methods.insert("@ts.Error.toString".into(), "Error".into());
+        let error = self.a.classes.get_mut("Error").expect("registered Error");
+        let mut signature = error.constructor_type();
+        signature.callable_constructor = true;
+        error.constructor_surface = Some(signature);
         self.a.builtin_error = true;
         // The runtime is handed this layout and its vtable and fills one in
         // itself, so an `Error` exists whether or not the program writes
@@ -7215,6 +7221,7 @@ impl<'a> Infer<'a> {
         self.a.classes.insert(
             "AggregateError".into(),
             ClassInfo {
+                presence_words: 0,
                 field_origins: HashMap::default(),
                 constructor_surface: None,
                 name: "AggregateError".into(),
@@ -7282,6 +7289,7 @@ impl<'a> Infer<'a> {
         self.a.classes.insert(
             "CancellationError".into(),
             ClassInfo {
+                presence_words: 0,
                 field_origins: HashMap::default(),
                 constructor_surface: None,
                 name: "CancellationError".into(),
@@ -7322,12 +7330,16 @@ impl<'a> Infer<'a> {
             return;
         }
         let options = self.error_options_shape();
-        for name in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"]
+        for name in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "SuppressedError"]
         {
             if self.a.classes.contains_key(name) {
                 continue;
             }
-            if !self.graph.units.iter().any(|u| u.source.contains(name)) {
+            if !self.graph.units.iter().any(|u| u.source.contains(name)
+                || (name == "SuppressedError" && u.semantic.nodes().iter().any(|node| {
+                    matches!(node.kind(), oxc_ast::AstKind::VariableDeclaration(d)
+                        if matches!(d.kind, VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing))
+                }))) {
                 continue;
             }
             self.taken.insert(name.into());
@@ -7341,6 +7353,7 @@ impl<'a> Infer<'a> {
             self.a.classes.insert(
                 name.into(),
                 ClassInfo {
+                    presence_words: 0,
                     field_origins: HashMap::default(),
                     constructor_surface: None,
                     name: name.into(),
@@ -7353,21 +7366,33 @@ impl<'a> Infer<'a> {
                     setters: HashMap::default(),
                     statics: vec![],
                     proto: vec![],
-                    hidden: HashSet::default(),
+                    hidden: if name == "SuppressedError" {
+                        ["error", "suppressed"].into_iter().map(String::from).collect()
+                    } else { HashSet::default() },
                     static_methods: HashMap::default(),
                     // `message`, `name` and `cause` are inherited from
                     // `Error` and prepended by the hierarchy pass.
-                    fields: vec![],
+                    fields: if name == "SuppressedError" {
+                        ["error", "suppressed"].into_iter().map(|name| Field {
+                            optional: false, name: name.into(), ty: Ty::Unknown, repr: Repr::F64,
+                        }).collect()
+                    } else { vec![] },
                     methods: HashMap::default(),
-                    ctor: Some(vec![Ty::Str.opt(), Ty::Shape(options).opt()]),
+                    ctor: Some(if name == "SuppressedError" {
+                        vec![Ty::Unknown, Ty::Unknown, Ty::Unknown]
+                    } else { vec![Ty::Str.opt(), Ty::Shape(options).opt()] }),
                     has_ctor: true,
-                    ctor_repr: vec![Repr::F64, Repr::F64],
+                    ctor_repr: vec![Repr::F64; if name == "SuppressedError" { 3 } else { 2 }],
                     ctor_min: 0,
                     size: 8,
                 },
             );
             self.a.instantiated.insert(name.to_string());
             self.a.synth_errors.push(name.to_string());
+            let error = self.a.classes.get_mut(name).expect("registered native Error");
+            let mut signature = error.constructor_type();
+            signature.callable_constructor = true;
+            error.constructor_surface = Some(signature);
         }
     }
 
@@ -8653,6 +8678,9 @@ impl<'a> Infer<'a> {
         if c.ctor.is_none() {
             c.constructor_surface = self.a.class_base_signatures.get(name).cloned()
                 .or_else(|| b.constructor_surface.clone());
+            if let Some(signature) = &mut c.constructor_surface {
+                signature.callable_constructor = false;
+            }
             c.ctor = b.ctor.clone();
             c.ctor_repr = b.ctor_repr.clone();
             c.ctor_min = b.ctor_min;
@@ -8703,12 +8731,13 @@ impl<'a> Infer<'a> {
 
     /// Whether `sub` is `base` or inherits from it.
     pub fn derives_from(a: &Analysis, sub: &str, base: &str) -> bool {
-        let mut cur = Some(sub.to_string());
-        while let Some(n) = cur {
+        let mut cur = Some(sub);
+        for _ in 0..=a.classes.len() {
+            let Some(n) = cur else { return false };
             if n == base {
                 return true;
             }
-            cur = a.classes.get(&n).and_then(|c| c.base.clone());
+            cur = a.classes.get(n).and_then(|c| c.base.as_deref());
         }
         false
     }
@@ -8805,11 +8834,47 @@ impl<'a> Infer<'a> {
             }
             sh.size = (size.div_ceil(al) * al).max(1);
         }
+        let root_of = |name: &str| {
+            let mut root = name.to_string();
+            while let Some(base) = a.classes.get(&root).and_then(|c| c.base.as_ref()) {
+                root = base.clone();
+            }
+            root
+        };
+        let mut presence = HashMap::<String, u32>::default();
+        let roots: HashMap<_, _> = a.class_order.iter().map(|name| (name.clone(), root_of(name))).collect();
+        let observed = |name: &str| {
+            let mut current = Some(name);
+            while let Some(class) = current {
+                if a.observed_class_properties.contains(class) { return true; }
+                current = a.classes.get(class).and_then(|info| info.base.as_deref());
+            }
+            false
+        };
+        for name in &a.class_order {
+            if !observed(name) { continue; }
+            let c = &a.classes[name];
+            if let Some(index) = c.fields.iter().rposition(|f| c.enumerable(&f.name) && f.may_be_absent()) {
+                let words = (index as u32 + 1).div_ceil(32);
+                let entry = presence.entry(roots[name].clone()).or_default();
+                *entry = (*entry).max(words);
+            }
+        }
+        for name in &a.class_order {
+            if let Some(words) = presence.get_mut(&roots[name]) {
+                *words = (*words).max((a.classes[name].fields.len() as u32).div_ceil(32));
+            }
+        }
         for name in a.class_order.clone() {
             let c = a.classes.get_mut(&name).unwrap();
+            c.presence_words = presence.get(&roots[&name]).copied().unwrap_or(0);
             let vtable = if c.polymorphic { a.target.ptr_bytes } else { 0 };
             let mut size: u64 = vtable;
             let mut max_align: u64 = vtable.max(1);
+            if c.presence_words != 0 {
+                size = size.div_ceil(4) * 4 + u64::from(c.presence_words) * 4;
+                max_align = max_align.max(4);
+            }
             for f in &c.fields {
                 let (s, al) = f.ty.layout(f.repr, a.target);
                 size = size.div_ceil(al) * al + s;
@@ -9700,7 +9765,7 @@ pub(super) const COMPUTED_NAME: &str = "computed method names are not supported,
      `[Symbol.asyncDispose]`";
 
 /// The number an array-index-like key names, if it is one.
-fn key_index(s: &str) -> Option<u64> {
+pub(super) fn key_index(s: &str) -> Option<u64> {
     if s.is_empty() || s.len() > 19 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -9884,11 +9949,10 @@ fn subsequence(small: &[String], big: &[String]) -> bool {
     small.iter().all(|n| it.any(|m| m == n))
 }
 
-/// Whether a class body writes a value beside a field, which is a constructor
-/// body whether or not one was declared.
+/// Instance field definitions run even without an explicit constructor.
 fn has_field_inits(class: &Class<'_>) -> bool {
     class.body.body.iter().any(|el| {
-        matches!(el, ClassElement::PropertyDefinition(pd) if pd.value.is_some())
+        matches!(el, ClassElement::PropertyDefinition(pd) if !pd.r#static && !pd.declare)
     })
 }
 
@@ -10442,6 +10506,7 @@ fn opt_if(ty: Ty, n: Nullish) -> Ty {
 /// have not been read yet.
 pub(super) fn blank_class(name: String) -> ClassInfo {
     ClassInfo {
+        presence_words: 0,
         field_origins: HashMap::default(),
         constructor_surface: None,
         name,

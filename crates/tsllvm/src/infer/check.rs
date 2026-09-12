@@ -1081,7 +1081,7 @@ impl<'a> Infer<'a> {
             // method, and where the answer does: two instantiations of one
             // interface disagree about `getParser` only in what `A` is.
             (Ty::Fn(a), Ty::Fn(b)) => {
-                a.construct == b.construct
+                a.invocation_assignable_to(b)
                     && (0..a.positional_count().max(b.positional_count())).all(|i| {
                         match (a.argument_type(i), b.argument_type(i)) {
                             (Some(x), Some(y)) => {

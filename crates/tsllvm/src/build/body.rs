@@ -730,12 +730,69 @@ impl<'a> Builder<'a> {
     pub fn build_classes(&mut self) -> R<Vec<Body>> {
         let mut out = self.each_file(Self::classes_of)?;
         out.extend(self.build_class_instances()?);
+        if self.a.synth_errors.iter().any(|name| name == "SuppressedError") {
+            out.push(self.builtin_suppressed_error()?);
+        }
         let mut strings: Vec<_> = self.a.error_string_methods.iter().collect();
         strings.sort_by(|a, b| a.0.cmp(b.0));
         for (symbol, class) in strings {
             out.push(self.builtin_error_string(symbol, class)?);
         }
         Ok(out)
+    }
+
+    fn builtin_suppressed_error(&mut self) -> R<Body> {
+        let saved = self.swap_out();
+        self.unwind_entry.clear();
+        let class = "SuppressedError";
+        self.body = Body::new(format!("ts.{class}.ctor"), (Ty::Void, Repr::Int));
+        self.body.self_class = Some(class.into());
+        let this = self.body.new_local(Ty::Class(class.into()), Repr::F64, Some("this".into()));
+        self.body.params.push(this);
+        self.this_local = Some(this);
+        let mut args = Vec::new();
+        for name in ["error", "suppressed", "message"] {
+            let local = self.body.new_local(Ty::Unknown, Repr::F64, Some(name.into()));
+            self.body.params.push(local);
+            args.push(Operand::Copy(Place::Local(local)));
+        }
+        self.reserve_argc(true);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let message = self.to_optional_string(args[2].clone(), &Ty::Unknown, Repr::F64, self.span)?;
+        let missing = self.into_temp(
+            RValue::Binary(BinOp::Eq, message.clone(), Operand::Const(Const::Undef)),
+            Ty::Bool, Repr::Int,
+        );
+        let absent = self.fresh();
+        let present = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: missing, then: absent, else_: present });
+        let field = |name: &str| Place::Field {
+            base: this,
+            index: self.a.classes[class].field(name).expect("native Error field").0 as u32,
+            owner: FieldOwner::Class(class.into()),
+        };
+        let message_field = field("message");
+        let name_field = field("name");
+        let error_field = field("error");
+        let suppressed_field = field("suppressed");
+        self.start(absent);
+        let empty = self.intern("");
+        self.emit(StmtKind::Assign(message_field.clone(), RValue::Use(Operand::Const(Const::Str(empty)))));
+        self.terminate(Term::Goto(join));
+        self.start(present);
+        self.emit(StmtKind::Assign(message_field, RValue::Use(message)));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        let name = self.intern(class);
+        self.emit(StmtKind::Assign(name_field, RValue::Use(Operand::Const(Const::Str(name)))));
+        self.emit(StmtKind::Assign(error_field, RValue::Use(args[0].clone())));
+        self.emit(StmtKind::Assign(suppressed_field, RValue::Use(args[1].clone())));
+        self.terminate(Term::Return(None));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        Ok(body)
     }
 
     /// The builtin participates in ordinary inheritance, virtual dispatch and
@@ -1029,7 +1086,7 @@ impl<'a> Builder<'a> {
         // JavaScript.
         for el in &class.body.body {
             let ClassElement::PropertyDefinition(pd) = el else { continue };
-            let Some(init) = &pd.value else { continue };
+            if pd.r#static || pd.declare { continue; }
             // `key_name` rather than `prop_name`: a `#private` key is a
             // `PrivateIdentifier` and a computed one is an expression, and
             // `prop_name` answers `None` for both, so the initialiser beside
@@ -1048,7 +1105,13 @@ impl<'a> Builder<'a> {
                 continue;
             };
             let f = &info.fields[index];
-            let (rv, _, _) = self.expr_as(init, &f.ty.clone(), f.repr)?;
+            let rv = match &pd.value {
+                Some(init) => self.expr_as(init, &f.ty.clone(), f.repr)?.0,
+                None if f.may_be_absent() => self.convert(
+                    RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &f.ty, f.repr,
+                ).0,
+                None => continue,
+            };
             self.emit(StmtKind::Assign(
                 Place::Field {
                     base: this,
@@ -1207,7 +1270,7 @@ impl<'a> Builder<'a> {
 
     // Reserve the count before temporary locals: the emitter reads parameters
     // positionally, including parameters whose bindings become captured cells.
-    fn reserve_argc(&mut self, needed: bool) {
+    pub(in crate::build) fn reserve_argc(&mut self, needed: bool) {
         self.argc = None;
         self.arguments_local = None;
         if !needed {

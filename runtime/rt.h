@@ -629,8 +629,11 @@ enum {
   TSI_SUM_STR = 1,    // a string, by its bytes
   TSI_SUM_NUM = 2,    // a cell holding a double
   TSI_SUM_DESC = 3,   // a described box, by the value it holds
-  TSI_SUM_BIGINT = 4  // a bigint, by its digits
+  TSI_SUM_BIGINT = 4,  // a bigint, by its digits
+  TSI_SUM_FN = 5,
+  TSI_SUM_IFACE = 6
 };
+extern void *tsi_desc_identity(void *, int64_t) __attribute__((weak));
 #define TSI_SUM_TAGGED ((int64_t)1 << 32)
 #define TSI_SUM_KIND(slots, tag) ((int)(((slots) >> (4 * (tag))) & 15))
 
@@ -1018,9 +1021,10 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
 void *tsi_unknown_desc(void *v, int64_t id);
 
 // Two tagged values compared by what their slots hold, each with the table
-// `ty::sum_kinds` wrote for its own type. `nan_eq` picks `SameValueZero`,
-// where `NaN` finds itself, over `===`, where it does not.
-int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t nan_eq);
+// `ty::sum_kinds` wrote for its own type. Modes are strict equality (0),
+// SameValueZero (1), and SameValue (2).
+int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t mode);
+int32_t ts_num_same_value(double a, double b);
 // The hash that agrees with it: two values it calls equal land in one bucket.
 uint32_t tsi_sum_hash(void *p, int64_t slots);
 // Which described-box id holds a `bigint`, or -1 where no box does. It is the
