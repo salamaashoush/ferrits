@@ -288,6 +288,16 @@ browser's rules are the page's ([wasm.md](wasm.md)):
   A program's exception thrown inside a listener the program itself
   dispatched synchronously is swallowed by the browser's `dispatchEvent`,
   as it is for any listener there.
+- `WebSocket` is the page's own socket under the runtime's object
+  (`runtime/ws_web.c`). `ping()` and `pong()` throw `InvalidStateError`
+  by name, a browser answering pings itself and giving a page no control
+  frame; `terminate()` is the browser's `close`, so the code reported is
+  the page's rather than 1006; a close code outside 1000 and 3000 to 4999
+  is the browser's `InvalidAccessError` where the native unit sends it; and
+  a URL that is not `ws:` or `wss:` resolves against the page, as `fetch`'s
+  does, where the native unit throws `SyntaxError`. What `ws`'s third
+  argument says about certificates and deflate is read and left, both
+  being the browser's.
 - The time zone database, the file system and the sockets are the page's,
   which is the list above under preview 1 with the page's own reasons; a
   fixture that needs one carries `engine-lacks: browser`.

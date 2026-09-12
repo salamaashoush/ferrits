@@ -67,6 +67,10 @@ class Host {
     this.values = [null];
     this.spare = [];
     this.listeners = new Map();
+    this.staged = [];
+    this.frames = new Map();
+    this.nextPromise = 1;
+    this.sockets = new Map();
     this.trace = null;
     this.nextIno = 1;
     this.root = this.mkdir();
@@ -184,6 +188,8 @@ class Host {
     if (this.timer !== null) clearTimeout(this.timer);
     for (const f of this.fetches.values()) f.controller.abort();
     this.fetches.clear();
+    for (const ws of this.sockets.values()) ws.close();
+    this.sockets.clear();
     this.audioClose();
     for (const fd of [1, 2]) {
       const tail = this.decoders[fd].decode();
@@ -695,6 +701,12 @@ class Host {
       fetch_pull: (id, on) => self.fetchPull(id, on !== 0),
       fetch_abort: (id) => self.fetchOf(id)?.controller.abort(),
       fetch_close: (id) => self.fetches.delete(id),
+      ws_open: (id, url, url_len, protocols, protocols_len) =>
+        self.wsOpen(id, self.text(url, url_len), protocols_len < 0 ? null : self.text(protocols, protocols_len)),
+      ws_send: (id, ptr, len, binary) => self.wsSend(id, ptr, len, binary !== 0),
+      ws_close: (id, code, reason, reason_len) =>
+        self.wsClose(id, code, reason_len < 0 ? null : self.text(reason, reason_len)),
+      ws_buffered: (id) => self.sockets.get(id)?.bufferedAmount ?? 0,
       audio_open: (channels, rate, chunk) => self.audioOpen(channels, rate, chunk),
       audio_start: () => self.audioRun(true),
       audio_stop: () => self.audioRun(false),
@@ -928,6 +940,87 @@ class Host {
     });
   }
 
+  // ------------------------------------------------------------ websocket
+
+  // `WebSocket` is the page's, held by number, and what crosses is a message
+  // each way: out through the import with its bytes, in through the exports
+  // in `runtime/ws_web.c` with the bytes in a room the module hands out.
+  // The page's socket is kept at `arraybuffer` whatever the program said,
+  // so the bytes cross once and the module makes the `Blob` or the buffer.
+  wsOpen(id, url, protocols) {
+    let ws;
+    try {
+      const list = protocols === null ? [] : protocols.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+      ws = list.length ? new WebSocket(url, list) : new WebSocket(url);
+    } catch (e) {
+      console.warn(`tsllvm: new WebSocket(${url}) failed`, e);
+      return 1;
+    }
+    ws.binaryType = "arraybuffer";
+    // An open socket keeps the page from deciding the program is over,
+    // which is what a watched descriptor does elsewhere.
+    this.pending++;
+    this.sockets.set(id, ws);
+    const into = (f) => {
+      if (!this.sockets.has(id) || this.finished) return;
+      this.guard(() => {
+        f();
+        this.schedule(this.exports.tsllvm_turn());
+      });
+    };
+    const enc = new TextEncoder();
+    ws.addEventListener("open", () => into(() => {
+      this.exports.tsllvm_ws_open(id, this.wsGive(enc.encode(`${ws.protocol}\n${ws.extensions}`)));
+    }));
+    ws.addEventListener("message", (e) => into(() => {
+      const text = typeof e.data === "string";
+      const bytes = text ? enc.encode(e.data) : new Uint8Array(e.data);
+      this.exports.tsllvm_ws_message(id, this.wsGive(bytes), text ? 0 : 1);
+    }));
+    ws.addEventListener("error", () => into(() => this.exports.tsllvm_ws_error(id)));
+    ws.addEventListener("close", (e) => {
+      if (!this.sockets.has(id)) return;
+      this.sockets.delete(id);
+      this.pending--;
+      if (this.finished) return;
+      this.guard(() => {
+        this.exports.tsllvm_ws_close(id, e.code, this.wsGive(enc.encode(e.reason)), e.wasClean ? 1 : 0);
+        this.schedule(this.exports.tsllvm_turn());
+      });
+    });
+    return 0;
+  }
+
+  wsGive(bytes) {
+    const ptr = this.exports.tsllvm_ws_room(bytes.length);
+    if (ptr === 0) throw new Error("tsllvm: no room for a WebSocket message that size");
+    new Uint8Array(this.memory.buffer, ptr, bytes.length).set(bytes);
+    return bytes.length;
+  }
+
+  wsSend(id, ptr, len, binary) {
+    const ws = this.sockets.get(id);
+    if (!ws) return;
+    if (binary) ws.send(this.bytes().slice(ptr, ptr + len));
+    else ws.send(this.text(ptr, len));
+  }
+
+  // The browser's own rules about codes: 1000 or 3000 to 4999, and anything
+  // else is its `InvalidAccessError`, which comes back as 1 for the module
+  // to throw by name.
+  wsClose(id, code, reason) {
+    const ws = this.sockets.get(id);
+    if (!ws) return 0;
+    try {
+      if (code === 0) ws.close();
+      else if (reason === null) ws.close(code);
+      else ws.close(code, reason);
+    } catch (e) {
+      return 1;
+    }
+    return 0;
+  }
+
   // ---------------------------------------------------------------- audio
 
   // The device is a context and one worklet node in it. The worklet runs on
@@ -1092,6 +1185,105 @@ class Host {
     if (!had) return;
     this.listeners.delete(id);
     had.node.removeEventListener(had.type, had.f);
+  }
+
+  // A sequence answered, through the same room: a count, then each item as
+  // its length and bytes, or as the index this holds it under.
+  giveStrings(list) {
+    if (list === null || list === undefined) return -1;
+    const enc = new TextEncoder();
+    const parts = Array.from(list, (t) => enc.encode(String(t)));
+    let total = 4;
+    for (const p of parts) total += 4 + p.length;
+    const ptr = this.exports.tsllvm_dom_room(total);
+    if (ptr === 0) throw new Error("tsllvm: no room for a list that size");
+    const view = new DataView(this.memory.buffer, ptr, total);
+    const bytes = new Uint8Array(this.memory.buffer, ptr, total);
+    view.setInt32(0, parts.length, true);
+    let at = 4;
+    for (const p of parts) {
+      view.setInt32(at, p.length, true);
+      at += 4;
+      bytes.set(p, at);
+      at += p.length;
+    }
+    return total;
+  }
+
+  giveValues(list) {
+    if (list === null || list === undefined) return -1;
+    const items = Array.from(list);
+    const total = 4 + 4 * items.length;
+    const ptr = this.exports.tsllvm_dom_room(total);
+    if (ptr === 0) throw new Error("tsllvm: no room for a list that size");
+    const view = new DataView(this.memory.buffer, ptr, total);
+    view.setInt32(0, items.length, true);
+    items.forEach((v, i) => view.setInt32(4 + 4 * i, this.hold(v), true));
+    return total;
+  }
+
+  // A promise the page answered, held by number until it settles, which is
+  // a task of the page's own and so a turn of the program's after it. What
+  // it settles with crosses by the kind the member declared; a rejection
+  // crosses as the error's name and message, so the program's `catch` reads
+  // the browser's own `DOMException` name.
+  promise(p, kind) {
+    const id = this.nextPromise++;
+    this.pending++;
+    Promise.resolve(p).then((v) => this.settle(id, kind, v, null), (e) => this.settle(id, kind, undefined, e));
+    return id;
+  }
+
+  settle(id, kind, v, error) {
+    this.pending--;
+    if (this.finished) return;
+    this.guard(() => {
+      if (error !== null) {
+        const name = error && error.name ? String(error.name) : "Error";
+        const message = error && error.message !== undefined ? String(error.message) : String(error);
+        this.exports.tsllvm_dom_settle(id, 0, this.give(`${name}\n${message}`), 0);
+      } else if (kind === "str") {
+        this.exports.tsllvm_dom_settle(id, 1, this.give(v === undefined ? null : v), 0);
+      } else if (kind === "obj") {
+        this.exports.tsllvm_dom_settle(id, 1, this.hold(v), 0);
+      } else if (kind === "num") {
+        this.exports.tsllvm_dom_settle(id, 1, 0, Number(v));
+      } else {
+        this.exports.tsllvm_dom_settle(id, 1, 0, 0);
+      }
+      this.schedule(this.exports.tsllvm_turn());
+    });
+  }
+
+  // `requestAnimationFrame` for the program's own callback, which is a
+  // listener fired once at the display's next frame. Outstanding, it keeps
+  // the page from deciding the program is over, as a timer does.
+  frame(id) {
+    this.pending++;
+    const handle = requestAnimationFrame((t) => {
+      this.frames.delete(id);
+      this.pending--;
+      this.guard(() => {
+        this.exports.tsllvm_dom_frame(id, t);
+        this.schedule(this.exports.tsllvm_turn());
+      });
+    });
+    this.frames.set(id, handle);
+  }
+
+  cancelFrame(id) {
+    const handle = this.frames.get(id);
+    if (handle === undefined) return;
+    this.frames.delete(id);
+    cancelAnimationFrame(handle);
+    this.pending--;
+  }
+
+  // The list a variadic call was staged into, taken whole by the call.
+  takeStaged() {
+    const list = this.staged;
+    this.staged = [];
+    return list;
   }
 
   // ------------------------------------------------------------------- gl

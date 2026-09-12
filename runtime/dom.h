@@ -10,6 +10,7 @@
 #define TS_DOM_H
 
 #include "browser/dom.h"
+#include "async.h"
 #include "rt.h"
 
 // A value the page holds, by its index in the page's table. Index 0 is the
@@ -31,5 +32,15 @@ extern const TsElemOps ts_elem_js;
 // `null` where it answered -1, which is a nullable member's `null`. Read immediately
 // after the import that filled it, since one room serves every call.
 TsString *tsi_js_string(int32_t len);
+
+// A sequence the page answered, written into the room as a count and then
+// each item: a string as its length and bytes, a handle as its index.
+TsArray *tsi_js_str_array(int32_t len);
+TsArray *tsi_js_value_array(int32_t len);
+
+// A promise the page answered, by the number it holds the page's own under;
+// the page settles it through `tsllvm_dom_settle` with a value of this kind.
+enum { TS_JSP_VOID = 0, TS_JSP_STR = 1, TS_JSP_OBJ = 2, TS_JSP_NUM = 3 };
+TsPromise *tsi_js_promise(int32_t id, int32_t kind);
 
 #endif

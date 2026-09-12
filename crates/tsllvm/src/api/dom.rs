@@ -8,9 +8,15 @@
 //! agree about arity by construction.
 //!
 //! This is the table, and it takes what a table can spell: a `JsValue`,
-//! a string, a number and a boolean. What a program is meant to write
-//! against is `tsllvm:dom`, the classes in `lib/@tsllvm/dom/`, where an
-//! `Element` is a class holding one of these handles.
+//! a string, a number, a boolean, an array of either handle or string,
+//! and a promise of one. What a program is meant to write against is
+//! `tsllvm:dom`, the classes in `lib/@tsllvm/dom/`, where an `Element` is
+//! a class holding one of these handles. A member is one line per arity
+//! it is called at, named by the arguments that set it apart, and a
+//! dictionary argument is one line per member of it.
+//!
+//! 106 interfaces, 1480 members built, 870 declared and refused by
+//! name, 7 indexers and iterables with no spelling here.
 
 use super::*;
 
@@ -20,13 +26,22 @@ members! {
             Lower::Rt("ts_dom_add_listener", &[At(0), At(1), At(2), At(3)]);
         fn removeEventListener(JsValue, Str, Num) -> Void =
             Lower::Rt("ts_dom_remove_listener", &[At(0), At(1), At(2)]);
+        // A frame callback is a closure this side keeps and a number the
+        // page holds, exactly as a listener is, fired once.
+        fn requestAnimationFrame(JsValue, (Fn(Num) -> Void)) -> Num =
+            Lower::Rt("ts_dom_request_frame", &[At(0), At(1)]);
+        fn cancelAnimationFrame(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_cancel_frame", &[At(0), At(1)]);
+        // A variadic of nodes and strings, `append(a, "b", c)`, crosses as a
+        // list the page keeps between two calls: each item is staged, then
+        // the member is called and takes the list. Nothing runs between the
+        // stage and the call, the module being one thread.
+        fn stageText(Str) -> Void = Lower::Rt("ts_dom_stage_text", &[At(0)]);
+        fn stageNode(JsValue) -> Void = Lower::Rt("ts_dom_stage_node", &[At(0)]);
         // The two the page hands over rather than a call answering: a
         // handle has to come from somewhere, and these are where.
         fn window() -> JsValue = Lower::Rt("ts_dom_window", &[]);
         fn document() -> JsValue = Lower::Rt("ts_dom_document", &[]);
-
-        // an argument this generator cannot read: `EventListenerOptions or boolean) options`
-        fn eventTargetOptional(JsValue) -> Num = Lower::Todo;
 
         fn eventTargetDispatchEvent(JsValue, JsValue) -> Bool =
             Lower::Rt("ts_dom_event_target_dispatch_event", &[At(0), At(1)]);
@@ -39,6 +54,9 @@ members! {
 
         fn eventCurrentTargetGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_event_current_target_get", &[At(0)]);
+
+        fn eventComposedPath(JsValue) -> ([JsValue]) =
+            Lower::Rt("ts_dom_event_composed_path", &[At(0)]);
 
         fn eventEventPhaseGet(JsValue) -> Num =
             Lower::Rt("ts_dom_event_event_phase_get", &[At(0)]);
@@ -61,11 +79,11 @@ members! {
         fn eventDefaultPreventedGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_event_default_prevented_get", &[At(0)]);
 
-        fn eventDefaultPreventedByChromeGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_event_default_prevented_by_chrome_get", &[At(0)]);
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn eventDefaultPreventedByChromeGet(JsValue) -> _ = Lower::Todo;
 
-        fn eventDefaultPreventedByContentGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_event_default_prevented_by_content_get", &[At(0)]);
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn eventDefaultPreventedByContentGet(JsValue) -> _ = Lower::Todo;
 
         fn eventComposedGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_event_composed_get", &[At(0)]);
@@ -76,37 +94,61 @@ members! {
         fn eventTimeStampGet(JsValue) -> Num =
             Lower::Rt("ts_dom_event_time_stamp_get", &[At(0)]);
 
+        fn eventInitEvent(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_event_init_event", &[At(0), At(1)]);
+
+        fn eventInitEventBubbles(JsValue, Str, Bool) -> Void =
+            Lower::Rt("ts_dom_event_init_event_bubbles", &[At(0), At(1), At(2)]);
+
+        fn eventInitEventBubblesCancelable(JsValue, Str, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_event_init_event_bubbles_cancelable", &[At(0), At(1), At(2), At(3)]);
+
         fn eventCancelBubbleGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_event_cancel_bubble_get", &[At(0)]);
 
         fn eventCancelBubbleSet(JsValue, Bool) -> Void =
             Lower::Rt("ts_dom_event_cancel_bubble_set", &[At(0), At(1)]);
 
-        // a `WindowProxy`, which is not a type the table can spell
-        fn uIEventViewGet(JsValue) -> Num = Lower::Todo;
+        // a `WindowProxy?` result, which is not a type the table can spell
+        fn uiEventViewGet(JsValue) -> _ = Lower::Todo;
 
-        fn uIEventDetailGet(JsValue) -> Num =
+        fn uiEventDetailGet(JsValue) -> Num =
             Lower::Rt("ts_dom_ui_event_detail_get", &[At(0)]);
 
-        fn uIEventLayerXGet(JsValue) -> Num =
+        fn uiEventInitUIEvent(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_ui_event_init_ui_event", &[At(0), At(1)]);
+
+        fn uiEventInitUIEventACanBubble(JsValue, Str, Bool) -> Void =
+            Lower::Rt("ts_dom_ui_event_init_ui_event_a_can_bubble", &[At(0), At(1), At(2)]);
+
+        fn uiEventInitUIEventACanBubbleACancelable(JsValue, Str, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_ui_event_init_ui_event_a_can_bubble_a_cancelable", &[At(0), At(1), At(2), At(3)]);
+
+        fn uiEventInitUIEventACanBubbleACancelableAView(JsValue, Str, Bool, Bool, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_ui_event_init_ui_event_a_can_bubble_a_cancelable_a_view", &[At(0), At(1), At(2), At(3), At(4)]);
+
+        fn uiEventInitUIEventACanBubbleACancelableAViewADetail(JsValue, Str, Bool, Bool, (Null<JsValue>), Num) -> Void =
+            Lower::Rt("ts_dom_ui_event_init_ui_event_a_can_bubble_a_cancelable_a_view_a_detail", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+
+        fn uiEventLayerXGet(JsValue) -> Num =
             Lower::Rt("ts_dom_ui_event_layer_x_get", &[At(0)]);
 
-        fn uIEventLayerYGet(JsValue) -> Num =
+        fn uiEventLayerYGet(JsValue) -> Num =
             Lower::Rt("ts_dom_ui_event_layer_y_get", &[At(0)]);
 
-        fn uIEventPageXGet(JsValue) -> Num =
+        fn uiEventPageXGet(JsValue) -> Num =
             Lower::Rt("ts_dom_ui_event_page_x_get", &[At(0)]);
 
-        fn uIEventPageYGet(JsValue) -> Num =
+        fn uiEventPageYGet(JsValue) -> Num =
             Lower::Rt("ts_dom_ui_event_page_y_get", &[At(0)]);
 
-        fn uIEventWhichGet(JsValue) -> Num =
+        fn uiEventWhichGet(JsValue) -> Num =
             Lower::Rt("ts_dom_ui_event_which_get", &[At(0)]);
 
-        fn uIEventRangeParentGet(JsValue) -> (Null<JsValue>) =
+        fn uiEventRangeParentGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_ui_event_range_parent_get", &[At(0)]);
 
-        fn uIEventRangeOffsetGet(JsValue) -> Num =
+        fn uiEventRangeOffsetGet(JsValue) -> Num =
             Lower::Rt("ts_dom_ui_event_range_offset_get", &[At(0)]);
 
         fn mouseEventScreenXGet(JsValue) -> Num =
@@ -169,6 +211,51 @@ members! {
         fn mouseEventMovementYGet(JsValue) -> Num =
             Lower::Rt("ts_dom_mouse_event_movement_y_get", &[At(0)]);
 
+        fn mouseEventInitMouseEvent(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event", &[At(0), At(1)]);
+
+        fn mouseEventInitMouseEventCanBubbleArg(JsValue, Str, Bool) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg", &[At(0), At(1), At(2)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArg(JsValue, Str, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg", &[At(0), At(1), At(2), At(3)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArg(JsValue, Str, Bool, Bool, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg", &[At(0), At(1), At(2), At(3), At(4)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArgDetailArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Num) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg_detail_arg", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArgDetailArgScreenXArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg_detail_arg_screen_x_arg", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArgDetailArgScreenXArgScreenYArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg_detail_arg_screen_x_arg_screen_y_arg", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArgDetailArgScreenXArgScreenYArgClientXArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg_detail_arg_screen_x_arg_screen_y_arg_client_x_arg", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArgDetailArgScreenXArgScreenYArgClientXArgClientYArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg_detail_arg_screen_x_arg_screen_y_arg_client_x_arg_client_y_arg", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArgDetailArgScreenXArgScreenYArgClientXArgClientYArgCtrlKeyArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg_detail_arg_screen_x_arg_screen_y_arg_client_x_arg_client_y_arg_ctrl_key_arg", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArgDetailArgScreenXArgScreenYArgClientXArgClientYArgCtrlKeyArgAltKeyArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg_detail_arg_screen_x_arg_screen_y_arg_client_x_arg_client_y_arg_ctrl_key_arg_alt_key_arg", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArgDetailArgScreenXArgScreenYArgClientXArgClientYArgCtrlKeyArgAltKeyArgShiftKeyArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg_detail_arg_screen_x_arg_screen_y_arg_client_x_arg_client_y_arg_ctrl_key_arg_alt_key_arg_shift_key_arg", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArgDetailArgScreenXArgScreenYArgClientXArgClientYArgCtrlKeyArgAltKeyArgShiftKeyArgMetaKeyArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg_detail_arg_screen_x_arg_screen_y_arg_client_x_arg_client_y_arg_ctrl_key_arg_alt_key_arg_shift_key_arg_meta_key_arg", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArgDetailArgScreenXArgScreenYArgClientXArgClientYArgCtrlKeyArgAltKeyArgShiftKeyArgMetaKeyArgButtonArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool, Bool, Bool, Num) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg_detail_arg_screen_x_arg_screen_y_arg_client_x_arg_client_y_arg_ctrl_key_arg_alt_key_arg_shift_key_arg_meta_key_arg_button_arg", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14)]);
+
+        fn mouseEventInitMouseEventCanBubbleArgCancelableArgViewArgDetailArgScreenXArgScreenYArgClientXArgClientYArgCtrlKeyArgAltKeyArgShiftKeyArgMetaKeyArgButtonArgRelatedTargetArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool, Bool, Bool, Num, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_mouse_event_init_mouse_event_can_bubble_arg_cancelable_arg_view_arg_detail_arg_screen_x_arg_screen_y_arg_client_x_arg_client_y_arg_ctrl_key_arg_alt_key_arg_shift_key_arg_meta_key_arg_button_arg_related_target_arg", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14), At(15)]);
+
         fn mouseEventGetModifierState(JsValue, Str) -> Bool =
             Lower::Rt("ts_dom_mouse_event_get_modifier_state", &[At(0), At(1)]);
 
@@ -208,8 +295,38 @@ members! {
         fn keyboardEventCodeGet(JsValue) -> Str =
             Lower::Rt("ts_dom_keyboard_event_code_get", &[At(0)]);
 
-        // a `KeyboardEventInit`, which is not a type the table can spell
-        fn keyboardEventInitDictGet(JsValue) -> Num = Lower::Todo;
+        fn keyboardEventInitKeyboardEvent(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_keyboard_event_init_keyboard_event", &[At(0), At(1)]);
+
+        fn keyboardEventInitKeyboardEventBubblesArg(JsValue, Str, Bool) -> Void =
+            Lower::Rt("ts_dom_keyboard_event_init_keyboard_event_bubbles_arg", &[At(0), At(1), At(2)]);
+
+        fn keyboardEventInitKeyboardEventBubblesArgCancelableArg(JsValue, Str, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_keyboard_event_init_keyboard_event_bubbles_arg_cancelable_arg", &[At(0), At(1), At(2), At(3)]);
+
+        fn keyboardEventInitKeyboardEventBubblesArgCancelableArgViewArg(JsValue, Str, Bool, Bool, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_keyboard_event_init_keyboard_event_bubbles_arg_cancelable_arg_view_arg", &[At(0), At(1), At(2), At(3), At(4)]);
+
+        fn keyboardEventInitKeyboardEventBubblesArgCancelableArgViewArgKeyArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Str) -> Void =
+            Lower::Rt("ts_dom_keyboard_event_init_keyboard_event_bubbles_arg_cancelable_arg_view_arg_key_arg", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+
+        fn keyboardEventInitKeyboardEventBubblesArgCancelableArgViewArgKeyArgLocationArg(JsValue, Str, Bool, Bool, (Null<JsValue>), Str, Num) -> Void =
+            Lower::Rt("ts_dom_keyboard_event_init_keyboard_event_bubbles_arg_cancelable_arg_view_arg_key_arg_location_arg", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+
+        fn keyboardEventInitKeyboardEventBubblesArgCancelableArgViewArgKeyArgLocationArgCtrlKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Str, Num, Bool) -> Void =
+            Lower::Rt("ts_dom_keyboard_event_init_keyboard_event_bubbles_arg_cancelable_arg_view_arg_key_arg_location_arg_ctrl_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
+
+        fn keyboardEventInitKeyboardEventBubblesArgCancelableArgViewArgKeyArgLocationArgCtrlKeyAltKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Str, Num, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_keyboard_event_init_keyboard_event_bubbles_arg_cancelable_arg_view_arg_key_arg_location_arg_ctrl_key_alt_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8)]);
+
+        fn keyboardEventInitKeyboardEventBubblesArgCancelableArgViewArgKeyArgLocationArgCtrlKeyAltKeyShiftKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Str, Num, Bool, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_keyboard_event_init_keyboard_event_bubbles_arg_cancelable_arg_view_arg_key_arg_location_arg_ctrl_key_alt_key_shift_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
+
+        fn keyboardEventInitKeyboardEventBubblesArgCancelableArgViewArgKeyArgLocationArgCtrlKeyAltKeyShiftKeyMetaKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Str, Num, Bool, Bool, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_keyboard_event_init_keyboard_event_bubbles_arg_cancelable_arg_view_arg_key_arg_location_arg_ctrl_key_alt_key_shift_key_meta_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn keyboardEventInitDictGet(JsValue) -> _ = Lower::Todo;
 
         fn inputEventIsComposingGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_input_event_is_composing_get", &[At(0)]);
@@ -220,8 +337,272 @@ members! {
         fn inputEventDataGet(JsValue) -> (Null<Str>) =
             Lower::Rt("ts_dom_input_event_data_get", &[At(0)]);
 
-        // a `DataTransfer`, which is not a type the table can spell
-        fn inputEventDataTransferGet(JsValue) -> Num = Lower::Todo;
+        fn inputEventDataTransferGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_input_event_data_transfer_get", &[At(0)]);
+
+        // a `sequence<StaticRange>` result, which is not a type the table can spell
+        fn inputEventGetTargetRanges(JsValue) -> _ = Lower::Todo;
+
+        fn focusEventRelatedTargetGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_focus_event_related_target_get", &[At(0)]);
+
+        fn wheelEventDeltaXGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_wheel_event_delta_x_get", &[At(0)]);
+
+        fn wheelEventDeltaYGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_wheel_event_delta_y_get", &[At(0)]);
+
+        fn wheelEventDeltaZGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_wheel_event_delta_z_get", &[At(0)]);
+
+        fn wheelEventDeltaModeGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_wheel_event_delta_mode_get", &[At(0)]);
+
+        fn pointerEventPointerIdGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_pointer_event_pointer_id_get", &[At(0)]);
+
+        fn pointerEventWidthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_pointer_event_width_get", &[At(0)]);
+
+        fn pointerEventHeightGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_pointer_event_height_get", &[At(0)]);
+
+        fn pointerEventPressureGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_pointer_event_pressure_get", &[At(0)]);
+
+        fn pointerEventTangentialPressureGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_pointer_event_tangential_pressure_get", &[At(0)]);
+
+        fn pointerEventTiltXGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_pointer_event_tilt_x_get", &[At(0)]);
+
+        fn pointerEventTiltYGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_pointer_event_tilt_y_get", &[At(0)]);
+
+        fn pointerEventTwistGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_pointer_event_twist_get", &[At(0)]);
+
+        fn pointerEventPointerTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_pointer_event_pointer_type_get", &[At(0)]);
+
+        fn pointerEventIsPrimaryGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_pointer_event_is_primary_get", &[At(0)]);
+
+        fn pointerEventGetCoalescedEvents(JsValue) -> ([JsValue]) =
+            Lower::Rt("ts_dom_pointer_event_get_coalesced_events", &[At(0)]);
+
+        fn dragEventDataTransferGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_drag_event_data_transfer_get", &[At(0)]);
+
+        fn dragEventInitDragEvent(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event", &[At(0), At(1)]);
+
+        fn dragEventInitDragEventCanBubble(JsValue, Str, Bool) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble", &[At(0), At(1), At(2)]);
+
+        fn dragEventInitDragEventCanBubbleCancelable(JsValue, Str, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable", &[At(0), At(1), At(2), At(3)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAView(JsValue, Str, Bool, Bool, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view", &[At(0), At(1), At(2), At(3), At(4)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetail(JsValue, Str, Bool, Bool, (Null<JsValue>), Num) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenX(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_x", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenXAScreenY(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_y", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenXAScreenYAClientX(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_ya_client_x", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenXAScreenYAClientXAClientY(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_ya_client_xa_client_y", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenXAScreenYAClientXAClientYACtrlKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_ya_client_xa_client_ya_ctrl_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenXAScreenYAClientXAClientYACtrlKeyAAltKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_ya_client_xa_client_ya_ctrl_key_a_alt_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenXAScreenYAClientXAClientYACtrlKeyAAltKeyAShiftKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_ya_client_xa_client_ya_ctrl_key_a_alt_key_a_shift_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenXAScreenYAClientXAClientYACtrlKeyAAltKeyAShiftKeyAMetaKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_ya_client_xa_client_ya_ctrl_key_a_alt_key_a_shift_key_a_meta_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenXAScreenYAClientXAClientYACtrlKeyAAltKeyAShiftKeyAMetaKeyAButton(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool, Bool, Bool, Num) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_ya_client_xa_client_ya_ctrl_key_a_alt_key_a_shift_key_a_meta_key_a_button", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenXAScreenYAClientXAClientYACtrlKeyAAltKeyAShiftKeyAMetaKeyAButtonARelatedTarget(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool, Bool, Bool, Num, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_ya_client_xa_client_ya_ctrl_key_a_alt_key_a_shift_key_a_meta_key_a_button_a_related_target", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14), At(15)]);
+
+        fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenXAScreenYAClientXAClientYACtrlKeyAAltKeyAShiftKeyAMetaKeyAButtonARelatedTargetADataTransfer(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool, Bool, Bool, Num, (Null<JsValue>), (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_ya_client_xa_client_ya_ctrl_key_a_alt_key_a_shift_key_a_meta_key_a_button_a_related_target_a_data_transfer", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14), At(15), At(16)]);
+
+        fn touchEventTouchesGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_touch_event_touches_get", &[At(0)]);
+
+        fn touchEventTargetTouchesGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_touch_event_target_touches_get", &[At(0)]);
+
+        fn touchEventChangedTouchesGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_touch_event_changed_touches_get", &[At(0)]);
+
+        fn touchEventAltKeyGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_touch_event_alt_key_get", &[At(0)]);
+
+        fn touchEventMetaKeyGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_touch_event_meta_key_get", &[At(0)]);
+
+        fn touchEventCtrlKeyGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_touch_event_ctrl_key_get", &[At(0)]);
+
+        fn touchEventShiftKeyGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_touch_event_shift_key_get", &[At(0)]);
+
+        fn touchEventInitTouchEvent(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event", &[At(0), At(1)]);
+
+        fn touchEventInitTouchEventCanBubble(JsValue, Str, Bool) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble", &[At(0), At(1), At(2)]);
+
+        fn touchEventInitTouchEventCanBubbleCancelable(JsValue, Str, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble_cancelable", &[At(0), At(1), At(2), At(3)]);
+
+        fn touchEventInitTouchEventCanBubbleCancelableView(JsValue, Str, Bool, Bool, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble_cancelable_view", &[At(0), At(1), At(2), At(3), At(4)]);
+
+        fn touchEventInitTouchEventCanBubbleCancelableViewDetail(JsValue, Str, Bool, Bool, (Null<JsValue>), Num) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble_cancelable_view_detail", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+
+        fn touchEventInitTouchEventCanBubbleCancelableViewDetailCtrlKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Bool) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble_cancelable_view_detail_ctrl_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+
+        fn touchEventInitTouchEventCanBubbleCancelableViewDetailCtrlKeyAltKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble_cancelable_view_detail_ctrl_key_alt_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
+
+        fn touchEventInitTouchEventCanBubbleCancelableViewDetailCtrlKeyAltKeyShiftKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Bool, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble_cancelable_view_detail_ctrl_key_alt_key_shift_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8)]);
+
+        fn touchEventInitTouchEventCanBubbleCancelableViewDetailCtrlKeyAltKeyShiftKeyMetaKey(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Bool, Bool, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble_cancelable_view_detail_ctrl_key_alt_key_shift_key_meta_key", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
+
+        fn touchEventInitTouchEventCanBubbleCancelableViewDetailCtrlKeyAltKeyShiftKeyMetaKeyTouches(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Bool, Bool, Bool, Bool, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble_cancelable_view_detail_ctrl_key_alt_key_shift_key_meta_key_touches", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10)]);
+
+        fn touchEventInitTouchEventCanBubbleCancelableViewDetailCtrlKeyAltKeyShiftKeyMetaKeyTouchesTargetTouches(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Bool, Bool, Bool, Bool, (Null<JsValue>), (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble_cancelable_view_detail_ctrl_key_alt_key_shift_key_meta_key_touches_target_touches", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11)]);
+
+        fn touchEventInitTouchEventCanBubbleCancelableViewDetailCtrlKeyAltKeyShiftKeyMetaKeyTouchesTargetTouchesChangedTouches(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Bool, Bool, Bool, Bool, (Null<JsValue>), (Null<JsValue>), (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble_cancelable_view_detail_ctrl_key_alt_key_shift_key_meta_key_touches_target_touches_changed_touches", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12)]);
+
+        fn touchIdentifierGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_identifier_get", &[At(0)]);
+
+        fn touchTargetGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_touch_target_get", &[At(0)]);
+
+        fn touchScreenXGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_screen_x_get", &[At(0)]);
+
+        fn touchScreenYGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_screen_y_get", &[At(0)]);
+
+        fn touchClientXGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_client_x_get", &[At(0)]);
+
+        fn touchClientYGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_client_y_get", &[At(0)]);
+
+        fn touchPageXGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_page_x_get", &[At(0)]);
+
+        fn touchPageYGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_page_y_get", &[At(0)]);
+
+        fn touchRadiusXGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_radius_x_get", &[At(0)]);
+
+        fn touchRadiusYGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_radius_y_get", &[At(0)]);
+
+        fn touchRotationAngleGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_rotation_angle_get", &[At(0)]);
+
+        fn touchForceGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_force_get", &[At(0)]);
+
+        fn touchListLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_touch_list_length_get", &[At(0)]);
+
+        fn touchListItem(JsValue, Num) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_touch_list_item", &[At(0), At(1)]);
+
+        // an `any` result, which is not a type the table can spell
+        fn customEventDetailGet(JsValue) -> _ = Lower::Todo;
+
+        fn customEventInitCustomEvent(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_custom_event_init_custom_event", &[At(0), At(1)]);
+
+        fn customEventInitCustomEventCanBubble(JsValue, Str, Bool) -> Void =
+            Lower::Rt("ts_dom_custom_event_init_custom_event_can_bubble", &[At(0), At(1), At(2)]);
+
+        fn customEventInitCustomEventCanBubbleCancelable(JsValue, Str, Bool, Bool) -> Void =
+            Lower::Rt("ts_dom_custom_event_init_custom_event_can_bubble_cancelable", &[At(0), At(1), At(2), At(3)]);
+
+        // an `any` argument, which is not a type the table can spell
+        fn customEventInitCustomEventCanBubbleCancelableDetail(JsValue, _, _, _, _) -> _ = Lower::Todo;
+
+        // a constructor, which this binding does not build yet: a class here is made over a handle the page answered
+        fn newClipboardEvent(_) -> _ = Lower::Todo;
+
+        fn clipboardEventClipboardDataGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_clipboard_event_clipboard_data_get", &[At(0)]);
+
+        fn dataTransferDropEffectGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_data_transfer_drop_effect_get", &[At(0)]);
+
+        fn dataTransferDropEffectSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_data_transfer_drop_effect_set", &[At(0), At(1)]);
+
+        fn dataTransferEffectAllowedGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_data_transfer_effect_allowed_get", &[At(0)]);
+
+        fn dataTransferEffectAllowedSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_data_transfer_effect_allowed_set", &[At(0), At(1)]);
+
+        // a `DataTransferItemList` result, which is not a type the table can spell
+        fn dataTransferItemsGet(JsValue) -> _ = Lower::Todo;
+
+        fn dataTransferSetDragImage(JsValue, JsValue, Num, Num) -> Void =
+            Lower::Rt("ts_dom_data_transfer_set_drag_image", &[At(0), At(1), At(2), At(3)]);
+
+        fn dataTransferTypesGet(JsValue) -> ([Str]) =
+            Lower::Rt("ts_dom_data_transfer_types_get", &[At(0)]);
+
+        fn dataTransferGetData(JsValue, Str) -> Str =
+            Lower::Rt("ts_dom_data_transfer_get_data", &[At(0), At(1)]);
+
+        fn dataTransferSetData(JsValue, Str, Str) -> Void =
+            Lower::Rt("ts_dom_data_transfer_set_data", &[At(0), At(1), At(2)]);
+
+        fn dataTransferClearData(JsValue) -> Void =
+            Lower::Rt("ts_dom_data_transfer_clear_data", &[At(0)]);
+
+        fn dataTransferClearDataFormat(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_data_transfer_clear_data_format", &[At(0), At(1)]);
+
+        // a `FileList?` result, which is not a type the table can spell
+        fn dataTransferFilesGet(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn dataTransferGetFilesAndDirectories(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn dataTransferGetFiles(JsValue) -> _ = Lower::Todo;
 
         fn nodeNodeTypeGet(JsValue) -> Num =
             Lower::Rt("ts_dom_node_node_type_get", &[At(0)]);
@@ -240,6 +621,9 @@ members! {
 
         fn nodeGetRootNode(JsValue) -> JsValue =
             Lower::Rt("ts_dom_node_get_root_node", &[At(0)]);
+
+        fn nodeGetRootNodeOptions(JsValue, Num) -> JsValue =
+            Lower::Rt("ts_dom_node_get_root_node_options", &[At(0), At(1)]);
 
         fn nodeParentNodeGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_node_parent_node_get", &[At(0)]);
@@ -295,6 +679,9 @@ members! {
         fn nodeCloneNode(JsValue) -> JsValue =
             Lower::Rt("ts_dom_node_clone_node", &[At(0)]);
 
+        fn nodeCloneNodeDeep(JsValue, Bool) -> JsValue =
+            Lower::Rt("ts_dom_node_clone_node_deep", &[At(0), At(1)]);
+
         fn nodeIsSameNode(JsValue, (Null<JsValue>)) -> Bool =
             Lower::Rt("ts_dom_node_is_same_node", &[At(0), At(1)]);
 
@@ -316,8 +703,8 @@ members! {
         fn nodeIsDefaultNamespace(JsValue, (Null<Str>)) -> Bool =
             Lower::Rt("ts_dom_node_is_default_namespace", &[At(0), At(1)]);
 
-        // a `DOMImplementation`, which is not a type the table can spell
-        fn documentImplementationGet(JsValue) -> Num = Lower::Todo;
+        // a `DOMImplementation` result, which is not a type the table can spell
+        fn documentImplementationGet(JsValue) -> _ = Lower::Todo;
 
         fn documentURLGet(JsValue) -> Str =
             Lower::Rt("ts_dom_document_ur_l_get", &[At(0)]);
@@ -340,8 +727,8 @@ members! {
         fn documentContentTypeGet(JsValue) -> Str =
             Lower::Rt("ts_dom_document_content_type_get", &[At(0)]);
 
-        // a `DocumentType`, which is not a type the table can spell
-        fn documentDoctypeGet(JsValue) -> Num = Lower::Todo;
+        fn documentDoctypeGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_document_doctype_get", &[At(0)]);
 
         fn documentDocumentElementGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_document_document_element_get", &[At(0)]);
@@ -361,23 +748,32 @@ members! {
         fn documentCreateElement(JsValue, Str) -> JsValue =
             Lower::Rt("ts_dom_document_create_element", &[At(0), At(1)]);
 
+        // a `(ElementCreationOptions or DOMString)` argument, which is not a type the table can spell
+        fn documentCreateElementOptions(JsValue, _, _) -> _ = Lower::Todo;
+
         fn documentCreateElementNS(JsValue, (Null<Str>), Str) -> JsValue =
             Lower::Rt("ts_dom_document_create_element_ns", &[At(0), At(1), At(2)]);
 
-        // a `DocumentFragment`, which is not a type the table can spell
-        fn documentCreateDocumentFragment(JsValue) -> Num = Lower::Todo;
+        // a `(ElementCreationOptions or DOMString)` argument, which is not a type the table can spell
+        fn documentCreateElementNSOptions(JsValue, _, _, _) -> _ = Lower::Todo;
 
-        // a `Text`, which is not a type the table can spell
-        fn documentCreateTextNode(JsValue, Str) -> Num = Lower::Todo;
+        fn documentCreateDocumentFragment(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_document_create_document_fragment", &[At(0)]);
 
-        // a `Comment`, which is not a type the table can spell
-        fn documentCreateComment(JsValue, Str) -> Num = Lower::Todo;
+        fn documentCreateTextNode(JsValue, Str) -> JsValue =
+            Lower::Rt("ts_dom_document_create_text_node", &[At(0), At(1)]);
 
-        // a `ProcessingInstruction`, which is not a type the table can spell
-        fn documentCreateProcessingInstruction(JsValue, Str, Str) -> Num = Lower::Todo;
+        fn documentCreateComment(JsValue, Str) -> JsValue =
+            Lower::Rt("ts_dom_document_create_comment", &[At(0), At(1)]);
+
+        // a `ProcessingInstruction` result, which is not a type the table can spell
+        fn documentCreateProcessingInstruction(JsValue, _, _) -> _ = Lower::Todo;
 
         fn documentImportNode(JsValue, JsValue) -> JsValue =
             Lower::Rt("ts_dom_document_import_node", &[At(0), At(1)]);
+
+        fn documentImportNodeDeep(JsValue, JsValue, Bool) -> JsValue =
+            Lower::Rt("ts_dom_document_import_node_deep", &[At(0), At(1), At(2)]);
 
         fn documentAdoptNode(JsValue, JsValue) -> JsValue =
             Lower::Rt("ts_dom_document_adopt_node", &[At(0), At(1)]);
@@ -385,23 +781,23 @@ members! {
         fn documentCreateEvent(JsValue, Str) -> JsValue =
             Lower::Rt("ts_dom_document_create_event", &[At(0), At(1)]);
 
-        // a `Range`, which is not a type the table can spell
-        fn documentCreateRange(JsValue) -> Num = Lower::Todo;
+        fn documentCreateRange(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_document_create_range", &[At(0)]);
 
-        // a `NodeIterator`, which is not a type the table can spell
-        fn documentCreateNodeIterator(JsValue, JsValue) -> Num = Lower::Todo;
+        // a `NodeIterator` result, which is not a type the table can spell
+        fn documentCreateNodeIterator(JsValue, _) -> _ = Lower::Todo;
 
-        // a `TreeWalker`, which is not a type the table can spell
-        fn documentCreateTreeWalker(JsValue, JsValue) -> Num = Lower::Todo;
+        // a `TreeWalker` result, which is not a type the table can spell
+        fn documentCreateTreeWalker(JsValue, _) -> _ = Lower::Todo;
 
-        // a `CDATASection`, which is not a type the table can spell
-        fn documentCreateCDATASection(JsValue, Str) -> Num = Lower::Todo;
+        // a `CDATASection` result, which is not a type the table can spell
+        fn documentCreateCDATASection(JsValue, _) -> _ = Lower::Todo;
 
-        // a `Attr`, which is not a type the table can spell
-        fn documentCreateAttribute(JsValue, Str) -> Num = Lower::Todo;
+        fn documentCreateAttribute(JsValue, Str) -> JsValue =
+            Lower::Rt("ts_dom_document_create_attribute", &[At(0), At(1)]);
 
-        // a `Attr`, which is not a type the table can spell
-        fn documentCreateAttributeNS(JsValue, (Null<Str>), Str) -> Num = Lower::Todo;
+        fn documentCreateAttributeNS(JsValue, (Null<Str>), Str) -> JsValue =
+            Lower::Rt("ts_dom_document_create_attribute_ns", &[At(0), At(1), At(2)]);
 
         fn documentLocationGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_document_location_get", &[At(0)]);
@@ -433,8 +829,8 @@ members! {
         fn documentBodySet(JsValue, (Null<JsValue>)) -> Void =
             Lower::Rt("ts_dom_document_body_set", &[At(0), At(1)]);
 
-        // a `HTMLHeadElement`, which is not a type the table can spell
-        fn documentHeadGet(JsValue) -> Num = Lower::Todo;
+        fn documentHeadGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_document_head_get", &[At(0)]);
 
         fn documentImagesGet(JsValue) -> JsValue =
             Lower::Rt("ts_dom_document_images_get", &[At(0)]);
@@ -457,35 +853,35 @@ members! {
         fn documentGetElementsByName(JsValue, Str) -> JsValue =
             Lower::Rt("ts_dom_document_get_elements_by_name", &[At(0), At(1)]);
 
-        // a `WindowProxy`, which is not a type the table can spell
-        fn documentDefaultViewGet(JsValue) -> Num = Lower::Todo;
+        // a `WindowProxy?` result, which is not a type the table can spell
+        fn documentDefaultViewGet(JsValue) -> _ = Lower::Todo;
 
         fn documentHasFocus(JsValue) -> Bool =
             Lower::Rt("ts_dom_document_has_focus", &[At(0)]);
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnreadystatechangeGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnreadystatechangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnreadystatechangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnreadystatechangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnbeforescriptexecuteGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnbeforescriptexecuteGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnbeforescriptexecuteSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnbeforescriptexecuteSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnafterscriptexecuteGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnafterscriptexecuteGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnafterscriptexecuteSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnafterscriptexecuteSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnselectionchangeGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn documentOnselectionchangeGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnselectionchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn documentOnselectionchangeSet(JsValue, _) -> _ = Lower::Todo;
 
         fn documentCurrentScriptGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_document_current_script_get", &[At(0)]);
@@ -493,11 +889,11 @@ members! {
         fn documentReleaseCapture(JsValue) -> Void =
             Lower::Rt("ts_dom_document_release_capture", &[At(0)]);
 
-        // a `URI`, which is not a type the table can spell
-        fn documentDocumentURIObjectGet(JsValue) -> Num = Lower::Todo;
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn documentDocumentURIObjectGet(JsValue) -> _ = Lower::Todo;
 
-        fn documentReferrerPolicyGet(JsValue) -> Num =
-            Lower::Rt("ts_dom_document_referrer_policy_get", &[At(0)]);
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn documentReferrerPolicyGet(JsValue) -> _ = Lower::Todo;
 
         fn documentAnchorsGet(JsValue) -> JsValue =
             Lower::Rt("ts_dom_document_anchors_get", &[At(0)]);
@@ -515,31 +911,31 @@ members! {
             Lower::Rt("ts_dom_document_exit_fullscreen", &[At(0)]);
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnfullscreenchangeGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnfullscreenchangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnfullscreenchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnfullscreenchangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnfullscreenerrorGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnfullscreenerrorGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnfullscreenerrorSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnfullscreenerrorSet(JsValue, _) -> _ = Lower::Todo;
 
         fn documentExitPointerLock(JsValue) -> Void =
             Lower::Rt("ts_dom_document_exit_pointer_lock", &[At(0)]);
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerlockchangeGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpointerlockchangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerlockchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpointerlockchangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerlockerrorGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpointerlockerrorGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerlockerrorSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpointerlockerrorSet(JsValue, _) -> _ = Lower::Todo;
 
         fn documentHiddenGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_document_hidden_get", &[At(0)]);
@@ -548,10 +944,10 @@ members! {
             Lower::Rt("ts_dom_document_visibility_state_get", &[At(0)]);
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnvisibilitychangeGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnvisibilitychangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnvisibilitychangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnvisibilitychangeSet(JsValue, _) -> _ = Lower::Todo;
 
         fn documentSelectedStyleSheetSetGet(JsValue) -> (Null<Str>) =
             Lower::Rt("ts_dom_document_selected_style_sheet_set_get", &[At(0)]);
@@ -565,14 +961,14 @@ members! {
         fn documentPreferredStyleSheetSetGet(JsValue) -> (Null<Str>) =
             Lower::Rt("ts_dom_document_preferred_style_sheet_set_get", &[At(0)]);
 
-        // a `DOMStringList`, which is not a type the table can spell
-        fn documentStyleSheetSetsGet(JsValue) -> Num = Lower::Todo;
+        // a `DOMStringList` result, which is not a type the table can spell
+        fn documentStyleSheetSetsGet(JsValue) -> _ = Lower::Todo;
 
         fn documentEnableStyleSheetsForSet(JsValue, (Null<Str>)) -> Void =
             Lower::Rt("ts_dom_document_enable_style_sheets_for_set", &[At(0), At(1)]);
 
-        // a `CaretPosition`, which is not a type the table can spell
-        fn documentCaretPositionFromPoint(JsValue, Num, Num) -> Num = Lower::Todo;
+        // a `CaretPosition?` result, which is not a type the table can spell
+        fn documentCaretPositionFromPoint(JsValue, _, _) -> _ = Lower::Todo;
 
         fn documentScrollingElementGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_document_scrolling_element_get", &[At(0)]);
@@ -583,587 +979,590 @@ members! {
         fn documentQuerySelectorAll(JsValue, Str) -> JsValue =
             Lower::Rt("ts_dom_document_query_selector_all", &[At(0), At(1)]);
 
-        // a `DocumentTimeline`, which is not a type the table can spell
-        fn documentTimelineGet(JsValue) -> Num = Lower::Todo;
+        // a `DocumentTimeline` result, which is not a type the table can spell
+        fn documentTimelineGet(JsValue) -> _ = Lower::Todo;
 
-        // a `SVGSVGElement`, which is not a type the table can spell
-        fn documentRootElementGet(JsValue) -> Num = Lower::Todo;
+        // a `sequence<Animation>` result, which is not a type the table can spell
+        fn documentGetAnimations(JsValue) -> _ = Lower::Todo;
 
-        fn documentIsSrcdocDocumentGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_document_is_srcdoc_document_get", &[At(0)]);
+        // a `SVGSVGElement?` result, which is not a type the table can spell
+        fn documentRootElementGet(JsValue) -> _ = Lower::Todo;
 
-        fn documentSandboxFlagsAsStringGet(JsValue) -> (Null<Str>) =
-            Lower::Rt("ts_dom_document_sandbox_flags_as_string_get", &[At(0)]);
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn documentIsSrcdocDocumentGet(JsValue) -> _ = Lower::Todo;
 
-        // a `AnonymousContent`, which is not a type the table can spell
-        fn documentInsertAnonymousContent(JsValue, JsValue) -> Num = Lower::Todo;
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn documentSandboxFlagsAsStringGet(JsValue) -> _ = Lower::Todo;
 
-        // a `AnonymousContent` argument, which is not a type the table can spell
-        fn documentRemoveAnonymousContent(JsValue, Num) -> Void = Lower::Todo;
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn documentInsertAnonymousContent(JsValue, _) -> _ = Lower::Todo;
 
-        // a `Selection`, which is not a type the table can spell
-        fn documentGetSelection(JsValue) -> Num = Lower::Todo;
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn documentRemoveAnonymousContent(JsValue, _) -> _ = Lower::Todo;
 
-        fn documentUserHasInteractedGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_document_user_has_interacted_get", &[At(0)]);
+        fn documentGetSelection(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_document_get_selection", &[At(0)]);
 
-        fn documentNotifyUserGestureActivation(JsValue) -> Void =
-            Lower::Rt("ts_dom_document_notify_user_gesture_activation", &[At(0)]);
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn documentUserHasInteractedGet(JsValue) -> _ = Lower::Todo;
 
-        fn documentDocumentFlashClassificationGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_document_document_flash_classification_get", &[At(0)]);
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn documentNotifyUserGestureActivation(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnabortGet(JsValue) -> Num = Lower::Todo;
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn documentDocumentFlashClassificationGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnabortSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnabortGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnblurGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnabortSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnblurSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnblurGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnfocusGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnblurSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnfocusSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnfocusGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncancelGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnfocusSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOncancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnauxclickGet(JsValue) -> Num = Lower::Todo;
+        fn documentOncancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnauxclickSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnauxclickGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnbeforetoggleGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnauxclickSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnbeforetoggleSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnbeforetoggleGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncanplayGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnbeforetoggleSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncanplaySet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOncanplayGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncanplaythroughGet(JsValue) -> Num = Lower::Todo;
+        fn documentOncanplaySet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncanplaythroughSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOncanplaythroughGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnchangeGet(JsValue) -> Num = Lower::Todo;
+        fn documentOncanplaythroughSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnchangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnclickGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnchangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnclickSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnclickGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncloseGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnclickSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncloseSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOncloseGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncontextmenuGet(JsValue) -> Num = Lower::Todo;
+        fn documentOncloseSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncontextmenuSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOncontextmenuGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndblclickGet(JsValue) -> Num = Lower::Todo;
+        fn documentOncontextmenuSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndblclickSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOndblclickGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragGet(JsValue) -> Num = Lower::Todo;
+        fn documentOndblclickSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOndragGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragendGet(JsValue) -> Num = Lower::Todo;
+        fn documentOndragSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOndragendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragenterGet(JsValue) -> Num = Lower::Todo;
+        fn documentOndragendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragenterSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOndragenterGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragexitGet(JsValue) -> Num = Lower::Todo;
+        fn documentOndragenterSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragexitSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOndragexitGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragleaveGet(JsValue) -> Num = Lower::Todo;
+        fn documentOndragexitSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragleaveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOndragleaveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragoverGet(JsValue) -> Num = Lower::Todo;
+        fn documentOndragleaveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragoverSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOndragoverGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragstartGet(JsValue) -> Num = Lower::Todo;
+        fn documentOndragoverSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndragstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOndragstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndropGet(JsValue) -> Num = Lower::Todo;
+        fn documentOndragstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndropSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOndropGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndurationchangeGet(JsValue) -> Num = Lower::Todo;
+        fn documentOndropSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOndurationchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOndurationchangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnemptiedGet(JsValue) -> Num = Lower::Todo;
+        fn documentOndurationchangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnemptiedSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnemptiedGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnendedGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnemptiedSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnendedSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnendedGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOninputGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnendedSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOninputSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOninputGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnbeforeinputGet(JsValue) -> Num = Lower::Todo;
+        fn documentOninputSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnbeforeinputSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnbeforeinputGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOninvalidGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnbeforeinputSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOninvalidSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOninvalidGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnkeydownGet(JsValue) -> Num = Lower::Todo;
+        fn documentOninvalidSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnkeydownSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnkeydownGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnkeypressGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnkeydownSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnkeypressSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnkeypressGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnkeyupGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnkeypressSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnkeyupSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnkeyupGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnloadGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnkeyupSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnloadSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnloadGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnloadeddataGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnloadSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnloadeddataSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnloadeddataGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnloadedmetadataGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnloadeddataSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnloadedmetadataSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnloadedmetadataGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnloadendGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnloadedmetadataSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnloadendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnloadendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnloadstartGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnloadendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnloadstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnloadstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmousedownGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnloadstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmousedownSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnmousedownGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmouseenterGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnmousedownSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmouseenterSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnmouseenterGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmouseleaveGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnmouseenterSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmouseleaveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnmouseleaveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmousemoveGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnmouseleaveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmousemoveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnmousemoveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmouseoutGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnmousemoveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmouseoutSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnmouseoutGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmouseoverGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnmouseoutSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmouseoverSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnmouseoverGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmouseupGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnmouseoverSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnmouseupSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnmouseupGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwheelGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnmouseupSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwheelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnwheelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpauseGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnwheelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpauseSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpauseGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnplayGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpauseSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnplaySet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnplayGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnplayingGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnplaySet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnplayingSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnplayingGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnprogressGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnplayingSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnprogressSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnprogressGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnratechangeGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnprogressSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnratechangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnratechangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnresetGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnratechangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnresetSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnresetGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnresizeGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnresetSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnresizeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnresizeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnscrollGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnresizeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnscrollSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnscrollGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnseekedGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnscrollSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnseekedSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnseekedGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnseekingGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnseekedSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnseekingSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnseekingGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnselectGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnseekingSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnselectSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnselectGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnshowGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnselectSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnshowSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnshowGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnstalledGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnshowSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnstalledSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnstalledGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnsubmitGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnstalledSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnsubmitSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnsubmitGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnsuspendGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnsubmitSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnsuspendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnsuspendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntimeupdateGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnsuspendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntimeupdateSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOntimeupdateGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnvolumechangeGet(JsValue) -> Num = Lower::Todo;
+        fn documentOntimeupdateSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnvolumechangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnvolumechangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwaitingGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnvolumechangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwaitingSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnwaitingGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnselectstartGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnwaitingSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnselectstartSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn documentOnselectstartGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntoggleGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn documentOnselectstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntoggleSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOntoggleGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointercancelGet(JsValue) -> Num = Lower::Todo;
+        fn documentOntoggleSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointercancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpointercancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerdownGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpointercancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerdownSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpointerdownGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerupGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpointerdownSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerupSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpointerupGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointermoveGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpointerupSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointermoveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpointermoveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointeroutGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpointermoveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointeroutSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpointeroutGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointeroverGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpointeroutSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointeroverSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpointeroverGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerenterGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpointeroverSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerenterSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpointerenterGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerleaveGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpointerenterSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpointerleaveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpointerleaveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOngotpointercaptureGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpointerleaveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOngotpointercaptureSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOngotpointercaptureGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnlostpointercaptureGet(JsValue) -> Num = Lower::Todo;
+        fn documentOngotpointercaptureSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnlostpointercaptureSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnlostpointercaptureGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnanimationcancelGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnlostpointercaptureSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnanimationcancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnanimationcancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnanimationendGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnanimationcancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnanimationendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnanimationendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnanimationiterationGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnanimationendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnanimationiterationSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnanimationiterationGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnanimationstartGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnanimationiterationSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnanimationstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnanimationstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntransitioncancelGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnanimationstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntransitioncancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOntransitioncancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntransitionendGet(JsValue) -> Num = Lower::Todo;
+        fn documentOntransitioncancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntransitionendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOntransitionendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntransitionrunGet(JsValue) -> Num = Lower::Todo;
+        fn documentOntransitionendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntransitionrunSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOntransitionrunGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntransitionstartGet(JsValue) -> Num = Lower::Todo;
+        fn documentOntransitionrunSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntransitionstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOntransitionstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwebkitanimationendGet(JsValue) -> Num = Lower::Todo;
+        fn documentOntransitionstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwebkitanimationendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnwebkitanimationendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwebkitanimationiterationGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnwebkitanimationendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwebkitanimationiterationSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnwebkitanimationiterationGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwebkitanimationstartGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnwebkitanimationiterationSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwebkitanimationstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnwebkitanimationstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwebkittransitionendGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnwebkitanimationstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnwebkittransitionendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnwebkittransitionendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncopyGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnwebkittransitionendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncopySet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOncopyGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncutGet(JsValue) -> Num = Lower::Todo;
+        fn documentOncopySet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOncutSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOncutGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpasteGet(JsValue) -> Num = Lower::Todo;
+        fn documentOncutSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnpasteSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnpasteGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntouchstartGet(JsValue) -> Num = Lower::Todo;
+        fn documentOnpasteSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntouchstartSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn documentOntouchstartGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntouchendGet(JsValue) -> Num = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn documentOntouchstartSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntouchendSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn documentOntouchendGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntouchmoveGet(JsValue) -> Num = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn documentOntouchendSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntouchmoveSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn documentOntouchmoveGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntouchcancelGet(JsValue) -> Num = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn documentOntouchmoveSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOntouchcancelSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn documentOntouchcancelGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn documentOntouchcancelSet(JsValue, _) -> _ = Lower::Todo;
 
         fn documentChildrenGet(JsValue) -> JsValue =
             Lower::Rt("ts_dom_document_children_get", &[At(0)]);
@@ -1177,32 +1576,38 @@ members! {
         fn documentChildElementCountGet(JsValue) -> Num =
             Lower::Rt("ts_dom_document_child_element_count_get", &[At(0)]);
 
-        // an argument this generator cannot read: `(Node or DOMString)... nodes`
-        fn documentPrepend(JsValue) -> Void = Lower::Todo;
+        fn documentPrepend(JsValue) -> Void =
+            Lower::Rt("ts_dom_document_prepend", &[At(0)]);
 
-        // an argument this generator cannot read: `(Node or DOMString)... nodes`
-        fn documentAppend(JsValue) -> Void = Lower::Todo;
+        fn documentAppend(JsValue) -> Void =
+            Lower::Rt("ts_dom_document_append", &[At(0)]);
 
-        // an argument this generator cannot read: `(Node or DOMString)... nodes`
-        fn documentReplaceChildren(JsValue) -> Void = Lower::Todo;
-
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnerrorGet(JsValue) -> Num = Lower::Todo;
+        fn documentReplaceChildren(JsValue) -> Void =
+            Lower::Rt("ts_dom_document_replace_children", &[At(0)]);
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn documentOnerrorSet(JsValue, Num) -> Void = Lower::Todo;
+        fn documentOnerrorGet(JsValue) -> _ = Lower::Todo;
 
-        // a `DOMQuad`, which is not a type the table can spell
-        fn documentConvertQuadFromNode(JsValue, Num, Num) -> Num = Lower::Todo;
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn documentOnerrorSet(JsValue, _) -> _ = Lower::Todo;
 
-        // a `DOMQuad`, which is not a type the table can spell
-        fn documentConvertRectFromNode(JsValue, JsValue, Num) -> Num = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn documentGetBoxQuads(JsValue) -> _ = Lower::Todo;
 
-        // a `DOMPoint`, which is not a type the table can spell
-        fn documentConvertPointFromNode(JsValue, Num, Num) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn documentConvertQuadFromNode(JsValue, _, _) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn documentConvertRectFromNode(JsValue, _, _) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn documentConvertPointFromNode(JsValue, _, _) -> _ = Lower::Todo;
 
         fn documentElementFromPoint(JsValue, Num, Num) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_document_element_from_point", &[At(0), At(1), At(2)]);
+
+        fn documentElementsFromPoint(JsValue, Num, Num) -> ([JsValue]) =
+            Lower::Rt("ts_dom_document_elements_from_point", &[At(0), At(1), At(2)]);
 
         fn documentActiveElementGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_document_active_element_get", &[At(0)]);
@@ -1213,8 +1618,221 @@ members! {
         fn documentFullscreenElementGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_document_fullscreen_element_get", &[At(0)]);
 
-        // a `StyleSheetList`, which is not a type the table can spell
-        fn documentStyleSheetsGet(JsValue) -> Num = Lower::Todo;
+        // a `StyleSheetList` result, which is not a type the table can spell
+        fn documentStyleSheetsGet(JsValue) -> _ = Lower::Todo;
+
+        // an `ObservableArray<CSSStyleSheet>` result, which is not a type the table can spell
+        fn documentAdoptedStyleSheetsGet(JsValue) -> _ = Lower::Todo;
+
+        // an `ObservableArray<CSSStyleSheet>` argument, which is not a type the table can spell
+        fn documentAdoptedStyleSheetsSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn documentFragmentGetElementById(JsValue, Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_document_fragment_get_element_by_id", &[At(0), At(1)]);
+
+        fn documentFragmentQuerySelector(JsValue, Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_document_fragment_query_selector", &[At(0), At(1)]);
+
+        fn documentFragmentQuerySelectorAll(JsValue, Str) -> JsValue =
+            Lower::Rt("ts_dom_document_fragment_query_selector_all", &[At(0), At(1)]);
+
+        fn documentFragmentChildrenGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_document_fragment_children_get", &[At(0)]);
+
+        fn documentFragmentFirstElementChildGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_document_fragment_first_element_child_get", &[At(0)]);
+
+        fn documentFragmentLastElementChildGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_document_fragment_last_element_child_get", &[At(0)]);
+
+        fn documentFragmentChildElementCountGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_document_fragment_child_element_count_get", &[At(0)]);
+
+        fn documentFragmentPrepend(JsValue) -> Void =
+            Lower::Rt("ts_dom_document_fragment_prepend", &[At(0)]);
+
+        fn documentFragmentAppend(JsValue) -> Void =
+            Lower::Rt("ts_dom_document_fragment_append", &[At(0)]);
+
+        fn documentFragmentReplaceChildren(JsValue) -> Void =
+            Lower::Rt("ts_dom_document_fragment_replace_children", &[At(0)]);
+
+        fn shadowRootModeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_shadow_root_mode_get", &[At(0)]);
+
+        fn shadowRootHostGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_shadow_root_host_get", &[At(0)]);
+
+        fn shadowRootGetElementById(JsValue, Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_shadow_root_get_element_by_id", &[At(0), At(1)]);
+
+        fn shadowRootGetElementsByTagName(JsValue, Str) -> JsValue =
+            Lower::Rt("ts_dom_shadow_root_get_elements_by_tag_name", &[At(0), At(1)]);
+
+        fn shadowRootGetElementsByTagNameNS(JsValue, (Null<Str>), Str) -> JsValue =
+            Lower::Rt("ts_dom_shadow_root_get_elements_by_tag_name_ns", &[At(0), At(1), At(2)]);
+
+        fn shadowRootGetElementsByClassName(JsValue, Str) -> JsValue =
+            Lower::Rt("ts_dom_shadow_root_get_elements_by_class_name", &[At(0), At(1)]);
+
+        // a page parses this as markup, which is how one is broken into
+        fn shadowRootInnerHTMLGet(JsValue) -> _ = Lower::Todo;
+
+        // a page parses this as markup, which is how one is broken into
+        fn shadowRootInnerHTMLSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn shadowRootElementFromPoint(JsValue, Num, Num) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_shadow_root_element_from_point", &[At(0), At(1), At(2)]);
+
+        fn shadowRootElementsFromPoint(JsValue, Num, Num) -> ([JsValue]) =
+            Lower::Rt("ts_dom_shadow_root_elements_from_point", &[At(0), At(1), At(2)]);
+
+        fn shadowRootActiveElementGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_shadow_root_active_element_get", &[At(0)]);
+
+        fn shadowRootPointerLockElementGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_shadow_root_pointer_lock_element_get", &[At(0)]);
+
+        fn shadowRootFullscreenElementGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_shadow_root_fullscreen_element_get", &[At(0)]);
+
+        // a `StyleSheetList` result, which is not a type the table can spell
+        fn shadowRootStyleSheetsGet(JsValue) -> _ = Lower::Todo;
+
+        // an `ObservableArray<CSSStyleSheet>` result, which is not a type the table can spell
+        fn shadowRootAdoptedStyleSheetsGet(JsValue) -> _ = Lower::Todo;
+
+        // an `ObservableArray<CSSStyleSheet>` argument, which is not a type the table can spell
+        fn shadowRootAdoptedStyleSheetsSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn documentTypeNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_document_type_name_get", &[At(0)]);
+
+        fn documentTypePublicIdGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_document_type_public_id_get", &[At(0)]);
+
+        fn documentTypeSystemIdGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_document_type_system_id_get", &[At(0)]);
+
+        fn documentTypeBefore(JsValue) -> Void =
+            Lower::Rt("ts_dom_document_type_before", &[At(0)]);
+
+        fn documentTypeAfter(JsValue) -> Void =
+            Lower::Rt("ts_dom_document_type_after", &[At(0)]);
+
+        fn documentTypeReplaceWith(JsValue) -> Void =
+            Lower::Rt("ts_dom_document_type_replace_with", &[At(0)]);
+
+        fn documentTypeRemove(JsValue) -> Void =
+            Lower::Rt("ts_dom_document_type_remove", &[At(0)]);
+
+        fn characterDataDataGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_character_data_data_get", &[At(0)]);
+
+        fn characterDataDataSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_character_data_data_set", &[At(0), At(1)]);
+
+        fn characterDataLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_character_data_length_get", &[At(0)]);
+
+        fn characterDataSubstringData(JsValue, Num, Num) -> Str =
+            Lower::Rt("ts_dom_character_data_substring_data", &[At(0), At(1), At(2)]);
+
+        fn characterDataAppendData(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_character_data_append_data", &[At(0), At(1)]);
+
+        fn characterDataInsertData(JsValue, Num, Str) -> Void =
+            Lower::Rt("ts_dom_character_data_insert_data", &[At(0), At(1), At(2)]);
+
+        fn characterDataDeleteData(JsValue, Num, Num) -> Void =
+            Lower::Rt("ts_dom_character_data_delete_data", &[At(0), At(1), At(2)]);
+
+        fn characterDataReplaceData(JsValue, Num, Num, Str) -> Void =
+            Lower::Rt("ts_dom_character_data_replace_data", &[At(0), At(1), At(2), At(3)]);
+
+        fn characterDataBefore(JsValue) -> Void =
+            Lower::Rt("ts_dom_character_data_before", &[At(0)]);
+
+        fn characterDataAfter(JsValue) -> Void =
+            Lower::Rt("ts_dom_character_data_after", &[At(0)]);
+
+        fn characterDataReplaceWith(JsValue) -> Void =
+            Lower::Rt("ts_dom_character_data_replace_with", &[At(0)]);
+
+        fn characterDataRemove(JsValue) -> Void =
+            Lower::Rt("ts_dom_character_data_remove", &[At(0)]);
+
+        fn characterDataPreviousElementSiblingGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_character_data_previous_element_sibling_get", &[At(0)]);
+
+        fn characterDataNextElementSiblingGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_character_data_next_element_sibling_get", &[At(0)]);
+
+        fn textSplitText(JsValue, Num) -> JsValue =
+            Lower::Rt("ts_dom_text_split_text", &[At(0), At(1)]);
+
+        fn textWholeTextGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_text_whole_text_get", &[At(0)]);
+
+        fn textAssignedSlotGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_text_assigned_slot_get", &[At(0)]);
+
+        // a member whose exposure Gecko decides at run time
+        fn textGetBoxQuads(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn textConvertQuadFromNode(JsValue, _, _) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn textConvertRectFromNode(JsValue, _, _) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn textConvertPointFromNode(JsValue, _, _) -> _ = Lower::Todo;
+
+        fn attrLocalNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_attr_local_name_get", &[At(0)]);
+
+        fn attrValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_attr_value_get", &[At(0)]);
+
+        fn attrValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_attr_value_set", &[At(0), At(1)]);
+
+        fn attrNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_attr_name_get", &[At(0)]);
+
+        fn attrNamespaceURIGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_attr_namespace_ur_i_get", &[At(0)]);
+
+        fn attrPrefixGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_attr_prefix_get", &[At(0)]);
+
+        fn attrSpecifiedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_attr_specified_get", &[At(0)]);
+
+        fn namedNodeMapGetNamedItem(JsValue, Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_named_node_map_get_named_item", &[At(0), At(1)]);
+
+        fn namedNodeMapSetNamedItem(JsValue, JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_named_node_map_set_named_item", &[At(0), At(1)]);
+
+        fn namedNodeMapRemoveNamedItem(JsValue, Str) -> JsValue =
+            Lower::Rt("ts_dom_named_node_map_remove_named_item", &[At(0), At(1)]);
+
+        fn namedNodeMapItem(JsValue, Num) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_named_node_map_item", &[At(0), At(1)]);
+
+        fn namedNodeMapLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_named_node_map_length_get", &[At(0)]);
+
+        fn namedNodeMapGetNamedItemNS(JsValue, (Null<Str>), Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_named_node_map_get_named_item_ns", &[At(0), At(1), At(2)]);
+
+        fn namedNodeMapSetNamedItemNS(JsValue, JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_named_node_map_set_named_item_ns", &[At(0), At(1)]);
+
+        fn namedNodeMapRemoveNamedItemNS(JsValue, (Null<Str>), Str) -> JsValue =
+            Lower::Rt("ts_dom_named_node_map_remove_named_item_ns", &[At(0), At(1), At(2)]);
 
         fn elementNamespaceURIGet(JsValue) -> (Null<Str>) =
             Lower::Rt("ts_dom_element_namespace_ur_i_get", &[At(0)]);
@@ -1243,8 +1861,11 @@ members! {
         fn elementClassListGet(JsValue) -> JsValue =
             Lower::Rt("ts_dom_element_class_list_get", &[At(0)]);
 
-        // a `NamedNodeMap`, which is not a type the table can spell
-        fn elementAttributesGet(JsValue) -> Num = Lower::Todo;
+        fn elementAttributesGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_element_attributes_get", &[At(0)]);
+
+        fn elementGetAttributeNames(JsValue) -> ([Str]) =
+            Lower::Rt("ts_dom_element_get_attribute_names", &[At(0)]);
 
         fn elementGetAttribute(JsValue, Str) -> (Null<Str>) =
             Lower::Rt("ts_dom_element_get_attribute", &[At(0), At(1)]);
@@ -1254,6 +1875,9 @@ members! {
 
         fn elementToggleAttribute(JsValue, Str) -> Bool =
             Lower::Rt("ts_dom_element_toggle_attribute", &[At(0), At(1)]);
+
+        fn elementToggleAttributeForce(JsValue, Str, Bool) -> Bool =
+            Lower::Rt("ts_dom_element_toggle_attribute_force", &[At(0), At(1), At(2)]);
 
         fn elementSetAttribute(JsValue, Str, Str) -> Void =
             Lower::Rt("ts_dom_element_set_attribute", &[At(0), At(1), At(2)]);
@@ -1294,14 +1918,17 @@ members! {
         fn elementGetElementsByClassName(JsValue, Str) -> JsValue =
             Lower::Rt("ts_dom_element_get_elements_by_class_name", &[At(0), At(1)]);
 
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn elementGetElementsWithGrid(JsValue) -> _ = Lower::Todo;
+
         fn elementInsertAdjacentElement(JsValue, Str, JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_element_insert_adjacent_element", &[At(0), At(1), At(2)]);
 
         fn elementInsertAdjacentText(JsValue, Str, Str) -> Void =
             Lower::Rt("ts_dom_element_insert_adjacent_text", &[At(0), At(1), At(2)]);
 
-        fn elementFontSizeInflationGet(JsValue) -> Num =
-            Lower::Rt("ts_dom_element_font_size_inflation_get", &[At(0)]);
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn elementFontSizeInflationGet(JsValue) -> _ = Lower::Todo;
 
         fn elementSetPointerCapture(JsValue, Num) -> Void =
             Lower::Rt("ts_dom_element_set_pointer_capture", &[At(0), At(1)]);
@@ -1315,50 +1942,59 @@ members! {
         fn elementSetCapture(JsValue) -> Void =
             Lower::Rt("ts_dom_element_set_capture", &[At(0)]);
 
+        fn elementSetCaptureRetargetToElement(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_element_set_capture_retarget_to_element", &[At(0), At(1)]);
+
         fn elementReleaseCapture(JsValue) -> Void =
             Lower::Rt("ts_dom_element_release_capture", &[At(0)]);
 
-        fn elementSetCaptureAlways(JsValue) -> Void =
-            Lower::Rt("ts_dom_element_set_capture_always", &[At(0)]);
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn elementSetCaptureAlways(JsValue) -> _ = Lower::Todo;
 
-        // a `Attr`, which is not a type the table can spell
-        fn elementGetAttributeNode(JsValue, Str) -> Num = Lower::Todo;
+        fn elementGetAttributeNode(JsValue, Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_element_get_attribute_node", &[At(0), At(1)]);
 
-        // a `Attr`, which is not a type the table can spell
-        fn elementSetAttributeNode(JsValue, Num) -> Num = Lower::Todo;
+        fn elementSetAttributeNode(JsValue, JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_element_set_attribute_node", &[At(0), At(1)]);
 
-        // a `Attr`, which is not a type the table can spell
-        fn elementRemoveAttributeNode(JsValue, Num) -> Num = Lower::Todo;
+        fn elementRemoveAttributeNode(JsValue, JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_element_remove_attribute_node", &[At(0), At(1)]);
 
-        // a `Attr`, which is not a type the table can spell
-        fn elementGetAttributeNodeNS(JsValue, (Null<Str>), Str) -> Num = Lower::Todo;
+        fn elementGetAttributeNodeNS(JsValue, (Null<Str>), Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_element_get_attribute_node_ns", &[At(0), At(1), At(2)]);
 
-        // a `Attr`, which is not a type the table can spell
-        fn elementSetAttributeNodeNS(JsValue, Num) -> Num = Lower::Todo;
+        fn elementSetAttributeNodeNS(JsValue, JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_element_set_attribute_node_ns", &[At(0), At(1)]);
 
-        fn elementScrollByNoFlush(JsValue, Num, Num) -> Bool =
-            Lower::Rt("ts_dom_element_scroll_by_no_flush", &[At(0), At(1), At(2)]);
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn elementScrollByNoFlush(JsValue, _, _) -> _ = Lower::Todo;
 
-        // a `Flex`, which is not a type the table can spell
-        fn elementGetAsFlexContainer(JsValue) -> Num = Lower::Todo;
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn elementGetAsFlexContainer(JsValue) -> _ = Lower::Todo;
 
-        // a `DOMMatrixReadOnly`, which is not a type the table can spell
-        fn elementGetTransformToAncestor(JsValue, JsValue) -> Num = Lower::Todo;
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn elementGetGridFragments(JsValue) -> _ = Lower::Todo;
 
-        // a `DOMMatrixReadOnly`, which is not a type the table can spell
-        fn elementGetTransformToParent(JsValue) -> Num = Lower::Todo;
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn elementGetTransformToAncestor(JsValue, _) -> _ = Lower::Todo;
 
-        // a `DOMMatrixReadOnly`, which is not a type the table can spell
-        fn elementGetTransformToViewport(JsValue) -> Num = Lower::Todo;
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn elementGetTransformToParent(JsValue) -> _ = Lower::Todo;
 
-        // a `DOMRectList`, which is not a type the table can spell
-        fn elementGetClientRects(JsValue) -> Num = Lower::Todo;
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn elementGetTransformToViewport(JsValue) -> _ = Lower::Todo;
+
+        // a `DOMRectList` result, which is not a type the table can spell
+        fn elementGetClientRects(JsValue) -> _ = Lower::Todo;
 
         fn elementGetBoundingClientRect(JsValue) -> JsValue =
             Lower::Rt("ts_dom_element_get_bounding_client_rect", &[At(0)]);
 
         fn elementScrollIntoView(JsValue) -> Void =
             Lower::Rt("ts_dom_element_scroll_into_view", &[At(0)]);
+
+        // a `(boolean or ScrollIntoViewOptions)` argument, which is not a type the table can spell
+        fn elementScrollIntoViewArg(JsValue, _) -> _ = Lower::Todo;
 
         fn elementScrollTopGet(JsValue) -> Num =
             Lower::Rt("ts_dom_element_scroll_top_get", &[At(0)]);
@@ -1381,11 +2017,29 @@ members! {
         fn elementScroll(JsValue, Num, Num) -> Void =
             Lower::Rt("ts_dom_element_scroll", &[At(0), At(1), At(2)]);
 
+        fn elementScroll0(JsValue) -> Void =
+            Lower::Rt("ts_dom_element_scroll0", &[At(0)]);
+
+        fn elementScrollOptions(JsValue, (Null<Str>), Num, Num) -> Void =
+            Lower::Rt("ts_dom_element_scroll_options", &[At(0), At(1), At(2), At(3)]);
+
         fn elementScrollTo(JsValue, Num, Num) -> Void =
             Lower::Rt("ts_dom_element_scroll_to", &[At(0), At(1), At(2)]);
 
+        fn elementScrollTo0(JsValue) -> Void =
+            Lower::Rt("ts_dom_element_scroll_to0", &[At(0)]);
+
+        fn elementScrollToOptions(JsValue, (Null<Str>), Num, Num) -> Void =
+            Lower::Rt("ts_dom_element_scroll_to_options", &[At(0), At(1), At(2), At(3)]);
+
         fn elementScrollBy(JsValue, Num, Num) -> Void =
             Lower::Rt("ts_dom_element_scroll_by", &[At(0), At(1), At(2)]);
+
+        fn elementScrollBy0(JsValue) -> Void =
+            Lower::Rt("ts_dom_element_scroll_by0", &[At(0)]);
+
+        fn elementScrollByOptions(JsValue, (Null<Str>), Num, Num) -> Void =
+            Lower::Rt("ts_dom_element_scroll_by_options", &[At(0), At(1), At(2), At(3)]);
 
         fn elementClientTopGet(JsValue) -> Num =
             Lower::Rt("ts_dom_element_client_top_get", &[At(0)]);
@@ -1400,19 +2054,19 @@ members! {
             Lower::Rt("ts_dom_element_client_height_get", &[At(0)]);
 
         // a page parses this as markup, which is how one is broken into
-        fn elementInnerHTMLGet(JsValue) -> Str = Lower::Todo;
+        fn elementInnerHTMLGet(JsValue) -> _ = Lower::Todo;
 
         // a page parses this as markup, which is how one is broken into
-        fn elementInnerHTMLSet(JsValue, Str) -> Void = Lower::Todo;
+        fn elementInnerHTMLSet(JsValue, _) -> _ = Lower::Todo;
 
         // a page parses this as markup, which is how one is broken into
-        fn elementOuterHTMLGet(JsValue) -> Str = Lower::Todo;
+        fn elementOuterHTMLGet(JsValue) -> _ = Lower::Todo;
 
         // a page parses this as markup, which is how one is broken into
-        fn elementOuterHTMLSet(JsValue, Str) -> Void = Lower::Todo;
+        fn elementOuterHTMLSet(JsValue, _) -> _ = Lower::Todo;
 
         // a page parses this as markup, which is how one is broken into
-        fn elementInsertAdjacentHTML(JsValue, Str, Str) -> Void = Lower::Todo;
+        fn elementInsertAdjacentHTML(JsValue, _, _) -> _ = Lower::Todo;
 
         fn elementQuerySelector(JsValue, Str) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_element_query_selector", &[At(0), At(1)]);
@@ -1420,17 +2074,17 @@ members! {
         fn elementQuerySelectorAll(JsValue, Str) -> JsValue =
             Lower::Rt("ts_dom_element_query_selector_all", &[At(0), At(1)]);
 
-        // a `ShadowRoot`, which is not a type the table can spell
-        fn elementAttachShadow(JsValue, Num) -> Num = Lower::Todo;
+        fn elementAttachShadow(JsValue, (Null<Str>)) -> JsValue =
+            Lower::Rt("ts_dom_element_attach_shadow", &[At(0), At(1)]);
 
-        // a `ShadowRoot`, which is not a type the table can spell
-        fn elementShadowRootGet(JsValue) -> Num = Lower::Todo;
+        fn elementShadowRootGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_element_shadow_root_get", &[At(0)]);
 
-        // a `ShadowRoot`, which is not a type the table can spell
-        fn elementOpenOrClosedShadowRootGet(JsValue) -> Num = Lower::Todo;
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn elementOpenOrClosedShadowRootGet(JsValue) -> _ = Lower::Todo;
 
-        // a `HTMLSlotElement`, which is not a type the table can spell
-        fn elementAssignedSlotGet(JsValue) -> Num = Lower::Todo;
+        fn elementAssignedSlotGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_element_assigned_slot_get", &[At(0)]);
 
         fn elementSlotGet(JsValue) -> Str =
             Lower::Rt("ts_dom_element_slot_get", &[At(0)]);
@@ -1444,14 +2098,14 @@ members! {
         fn elementRequestPointerLock(JsValue) -> Void =
             Lower::Rt("ts_dom_element_request_pointer_lock", &[At(0)]);
 
-        // an argument this generator cannot read: `(Node or DOMString)... nodes`
-        fn elementBefore(JsValue) -> Void = Lower::Todo;
+        fn elementBefore(JsValue) -> Void =
+            Lower::Rt("ts_dom_element_before", &[At(0)]);
 
-        // an argument this generator cannot read: `(Node or DOMString)... nodes`
-        fn elementAfter(JsValue) -> Void = Lower::Todo;
+        fn elementAfter(JsValue) -> Void =
+            Lower::Rt("ts_dom_element_after", &[At(0)]);
 
-        // an argument this generator cannot read: `(Node or DOMString)... nodes`
-        fn elementReplaceWith(JsValue) -> Void = Lower::Todo;
+        fn elementReplaceWith(JsValue) -> Void =
+            Lower::Rt("ts_dom_element_replace_with", &[At(0)]);
 
         fn elementRemove(JsValue) -> Void =
             Lower::Rt("ts_dom_element_remove", &[At(0)]);
@@ -1474,1049 +2128,3293 @@ members! {
         fn elementChildElementCountGet(JsValue) -> Num =
             Lower::Rt("ts_dom_element_child_element_count_get", &[At(0)]);
 
-        // an argument this generator cannot read: `(Node or DOMString)... nodes`
-        fn elementPrepend(JsValue) -> Void = Lower::Todo;
+        fn elementPrepend(JsValue) -> Void =
+            Lower::Rt("ts_dom_element_prepend", &[At(0)]);
 
-        // an argument this generator cannot read: `(Node or DOMString)... nodes`
-        fn elementAppend(JsValue) -> Void = Lower::Todo;
+        fn elementAppend(JsValue) -> Void =
+            Lower::Rt("ts_dom_element_append", &[At(0)]);
 
-        // an argument this generator cannot read: `(Node or DOMString)... nodes`
-        fn elementReplaceChildren(JsValue) -> Void = Lower::Todo;
+        fn elementReplaceChildren(JsValue) -> Void =
+            Lower::Rt("ts_dom_element_replace_children", &[At(0)]);
 
-        // a `DOMQuad`, which is not a type the table can spell
-        fn elementConvertQuadFromNode(JsValue, Num, Num) -> Num = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn elementGetBoxQuads(JsValue) -> _ = Lower::Todo;
 
-        // a `DOMQuad`, which is not a type the table can spell
-        fn elementConvertRectFromNode(JsValue, JsValue, Num) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn elementConvertQuadFromNode(JsValue, _, _) -> _ = Lower::Todo;
 
-        // a `DOMPoint`, which is not a type the table can spell
-        fn elementConvertPointFromNode(JsValue, Num, Num) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn elementConvertRectFromNode(JsValue, _, _) -> _ = Lower::Todo;
 
-        fn hTMLElementTitleGet(JsValue) -> Str =
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn elementConvertPointFromNode(JsValue, _, _) -> _ = Lower::Todo;
+
+        fn htmlElementTitleGet(JsValue) -> Str =
             Lower::Rt("ts_dom_html_element_title_get", &[At(0)]);
 
-        fn hTMLElementTitleSet(JsValue, Str) -> Void =
+        fn htmlElementTitleSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_html_element_title_set", &[At(0), At(1)]);
 
-        fn hTMLElementScrollHeightGet(JsValue) -> Num =
+        fn htmlElementScrollHeightGet(JsValue) -> Num =
             Lower::Rt("ts_dom_html_element_scroll_height_get", &[At(0)]);
 
-        fn hTMLElementScrollHeightSet(JsValue, Num) -> Void =
+        fn htmlElementScrollHeightSet(JsValue, Num) -> Void =
             Lower::Rt("ts_dom_html_element_scroll_height_set", &[At(0), At(1)]);
 
-        fn hTMLElementScrollTopGet(JsValue) -> Num =
+        fn htmlElementScrollTopGet(JsValue) -> Num =
             Lower::Rt("ts_dom_html_element_scroll_top_get", &[At(0)]);
 
-        fn hTMLElementScrollTopSet(JsValue, Num) -> Void =
+        fn htmlElementScrollTopSet(JsValue, Num) -> Void =
             Lower::Rt("ts_dom_html_element_scroll_top_set", &[At(0), At(1)]);
 
-        fn hTMLElementLangGet(JsValue) -> Str =
+        fn htmlElementLangGet(JsValue) -> Str =
             Lower::Rt("ts_dom_html_element_lang_get", &[At(0)]);
 
-        fn hTMLElementLangSet(JsValue, Str) -> Void =
+        fn htmlElementLangSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_html_element_lang_set", &[At(0), At(1)]);
 
-        fn hTMLElementDirGet(JsValue) -> Str =
+        fn htmlElementDirGet(JsValue) -> Str =
             Lower::Rt("ts_dom_html_element_dir_get", &[At(0)]);
 
-        fn hTMLElementDirSet(JsValue, Str) -> Void =
+        fn htmlElementDirSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_html_element_dir_set", &[At(0), At(1)]);
 
-        fn hTMLElementInnerTextGet(JsValue) -> Str =
+        fn htmlElementInnerTextGet(JsValue) -> Str =
             Lower::Rt("ts_dom_html_element_inner_text_get", &[At(0)]);
 
-        fn hTMLElementInnerTextSet(JsValue, Str) -> Void =
+        fn htmlElementInnerTextSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_html_element_inner_text_set", &[At(0), At(1)]);
 
-        fn hTMLElementHiddenGet(JsValue) -> Bool =
+        fn htmlElementHiddenGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_html_element_hidden_get", &[At(0)]);
 
-        fn hTMLElementHiddenSet(JsValue, Bool) -> Void =
+        fn htmlElementHiddenSet(JsValue, Bool) -> Void =
             Lower::Rt("ts_dom_html_element_hidden_set", &[At(0), At(1)]);
 
-        fn hTMLElementInertGet(JsValue) -> Bool =
+        fn htmlElementInertGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_html_element_inert_get", &[At(0)]);
 
-        fn hTMLElementInertSet(JsValue, Bool) -> Void =
+        fn htmlElementInertSet(JsValue, Bool) -> Void =
             Lower::Rt("ts_dom_html_element_inert_set", &[At(0), At(1)]);
 
-        fn hTMLElementClick(JsValue) -> Void =
+        fn htmlElementClick(JsValue) -> Void =
             Lower::Rt("ts_dom_html_element_click", &[At(0)]);
 
-        fn hTMLElementFocus(JsValue) -> Void =
+        fn htmlElementFocus(JsValue) -> Void =
             Lower::Rt("ts_dom_html_element_focus", &[At(0)]);
 
-        fn hTMLElementBlur(JsValue) -> Void =
+        // a `FocusOptions` argument, which is not a type the table can spell
+        fn htmlElementFocusOptions(JsValue, _) -> _ = Lower::Todo;
+
+        fn htmlElementBlur(JsValue) -> Void =
             Lower::Rt("ts_dom_html_element_blur", &[At(0)]);
 
-        fn hTMLElementAccessKeyGet(JsValue) -> Str =
+        fn htmlElementAccessKeyGet(JsValue) -> Str =
             Lower::Rt("ts_dom_html_element_access_key_get", &[At(0)]);
 
-        fn hTMLElementAccessKeySet(JsValue, Str) -> Void =
+        fn htmlElementAccessKeySet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_html_element_access_key_set", &[At(0), At(1)]);
 
-        fn hTMLElementAccessKeyLabelGet(JsValue) -> Str =
+        fn htmlElementAccessKeyLabelGet(JsValue) -> Str =
             Lower::Rt("ts_dom_html_element_access_key_label_get", &[At(0)]);
 
-        fn hTMLElementDraggableGet(JsValue) -> Bool =
+        fn htmlElementDraggableGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_html_element_draggable_get", &[At(0)]);
 
-        fn hTMLElementDraggableSet(JsValue, Bool) -> Void =
+        fn htmlElementDraggableSet(JsValue, Bool) -> Void =
             Lower::Rt("ts_dom_html_element_draggable_set", &[At(0), At(1)]);
 
-        fn hTMLElementContentEditableGet(JsValue) -> Str =
+        fn htmlElementContentEditableGet(JsValue) -> Str =
             Lower::Rt("ts_dom_html_element_content_editable_get", &[At(0)]);
 
-        fn hTMLElementContentEditableSet(JsValue, Str) -> Void =
+        fn htmlElementContentEditableSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_html_element_content_editable_set", &[At(0), At(1)]);
 
-        fn hTMLElementIsContentEditableGet(JsValue) -> Bool =
+        fn htmlElementIsContentEditableGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_html_element_is_content_editable_get", &[At(0)]);
 
-        fn hTMLElementPopoverGet(JsValue) -> (Null<Str>) =
+        fn htmlElementPopoverGet(JsValue) -> (Null<Str>) =
             Lower::Rt("ts_dom_html_element_popover_get", &[At(0)]);
 
-        fn hTMLElementPopoverSet(JsValue, (Null<Str>)) -> Void =
+        fn htmlElementPopoverSet(JsValue, (Null<Str>)) -> Void =
             Lower::Rt("ts_dom_html_element_popover_set", &[At(0), At(1)]);
 
-        fn hTMLElementSpellcheckGet(JsValue) -> Bool =
+        fn htmlElementSpellcheckGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_html_element_spellcheck_get", &[At(0)]);
 
-        fn hTMLElementSpellcheckSet(JsValue, Bool) -> Void =
+        fn htmlElementSpellcheckSet(JsValue, Bool) -> Void =
             Lower::Rt("ts_dom_html_element_spellcheck_set", &[At(0), At(1)]);
 
-        fn hTMLElementShowPopover(JsValue) -> Void =
+        fn htmlElementShowPopover(JsValue) -> Void =
             Lower::Rt("ts_dom_html_element_show_popover", &[At(0)]);
 
-        fn hTMLElementHidePopover(JsValue) -> Void =
+        // a `ShowPopoverOptions` argument, which is not a type the table can spell
+        fn htmlElementShowPopoverOptions(JsValue, _) -> _ = Lower::Todo;
+
+        fn htmlElementHidePopover(JsValue) -> Void =
             Lower::Rt("ts_dom_html_element_hide_popover", &[At(0)]);
 
-        fn hTMLElementTogglePopover(JsValue) -> Bool =
+        fn htmlElementTogglePopover(JsValue) -> Bool =
             Lower::Rt("ts_dom_html_element_toggle_popover", &[At(0)]);
 
-        fn hTMLElementOffsetParentGet(JsValue) -> (Null<JsValue>) =
+        fn htmlElementTogglePopoverForce(JsValue, Bool) -> Bool =
+            Lower::Rt("ts_dom_html_element_toggle_popover_force", &[At(0), At(1)]);
+
+        fn htmlElementOffsetParentGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_html_element_offset_parent_get", &[At(0)]);
 
-        fn hTMLElementOffsetTopGet(JsValue) -> Num =
+        fn htmlElementOffsetTopGet(JsValue) -> Num =
             Lower::Rt("ts_dom_html_element_offset_top_get", &[At(0)]);
 
-        fn hTMLElementOffsetLeftGet(JsValue) -> Num =
+        fn htmlElementOffsetLeftGet(JsValue) -> Num =
             Lower::Rt("ts_dom_html_element_offset_left_get", &[At(0)]);
 
-        fn hTMLElementOffsetWidthGet(JsValue) -> Num =
+        fn htmlElementOffsetWidthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_html_element_offset_width_get", &[At(0)]);
 
-        fn hTMLElementOffsetHeightGet(JsValue) -> Num =
+        fn htmlElementOffsetHeightGet(JsValue) -> Num =
             Lower::Rt("ts_dom_html_element_offset_height_get", &[At(0)]);
 
-        // a `DOMStringMap`, which is not a type the table can spell
-        fn hTMLElementDatasetGet(JsValue) -> Num = Lower::Todo;
+        // a `DOMStringMap` result, which is not a type the table can spell
+        fn htmlElementDatasetGet(JsValue) -> _ = Lower::Todo;
 
-        fn hTMLElementNonceGet(JsValue) -> Str =
+        fn htmlElementNonceGet(JsValue) -> Str =
             Lower::Rt("ts_dom_html_element_nonce_get", &[At(0)]);
 
-        fn hTMLElementNonceSet(JsValue, Str) -> Void =
+        fn htmlElementNonceSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_html_element_nonce_set", &[At(0), At(1)]);
 
-        fn hTMLElementAutofocusGet(JsValue) -> Bool =
+        fn htmlElementAutofocusGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_html_element_autofocus_get", &[At(0)]);
 
-        fn hTMLElementAutofocusSet(JsValue, Bool) -> Void =
+        fn htmlElementAutofocusSet(JsValue, Bool) -> Void =
             Lower::Rt("ts_dom_html_element_autofocus_set", &[At(0), At(1)]);
 
-        fn hTMLElementTabIndexGet(JsValue) -> Num =
+        fn htmlElementTabIndexGet(JsValue) -> Num =
             Lower::Rt("ts_dom_html_element_tab_index_get", &[At(0)]);
 
-        fn hTMLElementTabIndexSet(JsValue, Num) -> Void =
+        fn htmlElementTabIndexSet(JsValue, Num) -> Void =
             Lower::Rt("ts_dom_html_element_tab_index_set", &[At(0), At(1)]);
 
-        fn hTMLElementStyleGet(JsValue) -> JsValue =
+        fn htmlElementStyleGet(JsValue) -> JsValue =
             Lower::Rt("ts_dom_html_element_style_get", &[At(0)]);
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnabortGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnabortGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnabortSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnabortSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnblurGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnblurGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnblurSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnblurSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnfocusGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnfocusGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnfocusSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnfocusSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncancelGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOncancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOncancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnauxclickGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnauxclickGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnauxclickSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnauxclickSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnbeforetoggleGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnbeforetoggleGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnbeforetoggleSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnbeforetoggleSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncanplayGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOncanplayGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncanplaySet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOncanplaySet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncanplaythroughGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOncanplaythroughGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncanplaythroughSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOncanplaythroughSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnchangeGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnchangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnchangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnclickGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnclickGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnclickSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnclickSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncloseGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOncloseGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncloseSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOncloseSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncontextmenuGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOncontextmenuGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncontextmenuSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOncontextmenuSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndblclickGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOndblclickGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndblclickSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOndblclickSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOndragGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOndragSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragendGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOndragendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOndragendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragenterGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOndragenterGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragenterSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOndragenterSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragexitGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOndragexitGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragexitSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOndragexitSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragleaveGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOndragleaveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragleaveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOndragleaveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragoverGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOndragoverGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragoverSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOndragoverSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragstartGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOndragstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndragstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOndragstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndropGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOndropGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndropSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOndropSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndurationchangeGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOndurationchangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOndurationchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOndurationchangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnemptiedGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnemptiedGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnemptiedSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnemptiedSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnendedGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnendedGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnendedSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnendedSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOninputGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOninputGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOninputSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOninputSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnbeforeinputGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnbeforeinputGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnbeforeinputSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnbeforeinputSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOninvalidGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOninvalidGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOninvalidSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOninvalidSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnkeydownGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnkeydownGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnkeydownSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnkeydownSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnkeypressGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnkeypressGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnkeypressSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnkeypressSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnkeyupGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnkeyupGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnkeyupSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnkeyupSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnloadGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnloadGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnloadSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnloadSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnloadeddataGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnloadeddataGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnloadeddataSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnloadeddataSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnloadedmetadataGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnloadedmetadataGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnloadedmetadataSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnloadedmetadataSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnloadendGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnloadendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnloadendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnloadendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnloadstartGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnloadstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnloadstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnloadstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmousedownGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnmousedownGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmousedownSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnmousedownSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmouseenterGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnmouseenterGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmouseenterSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnmouseenterSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmouseleaveGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnmouseleaveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmouseleaveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnmouseleaveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmousemoveGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnmousemoveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmousemoveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnmousemoveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmouseoutGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnmouseoutGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmouseoutSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnmouseoutSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmouseoverGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnmouseoverGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmouseoverSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnmouseoverSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmouseupGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnmouseupGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnmouseupSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnmouseupSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwheelGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnwheelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwheelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnwheelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpauseGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnpauseGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpauseSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnpauseSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnplayGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnplayGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnplaySet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnplaySet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnplayingGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnplayingGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnplayingSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnplayingSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnprogressGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnprogressGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnprogressSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnprogressSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnratechangeGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnratechangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnratechangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnratechangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnresetGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnresetGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnresetSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnresetSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnresizeGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnresizeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnresizeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnresizeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnscrollGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnscrollGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnscrollSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnscrollSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnseekedGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnseekedGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnseekedSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnseekedSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnseekingGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnseekingGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnseekingSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnseekingSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnselectGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnselectGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnselectSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnselectSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnshowGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnshowGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnshowSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnshowSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnstalledGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnstalledGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnstalledSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnstalledSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnsubmitGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnsubmitGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnsubmitSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnsubmitSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnsuspendGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnsuspendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnsuspendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnsuspendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntimeupdateGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOntimeupdateGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntimeupdateSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOntimeupdateSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnvolumechangeGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnvolumechangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnvolumechangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnvolumechangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwaitingGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnwaitingGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwaitingSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnwaitingSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnselectstartGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn htmlElementOnselectstartGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnselectstartSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn htmlElementOnselectstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntoggleGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOntoggleGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntoggleSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOntoggleSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointercancelGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnpointercancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointercancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnpointercancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointerdownGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnpointerdownGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointerdownSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnpointerdownSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointerupGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnpointerupGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointerupSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnpointerupSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointermoveGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnpointermoveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointermoveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnpointermoveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointeroutGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnpointeroutGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointeroutSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnpointeroutSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointeroverGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnpointeroverGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointeroverSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnpointeroverSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointerenterGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnpointerenterGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointerenterSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnpointerenterSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointerleaveGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnpointerleaveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpointerleaveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnpointerleaveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOngotpointercaptureGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOngotpointercaptureGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOngotpointercaptureSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOngotpointercaptureSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnlostpointercaptureGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnlostpointercaptureGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnlostpointercaptureSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnlostpointercaptureSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnanimationcancelGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnanimationcancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnanimationcancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnanimationcancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnanimationendGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnanimationendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnanimationendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnanimationendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnanimationiterationGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnanimationiterationGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnanimationiterationSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnanimationiterationSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnanimationstartGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnanimationstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnanimationstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnanimationstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntransitioncancelGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOntransitioncancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntransitioncancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOntransitioncancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntransitionendGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOntransitionendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntransitionendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOntransitionendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntransitionrunGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOntransitionrunGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntransitionrunSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOntransitionrunSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntransitionstartGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOntransitionstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntransitionstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOntransitionstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwebkitanimationendGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnwebkitanimationendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwebkitanimationendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnwebkitanimationendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwebkitanimationiterationGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnwebkitanimationiterationGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwebkitanimationiterationSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnwebkitanimationiterationSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwebkitanimationstartGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnwebkitanimationstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwebkitanimationstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnwebkitanimationstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwebkittransitionendGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnwebkittransitionendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnwebkittransitionendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnwebkittransitionendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncopyGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOncopyGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncopySet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOncopySet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncutGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOncutGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOncutSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOncutSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpasteGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnpasteGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnpasteSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnpasteSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntouchstartGet(JsValue) -> Num = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn htmlElementOntouchstartGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntouchstartSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn htmlElementOntouchstartSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntouchendGet(JsValue) -> Num = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn htmlElementOntouchendGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntouchendSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn htmlElementOntouchendSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntouchmoveGet(JsValue) -> Num = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn htmlElementOntouchmoveGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntouchmoveSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn htmlElementOntouchmoveSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntouchcancelGet(JsValue) -> Num = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn htmlElementOntouchcancelGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOntouchcancelSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn htmlElementOntouchcancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnerrorGet(JsValue) -> Num = Lower::Todo;
+        fn htmlElementOnerrorGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn hTMLElementOnerrorSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlElementOnerrorSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn htmlAnchorElementTargetGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_target_get", &[At(0)]);
+
+        fn htmlAnchorElementTargetSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_target_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementDownloadGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_download_get", &[At(0)]);
+
+        fn htmlAnchorElementDownloadSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_download_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementPingGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_ping_get", &[At(0)]);
+
+        fn htmlAnchorElementPingSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_ping_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementRelGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_rel_get", &[At(0)]);
+
+        fn htmlAnchorElementRelSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_rel_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementReferrerPolicyGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_referrer_policy_get", &[At(0)]);
+
+        fn htmlAnchorElementReferrerPolicySet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_referrer_policy_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementRelListGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_anchor_element_rel_list_get", &[At(0)]);
+
+        fn htmlAnchorElementHreflangGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_hreflang_get", &[At(0)]);
+
+        fn htmlAnchorElementHreflangSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_hreflang_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_type_get", &[At(0)]);
+
+        fn htmlAnchorElementTypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_type_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementTextGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_text_get", &[At(0)]);
+
+        fn htmlAnchorElementTextSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_text_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementCoordsGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_coords_get", &[At(0)]);
+
+        fn htmlAnchorElementCoordsSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_coords_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementCharsetGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_charset_get", &[At(0)]);
+
+        fn htmlAnchorElementCharsetSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_charset_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_name_get", &[At(0)]);
+
+        fn htmlAnchorElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_name_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementRevGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_rev_get", &[At(0)]);
+
+        fn htmlAnchorElementRevSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_rev_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementShapeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_shape_get", &[At(0)]);
+
+        fn htmlAnchorElementShapeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_shape_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementToString(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_to_string", &[At(0)]);
+
+        fn htmlAnchorElementHrefGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_href_get", &[At(0)]);
+
+        fn htmlAnchorElementHrefSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_href_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementOriginGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_origin_get", &[At(0)]);
+
+        fn htmlAnchorElementProtocolGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_protocol_get", &[At(0)]);
+
+        fn htmlAnchorElementProtocolSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_protocol_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementUsernameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_username_get", &[At(0)]);
+
+        fn htmlAnchorElementUsernameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_username_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementPasswordGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_password_get", &[At(0)]);
+
+        fn htmlAnchorElementPasswordSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_password_set", &[At(0), At(1)]);
+
+        fn htmlAnchorElementHostGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_host_get", &[At(0)]);
 
-        fn hTMLInputElementAcceptGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_accept_get", &[At(0)]);
+        fn htmlAnchorElementHostSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_host_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementAcceptSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_accept_set", &[At(0), At(1)]);
+        fn htmlAnchorElementHostnameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_hostname_get", &[At(0)]);
 
-        fn hTMLInputElementAltGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_alt_get", &[At(0)]);
+        fn htmlAnchorElementHostnameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_hostname_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementAltSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_alt_set", &[At(0), At(1)]);
+        fn htmlAnchorElementPortGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_port_get", &[At(0)]);
 
-        fn hTMLInputElementAutocompleteGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_autocomplete_get", &[At(0)]);
+        fn htmlAnchorElementPortSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_port_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementAutocompleteSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_autocomplete_set", &[At(0), At(1)]);
+        fn htmlAnchorElementPathnameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_pathname_get", &[At(0)]);
 
-        fn hTMLInputElementAutofocusGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_autofocus_get", &[At(0)]);
+        fn htmlAnchorElementPathnameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_pathname_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementAutofocusSet(JsValue, Bool) -> Void =
-            Lower::Rt("ts_dom_html_input_element_autofocus_set", &[At(0), At(1)]);
+        fn htmlAnchorElementSearchGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_search_get", &[At(0)]);
 
-        fn hTMLInputElementDefaultCheckedGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_default_checked_get", &[At(0)]);
+        fn htmlAnchorElementSearchSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_search_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementDefaultCheckedSet(JsValue, Bool) -> Void =
-            Lower::Rt("ts_dom_html_input_element_default_checked_set", &[At(0), At(1)]);
+        fn htmlAnchorElementHashGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_anchor_element_hash_get", &[At(0)]);
 
-        fn hTMLInputElementCheckedGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_checked_get", &[At(0)]);
+        fn htmlAnchorElementHashSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_anchor_element_hash_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementCheckedSet(JsValue, Bool) -> Void =
-            Lower::Rt("ts_dom_html_input_element_checked_set", &[At(0), At(1)]);
+        fn htmlAreaElementAltGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_alt_get", &[At(0)]);
 
-        fn hTMLInputElementDisabledGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_disabled_get", &[At(0)]);
+        fn htmlAreaElementAltSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_alt_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementDisabledSet(JsValue, Bool) -> Void =
-            Lower::Rt("ts_dom_html_input_element_disabled_set", &[At(0), At(1)]);
+        fn htmlAreaElementCoordsGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_coords_get", &[At(0)]);
 
-        // a `HTMLFormElement`, which is not a type the table can spell
-        fn hTMLInputElementFormGet(JsValue) -> Num = Lower::Todo;
+        fn htmlAreaElementCoordsSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_coords_set", &[At(0), At(1)]);
 
-        // a `FileList`, which is not a type the table can spell
-        fn hTMLInputElementFilesGet(JsValue) -> Num = Lower::Todo;
+        fn htmlAreaElementShapeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_shape_get", &[At(0)]);
 
-        // a `FileList`, which is not a type the table can spell
-        fn hTMLInputElementFilesSet(JsValue, Num) -> Void = Lower::Todo;
+        fn htmlAreaElementShapeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_shape_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementFormActionGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_form_action_get", &[At(0)]);
+        fn htmlAreaElementTargetGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_target_get", &[At(0)]);
 
-        fn hTMLInputElementFormActionSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_form_action_set", &[At(0), At(1)]);
+        fn htmlAreaElementTargetSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_target_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementFormEnctypeGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_form_enctype_get", &[At(0)]);
+        fn htmlAreaElementDownloadGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_download_get", &[At(0)]);
 
-        fn hTMLInputElementFormEnctypeSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_form_enctype_set", &[At(0), At(1)]);
+        fn htmlAreaElementDownloadSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_download_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementFormMethodGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_form_method_get", &[At(0)]);
+        fn htmlAreaElementPingGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_ping_get", &[At(0)]);
 
-        fn hTMLInputElementFormMethodSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_form_method_set", &[At(0), At(1)]);
+        fn htmlAreaElementPingSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_ping_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementFormNoValidateGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_form_no_validate_get", &[At(0)]);
+        fn htmlAreaElementRelGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_rel_get", &[At(0)]);
 
-        fn hTMLInputElementFormNoValidateSet(JsValue, Bool) -> Void =
-            Lower::Rt("ts_dom_html_input_element_form_no_validate_set", &[At(0), At(1)]);
+        fn htmlAreaElementRelSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_rel_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementFormTargetGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_form_target_get", &[At(0)]);
+        fn htmlAreaElementReferrerPolicyGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_referrer_policy_get", &[At(0)]);
 
-        fn hTMLInputElementFormTargetSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_form_target_set", &[At(0), At(1)]);
+        fn htmlAreaElementReferrerPolicySet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_referrer_policy_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementHeightGet(JsValue) -> Num =
-            Lower::Rt("ts_dom_html_input_element_height_get", &[At(0)]);
+        fn htmlAreaElementRelListGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_area_element_rel_list_get", &[At(0)]);
 
-        fn hTMLInputElementHeightSet(JsValue, Num) -> Void =
-            Lower::Rt("ts_dom_html_input_element_height_set", &[At(0), At(1)]);
+        fn htmlAreaElementNoHrefGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_area_element_no_href_get", &[At(0)]);
 
-        fn hTMLInputElementIndeterminateGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_indeterminate_get", &[At(0)]);
+        fn htmlAreaElementNoHrefSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_area_element_no_href_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementIndeterminateSet(JsValue, Bool) -> Void =
-            Lower::Rt("ts_dom_html_input_element_indeterminate_set", &[At(0), At(1)]);
+        fn htmlAreaElementToString(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_to_string", &[At(0)]);
 
-        fn hTMLInputElementInputModeGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_input_mode_get", &[At(0)]);
+        fn htmlAreaElementHrefGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_href_get", &[At(0)]);
 
-        fn hTMLInputElementInputModeSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_input_mode_set", &[At(0), At(1)]);
+        fn htmlAreaElementHrefSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_href_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementListGet(JsValue) -> (Null<JsValue>) =
-            Lower::Rt("ts_dom_html_input_element_list_get", &[At(0)]);
+        fn htmlAreaElementOriginGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_origin_get", &[At(0)]);
 
-        fn hTMLInputElementMaxGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_max_get", &[At(0)]);
+        fn htmlAreaElementProtocolGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_protocol_get", &[At(0)]);
 
-        fn hTMLInputElementMaxSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_max_set", &[At(0), At(1)]);
+        fn htmlAreaElementProtocolSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_protocol_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementMaxLengthGet(JsValue) -> Num =
-            Lower::Rt("ts_dom_html_input_element_max_length_get", &[At(0)]);
+        fn htmlAreaElementUsernameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_username_get", &[At(0)]);
 
-        fn hTMLInputElementMaxLengthSet(JsValue, Num) -> Void =
-            Lower::Rt("ts_dom_html_input_element_max_length_set", &[At(0), At(1)]);
+        fn htmlAreaElementUsernameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_username_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementMinGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_min_get", &[At(0)]);
+        fn htmlAreaElementPasswordGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_password_get", &[At(0)]);
 
-        fn hTMLInputElementMinSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_min_set", &[At(0), At(1)]);
+        fn htmlAreaElementPasswordSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_password_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementMinLengthGet(JsValue) -> Num =
-            Lower::Rt("ts_dom_html_input_element_min_length_get", &[At(0)]);
+        fn htmlAreaElementHostGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_host_get", &[At(0)]);
 
-        fn hTMLInputElementMinLengthSet(JsValue, Num) -> Void =
-            Lower::Rt("ts_dom_html_input_element_min_length_set", &[At(0), At(1)]);
+        fn htmlAreaElementHostSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_host_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementMultipleGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_multiple_get", &[At(0)]);
+        fn htmlAreaElementHostnameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_hostname_get", &[At(0)]);
 
-        fn hTMLInputElementMultipleSet(JsValue, Bool) -> Void =
-            Lower::Rt("ts_dom_html_input_element_multiple_set", &[At(0), At(1)]);
+        fn htmlAreaElementHostnameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_hostname_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementNameGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_name_get", &[At(0)]);
+        fn htmlAreaElementPortGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_port_get", &[At(0)]);
 
-        fn hTMLInputElementNameSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_name_set", &[At(0), At(1)]);
+        fn htmlAreaElementPortSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_port_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementPatternGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_pattern_get", &[At(0)]);
+        fn htmlAreaElementPathnameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_pathname_get", &[At(0)]);
 
-        fn hTMLInputElementPatternSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_pattern_set", &[At(0), At(1)]);
+        fn htmlAreaElementPathnameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_pathname_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementPlaceholderGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_placeholder_get", &[At(0)]);
+        fn htmlAreaElementSearchGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_search_get", &[At(0)]);
 
-        fn hTMLInputElementPlaceholderSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_placeholder_set", &[At(0), At(1)]);
+        fn htmlAreaElementSearchSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_search_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementReadOnlyGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_read_only_get", &[At(0)]);
+        fn htmlAreaElementHashGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_area_element_hash_get", &[At(0)]);
 
-        fn hTMLInputElementReadOnlySet(JsValue, Bool) -> Void =
-            Lower::Rt("ts_dom_html_input_element_read_only_set", &[At(0), At(1)]);
+        fn htmlAreaElementHashSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_area_element_hash_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementRequiredGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_required_get", &[At(0)]);
+        fn htmlbrElementClearGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmlbr_element_clear_get", &[At(0)]);
 
-        fn hTMLInputElementRequiredSet(JsValue, Bool) -> Void =
-            Lower::Rt("ts_dom_html_input_element_required_set", &[At(0), At(1)]);
+        fn htmlbrElementClearSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmlbr_element_clear_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementSizeGet(JsValue) -> Num =
-            Lower::Rt("ts_dom_html_input_element_size_get", &[At(0)]);
+        fn htmlBodyElementTextGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_body_element_text_get", &[At(0)]);
 
-        fn hTMLInputElementSizeSet(JsValue, Num) -> Void =
-            Lower::Rt("ts_dom_html_input_element_size_set", &[At(0), At(1)]);
+        fn htmlBodyElementTextSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_body_element_text_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementSrcGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_src_get", &[At(0)]);
+        fn htmlBodyElementLinkGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_body_element_link_get", &[At(0)]);
 
-        fn hTMLInputElementSrcSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_src_set", &[At(0), At(1)]);
+        fn htmlBodyElementLinkSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_body_element_link_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementStepGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_step_get", &[At(0)]);
+        fn htmlBodyElementVLinkGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_body_element_v_link_get", &[At(0)]);
 
-        fn hTMLInputElementStepSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_step_set", &[At(0), At(1)]);
+        fn htmlBodyElementVLinkSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_body_element_v_link_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementTypeGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_type_get", &[At(0)]);
+        fn htmlBodyElementALinkGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_body_element_a_link_get", &[At(0)]);
 
-        fn hTMLInputElementTypeSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_type_set", &[At(0), At(1)]);
+        fn htmlBodyElementALinkSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_body_element_a_link_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementDefaultValueGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_default_value_get", &[At(0)]);
+        fn htmlBodyElementBgColorGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_body_element_bg_color_get", &[At(0)]);
 
-        fn hTMLInputElementDefaultValueSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_default_value_set", &[At(0), At(1)]);
+        fn htmlBodyElementBgColorSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_body_element_bg_color_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementValueGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_value_get", &[At(0)]);
+        fn htmlBodyElementBackgroundGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_body_element_background_get", &[At(0)]);
 
-        fn hTMLInputElementValueSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_value_set", &[At(0), At(1)]);
+        fn htmlBodyElementBackgroundSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_body_element_background_set", &[At(0), At(1)]);
 
-        // a `Date`, which is not a type the table can spell
-        fn hTMLInputElementValueAsDateGet(JsValue) -> Num = Lower::Todo;
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnafterprintGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnafterprintSet(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnbeforeprintGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnbeforeprintSet(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnbeforeunloadGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnbeforeunloadSet(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnhashchangeGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnhashchangeSet(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnlanguagechangeGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnlanguagechangeSet(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnmessageGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnmessageSet(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnmessageerrorGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnmessageerrorSet(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnofflineGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnofflineSet(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnonlineGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnonlineSet(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnpagehideGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnpagehideSet(JsValue, _) -> _ = Lower::Todo;
 
-        // a `Date`, which is not a type the table can spell
-        fn hTMLInputElementValueAsDateSet(JsValue, Num) -> Void = Lower::Todo;
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnpageshowGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnpageshowSet(JsValue, _) -> _ = Lower::Todo;
 
-        fn hTMLInputElementValueAsNumberGet(JsValue) -> Num =
-            Lower::Rt("ts_dom_html_input_element_value_as_number_get", &[At(0)]);
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnpopstateGet(JsValue) -> _ = Lower::Todo;
 
-        fn hTMLInputElementValueAsNumberSet(JsValue, Num) -> Void =
-            Lower::Rt("ts_dom_html_input_element_value_as_number_set", &[At(0), At(1)]);
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnpopstateSet(JsValue, _) -> _ = Lower::Todo;
 
-        fn hTMLInputElementWidthGet(JsValue) -> Num =
-            Lower::Rt("ts_dom_html_input_element_width_get", &[At(0)]);
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnstorageGet(JsValue) -> _ = Lower::Todo;
 
-        fn hTMLInputElementWidthSet(JsValue, Num) -> Void =
-            Lower::Rt("ts_dom_html_input_element_width_set", &[At(0), At(1)]);
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnstorageSet(JsValue, _) -> _ = Lower::Todo;
 
-        fn hTMLInputElementWillValidateGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_will_validate_get", &[At(0)]);
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnunloadGet(JsValue) -> _ = Lower::Todo;
 
-        // a `ValidityState`, which is not a type the table can spell
-        fn hTMLInputElementValidityGet(JsValue) -> Num = Lower::Todo;
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlBodyElementOnunloadSet(JsValue, _) -> _ = Lower::Todo;
 
-        fn hTMLInputElementValidationMessageGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_validation_message_get", &[At(0)]);
+        fn htmlButtonElementAutofocusGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_button_element_autofocus_get", &[At(0)]);
 
-        fn hTMLInputElementCheckValidity(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_check_validity", &[At(0)]);
+        fn htmlButtonElementAutofocusSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_button_element_autofocus_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementReportValidity(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_report_validity", &[At(0)]);
+        fn htmlButtonElementDisabledGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_button_element_disabled_get", &[At(0)]);
 
-        fn hTMLInputElementSetCustomValidity(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_set_custom_validity", &[At(0), At(1)]);
+        fn htmlButtonElementDisabledSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_button_element_disabled_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementLabelsGet(JsValue) -> (Null<JsValue>) =
-            Lower::Rt("ts_dom_html_input_element_labels_get", &[At(0)]);
+        fn htmlButtonElementFormGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_button_element_form_get", &[At(0)]);
 
-        fn hTMLInputElementSelect(JsValue) -> Void =
-            Lower::Rt("ts_dom_html_input_element_select", &[At(0)]);
+        fn htmlButtonElementFormActionGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_button_element_form_action_get", &[At(0)]);
 
-        fn hTMLInputElementSelectionStartGet(JsValue) -> Num =
-            Lower::Rt("ts_dom_html_input_element_selection_start_get", &[At(0)]);
+        fn htmlButtonElementFormActionSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_button_element_form_action_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementSelectionStartSet(JsValue, Num) -> Void =
-            Lower::Rt("ts_dom_html_input_element_selection_start_set", &[At(0), At(1)]);
+        fn htmlButtonElementFormEnctypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_button_element_form_enctype_get", &[At(0)]);
 
-        fn hTMLInputElementSelectionEndGet(JsValue) -> Num =
-            Lower::Rt("ts_dom_html_input_element_selection_end_get", &[At(0)]);
+        fn htmlButtonElementFormEnctypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_button_element_form_enctype_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementSelectionEndSet(JsValue, Num) -> Void =
-            Lower::Rt("ts_dom_html_input_element_selection_end_set", &[At(0), At(1)]);
+        fn htmlButtonElementFormMethodGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_button_element_form_method_get", &[At(0)]);
 
-        fn hTMLInputElementSelectionDirectionGet(JsValue) -> (Null<Str>) =
-            Lower::Rt("ts_dom_html_input_element_selection_direction_get", &[At(0)]);
+        fn htmlButtonElementFormMethodSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_button_element_form_method_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementSelectionDirectionSet(JsValue, (Null<Str>)) -> Void =
-            Lower::Rt("ts_dom_html_input_element_selection_direction_set", &[At(0), At(1)]);
+        fn htmlButtonElementFormNoValidateGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_button_element_form_no_validate_get", &[At(0)]);
 
-        fn hTMLInputElementSetRangeText(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_set_range_text", &[At(0), At(1)]);
+        fn htmlButtonElementFormNoValidateSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_button_element_form_no_validate_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementSetSelectionRange(JsValue, Num, Num) -> Void =
-            Lower::Rt("ts_dom_html_input_element_set_selection_range", &[At(0), At(1), At(2)]);
+        fn htmlButtonElementFormTargetGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_button_element_form_target_get", &[At(0)]);
 
-        fn hTMLInputElementShowPicker(JsValue) -> Void =
-            Lower::Rt("ts_dom_html_input_element_show_picker", &[At(0)]);
+        fn htmlButtonElementFormTargetSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_button_element_form_target_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementAlignGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_align_get", &[At(0)]);
+        fn htmlButtonElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_button_element_name_get", &[At(0)]);
 
-        fn hTMLInputElementAlignSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_align_set", &[At(0), At(1)]);
+        fn htmlButtonElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_button_element_name_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementUseMapGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_use_map_get", &[At(0)]);
+        fn htmlButtonElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_button_element_type_get", &[At(0)]);
 
-        fn hTMLInputElementUseMapSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_use_map_set", &[At(0), At(1)]);
+        fn htmlButtonElementTypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_button_element_type_set", &[At(0), At(1)]);
 
-        fn hTMLInputElementWebkitdirectoryGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_html_input_element_webkitdirectory_get", &[At(0)]);
+        fn htmlButtonElementValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_button_element_value_get", &[At(0)]);
 
-        fn hTMLInputElementWebkitdirectorySet(JsValue, Bool) -> Void =
-            Lower::Rt("ts_dom_html_input_element_webkitdirectory_set", &[At(0), At(1)]);
+        fn htmlButtonElementValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_button_element_value_set", &[At(0), At(1)]);
 
-        // a `DateTimeValue`, which is not a type the table can spell
-        fn hTMLInputElementGetDateTimeInputBoxValue(JsValue) -> Num = Lower::Todo;
+        fn htmlButtonElementWillValidateGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_button_element_will_validate_get", &[At(0)]);
 
-        fn hTMLInputElementUpdateDateTimeInputBox(JsValue) -> Void =
-            Lower::Rt("ts_dom_html_input_element_update_date_time_input_box", &[At(0)]);
+        // a `ValidityState` result, which is not a type the table can spell
+        fn htmlButtonElementValidityGet(JsValue) -> _ = Lower::Todo;
 
-        fn hTMLInputElementSetDateTimePickerState(JsValue, Bool) -> Void =
-            Lower::Rt("ts_dom_html_input_element_set_date_time_picker_state", &[At(0), At(1)]);
+        fn htmlButtonElementValidationMessageGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_button_element_validation_message_get", &[At(0)]);
 
-        fn hTMLInputElementGetMinimum(JsValue) -> Num =
-            Lower::Rt("ts_dom_html_input_element_get_minimum", &[At(0)]);
+        fn htmlButtonElementCheckValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_button_element_check_validity", &[At(0)]);
 
-        fn hTMLInputElementGetMaximum(JsValue) -> Num =
-            Lower::Rt("ts_dom_html_input_element_get_maximum", &[At(0)]);
+        fn htmlButtonElementReportValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_button_element_report_validity", &[At(0)]);
 
-        fn hTMLInputElementPreviewValueGet(JsValue) -> Str =
-            Lower::Rt("ts_dom_html_input_element_preview_value_get", &[At(0)]);
+        fn htmlButtonElementSetCustomValidity(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_button_element_set_custom_validity", &[At(0), At(1)]);
 
-        fn hTMLInputElementPreviewValueSet(JsValue, Str) -> Void =
-            Lower::Rt("ts_dom_html_input_element_preview_value_set", &[At(0), At(1)]);
+        fn htmlButtonElementLabelsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_button_element_labels_get", &[At(0)]);
 
-        fn hTMLCanvasElementWidthGet(JsValue) -> Num =
+        fn htmlCanvasElementWidthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_html_canvas_element_width_get", &[At(0)]);
 
-        fn hTMLCanvasElementWidthSet(JsValue, Num) -> Void =
+        fn htmlCanvasElementWidthSet(JsValue, Num) -> Void =
             Lower::Rt("ts_dom_html_canvas_element_width_set", &[At(0), At(1)]);
 
-        fn hTMLCanvasElementHeightGet(JsValue) -> Num =
+        fn htmlCanvasElementHeightGet(JsValue) -> Num =
             Lower::Rt("ts_dom_html_canvas_element_height_get", &[At(0)]);
 
-        fn hTMLCanvasElementHeightSet(JsValue, Num) -> Void =
+        fn htmlCanvasElementHeightSet(JsValue, Num) -> Void =
             Lower::Rt("ts_dom_html_canvas_element_height_set", &[At(0), At(1)]);
 
-        // a `nsISupports`, which is not a type the table can spell
-        fn hTMLCanvasElementGetContext(JsValue, Str) -> Num = Lower::Todo;
+        // a `nsISupports?` result, which is not a type the table can spell
+        fn htmlCanvasElementGetContext(JsValue, _) -> _ = Lower::Todo;
 
-        // a `OffscreenCanvas`, which is not a type the table can spell
-        fn hTMLCanvasElementTransferControlToOffscreen(JsValue) -> Num = Lower::Todo;
+        fn htmlCanvasElementToDataURL(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_canvas_element_to_data_url", &[At(0)]);
 
-        // a `MediaStream`, which is not a type the table can spell
-        fn hTMLCanvasElementCaptureStream(JsValue) -> Num = Lower::Todo;
+        fn htmlCanvasElementToDataURLType(JsValue, Str) -> Str =
+            Lower::Rt("ts_dom_html_canvas_element_to_data_url_type", &[At(0), At(1)]);
+
+        // an `any` argument, which is not a type the table can spell
+        fn htmlCanvasElementToDataURLTypeEncoderOptions(JsValue, _, _) -> _ = Lower::Todo;
+
+        // a `BlobCallback` argument, which is a callback: a function is not a value a page's table can hold
+        fn htmlCanvasElementToBlob(JsValue, _) -> _ = Lower::Todo;
+
+        // an `OffscreenCanvas` result, which is not a type the table can spell
+        fn htmlCanvasElementTransferControlToOffscreen(JsValue) -> _ = Lower::Todo;
+
+        // a `MediaStream` result, which is not a type the table can spell
+        fn htmlCanvasElementCaptureStream(JsValue) -> _ = Lower::Todo;
+
+        fn htmldListElementCompactGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_htmld_list_element_compact_get", &[At(0)]);
+
+        fn htmldListElementCompactSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_htmld_list_element_compact_set", &[At(0), At(1)]);
+
+        fn htmlDataElementValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_data_element_value_get", &[At(0)]);
+
+        fn htmlDataElementValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_data_element_value_set", &[At(0), At(1)]);
+
+        fn htmlDataListElementOptionsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_data_list_element_options_get", &[At(0)]);
+
+        fn htmlDetailsElementOpenGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_details_element_open_get", &[At(0)]);
+
+        fn htmlDetailsElementOpenSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_details_element_open_set", &[At(0), At(1)]);
+
+        fn htmlDialogElementOpenGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_dialog_element_open_get", &[At(0)]);
+
+        fn htmlDialogElementOpenSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_dialog_element_open_set", &[At(0), At(1)]);
+
+        fn htmlDialogElementReturnValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_dialog_element_return_value_get", &[At(0)]);
+
+        fn htmlDialogElementReturnValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_dialog_element_return_value_set", &[At(0), At(1)]);
+
+        fn htmlDialogElementShow(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_dialog_element_show", &[At(0)]);
+
+        fn htmlDialogElementShowModal(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_dialog_element_show_modal", &[At(0)]);
+
+        fn htmlDialogElementClose(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_dialog_element_close", &[At(0)]);
+
+        fn htmlDialogElementCloseReturnValue(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_dialog_element_close_return_value", &[At(0), At(1)]);
+
+        fn htmlDivElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_div_element_align_get", &[At(0)]);
+
+        fn htmlDivElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_div_element_align_set", &[At(0), At(1)]);
+
+        fn htmlFieldSetElementDisabledGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_field_set_element_disabled_get", &[At(0)]);
+
+        fn htmlFieldSetElementDisabledSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_field_set_element_disabled_set", &[At(0), At(1)]);
+
+        fn htmlFieldSetElementFormGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_field_set_element_form_get", &[At(0)]);
+
+        fn htmlFieldSetElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_field_set_element_name_get", &[At(0)]);
+
+        fn htmlFieldSetElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_field_set_element_name_set", &[At(0), At(1)]);
+
+        fn htmlFieldSetElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_field_set_element_type_get", &[At(0)]);
+
+        fn htmlFieldSetElementElementsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_field_set_element_elements_get", &[At(0)]);
+
+        fn htmlFieldSetElementWillValidateGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_field_set_element_will_validate_get", &[At(0)]);
+
+        // a `ValidityState` result, which is not a type the table can spell
+        fn htmlFieldSetElementValidityGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmlFieldSetElementValidationMessageGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_field_set_element_validation_message_get", &[At(0)]);
+
+        fn htmlFieldSetElementCheckValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_field_set_element_check_validity", &[At(0)]);
+
+        fn htmlFieldSetElementReportValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_field_set_element_report_validity", &[At(0)]);
+
+        fn htmlFieldSetElementSetCustomValidity(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_field_set_element_set_custom_validity", &[At(0), At(1)]);
+
+        fn htmlFormElementAcceptCharsetGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_form_element_accept_charset_get", &[At(0)]);
+
+        fn htmlFormElementAcceptCharsetSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_form_element_accept_charset_set", &[At(0), At(1)]);
+
+        fn htmlFormElementActionGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_form_element_action_get", &[At(0)]);
+
+        fn htmlFormElementActionSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_form_element_action_set", &[At(0), At(1)]);
+
+        fn htmlFormElementAutocompleteGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_form_element_autocomplete_get", &[At(0)]);
+
+        fn htmlFormElementAutocompleteSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_form_element_autocomplete_set", &[At(0), At(1)]);
+
+        fn htmlFormElementEnctypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_form_element_enctype_get", &[At(0)]);
+
+        fn htmlFormElementEnctypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_form_element_enctype_set", &[At(0), At(1)]);
+
+        fn htmlFormElementEncodingGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_form_element_encoding_get", &[At(0)]);
+
+        fn htmlFormElementEncodingSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_form_element_encoding_set", &[At(0), At(1)]);
+
+        fn htmlFormElementMethodGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_form_element_method_get", &[At(0)]);
+
+        fn htmlFormElementMethodSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_form_element_method_set", &[At(0), At(1)]);
+
+        fn htmlFormElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_form_element_name_get", &[At(0)]);
+
+        fn htmlFormElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_form_element_name_set", &[At(0), At(1)]);
+
+        fn htmlFormElementNoValidateGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_form_element_no_validate_get", &[At(0)]);
+
+        fn htmlFormElementNoValidateSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_form_element_no_validate_set", &[At(0), At(1)]);
+
+        fn htmlFormElementTargetGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_form_element_target_get", &[At(0)]);
+
+        fn htmlFormElementTargetSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_form_element_target_set", &[At(0), At(1)]);
+
+        fn htmlFormElementElementsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_form_element_elements_get", &[At(0)]);
+
+        fn htmlFormElementLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_form_element_length_get", &[At(0)]);
+
+        fn htmlFormElementSubmit(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_form_element_submit", &[At(0)]);
+
+        fn htmlFormElementRequestSubmit(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_form_element_request_submit", &[At(0)]);
+
+        fn htmlFormElementRequestSubmitSubmitter(JsValue, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_html_form_element_request_submit_submitter", &[At(0), At(1)]);
+
+        fn htmlFormElementReset(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_form_element_reset", &[At(0)]);
+
+        fn htmlFormElementCheckValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_form_element_check_validity", &[At(0)]);
+
+        fn htmlFormElementReportValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_form_element_report_validity", &[At(0)]);
+
+        fn htmlhrElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmlhr_element_align_get", &[At(0)]);
+
+        fn htmlhrElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmlhr_element_align_set", &[At(0), At(1)]);
+
+        fn htmlhrElementColorGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmlhr_element_color_get", &[At(0)]);
+
+        fn htmlhrElementColorSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmlhr_element_color_set", &[At(0), At(1)]);
+
+        fn htmlhrElementNoShadeGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_htmlhr_element_no_shade_get", &[At(0)]);
+
+        fn htmlhrElementNoShadeSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_htmlhr_element_no_shade_set", &[At(0), At(1)]);
+
+        fn htmlhrElementSizeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmlhr_element_size_get", &[At(0)]);
+
+        fn htmlhrElementSizeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmlhr_element_size_set", &[At(0), At(1)]);
+
+        fn htmlhrElementWidthGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmlhr_element_width_get", &[At(0)]);
+
+        fn htmlhrElementWidthSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmlhr_element_width_set", &[At(0), At(1)]);
+
+        fn htmlHeadingElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_heading_element_align_get", &[At(0)]);
+
+        fn htmlHeadingElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_heading_element_align_set", &[At(0), At(1)]);
+
+        fn htmlHtmlElementVersionGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_html_element_version_get", &[At(0)]);
+
+        fn htmlHtmlElementVersionSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_html_element_version_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementSrcGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmli_frame_element_src_get", &[At(0)]);
+
+        fn htmliFrameElementSrcSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_src_set", &[At(0), At(1)]);
+
+        // a page parses this as markup, which is how one is broken into
+        fn htmliFrameElementSrcdocGet(JsValue) -> _ = Lower::Todo;
+
+        // a page parses this as markup, which is how one is broken into
+        fn htmliFrameElementSrcdocSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn htmliFrameElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmli_frame_element_name_get", &[At(0)]);
+
+        fn htmliFrameElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_name_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementSandboxGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_htmli_frame_element_sandbox_get", &[At(0)]);
+
+        fn htmliFrameElementAllowFullscreenGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_htmli_frame_element_allow_fullscreen_get", &[At(0)]);
+
+        fn htmliFrameElementAllowFullscreenSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_allow_fullscreen_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementAllowPaymentRequestGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_htmli_frame_element_allow_payment_request_get", &[At(0)]);
+
+        fn htmliFrameElementAllowPaymentRequestSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_allow_payment_request_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementWidthGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmli_frame_element_width_get", &[At(0)]);
+
+        fn htmliFrameElementWidthSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_width_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementHeightGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmli_frame_element_height_get", &[At(0)]);
+
+        fn htmliFrameElementHeightSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_height_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementReferrerPolicyGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmli_frame_element_referrer_policy_get", &[At(0)]);
+
+        fn htmliFrameElementReferrerPolicySet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_referrer_policy_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementContentDocumentGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_htmli_frame_element_content_document_get", &[At(0)]);
+
+        // a `WindowProxy?` result, which is not a type the table can spell
+        fn htmliFrameElementContentWindowGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmliFrameElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmli_frame_element_align_get", &[At(0)]);
+
+        fn htmliFrameElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_align_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementScrollingGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmli_frame_element_scrolling_get", &[At(0)]);
+
+        fn htmliFrameElementScrollingSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_scrolling_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementFrameBorderGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmli_frame_element_frame_border_get", &[At(0)]);
+
+        fn htmliFrameElementFrameBorderSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_frame_border_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementLongDescGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmli_frame_element_long_desc_get", &[At(0)]);
+
+        fn htmliFrameElementLongDescSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_long_desc_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementMarginHeightGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmli_frame_element_margin_height_get", &[At(0)]);
+
+        fn htmliFrameElementMarginHeightSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_margin_height_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementMarginWidthGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmli_frame_element_margin_width_get", &[At(0)]);
+
+        fn htmliFrameElementMarginWidthSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmli_frame_element_margin_width_set", &[At(0), At(1)]);
+
+        fn htmliFrameElementGetSVGDocument(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_htmli_frame_element_get_svg_document", &[At(0)]);
+
+        fn htmlImageElementAltGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_alt_get", &[At(0)]);
+
+        fn htmlImageElementAltSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_image_element_alt_set", &[At(0), At(1)]);
+
+        fn htmlImageElementSrcGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_src_get", &[At(0)]);
+
+        fn htmlImageElementSrcSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_image_element_src_set", &[At(0), At(1)]);
+
+        fn htmlImageElementSrcsetGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_srcset_get", &[At(0)]);
+
+        fn htmlImageElementSrcsetSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_image_element_srcset_set", &[At(0), At(1)]);
+
+        fn htmlImageElementCrossOriginGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_html_image_element_cross_origin_get", &[At(0)]);
+
+        fn htmlImageElementCrossOriginSet(JsValue, (Null<Str>)) -> Void =
+            Lower::Rt("ts_dom_html_image_element_cross_origin_set", &[At(0), At(1)]);
+
+        fn htmlImageElementUseMapGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_use_map_get", &[At(0)]);
+
+        fn htmlImageElementUseMapSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_image_element_use_map_set", &[At(0), At(1)]);
+
+        fn htmlImageElementReferrerPolicyGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_referrer_policy_get", &[At(0)]);
+
+        fn htmlImageElementReferrerPolicySet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_image_element_referrer_policy_set", &[At(0), At(1)]);
+
+        fn htmlImageElementIsMapGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_image_element_is_map_get", &[At(0)]);
+
+        fn htmlImageElementIsMapSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_image_element_is_map_set", &[At(0), At(1)]);
+
+        fn htmlImageElementWidthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_image_element_width_get", &[At(0)]);
+
+        fn htmlImageElementWidthSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_image_element_width_set", &[At(0), At(1)]);
+
+        fn htmlImageElementHeightGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_image_element_height_get", &[At(0)]);
+
+        fn htmlImageElementHeightSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_image_element_height_set", &[At(0), At(1)]);
+
+        fn htmlImageElementDecodingGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_decoding_get", &[At(0)]);
+
+        fn htmlImageElementDecodingSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_image_element_decoding_set", &[At(0), At(1)]);
+
+        fn htmlImageElementNaturalWidthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_image_element_natural_width_get", &[At(0)]);
+
+        fn htmlImageElementNaturalHeightGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_image_element_natural_height_get", &[At(0)]);
+
+        fn htmlImageElementCompleteGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_image_element_complete_get", &[At(0)]);
+
+        fn htmlImageElementDecode(JsValue) -> (Promise<Void>) =
+            Lower::Rt("ts_dom_html_image_element_decode", &[At(0)]);
+
+        fn htmlImageElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_name_get", &[At(0)]);
+
+        fn htmlImageElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_image_element_name_set", &[At(0), At(1)]);
+
+        fn htmlImageElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_align_get", &[At(0)]);
+
+        fn htmlImageElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_image_element_align_set", &[At(0), At(1)]);
+
+        fn htmlImageElementHspaceGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_image_element_hspace_get", &[At(0)]);
+
+        fn htmlImageElementHspaceSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_image_element_hspace_set", &[At(0), At(1)]);
+
+        fn htmlImageElementVspaceGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_image_element_vspace_get", &[At(0)]);
+
+        fn htmlImageElementVspaceSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_image_element_vspace_set", &[At(0), At(1)]);
+
+        fn htmlImageElementLongDescGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_long_desc_get", &[At(0)]);
+
+        fn htmlImageElementLongDescSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_image_element_long_desc_set", &[At(0), At(1)]);
+
+        fn htmlImageElementBorderGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_border_get", &[At(0)]);
+
+        fn htmlImageElementBorderSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_image_element_border_set", &[At(0), At(1)]);
+
+        fn htmlImageElementSizesGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_sizes_get", &[At(0)]);
+
+        fn htmlImageElementSizesSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_image_element_sizes_set", &[At(0), At(1)]);
+
+        fn htmlImageElementCurrentSrcGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_image_element_current_src_get", &[At(0)]);
+
+        fn htmlInputElementAcceptGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_accept_get", &[At(0)]);
+
+        fn htmlInputElementAcceptSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_accept_set", &[At(0), At(1)]);
+
+        fn htmlInputElementAltGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_alt_get", &[At(0)]);
+
+        fn htmlInputElementAltSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_alt_set", &[At(0), At(1)]);
+
+        fn htmlInputElementAutocompleteGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_autocomplete_get", &[At(0)]);
+
+        fn htmlInputElementAutocompleteSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_autocomplete_set", &[At(0), At(1)]);
+
+        fn htmlInputElementAutofocusGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_autofocus_get", &[At(0)]);
+
+        fn htmlInputElementAutofocusSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_input_element_autofocus_set", &[At(0), At(1)]);
+
+        fn htmlInputElementDefaultCheckedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_default_checked_get", &[At(0)]);
+
+        fn htmlInputElementDefaultCheckedSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_input_element_default_checked_set", &[At(0), At(1)]);
+
+        fn htmlInputElementCheckedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_checked_get", &[At(0)]);
+
+        fn htmlInputElementCheckedSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_input_element_checked_set", &[At(0), At(1)]);
+
+        fn htmlInputElementDisabledGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_disabled_get", &[At(0)]);
+
+        fn htmlInputElementDisabledSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_input_element_disabled_set", &[At(0), At(1)]);
+
+        fn htmlInputElementFormGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_input_element_form_get", &[At(0)]);
+
+        // a `FileList?` result, which is not a type the table can spell
+        fn htmlInputElementFilesGet(JsValue) -> _ = Lower::Todo;
+
+        // a `FileList?` argument, which is not a type the table can spell
+        fn htmlInputElementFilesSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn htmlInputElementFormActionGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_form_action_get", &[At(0)]);
+
+        fn htmlInputElementFormActionSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_form_action_set", &[At(0), At(1)]);
+
+        fn htmlInputElementFormEnctypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_form_enctype_get", &[At(0)]);
+
+        fn htmlInputElementFormEnctypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_form_enctype_set", &[At(0), At(1)]);
+
+        fn htmlInputElementFormMethodGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_form_method_get", &[At(0)]);
+
+        fn htmlInputElementFormMethodSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_form_method_set", &[At(0), At(1)]);
+
+        fn htmlInputElementFormNoValidateGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_form_no_validate_get", &[At(0)]);
+
+        fn htmlInputElementFormNoValidateSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_input_element_form_no_validate_set", &[At(0), At(1)]);
+
+        fn htmlInputElementFormTargetGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_form_target_get", &[At(0)]);
+
+        fn htmlInputElementFormTargetSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_form_target_set", &[At(0), At(1)]);
+
+        fn htmlInputElementHeightGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_input_element_height_get", &[At(0)]);
+
+        fn htmlInputElementHeightSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_input_element_height_set", &[At(0), At(1)]);
+
+        fn htmlInputElementIndeterminateGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_indeterminate_get", &[At(0)]);
+
+        fn htmlInputElementIndeterminateSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_input_element_indeterminate_set", &[At(0), At(1)]);
+
+        fn htmlInputElementInputModeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_input_mode_get", &[At(0)]);
+
+        fn htmlInputElementInputModeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_input_mode_set", &[At(0), At(1)]);
+
+        fn htmlInputElementListGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_input_element_list_get", &[At(0)]);
+
+        fn htmlInputElementMaxGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_max_get", &[At(0)]);
+
+        fn htmlInputElementMaxSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_max_set", &[At(0), At(1)]);
+
+        fn htmlInputElementMaxLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_input_element_max_length_get", &[At(0)]);
+
+        fn htmlInputElementMaxLengthSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_input_element_max_length_set", &[At(0), At(1)]);
+
+        fn htmlInputElementMinGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_min_get", &[At(0)]);
+
+        fn htmlInputElementMinSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_min_set", &[At(0), At(1)]);
+
+        fn htmlInputElementMinLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_input_element_min_length_get", &[At(0)]);
+
+        fn htmlInputElementMinLengthSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_input_element_min_length_set", &[At(0), At(1)]);
+
+        fn htmlInputElementMultipleGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_multiple_get", &[At(0)]);
+
+        fn htmlInputElementMultipleSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_input_element_multiple_set", &[At(0), At(1)]);
+
+        fn htmlInputElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_name_get", &[At(0)]);
+
+        fn htmlInputElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_name_set", &[At(0), At(1)]);
+
+        fn htmlInputElementPatternGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_pattern_get", &[At(0)]);
+
+        fn htmlInputElementPatternSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_pattern_set", &[At(0), At(1)]);
+
+        fn htmlInputElementPlaceholderGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_placeholder_get", &[At(0)]);
+
+        fn htmlInputElementPlaceholderSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_placeholder_set", &[At(0), At(1)]);
+
+        fn htmlInputElementReadOnlyGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_read_only_get", &[At(0)]);
+
+        fn htmlInputElementReadOnlySet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_input_element_read_only_set", &[At(0), At(1)]);
+
+        fn htmlInputElementRequiredGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_required_get", &[At(0)]);
+
+        fn htmlInputElementRequiredSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_input_element_required_set", &[At(0), At(1)]);
+
+        fn htmlInputElementSizeGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_input_element_size_get", &[At(0)]);
+
+        fn htmlInputElementSizeSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_input_element_size_set", &[At(0), At(1)]);
+
+        fn htmlInputElementSrcGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_src_get", &[At(0)]);
+
+        fn htmlInputElementSrcSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_src_set", &[At(0), At(1)]);
+
+        fn htmlInputElementStepGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_step_get", &[At(0)]);
+
+        fn htmlInputElementStepSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_step_set", &[At(0), At(1)]);
+
+        fn htmlInputElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_type_get", &[At(0)]);
+
+        fn htmlInputElementTypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_type_set", &[At(0), At(1)]);
+
+        fn htmlInputElementDefaultValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_default_value_get", &[At(0)]);
+
+        fn htmlInputElementDefaultValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_default_value_set", &[At(0), At(1)]);
+
+        fn htmlInputElementValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_value_get", &[At(0)]);
+
+        fn htmlInputElementValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_value_set", &[At(0), At(1)]);
+
+        // a member whose exposure Gecko decides at run time
+        fn htmlInputElementValueAsDateGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn htmlInputElementValueAsDateSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn htmlInputElementValueAsNumberGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_input_element_value_as_number_get", &[At(0)]);
+
+        fn htmlInputElementValueAsNumberSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_input_element_value_as_number_set", &[At(0), At(1)]);
+
+        fn htmlInputElementWidthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_input_element_width_get", &[At(0)]);
+
+        fn htmlInputElementWidthSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_input_element_width_set", &[At(0), At(1)]);
+
+        fn htmlInputElementWillValidateGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_will_validate_get", &[At(0)]);
+
+        // a `ValidityState` result, which is not a type the table can spell
+        fn htmlInputElementValidityGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmlInputElementValidationMessageGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_validation_message_get", &[At(0)]);
+
+        fn htmlInputElementCheckValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_check_validity", &[At(0)]);
+
+        fn htmlInputElementReportValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_input_element_report_validity", &[At(0)]);
+
+        fn htmlInputElementSetCustomValidity(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_set_custom_validity", &[At(0), At(1)]);
+
+        fn htmlInputElementLabelsGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_input_element_labels_get", &[At(0)]);
+
+        fn htmlInputElementSelect(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_input_element_select", &[At(0)]);
+
+        fn htmlInputElementSelectionStartGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_input_element_selection_start_get", &[At(0)]);
+
+        fn htmlInputElementSelectionStartSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_input_element_selection_start_set", &[At(0), At(1)]);
+
+        fn htmlInputElementSelectionEndGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_input_element_selection_end_get", &[At(0)]);
+
+        fn htmlInputElementSelectionEndSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_input_element_selection_end_set", &[At(0), At(1)]);
+
+        fn htmlInputElementSelectionDirectionGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_html_input_element_selection_direction_get", &[At(0)]);
+
+        fn htmlInputElementSelectionDirectionSet(JsValue, (Null<Str>)) -> Void =
+            Lower::Rt("ts_dom_html_input_element_selection_direction_set", &[At(0), At(1)]);
+
+        fn htmlInputElementSetRangeText(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_set_range_text", &[At(0), At(1)]);
+
+        fn htmlInputElementSetRangeTextStartEnd(JsValue, Str, Num, Num) -> Void =
+            Lower::Rt("ts_dom_html_input_element_set_range_text_start_end", &[At(0), At(1), At(2), At(3)]);
+
+        fn htmlInputElementSetRangeTextStartEndSelectionMode(JsValue, Str, Num, Num, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_set_range_text_start_end_selection_mode", &[At(0), At(1), At(2), At(3), At(4)]);
+
+        fn htmlInputElementSetSelectionRange(JsValue, Num, Num) -> Void =
+            Lower::Rt("ts_dom_html_input_element_set_selection_range", &[At(0), At(1), At(2)]);
+
+        fn htmlInputElementSetSelectionRangeDirection(JsValue, Num, Num, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_set_selection_range_direction", &[At(0), At(1), At(2), At(3)]);
+
+        fn htmlInputElementShowPicker(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_input_element_show_picker", &[At(0)]);
+
+        fn htmlInputElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_align_get", &[At(0)]);
+
+        fn htmlInputElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_align_set", &[At(0), At(1)]);
+
+        fn htmlInputElementUseMapGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_input_element_use_map_get", &[At(0)]);
+
+        fn htmlInputElementUseMapSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_input_element_use_map_set", &[At(0), At(1)]);
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn htmlInputElementWebkitEntriesGet(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn htmlInputElementWebkitdirectoryGet(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn htmlInputElementWebkitdirectorySet(JsValue, _) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlInputElementGetDateTimeInputBoxValue(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlInputElementUpdateDateTimeInputBox(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlInputElementSetDateTimePickerState(JsValue, _) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlInputElementGetMinimum(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlInputElementGetMaximum(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlInputElementPreviewValueGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlInputElementPreviewValueSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn htmlliElementValueGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_htmlli_element_value_get", &[At(0)]);
+
+        fn htmlliElementValueSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_htmlli_element_value_set", &[At(0), At(1)]);
+
+        fn htmlliElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmlli_element_type_get", &[At(0)]);
+
+        fn htmlliElementTypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmlli_element_type_set", &[At(0), At(1)]);
+
+        fn htmlLabelElementFormGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_label_element_form_get", &[At(0)]);
+
+        fn htmlLabelElementHtmlForGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_label_element_html_for_get", &[At(0)]);
+
+        fn htmlLabelElementHtmlForSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_label_element_html_for_set", &[At(0), At(1)]);
+
+        fn htmlLabelElementControlGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_label_element_control_get", &[At(0)]);
+
+        fn htmlLegendElementFormGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_legend_element_form_get", &[At(0)]);
+
+        fn htmlLegendElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_legend_element_align_get", &[At(0)]);
+
+        fn htmlLegendElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_legend_element_align_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementDisabledGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_link_element_disabled_get", &[At(0)]);
+
+        fn htmlLinkElementDisabledSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_link_element_disabled_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementHrefGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_link_element_href_get", &[At(0)]);
+
+        fn htmlLinkElementHrefSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_link_element_href_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementCrossOriginGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_html_link_element_cross_origin_get", &[At(0)]);
+
+        fn htmlLinkElementCrossOriginSet(JsValue, (Null<Str>)) -> Void =
+            Lower::Rt("ts_dom_html_link_element_cross_origin_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementRelGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_link_element_rel_get", &[At(0)]);
+
+        fn htmlLinkElementRelSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_link_element_rel_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementRelListGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_link_element_rel_list_get", &[At(0)]);
+
+        fn htmlLinkElementMediaGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_link_element_media_get", &[At(0)]);
+
+        fn htmlLinkElementMediaSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_link_element_media_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementHreflangGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_link_element_hreflang_get", &[At(0)]);
+
+        fn htmlLinkElementHreflangSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_link_element_hreflang_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_link_element_type_get", &[At(0)]);
+
+        fn htmlLinkElementTypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_link_element_type_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementReferrerPolicyGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_link_element_referrer_policy_get", &[At(0)]);
+
+        fn htmlLinkElementReferrerPolicySet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_link_element_referrer_policy_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementSizesGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_link_element_sizes_get", &[At(0)]);
+
+        fn htmlLinkElementCharsetGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_link_element_charset_get", &[At(0)]);
+
+        fn htmlLinkElementCharsetSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_link_element_charset_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementRevGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_link_element_rev_get", &[At(0)]);
+
+        fn htmlLinkElementRevSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_link_element_rev_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementTargetGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_link_element_target_get", &[At(0)]);
+
+        fn htmlLinkElementTargetSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_link_element_target_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementIntegrityGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_link_element_integrity_get", &[At(0)]);
+
+        fn htmlLinkElementIntegritySet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_link_element_integrity_set", &[At(0), At(1)]);
+
+        fn htmlLinkElementAsGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_link_element_as_get", &[At(0)]);
+
+        fn htmlLinkElementAsSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_link_element_as_set", &[At(0), At(1)]);
+
+        // a `StyleSheet?` result, which is not a type the table can spell
+        fn htmlLinkElementSheetGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmlMapElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_map_element_name_get", &[At(0)]);
+
+        fn htmlMapElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_map_element_name_set", &[At(0), At(1)]);
+
+        fn htmlMapElementAreasGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_map_element_areas_get", &[At(0)]);
+
+        // a `MediaError?` result, which is not a type the table can spell
+        fn htmlMediaElementErrorGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmlMediaElementSrcGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_media_element_src_get", &[At(0)]);
+
+        fn htmlMediaElementSrcSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_media_element_src_set", &[At(0), At(1)]);
+
+        fn htmlMediaElementCurrentSrcGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_media_element_current_src_get", &[At(0)]);
+
+        // a `MediaStream?` result, which is not a type the table can spell
+        fn htmlMediaElementSrcObjectGet(JsValue) -> _ = Lower::Todo;
+
+        // a `MediaStream?` argument, which is not a type the table can spell
+        fn htmlMediaElementSrcObjectSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn htmlMediaElementCrossOriginGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_html_media_element_cross_origin_get", &[At(0)]);
+
+        fn htmlMediaElementCrossOriginSet(JsValue, (Null<Str>)) -> Void =
+            Lower::Rt("ts_dom_html_media_element_cross_origin_set", &[At(0), At(1)]);
+
+        fn htmlMediaElementNetworkStateGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_media_element_network_state_get", &[At(0)]);
+
+        fn htmlMediaElementPreloadGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_media_element_preload_get", &[At(0)]);
+
+        fn htmlMediaElementPreloadSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_media_element_preload_set", &[At(0), At(1)]);
+
+        // a `TimeRanges` result, which is not a type the table can spell
+        fn htmlMediaElementBufferedGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmlMediaElementLoad(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_media_element_load", &[At(0)]);
+
+        fn htmlMediaElementCanPlayType(JsValue, Str) -> Str =
+            Lower::Rt("ts_dom_html_media_element_can_play_type", &[At(0), At(1)]);
+
+        fn htmlMediaElementReadyStateGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_media_element_ready_state_get", &[At(0)]);
+
+        fn htmlMediaElementSeekingGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_media_element_seeking_get", &[At(0)]);
+
+        fn htmlMediaElementCurrentTimeGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_media_element_current_time_get", &[At(0)]);
+
+        fn htmlMediaElementCurrentTimeSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_media_element_current_time_set", &[At(0), At(1)]);
+
+        fn htmlMediaElementFastSeek(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_media_element_fast_seek", &[At(0), At(1)]);
+
+        fn htmlMediaElementDurationGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_media_element_duration_get", &[At(0)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlMediaElementIsEncryptedGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmlMediaElementPausedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_media_element_paused_get", &[At(0)]);
+
+        fn htmlMediaElementDefaultPlaybackRateGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_media_element_default_playback_rate_get", &[At(0)]);
+
+        fn htmlMediaElementDefaultPlaybackRateSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_media_element_default_playback_rate_set", &[At(0), At(1)]);
+
+        fn htmlMediaElementPlaybackRateGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_media_element_playback_rate_get", &[At(0)]);
+
+        fn htmlMediaElementPlaybackRateSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_media_element_playback_rate_set", &[At(0), At(1)]);
+
+        // a `TimeRanges` result, which is not a type the table can spell
+        fn htmlMediaElementPlayedGet(JsValue) -> _ = Lower::Todo;
+
+        // a `TimeRanges` result, which is not a type the table can spell
+        fn htmlMediaElementSeekableGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmlMediaElementEndedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_media_element_ended_get", &[At(0)]);
+
+        fn htmlMediaElementAutoplayGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_media_element_autoplay_get", &[At(0)]);
+
+        fn htmlMediaElementAutoplaySet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_media_element_autoplay_set", &[At(0), At(1)]);
+
+        fn htmlMediaElementLoopGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_media_element_loop_get", &[At(0)]);
+
+        fn htmlMediaElementLoopSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_media_element_loop_set", &[At(0), At(1)]);
+
+        fn htmlMediaElementPlay(JsValue) -> (Promise<Void>) =
+            Lower::Rt("ts_dom_html_media_element_play", &[At(0)]);
+
+        fn htmlMediaElementPause(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_media_element_pause", &[At(0)]);
+
+        fn htmlMediaElementControlsGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_media_element_controls_get", &[At(0)]);
+
+        fn htmlMediaElementControlsSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_media_element_controls_set", &[At(0), At(1)]);
+
+        fn htmlMediaElementVolumeGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_media_element_volume_get", &[At(0)]);
+
+        fn htmlMediaElementVolumeSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_media_element_volume_set", &[At(0), At(1)]);
+
+        fn htmlMediaElementMutedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_media_element_muted_get", &[At(0)]);
+
+        fn htmlMediaElementMutedSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_media_element_muted_set", &[At(0), At(1)]);
+
+        fn htmlMediaElementDefaultMutedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_media_element_default_muted_get", &[At(0)]);
+
+        fn htmlMediaElementDefaultMutedSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_media_element_default_muted_set", &[At(0), At(1)]);
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn htmlMediaElementAudioTracksGet(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn htmlMediaElementVideoTracksGet(JsValue) -> _ = Lower::Todo;
+
+        // a `TextTrackList?` result, which is not a type the table can spell
+        fn htmlMediaElementTextTracksGet(JsValue) -> _ = Lower::Todo;
+
+        // a `TextTrack` result, which is not a type the table can spell
+        fn htmlMediaElementAddTextTrack(JsValue, _) -> _ = Lower::Todo;
+
+        // a `MediaKeys?` result, which is not a type the table can spell
+        fn htmlMediaElementMediaKeysGet(JsValue) -> _ = Lower::Todo;
+
+        // a `MediaKeys?` argument, which is not a type the table can spell
+        fn htmlMediaElementSetMediaKeys(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlMediaElementOnencryptedGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlMediaElementOnencryptedSet(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlMediaElementOnwaitingforkeyGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn htmlMediaElementOnwaitingforkeySet(JsValue, _) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn htmlMediaElementSeekToNextFrame(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn htmlMediaElementSetVisible(JsValue, _) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn htmlMediaElementHasSuspendTaint(JsValue) -> _ = Lower::Todo;
+
+        fn htmlVideoElementWidthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_video_element_width_get", &[At(0)]);
+
+        fn htmlVideoElementWidthSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_video_element_width_set", &[At(0), At(1)]);
+
+        fn htmlVideoElementHeightGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_video_element_height_get", &[At(0)]);
+
+        fn htmlVideoElementHeightSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_video_element_height_set", &[At(0), At(1)]);
+
+        fn htmlVideoElementVideoWidthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_video_element_video_width_get", &[At(0)]);
+
+        fn htmlVideoElementVideoHeightGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_video_element_video_height_get", &[At(0)]);
+
+        fn htmlVideoElementPosterGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_video_element_poster_get", &[At(0)]);
+
+        fn htmlVideoElementPosterSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_video_element_poster_set", &[At(0), At(1)]);
+
+        // a member whose exposure Gecko decides at run time
+        fn htmlVideoElementGetVideoPlaybackQuality(JsValue) -> _ = Lower::Todo;
+
+        fn htmlMenuElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_menu_element_type_get", &[At(0)]);
+
+        fn htmlMenuElementTypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_menu_element_type_set", &[At(0), At(1)]);
+
+        fn htmlMenuElementLabelGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_menu_element_label_get", &[At(0)]);
+
+        fn htmlMenuElementLabelSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_menu_element_label_set", &[At(0), At(1)]);
+
+        fn htmlMenuElementCompactGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_menu_element_compact_get", &[At(0)]);
+
+        fn htmlMenuElementCompactSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_menu_element_compact_set", &[At(0), At(1)]);
+
+        fn htmlMetaElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_meta_element_name_get", &[At(0)]);
+
+        fn htmlMetaElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_meta_element_name_set", &[At(0), At(1)]);
+
+        fn htmlMetaElementHttpEquivGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_meta_element_http_equiv_get", &[At(0)]);
+
+        fn htmlMetaElementHttpEquivSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_meta_element_http_equiv_set", &[At(0), At(1)]);
+
+        fn htmlMetaElementContentGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_meta_element_content_get", &[At(0)]);
+
+        fn htmlMetaElementContentSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_meta_element_content_set", &[At(0), At(1)]);
+
+        fn htmlMetaElementSchemeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_meta_element_scheme_get", &[At(0)]);
+
+        fn htmlMetaElementSchemeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_meta_element_scheme_set", &[At(0), At(1)]);
+
+        fn htmlMeterElementValueGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_meter_element_value_get", &[At(0)]);
+
+        fn htmlMeterElementValueSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_meter_element_value_set", &[At(0), At(1)]);
+
+        fn htmlMeterElementMinGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_meter_element_min_get", &[At(0)]);
+
+        fn htmlMeterElementMinSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_meter_element_min_set", &[At(0), At(1)]);
+
+        fn htmlMeterElementMaxGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_meter_element_max_get", &[At(0)]);
+
+        fn htmlMeterElementMaxSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_meter_element_max_set", &[At(0), At(1)]);
+
+        fn htmlMeterElementLowGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_meter_element_low_get", &[At(0)]);
+
+        fn htmlMeterElementLowSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_meter_element_low_set", &[At(0), At(1)]);
+
+        fn htmlMeterElementHighGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_meter_element_high_get", &[At(0)]);
+
+        fn htmlMeterElementHighSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_meter_element_high_set", &[At(0), At(1)]);
+
+        fn htmlMeterElementOptimumGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_meter_element_optimum_get", &[At(0)]);
+
+        fn htmlMeterElementOptimumSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_meter_element_optimum_set", &[At(0), At(1)]);
+
+        fn htmlMeterElementLabelsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_meter_element_labels_get", &[At(0)]);
+
+        fn htmlModElementCiteGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_mod_element_cite_get", &[At(0)]);
+
+        fn htmlModElementCiteSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_mod_element_cite_set", &[At(0), At(1)]);
+
+        fn htmlModElementDateTimeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_mod_element_date_time_get", &[At(0)]);
+
+        fn htmlModElementDateTimeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_mod_element_date_time_set", &[At(0), At(1)]);
+
+        fn htmloListElementReversedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_htmlo_list_element_reversed_get", &[At(0)]);
+
+        fn htmloListElementReversedSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_htmlo_list_element_reversed_set", &[At(0), At(1)]);
+
+        fn htmloListElementStartGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_htmlo_list_element_start_get", &[At(0)]);
+
+        fn htmloListElementStartSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_htmlo_list_element_start_set", &[At(0), At(1)]);
+
+        fn htmloListElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmlo_list_element_type_get", &[At(0)]);
+
+        fn htmloListElementTypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmlo_list_element_type_set", &[At(0), At(1)]);
+
+        fn htmloListElementCompactGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_htmlo_list_element_compact_get", &[At(0)]);
+
+        fn htmloListElementCompactSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_htmlo_list_element_compact_set", &[At(0), At(1)]);
+
+        fn htmlOptGroupElementDisabledGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_opt_group_element_disabled_get", &[At(0)]);
+
+        fn htmlOptGroupElementDisabledSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_opt_group_element_disabled_set", &[At(0), At(1)]);
+
+        fn htmlOptGroupElementLabelGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_opt_group_element_label_get", &[At(0)]);
+
+        fn htmlOptGroupElementLabelSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_opt_group_element_label_set", &[At(0), At(1)]);
+
+        fn htmlOptionElementDisabledGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_option_element_disabled_get", &[At(0)]);
+
+        fn htmlOptionElementDisabledSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_option_element_disabled_set", &[At(0), At(1)]);
+
+        fn htmlOptionElementFormGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_option_element_form_get", &[At(0)]);
+
+        fn htmlOptionElementLabelGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_option_element_label_get", &[At(0)]);
+
+        fn htmlOptionElementLabelSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_option_element_label_set", &[At(0), At(1)]);
+
+        fn htmlOptionElementDefaultSelectedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_option_element_default_selected_get", &[At(0)]);
+
+        fn htmlOptionElementDefaultSelectedSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_option_element_default_selected_set", &[At(0), At(1)]);
+
+        fn htmlOptionElementSelectedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_option_element_selected_get", &[At(0)]);
+
+        fn htmlOptionElementSelectedSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_option_element_selected_set", &[At(0), At(1)]);
+
+        fn htmlOptionElementValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_option_element_value_get", &[At(0)]);
+
+        fn htmlOptionElementValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_option_element_value_set", &[At(0), At(1)]);
+
+        fn htmlOptionElementTextGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_option_element_text_get", &[At(0)]);
+
+        fn htmlOptionElementTextSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_option_element_text_set", &[At(0), At(1)]);
+
+        fn htmlOptionElementIndexGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_option_element_index_get", &[At(0)]);
+
+        fn htmlOutputElementHtmlForGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_output_element_html_for_get", &[At(0)]);
+
+        fn htmlOutputElementFormGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_output_element_form_get", &[At(0)]);
+
+        fn htmlOutputElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_output_element_name_get", &[At(0)]);
+
+        fn htmlOutputElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_output_element_name_set", &[At(0), At(1)]);
+
+        fn htmlOutputElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_output_element_type_get", &[At(0)]);
+
+        fn htmlOutputElementDefaultValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_output_element_default_value_get", &[At(0)]);
+
+        fn htmlOutputElementDefaultValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_output_element_default_value_set", &[At(0), At(1)]);
+
+        fn htmlOutputElementValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_output_element_value_get", &[At(0)]);
+
+        fn htmlOutputElementValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_output_element_value_set", &[At(0), At(1)]);
+
+        fn htmlOutputElementWillValidateGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_output_element_will_validate_get", &[At(0)]);
+
+        // a `ValidityState` result, which is not a type the table can spell
+        fn htmlOutputElementValidityGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmlOutputElementValidationMessageGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_output_element_validation_message_get", &[At(0)]);
+
+        fn htmlOutputElementCheckValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_output_element_check_validity", &[At(0)]);
+
+        fn htmlOutputElementReportValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_output_element_report_validity", &[At(0)]);
+
+        fn htmlOutputElementSetCustomValidity(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_output_element_set_custom_validity", &[At(0), At(1)]);
+
+        fn htmlOutputElementLabelsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_output_element_labels_get", &[At(0)]);
+
+        fn htmlParagraphElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_paragraph_element_align_get", &[At(0)]);
+
+        fn htmlParagraphElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_paragraph_element_align_set", &[At(0), At(1)]);
+
+        fn htmlPreElementWidthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_pre_element_width_get", &[At(0)]);
+
+        fn htmlPreElementWidthSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_pre_element_width_set", &[At(0), At(1)]);
+
+        fn htmlProgressElementValueGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_progress_element_value_get", &[At(0)]);
+
+        fn htmlProgressElementValueSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_progress_element_value_set", &[At(0), At(1)]);
+
+        fn htmlProgressElementMaxGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_progress_element_max_get", &[At(0)]);
+
+        fn htmlProgressElementMaxSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_progress_element_max_set", &[At(0), At(1)]);
+
+        fn htmlProgressElementPositionGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_progress_element_position_get", &[At(0)]);
+
+        fn htmlProgressElementLabelsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_progress_element_labels_get", &[At(0)]);
+
+        fn htmlQuoteElementCiteGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_quote_element_cite_get", &[At(0)]);
+
+        fn htmlQuoteElementCiteSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_quote_element_cite_set", &[At(0), At(1)]);
+
+        fn htmlSelectElementAutofocusGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_select_element_autofocus_get", &[At(0)]);
+
+        fn htmlSelectElementAutofocusSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_select_element_autofocus_set", &[At(0), At(1)]);
+
+        fn htmlSelectElementAutocompleteGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_select_element_autocomplete_get", &[At(0)]);
+
+        fn htmlSelectElementAutocompleteSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_select_element_autocomplete_set", &[At(0), At(1)]);
+
+        fn htmlSelectElementDisabledGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_select_element_disabled_get", &[At(0)]);
+
+        fn htmlSelectElementDisabledSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_select_element_disabled_set", &[At(0), At(1)]);
+
+        fn htmlSelectElementFormGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_select_element_form_get", &[At(0)]);
+
+        fn htmlSelectElementMultipleGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_select_element_multiple_get", &[At(0)]);
+
+        fn htmlSelectElementMultipleSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_select_element_multiple_set", &[At(0), At(1)]);
+
+        fn htmlSelectElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_select_element_name_get", &[At(0)]);
+
+        fn htmlSelectElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_select_element_name_set", &[At(0), At(1)]);
+
+        fn htmlSelectElementRequiredGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_select_element_required_get", &[At(0)]);
+
+        fn htmlSelectElementRequiredSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_select_element_required_set", &[At(0), At(1)]);
+
+        fn htmlSelectElementSizeGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_select_element_size_get", &[At(0)]);
+
+        fn htmlSelectElementSizeSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_select_element_size_set", &[At(0), At(1)]);
+
+        fn htmlSelectElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_select_element_type_get", &[At(0)]);
+
+        fn htmlSelectElementOptionsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_select_element_options_get", &[At(0)]);
+
+        fn htmlSelectElementLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_select_element_length_get", &[At(0)]);
+
+        fn htmlSelectElementLengthSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_select_element_length_set", &[At(0), At(1)]);
+
+        fn htmlSelectElementItem(JsValue, Num) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_select_element_item", &[At(0), At(1)]);
+
+        fn htmlSelectElementNamedItem(JsValue, Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_select_element_named_item", &[At(0), At(1)]);
+
+        // a `(HTMLOptionElement or HTMLOptGroupElement)` argument, which is not a type the table can spell
+        fn htmlSelectElementAdd(JsValue, _) -> _ = Lower::Todo;
+
+        fn htmlSelectElementRemove(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_select_element_remove", &[At(0), At(1)]);
+
+        fn htmlSelectElementRemove0(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_select_element_remove0", &[At(0)]);
+
+        fn htmlSelectElementSelectedOptionsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_select_element_selected_options_get", &[At(0)]);
+
+        fn htmlSelectElementSelectedIndexGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_select_element_selected_index_get", &[At(0)]);
+
+        fn htmlSelectElementSelectedIndexSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_select_element_selected_index_set", &[At(0), At(1)]);
+
+        fn htmlSelectElementValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_select_element_value_get", &[At(0)]);
+
+        fn htmlSelectElementValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_select_element_value_set", &[At(0), At(1)]);
+
+        fn htmlSelectElementWillValidateGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_select_element_will_validate_get", &[At(0)]);
+
+        // a `ValidityState` result, which is not a type the table can spell
+        fn htmlSelectElementValidityGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmlSelectElementValidationMessageGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_select_element_validation_message_get", &[At(0)]);
+
+        fn htmlSelectElementCheckValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_select_element_check_validity", &[At(0)]);
+
+        fn htmlSelectElementReportValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_select_element_report_validity", &[At(0)]);
+
+        fn htmlSelectElementSetCustomValidity(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_select_element_set_custom_validity", &[At(0), At(1)]);
+
+        fn htmlSelectElementLabelsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_select_element_labels_get", &[At(0)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlSelectElementOpenInParentProcessGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlSelectElementOpenInParentProcessSet(JsValue, _) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlSelectElementGetAutocompleteInfo(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlSelectElementPreviewValueGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn htmlSelectElementPreviewValueSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn htmlSlotElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_slot_element_name_get", &[At(0)]);
+
+        fn htmlSlotElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_slot_element_name_set", &[At(0), At(1)]);
+
+        fn htmlSlotElementAssignedNodes(JsValue) -> ([JsValue]) =
+            Lower::Rt("ts_dom_html_slot_element_assigned_nodes", &[At(0)]);
+
+        fn htmlSlotElementAssignedNodesOptions(JsValue, Num) -> ([JsValue]) =
+            Lower::Rt("ts_dom_html_slot_element_assigned_nodes_options", &[At(0), At(1)]);
+
+        fn htmlSourceElementSrcGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_source_element_src_get", &[At(0)]);
+
+        fn htmlSourceElementSrcSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_source_element_src_set", &[At(0), At(1)]);
+
+        fn htmlSourceElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_source_element_type_get", &[At(0)]);
+
+        fn htmlSourceElementTypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_source_element_type_set", &[At(0), At(1)]);
+
+        fn htmlSourceElementSrcsetGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_source_element_srcset_get", &[At(0)]);
+
+        fn htmlSourceElementSrcsetSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_source_element_srcset_set", &[At(0), At(1)]);
+
+        fn htmlSourceElementSizesGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_source_element_sizes_get", &[At(0)]);
+
+        fn htmlSourceElementSizesSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_source_element_sizes_set", &[At(0), At(1)]);
+
+        fn htmlSourceElementMediaGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_source_element_media_get", &[At(0)]);
+
+        fn htmlSourceElementMediaSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_source_element_media_set", &[At(0), At(1)]);
+
+        fn htmlStyleElementDisabledGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_style_element_disabled_get", &[At(0)]);
+
+        fn htmlStyleElementDisabledSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_style_element_disabled_set", &[At(0), At(1)]);
+
+        fn htmlStyleElementMediaGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_style_element_media_get", &[At(0)]);
+
+        fn htmlStyleElementMediaSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_style_element_media_set", &[At(0), At(1)]);
+
+        fn htmlStyleElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_style_element_type_get", &[At(0)]);
+
+        fn htmlStyleElementTypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_style_element_type_set", &[At(0), At(1)]);
+
+        // a `StyleSheet?` result, which is not a type the table can spell
+        fn htmlStyleElementSheetGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmlTableCaptionElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_caption_element_align_get", &[At(0)]);
+
+        fn htmlTableCaptionElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_caption_element_align_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementColSpanGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_table_cell_element_col_span_get", &[At(0)]);
+
+        fn htmlTableCellElementColSpanSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_col_span_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementRowSpanGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_table_cell_element_row_span_get", &[At(0)]);
+
+        fn htmlTableCellElementRowSpanSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_row_span_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementHeadersGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_cell_element_headers_get", &[At(0)]);
+
+        fn htmlTableCellElementHeadersSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_headers_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementCellIndexGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_table_cell_element_cell_index_get", &[At(0)]);
+
+        fn htmlTableCellElementAbbrGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_cell_element_abbr_get", &[At(0)]);
+
+        fn htmlTableCellElementAbbrSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_abbr_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementScopeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_cell_element_scope_get", &[At(0)]);
+
+        fn htmlTableCellElementScopeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_scope_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_cell_element_align_get", &[At(0)]);
+
+        fn htmlTableCellElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_align_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementAxisGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_cell_element_axis_get", &[At(0)]);
+
+        fn htmlTableCellElementAxisSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_axis_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementHeightGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_cell_element_height_get", &[At(0)]);
+
+        fn htmlTableCellElementHeightSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_height_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementWidthGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_cell_element_width_get", &[At(0)]);
+
+        fn htmlTableCellElementWidthSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_width_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementChGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_cell_element_ch_get", &[At(0)]);
+
+        fn htmlTableCellElementChSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_ch_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementChOffGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_cell_element_ch_off_get", &[At(0)]);
+
+        fn htmlTableCellElementChOffSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_ch_off_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementNoWrapGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_table_cell_element_no_wrap_get", &[At(0)]);
+
+        fn htmlTableCellElementNoWrapSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_no_wrap_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementVAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_cell_element_v_align_get", &[At(0)]);
+
+        fn htmlTableCellElementVAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_v_align_set", &[At(0), At(1)]);
+
+        fn htmlTableCellElementBgColorGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_cell_element_bg_color_get", &[At(0)]);
+
+        fn htmlTableCellElementBgColorSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_cell_element_bg_color_set", &[At(0), At(1)]);
+
+        fn htmlTableColElementSpanGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_table_col_element_span_get", &[At(0)]);
+
+        fn htmlTableColElementSpanSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_table_col_element_span_set", &[At(0), At(1)]);
+
+        fn htmlTableColElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_col_element_align_get", &[At(0)]);
+
+        fn htmlTableColElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_col_element_align_set", &[At(0), At(1)]);
+
+        fn htmlTableColElementChGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_col_element_ch_get", &[At(0)]);
+
+        fn htmlTableColElementChSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_col_element_ch_set", &[At(0), At(1)]);
+
+        fn htmlTableColElementChOffGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_col_element_ch_off_get", &[At(0)]);
+
+        fn htmlTableColElementChOffSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_col_element_ch_off_set", &[At(0), At(1)]);
+
+        fn htmlTableColElementVAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_col_element_v_align_get", &[At(0)]);
+
+        fn htmlTableColElementVAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_col_element_v_align_set", &[At(0), At(1)]);
+
+        fn htmlTableColElementWidthGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_col_element_width_get", &[At(0)]);
+
+        fn htmlTableColElementWidthSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_col_element_width_set", &[At(0), At(1)]);
+
+        fn htmlTableElementCaptionGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_table_element_caption_get", &[At(0)]);
+
+        fn htmlTableElementCaptionSet(JsValue, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_html_table_element_caption_set", &[At(0), At(1)]);
+
+        fn htmlTableElementCreateCaption(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_table_element_create_caption", &[At(0)]);
+
+        fn htmlTableElementDeleteCaption(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_table_element_delete_caption", &[At(0)]);
+
+        fn htmlTableElementTHeadGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_table_element_t_head_get", &[At(0)]);
+
+        fn htmlTableElementTHeadSet(JsValue, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_html_table_element_t_head_set", &[At(0), At(1)]);
+
+        fn htmlTableElementCreateTHead(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_table_element_create_t_head", &[At(0)]);
+
+        fn htmlTableElementDeleteTHead(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_table_element_delete_t_head", &[At(0)]);
+
+        fn htmlTableElementTFootGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_table_element_t_foot_get", &[At(0)]);
+
+        fn htmlTableElementTFootSet(JsValue, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_html_table_element_t_foot_set", &[At(0), At(1)]);
+
+        fn htmlTableElementCreateTFoot(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_table_element_create_t_foot", &[At(0)]);
+
+        fn htmlTableElementDeleteTFoot(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_table_element_delete_t_foot", &[At(0)]);
+
+        fn htmlTableElementTBodiesGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_table_element_t_bodies_get", &[At(0)]);
+
+        fn htmlTableElementCreateTBody(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_table_element_create_t_body", &[At(0)]);
+
+        fn htmlTableElementRowsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_table_element_rows_get", &[At(0)]);
+
+        fn htmlTableElementInsertRow(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_table_element_insert_row", &[At(0)]);
+
+        fn htmlTableElementInsertRowIndex(JsValue, Num) -> JsValue =
+            Lower::Rt("ts_dom_html_table_element_insert_row_index", &[At(0), At(1)]);
+
+        fn htmlTableElementDeleteRow(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_table_element_delete_row", &[At(0), At(1)]);
+
+        fn htmlTableElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_element_align_get", &[At(0)]);
+
+        fn htmlTableElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_element_align_set", &[At(0), At(1)]);
+
+        fn htmlTableElementBorderGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_element_border_get", &[At(0)]);
+
+        fn htmlTableElementBorderSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_element_border_set", &[At(0), At(1)]);
+
+        fn htmlTableElementFrameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_element_frame_get", &[At(0)]);
+
+        fn htmlTableElementFrameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_element_frame_set", &[At(0), At(1)]);
+
+        fn htmlTableElementRulesGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_element_rules_get", &[At(0)]);
+
+        fn htmlTableElementRulesSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_element_rules_set", &[At(0), At(1)]);
+
+        fn htmlTableElementSummaryGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_element_summary_get", &[At(0)]);
+
+        fn htmlTableElementSummarySet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_element_summary_set", &[At(0), At(1)]);
+
+        fn htmlTableElementWidthGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_element_width_get", &[At(0)]);
+
+        fn htmlTableElementWidthSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_element_width_set", &[At(0), At(1)]);
+
+        fn htmlTableElementBgColorGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_element_bg_color_get", &[At(0)]);
+
+        fn htmlTableElementBgColorSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_element_bg_color_set", &[At(0), At(1)]);
+
+        fn htmlTableElementCellPaddingGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_element_cell_padding_get", &[At(0)]);
+
+        fn htmlTableElementCellPaddingSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_element_cell_padding_set", &[At(0), At(1)]);
+
+        fn htmlTableElementCellSpacingGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_element_cell_spacing_get", &[At(0)]);
+
+        fn htmlTableElementCellSpacingSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_element_cell_spacing_set", &[At(0), At(1)]);
+
+        fn htmlTableRowElementRowIndexGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_table_row_element_row_index_get", &[At(0)]);
+
+        fn htmlTableRowElementSectionRowIndexGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_table_row_element_section_row_index_get", &[At(0)]);
+
+        fn htmlTableRowElementCellsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_table_row_element_cells_get", &[At(0)]);
+
+        fn htmlTableRowElementInsertCell(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_table_row_element_insert_cell", &[At(0)]);
+
+        fn htmlTableRowElementInsertCellIndex(JsValue, Num) -> JsValue =
+            Lower::Rt("ts_dom_html_table_row_element_insert_cell_index", &[At(0), At(1)]);
+
+        fn htmlTableRowElementDeleteCell(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_table_row_element_delete_cell", &[At(0), At(1)]);
+
+        fn htmlTableRowElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_row_element_align_get", &[At(0)]);
+
+        fn htmlTableRowElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_row_element_align_set", &[At(0), At(1)]);
+
+        fn htmlTableRowElementChGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_row_element_ch_get", &[At(0)]);
+
+        fn htmlTableRowElementChSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_row_element_ch_set", &[At(0), At(1)]);
+
+        fn htmlTableRowElementChOffGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_row_element_ch_off_get", &[At(0)]);
+
+        fn htmlTableRowElementChOffSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_row_element_ch_off_set", &[At(0), At(1)]);
+
+        fn htmlTableRowElementVAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_row_element_v_align_get", &[At(0)]);
+
+        fn htmlTableRowElementVAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_row_element_v_align_set", &[At(0), At(1)]);
+
+        fn htmlTableRowElementBgColorGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_row_element_bg_color_get", &[At(0)]);
+
+        fn htmlTableRowElementBgColorSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_row_element_bg_color_set", &[At(0), At(1)]);
+
+        fn htmlTableSectionElementRowsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_table_section_element_rows_get", &[At(0)]);
+
+        fn htmlTableSectionElementInsertRow(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_table_section_element_insert_row", &[At(0)]);
+
+        fn htmlTableSectionElementInsertRowIndex(JsValue, Num) -> JsValue =
+            Lower::Rt("ts_dom_html_table_section_element_insert_row_index", &[At(0), At(1)]);
+
+        fn htmlTableSectionElementDeleteRow(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_table_section_element_delete_row", &[At(0), At(1)]);
+
+        fn htmlTableSectionElementAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_section_element_align_get", &[At(0)]);
+
+        fn htmlTableSectionElementAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_section_element_align_set", &[At(0), At(1)]);
+
+        fn htmlTableSectionElementChGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_section_element_ch_get", &[At(0)]);
+
+        fn htmlTableSectionElementChSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_section_element_ch_set", &[At(0), At(1)]);
+
+        fn htmlTableSectionElementChOffGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_section_element_ch_off_get", &[At(0)]);
+
+        fn htmlTableSectionElementChOffSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_section_element_ch_off_set", &[At(0), At(1)]);
+
+        fn htmlTableSectionElementVAlignGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_table_section_element_v_align_get", &[At(0)]);
+
+        fn htmlTableSectionElementVAlignSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_table_section_element_v_align_set", &[At(0), At(1)]);
+
+        fn htmlTemplateElementContentGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_template_element_content_get", &[At(0)]);
+
+        fn htmlTextAreaElementAutocompleteGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_text_area_element_autocomplete_get", &[At(0)]);
+
+        fn htmlTextAreaElementAutocompleteSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_autocomplete_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementAutofocusGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_text_area_element_autofocus_get", &[At(0)]);
+
+        fn htmlTextAreaElementAutofocusSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_autofocus_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementColsGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_text_area_element_cols_get", &[At(0)]);
+
+        fn htmlTextAreaElementColsSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_cols_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementDisabledGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_text_area_element_disabled_get", &[At(0)]);
+
+        fn htmlTextAreaElementDisabledSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_disabled_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementFormGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_text_area_element_form_get", &[At(0)]);
+
+        fn htmlTextAreaElementMaxLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_text_area_element_max_length_get", &[At(0)]);
+
+        fn htmlTextAreaElementMaxLengthSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_max_length_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementMinLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_text_area_element_min_length_get", &[At(0)]);
+
+        fn htmlTextAreaElementMinLengthSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_min_length_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_text_area_element_name_get", &[At(0)]);
+
+        fn htmlTextAreaElementNameSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_name_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementPlaceholderGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_text_area_element_placeholder_get", &[At(0)]);
+
+        fn htmlTextAreaElementPlaceholderSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_placeholder_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementReadOnlyGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_text_area_element_read_only_get", &[At(0)]);
+
+        fn htmlTextAreaElementReadOnlySet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_read_only_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementRequiredGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_text_area_element_required_get", &[At(0)]);
+
+        fn htmlTextAreaElementRequiredSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_required_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementRowsGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_text_area_element_rows_get", &[At(0)]);
+
+        fn htmlTextAreaElementRowsSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_rows_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementWrapGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_text_area_element_wrap_get", &[At(0)]);
+
+        fn htmlTextAreaElementWrapSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_wrap_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_text_area_element_type_get", &[At(0)]);
+
+        fn htmlTextAreaElementDefaultValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_text_area_element_default_value_get", &[At(0)]);
+
+        fn htmlTextAreaElementDefaultValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_default_value_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementValueGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_text_area_element_value_get", &[At(0)]);
+
+        fn htmlTextAreaElementValueSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_value_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementTextLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_text_area_element_text_length_get", &[At(0)]);
+
+        fn htmlTextAreaElementWillValidateGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_text_area_element_will_validate_get", &[At(0)]);
+
+        // a `ValidityState` result, which is not a type the table can spell
+        fn htmlTextAreaElementValidityGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmlTextAreaElementValidationMessageGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_text_area_element_validation_message_get", &[At(0)]);
+
+        fn htmlTextAreaElementCheckValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_text_area_element_check_validity", &[At(0)]);
+
+        fn htmlTextAreaElementReportValidity(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_text_area_element_report_validity", &[At(0)]);
+
+        fn htmlTextAreaElementSetCustomValidity(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_set_custom_validity", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementLabelsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_html_text_area_element_labels_get", &[At(0)]);
+
+        fn htmlTextAreaElementSelect(JsValue) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_select", &[At(0)]);
+
+        fn htmlTextAreaElementSelectionStartGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_text_area_element_selection_start_get", &[At(0)]);
+
+        fn htmlTextAreaElementSelectionStartSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_selection_start_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementSelectionEndGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_text_area_element_selection_end_get", &[At(0)]);
+
+        fn htmlTextAreaElementSelectionEndSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_selection_end_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementSelectionDirectionGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_html_text_area_element_selection_direction_get", &[At(0)]);
+
+        fn htmlTextAreaElementSelectionDirectionSet(JsValue, (Null<Str>)) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_selection_direction_set", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementSetRangeText(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_set_range_text", &[At(0), At(1)]);
+
+        fn htmlTextAreaElementSetRangeTextStartEnd(JsValue, Str, Num, Num) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_set_range_text_start_end", &[At(0), At(1), At(2), At(3)]);
+
+        fn htmlTextAreaElementSetRangeTextStartEndMode(JsValue, Str, Num, Num, Str) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_set_range_text_start_end_mode", &[At(0), At(1), At(2), At(3), At(4)]);
+
+        fn htmlTextAreaElementSetSelectionRange(JsValue, Num, Num) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_set_selection_range", &[At(0), At(1), At(2)]);
+
+        fn htmlTextAreaElementSetSelectionRangeDirection(JsValue, Num, Num, Str) -> Void =
+            Lower::Rt("ts_dom_html_text_area_element_set_selection_range_direction", &[At(0), At(1), At(2), At(3)]);
+
+        fn htmlTimeElementDateTimeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_time_element_date_time_get", &[At(0)]);
+
+        fn htmlTimeElementDateTimeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_time_element_date_time_set", &[At(0), At(1)]);
+
+        fn htmlTitleElementTextGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_title_element_text_get", &[At(0)]);
+
+        fn htmlTitleElementTextSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_title_element_text_set", &[At(0), At(1)]);
+
+        fn htmlTrackElementKindGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_track_element_kind_get", &[At(0)]);
+
+        fn htmlTrackElementKindSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_track_element_kind_set", &[At(0), At(1)]);
+
+        fn htmlTrackElementSrcGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_track_element_src_get", &[At(0)]);
+
+        fn htmlTrackElementSrcSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_track_element_src_set", &[At(0), At(1)]);
+
+        fn htmlTrackElementSrclangGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_track_element_srclang_get", &[At(0)]);
+
+        fn htmlTrackElementSrclangSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_track_element_srclang_set", &[At(0), At(1)]);
+
+        fn htmlTrackElementLabelGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_html_track_element_label_get", &[At(0)]);
+
+        fn htmlTrackElementLabelSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_html_track_element_label_set", &[At(0), At(1)]);
+
+        fn htmlTrackElementDefaultGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_html_track_element_default_get", &[At(0)]);
+
+        fn htmlTrackElementDefaultSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_html_track_element_default_set", &[At(0), At(1)]);
+
+        fn htmlTrackElementReadyStateGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_track_element_ready_state_get", &[At(0)]);
+
+        // a `TextTrack?` result, which is not a type the table can spell
+        fn htmlTrackElementTrackGet(JsValue) -> _ = Lower::Todo;
+
+        fn htmluListElementCompactGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_htmlu_list_element_compact_get", &[At(0)]);
+
+        fn htmluListElementCompactSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_htmlu_list_element_compact_set", &[At(0), At(1)]);
+
+        fn htmluListElementTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_htmlu_list_element_type_get", &[At(0)]);
+
+        fn htmluListElementTypeSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_htmlu_list_element_type_set", &[At(0), At(1)]);
+
+        fn windowWindowGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_window_window_get", &[At(0)]);
+
+        fn windowSelfGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_window_self_get", &[At(0)]);
 
         fn windowDocumentGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_window_document_get", &[At(0)]);
@@ -2527,32 +5425,35 @@ members! {
         fn windowNameSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_window_name_set", &[At(0), At(1)]);
 
+        fn windowLocationGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_window_location_get", &[At(0)]);
+
         fn windowHistoryGet(JsValue) -> JsValue =
             Lower::Rt("ts_dom_window_history_get", &[At(0)]);
 
-        // a `Navigation`, which is not a type the table can spell
-        fn windowNavigationGet(JsValue) -> Num = Lower::Todo;
+        // a `Navigation` result, which is not a type the table can spell
+        fn windowNavigationGet(JsValue) -> _ = Lower::Todo;
 
-        // a `CustomElementRegistry`, which is not a type the table can spell
-        fn windowCustomElementsGet(JsValue) -> Num = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn windowCustomElementsGet(JsValue) -> _ = Lower::Todo;
 
-        // a `BarProp`, which is not a type the table can spell
-        fn windowLocationbarGet(JsValue) -> Num = Lower::Todo;
+        // a `BarProp` result, which is not a type the table can spell
+        fn windowLocationbarGet(JsValue) -> _ = Lower::Todo;
 
-        // a `BarProp`, which is not a type the table can spell
-        fn windowMenubarGet(JsValue) -> Num = Lower::Todo;
+        // a `BarProp` result, which is not a type the table can spell
+        fn windowMenubarGet(JsValue) -> _ = Lower::Todo;
 
-        // a `BarProp`, which is not a type the table can spell
-        fn windowPersonalbarGet(JsValue) -> Num = Lower::Todo;
+        // a `BarProp` result, which is not a type the table can spell
+        fn windowPersonalbarGet(JsValue) -> _ = Lower::Todo;
 
-        // a `BarProp`, which is not a type the table can spell
-        fn windowScrollbarsGet(JsValue) -> Num = Lower::Todo;
+        // a `BarProp` result, which is not a type the table can spell
+        fn windowScrollbarsGet(JsValue) -> _ = Lower::Todo;
 
-        // a `BarProp`, which is not a type the table can spell
-        fn windowStatusbarGet(JsValue) -> Num = Lower::Todo;
+        // a `BarProp` result, which is not a type the table can spell
+        fn windowStatusbarGet(JsValue) -> _ = Lower::Todo;
 
-        // a `BarProp`, which is not a type the table can spell
-        fn windowToolbarGet(JsValue) -> Num = Lower::Todo;
+        // a `BarProp` result, which is not a type the table can spell
+        fn windowToolbarGet(JsValue) -> _ = Lower::Todo;
 
         fn windowStatusGet(JsValue) -> Str =
             Lower::Rt("ts_dom_window_status_get", &[At(0)]);
@@ -2575,65 +5476,74 @@ members! {
         fn windowBlur(JsValue) -> Void =
             Lower::Rt("ts_dom_window_blur", &[At(0)]);
 
-        // a `any`, which is not a type the table can spell
-        fn windowEventGet(JsValue) -> Num = Lower::Todo;
+        // an `any` result, which is not a type the table can spell
+        fn windowEventGet(JsValue) -> _ = Lower::Todo;
 
-        // a `WindowProxy`, which is not a type the table can spell
-        fn windowFramesGet(JsValue) -> Num = Lower::Todo;
+        // a `WindowProxy` result, which is not a type the table can spell
+        fn windowFramesGet(JsValue) -> _ = Lower::Todo;
 
         fn windowLengthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_window_length_get", &[At(0)]);
 
-        // a `WindowProxy`, which is not a type the table can spell
-        fn windowTopGet(JsValue) -> Num = Lower::Todo;
+        // a `WindowProxy?` result, which is not a type the table can spell
+        fn windowTopGet(JsValue) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowOpenerGet(JsValue) -> Num = Lower::Todo;
+        // an `any` result, which is not a type the table can spell
+        fn windowOpenerGet(JsValue) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowOpenerSet(JsValue, Num) -> Void = Lower::Todo;
+        // an `any` argument, which is not a type the table can spell
+        fn windowOpenerSet(JsValue, _) -> _ = Lower::Todo;
 
-        // a `WindowProxy`, which is not a type the table can spell
-        fn windowParentGet(JsValue) -> Num = Lower::Todo;
+        // a `WindowProxy?` result, which is not a type the table can spell
+        fn windowParentGet(JsValue) -> _ = Lower::Todo;
 
         fn windowFrameElementGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_window_frame_element_get", &[At(0)]);
 
-        // a `WindowProxy`, which is not a type the table can spell
-        fn windowOpen(JsValue) -> Num = Lower::Todo;
+        // a `WindowProxy?` result, which is not a type the table can spell
+        fn windowOpen(JsValue) -> _ = Lower::Todo;
 
-        // a `getter`, which is not a type the table can spell
-        fn windowObject(JsValue, Str) -> Num = Lower::Todo;
+        fn windowNavigatorGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_window_navigator_get", &[At(0)]);
 
-        // a `Navigator`, which is not a type the table can spell
-        fn windowNavigatorGet(JsValue) -> Num = Lower::Todo;
+        // an `External` result, which is not a type the table can spell
+        fn windowExternalGet(JsValue) -> _ = Lower::Todo;
 
-        // a `External`, which is not a type the table can spell
-        fn windowExternalGet(JsValue) -> Num = Lower::Todo;
-
-        // a `ApplicationCache`, which is not a type the table can spell
-        fn windowApplicationCacheGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowApplicationCacheGet(JsValue) -> _ = Lower::Todo;
 
         fn windowAlert(JsValue) -> Void =
             Lower::Rt("ts_dom_window_alert", &[At(0)]);
 
+        fn windowAlertMessage(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_window_alert_message", &[At(0), At(1)]);
+
         fn windowConfirm(JsValue) -> Bool =
             Lower::Rt("ts_dom_window_confirm", &[At(0)]);
+
+        fn windowConfirmMessage(JsValue, Str) -> Bool =
+            Lower::Rt("ts_dom_window_confirm_message", &[At(0), At(1)]);
 
         fn windowPrompt(JsValue) -> (Null<Str>) =
             Lower::Rt("ts_dom_window_prompt", &[At(0)]);
 
+        fn windowPromptMessage(JsValue, Str) -> (Null<Str>) =
+            Lower::Rt("ts_dom_window_prompt_message", &[At(0), At(1)]);
+
+        fn windowPromptMessageDefault(JsValue, Str, Str) -> (Null<Str>) =
+            Lower::Rt("ts_dom_window_prompt_message_default", &[At(0), At(1), At(2)]);
+
         fn windowPrint(JsValue) -> Void =
             Lower::Rt("ts_dom_window_print", &[At(0)]);
 
-        // a `any` argument, which is not a type the table can spell
-        fn windowPostMessage(JsValue, Num, Str) -> Void = Lower::Todo;
+        // an `any` argument, which is not a type the table can spell
+        fn windowPostMessage(JsValue, _, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnappinstalledGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnappinstalledGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnappinstalledSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnappinstalledSet(JsValue, _) -> _ = Lower::Todo;
 
         fn windowCaptureEvents(JsValue) -> Void =
             Lower::Rt("ts_dom_window_capture_events", &[At(0)]);
@@ -2641,20 +5551,23 @@ members! {
         fn windowReleaseEvents(JsValue) -> Void =
             Lower::Rt("ts_dom_window_release_events", &[At(0)]);
 
-        // a `Selection`, which is not a type the table can spell
-        fn windowGetSelection(JsValue) -> Num = Lower::Todo;
+        fn windowGetSelection(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_window_get_selection", &[At(0)]);
 
         fn windowGetComputedStyle(JsValue, JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_window_get_computed_style", &[At(0), At(1)]);
 
-        // a `MediaQueryList`, which is not a type the table can spell
-        fn windowMatchMedia(JsValue, Str) -> Num = Lower::Todo;
+        fn windowGetComputedStylePseudoElt(JsValue, JsValue, Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_window_get_computed_style_pseudo_elt", &[At(0), At(1), At(2)]);
 
-        // a `Screen`, which is not a type the table can spell
-        fn windowScreenGet(JsValue) -> Num = Lower::Todo;
+        fn windowMatchMedia(JsValue, Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_window_match_media", &[At(0), At(1)]);
 
-        // a `VisualViewport`, which is not a type the table can spell
-        fn windowVisualViewportGet(JsValue) -> Num = Lower::Todo;
+        fn windowScreenGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_window_screen_get", &[At(0)]);
+
+        // a `VisualViewport?` result, which is not a type the table can spell
+        fn windowVisualViewportGet(JsValue) -> _ = Lower::Todo;
 
         fn windowMoveTo(JsValue, Num, Num) -> Void =
             Lower::Rt("ts_dom_window_move_to", &[At(0), At(1), At(2)]);
@@ -2668,26 +5581,44 @@ members! {
         fn windowResizeBy(JsValue, Num, Num) -> Void =
             Lower::Rt("ts_dom_window_resize_by", &[At(0), At(1), At(2)]);
 
-        // a `any`, which is not a type the table can spell
-        fn windowInnerWidthGet(JsValue) -> Num = Lower::Todo;
+        // an `any` result, which is not a type the table can spell
+        fn windowInnerWidthGet(JsValue) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowInnerWidthSet(JsValue, Num) -> Void = Lower::Todo;
+        // an `any` argument, which is not a type the table can spell
+        fn windowInnerWidthSet(JsValue, _) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowInnerHeightGet(JsValue) -> Num = Lower::Todo;
+        // an `any` result, which is not a type the table can spell
+        fn windowInnerHeightGet(JsValue) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowInnerHeightSet(JsValue, Num) -> Void = Lower::Todo;
+        // an `any` argument, which is not a type the table can spell
+        fn windowInnerHeightSet(JsValue, _) -> _ = Lower::Todo;
 
         fn windowScroll(JsValue, Num, Num) -> Void =
             Lower::Rt("ts_dom_window_scroll", &[At(0), At(1), At(2)]);
 
+        fn windowScroll0(JsValue) -> Void =
+            Lower::Rt("ts_dom_window_scroll0", &[At(0)]);
+
+        fn windowScrollOptions(JsValue, (Null<Str>), Num, Num) -> Void =
+            Lower::Rt("ts_dom_window_scroll_options", &[At(0), At(1), At(2), At(3)]);
+
         fn windowScrollTo(JsValue, Num, Num) -> Void =
             Lower::Rt("ts_dom_window_scroll_to", &[At(0), At(1), At(2)]);
 
+        fn windowScrollTo0(JsValue) -> Void =
+            Lower::Rt("ts_dom_window_scroll_to0", &[At(0)]);
+
+        fn windowScrollToOptions(JsValue, (Null<Str>), Num, Num) -> Void =
+            Lower::Rt("ts_dom_window_scroll_to_options", &[At(0), At(1), At(2), At(3)]);
+
         fn windowScrollBy(JsValue, Num, Num) -> Void =
             Lower::Rt("ts_dom_window_scroll_by", &[At(0), At(1), At(2)]);
+
+        fn windowScrollBy0(JsValue) -> Void =
+            Lower::Rt("ts_dom_window_scroll_by0", &[At(0)]);
+
+        fn windowScrollByOptions(JsValue, (Null<Str>), Num, Num) -> Void =
+            Lower::Rt("ts_dom_window_scroll_by_options", &[At(0), At(1), At(2), At(3)]);
 
         fn windowScrollXGet(JsValue) -> Num =
             Lower::Rt("ts_dom_window_scroll_x_get", &[At(0)]);
@@ -2701,29 +5632,29 @@ members! {
         fn windowPageYOffsetGet(JsValue) -> Num =
             Lower::Rt("ts_dom_window_page_y_offset_get", &[At(0)]);
 
-        // a `any`, which is not a type the table can spell
-        fn windowScreenXGet(JsValue) -> Num = Lower::Todo;
+        // an `any` result, which is not a type the table can spell
+        fn windowScreenXGet(JsValue) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowScreenXSet(JsValue, Num) -> Void = Lower::Todo;
+        // an `any` argument, which is not a type the table can spell
+        fn windowScreenXSet(JsValue, _) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowScreenYGet(JsValue) -> Num = Lower::Todo;
+        // an `any` result, which is not a type the table can spell
+        fn windowScreenYGet(JsValue) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowScreenYSet(JsValue, Num) -> Void = Lower::Todo;
+        // an `any` argument, which is not a type the table can spell
+        fn windowScreenYSet(JsValue, _) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowOuterWidthGet(JsValue) -> Num = Lower::Todo;
+        // an `any` result, which is not a type the table can spell
+        fn windowOuterWidthGet(JsValue) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowOuterWidthSet(JsValue, Num) -> Void = Lower::Todo;
+        // an `any` argument, which is not a type the table can spell
+        fn windowOuterWidthSet(JsValue, _) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowOuterHeightGet(JsValue) -> Num = Lower::Todo;
+        // an `any` result, which is not a type the table can spell
+        fn windowOuterHeightGet(JsValue) -> _ = Lower::Todo;
 
-        // a `any`, which is not a type the table can spell
-        fn windowOuterHeightSet(JsValue, Num) -> Void = Lower::Todo;
+        // an `any` argument, which is not a type the table can spell
+        fn windowOuterHeightSet(JsValue, _) -> _ = Lower::Todo;
 
         fn windowDevicePixelRatioGet(JsValue) -> Num =
             Lower::Rt("ts_dom_window_device_pixel_ratio_get", &[At(0)]);
@@ -2732,640 +5663,643 @@ members! {
             Lower::Rt("ts_dom_window_orientation_get", &[At(0)]);
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnorientationchangeGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnorientationchangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnorientationchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnorientationchangeSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvrdisplayconnectGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnvrdisplayconnectGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvrdisplayconnectSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnvrdisplayconnectSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvrdisplaydisconnectGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnvrdisplaydisconnectGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvrdisplaydisconnectSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnvrdisplaydisconnectSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvrdisplayactivateGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnvrdisplayactivateGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvrdisplayactivateSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnvrdisplayactivateSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvrdisplaydeactivateGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnvrdisplaydeactivateGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvrdisplaydeactivateSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnvrdisplaydeactivateSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvrdisplaypresentchangeGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnvrdisplaypresentchangeGet(JsValue) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvrdisplaypresentchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnvrdisplaypresentchangeSet(JsValue, _) -> _ = Lower::Todo;
 
-        // a `Worklet`, which is not a type the table can spell
-        fn windowPaintWorkletGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowPaintWorkletGet(JsValue) -> _ = Lower::Todo;
 
-        fn windowCancelIdleCallback(JsValue, Num) -> Void =
-            Lower::Rt("ts_dom_window_cancel_idle_callback", &[At(0), At(1)]);
+        // a member whose exposure Gecko decides at run time
+        fn windowRequestIdleCallback(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnabortGet(JsValue) -> Num = Lower::Todo;
+        // a member whose exposure Gecko decides at run time
+        fn windowCancelIdleCallback(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnabortSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnabortGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnblurGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnabortSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnblurSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnblurGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnfocusGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnblurSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnfocusSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnfocusGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOncancelGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnfocusSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOncancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOncancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnauxclickGet(JsValue) -> Num = Lower::Todo;
+        fn windowOncancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnauxclickSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnauxclickGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnbeforetoggleGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnauxclickSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnbeforetoggleSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnbeforetoggleGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOncanplayGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnbeforetoggleSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOncanplaySet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOncanplayGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOncanplaythroughGet(JsValue) -> Num = Lower::Todo;
+        fn windowOncanplaySet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOncanplaythroughSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOncanplaythroughGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnchangeGet(JsValue) -> Num = Lower::Todo;
+        fn windowOncanplaythroughSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnchangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnclickGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnchangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnclickSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnclickGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOncloseGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnclickSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOncloseSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOncloseGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOncontextmenuGet(JsValue) -> Num = Lower::Todo;
+        fn windowOncloseSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOncontextmenuSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOncontextmenuGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndblclickGet(JsValue) -> Num = Lower::Todo;
+        fn windowOncontextmenuSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndblclickSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOndblclickGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragGet(JsValue) -> Num = Lower::Todo;
+        fn windowOndblclickSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOndragGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragendGet(JsValue) -> Num = Lower::Todo;
+        fn windowOndragSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOndragendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragenterGet(JsValue) -> Num = Lower::Todo;
+        fn windowOndragendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragenterSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOndragenterGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragexitGet(JsValue) -> Num = Lower::Todo;
+        fn windowOndragenterSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragexitSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOndragexitGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragleaveGet(JsValue) -> Num = Lower::Todo;
+        fn windowOndragexitSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragleaveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOndragleaveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragoverGet(JsValue) -> Num = Lower::Todo;
+        fn windowOndragleaveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragoverSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOndragoverGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragstartGet(JsValue) -> Num = Lower::Todo;
+        fn windowOndragoverSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndragstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOndragstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndropGet(JsValue) -> Num = Lower::Todo;
+        fn windowOndragstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndropSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOndropGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndurationchangeGet(JsValue) -> Num = Lower::Todo;
+        fn windowOndropSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOndurationchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOndurationchangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnemptiedGet(JsValue) -> Num = Lower::Todo;
+        fn windowOndurationchangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnemptiedSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnemptiedGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnendedGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnemptiedSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnendedSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnendedGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOninputGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnendedSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOninputSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOninputGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnbeforeinputGet(JsValue) -> Num = Lower::Todo;
+        fn windowOninputSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnbeforeinputSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnbeforeinputGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOninvalidGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnbeforeinputSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOninvalidSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOninvalidGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnkeydownGet(JsValue) -> Num = Lower::Todo;
+        fn windowOninvalidSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnkeydownSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnkeydownGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnkeypressGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnkeydownSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnkeypressSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnkeypressGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnkeyupGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnkeypressSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnkeyupSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnkeyupGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnloadGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnkeyupSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnloadSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnloadGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnloadeddataGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnloadSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnloadeddataSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnloadeddataGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnloadedmetadataGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnloadeddataSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnloadedmetadataSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnloadedmetadataGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnloadendGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnloadedmetadataSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnloadendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnloadendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnloadstartGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnloadendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnloadstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnloadstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmousedownGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnloadstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmousedownSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnmousedownGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmouseenterGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnmousedownSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmouseenterSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnmouseenterGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmouseleaveGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnmouseenterSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmouseleaveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnmouseleaveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmousemoveGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnmouseleaveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmousemoveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnmousemoveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmouseoutGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnmousemoveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmouseoutSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnmouseoutGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmouseoverGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnmouseoutSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmouseoverSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnmouseoverGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmouseupGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnmouseoverSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmouseupSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnmouseupGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwheelGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnmouseupSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwheelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnwheelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpauseGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnwheelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpauseSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpauseGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnplayGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpauseSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnplaySet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnplayGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnplayingGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnplaySet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnplayingSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnplayingGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnprogressGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnplayingSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnprogressSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnprogressGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnratechangeGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnprogressSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnratechangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnratechangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnresetGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnratechangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnresetSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnresetGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnresizeGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnresetSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnresizeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnresizeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnscrollGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnresizeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnscrollSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnscrollGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnseekedGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnscrollSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnseekedSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnseekedGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnseekingGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnseekedSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnseekingSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnseekingGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnselectGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnseekingSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnselectSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnselectGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnshowGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnselectSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnshowSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnshowGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnstalledGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnshowSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnstalledSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnstalledGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnsubmitGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnstalledSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnsubmitSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnsubmitGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnsuspendGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnsubmitSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnsuspendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnsuspendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntimeupdateGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnsuspendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntimeupdateSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOntimeupdateGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvolumechangeGet(JsValue) -> Num = Lower::Todo;
+        fn windowOntimeupdateSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnvolumechangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnvolumechangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwaitingGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnvolumechangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwaitingSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnwaitingGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnselectstartGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnwaitingSet(JsValue, _) -> _ = Lower::Todo;
 
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnselectstartSet(JsValue, Num) -> Void = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnselectstartGet(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowOnselectstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntoggleGet(JsValue) -> Num = Lower::Todo;
+        fn windowOntoggleGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntoggleSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOntoggleSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointercancelGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpointercancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointercancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpointercancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointerdownGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpointerdownGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointerdownSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpointerdownSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointerupGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpointerupGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointerupSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpointerupSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointermoveGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpointermoveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointermoveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpointermoveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointeroutGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpointeroutGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointeroutSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpointeroutSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointeroverGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpointeroverGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointeroverSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpointeroverSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointerenterGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpointerenterGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointerenterSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpointerenterSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointerleaveGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpointerleaveGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpointerleaveSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpointerleaveSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOngotpointercaptureGet(JsValue) -> Num = Lower::Todo;
+        fn windowOngotpointercaptureGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOngotpointercaptureSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOngotpointercaptureSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnlostpointercaptureGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnlostpointercaptureGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnlostpointercaptureSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnlostpointercaptureSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnanimationcancelGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnanimationcancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnanimationcancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnanimationcancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnanimationendGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnanimationendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnanimationendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnanimationendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnanimationiterationGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnanimationiterationGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnanimationiterationSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnanimationiterationSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnanimationstartGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnanimationstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnanimationstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnanimationstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntransitioncancelGet(JsValue) -> Num = Lower::Todo;
+        fn windowOntransitioncancelGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntransitioncancelSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOntransitioncancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntransitionendGet(JsValue) -> Num = Lower::Todo;
+        fn windowOntransitionendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntransitionendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOntransitionendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntransitionrunGet(JsValue) -> Num = Lower::Todo;
+        fn windowOntransitionrunGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntransitionrunSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOntransitionrunSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntransitionstartGet(JsValue) -> Num = Lower::Todo;
+        fn windowOntransitionstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntransitionstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOntransitionstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwebkitanimationendGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnwebkitanimationendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwebkitanimationendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnwebkitanimationendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwebkitanimationiterationGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnwebkitanimationiterationGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwebkitanimationiterationSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnwebkitanimationiterationSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwebkitanimationstartGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnwebkitanimationstartGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwebkitanimationstartSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnwebkitanimationstartSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwebkittransitionendGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnwebkittransitionendGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnwebkittransitionendSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnwebkittransitionendSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnafterprintGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnafterprintGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnafterprintSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnafterprintSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnbeforeprintGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnbeforeprintGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnbeforeprintSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnbeforeprintSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnbeforeunloadGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnbeforeunloadGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnbeforeunloadSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnbeforeunloadSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnhashchangeGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnhashchangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnhashchangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnhashchangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnlanguagechangeGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnlanguagechangeGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnlanguagechangeSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnlanguagechangeSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmessageGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnmessageGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmessageSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnmessageSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmessageerrorGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnmessageerrorGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnmessageerrorSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnmessageerrorSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnofflineGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnofflineGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnofflineSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnofflineSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnonlineGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnonlineGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnonlineSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnonlineSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpagehideGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpagehideGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpagehideSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpagehideSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpageshowGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpageshowGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpageshowSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpageshowSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpopstateGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnpopstateGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnpopstateSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnpopstateSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnstorageGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnstorageGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnstorageSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnstorageSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnunloadGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnunloadGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnunloadSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnunloadSet(JsValue, _) -> _ = Lower::Todo;
 
         fn windowSessionStorageGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_window_session_storage_get", &[At(0)]);
@@ -3373,41 +6307,44 @@ members! {
         fn windowLocalStorageGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_window_local_storage_get", &[At(0)]);
 
-        // a `SpeechSynthesis`, which is not a type the table can spell
-        fn windowSpeechSynthesisGet(JsValue) -> Num = Lower::Todo;
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn windowSpeechSynthesisGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn windowOntouchstartGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn windowOntouchstartSet(JsValue, _) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn windowOntouchendGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn windowOntouchendSet(JsValue, _) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn windowOntouchmoveGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn windowOntouchmoveSet(JsValue, _) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn windowOntouchcancelGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn windowOntouchcancelSet(JsValue, _) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntouchstartGet(JsValue) -> Num = Lower::Todo;
+        fn windowOnerrorGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntouchstartSet(JsValue, Num) -> Void = Lower::Todo;
-
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntouchendGet(JsValue) -> Num = Lower::Todo;
-
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntouchendSet(JsValue, Num) -> Void = Lower::Todo;
-
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntouchmoveGet(JsValue) -> Num = Lower::Todo;
-
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntouchmoveSet(JsValue, Num) -> Void = Lower::Todo;
-
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntouchcancelGet(JsValue) -> Num = Lower::Todo;
-
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOntouchcancelSet(JsValue, Num) -> Void = Lower::Todo;
-
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnerrorGet(JsValue) -> Num = Lower::Todo;
-
-        // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn windowOnerrorSet(JsValue, Num) -> Void = Lower::Todo;
+        fn windowOnerrorSet(JsValue, _) -> _ = Lower::Todo;
 
         fn windowPerformanceGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_window_performance_get", &[At(0)]);
+
+        fn locationToString(JsValue) -> Str =
+            Lower::Rt("ts_dom_location_to_string", &[At(0)]);
 
         fn locationHrefGet(JsValue) -> Str =
             Lower::Rt("ts_dom_location_href_get", &[At(0)]);
@@ -3469,6 +6406,9 @@ members! {
         fn locationReload(JsValue) -> Void =
             Lower::Rt("ts_dom_location_reload", &[At(0)]);
 
+        fn locationReloadForceget(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_location_reload_forceget", &[At(0), At(1)]);
+
         fn historyLengthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_history_length_get", &[At(0)]);
 
@@ -3478,11 +6418,14 @@ members! {
         fn historyScrollRestorationSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_history_scroll_restoration_set", &[At(0), At(1)]);
 
-        // a `any`, which is not a type the table can spell
-        fn historyStateGet(JsValue) -> Num = Lower::Todo;
+        // an `any` result, which is not a type the table can spell
+        fn historyStateGet(JsValue) -> _ = Lower::Todo;
 
         fn historyGo(JsValue) -> Void =
             Lower::Rt("ts_dom_history_go", &[At(0)]);
+
+        fn historyGoDelta(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_history_go_delta", &[At(0), At(1)]);
 
         fn historyBack(JsValue) -> Void =
             Lower::Rt("ts_dom_history_back", &[At(0)]);
@@ -3490,110 +6433,356 @@ members! {
         fn historyForward(JsValue) -> Void =
             Lower::Rt("ts_dom_history_forward", &[At(0)]);
 
-        // a `any` argument, which is not a type the table can spell
-        fn historyPushState(JsValue, Num, Str) -> Void = Lower::Todo;
+        // an `any` argument, which is not a type the table can spell
+        fn historyPushState(JsValue, _, _) -> _ = Lower::Todo;
 
-        // a `any` argument, which is not a type the table can spell
-        fn historyReplaceState(JsValue, Num, Str) -> Void = Lower::Todo;
+        // an `any` argument, which is not a type the table can spell
+        fn historyReplaceState(JsValue, _, _) -> _ = Lower::Todo;
 
-        // a `getter Node`, which is not a type the table can spell
-        fn nodeListItem(JsValue, Num) -> Num = Lower::Todo;
+        fn navigatorClipboardGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_navigator_clipboard_get", &[At(0)]);
+
+        // a `Permissions` result, which is not a type the table can spell
+        fn navigatorPermissionsGet(JsValue) -> _ = Lower::Todo;
+
+        // a `MimeTypeArray` result, which is not a type the table can spell
+        fn navigatorMimeTypesGet(JsValue) -> _ = Lower::Todo;
+
+        // a `PluginArray` result, which is not a type the table can spell
+        fn navigatorPluginsGet(JsValue) -> _ = Lower::Todo;
+
+        fn navigatorDoNotTrackGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_navigator_do_not_track_get", &[At(0)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn navigatorGetBattery(JsValue) -> _ = Lower::Todo;
+
+        fn navigatorMaxTouchPointsGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_navigator_max_touch_points_get", &[At(0)]);
+
+        // a member whose exposure Gecko decides at run time
+        fn navigatorMediaCapabilitiesGet(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn navigatorConnectionGet(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn navigatorGetVRDisplays(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn navigatorActiveVRDisplaysGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn navigatorIsWebVRContentDetectedGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn navigatorIsWebVRContentPresentingGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn navigatorRequestVRPresentation(JsValue, _) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn navigatorRequestVRServiceTest(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn navigatorRequestMIDIAccess(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn navigatorMediaDevicesGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn navigatorServiceWorkerGet(JsValue) -> _ = Lower::Todo;
+
+        fn navigatorSendBeacon(JsValue, Str) -> Bool =
+            Lower::Rt("ts_dom_navigator_send_beacon", &[At(0), At(1)]);
+
+        // a `BodyInit?` argument, which is not a type the table can spell
+        fn navigatorSendBeaconData(JsValue, _, _) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn navigatorPresentationGet(JsValue) -> _ = Lower::Todo;
+
+        // a `Promise<MediaKeySystemAccess>` result, which is not a type the table can spell
+        fn navigatorRequestMediaKeySystemAccess(JsValue, _, _) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn navigatorCredentialsGet(JsValue) -> _ = Lower::Todo;
+
+        fn navigatorAppCodeNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_navigator_app_code_name_get", &[At(0)]);
+
+        fn navigatorAppNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_navigator_app_name_get", &[At(0)]);
+
+        fn navigatorAppVersionGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_navigator_app_version_get", &[At(0)]);
+
+        fn navigatorPlatformGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_navigator_platform_get", &[At(0)]);
+
+        fn navigatorUserAgentGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_navigator_user_agent_get", &[At(0)]);
+
+        fn navigatorProductGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_navigator_product_get", &[At(0)]);
+
+        fn navigatorTaintEnabled(JsValue) -> Bool =
+            Lower::Rt("ts_dom_navigator_taint_enabled", &[At(0)]);
+
+        fn navigatorLanguageGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_navigator_language_get", &[At(0)]);
+
+        fn navigatorLanguagesGet(JsValue) -> ([Str]) =
+            Lower::Rt("ts_dom_navigator_languages_get", &[At(0)]);
+
+        fn navigatorOnLineGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_navigator_on_line_get", &[At(0)]);
+
+        // a member whose exposure Gecko decides at run time
+        fn navigatorRegisterProtocolHandler(JsValue, _, _, _) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn navigatorRegisterContentHandler(JsValue, _, _, _) -> _ = Lower::Todo;
+
+        fn navigatorHardwareConcurrencyGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_navigator_hardware_concurrency_get", &[At(0)]);
+
+        // a member whose exposure Gecko decides at run time
+        fn navigatorStorageGet(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn navigatorWebdriverGet(JsValue) -> _ = Lower::Todo;
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn navigatorGeolocationGet(JsValue) -> _ = Lower::Todo;
+
+        // a `Promise<ClipboardItems>` result, which is not a type the table can spell
+        fn clipboardRead(JsValue) -> _ = Lower::Todo;
+
+        fn clipboardReadText(JsValue) -> (Promise<Str>) =
+            Lower::Rt("ts_dom_clipboard_read_text", &[At(0)]);
+
+        // a `ClipboardItems` argument, which is not a type the table can spell
+        fn clipboardWrite(JsValue, _) -> _ = Lower::Todo;
+
+        fn clipboardWriteText(JsValue, Str) -> (Promise<Void>) =
+            Lower::Rt("ts_dom_clipboard_write_text", &[At(0), At(1)]);
+
+        fn screenAvailWidthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_screen_avail_width_get", &[At(0)]);
+
+        fn screenAvailHeightGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_screen_avail_height_get", &[At(0)]);
+
+        fn screenWidthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_screen_width_get", &[At(0)]);
+
+        fn screenHeightGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_screen_height_get", &[At(0)]);
+
+        fn screenColorDepthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_screen_color_depth_get", &[At(0)]);
+
+        fn screenPixelDepthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_screen_pixel_depth_get", &[At(0)]);
+
+        fn screenTopGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_screen_top_get", &[At(0)]);
+
+        fn screenLeftGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_screen_left_get", &[At(0)]);
+
+        fn screenAvailTopGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_screen_avail_top_get", &[At(0)]);
+
+        fn screenAvailLeftGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_screen_avail_left_get", &[At(0)]);
+
+        // a `ScreenOrientation` result, which is not a type the table can spell
+        fn screenOrientationGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn screenColorGamutGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn screenLuminanceGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn screenOnchangeGet(JsValue) -> _ = Lower::Todo;
+
+        // a member whose exposure Gecko decides at run time
+        fn screenOnchangeSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn mediaQueryListMediaGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_media_query_list_media_get", &[At(0)]);
+
+        fn mediaQueryListMatchesGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_media_query_list_matches_get", &[At(0)]);
+
+        // an `EventListener?` argument, which is not a type the table can spell
+        fn mediaQueryListAddListener(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventListener?` argument, which is not a type the table can spell
+        fn mediaQueryListRemoveListener(JsValue, _) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn mediaQueryListOnchangeGet(JsValue) -> _ = Lower::Todo;
+
+        // an `EventHandler`, which `addEventListener` is the spelling of here
+        fn mediaQueryListOnchangeSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn nodeListItem(JsValue, Num) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_node_list_item", &[At(0), At(1)]);
 
         fn nodeListLengthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_node_list_length_get", &[At(0)]);
 
-        fn hTMLCollectionLengthGet(JsValue) -> Num =
+        fn htmlCollectionLengthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_html_collection_length_get", &[At(0)]);
 
-        // a `getter Element`, which is not a type the table can spell
-        fn hTMLCollectionItem(JsValue, Num) -> Num = Lower::Todo;
+        fn htmlCollectionItem(JsValue, Num) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_collection_item", &[At(0), At(1)]);
 
-        // a `getter Element`, which is not a type the table can spell
-        fn hTMLCollectionNamedItem(JsValue, Str) -> Num = Lower::Todo;
+        fn htmlCollectionNamedItem(JsValue, Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_collection_named_item", &[At(0), At(1)]);
 
-        fn dOMTokenListLengthGet(JsValue) -> Num =
+        fn htmlOptionsCollectionLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_options_collection_length_get", &[At(0)]);
+
+        fn htmlOptionsCollectionLengthSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_options_collection_length_set", &[At(0), At(1)]);
+
+        // a `(HTMLOptionElement or HTMLOptGroupElement)` argument, which is not a type the table can spell
+        fn htmlOptionsCollectionAdd(JsValue, _) -> _ = Lower::Todo;
+
+        fn htmlOptionsCollectionRemove(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_options_collection_remove", &[At(0), At(1)]);
+
+        fn htmlOptionsCollectionSelectedIndexGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_html_options_collection_selected_index_get", &[At(0)]);
+
+        fn htmlOptionsCollectionSelectedIndexSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_html_options_collection_selected_index_set", &[At(0), At(1)]);
+
+        fn domTokenListLengthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_dom_token_list_length_get", &[At(0)]);
 
-        // a `getter DOMString`, which is not a type the table can spell
-        fn dOMTokenListItem(JsValue, Num) -> Num = Lower::Todo;
+        fn domTokenListItem(JsValue, Num) -> (Null<Str>) =
+            Lower::Rt("ts_dom_dom_token_list_item", &[At(0), At(1)]);
 
-        fn dOMTokenListContains(JsValue, Str) -> Bool =
+        fn domTokenListContains(JsValue, Str) -> Bool =
             Lower::Rt("ts_dom_dom_token_list_contains", &[At(0), At(1)]);
 
-        // an argument this generator cannot read: `DOMString... tokens`
-        fn dOMTokenListAdd(JsValue) -> Void = Lower::Todo;
+        fn domTokenListAdd(JsValue) -> Void =
+            Lower::Rt("ts_dom_dom_token_list_add", &[At(0)]);
 
-        // an argument this generator cannot read: `DOMString... tokens`
-        fn dOMTokenListRemove(JsValue) -> Void = Lower::Todo;
+        fn domTokenListRemove(JsValue) -> Void =
+            Lower::Rt("ts_dom_dom_token_list_remove", &[At(0)]);
 
-        fn dOMTokenListReplace(JsValue, Str, Str) -> Bool =
+        fn domTokenListReplace(JsValue, Str, Str) -> Bool =
             Lower::Rt("ts_dom_dom_token_list_replace", &[At(0), At(1), At(2)]);
 
-        fn dOMTokenListToggle(JsValue, Str) -> Bool =
+        fn domTokenListToggle(JsValue, Str) -> Bool =
             Lower::Rt("ts_dom_dom_token_list_toggle", &[At(0), At(1)]);
 
-        fn dOMTokenListSupports(JsValue, Str) -> Bool =
+        fn domTokenListToggleForce(JsValue, Str, Bool) -> Bool =
+            Lower::Rt("ts_dom_dom_token_list_toggle_force", &[At(0), At(1), At(2)]);
+
+        fn domTokenListSupports(JsValue, Str) -> Bool =
             Lower::Rt("ts_dom_dom_token_list_supports", &[At(0), At(1)]);
 
-        fn dOMTokenListValueGet(JsValue) -> Str =
+        fn domTokenListValueGet(JsValue) -> Str =
             Lower::Rt("ts_dom_dom_token_list_value_get", &[At(0)]);
 
-        fn dOMTokenListValueSet(JsValue, Str) -> Void =
+        fn domTokenListValueSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_dom_token_list_value_set", &[At(0), At(1)]);
 
-        fn dOMRectReadOnlyXGet(JsValue) -> Num =
+        fn domTokenListToString(JsValue) -> Str =
+            Lower::Rt("ts_dom_dom_token_list_to_string", &[At(0)]);
+
+        fn domRectXGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_dom_rect_x_get", &[At(0)]);
+
+        fn domRectXSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_dom_rect_x_set", &[At(0), At(1)]);
+
+        fn domRectYGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_dom_rect_y_get", &[At(0)]);
+
+        fn domRectYSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_dom_rect_y_set", &[At(0), At(1)]);
+
+        fn domRectWidthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_dom_rect_width_get", &[At(0)]);
+
+        fn domRectWidthSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_dom_rect_width_set", &[At(0), At(1)]);
+
+        fn domRectHeightGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_dom_rect_height_get", &[At(0)]);
+
+        fn domRectHeightSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_dom_rect_height_set", &[At(0), At(1)]);
+
+        fn domRectReadOnlyXGet(JsValue) -> Num =
             Lower::Rt("ts_dom_dom_rect_read_only_x_get", &[At(0)]);
 
-        fn dOMRectReadOnlyYGet(JsValue) -> Num =
+        fn domRectReadOnlyYGet(JsValue) -> Num =
             Lower::Rt("ts_dom_dom_rect_read_only_y_get", &[At(0)]);
 
-        fn dOMRectReadOnlyWidthGet(JsValue) -> Num =
+        fn domRectReadOnlyWidthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_dom_rect_read_only_width_get", &[At(0)]);
 
-        fn dOMRectReadOnlyHeightGet(JsValue) -> Num =
+        fn domRectReadOnlyHeightGet(JsValue) -> Num =
             Lower::Rt("ts_dom_dom_rect_read_only_height_get", &[At(0)]);
 
-        fn dOMRectReadOnlyTopGet(JsValue) -> Num =
+        fn domRectReadOnlyTopGet(JsValue) -> Num =
             Lower::Rt("ts_dom_dom_rect_read_only_top_get", &[At(0)]);
 
-        fn dOMRectReadOnlyRightGet(JsValue) -> Num =
+        fn domRectReadOnlyRightGet(JsValue) -> Num =
             Lower::Rt("ts_dom_dom_rect_read_only_right_get", &[At(0)]);
 
-        fn dOMRectReadOnlyBottomGet(JsValue) -> Num =
+        fn domRectReadOnlyBottomGet(JsValue) -> Num =
             Lower::Rt("ts_dom_dom_rect_read_only_bottom_get", &[At(0)]);
 
-        fn dOMRectReadOnlyLeftGet(JsValue) -> Num =
+        fn domRectReadOnlyLeftGet(JsValue) -> Num =
             Lower::Rt("ts_dom_dom_rect_read_only_left_get", &[At(0)]);
 
-        // a `object`, which is not a type the table can spell
-        fn dOMRectReadOnlyToJSON(JsValue) -> Num = Lower::Todo;
+        // an `object` result, which is not a type the table can spell
+        fn domRectReadOnlyToJSON(JsValue) -> _ = Lower::Todo;
 
-        fn cSSStyleDeclarationCssTextGet(JsValue) -> Str =
+        fn cssStyleDeclarationCssTextGet(JsValue) -> Str =
             Lower::Rt("ts_dom_css_style_declaration_css_text_get", &[At(0)]);
 
-        fn cSSStyleDeclarationCssTextSet(JsValue, Str) -> Void =
+        fn cssStyleDeclarationCssTextSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_css_style_declaration_css_text_set", &[At(0), At(1)]);
 
-        fn cSSStyleDeclarationLengthGet(JsValue) -> Num =
+        fn cssStyleDeclarationLengthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_css_style_declaration_length_get", &[At(0)]);
 
-        // a `getter DOMString`, which is not a type the table can spell
-        fn cSSStyleDeclarationItem(JsValue, Num) -> Num = Lower::Todo;
+        fn cssStyleDeclarationItem(JsValue, Num) -> Str =
+            Lower::Rt("ts_dom_css_style_declaration_item", &[At(0), At(1)]);
 
-        fn cSSStyleDeclarationGetPropertyValue(JsValue, Str) -> Str =
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn cssStyleDeclarationGetCSSImageURLs(JsValue, _) -> _ = Lower::Todo;
+
+        fn cssStyleDeclarationGetPropertyValue(JsValue, Str) -> Str =
             Lower::Rt("ts_dom_css_style_declaration_get_property_value", &[At(0), At(1)]);
 
-        fn cSSStyleDeclarationGetPropertyPriority(JsValue, Str) -> Str =
+        fn cssStyleDeclarationGetPropertyPriority(JsValue, Str) -> Str =
             Lower::Rt("ts_dom_css_style_declaration_get_property_priority", &[At(0), At(1)]);
 
-        fn cSSStyleDeclarationSetProperty(JsValue, Str, Str) -> Void =
+        fn cssStyleDeclarationSetProperty(JsValue, Str, Str) -> Void =
             Lower::Rt("ts_dom_css_style_declaration_set_property", &[At(0), At(1), At(2)]);
 
-        fn cSSStyleDeclarationRemoveProperty(JsValue, Str) -> Str =
+        fn cssStyleDeclarationSetPropertyPriority(JsValue, Str, Str, Str) -> Void =
+            Lower::Rt("ts_dom_css_style_declaration_set_property_priority", &[At(0), At(1), At(2), At(3)]);
+
+        fn cssStyleDeclarationRemoveProperty(JsValue, Str) -> Str =
             Lower::Rt("ts_dom_css_style_declaration_remove_property", &[At(0), At(1)]);
 
-        // a `CSSRule`, which is not a type the table can spell
-        fn cSSStyleDeclarationParentRuleGet(JsValue) -> Num = Lower::Todo;
+        // a `CSSRule?` result, which is not a type the table can spell
+        fn cssStyleDeclarationParentRuleGet(JsValue) -> _ = Lower::Todo;
 
         fn storageLengthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_storage_length_get", &[At(0)]);
@@ -3601,20 +6790,20 @@ members! {
         fn storageKey(JsValue, Num) -> (Null<Str>) =
             Lower::Rt("ts_dom_storage_key", &[At(0), At(1)]);
 
-        // a `getter DOMString`, which is not a type the table can spell
-        fn storageGetItem(JsValue, Str) -> Num = Lower::Todo;
+        fn storageGetItem(JsValue, Str) -> (Null<Str>) =
+            Lower::Rt("ts_dom_storage_get_item", &[At(0), At(1)]);
 
-        // a `setter undefined`, which is not a type the table can spell
-        fn storageSetItem(JsValue, Str, Str) -> Num = Lower::Todo;
+        fn storageSetItem(JsValue, Str, Str) -> Void =
+            Lower::Rt("ts_dom_storage_set_item", &[At(0), At(1), At(2)]);
 
-        // a `deleter undefined`, which is not a type the table can spell
-        fn storageRemoveItem(JsValue, Str) -> Num = Lower::Todo;
+        fn storageRemoveItem(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_storage_remove_item", &[At(0), At(1)]);
 
         fn storageClear(JsValue) -> Void =
             Lower::Rt("ts_dom_storage_clear", &[At(0)]);
 
-        fn storageIsSessionOnlyGet(JsValue) -> Bool =
-            Lower::Rt("ts_dom_storage_is_session_only_get", &[At(0)]);
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn storageIsSessionOnlyGet(JsValue) -> _ = Lower::Todo;
 
         fn performanceNow(JsValue) -> Num =
             Lower::Rt("ts_dom_performance_now", &[At(0)]);
@@ -3622,20 +6811,23 @@ members! {
         fn performanceTimeOriginGet(JsValue) -> Num =
             Lower::Rt("ts_dom_performance_time_origin_get", &[At(0)]);
 
-        // a `PerformanceTiming`, which is not a type the table can spell
-        fn performanceTimingGet(JsValue) -> Num = Lower::Todo;
+        // a `PerformanceTiming` result, which is not a type the table can spell
+        fn performanceTimingGet(JsValue) -> _ = Lower::Todo;
 
-        // a `PerformanceNavigation`, which is not a type the table can spell
-        fn performanceNavigationGet(JsValue) -> Num = Lower::Todo;
+        // a `PerformanceNavigation` result, which is not a type the table can spell
+        fn performanceNavigationGet(JsValue) -> _ = Lower::Todo;
 
-        // a `object`, which is not a type the table can spell
-        fn performanceToJSON(JsValue) -> Num = Lower::Todo;
+        // an `object` result, which is not a type the table can spell
+        fn performanceToJSON(JsValue) -> _ = Lower::Todo;
 
-        // a `PerformanceEntryList`, which is not a type the table can spell
-        fn performanceGetEntries(JsValue) -> Num = Lower::Todo;
+        // a `PerformanceEntryList` result, which is not a type the table can spell
+        fn performanceGetEntries(JsValue) -> _ = Lower::Todo;
 
-        // a `PerformanceEntryList`, which is not a type the table can spell
-        fn performanceGetEntriesByType(JsValue, Str) -> Num = Lower::Todo;
+        // a `PerformanceEntryList` result, which is not a type the table can spell
+        fn performanceGetEntriesByType(JsValue, _) -> _ = Lower::Todo;
+
+        // a `PerformanceEntryList` result, which is not a type the table can spell
+        fn performanceGetEntriesByName(JsValue, _) -> _ = Lower::Todo;
 
         fn performanceClearResourceTimings(JsValue) -> Void =
             Lower::Rt("ts_dom_performance_clear_resource_timings", &[At(0)]);
@@ -3644,10 +6836,10 @@ members! {
             Lower::Rt("ts_dom_performance_set_resource_timing_buffer_size", &[At(0), At(1)]);
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn performanceOnresourcetimingbufferfullGet(JsValue) -> Num = Lower::Todo;
+        fn performanceOnresourcetimingbufferfullGet(JsValue) -> _ = Lower::Todo;
 
         // an `EventHandler`, which `addEventListener` is the spelling of here
-        fn performanceOnresourcetimingbufferfullSet(JsValue, Num) -> Void = Lower::Todo;
+        fn performanceOnresourcetimingbufferfullSet(JsValue, _) -> _ = Lower::Todo;
 
         fn performanceMark(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_performance_mark", &[At(0), At(1)]);
@@ -3655,10 +6847,250 @@ members! {
         fn performanceClearMarks(JsValue) -> Void =
             Lower::Rt("ts_dom_performance_clear_marks", &[At(0)]);
 
+        fn performanceClearMarksMarkName(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_performance_clear_marks_mark_name", &[At(0), At(1)]);
+
         fn performanceMeasure(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_performance_measure", &[At(0), At(1)]);
 
+        fn performanceMeasureStartMark(JsValue, Str, Str) -> Void =
+            Lower::Rt("ts_dom_performance_measure_start_mark", &[At(0), At(1), At(2)]);
+
+        fn performanceMeasureStartMarkEndMark(JsValue, Str, Str, Str) -> Void =
+            Lower::Rt("ts_dom_performance_measure_start_mark_end_mark", &[At(0), At(1), At(2), At(3)]);
+
         fn performanceClearMeasures(JsValue) -> Void =
             Lower::Rt("ts_dom_performance_clear_measures", &[At(0)]);
+
+        fn performanceClearMeasuresMeasureName(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_performance_clear_measures_measure_name", &[At(0), At(1)]);
+
+        fn abstractRangeStartContainerGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_abstract_range_start_container_get", &[At(0)]);
+
+        fn abstractRangeStartOffsetGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_abstract_range_start_offset_get", &[At(0)]);
+
+        fn abstractRangeEndContainerGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_abstract_range_end_container_get", &[At(0)]);
+
+        fn abstractRangeEndOffsetGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_abstract_range_end_offset_get", &[At(0)]);
+
+        fn abstractRangeCollapsedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_abstract_range_collapsed_get", &[At(0)]);
+
+        fn rangeStartContainerGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_range_start_container_get", &[At(0)]);
+
+        fn rangeStartOffsetGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_range_start_offset_get", &[At(0)]);
+
+        fn rangeEndContainerGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_range_end_container_get", &[At(0)]);
+
+        fn rangeEndOffsetGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_range_end_offset_get", &[At(0)]);
+
+        fn rangeCollapsedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_range_collapsed_get", &[At(0)]);
+
+        fn rangeCommonAncestorContainerGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_range_common_ancestor_container_get", &[At(0)]);
+
+        fn rangeSetStart(JsValue, JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_range_set_start", &[At(0), At(1), At(2)]);
+
+        fn rangeSetEnd(JsValue, JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_range_set_end", &[At(0), At(1), At(2)]);
+
+        fn rangeSetStartBefore(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_range_set_start_before", &[At(0), At(1)]);
+
+        fn rangeSetStartAfter(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_range_set_start_after", &[At(0), At(1)]);
+
+        fn rangeSetEndBefore(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_range_set_end_before", &[At(0), At(1)]);
+
+        fn rangeSetEndAfter(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_range_set_end_after", &[At(0), At(1)]);
+
+        fn rangeCollapse(JsValue) -> Void =
+            Lower::Rt("ts_dom_range_collapse", &[At(0)]);
+
+        fn rangeCollapseToStart(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_range_collapse_to_start", &[At(0), At(1)]);
+
+        fn rangeSelectNode(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_range_select_node", &[At(0), At(1)]);
+
+        fn rangeSelectNodeContents(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_range_select_node_contents", &[At(0), At(1)]);
+
+        fn rangeCompareBoundaryPoints(JsValue, Num, JsValue) -> Num =
+            Lower::Rt("ts_dom_range_compare_boundary_points", &[At(0), At(1), At(2)]);
+
+        fn rangeDeleteContents(JsValue) -> Void =
+            Lower::Rt("ts_dom_range_delete_contents", &[At(0)]);
+
+        fn rangeExtractContents(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_range_extract_contents", &[At(0)]);
+
+        fn rangeCloneContents(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_range_clone_contents", &[At(0)]);
+
+        fn rangeInsertNode(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_range_insert_node", &[At(0), At(1)]);
+
+        fn rangeSurroundContents(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_range_surround_contents", &[At(0), At(1)]);
+
+        fn rangeCloneRange(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_range_clone_range", &[At(0)]);
+
+        fn rangeDetach(JsValue) -> Void =
+            Lower::Rt("ts_dom_range_detach", &[At(0)]);
+
+        fn rangeIsPointInRange(JsValue, JsValue, Num) -> Bool =
+            Lower::Rt("ts_dom_range_is_point_in_range", &[At(0), At(1), At(2)]);
+
+        fn rangeComparePoint(JsValue, JsValue, Num) -> Num =
+            Lower::Rt("ts_dom_range_compare_point", &[At(0), At(1), At(2)]);
+
+        fn rangeIntersectsNode(JsValue, JsValue) -> Bool =
+            Lower::Rt("ts_dom_range_intersects_node", &[At(0), At(1)]);
+
+        fn rangeToString(JsValue) -> Str =
+            Lower::Rt("ts_dom_range_to_string", &[At(0)]);
+
+        fn rangeCreateContextualFragment(JsValue, Str) -> JsValue =
+            Lower::Rt("ts_dom_range_create_contextual_fragment", &[At(0), At(1)]);
+
+        // a `DOMRectList?` result, which is not a type the table can spell
+        fn rangeGetClientRects(JsValue) -> _ = Lower::Todo;
+
+        fn rangeGetBoundingClientRect(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_range_get_bounding_client_rect", &[At(0)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn rangeGetClientRectsAndTexts(JsValue) -> _ = Lower::Todo;
+
+        fn selectionAnchorNodeGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_selection_anchor_node_get", &[At(0)]);
+
+        fn selectionAnchorOffsetGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_selection_anchor_offset_get", &[At(0)]);
+
+        fn selectionFocusNodeGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_selection_focus_node_get", &[At(0)]);
+
+        fn selectionFocusOffsetGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_selection_focus_offset_get", &[At(0)]);
+
+        fn selectionIsCollapsedGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_selection_is_collapsed_get", &[At(0)]);
+
+        fn selectionRangeCountGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_selection_range_count_get", &[At(0)]);
+
+        fn selectionTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_selection_type_get", &[At(0)]);
+
+        fn selectionGetRangeAt(JsValue, Num) -> JsValue =
+            Lower::Rt("ts_dom_selection_get_range_at", &[At(0), At(1)]);
+
+        fn selectionAddRange(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_selection_add_range", &[At(0), At(1)]);
+
+        fn selectionRemoveRange(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_selection_remove_range", &[At(0), At(1)]);
+
+        fn selectionRemoveAllRanges(JsValue) -> Void =
+            Lower::Rt("ts_dom_selection_remove_all_ranges", &[At(0)]);
+
+        fn selectionEmpty(JsValue) -> Void =
+            Lower::Rt("ts_dom_selection_empty", &[At(0)]);
+
+        fn selectionCollapse(JsValue, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_selection_collapse", &[At(0), At(1)]);
+
+        fn selectionCollapseOffset(JsValue, (Null<JsValue>), Num) -> Void =
+            Lower::Rt("ts_dom_selection_collapse_offset", &[At(0), At(1), At(2)]);
+
+        fn selectionSetPosition(JsValue, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_selection_set_position", &[At(0), At(1)]);
+
+        fn selectionSetPositionOffset(JsValue, (Null<JsValue>), Num) -> Void =
+            Lower::Rt("ts_dom_selection_set_position_offset", &[At(0), At(1), At(2)]);
+
+        fn selectionCollapseToStart(JsValue) -> Void =
+            Lower::Rt("ts_dom_selection_collapse_to_start", &[At(0)]);
+
+        fn selectionCollapseToEnd(JsValue) -> Void =
+            Lower::Rt("ts_dom_selection_collapse_to_end", &[At(0)]);
+
+        fn selectionExtend(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_selection_extend", &[At(0), At(1)]);
+
+        fn selectionExtendOffset(JsValue, JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_selection_extend_offset", &[At(0), At(1), At(2)]);
+
+        fn selectionSetBaseAndExtent(JsValue, JsValue, Num, JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_selection_set_base_and_extent", &[At(0), At(1), At(2), At(3), At(4)]);
+
+        fn selectionSelectAllChildren(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_selection_select_all_children", &[At(0), At(1)]);
+
+        fn selectionDeleteFromDocument(JsValue) -> Void =
+            Lower::Rt("ts_dom_selection_delete_from_document", &[At(0)]);
+
+        fn selectionContainsNode(JsValue, JsValue) -> Bool =
+            Lower::Rt("ts_dom_selection_contains_node", &[At(0), At(1)]);
+
+        fn selectionContainsNodeAllowPartialContainment(JsValue, JsValue, Bool) -> Bool =
+            Lower::Rt("ts_dom_selection_contains_node_allow_partial_containment", &[At(0), At(1), At(2)]);
+
+        fn selectionToString(JsValue) -> Str =
+            Lower::Rt("ts_dom_selection_to_string", &[At(0)]);
+
+        fn selectionModify(JsValue, Str, Str, Str) -> Void =
+            Lower::Rt("ts_dom_selection_modify", &[At(0), At(1), At(2), At(3)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn selectionInterlinePositionGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn selectionInterlinePositionSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn selectionCaretBidiLevelGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_selection_caret_bidi_level_get", &[At(0)]);
+
+        fn selectionCaretBidiLevelSet(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_selection_caret_bidi_level_set", &[At(0), At(1)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn selectionToStringWithFormat(JsValue, _, _, _) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn selectionAddSelectionListener(JsValue, _) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn selectionRemoveSelectionListener(JsValue, _) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn selectionSelectionTypeGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn selectionGetRangesForInterval(JsValue, _, _, _, _, _) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn selectionScrollIntoView(JsValue, _, _, _, _) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn selectionSetColors(JsValue, _, _, _, _) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn selectionResetColors(JsValue) -> _ = Lower::Todo;
     }
 }

@@ -222,11 +222,12 @@ static void web_aborted(void *ctx) {
 TS_WEB_EXPORT("tsllvm_fetch_room") char *tsi_web_fetch_room(int32_t id, int32_t len) {
   WebFetch *r = web_of(id);
   if (!r || len < 0) return NULL;
-  if ((int64_t)len > r->room_cap) {
-    char *grown = realloc(r->room, (size_t)len);
+  if ((int64_t)len > r->room_cap || !r->room) {
+    int64_t want = len > 0 ? len : 1;
+    char *grown = realloc(r->room, (size_t)want);
     if (!grown) return NULL;
     r->room = grown;
-    r->room_cap = len;
+    r->room_cap = want;
   }
   return r->room;
 }

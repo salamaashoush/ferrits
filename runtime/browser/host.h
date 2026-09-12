@@ -67,3 +67,14 @@ TS_WEB_IMPORT("fetch_send") void tsi_web_fetch_send(int32_t id);
 TS_WEB_IMPORT("fetch_pull") void tsi_web_fetch_pull(int32_t id, int32_t on);
 TS_WEB_IMPORT("fetch_abort") void tsi_web_fetch_abort(int32_t id);
 TS_WEB_IMPORT("fetch_close") void tsi_web_fetch_close(int32_t id);
+
+// `WebSocket`, which is the page's own: `runtime/ws_web.c` is the two ends,
+// and the messages come back through the exports there. `open` answers 0,
+// or 1 where the page's constructor refused the URL; `close` answers 0, or
+// 1 where the page refused the code.
+TS_WEB_IMPORT("ws_open") int32_t tsi_web_ws_open(int32_t id, const char *url, int32_t url_len,
+                                                 const char *protocols, int32_t protocols_len);
+TS_WEB_IMPORT("ws_send") void tsi_web_ws_send(int32_t id, const char *bytes, int32_t len, int32_t binary);
+TS_WEB_IMPORT("ws_close") int32_t tsi_web_ws_close(int32_t id, int32_t code, const char *reason,
+                                                   int32_t reason_len);
+TS_WEB_IMPORT("ws_buffered") double tsi_web_ws_buffered(int32_t id);

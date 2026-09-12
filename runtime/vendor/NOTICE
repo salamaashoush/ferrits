@@ -306,7 +306,7 @@ licensed; the text is beside the source. One header, and `raygui.c` beside
 it is the unit that asks for the implementation. It is the same snapshot
 date as raylib's, since raygui compiles against the raylib beside it.
 
-../browser/webidl/ is 27 WebIDL files copied verbatim from wasm-bindgen's
+../browser/webidl/ is 111 WebIDL files copied verbatim from wasm-bindgen's
 `crates/web-sys/webidls/enabled/` at 95dc9d63b0c4e5da5b5649ee9a1e3dd5dccbdb2e
 (9 September 2026), which are Mozilla's, under the Mozilla Public License
 2.0; the notice is at the top of each. They are the input to

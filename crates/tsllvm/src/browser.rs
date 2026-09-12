@@ -14,6 +14,10 @@
 //! Chrome is the browser, headless where there is no display or where
 //! `TSLLVM_HEADLESS` says so, and with ANGLE over SwiftShader so that a
 //! program drawing through WebGL draws the same pixels without a GPU.
+//! `TSLLVM_BROWSER=firefox` runs the page in Firefox instead, headless the
+//! same way with WebRender's software path. Safari has no headless mode
+//! and no build for this machine, so it is a browser a person opens the
+//! page in rather than one this runs.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -31,6 +35,89 @@ static POSTS: AtomicUsize = AtomicUsize::new(0);
 static SERVED: AtomicUsize = AtomicUsize::new(0);
 
 use crate::fail;
+
+/// Which browser runs the page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Chrome,
+    Firefox,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Chrome => "Chrome",
+            Kind::Firefox => "Firefox",
+        }
+    }
+}
+
+/// The browser asked for: Chrome unless `TSLLVM_BROWSER` says `firefox`.
+pub fn kind() -> Kind {
+    match std::env::var("TSLLVM_BROWSER").ok().as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("firefox") => Kind::Firefox,
+        _ => Kind::Chrome,
+    }
+}
+
+/// The browser asked for and where it is, or `None` where it is not
+/// installed anywhere this looks.
+pub fn browser() -> Option<(Kind, PathBuf)> {
+    match kind() {
+        Kind::Chrome => chrome().map(|p| (Kind::Chrome, p)),
+        Kind::Firefox => firefox().map(|p| (Kind::Firefox, p)),
+    }
+}
+
+/// Where Firefox is, if it is anywhere this looks: `TSLLVM_FIREFOX`, then
+/// the names the distributions and Mozilla use, then a release unpacked
+/// under `~/.local/share`, then the macOS bundle.
+pub fn firefox() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TSLLVM_FIREFOX") {
+        let p = PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    for name in ["firefox", "firefox-developer-edition", "firefox-nightly", "firefox-esr"] {
+        if let Some(p) = crate::toolchain::which(Path::new(name)) {
+            return Some(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && let Ok(entries) = std::fs::read_dir(Path::new(&home).join(".local/share"))
+    {
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("firefox")))
+            .map(|p| p.join("firefox"))
+            .filter(|p| p.is_file())
+            .collect();
+        found.sort();
+        if let Some(p) = found.pop() {
+            return Some(p);
+        }
+    }
+    let mac = Path::new("/Applications/Firefox.app/Contents/MacOS/firefox");
+    mac.is_file().then(|| mac.to_path_buf())
+}
+
+/// The profile a headless Firefox runs the page under. Autoplay on, since
+/// a run from a terminal gives the page no click; WebGL forced on and
+/// WebRender's software path, which is what a machine with no GPU has and
+/// what makes the pixels the same on every machine; and the first-run
+/// pages off, since nobody is there to close them.
+const FIREFOX_PREFS: &str = r#"user_pref("media.autoplay.default", 0);
+user_pref("media.autoplay.blocking_policy", 0);
+user_pref("webgl.force-enabled", true);
+user_pref("gfx.webrender.software", true);
+user_pref("javascript.options.wasm_js_promise_integration", true);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+user_pref("app.update.enabled", false);
+"#;
 
 /// Where Chrome is, if it is anywhere this looks: `TSLLVM_CHROME`, then
 /// the names the distributions and Google use, then the macOS bundle.
@@ -64,11 +151,19 @@ fn headed(module: &Path) -> bool {
 }
 
 pub fn run(module: &Path, args: &[String]) -> ! {
-    let Some(chrome) = chrome() else {
-        fail(
-            "running a browser build needs Chrome or Chromium, on the path or named by `TSLLVM_CHROME`; \
+    let Some((kind, exe)) = browser() else {
+        fail(&format!(
+            "running a browser build needs {}, on the path or named by `{}`; \
              the page and the module are written beside each other and any browser can open them from a server",
-        );
+            match kind() {
+                Kind::Chrome => "Chrome or Chromium",
+                Kind::Firefox => "Firefox",
+            },
+            match kind() {
+                Kind::Chrome => "TSLLVM_CHROME",
+                Kind::Firefox => "TSLLVM_FIREFOX",
+            },
+        ));
     };
     let dir = module.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     let stem = module.file_stem().and_then(|s| s.to_str()).unwrap_or("app").to_string();
@@ -84,28 +179,42 @@ pub fn run(module: &Path, args: &[String]) -> ! {
         .join("&");
     let trace = std::env::var("TSLLVM_TRACE").map(|t| format!("&trace={t}")).unwrap_or_default();
     let url = format!("http://127.0.0.1:{port}/{stem}.html?{query}{trace}");
-    let profile = std::env::temp_dir().join(format!("tsllvm-chrome-{}", std::process::id()));
-    let mut cmd = Command::new(&chrome);
-    cmd.arg(format!("--user-data-dir={}", profile.display()))
-        .args(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync"])
-        .arg("--disable-dev-shm-usage")
-        // A page's audio waits for a click or a key otherwise, which a run
-        // from a terminal is not going to give it before the program ends.
-        .arg("--autoplay-policy=no-user-gesture-required")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // A window gets the machine's GPU, which is what a person's browser
-    // would give the page; headless gets ANGLE over SwiftShader, the same
-    // pixels on every machine and ten frames a second where the GPU gives
-    // sixty, which is why the pacing check is held at thirty.
-    if headed(module) {
-        cmd.arg(format!("--app={url}"));
-    } else {
-        cmd.args(["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
-            .args(["--headless=new", "--hide-scrollbars", "--mute-audio"])
-            .arg(&url);
+    let profile = std::env::temp_dir().join(format!("tsllvm-{}-{}", kind.name().to_ascii_lowercase(), std::process::id()));
+    let mut cmd = Command::new(&exe);
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    match kind {
+        Kind::Chrome => {
+            cmd.arg(format!("--user-data-dir={}", profile.display()))
+                .args(["--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync"])
+                .arg("--disable-dev-shm-usage")
+                // A page's audio waits for a click or a key otherwise, which a run
+                // from a terminal is not going to give it before the program ends.
+                .arg("--autoplay-policy=no-user-gesture-required");
+            // A window gets the machine's GPU, which is what a person's browser
+            // would give the page; headless gets ANGLE over SwiftShader, the same
+            // pixels on every machine and ten frames a second where the GPU gives
+            // sixty, which is why the pacing check is held at thirty.
+            if headed(module) {
+                cmd.arg(format!("--app={url}"));
+            } else {
+                cmd.args(["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
+                    .args(["--headless=new", "--hide-scrollbars", "--mute-audio"])
+                    .arg(&url);
+            }
+        }
+        Kind::Firefox => {
+            if let Err(e) = std::fs::create_dir_all(&profile).and_then(|()| std::fs::write(profile.join("user.js"), FIREFOX_PREFS)) {
+                fail(&format!("writing a Firefox profile at {}: {e}", profile.display()));
+            }
+            cmd.args(["--no-remote", "--new-instance", "--profile"]).arg(&profile);
+            if headed(module) {
+                cmd.arg("--new-window").arg(&url);
+            } else {
+                cmd.args(["--headless", "--window-size=1280,900"]).arg(&url);
+            }
+        }
     }
-    let mut child: Child = cmd.spawn().unwrap_or_else(|e| fail(&format!("could not run {}: {e}", chrome.display())));
+    let mut child: Child = cmd.spawn().unwrap_or_else(|e| fail(&format!("could not run {}: {e}", exe.display())));
     let started = std::time::Instant::now();
     let mut said = false;
     let code = loop {

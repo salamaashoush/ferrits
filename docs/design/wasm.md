@@ -1125,33 +1125,96 @@ depth in the module and schedules a turn after a listener only at depth
 zero, which is a click from a person.
 
 The generator reads the vendored files under `runtime/browser/webidl/`
-and writes five halves from one parse: the imports (`browser/dom.h`), the
+and writes six halves from one parse: the imports (`browser/dom.h`), the
 wrappers (`dom_api.c`), the runtime table, the member table under
 `tsllvm:dom/raw`, the page's side (`browser/dom.js`, loaded only where the
-module imports it) and the classes. 23 interfaces, 467 members built and
-745 declared and refused by name, each with its reason: 600 of those are
-the `on*` event-handler attributes, which `addEventListener` is the
-spelling of, and the rest are types the table cannot spell yet, `any`,
-sequences, dictionaries and promises. A member the parser cannot read
-stops the generator rather than going missing, and an `includes` naming a
-mixin not vendored does the same unless the mixin is named absent with a
-reason. Two things the model does not do: preserve identity, since the same
-node handed over twice is two handles (`isSameNode` is the DOM's own
-answer), and hold a program's exception thrown inside a listener the
-program dispatched synchronously, which the browser's `dispatchEvent`
-swallows as it does for any listener. `innerHTML` and its two siblings are
-refused on purpose: a string the page parses as markup is how a page is
-broken into. `tests/browser/dom.ts` mutates the document and reads it back,
-and every other target refuses the module by name before anything links.
+module imports it) and the classes. It reads statements rather than lines,
+so a member written over two lines, one typed `sequence<T>` or one behind
+a `[ChromeOnly]` on the line above is seen and named rather than dropped,
+which the first version did to a hundred of them without a word. 106
+interfaces, 1,480 members built and 870 declared and refused by name, each
+with its reason: the `on*` event-handler attributes, which
+`addEventListener` is the spelling of; the members Gecko's files gate
+behind `[ChromeOnly]`, a preference or a function, which no other browser
+has by that name (the handful every browser has since shipped, Shadow DOM
+and unprefixed fullscreen among them, are named ungated in the generator);
+`any`, callbacks, and the interfaces not vendored; and the one constructor
+declared, since a class here is made over a handle the page answered.
+Forty-eight constants are `static readonly` on their classes, and the seven
+indexers and iterables have no spelling, `item(i)` being the member.
+
+Four more things cross now, each with one rule. An optional argument is
+one arity each, `nodeCloneNode` and `nodeCloneNodeDeep`, and leaving it out
+is WebIDL's own absence rather than a default this side made up:
+`toggle(token, false)` removes where `toggle(token)` flips. A dictionary
+crosses as one argument per member with an absence value per kind, NaN, -1,
+a null string, a null handle, and the page rebuilds the object; the
+standard's overloads beside it, `scrollTo(options)` and `scrollTo(x, y)`,
+are declared one each on the class and told apart by count and `typeof`.
+A variadic of nodes and strings, `append(a, "b", c)`, is staged item by
+item into a list the page keeps and taken whole by the call, so the page's
+own method sees one call with every argument and `after` keeps its order;
+nothing runs between the stage and the call, the module being one thread.
+A sequence answered comes back through the room as a count and then each
+item, and a `Promise` answered is held by number until the page's own
+settles, which is a task of the page's and so a turn of the program's
+after it: a rejection crosses as the error's name and message, so `catch`
+reads the browser's own `EncodingError`. `requestAnimationFrame` is written
+by hand beside `addEventListener`, a listener fired once with the page's
+time.
+
+`createElement("button")` is an `HTMLButtonElement` by TypeScript's own
+`lib.dom` overloads, which the class declares one per tag and answers by
+constructing the class the tag names, so the object is the element's own
+and not a view over it; the checker answers a class method's matched
+overload as it already did a function's, which
+`tests/types/method_overload_literal.ts` pins against `tsc`. A handle held
+as an `Element` becomes the interface a program knows it to be through
+`HTMLInputElement.from(el)`, which is what `as HTMLInputElement` says in
+`lib.dom` and what this checker's `as` does not do between classes. Two
+things the model does not do: preserve identity, since the same node
+handed over twice is two handles (`isSameNode` is the DOM's own answer),
+and hold a program's exception thrown inside a listener the program
+dispatched synchronously, which the browser's `dispatchEvent` swallows as
+it does for any listener. `innerHTML` and its siblings are refused on
+purpose: a string the page parses as markup is how a page is broken into.
+`tests/browser/dom.ts` mutates the document and reads it back through
+every one of these, and every other target refuses the module by name
+before anything links.
+
+**`WebSocket` is the page's socket under the runtime's object, and
+`EventSource` is the runtime's own over the page's `fetch`.** Every other
+target speaks RFC 6455 itself in `ws.c`, over a socket of its own. A page
+has no socket and has the whole of that in its `WebSocket`, so
+`runtime/ws_web.c` is the two ends: the same `TsWs` surface the table
+names, held by number on the page, a message out through an import with
+its bytes and a message in through an export with its bytes in a room, the
+event built inside the listener walk only where something wants one, as
+the native unit builds it from a frame. The page's own socket is kept at
+`arraybuffer` whatever the program said, so the bytes cross once and this
+side makes the `Blob` or the buffer `binaryType` asks for. An open socket
+keeps the page from deciding the program is over, as a watched descriptor
+does natively. What a page's socket cannot do is an error naming it rather
+than a frame not sent, and [contract.md](contract.md) lists the four.
+`eventsource.c` needed nothing: it is `fetch` with an `Accept`, the
+event-stream parser over the body as it arrives and a reconnect, and
+reaches no socket, so it links as it stands over `fetch_web.c` and a source
+in a page behaves as it does natively, the stream being cross-origin and
+the browser's rule. `tests/browser/ws.ts` and `events.ts` connect to
+`net_server.ts`, this project's own `WebSocketServer` and
+`ServerSentEvents` built natively by the gate and started before the page,
+which prints the two ports it took.
 
 **What the target refuses by name** is what a page has not got: the socket
 units and everything over them, which is `node:net`, `node:http`,
-`node:http2`, `node:dgram`, `node:dns`, `node:tls`, `WebSocket`,
-`EventSource` and `tsllvm:sql`; `node:child_process`, the terminal surfaces,
-`node:ffi`, an addon, and a nested `.wasm`. Each carries a page's own reason
-rather than WASI's, since a page has no socket at all where preview 1 merely
-has no `connect`. `node:fs` is not refused: the file calls go to a volume in
-memory rooted at `/` with `/tmp` in it, which lives as long as the page.
+`node:http2`, `node:dgram`, `node:dns`, `node:tls`, `WebSocketServer` and
+`tsllvm:sql`; `node:child_process`, the terminal surfaces, `node:ffi`, an
+addon, and a nested `.wasm`. Each carries a page's own reason rather than
+WASI's, since a page has no socket at all where preview 1 merely has no
+`connect`. `fetch`, `WebSocket` and `EventSource` are not refused, being
+the page's own or over it, and `node:fs` is not: the file calls go to a
+volume in memory rooted at `/` with `/tmp` in it, which lives as long as
+the page.
 
 Three things the page found, none of them in the JavaScript. wasi-sdk 34's
 backend turns a C call in tail position into `return_call`. For a struct
@@ -1190,7 +1253,10 @@ whose last check is the worklet having taken samples from the page; and
 `interact.ts` and the frame benchmark to their own verdicts. `tests/browser/`
 is what only a page can run, held the same way: `fetch.ts` fetches the page
 it is running in, which is a relative URL and therefore a claim node cannot
-be asked to check. The group skips by name without wasi-sdk
+be asked to check; `dom.ts` mutates the document; `ws.ts` and `events.ts`
+run against `net_server.ts`, which the gate builds natively and starts
+first, reading the ports off its first line and ending it after. The group
+skips by name without wasi-sdk
 or without a Chrome on the path or in `TSLLVM_CHROME`. `pace.ts` is a
 rate, which eight SwiftShader pages beside a parallel gate cannot hold,
 so `just gfx` runs it in a page on a quiet machine, as it runs
@@ -1206,18 +1272,19 @@ when the engines that run wasi-threads are gone. A `.wasm` inside a
 `.wasm` build is refused, the reader's IR being the native personality's
 shape.
 
-Under the browser. `WebSocket` and `EventSource` over the page's own, which
-is the same shape `fetch` took and the same two ends: `ws.c` and
-`eventsource.c` are socket units and a page has neither the socket nor the
-need. The rest of the DOM: the 745 members refused by name, of which the
-types worth spelling first are `sequence`, the dictionaries an init takes
-and a `Promise` answered by the page, then the interfaces past the 23
-vendored, `HTMLButtonElement` and its siblings above all, since a program
-reaches them through `new` over a handle today. JSPI for the three nested pumps.
-High-DPI canvases, gamepads and dropped files, which the platform answers
-with nothing yet. And a run in Firefox and Safari, which nothing here has
-tried: the page uses no API either lacks, and that is a claim rather than
-a measurement.
+Under the browser. The rest of the DOM: the 870 members refused by name,
+of which the ones worth building first are the constructors, `new
+CustomEvent(type, init)` above all, since a class here is made over a
+handle and a program that wants an event of its own has `createEvent` and
+nothing else; then the observers, `ResizeObserver` and `MutationObserver`,
+whose constructors take a callback, which is the listener mechanism under
+another name; then the interfaces not vendored yet, `CSSStyleSheet`,
+`FileList` and `Animation` among them; the indexers, `list[i]` and `for
+(const n of list)`, which want an indexer and an iterator on the class.
+JSPI for the three nested pumps. High-DPI canvases, gamepads and dropped
+files, which the platform answers with nothing yet. And a run in Firefox
+and Safari, which nothing here has tried: the page uses no API either
+lacks, and that is a claim rather than a measurement.
 
 Under the reader, in the order a program meets them. A `v128` or a
 reference crossing the boundary. An imported table or global once

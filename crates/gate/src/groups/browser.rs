@@ -14,7 +14,8 @@
 //! answering the same pixels in a browser that it answers natively, and
 //! `golden audio: ok`, whose device there is a worklet pulling from the page.
 
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -77,6 +78,14 @@ const GFX: &[(&str, &str)] = &[
 /// has no page to resolve one against, nor a document to mutate.
 const PAGE: &[(&str, &str)] = &[("tests/browser/fetch.ts", "fetch: ok"), ("tests/browser/dom.ts", "dom: ok")];
 
+/// The programs only a page can run against a server, which is this
+/// project's own: `net_server.ts` is built natively and started first, and
+/// prints the two ports it took, the event stream's and then the echo
+/// socket's. Each program is handed the one it connects to.
+const SERVER: &str = "tests/browser/net_server.ts";
+const SERVED: &[(&str, &str, usize)] =
+    &[("tests/browser/events.ts", "events: ok", 0), ("tests/browser/ws.ts", "ws: ok", 1)];
+
 pub fn checks(ctx: &Ctx) -> Vec<Check> {
     let mut out = Vec::new();
     for p in programs(ctx) {
@@ -93,15 +102,56 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
         let name = format!("{} in a page", p.name);
         out.push(Check::new(GROUP, name, move |ctx| on_its_own(ctx, &p, verdict)));
     }
+    for (path, verdict, which) in SERVED {
+        let p = Program::load(&ctx.root, &ctx.root.join(path));
+        let name = format!("{} in a page, against the native server", p.name);
+        out.push(Check::new(GROUP, name, move |ctx| against_server(ctx, &p, verdict, *which)));
+    }
     out
+}
+
+/// The native server started, the program run in a page with the port it
+/// needs, and the server ended. The server's first line is its ports, and a
+/// server that exits or says anything else fails the check rather than
+/// hanging it.
+fn against_server(ctx: &Ctx, p: &Program, verdict: &str, which: usize) -> Outcome {
+    if let Err(o) = tools(ctx) {
+        return o;
+    }
+    let server = Program::load(&ctx.root, &ctx.root.join(SERVER));
+    let art = match crate::build::build(ctx, &server, &[]) {
+        Ok(a) => a,
+        Err(e) => return Outcome::Fail(format!("building the server: {}", crate::build::head(&e, 3))),
+    };
+    let mut cmd = Command::new(&art.exe);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Outcome::Fail(format!("starting the server: {e}")),
+    };
+    let mut line = String::new();
+    if let Some(out) = child.stdout.take() {
+        let _ = BufReader::new(out).read_line(&mut line);
+    }
+    let ports: Vec<&str> = line.trim().strip_prefix("ports ").map(|s| s.split(' ').collect()).unwrap_or_default();
+    let outcome = match ports.get(which) {
+        Some(port) => on_its_own_with(ctx, p, verdict, &[(*port).to_string()]),
+        None => Outcome::Fail(format!("the server said `{}` rather than its ports", line.trim())),
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    outcome
 }
 
 fn tools(ctx: &Ctx) -> Result<(), Outcome> {
     if ctx.wasi_sdk.is_none() {
         return Err(Outcome::Skip("no wasi-sdk: set WASI_SDK_PATH or unpack one under ~/.local/share".into()));
     }
-    if tsllvm::browser::chrome().is_none() {
-        return Err(Outcome::Skip("no Chrome or Chromium on the path, and TSLLVM_CHROME names none".into()));
+    if tsllvm::browser::browser().is_none() {
+        return Err(Outcome::Skip(match tsllvm::browser::kind() {
+            tsllvm::browser::Kind::Chrome => "no Chrome or Chromium on the path, and TSLLVM_CHROME names none".into(),
+            tsllvm::browser::Kind::Firefox => "TSLLVM_BROWSER asks for Firefox, and none is on the path or named by TSLLVM_FIREFOX".into(),
+        }));
     }
     Ok(())
 }
@@ -221,7 +271,11 @@ fn on_its_own(ctx: &Ctx, p: &Program, verdict: &str) -> Outcome {
     // seconds alone and past the timeout beside seven other pages.
     let args: Vec<String> =
         if p.name.ends_with("overhead_shaped.ts") { vec!["empty".into(), "200".into()] } else { Vec::new() };
-    let out = match run_in_page(ctx, p, &args) {
+    on_its_own_with(ctx, p, verdict, &args)
+}
+
+fn on_its_own_with(ctx: &Ctx, p: &Program, verdict: &str, args: &[String]) -> Outcome {
+    let out = match run_in_page(ctx, p, args) {
         Ok(o) => o,
         Err(o) => return o,
     };

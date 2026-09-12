@@ -5,7 +5,7 @@
 writes every half, so a member, the helper behind it and the page's side of it
 cannot disagree about arity. What this one parses is the WebIDL under
 `runtime/browser/webidl/`, which is the Web platform's own interface
-definitions, and what it writes is five halves:
+definitions, and what it writes is six halves:
 
     runtime/browser/dom.h            the imports, one per member
     runtime/dom_api.c                the C wrappers the table names
@@ -16,7 +16,10 @@ definitions, and what it writes is five halves:
 
 A member whose types this cannot spell is declared and refused by name rather
 than left out, which is the project's rule and what makes the gap countable:
-`Lower::Todo` in the table, and the reason in a comment above it.
+`Lower::Todo` in the table, and the reason in a comment above it. The parse
+therefore reads whole statements rather than lines, so a member written over
+two lines, one typed `sequence<T>` or one behind a `[ChromeOnly]` on the line
+above is seen and named rather than dropped.
 
     python3 runtime/browser/genidl.py
 """
@@ -39,45 +42,173 @@ INTERFACES = [
     "MouseEvent",
     "KeyboardEvent",
     "InputEvent",
+    "FocusEvent",
+    "WheelEvent",
+    "PointerEvent",
+    "DragEvent",
+    "TouchEvent",
+    "Touch",
+    "TouchList",
+    "CustomEvent",
+    "ClipboardEvent",
+    "DataTransfer",
     "Node",
     "Document",
+    "DocumentFragment",
+    "ShadowRoot",
+    "DocumentType",
+    "CharacterData",
+    "Text",
+    "Comment",
+    "Attr",
+    "NamedNodeMap",
     "Element",
     "HTMLElement",
-    "HTMLInputElement",
+    "HTMLAnchorElement",
+    "HTMLAreaElement",
+    "HTMLBRElement",
+    "HTMLBodyElement",
+    "HTMLButtonElement",
     "HTMLCanvasElement",
+    "HTMLDListElement",
+    "HTMLDataElement",
+    "HTMLDataListElement",
+    "HTMLDetailsElement",
+    "HTMLDialogElement",
+    "HTMLDivElement",
+    "HTMLFieldSetElement",
+    "HTMLFormElement",
+    "HTMLHRElement",
+    "HTMLHeadElement",
+    "HTMLHeadingElement",
+    "HTMLHtmlElement",
+    "HTMLIFrameElement",
+    "HTMLImageElement",
+    "HTMLInputElement",
+    "HTMLLIElement",
+    "HTMLLabelElement",
+    "HTMLLegendElement",
+    "HTMLLinkElement",
+    "HTMLMapElement",
+    "HTMLMediaElement",
+    "HTMLAudioElement",
+    "HTMLVideoElement",
+    "HTMLMenuElement",
+    "HTMLMetaElement",
+    "HTMLMeterElement",
+    "HTMLModElement",
+    "HTMLOListElement",
+    "HTMLOptGroupElement",
+    "HTMLOptionElement",
+    "HTMLOutputElement",
+    "HTMLParagraphElement",
+    "HTMLPictureElement",
+    "HTMLPreElement",
+    "HTMLProgressElement",
+    "HTMLQuoteElement",
+    "HTMLSelectElement",
+    "HTMLSlotElement",
+    "HTMLSourceElement",
+    "HTMLSpanElement",
+    "HTMLStyleElement",
+    "HTMLTableCaptionElement",
+    "HTMLTableCellElement",
+    "HTMLTableColElement",
+    "HTMLTableElement",
+    "HTMLTableRowElement",
+    "HTMLTableSectionElement",
+    "HTMLTemplateElement",
+    "HTMLTextAreaElement",
+    "HTMLTimeElement",
+    "HTMLTitleElement",
+    "HTMLTrackElement",
+    "HTMLUListElement",
     "Window",
     "Location",
     "History",
+    "Navigator",
+    "Clipboard",
+    "Screen",
+    "MediaQueryList",
     "NodeList",
     "HTMLCollection",
+    "HTMLOptionsCollection",
     "DOMTokenList",
     "DOMRect",
     "DOMRectReadOnly",
     "CSSStyleDeclaration",
     "Storage",
     "Performance",
+    "AbstractRange",
+    "Range",
+    "Selection",
 ]
 
-# What a WebIDL type is here. A member whose type is not in this table is
-# refused by name with the type as its reason.
+# What `document.createElement(tag)` answers, by tag, which is TypeScript's
+# own `HTMLElementTagNameMap`. A tag not here is an `HTMLElement`, which is
+# what a page's document answers for every tag it has no interface for.
+TAGS = {
+    "a": "HTMLAnchorElement", "area": "HTMLAreaElement", "audio": "HTMLAudioElement",
+    "blockquote": "HTMLQuoteElement", "body": "HTMLBodyElement", "br": "HTMLBRElement",
+    "button": "HTMLButtonElement", "canvas": "HTMLCanvasElement", "caption": "HTMLTableCaptionElement",
+    "col": "HTMLTableColElement", "colgroup": "HTMLTableColElement", "data": "HTMLDataElement",
+    "datalist": "HTMLDataListElement", "del": "HTMLModElement", "details": "HTMLDetailsElement",
+    "dialog": "HTMLDialogElement", "div": "HTMLDivElement", "dl": "HTMLDListElement",
+    "fieldset": "HTMLFieldSetElement", "form": "HTMLFormElement", "h1": "HTMLHeadingElement",
+    "h2": "HTMLHeadingElement", "h3": "HTMLHeadingElement", "h4": "HTMLHeadingElement",
+    "h5": "HTMLHeadingElement", "h6": "HTMLHeadingElement", "head": "HTMLHeadElement",
+    "hr": "HTMLHRElement", "html": "HTMLHtmlElement", "iframe": "HTMLIFrameElement",
+    "img": "HTMLImageElement", "input": "HTMLInputElement", "ins": "HTMLModElement",
+    "label": "HTMLLabelElement", "legend": "HTMLLegendElement", "li": "HTMLLIElement",
+    "link": "HTMLLinkElement", "map": "HTMLMapElement", "menu": "HTMLMenuElement",
+    "meta": "HTMLMetaElement", "meter": "HTMLMeterElement", "ol": "HTMLOListElement",
+    "optgroup": "HTMLOptGroupElement", "option": "HTMLOptionElement", "output": "HTMLOutputElement",
+    "p": "HTMLParagraphElement", "picture": "HTMLPictureElement", "pre": "HTMLPreElement",
+    "progress": "HTMLProgressElement", "q": "HTMLQuoteElement", "select": "HTMLSelectElement",
+    "slot": "HTMLSlotElement", "source": "HTMLSourceElement", "span": "HTMLSpanElement",
+    "style": "HTMLStyleElement", "table": "HTMLTableElement", "tbody": "HTMLTableSectionElement",
+    "td": "HTMLTableCellElement", "template": "HTMLTemplateElement", "textarea": "HTMLTextAreaElement",
+    "tfoot": "HTMLTableSectionElement", "th": "HTMLTableCellElement", "thead": "HTMLTableSectionElement",
+    "time": "HTMLTimeElement", "title": "HTMLTitleElement", "tr": "HTMLTableRowElement",
+    "track": "HTMLTrackElement", "ul": "HTMLUListElement", "video": "HTMLVideoElement",
+}
+
+# Members written by hand in `runtime/dom.c` because what they take is a
+# function, which is not a value a page's table can hold: a listener and a
+# frame callback cross as a number this side keeps the closure under. The
+# generated line for each is left out, the hand-written one being the built
+# one.
+HAND = {
+    ("EventTarget", "addEventListener"),
+    ("EventTarget", "removeEventListener"),
+    ("Window", "requestAnimationFrame"),
+    ("Window", "cancelAnimationFrame"),
+}
+
+# What a WebIDL scalar is here: the table's type, the C type on the wire and
+# in the wrapper, and the TypeScript type.
 SCALARS = {
-    "boolean": ("Bool", "int32_t", "boolean", "number"),
-    "byte": ("Num", "int32_t", "number", "number"),
-    "octet": ("Num", "int32_t", "number", "number"),
-    "short": ("Num", "int32_t", "number", "number"),
-    "unsigned short": ("Num", "int32_t", "number", "number"),
-    "long": ("Num", "int32_t", "number", "number"),
-    "unsigned long": ("Num", "int32_t", "number", "number"),
-    "long long": ("Num", "double", "number", "number"),
-    "unsigned long long": ("Num", "double", "number", "number"),
-    "float": ("Num", "double", "number", "number"),
-    "unrestricted float": ("Num", "double", "number", "number"),
-    "double": ("Num", "double", "number", "number"),
-    "unrestricted double": ("Num", "double", "number", "number"),
-    "DOMHighResTimeStamp": ("Num", "double", "number", "number"),
+    "boolean": ("Bool", "int32_t", "boolean"),
+    "byte": ("Num", "int32_t", "number"),
+    "octet": ("Num", "int32_t", "number"),
+    "short": ("Num", "int32_t", "number"),
+    "unsigned short": ("Num", "int32_t", "number"),
+    "long": ("Num", "int32_t", "number"),
+    "unsigned long": ("Num", "int32_t", "number"),
+    "long long": ("Num", "double", "number"),
+    "unsigned long long": ("Num", "double", "number"),
+    "float": ("Num", "double", "number"),
+    "unrestricted float": ("Num", "double", "number"),
+    "double": ("Num", "double", "number"),
+    "unrestricted double": ("Num", "double", "number"),
+    "DOMHighResTimeStamp": ("Num", "double", "number"),
+    "EpochTimeStamp": ("Num", "double", "number"),
 }
 
 STRINGS = {"DOMString", "USVString", "ByteString", "CSSOMString"}
+
+# The last word of a multi-word scalar, which is not a member's name.
+TYPE_WORDS = {"long", "short", "double", "float", "octet", "byte", "boolean", "any", "object", "undefined"}
 
 # A mixin an interface includes whose file is not vendored, with why it is
 # not: an `includes` naming one not here and not in this list stops the
@@ -88,10 +219,9 @@ ABSENT_MIXINS = {
     "FontFaceSource": "the CSS Font Loading API",
     "GlobalCrypto": "`crypto` is this runtime's own, `runtime/crypto.c`",
     "GlobalU2F": "a Mozilla extension",
-    "OnErrorEventHandlerForNodes": "an `EventHandler`, which `addEventListener` is the spelling of",
-    "OnErrorEventHandlerForWindow": "an `EventHandler`, which `addEventListener` is the spelling of",
     "PopoverInvokerElement": "the popover API",
     "XPathEvaluator": "XPath",
+    "BrowserElement": "`<iframe mozbrowser>`, a Gecko extension",
 }
 
 # Members this generator will not write whatever their types say, each with
@@ -102,56 +232,47 @@ DENY = {
     ("Element", "innerHTML"): "a page parses this as markup, which is how one is broken into",
     ("Element", "outerHTML"): "a page parses this as markup, which is how one is broken into",
     ("Element", "insertAdjacentHTML"): "a page parses this as markup, which is how one is broken into",
+    ("Element", "setHTMLUnsafe"): "a page parses this as markup, which is how one is broken into",
+    ("ShadowRoot", "innerHTML"): "a page parses this as markup, which is how one is broken into",
+    ("ShadowRoot", "setHTMLUnsafe"): "a page parses this as markup, which is how one is broken into",
     ("Document", "write"): "a document written into after loading replaces itself",
     ("Document", "writeln"): "a document written into after loading replaces itself",
+    ("Document", "parseHTMLUnsafe"): "a page parses this as markup, which is how one is broken into",
     ("Window", "eval"): "a page evaluating source it was handed is how one is broken into",
+    ("HTMLIFrameElement", "srcdoc"): "a page parses this as markup, which is how one is broken into",
 }
 
+# The extended attributes that mean a member is not every page's: Gecko's own
+# UI, a preference, a function deciding exposure at run time, or an origin
+# trial. A member under one is refused by name rather than built against a
+# browser that has not got it.
+GATED = {
+    "ChromeOnly": "a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page",
+    "Pref": "a member behind a Gecko preference, which no other browser has by that name",
+    "Func": "a member whose exposure Gecko decides at run time",
+    "Trial": "a member in an origin trial",
+    "LegacyNoInterfaceObject": None,
+}
 
-class Member:
-    def __init__(self, iface, kind, name, ret, params, why=None):
-        self.iface = iface
-        self.kind = kind          # "attr", "attr-set" or "op"
-        self.name = name
-        self.ret = ret            # a Type or None
-        self.params = params      # [(name, Type)]
-        self.why = why            # refused, and the sentence saying so
-
-    @property
-    def key(self):
-        suffix = {"attr": "_get", "attr-set": "_set", "op": ""}[self.kind]
-        return f"{self.iface}_{self.name}{suffix}"
-
-    @property
-    def fn(self):
-        """The name in the table, which is the interface and the member in
-        one camel word: `documentGetElementById`, `elementClassNameGet`."""
-        head = self.iface[0].lower() + self.iface[1:]
-        tail = self.name[0].upper() + self.name[1:]
-        suffix = {"attr": "Get", "attr-set": "Set", "op": ""}[self.kind]
-        return head + tail + suffix
-
-    @property
-    def helper(self):
-        return "ts_dom_" + snake(self.key)
-
-
-class Type:
-    def __init__(self, idl, nullable):
-        self.idl = idl
-        self.nullable = nullable
-
-    def kind(self, enums, interfaces):
-        if self.idl in SCALARS:
-            return "scalar"
-        if self.idl in STRINGS or self.idl in enums:
-            return "string"
-        if self.idl in ("void", "undefined"):
-            return "void"
-        if self.idl in interfaces:
-            return "object"
-        return None
-
+# The gates in these files that every current browser has since passed: the
+# files are a snapshot, and Shadow DOM, unprefixed fullscreen, pointer events
+# and the rest of these shipped everywhere after it was taken. A gate named
+# here is read as no gate; one not named is a refusal by name.
+UNGATED = {
+    "nsDocument::IsShadowDOMEnabled",
+    "nsTextNode::IsShadowDOMEnabled",
+    "nsDocument::IsUnprefixedFullscreenEnabled",
+    "nsIDocument::IsUnprefixedFullscreenEnabled",
+    "nsDocument::IsWebAnimationsEnabled",
+    "nsGlobalWindowInner::IsWindowPrintEnabled",
+    "dom.w3c_pointer_events.enabled",
+    "dom.element.popover.enabled",
+    "dom.input_events.beforeinput.enabled",
+    "dom.dialog_element.enabled",
+    "dom.forms.inputmode",
+    "dom.forms.datetime",
+    "beacon.enabled",
+}
 
 # A WebIDL argument may be named what JavaScript reserves: `createEvent` takes
 # one called `interface`, which is a syntax error in a module. The name is the
@@ -163,11 +284,31 @@ RESERVED = {
     "for", "function", "if", "implements", "import", "in", "instanceof", "interface", "let",
     "new", "null", "package", "private", "protected", "public", "return", "static", "super",
     "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
+    "self", "raw",
 }
 
 
 def spell(name):
     return name + "_" if name in RESERVED else name
+
+
+def cap(name):
+    return name[0].upper() + name[1:]
+
+
+def lower_head(name):
+    """`HTMLElement` as `htmlElement` and `Element` as `element`: the leading
+    acronym is lowered whole, keeping the letter that starts the next word."""
+    i = 0
+    while i < len(name) and name[i].isupper():
+        i += 1
+    if i == 0:
+        return name
+    if i == len(name):
+        return name.lower()
+    if i == 1:
+        return name[0].lower() + name[1:]
+    return name[: i - 1].lower() + name[i - 1:]
 
 
 def snake(name):
@@ -184,80 +325,345 @@ def snake(name):
     return "".join(out).replace("__", "_")
 
 
-# ---------------------------------------------------------------- the parse
+# ---------------------------------------------------------------- the types
 
-ATTR = re.compile(r"^\s*(readonly\s+)?attribute\s+([A-Za-z0-9_ ]+?)(\?)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
-# The argument list is taken whole rather than to the first `)`, because a
-# union type is written in parentheses: `optional (ElementCreationOptions or
-# DOMString) options` is what `createElement`'s second argument is.
-OP = re.compile(r"^\s*([A-Za-z0-9_ ]+?)(\?)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*;")
-IFACE = re.compile(r"^\s*(?:partial\s+)?interface\s+(?:mixin\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([A-Za-z_][A-Za-z0-9_]*))?\s*\{?\s*$")
-INCLUDES = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s+includes\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
-ENUM = re.compile(r"^\s*enum\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
-EXTENDED = re.compile(r"^\s*\[[^\]]*\]\s*")
+
+class Type:
+    """A WebIDL type: a name, whether it may be null, and its arguments where
+    it is `sequence<T>`, `Promise<T>`, `FrozenArray<T>`, `record<K, V>` or
+    a union written `(A or B)`, which is the name `union`."""
+
+    def __init__(self, idl, nullable=False, args=None):
+        self.idl = idl
+        self.nullable = nullable
+        self.args = args or []
+
+    def __str__(self):
+        if self.idl == "union":
+            s = "(" + " or ".join(str(a) for a in self.args) + ")"
+        elif self.args:
+            s = f"{self.idl}<{', '.join(str(a) for a in self.args)}>"
+        else:
+            s = self.idl
+        return s + ("?" if self.nullable else "")
+
+    def kind(self, idl):
+        """What this is on the wire, or None for a type the table cannot
+        spell. `dict` and `staged` are for parameters and the sequences and
+        promises for results, and `spell_why` says which is which."""
+        if self.idl in SCALARS:
+            return "bool" if self.idl == "boolean" else "num"
+        if self.idl in STRINGS or self.idl in idl.enums:
+            return "str"
+        if self.idl in ("void", "undefined"):
+            return "void"
+        if self.idl in idl.wanted:
+            return "obj"
+        if self.idl in ("sequence", "FrozenArray") and len(self.args) == 1 and not self.nullable:
+            inner = self.args[0].kind(idl)
+            if inner == "str" and not self.args[0].nullable:
+                return "seq_str"
+            if inner == "obj" and not self.args[0].nullable:
+                return "seq_obj"
+            return None
+        if self.idl == "Promise" and len(self.args) == 1 and not self.nullable:
+            inner = self.args[0].kind(idl)
+            if inner in ("void", "str", "obj", "num") and not self.args[0].nullable:
+                return "promise_" + inner
+            return None
+        if self.idl in idl.dicts and not self.nullable:
+            return "dict" if idl.dict_fields(self.idl) is not None else None
+        return None
+
+    def why(self, idl, where):
+        """The sentence for a type the table cannot spell."""
+        shown = str(self)
+        if self.idl.endswith("EventHandler"):
+            return "an `EventHandler`, which `addEventListener` is the spelling of here"
+        if self.idl in idl.dicts and idl.dict_fields(self.idl) is None:
+            bad = idl.dict_bad_field(self.idl)
+            return f"a `{shown}` {where}, whose member `{bad[0]}` is a `{bad[1]}`"
+        if self.idl in idl.callbacks:
+            return f"a `{shown}` {where}, which is a callback: a function is not a value a page's table can hold"
+        article = "an" if shown[0].lower() in "aeiou" else "a"
+        return f"{article} `{shown}` {where}, which is not a type the table can spell"
+
+
+def split_top(text, sep):
+    """Split at `sep` outside parentheses, brackets and angle brackets."""
+    out = []
+    depth = 0
+    cur = []
+    for c in text:
+        if c in "(<[{":
+            depth += 1
+        elif c in ")>]}":
+            depth -= 1
+        if c == sep and depth == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+    out.append("".join(cur))
+    return [s.strip() for s in out if s.strip()]
+
+
+def parse_type(text):
+    text = text.strip()
+    text = re.sub(r"^\[[^\]]*\]\s*", "", text)
+    nullable = False
+    if text.endswith("?"):
+        nullable = True
+        text = text[:-1].strip()
+    if text.startswith("(") and text.endswith(")"):
+        parts = re.split(r"\s+or\s+", text[1:-1].strip())
+        # `or` inside a nested union or a generic is not this union's.
+        alts = []
+        depth = 0
+        cur = []
+        for tok in re.split(r"(\s+or\s+)", text[1:-1].strip()):
+            if tok.strip() == "or" and depth == 0:
+                alts.append("".join(cur))
+                cur = []
+                continue
+            depth += tok.count("(") + tok.count("<") - tok.count(")") - tok.count(">")
+            cur.append(tok)
+        alts.append("".join(cur))
+        del parts
+        return Type("union", nullable, [parse_type(a) for a in alts])
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*<(.*)>$", text)
+    if m:
+        return Type(m.group(1), nullable, [parse_type(a) for a in split_top(m.group(2), ",")])
+    return Type(text, nullable)
+
+
+# --------------------------------------------------------------- the members
+
+
+class Param:
+    def __init__(self, name, ty, optional=False, default=None, variadic=False):
+        self.name = spell(name)
+        self.idl_name = name
+        self.ty = ty
+        self.optional = optional
+        self.default = default
+        self.variadic = variadic
+
+
+class Member:
+    def __init__(self, iface, kind, name, ret, params, attrs, why=None):
+        self.iface = iface
+        self.kind = kind          # "attr", "attr-set", "op", "ctor" or "static"
+        self.name = name
+        self.ret = ret            # a Type or None
+        self.params = params      # [Param]
+        self.attrs = attrs        # the extended attributes, as written
+        self.why = why            # refused, and the sentence saying so
+
+    @property
+    def fn(self):
+        """The name in the table, which is the interface and the member in
+        one camel word: `documentGetElementById`, `elementClassNameGet`."""
+        if self.kind == "ctor":
+            return "new" + self.iface
+        suffix = {"attr": "Get", "attr-set": "Set", "op": "", "static": ""}[self.kind]
+        return lower_head(self.iface) + cap(self.name) + suffix
+
+
+class Variant:
+    """One arity of one member: the parameters a call passes, which is the
+    required ones and some prefix of the optional ones, or the required ones
+    and a variadic tail the program stages first."""
+
+    def __init__(self, member, params, suffix, staged=None, why=None):
+        self.member = member
+        self.params = params
+        self.suffix = suffix
+        self.staged = staged
+        self.why = why
+
+    @property
+    def fn(self):
+        m = self.member
+        if m.kind == "attr":
+            return m.fn
+        if m.kind == "attr-set":
+            return m.fn
+        return m.fn + self.suffix
+
+    @property
+    def key(self):
+        m = self.member
+        tail = {"attr": "_get", "attr-set": "_set", "op": "", "ctor": "_new", "static": "_static"}[m.kind]
+        return f"{m.iface}_{m.name}{self.suffix}{tail}"
+
+    @property
+    def helper(self):
+        return "ts_dom_" + snake(self.key)
+
+    @property
+    def has_self(self):
+        return self.member.kind not in ("ctor", "static")
+
+
+class Dictionary:
+    def __init__(self, name, base, fields):
+        self.name = name
+        self.base = base
+        self.fields = fields      # [(name, Type, required, default)]
+
+
+# ---------------------------------------------------------------- the parse
 
 
 def strip_comments(text):
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("//"))
+    out = []
+    for line in text.splitlines():
+        in_str = False
+        for i, c in enumerate(line):
+            if c == '"':
+                in_str = not in_str
+            elif c == "/" and not in_str and line[i:i + 2] == "//":
+                line = line[:i]
+                break
+        out.append(line)
+    return "\n".join(out)
+
+
+# A statement's extended attributes, which may be several `[...]` groups and
+# may sit on the line above the member they belong to.
+EXT = re.compile(r"^\s*\[([^\]]*)\]\s*")
+
+DECL = re.compile(
+    r"(?:\[[^\]]*\]\s*)*(partial\s+)?(callback\s+interface|interface|dictionary|enum|namespace)\s+"
+    r"(mixin\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([A-Za-z_][A-Za-z0-9_]*))?\s*\{"
+)
+INCLUDES = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s+includes\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
+CALLBACK = re.compile(r"^\s*callback\s+([A-Za-z_][A-Za-z0-9_]*)\s*=")
+TYPEDEF = re.compile(r"^\s*typedef\s+(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
 
 
 class Idl:
-    """Every interface, mixin and enum in the files handed over.
-
-    The parse is deliberately shallow: WebIDL has a grammar and this reads
-    the four shapes the Web platform's own files are written in, which is an
-    interface, a partial interface, a mixin and an `includes`. Anything it
-    does not recognise is a line it skips, and a member that goes missing is
-    one the table does not carry rather than one it gets wrong.
-    """
+    """Every interface, mixin, dictionary, enum and callback in the files
+    handed over. The parse is deliberately shallow: it reads the shapes the
+    Web platform's own files are written in and nothing more, and what it
+    does not recognise inside an interface is reported rather than skipped."""
 
     def __init__(self):
-        self.bodies = {}      # name -> [line]
-        self.bases = {}       # name -> base
-        self.includes = {}    # name -> [mixin]
-        self.enums = set()
+        self.bodies = {}      # interface or mixin -> [statement]
+        self.bases = {}
+        self.includes = {}
+        self.enums = {}       # name -> [value]
+        self.dicts = {}       # name -> Dictionary
+        self.callbacks = set()
+        self.typedefs = {}
+        self.wanted = set()
+        self._dict_fields = {}
+        self._dict_bad = {}
+        self.unread = []      # (interface, statement) this parse could not read
+        self.indexers = 0     # anonymous getters, setters, iterables
 
     def read(self, path):
         text = strip_comments(path.read_text())
-        lines = text.splitlines()
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-            m = ENUM.match(line)
-            if m:
-                self.enums.add(m.group(1))
+        pos = 0
+        while True:
+            m = DECL.search(text, pos)
+            if not m:
+                break
+            what, name, base = m.group(2), m.group(4), m.group(5)
+            depth = 1
+            i = m.end()
+            while i < len(text) and depth:
+                depth += text[i] == "{"
+                depth -= text[i] == "}"
                 i += 1
-                continue
-            m = INCLUDES.match(line)
-            if m:
-                self.includes.setdefault(m.group(1), []).append(m.group(2))
-                i += 1
-                continue
-            m = IFACE.match(line)
-            if m:
-                name, base = m.group(1), m.group(2)
+            body = text[m.end():i - 1]
+            head = text[pos:m.start()]
+            self.read_loose(head)
+            pos = i
+            if what == "enum":
+                self.enums[name] = re.findall(r'"([^"]*)"', body)
+            elif what == "dictionary":
+                fields = [self.dict_field(s) for s in split_top(body, ";")]
+                have = self.dicts.get(name)
+                if have:
+                    have.fields.extend(fields)
+                else:
+                    self.dicts[name] = Dictionary(name, base, fields)
+            elif what in ("interface", "callback interface"):
                 if base:
                     self.bases[name] = base
-                body = []
-                i += 1
-                # The brace is on the header's line or on the next one, and
-                # both spellings are in the platform's own files.
-                if "{" not in line:
-                    while i < len(lines) and "{" not in lines[i]:
-                        i += 1
-                    i += 1
-                depth = 1
-                while i < len(lines) and depth:
-                    depth += lines[i].count("{") - lines[i].count("}")
-                    if depth:
-                        body.append(lines[i])
-                    i += 1
-                self.bodies.setdefault(name, []).extend(body)
-                continue
-            i += 1
+                self.bodies.setdefault(name, []).extend(split_top(body, ";"))
+        self.read_loose(text[pos:])
 
-    def members(self, iface, interfaces):
+    def read_loose(self, text):
+        for stmt in split_top(text, ";"):
+            m = INCLUDES.match(stmt)
+            if m:
+                self.includes.setdefault(m.group(1), []).append(m.group(2))
+                continue
+            m = CALLBACK.match(stmt)
+            if m:
+                self.callbacks.add(m.group(1))
+                continue
+            m = TYPEDEF.match(stmt)
+            if m:
+                self.typedefs[m.group(2)] = m.group(1)
+
+    def dict_field(self, stmt):
+        stmt = stmt.strip()
+        attrs, stmt = take_ext(stmt)
+        required = stmt.startswith("required ")
+        if required:
+            stmt = stmt[len("required "):]
+        default = None
+        if "=" in stmt:
+            stmt, default = [s.strip() for s in stmt.split("=", 1)]
+        parts = stmt.rsplit(None, 1)
+        if len(parts) != 2:
+            sys.exit(f"a dictionary member this generator cannot read: `{stmt}`")
+        return (parts[1], parse_type(parts[0]), required, default)
+
+    def dict_chain(self, name):
+        out = []
+        seen = set()
+        while name and name not in seen:
+            seen.add(name)
+            d = self.dicts.get(name)
+            if not d:
+                return None
+            out.append(d)
+            name = d.base
+        return out
+
+    def dict_fields(self, name):
+        """The flattened members, base first, or None where one is a type a
+        flattened argument cannot carry."""
+        if name in self._dict_fields:
+            return self._dict_fields[name]
+        chain = self.dict_chain(name)
+        fields = []
+        bad = None
+        if chain is None:
+            bad = ("?", "dictionary this parse has not seen")
+        else:
+            for d in reversed(chain):
+                for fname, ty, required, default in d.fields:
+                    k = ty.kind(self)
+                    if k not in ("bool", "num", "str", "obj") or ty.nullable and k in ("bool", "num"):
+                        bad = bad or (fname, str(ty))
+                        continue
+                    fields.append((fname, ty, required, default))
+        self._dict_bad[name] = bad
+        self._dict_fields[name] = None if bad else fields
+        return self._dict_fields[name]
+
+    def dict_bad_field(self, name):
+        self.dict_fields(name)
+        return self._dict_bad[name]
+
+    def members(self, iface):
         """The members of one interface, its mixins included and its base's
         left to the class that extends it."""
         out = []
@@ -267,73 +673,392 @@ class Idl:
                 if name in ABSENT_MIXINS:
                     continue
                 sys.exit(f"{iface} includes {name}, which is not in the WebIDL under {IDL} and not named absent")
-            for line in self.bodies.get(name, []):
-                for m in self.member(iface, line, interfaces):
-                    if (m.kind, m.name) in seen:
+            for stmt in self.bodies.get(name, []):
+                for m in self.member(iface, stmt):
+                    # The same member declared in the interface and again in
+                    # a mixin or a partial is one member; a second with other
+                    # arguments is an overload and stays.
+                    sig = (m.kind, m.name, tuple((str(p.ty), p.optional, p.variadic) for p in m.params))
+                    if sig in seen:
                         continue
-                    seen.add((m.kind, m.name))
+                    seen.add(sig)
                     out.append(m)
         return out
 
-    def member(self, iface, line, interfaces):
-        # `[SameObject] readonly attribute HTMLCollection images;` is one
-        # line, and the attribute list in front says nothing this binding
-        # reads, so it comes off before the member is matched.
-        line = EXTENDED.sub("", line)
-        if "static " in line or "Constructor" in line or "iterable" in line or "stringifier" in line:
+    def member(self, iface, stmt):
+        attrs, body = take_ext(stmt)
+        body = body.strip()
+        if not body:
             return []
-        m = ATTR.match(line)
-        if m:
-            readonly, idl, nullable, name = m.group(1), m.group(2).strip(), m.group(3), m.group(4)
-            ty = Type(idl, bool(nullable))
-            why = self.refuse(iface, name, ty, [], interfaces)
-            out = [Member(iface, "attr", name, ty, [], why)]
-            if not readonly:
-                out.append(Member(iface, "attr-set", name, None, [("value", ty)], why))
-            return out
-        m = OP.match(line)
-        if m:
-            idl, nullable, name, args = m.group(1).strip(), m.group(2), m.group(3), m.group(4)
-            if idl in ("attribute", "readonly"):
+        gate = None
+        for a in attrs:
+            key, _, value = a.partition("=")
+            key = key.strip()
+            if key in GATED and GATED[key] and value.strip().strip('"') not in UNGATED:
+                gate = GATED[key]
+                break
+        words = body.split()
+        head = words[0].split("<")[0]
+        second = words[1].split("<")[0] if len(words) > 1 else ""
+        if head in ("iterable", "maplike", "setlike") or (
+            head in ("async", "readonly") and second in ("iterable", "maplike", "setlike")
+        ):
+            self.indexers += 1
+            return []
+        if words[0] == "const":
+            m = re.match(r"^const\s+(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", body, flags=re.S)
+            if not m:
+                self.unread.append((iface, stmt))
                 return []
-            ret = Type(idl, bool(nullable))
+            return [Member(iface, "const", m.group(2), parse_type(m.group(1)), [], attrs, m.group(3).strip())]
+        if words[0] in ("getter", "setter", "deleter", "legacycaller"):
+            rest = body[len(words[0]):].strip()
+            # A special operation with a name is an ordinary member as well;
+            # one without is the indexing a class here has no spelling for.
+            m = re.match(r"^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$", rest, flags=re.S)
+            if not m or m.group(2) in TYPE_WORDS:
+                self.indexers += 1
+                return []
+            body = rest
+        if body.startswith("stringifier"):
+            rest = body[len("stringifier"):].strip()
+            out = [Member(iface, "op", "toString", Type("DOMString"), [], attrs, gate)]
+            if rest.startswith("attribute") or rest.startswith("readonly"):
+                out.extend(self.member(iface, rest))
+            return out
+        if body.startswith("constructor"):
+            m = re.match(r"^constructor\s*\((.*)\)$", body, flags=re.S)
+            if not m:
+                self.unread.append((iface, stmt))
+                return []
+            params, bad = self.params(m.group(1))
+            why = gate or bad or "a constructor, which this binding does not build yet: a class here is made over a handle the page answered"
+            return [Member(iface, "ctor", "new", Type(iface), params, attrs, why)]
+        static = body.startswith("static ")
+        if static:
+            body = body[len("static "):].strip()
+        if body.startswith("inherit "):
+            body = body[len("inherit "):].strip()
+        m = re.match(r"^(readonly\s+)?attribute\s+(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)$", body, flags=re.S)
+        if m:
+            readonly, ty, name = m.group(1), parse_type(m.group(2)), m.group(3)
+            if static:
+                why = gate or "a static, which this binding does not build yet"
+                return [Member(iface, "static", name, ty, [], attrs, why)]
+            why = gate or self.refuse(iface, name, ty, [], "result")
+            out = [Member(iface, "attr", name, ty, [], attrs, why)]
+            if not readonly:
+                p = Param("value", ty)
+                why_set = gate or DENY.get((iface, name)) or self.refuse(iface, name, None, [p], "")
+                out.append(Member(iface, "attr-set", name, None, [p], attrs, why_set))
+            return out
+        m = re.match(r"^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$", body, flags=re.S)
+        if m:
+            ty, name, args = parse_type(m.group(1)), m.group(2), m.group(3)
             params, bad = self.params(args)
-            why = bad or self.refuse(iface, name, ret, params, interfaces)
-            return [Member(iface, "op", name, ret, params, why)]
+            if static:
+                why = gate or "a static, which this binding does not build yet"
+                return [Member(iface, "static", name, ty, params, attrs, why)]
+            why = gate or bad or self.refuse(iface, name, ty, params, "result")
+            return [Member(iface, "op", name, ty, params, attrs, why)]
+        self.unread.append((iface, stmt))
         return []
 
     def params(self, args):
         out = []
-        args = args.strip()
-        if not args:
+        if not args.strip():
             return out, None
-        for arg in args.split(","):
-            arg = EXTENDED.sub("", arg.strip())
-            # An optional argument is trailing in WebIDL, so what is left is
-            # the required prefix and the browser applies its own defaults:
-            # `createElement(name)` is the whole of what a program writes.
-            if arg.startswith("optional ") or arg.startswith("..."):
-                return out, None
-            m = re.match(r"^([A-Za-z0-9_ ]+?)(\?)?\s+([A-Za-z_][A-Za-z0-9_]*)$", arg)
+        for arg in split_top(args, ","):
+            _, arg = take_ext(arg)
+            arg = arg.strip()
+            optional = arg.startswith("optional ")
+            if optional:
+                arg = arg[len("optional "):].strip()
+            default = None
+            if "=" in arg:
+                arg, default = [s.strip() for s in arg.split("=", 1)]
+            m = re.match(r"^(.+?)(\.\.\.)?\s+([A-Za-z_][A-Za-z0-9_]*)$", arg, flags=re.S)
             if not m:
                 return out, f"an argument this generator cannot read: `{arg}`"
-            out.append((spell(m.group(3)), Type(m.group(1).strip(), bool(m.group(2)))))
+            ty = parse_type(m.group(1))
+            out.append(Param(m.group(3), ty, optional, default, bool(m.group(2))))
         return out, None
 
-    def refuse(self, iface, name, ret, params, interfaces):
+    def refuse(self, iface, name, ret, params, where):
         if (iface, name) in DENY:
             return DENY[(iface, name)]
-        if ret is not None and ret.kind(self.enums, interfaces) is None:
-            if ret.idl.endswith("EventHandler"):
-                return "an `EventHandler`, which `addEventListener` is the spelling of here"
-            return f"a `{ret.idl}`, which is not a type the table can spell"
-        for _, ty in params:
-            if ty.kind(self.enums, interfaces) in (None, "void"):
-                return f"a `{ty.idl}` argument, which is not a type the table can spell"
+        if ret is not None and ret.kind(self) is None:
+            return ret.why(self, "result")
+        for p in params:
+            if p.optional or p.variadic:
+                # Refused at the variant that would carry it, so the
+                # required prefix is still built.
+                continue
+            k = p.ty.kind(self)
+            if k in (None, "void") or k.startswith("seq_") or k.startswith("promise_"):
+                return p.ty.why(self, "argument")
         return None
 
 
+def take_ext(stmt):
+    """The extended attributes in front of a statement, and the rest."""
+    attrs = []
+    stmt = stmt.strip()
+    while True:
+        m = EXT.match(stmt)
+        if not m:
+            return attrs, stmt
+        attrs.extend(split_top(m.group(1), ","))
+        stmt = stmt[m.end():]
+
+
+# -------------------------------------------------------------- the variants
+
+
+def variants_of(idl, m):
+    """The arities one member is called at. Each optional trailing argument
+    is one more arity, with WebIDL's own rule that an argument left out is
+    absent rather than a default this side supplies; a variadic tail is one
+    variant the program stages item by item."""
+    if m.kind == "const":
+        return []
+    if m.kind in ("attr", "attr-set"):
+        return [Variant(m, m.params, "", why=m.why)]
+    if m.why and m.kind != "op" or m.why and "argument" not in m.why and "cannot read" not in m.why:
+        return [Variant(m, [p for p in m.params if not p.optional and not p.variadic], "", why=m.why)]
+    req = [p for p in m.params if not p.optional and not p.variadic]
+    opts = [p for p in m.params if p.optional]
+    var = next((p for p in m.params if p.variadic), None)
+    if m.why:
+        return [Variant(m, req, "", why=m.why)]
+    if var is not None:
+        k = var.ty.kind(idl)
+        ok = k in ("str", "obj") or (
+            var.ty.idl == "union" and all(a.kind(idl) in ("str", "obj") for a in var.ty.args)
+        )
+        why = None if ok else var.ty.why(idl, "variadic argument")
+        return [Variant(m, req + opts, "", staged=var, why=why)]
+    out = [Variant(m, req, "")]
+    stopped = None
+    for i, p in enumerate(opts):
+        k = p.ty.kind(idl)
+        params = req + opts[: i + 1]
+        suffix = "".join(cap(q.idl_name) for q in opts[: i + 1])
+        if stopped is None and (k in (None, "void") or k.startswith("seq_") or k.startswith("promise_")):
+            stopped = p.ty.why(idl, "argument")
+        out.append(Variant(m, params, suffix, why=stopped))
+    return out
+
+
+def name_variants(idl, members):
+    """Every variant of every member, with the names settled: the first
+    arity of the first member under a name is the bare one, and every other
+    carries the names of the arguments that set it apart."""
+    out = []
+    by_name = {}
+    for m in members:
+        if m.kind == "const":
+            continue
+        by_name.setdefault((m.iface, m.kind if m.kind in ("attr", "attr-set") else "op", m.name), []).append(m)
+    for key, ms in by_name.items():
+        bare = None
+        taken = set()
+        for j, m in enumerate(ms):
+            for v in variants_of(idl, m):
+                if bare is None:
+                    bare = v
+                    v.suffix = ""
+                elif v is not bare and m.kind in ("op", "ctor", "static"):
+                    extra = v.params[len(bare.params):] if j else v.params[len(bare.params):]
+                    suffix = "".join(cap(p.idl_name) for p in extra) if extra else "".join(cap(p.idl_name) for p in v.params)
+                    if not suffix or suffix in taken:
+                        suffix = f"{suffix}{len(v.params)}"
+                    v.suffix = suffix
+                if v.suffix in taken and v is not bare:
+                    sys.exit(f"two variants of {m.iface}.{m.name} are both called {v.fn}")
+                taken.add(v.suffix)
+                out.append(v)
+    return out
+
+
+# ------------------------------------------------------------------ the wire
+
+# One argument on the wire. A handle crosses as its index, a string as its
+# bytes and their length, a number as itself; a dictionary crosses as one
+# slot per member with an absence value per kind: NaN for a number, -1 for a
+# boolean, a null string, a null handle.
+
+
+class Slot:
+    def __init__(self, name, kind, ty, absent=False, field=None):
+        self.name = name
+        self.kind = kind          # "bool", "num", "str", "obj", "tri", "dnum"
+        self.ty = ty
+        self.field = field        # the dictionary member this carries, or None
+
+    @property
+    def nullable(self):
+        return self.ty.nullable or self.field is not None
+
+    def c_decl(self):
+        if self.kind == "str":
+            return f"TsString *{self.name}"
+        if self.kind == "obj":
+            return f"TsJsValue *{self.name}"
+        if self.kind in ("tri", "bool"):
+            return f"int32_t {self.name}"
+        if self.kind == "dnum":
+            return f"double {self.name}"
+        return f"{SCALARS[self.ty.idl][1]} {self.name}"
+
+    def c_call(self):
+        n = self.name
+        if self.kind == "str":
+            if self.nullable:
+                return f"(void *){n} == tsi_null || !{n} ? NULL : tsi_bytes({n}), (void *){n} == tsi_null || !{n} ? -1 : (int32_t){n}->len"
+            return f"tsi_bytes({n}), (int32_t){n}->len"
+        if self.kind == "obj":
+            return f"tsi_js_idx({n})"
+        return n
+
+    def h_decl(self):
+        if self.kind == "str":
+            return f"const char *{self.name}, int32_t {self.name}_len"
+        if self.kind == "obj":
+            return f"int32_t {self.name}"
+        if self.kind in ("tri", "bool"):
+            return f"int32_t {self.name}"
+        if self.kind == "dnum":
+            return f"double {self.name}"
+        return f"{SCALARS[self.ty.idl][1]} {self.name}"
+
+    def rt(self):
+        if self.kind in ("str", "obj"):
+            return "ptr"
+        if self.kind in ("tri", "bool"):
+            return "i32"
+        if self.kind == "dnum":
+            return "double"
+        return "i32" if SCALARS[self.ty.idl][1] == "int32_t" else "double"
+
+    def api(self):
+        if self.kind == "str":
+            return "(Null<Str>)" if self.nullable else "Str"
+        if self.kind == "obj":
+            return "(Null<JsValue>)" if self.nullable else "JsValue"
+        if self.kind == "bool":
+            return "Bool"
+        return "Num"
+
+    def js_args(self):
+        return [self.name, f"{self.name}_len"] if self.kind == "str" else [self.name]
+
+    def js_expr(self):
+        n = self.name
+        if self.field is not None:
+            if self.kind == "str":
+                return f"sd({n}, {n}_len)"
+            if self.kind == "obj":
+                return f"ho({n})"
+            if self.kind == "tri":
+                return f"tri({n})"
+            return f"num({n})"
+        if self.kind == "str":
+            return f"s({n}, {n}_len)"
+        if self.kind == "obj":
+            return f"h({n})"
+        if self.kind == "bool":
+            return f"!!{n}"
+        return n
+
+
+def slots_of(idl, params):
+    out = []
+    for p in params:
+        k = p.ty.kind(idl)
+        if k == "dict":
+            for fname, fty, _required, _default in idl.dict_fields(p.ty.idl):
+                fk = fty.kind(idl)
+                kind = {"bool": "tri", "num": "dnum", "str": "str", "obj": "obj"}[fk]
+                out.append(Slot(f"{p.name}_{fname}", kind, fty, field=(p, fname)))
+        else:
+            out.append(Slot(p.name, k, p.ty))
+    return out
+
+
+def ret_kind(idl, v):
+    m = v.member
+    if m.kind == "attr-set":
+        return "void"
+    return m.ret.kind(idl) if m.ret is not None else "void"
+
+
+def c_ret(kind, ty):
+    if kind == "void":
+        return "void"
+    if kind == "bool":
+        return "int32_t"
+    if kind == "num":
+        return "double"
+    if kind == "str":
+        return "TsString *"
+    if kind == "obj":
+        return "TsJsValue *"
+    if kind.startswith("seq_"):
+        return "TsArray *"
+    return "TsPromise *"
+
+
+def api_ret(kind, ty):
+    return {
+        "void": "Void", "bool": "Bool", "num": "Num",
+        "str": "(Null<Str>)" if ty is not None and ty.nullable else "Str",
+        "obj": "(Null<JsValue>)" if ty is not None and ty.nullable else "JsValue",
+        "seq_str": "([Str])", "seq_obj": "([JsValue])",
+        "promise_void": "(Promise<Void>)", "promise_str": "(Promise<Str>)",
+        "promise_obj": "(Promise<JsValue>)", "promise_num": "(Promise<Num>)",
+    }[kind]
+
+
 # --------------------------------------------------------------- the writing
+
+# The members `runtime/dom.c` writes by hand, in every half: what they take
+# is a closure or a staged list, neither of which the generated wire carries.
+HAND_RT = [
+    ('rt("ts_dom_add_listener", "double", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND)'),
+    ('rt("ts_dom_remove_listener", "void", &["ptr", "ptr", "double"], Flag::NOUNWIND)'),
+    ('rt("ts_dom_request_frame", "double", &["ptr", "ptr"], Flag::NOUNWIND)'),
+    ('rt("ts_dom_cancel_frame", "void", &["ptr", "double"], Flag::NOUNWIND)'),
+    ('rt("ts_dom_stage_text", "void", &["ptr"], Flag::NOUNWIND)'),
+    ('rt("ts_dom_stage_node", "void", &["ptr"], Flag::NOUNWIND)'),
+    ('rt("ts_js_dup", "void", &["ptr"], Flag::NOUNWIND)'),
+    ('rt("ts_js_drop", "void", &["ptr"], Flag::NOUNWIND)'),
+    ('rt("ts_dom_window", "ptr", &[], Flag::NOUNWIND)'),
+    ('rt("ts_dom_document", "ptr", &[], Flag::NOUNWIND)'),
+]
+
+HAND_API = """\
+        fn addEventListener(JsValue, Str, (Fn(JsValue) -> Void), Bool) -> Num =
+            Lower::Rt("ts_dom_add_listener", &[At(0), At(1), At(2), At(3)]);
+        fn removeEventListener(JsValue, Str, Num) -> Void =
+            Lower::Rt("ts_dom_remove_listener", &[At(0), At(1), At(2)]);
+        // A frame callback is a closure this side keeps and a number the
+        // page holds, exactly as a listener is, fired once.
+        fn requestAnimationFrame(JsValue, (Fn(Num) -> Void)) -> Num =
+            Lower::Rt("ts_dom_request_frame", &[At(0), At(1)]);
+        fn cancelAnimationFrame(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_cancel_frame", &[At(0), At(1)]);
+        // A variadic of nodes and strings, `append(a, "b", c)`, crosses as a
+        // list the page keeps between two calls: each item is staged, then
+        // the member is called and takes the list. Nothing runs between the
+        // stage and the call, the module being one thread.
+        fn stageText(Str) -> Void = Lower::Rt("ts_dom_stage_text", &[At(0)]);
+        fn stageNode(JsValue) -> Void = Lower::Rt("ts_dom_stage_node", &[At(0)]);
+        // The two the page hands over rather than a call answering: a
+        // handle has to come from somewhere, and these are where.
+        fn window() -> JsValue = Lower::Rt("ts_dom_window", &[]);
+        fn document() -> JsValue = Lower::Rt("ts_dom_document", &[]);
+"""
 
 
 def main():
@@ -342,49 +1067,47 @@ def main():
         sys.exit(f"no WebIDL under {IDL}")
     for path in sorted(IDL.glob("*.webidl")):
         idl.read(path)
-    interfaces = set(INTERFACES)
+    idl.wanted = set(INTERFACES)
 
     members = []
     for iface in INTERFACES:
         if iface not in idl.bodies:
             sys.exit(f"{iface} is not in the WebIDL under {IDL}")
-        members.extend(idl.members(iface, interfaces))
+        base = idl.bases.get(iface)
+        if base and base not in idl.wanted:
+            sys.exit(f"{iface} extends {base}, which is not in INTERFACES: the class would have no base")
+        for m in idl.members(iface):
+            if (iface, m.name) in HAND:
+                continue
+            members.append(m)
+    if idl.unread:
+        for iface, stmt in idl.unread:
+            print(f"cannot read a member of {iface}: `{' '.join(stmt.split())}`", file=sys.stderr)
+        sys.exit(1)
 
-    built = [m for m in members if not m.why]
-    refused = [m for m in members if m.why]
-    write_imports(idl, built, interfaces)
-    write_wrappers(idl, built, interfaces)
-    write_rt(idl, built, interfaces)
-    write_api(idl, members, interfaces)
-    write_js(idl, built, interfaces)
-    write_ts(idl, built, interfaces)
-    print(f"{len(INTERFACES)} interfaces: {len(built)} members built, {len(refused)} refused by name")
-
-
-def c_params(idl, m, interfaces):
-    """The C wrapper's parameters, as (declaration, argument) pairs for the
-    import call. A handle crosses as its index, a string as its bytes and
-    their length, a number as itself."""
-    out = []
-    for name, ty in m.params:
-        kind = ty.kind(idl.enums, interfaces)
-        if kind == "string" and ty.nullable:
-            # `null` is the runtime's sentinel, and the page reads it as a
-            # length of -1.
-            out.append((f"TsString *{name}",
-                        f"(void *){name} == tsi_null ? NULL : tsi_bytes({name}), "
-                        f"(void *){name} == tsi_null ? -1 : (int32_t){name}->len"))
-        elif kind == "string":
-            out.append((f"TsString *{name}", f"tsi_bytes({name}), (int32_t){name}->len"))
-        elif kind == "object":
-            out.append((f"TsJsValue *{name}", f"tsi_js_idx({name})"))
-        else:
-            ctype = SCALARS[ty.idl][1]
-            out.append((f"{ctype} {name}", name))
-    return out
+    variants = name_variants(idl, members)
+    seen_fn = set()
+    for v in variants:
+        if v.fn in seen_fn:
+            sys.exit(f"two members are both called {v.fn}")
+        seen_fn.add(v.fn)
+    built = [v for v in variants if not v.why]
+    refused = [v for v in variants if v.why]
+    write_imports(idl, built)
+    write_wrappers(idl, built)
+    write_rt(idl, built)
+    write_api(idl, variants, built, refused)
+    write_js(idl, built)
+    write_ts(idl, built, variants, [m for m in members if m.kind == "const"])
+    ctors = sum(1 for v in refused if v.member.kind == "ctor")
+    consts = sum(1 for m in members if m.kind == "const")
+    print(
+        f"{len(INTERFACES)} interfaces: {len(built)} members built, {len(refused)} refused by name "
+        f"({ctors} constructors), {consts} constants, {idl.indexers} indexers and iterables not spelled"
+    )
 
 
-def write_imports(idl, built, interfaces):
+def write_imports(idl, built):
     lines = [
         "// What the page answers for the DOM, one import per member.",
         "//",
@@ -398,9 +1121,9 @@ def write_imports(idl, built, interfaces):
         "",
         "#define TS_DOM_IMPORT(name) __attribute__((import_module(\"dom\"), import_name(name)))",
         "",
-        "// The model's own three, which no member of the surface writes: the",
-        "// page forgetting a handle nobody holds, and the two halves of a",
-        "// listener.",
+        "// The model's own, which no member of the surface writes: the page",
+        "// forgetting a handle nobody holds, the two halves of a listener and of",
+        "// a frame callback, and the list a variadic call is staged into.",
         'TS_DOM_IMPORT("js_drop") void tsi_web_js_drop(int32_t idx);',
         'TS_DOM_IMPORT("window") int32_t tsi_web_dom_window(void);',
         'TS_DOM_IMPORT("document") int32_t tsi_web_dom_document(void);',
@@ -408,83 +1131,75 @@ def write_imports(idl, built, interfaces):
         "                                                    int32_t id, int32_t once);",
         'TS_DOM_IMPORT("dom_unlisten") void tsi_web_dom_unlisten(int32_t target, const char *type, int32_t type_len,',
         "                                                        int32_t id);",
+        'TS_DOM_IMPORT("dom_raf") void tsi_web_dom_raf(int32_t id);',
+        'TS_DOM_IMPORT("dom_raf_cancel") void tsi_web_dom_raf_cancel(int32_t id);',
+        'TS_DOM_IMPORT("dom_stage_text") void tsi_web_dom_stage_text(const char *text, int32_t len);',
+        'TS_DOM_IMPORT("dom_stage_node") void tsi_web_dom_stage_node(int32_t idx);',
         "",
     ]
-    for m in built:
-        args = ["int32_t self"]
-        for name, ty in m.params:
-            kind = ty.kind(idl.enums, interfaces)
-            if kind == "string":
-                args.append(f"const char *{name}, int32_t {name}_len")
-            elif kind == "object":
-                args.append(f"int32_t {name}")
-            else:
-                args.append(f"{SCALARS[ty.idl][1]} {name}")
-        kind = m.ret.kind(idl.enums, interfaces) if m.ret is not None else "void"
+    for v in built:
+        args = ["int32_t self"] if v.has_self else []
+        args.extend(s.h_decl() for s in slots_of(idl, v.params))
+        kind = ret_kind(idl, v)
         # A string answered comes back as its length in the room, a handle as
-        # its index, and both are an `int32_t` on the wire.
-        ret = "void" if kind == "void" else (SCALARS[m.ret.idl][1] if kind == "scalar" else "int32_t")
-        lines.append(f'TS_DOM_IMPORT("{m.key}") {ret} tsi_dom_{m.key}({", ".join(args)});')
+        # its index, a sequence as its length in the room, a promise as its
+        # number: all an `int32_t` on the wire.
+        if kind == "void":
+            ret = "void"
+        elif kind == "num":
+            ret = SCALARS[v.member.ret.idl][1]
+        else:
+            ret = "int32_t"
+        lines.append(f'TS_DOM_IMPORT("{v.key}") {ret} tsi_dom_{v.key}({", ".join(args) or "void"});')
     (HERE / "dom.h").write_text("\n".join(lines) + "\n")
 
 
-def write_wrappers(idl, built, interfaces):
+def write_wrappers(idl, built):
     lines = [
         "// The DOM's wrappers, one per member.",
         "//",
         "// Generated by `runtime/browser/genidl.py`; edit the generator, never",
         "// this. What each does is the marshalling `runtime/dom.c` describes: a",
-        "// handle crosses as its index, a string as its bytes, and a string",
-        "// answered comes back through the room.",
+        "// handle crosses as its index, a string as its bytes, and a string, a",
+        "// sequence or a promise answered comes back through the room or by",
+        "// number.",
         "",
         '#include "dom.h"',
         "",
         '#include "text.h"',
         "",
     ]
-    for m in built:
-        params = c_params(idl, m, interfaces)
-        decl = ", ".join(["TsJsValue *self"] + [d for d, _ in params])
-        call = ", ".join(["tsi_js_idx(self)"] + [a for _, a in params])
-        kind = m.ret.kind(idl.enums, interfaces) if m.ret is not None else "void"
-        if kind == "string":
-            lines.append(f"TsString *{m.helper}({decl}) {{")
-            lines.append(f"  return tsi_js_string(tsi_dom_{m.key}({call}));")
-        elif kind == "object":
-            lines.append(f"TsJsValue *{m.helper}({decl}) {{")
-            lines.append(f"  return tsi_js_wrap(tsi_dom_{m.key}({call}));")
+    for v in built:
+        slots = slots_of(idl, v.params)
+        decl = ", ".join((["TsJsValue *self"] if v.has_self else []) + [s.c_decl() for s in slots]) or "void"
+        call = ", ".join((["tsi_js_idx(self)"] if v.has_self else []) + [s.c_call() for s in slots])
+        kind = ret_kind(idl, v)
+        inner = f"tsi_dom_{v.key}({call})"
+        lines.append(f"{c_ret(kind, v.member.ret)}{'' if c_ret(kind, v.member.ret).endswith('*') else ' '}{v.helper}({decl}) {{")
+        if kind == "str":
+            lines.append(f"  return tsi_js_string({inner});")
+        elif kind == "obj":
+            lines.append(f"  return tsi_js_wrap({inner});")
+        elif kind == "seq_str":
+            lines.append(f"  return tsi_js_str_array({inner});")
+        elif kind == "seq_obj":
+            lines.append(f"  return tsi_js_value_array({inner});")
+        elif kind.startswith("promise_"):
+            which = {"promise_void": "TS_JSP_VOID", "promise_str": "TS_JSP_STR",
+                     "promise_obj": "TS_JSP_OBJ", "promise_num": "TS_JSP_NUM"}[kind]
+            lines.append(f"  return tsi_js_promise({inner}, {which});")
         elif kind == "void":
-            lines.append(f"void {m.helper}({decl}) {{")
-            lines.append(f"  tsi_dom_{m.key}({call});")
-        elif m.ret.idl == "boolean":
-            lines.append(f"int32_t {m.helper}({decl}) {{")
-            lines.append(f"  return tsi_dom_{m.key}({call});")
+            lines.append(f"  {inner};")
+        elif kind == "bool":
+            lines.append(f"  return {inner};")
         else:
-            lines.append(f"double {m.helper}({decl}) {{")
-            lines.append(f"  return (double)tsi_dom_{m.key}({call});")
+            lines.append(f"  return (double){inner};")
         lines.append("}")
         lines.append("")
     (ROOT / "runtime" / "dom_api.c").write_text("\n".join(lines) + "\n")
 
 
-def rt_row(idl, m, interfaces):
-    args = ["ptr"]
-    for _, ty in m.params:
-        kind = ty.kind(idl.enums, interfaces)
-        args.append("ptr" if kind in ("string", "object") else ("i32" if SCALARS[ty.idl][1] == "int32_t" else "double"))
-    kind = m.ret.kind(idl.enums, interfaces) if m.ret is not None else "void"
-    if kind in ("string", "object"):
-        ret = "ptr"
-    elif kind == "void":
-        ret = "void"
-    elif m.ret.idl == "boolean":
-        ret = "i32"
-    else:
-        ret = "double"
-    return ret, args
-
-
-def write_rt(idl, built, interfaces):
+def write_rt(idl, built):
     lines = [
         "//! The DOM's helpers, which are `runtime/dom_api.c`'s.",
         "//!",
@@ -494,33 +1209,20 @@ def write_rt(idl, built, interfaces):
         "use super::{Flag, Rt, rt};",
         "",
         "pub(super) static MEMBERS: &[Rt] = &[",
-        '    rt("ts_dom_add_listener", "double", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),',
-        '    rt("ts_dom_remove_listener", "void", &["ptr", "ptr", "double"], Flag::NOUNWIND),',
-        '    rt("ts_js_dup", "void", &["ptr"], Flag::NOUNWIND),',
-        '    rt("ts_js_drop", "void", &["ptr"], Flag::NOUNWIND),',
-        '    rt("ts_dom_window", "ptr", &[], Flag::NOUNWIND),',
-        '    rt("ts_dom_document", "ptr", &[], Flag::NOUNWIND),',
     ]
-    for m in built:
-        ret, args = rt_row(idl, m, interfaces)
+    for row in HAND_RT:
+        lines.append(f"    {row},")
+    for v in built:
+        args = (["ptr"] if v.has_self else []) + [s.rt() for s in slots_of(idl, v.params)]
+        kind = ret_kind(idl, v)
+        ret = {"void": "void", "bool": "i32", "num": "double"}.get(kind, "ptr")
         spelled = ", ".join(f'"{a}"' for a in args)
-        lines.append(f'    rt("{m.helper}", "{ret}", &[{spelled}], Flag::NOUNWIND),')
+        lines.append(f'    rt("{v.helper}", "{ret}", &[{spelled}], Flag::NOUNWIND),')
     lines.append("];")
     (ROOT / "crates/tsllvm/src/rt/dom.rs").write_text("\n".join(lines) + "\n")
 
 
-def api_ty(idl, ty, interfaces):
-    kind = ty.kind(idl.enums, interfaces)
-    if kind == "string":
-        return "(Null<Str>)" if ty.nullable else "Str"
-    if kind == "object":
-        return "(Null<JsValue>)" if ty.nullable else "JsValue"
-    if kind == "void":
-        return "Void"
-    return "Bool" if ty.idl == "boolean" else "Num"
-
-
-def write_api(idl, members, interfaces):
+def write_api(idl, variants, built, refused):
     lines = [
         "//! `tsllvm:dom/raw`: the Web platform's own interfaces, as calls over a",
         "//! handle.",
@@ -532,40 +1234,45 @@ def write_api(idl, members, interfaces):
         "//! agree about arity by construction.",
         "//!",
         "//! This is the table, and it takes what a table can spell: a `JsValue`,",
-        "//! a string, a number and a boolean. What a program is meant to write",
-        "//! against is `tsllvm:dom`, the classes in `lib/@tsllvm/dom/`, where an",
-        "//! `Element` is a class holding one of these handles.",
+        "//! a string, a number, a boolean, an array of either handle or string,",
+        "//! and a promise of one. What a program is meant to write against is",
+        "//! `tsllvm:dom`, the classes in `lib/@tsllvm/dom/`, where an `Element` is",
+        "//! a class holding one of these handles. A member is one line per arity",
+        "//! it is called at, named by the arguments that set it apart, and a",
+        "//! dictionary argument is one line per member of it.",
+        f"//!",
+        f"//! {len(INTERFACES)} interfaces, {len(built)} members built, {len(refused)} declared and refused by",
+        f"//! name, {idl.indexers} indexers and iterables with no spelling here.",
         "",
         "use super::*;",
         "",
         "members! {",
         '    "tsllvm:dom/raw" {',
-        "        fn addEventListener(JsValue, Str, (Fn(JsValue) -> Void), Bool) -> Num =",
-        '            Lower::Rt("ts_dom_add_listener", &[At(0), At(1), At(2), At(3)]);',
-        "        fn removeEventListener(JsValue, Str, Num) -> Void =",
-        '            Lower::Rt("ts_dom_remove_listener", &[At(0), At(1), At(2)]);',
-        "        // The two the page hands over rather than a call answering: a",
-        "        // handle has to come from somewhere, and these are where.",
-        '        fn window() -> JsValue = Lower::Rt("ts_dom_window", &[]);',
-        '        fn document() -> JsValue = Lower::Rt("ts_dom_document", &[]);',
+        HAND_API.rstrip("\n"),
     ]
-    for m in members:
-        params = ", ".join(["JsValue"] + [api_ty(idl, ty, interfaces) for _, ty in m.params])
-        ret = api_ty(idl, m.ret, interfaces) if m.ret is not None else "Void"
+    for v in variants:
+        slots = slots_of(idl, v.params) if not v.why else []
+        params = (["JsValue"] if v.has_self else []) + [s.api() for s in slots]
+        if v.why:
+            # A refused member is spelled with what can be spelled of it and
+            # `_` where the signature has nothing true to say.
+            params = (["JsValue"] if v.has_self else []) + ["_" for _ in v.params]
+        kind = ret_kind(idl, v) if not v.why else None
+        ret = api_ret(kind, v.member.ret) if kind else "_"
         lines.append("")
-        if m.why:
-            lines.append(f"        // {m.why}")
-            lines.append(f"        fn {m.fn}({params}) -> {ret} = Lower::Todo;")
+        if v.why:
+            lines.append(f"        // {v.why}")
+            lines.append(f"        fn {v.fn}({', '.join(params)}) -> {ret} = Lower::Todo;")
             continue
-        at = ", ".join(f"At({i})" for i in range(len(m.params) + 1))
-        lines.append(f"        fn {m.fn}({params}) -> {ret} =")
-        lines.append(f'            Lower::Rt("{m.helper}", &[{at}]);')
+        at = ", ".join(f"At({i})" for i in range(len(params)))
+        lines.append(f"        fn {v.fn}({', '.join(params)}) -> {ret} =")
+        lines.append(f'            Lower::Rt("{v.helper}", &[{at}]);')
     lines.append("    }")
     lines.append("}")
     (ROOT / "crates/tsllvm/src/api/dom.rs").write_text("\n".join(lines) + "\n")
 
 
-def write_js(idl, built, interfaces):
+def write_js(idl, built):
     lines = [
         "// The page's side of the DOM's imports, one per member.",
         "//",
@@ -578,74 +1285,312 @@ def write_js(idl, built, interfaces):
         "  const s = (ptr, len) => (len < 0 ? null : host.text(ptr, len));",
         "  const put = (v) => host.hold(v);",
         "  const out = (v) => host.give(v);",
+        "  // A dictionary crosses as one argument per member, each with an",
+        "  // absence value: NaN for a number, -1 for a boolean, a null string, a",
+        "  // null handle. `d` rebuilds the object the standard's own method takes.",
+        "  const num = (x) => (Number.isNaN(x) ? undefined : x);",
+        "  const tri = (x) => (x < 0 ? undefined : !!x);",
+        "  const sd = (ptr, len) => (len < 0 ? undefined : host.text(ptr, len));",
+        "  const ho = (idx) => (idx === 0 ? undefined : host.value(idx));",
+        "  const d = (pairs) => Object.fromEntries(pairs.filter(([, v]) => v !== undefined));",
+        "  const strs = (v) => host.giveStrings(v);",
+        "  const objs = (v) => host.giveValues(v);",
+        "  const pr = (p, kind) => host.promise(p, kind);",
         "  return {",
         "    js_drop: (idx) => host.release(idx),",
         "    dom_listen: (target, type, len, id, once) => host.listen(target, s(type, len), id, once),",
         "    dom_unlisten: (target, type, len, id) => host.unlisten(target, s(type, len), id),",
+        "    dom_raf: (id) => host.frame(id),",
+        "    dom_raf_cancel: (id) => host.cancelFrame(id),",
+        "    dom_stage_text: (ptr, len) => host.staged.push(host.text(ptr, len)),",
+        "    dom_stage_node: (idx) => host.staged.push(h(idx)),",
         "    window: () => put(globalThis.window),",
         "    document: () => put(globalThis.document),",
     ]
-    for m in built:
-        args = ["self"]
+    for v in built:
+        args = ["self"] if v.has_self else []
         js = []
-        for name, ty in m.params:
-            kind = ty.kind(idl.enums, interfaces)
-            if kind == "string":
-                args.extend([name, f"{name}_len"])
-                js.append(f"s({name}, {name}_len)")
-            elif kind == "object":
-                args.append(name)
-                js.append(f"h({name})")
-            else:
-                args.append(name)
-                js.append(name if ty.idl != "boolean" else f"!!{name}")
+        slots = slots_of(idl, v.params)
+        i = 0
+        while i < len(slots):
+            s_ = slots[i]
+            if s_.field is not None:
+                p = s_.field[0]
+                pairs = []
+                while i < len(slots) and slots[i].field is not None and slots[i].field[0] is p:
+                    args.extend(slots[i].js_args())
+                    pairs.append(f'["{slots[i].field[1]}", {slots[i].js_expr()}]')
+                    i += 1
+                js.append(f"d([{', '.join(pairs)}])")
+                continue
+            args.extend(s_.js_args())
+            js.append(s_.js_expr())
+            i += 1
+        if v.staged is not None:
+            js.append("...host.takeStaged()")
         call = ", ".join(js)
+        m = v.member
         if m.kind == "attr":
             body = f"h(self).{m.name}"
         elif m.kind == "attr-set":
             body = f"h(self).{m.name} = {call}"
+        elif m.name == "toString" and not v.params:
+            body = "String(h(self))"
         else:
             body = f"h(self).{m.name}({call})"
-        kind = m.ret.kind(idl.enums, interfaces) if m.ret is not None else "void"
-        if kind == "string":
+        kind = ret_kind(idl, v)
+        if kind == "str":
             body = f"out({body})"
-        elif kind == "object":
+        elif kind == "obj":
             body = f"put({body})"
-        elif m.ret is not None and m.ret.idl == "boolean":
+        elif kind == "bool":
             body = f"({body}) ? 1 : 0"
-        lines.append(f'    {m.key}: ({", ".join(args)}) => {body},')
+        elif kind == "seq_str":
+            body = f"strs({body})"
+        elif kind == "seq_obj":
+            body = f"objs({body})"
+        elif kind.startswith("promise_"):
+            body = f'pr({body}, "{kind[len("promise_"):]}")'
+        lines.append(f'    {v.key}: ({", ".join(args)}) => {body},')
     lines.append("  };")
     lines.append("}")
     (HERE / "dom.js").write_text("\n".join(lines) + "\n")
 
 
-def ts_ty(idl, ty, interfaces, out):
-    kind = ty.kind(idl.enums, interfaces)
-    if kind == "string":
+# ------------------------------------------------------------- the classes
+
+
+def ts_type(idl, ty, used_enums):
+    """A TypeScript type for a parameter or a dictionary member."""
+    k = ty.kind(idl)
+    if k == "str":
+        if ty.idl in idl.enums:
+            used_enums.add(ty.idl)
+            base = ty.idl
+        else:
+            base = "string"
+        return f"{base} | null" if ty.nullable else base
+    if k == "obj":
+        return f"{ty.idl} | null" if ty.nullable else ty.idl
+    if k == "bool":
+        return "boolean"
+    if k == "num":
+        return "number"
+    if k == "dict":
+        return ty.idl
+    raise AssertionError(str(ty))
+
+
+def ts_ret(idl, ty):
+    """A TypeScript type for a result. An enum comes back as a string: the
+    literal union is what a program may pass, and what comes back is what
+    the page said."""
+    k = ty.kind(idl) if ty is not None else "void"
+    if k == "str":
         return "string | null" if ty.nullable else "string"
-    if kind == "object":
-        name = ty.idl if ty.idl in interfaces else "JsHandle"
-        return f"{name} | null" if ty.nullable else name
-    if kind == "void":
+    if k == "obj":
+        return f"{ty.idl} | null" if ty.nullable else ty.idl
+    if k == "bool":
+        return "boolean"
+    if k == "num":
+        return "number"
+    if k == "void":
         return "void"
-    return "boolean" if ty.idl == "boolean" else "number"
+    if k == "seq_str":
+        return "string[]"
+    if k == "seq_obj":
+        return f"{ty.args[0].idl}[]"
+    if k == "promise_void":
+        return "Promise<void>"
+    if k == "promise_str":
+        return "Promise<string>"
+    if k == "promise_num":
+        return "Promise<number>"
+    if k == "promise_obj":
+        return f"Promise<{ty.args[0].idl}>"
+    raise AssertionError(str(ty))
 
 
-def ts_arg(idl, name, ty, interfaces):
-    """The argument at a call, which for a class is the handle inside it."""
-    if ty.kind(idl.enums, interfaces) != "object":
-        return name
-    return f"{name}?.raw ?? null" if ty.nullable else f"{name}.raw"
+def ts_args(idl, v):
+    """What the class passes to the raw call for each parameter, flattened
+    the way the wire is."""
+    out = []
+    for p in v.params:
+        k = p.ty.kind(idl)
+        if k == "obj":
+            out.append(f"{p.name}?.raw ?? null" if p.ty.nullable else f"{p.name}.raw")
+        elif k == "dict":
+            for fname, fty, _required, _default in idl.dict_fields(p.ty.idl):
+                fk = fty.kind(idl)
+                if fk == "num":
+                    out.append(f"{p.name}.{fname} ?? NaN")
+                elif fk == "bool":
+                    out.append(f"{p.name}.{fname} === undefined ? -1 : {p.name}.{fname} ? 1 : 0")
+                elif fk == "str":
+                    out.append(f"{p.name}.{fname} ?? null")
+                else:
+                    out.append(f"{p.name}.{fname}?.raw ?? null")
+        else:
+            out.append(p.name)
+    return out
 
 
-def write_ts(idl, built, interfaces):
+def ts_wrap(idl, ty, expr):
+    """The result of a raw call as what the class answers."""
+    k = ty.kind(idl) if ty is not None else "void"
+    if k == "obj":
+        return f"wrap{ty.idl}({expr})" if ty.nullable else f"new {ty.idl}({expr})"
+    if k == "seq_obj":
+        return f"{expr}.map((h: JsHandle) => new {ty.args[0].idl}(h))"
+    if k == "promise_obj":
+        return f"{expr}.then((h: JsHandle) => new {ty.args[0].idl}(h))"
+    return expr
+
+
+def ts_call(idl, v, args_override=None):
+    args = args_override if args_override is not None else ts_args(idl, v)
+    recv = ["this.raw"] if v.has_self else []
+    return f"raw.{v.fn}({', '.join(recv + args)})"
+
+
+def root_of(idl, iface):
+    while idl.bases.get(iface) in idl.wanted:
+        iface = idl.bases[iface]
+    return iface
+
+
+def method_lines(idl, name, vs, used_enums):
+    """One method from every built arity of every member under one name.
+    A single member with optional arguments is one signature with `?`
+    parameters and a chain that picks the arity by what was passed; a name
+    with more than one member behind it is the standard's overloads,
+    declared one each, with an implementation that tells them apart by
+    count and by `typeof`."""
+    lines = []
+    by_member = {}
+    for v in vs:
+        by_member.setdefault(id(v.member), []).append(v)
+    members = list(by_member.values())
+    ret_ty = vs[0].member.ret
+    ret = ts_ret(idl, ret_ty)
+    staged = vs[0].staged
+    if len(members) == 1 and staged is not None:
+        v = vs[0]
+        fixed = [f"{p.name}: {ts_type(idl, p.ty, used_enums)}" for p in v.params]
+        item = staged.ty
+        alts = item.args if item.idl == "union" else [item]
+        item_ts = " | ".join(ts_type(idl, a, used_enums) for a in alts)
+        items = f"({item_ts})[]" if len(alts) > 1 else f"{item_ts}[]"
+        lines.append(f"  {name}({', '.join(fixed + [f'...{staged.name}: {items}'])}): {ret} {{")
+        lines.append(f"    for (const it of {staged.name}) {{")
+        if len(alts) == 1:
+            lines.append(f"      raw.stage{'Text' if alts[0].kind(idl) == 'str' else 'Node'}({'it' if alts[0].kind(idl) == 'str' else 'it.raw'});")
+        else:
+            lines.append('      if (typeof it === "string") raw.stageText(it);')
+            lines.append("      else raw.stageNode(it.raw);")
+        lines.append("    }")
+        call = ts_call(idl, v)
+        lines.append(f"    {'return ' if ret != 'void' else ''}{ts_wrap(idl, ret_ty, call)};")
+        lines.append("  }")
+        return lines
+    if len(members) == 1:
+        arities = sorted(vs, key=lambda v: len(v.params))
+        full = arities[-1]
+        sig = []
+        for i, p in enumerate(full.params):
+            opt = "?" if i >= len(arities[0].params) else ""
+            sig.append(f"{p.name}{opt}: {ts_type(idl, p.ty, used_enums)}")
+        lines.append(f"  {name}({', '.join(sig)}): {ret} {{")
+        for v in arities[:-1]:
+            nxt = full.params[len(v.params)].name
+            call = ts_wrap(idl, ret_ty, ts_call(idl, v))
+            lines.append(f"    if ({nxt} === undefined) {{ {'return ' if ret != 'void' else ''}{call}; {'' if ret != 'void' else 'return; '}}}")
+        call = ts_wrap(idl, ret_ty, ts_call(idl, full))
+        lines.append(f"    {'return ' if ret != 'void' else ''}{call};")
+        lines.append("  }")
+        return lines
+    # Overloads. One declaration per arity built, then the implementation.
+    all_vs = sorted(vs, key=lambda v: (len(v.params), vs.index(v)))
+    for v in all_vs:
+        sig = [f"{p.name}: {ts_type(idl, p.ty, used_enums)}" for p in v.params]
+        lines.append(f"  {name}({', '.join(sig)}): {ret};")
+    width = max(len(v.params) for v in all_vs)
+    least = min(len(v.params) for v in all_vs)
+    impl = []
+    for i in range(width):
+        kinds = []
+        for v in all_vs:
+            if i < len(v.params):
+                t = ts_type(idl, v.params[i].ty, used_enums)
+                if t not in kinds:
+                    kinds.append(t)
+        opt = "?" if i >= least else ""
+        impl.append(f"a{i}{opt}: {' | '.join(kinds)}")
+    lines.append(f"  {name}({', '.join(impl)}): {ret} {{")
+    for n in range(width, least - 1, -1):
+        cands = [v for v in all_vs if len(v.params) == n]
+        if not cands:
+            continue
+        # Every argument past the fewest is tested, since the implementation
+        # takes each as optional and the raw call takes each as required.
+        cond = [f"a{i} !== undefined" for i in range(least, n)]
+        if len(cands) > 1:
+            sys.exit(f"two overloads of {name} take {n} arguments, which this generator cannot tell apart")
+        v = cands[0]
+        guards = []
+        for i, p in enumerate(v.params):
+            k = p.ty.kind(idl)
+            kinds_here = {ts_type(idl, w.params[i].ty, set()) for w in all_vs if i < len(w.params)}
+            if len(kinds_here) > 1:
+                want = {"num": "number", "str": "string", "bool": "boolean"}.get(k, "object")
+                guards.append(f'typeof a{i} === "{want}"')
+        args = []
+        for i, p in enumerate(v.params):
+            k = p.ty.kind(idl)
+            if k == "obj":
+                args.append(f"a{i}?.raw ?? null" if p.ty.nullable else f"a{i}.raw")
+            elif k == "dict":
+                for fname, fty, _r, _d in idl.dict_fields(p.ty.idl):
+                    fk = fty.kind(idl)
+                    if fk == "num":
+                        args.append(f"a{i}.{fname} ?? NaN")
+                    elif fk == "bool":
+                        args.append(f"a{i}.{fname} === undefined ? -1 : a{i}.{fname} ? 1 : 0")
+                    elif fk == "str":
+                        args.append(f"a{i}.{fname} ?? null")
+                    else:
+                        args.append(f"a{i}.{fname}?.raw ?? null")
+            else:
+                args.append(f"a{i}")
+        call = ts_wrap(idl, ret_ty, ts_call(idl, v, args))
+        test = " && ".join(cond + guards)
+        if test:
+            lines.append(f"    if ({test}) {{ {'return ' if ret != 'void' else ''}{call}; {'' if ret != 'void' else 'return; '}}}")
+        else:
+            lines.append(f"    {'return ' if ret != 'void' else ''}{call};")
+            break
+    else:
+        lines.append(f'    throw new TypeError("no overload of `{name}` takes these arguments");')
+    lines.append("  }")
+    return lines
+
+
+def write_ts(idl, built, variants, consts):
+    used_enums = set()
+    used_dicts = set()
+    for v in built:
+        for p in v.params:
+            if p.ty.kind(idl) == "dict":
+                used_dicts.add(p.ty.idl)
     lines = [
         "// The DOM, as the classes the Web platform names.",
         "//",
         "// Generated by `runtime/browser/genidl.py`; edit the generator, never",
         "// this. Each class holds one handle, which is a value the page keeps",
         "// and this side counts, so a program writes `element.textContent` and",
-        "// what crosses is an index and a string.",
+        "// what crosses is an index and a string. `X.from(e)` is how a program",
+        "// says the handle it holds as an `Element` is the `X` it knows it to be,",
+        "// which is what `as X` says in TypeScript's own `lib.dom`.",
         "",
         'import * as raw from "tsllvm:dom/raw";',
         "",
@@ -655,58 +1600,117 @@ def write_ts(idl, built, interfaces):
         "export type JsHandle = JsValue;",
         "",
     ]
+    body = []
     by_iface = {}
-    for m in built:
-        by_iface.setdefault(m.iface, []).append(m)
+    for v in built:
+        by_iface.setdefault(v.member.iface, []).append(v)
     for iface in INTERFACES:
         base = idl.bases.get(iface)
-        extends = f" extends {base}" if base in interfaces else ""
-        lines.append(f"export class {iface}{extends} {{")
+        extends = f" extends {base}" if base in idl.wanted else ""
+        root = root_of(idl, iface)
+        body.append(f"export class {iface}{extends} {{")
         if not extends:
-            lines.append("  readonly raw: JsHandle;")
-            lines.append("  constructor(raw: JsHandle) { this.raw = raw; }")
+            body.append("  readonly raw: JsHandle;")
+            body.append("  constructor(raw: JsHandle) { this.raw = raw; }")
+        else:
+            body.append(f"  static from(v: {root}): {iface} {{ return new {iface}(v.raw); }}")
         if iface == "EventTarget":
-            lines.append("  /// A listener, which is a closure this side keeps and a number the")
-            lines.append("  /// page holds: a function is not a value a page's table can hold, so")
-            lines.append("  /// what crosses is that number and what comes back is the event as a")
-            lines.append("  /// handle. The answer is the number `removeEventListener` takes.")
-            lines.append("  addEventListener(type: string, listener: (event: Event) => void, once = false): number {")
-            lines.append("    return raw.addEventListener(this.raw, type, (h: JsHandle) => listener(new Event(h)), once);")
-            lines.append("  }")
-            lines.append("  removeEventListener(type: string, id: number): void {")
-            lines.append("    raw.removeEventListener(this.raw, type, id);")
-            lines.append("  }")
-        for m in by_iface.get(iface, []):
-            ret = ts_ty(idl, m.ret, interfaces, True) if m.ret is not None else "void"
-            args = ", ".join(f"{name}: {ts_ty(idl, ty, interfaces, False)}" for name, ty in m.params)
-            call_args = "".join(", " + ts_arg(idl, name, ty, interfaces) for name, ty in m.params)
-            wrap_open, wrap_close = "", ""
-            if m.ret is not None and m.ret.kind(idl.enums, interfaces) == "object":
-                name = m.ret.idl if m.ret.idl in interfaces else None
-                if name:
-                    wrap_open, wrap_close = f"wrap{name}(", ")"
-            if m.kind == "attr":
-                lines.append(f"  get {m.name}(): {ret} {{ return {wrap_open}raw.{m.fn}(this.raw){wrap_close}; }}")
-            elif m.kind == "attr-set":
-                arg = ts_arg(idl, "value", m.params[0][1], interfaces)
-                lines.append(f"  set {m.name}(value: {ts_ty(idl, m.params[0][1], interfaces, False)}) {{ raw.{m.fn}(this.raw, {arg}); }}")
-            elif ret == "void":
-                lines.append(f"  {m.name}({args}): void {{ raw.{m.fn}(this.raw{call_args}); }}")
-            else:
-                lines.append(f"  {m.name}({args}): {ret} {{ return {wrap_open}raw.{m.fn}(this.raw{call_args}){wrap_close}; }}")
+            body.append("  /// A listener, which is a closure this side keeps and a number the")
+            body.append("  /// page holds: a function is not a value a page's table can hold, so")
+            body.append("  /// what crosses is that number and what comes back is the event as a")
+            body.append("  /// handle. The answer is the number `removeEventListener` takes.")
+            body.append("  addEventListener(type: string, listener: (event: Event) => void, once = false): number {")
+            body.append("    return raw.addEventListener(this.raw, type, (h: JsHandle) => listener(new Event(h)), once);")
+            body.append("  }")
+            body.append("  removeEventListener(type: string, id: number): void {")
+            body.append("    raw.removeEventListener(this.raw, type, id);")
+            body.append("  }")
+        if iface == "Window":
+            body.append("  /// A frame callback, fired once at the display's next frame with the")
+            body.append("  /// page's own timestamp; the answer is what `cancelAnimationFrame` takes.")
+            body.append("  requestAnimationFrame(callback: (time: number) => void): number {")
+            body.append("    return raw.requestAnimationFrame(this.raw, callback);")
+            body.append("  }")
+            body.append("  cancelAnimationFrame(handle: number): void { raw.cancelAnimationFrame(this.raw, handle); }")
+        for c in consts:
+            if c.iface == iface:
+                body.append(f"  static readonly {c.name} = {c.why};")
+        vs = by_iface.get(iface, [])
+        attrs = [v for v in vs if v.member.kind == "attr"]
+        setters = {v.member.name: v for v in vs if v.member.kind == "attr-set"}
+        for v in attrs:
+            m = v.member
+            ret = ts_ret(idl, m.ret)
+            body.append(f"  get {m.name}(): {ret} {{ return {ts_wrap(idl, m.ret, ts_call(idl, v))}; }}")
+            s = setters.pop(m.name, None)
+            if s is not None:
+                p = s.params[0]
+                body.append(f"  set {m.name}(value: {ts_type(idl, p.ty, used_enums)}) {{ {ts_call(idl, s)}; }}")
+        for s in setters.values():
+            p = s.params[0]
+            body.append(f"  set {s.member.name}(value: {ts_type(idl, p.ty, used_enums)}) {{ {ts_call(idl, s)}; }}")
+        ops = {}
+        for v in vs:
+            if v.member.kind == "op":
+                ops.setdefault(v.member.name, []).append(v)
+        for name, group in ops.items():
+            if iface == "Document" and name == "createElement":
+                body.extend(create_element_lines(idl, group, used_enums))
+                continue
+            body.extend(method_lines(idl, name, group, used_enums))
+        body.append("}")
+        body.append("")
+    for iface in INTERFACES:
+        body.append(f"function wrap{iface}(h: JsHandle | null): {iface} | null {{")
+        body.append(f"  return h === null ? null : new {iface}(h);")
+        body.append("}")
+    body.append("")
+    body.append("/// The page itself, and the document in it. A handle has to come from")
+    body.append("/// somewhere, and these two are where: everything else is reached")
+    body.append("/// through them.")
+    body.append("export const window = new Window(raw.window());")
+    body.append("export const document = new Document(raw.document());")
+    # The dictionaries and enums the classes above name, written after the
+    # classes have said which they use.
+    for name in sorted(used_dicts):
+        lines.append(f"export interface {name} {{")
+        for fname, fty, required, _default in idl.dict_fields(name):
+            lines.append(f"  {fname}{'' if required else '?'}: {ts_type(idl, fty, used_enums)};")
         lines.append("}")
         lines.append("")
-    for iface in INTERFACES:
-        lines.append(f"function wrap{iface}(h: JsHandle | null): {iface} | null {{")
-        lines.append(f"  return h === null ? null : new {iface}(h);")
-        lines.append("}")
-    lines.append("")
-    lines.append("/// The page itself, and the document in it. A handle has to come from")
-    lines.append("/// somewhere, and these two are where: everything else is reached")
-    lines.append("/// through them.")
-    lines.append("export const window = new Window(raw.window());")
-    lines.append("export const document = new Document(raw.document());")
-    (ROOT / "lib/@tsllvm/dom/index.ts").write_text("\n".join(lines) + "\n")
+    for name in sorted(used_enums):
+        values = " | ".join(f'"{v}"' for v in idl.enums[name])
+        lines.append(f"export type {name} = {values};")
+    if used_enums:
+        lines.append("")
+    (ROOT / "lib/@tsllvm/dom/index.ts").write_text("\n".join(lines + body) + "\n")
+
+
+def create_element_lines(idl, group, used_enums):
+    """`createElement`, whose answer is the class the tag names: what
+    TypeScript's `lib.dom` declares, and a page's document makes the same
+    decision, so the class here is the element's own rather than a view
+    over it. The tag is folded to lower case as an HTML document folds it."""
+    v = min(group, key=lambda v: len(v.params))
+    lines = []
+    for tag in sorted(TAGS):
+        if TAGS[tag] in idl.wanted:
+            lines.append(f'  createElement(tagName: "{tag}"): {TAGS[tag]};')
+    lines.append("  createElement(tagName: string): HTMLElement;")
+    lines.append("  createElement(tagName: string): HTMLElement {")
+    lines.append(f"    const h = {ts_call(idl, v, ['tagName'])};")
+    lines.append("    switch (tagName.toLowerCase()) {")
+    by_class = {}
+    for tag in sorted(TAGS):
+        if TAGS[tag] in idl.wanted:
+            by_class.setdefault(TAGS[tag], []).append(tag)
+    for cls, tags in sorted(by_class.items()):
+        cases = " ".join(f'case "{t}":' for t in tags)
+        lines.append(f"      {cases} return new {cls}(h);")
+    lines.append("      default: return new HTMLElement(h);")
+    lines.append("    }")
+    lines.append("  }")
+    return lines
 
 
 if __name__ == "__main__":

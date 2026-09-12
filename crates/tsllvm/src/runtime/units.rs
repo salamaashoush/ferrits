@@ -548,9 +548,7 @@ pub const BROWSER_ABSENT: &[(&str, &str)] = &[
     ("http.c", "`node:http`'s server: a page listens for nothing"),
     ("httpc.c", "`node:http`'s client: a page opens no socket, and `fetch` there is the page's own"),
     ("http2.c", "`node:http2`: a page opens no socket; the browser speaks HTTP/2 for `fetch` itself"),
-    ("ws.c", "`WebSocket`: a page has one of its own and this build does not reach it yet"),
-    ("sse.c", "server-sent events: a page opens no socket"),
-    ("eventsource.c", "`EventSource`: a page has one of its own and this build does not reach it yet"),
+    ("ws.c", "`WebSocketServer`: a page listens for nothing; `WebSocket` there is the page's own"),
     ("pg.c", "`tsllvm:sql`: a page opens no socket, so there is no server to reach"),
 ];
 
@@ -561,7 +559,7 @@ pub const BROWSER_ABSENT: &[(&str, &str)] = &[
 /// answers the two entry points it would have. `driver::wasm_refusal` reads
 /// what a unit here defines and takes those names back off the absent list,
 /// so a program that fetches is refused under preview 1 and built here.
-pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "dom.c", "dom_api.c"];
+pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "ws_web.c", "dom.c", "dom_api.c"];
 
 /// The vendored directories no WASI build carries.
 pub const WASM_ABSENT_VENDOR: &[&str] = &["vendor/raylib/", "vendor/raygui/", "vendor/termbox2/"];
@@ -590,10 +588,10 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 87] = [
+pub const RUNTIME_UNITS: [&str; 88] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "symbol.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "formdata.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
-    "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "message.c", "http.c", "httpc.c", "fetch_web.c", "dom.c", "dom_api.c", "ws.c", "sse.c", "eventsource.c",
+    "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "message.c", "http.c", "httpc.c", "fetch_web.c", "dom.c", "dom_api.c", "ws.c", "ws_web.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "wasi1.c", "wasi2.c", "wasi3.c", "wasi3_http.c", "wasi3_send.c", "tui.c", "pty.c", "assert.c",
     // The structured clone's runtime half: the memo, and the three array
