@@ -26,6 +26,14 @@
 // standard streams flushed first.
 TS_WEB_IMPORT("request_frame") void tsi_web_request_frame(void);
 
+// A nested pump with nothing left to run, waiting for something only the
+// page can deliver: a response, a frame, an event, a timer `ms` away (or -1
+// for none). Under JSPI the page suspends the module here and answers 1
+// when it has delivered something; without it, or where the wait is not
+// one it can take, it answers 0 at once and the pump exits 13 as node does
+// for an unsettled wait.
+TS_WEB_IMPORT("wait") int32_t tsi_web_wait(double ms);
+
 // The window, which is a canvas. `canvas_init` makes the WebGL 2 context
 // and answers 0 where the page has none. The size is the screen's, in CSS
 // pixels, and `scale` is what the backing store is multiplied by: the

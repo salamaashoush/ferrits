@@ -1005,12 +1005,34 @@ seconds at 59.6 fps in a headless page while a 16 ms interval ticked 182
 times of 188 expected, against 60.0 and 180 of 187 on the desktop. In a
 Chrome window with the GPU, `examples/gfx/bounce.ts` shows 60 FPS by
 raylib's own counter, and 10 under SwiftShader, which is why the pacing
-check is held at thirty and a headed run gets the GPU. Neither ASYNCIFY
-nor JSPI is used: the first doubles the code it touches, the second ships
-in Chrome alone, and the re-entrant turn needs neither. What JSPI would buy
-is the three nested pumps left, `Promise.any`, a task group's join and
-`WASI.handle`'s send, which under this target exit 13 as they do under a
-WASI runtime with nothing to wake them.
+check is held at thirty and a headed run gets the GPU. ASYNCIFY is not
+used: it doubles the code it touches, and the re-entrant turn needs it for
+nothing.
+
+**JSPI is for the three nested pumps.** `Promise.any`, `Promise.allSettled`
+and a task group's join wait inside a call rather than at an `await`, and
+natively they pump the loop until the promise settles. In a page that pump
+has nothing to run the moment what it waits for is the page's to deliver,
+a response, a frame, a timer, and it exited 13 there. With JavaScript
+Promise Integration the page suspends the module at that point instead:
+the pump runs everything ready and every due timer, then calls `wait` with
+the next timer's distance, a `WebAssembly.Suspending` import that answers a
+promise, and the page resolves it after its next delivery into the module,
+or after that many milliseconds, whichever is first; the pump resumes from
+the call and looks again. The entries that run the program's own code,
+`__main_void`, the turn, a DOM listener or frame callback and a socket's
+events, are wrapped with `WebAssembly.promising` so an activation may
+suspend inside one, and `guard` reads what an export answered through
+`after`, which is the value or a promise of it. Three refusals keep it
+sound, each written where the program's output goes before the exit 13 node
+would give: a browser without JSPI; a second wait while one is suspended,
+since two suspended activations would share the one shadow stack in linear
+memory and the first to resume would write over the second's frames; and a
+wait inside a listener the program dispatched itself, where a frame of the
+page's sits between the export and the import and cannot be suspended
+across. `tests/browser/jspi.ts` holds all three pumps, inside the top level
+and inside a turn. Chrome ships JSPI; Firefox has it behind a preference
+the runner's profile sets; Safari has it in progress.
 
 **The window is a canvas and a seam.** `runtime/browser/platforms/rcore_web.c`
 is raylib's platform over the page, taken by `rcore.c` through the
@@ -1311,8 +1333,9 @@ whose constructors take a callback, which is the listener mechanism under
 another name; then the interfaces not vendored yet, `CSSStyleSheet`,
 `FileList` and `Animation` among them; the indexers, `list[i]` and `for
 (const n of list)`, which want an indexer and an iterator on the class.
-JSPI for the three nested pumps. A gamepad in the gate, which wants a pad
-the page can be handed and no headless browser has one. And Safari, which
+A gamepad in the gate, which wants a pad the page can be handed and no
+headless browser has one. A second suspended activation under JSPI, which
+wants a shadow stack per activation, wasi-libc having one. And Safari, which
 has no headless mode and no build for this machine: Firefox runs every
 page fixture and the graphics and audio gates under `TSLLVM_BROWSER=firefox`,
 measured on 155.0.1, and Safari is a browser a person opens the page in.

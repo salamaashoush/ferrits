@@ -1486,13 +1486,38 @@ static void open_check_phase(TsLoop *lp);
 // five places it is asked, so `await new Promise(done =>
 // process.nextTick(done))` decided the program had deadlocked and exited 13
 // without a word: a queued tick is work, and it is the work that settles it.
+#if TS_BROWSER
+#include "browser/host.h"
+void ts_loop_pump(double ms);
+
+// A page cannot wait, and a nested pump is a wait: everything ready now and
+// every due timer runs, and what is left is something only the page can
+// deliver. So the pump asks the page to suspend it, with the next timer's
+// distance so the page can wake it for that too, and continues from here
+// when the page has delivered something. That is JSPI, and where the
+// browser has not got it, or the wait is one the page cannot take, the
+// answer is 0 and the exit is node's 13, the page having said why.
+static int web_nested_wait(TsLoop *lp) {
+  ts_loop_pump(0);
+  double ms = timers_live(lp) ? lp->timers[0]->due_ms - now_ms_f() : -1;
+  return tsi_web_wait(ms < 0 && timers_live(lp) ? 0 : ms);
+}
+#endif
+
 static void await_settled(TsPromise *p) {
   TsLoop *lp = cur_loop();
   while (!p->state) {
+#if TS_BROWSER
+    if (!web_nested_wait(lp)) {
+      if (p->state) break;
+      exit(13);
+    }
+#else
     if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
         && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
+#endif
   }
 }
 
@@ -2458,10 +2483,17 @@ int64_t ts_promise_any_wait(TsArray *ps) {
   TsGroupWait *g = group_new(ps, TS_GROUP_ANY, NULL, 0);
   group_arm(g);
   while (!g->good && g->pending > 0) {
+#if TS_BROWSER
+    if (!web_nested_wait(lp)) {
+      if (g->good || g->pending == 0) break;
+      exit(13);
+    }
+#else
     if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
         && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
+#endif
   }
   int64_t at = -1;
   for (int64_t i = 0; i < ps->len; i++) {
@@ -3584,8 +3616,16 @@ static int32_t group_wait(TsGroup *g, int stop_on_error) {
       if (!g->kids[i]->state) pending++;
     }
     if (!pending) return -1;
+#if TS_BROWSER
+    if (!web_nested_wait(lp)) {
+      int32_t still = 0;
+      for (int32_t i = 0; i < g->nkids; i++) still += !g->kids[i]->state;
+      if (still) exit(13);
+    }
+#else
     if (!lp->ready_head && !lp->timers) exit(13);
     pump_once(1);
+#endif
   }
 }
 

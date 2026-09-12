@@ -71,6 +71,12 @@ class Host {
     this.frames = new Map();
     this.nextPromise = 1;
     this.sockets = new Map();
+    // JSPI: whether this browser can suspend the module, the one activation
+    // suspended at a time, and what wakes it.
+    this.jspi = typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
+    this.suspended = false;
+    this.waiters = [];
+    this.saidNoJspi = false;
     this.trace = null;
     this.nextIno = 1;
     this.root = this.mkdir();
@@ -127,14 +133,87 @@ class Host {
       imports.dom = (await import("./tsllvm-dom.js")).imports(this);
     }
     const instance = await WebAssembly.instantiate(module, imports);
-    this.exports = instance.exports;
+    this.exports = this.promising(instance.exports);
     this.memory = instance.exports.memory;
     this.guard(() => {
       this.exports._initialize();
-      const code = this.exports.__main_void();
-      if (code !== 0) throw new ExitStatus(code);
-      this.schedule(this.exports.tsllvm_turn());
+      return this.after(this.exports.__main_void(), (code) => {
+        if (code !== 0) throw new ExitStatus(code);
+        return this.turn();
+      });
     });
+  }
+
+  // The entries that run the program's own code, wrapped so that a nested
+  // pump inside one may suspend: `WebAssembly.promising` makes each answer a
+  // promise, settled when the call has run to its end, suspended or not.
+  // Everything else the page calls is a delivery that queues work for the
+  // next turn and needs no wrapping. Without JSPI the exports are as they
+  // are and `after` reads their answers directly.
+  promising(exports) {
+    if (!this.jspi) return exports;
+    const out = Object.assign({}, exports);
+    for (const name of ["__main_void", "tsllvm_turn", "tsllvm_dom_fire", "tsllvm_dom_frame",
+      "tsllvm_ws_open", "tsllvm_ws_message", "tsllvm_ws_error", "tsllvm_ws_close"]) {
+      if (typeof exports[name] === "function") out[name] = WebAssembly.promising(exports[name]);
+    }
+    return out;
+  }
+
+  // What an export answered, or a promise of it under JSPI, handed to `f`
+  // either way.
+  after(v, f) {
+    return v && typeof v.then === "function" ? v.then(f) : f(v);
+  }
+
+  // One turn and the timer it asks for.
+  turn() {
+    return this.after(this.exports.tsllvm_turn(), (ms) => this.schedule(ms));
+  }
+
+  // A nested pump asking to be suspended until the page has delivered
+  // something, or for `ms` at most where a timer is that far away. Refused,
+  // with the reason written where the program's own output goes, where the
+  // browser has no JSPI, where another wait is already suspended (two
+  // suspended activations would share one shadow stack), where the pump is
+  // inside a call the program made from a listener it dispatched itself (a
+  // page's frame sits between the two and cannot be suspended across), and
+  // where nothing the page holds could ever wake it, which is node's exit 13.
+  wait(ms) {
+    let why = null;
+    if (!this.jspi) why = "this browser has no JavaScript Promise Integration, so a nested wait cannot be suspended";
+    else if (this.suspended) why = "a second nested wait while one is suspended, which one stack cannot hold";
+    else if (this.depth > 1) why = "a nested wait inside a listener the program dispatched itself";
+    else if (this.pending === 0 && this.timer === null && ms < 0 && this.listeners.size === 0) why = "nothing the page holds could settle it";
+    if (why !== null) {
+      if (!this.saidNoJspi) {
+        this.saidNoJspi = true;
+        this.write(2, new TextEncoder().encode(`tsllvm: the program waits inside a call for something only the page can deliver, and ${why}\n`));
+      }
+      return 0;
+    }
+    this.suspended = true;
+    return new Promise((resolve) => {
+      let done = false;
+      const wake = () => {
+        if (done) return;
+        done = true;
+        this.suspended = false;
+        if (handle !== null) clearTimeout(handle);
+        resolve(1);
+      };
+      const handle = ms >= 0 ? setTimeout(wake, ms) : null;
+      this.waiters.push(wake);
+    });
+  }
+
+  // Something was delivered into the module: a suspended pump gets to look
+  // again. A wake with nothing for it costs one check and one more wait.
+  wake() {
+    if (!this.waiters.length) return;
+    const ws = this.waiters;
+    this.waiters = [];
+    for (const w of ws) w();
   }
 
   // Every entry into the module goes through this: an exit unwinds to
@@ -143,18 +222,28 @@ class Host {
   guard(f) {
     if (this.finished) return;
     this.depth++;
+    let r;
     try {
-      f();
+      r = f();
     } catch (e) {
-      if (e instanceof ExitStatus) {
-        this.finish(e.code);
-      } else {
-        console.error(e);
-        this.write(2, new TextEncoder().encode(String(e && e.stack ? e.stack : e) + "\n"));
-        this.finish(1);
-      }
+      this.died(e);
     } finally {
       this.depth--;
+    }
+    // Under JSPI an entry that suspended answers a promise, and what it
+    // throws later arrives as a rejection; the delivery itself has
+    // happened, so a pump suspended elsewhere may look again.
+    if (r && typeof r.then === "function") r.then(() => this.wake(), (e) => this.died(e));
+    this.wake();
+  }
+
+  died(e) {
+    if (e instanceof ExitStatus) {
+      this.finish(e.code);
+    } else {
+      console.error(e);
+      this.write(2, new TextEncoder().encode(String(e && e.stack ? e.stack : e) + "\n"));
+      this.finish(1);
     }
   }
 
@@ -173,12 +262,12 @@ class Host {
       if (this.pending === 0) this.finish(0);
       return;
     }
-    this.timer = setTimeout(() => this.turn(), ms);
+    this.timer = setTimeout(() => this.tick(), ms);
   }
 
-  turn() {
+  tick() {
     this.timer = null;
-    this.guard(() => this.schedule(this.exports.tsllvm_turn()));
+    this.guard(() => this.turn());
   }
 
   finish(code) {
@@ -651,10 +740,11 @@ class Host {
           self.pending--;
           self.guard(() => {
             self.exports.tsllvm_frame();
-            self.schedule(self.exports.tsllvm_turn());
+            return self.turn();
           });
         });
       },
+      wait: self.jspi ? new WebAssembly.Suspending((ms) => self.wait(ms)) : (ms) => self.wait(ms),
       canvas_init: (width, height, scale) => self.canvasInit(width, height, scale) ? 1 : 0,
       canvas_size: (wp, hp) => {
         const v = self.view();
@@ -894,7 +984,7 @@ class Host {
           if (ptr === 0) throw new Error("tsllvm: no room for the dropped paths");
           new Uint8Array(this.memory.buffer, ptr, bytes.length).set(bytes);
           this.exports.tsllvm_drop(paths.length, bytes.length);
-          this.schedule(this.exports.tsllvm_turn());
+          return this.turn();
         });
       });
     });
@@ -1011,7 +1101,7 @@ class Host {
       });
     } finally {
       this.pending--;
-      if (!this.finished) this.guard(() => this.schedule(this.exports.tsllvm_turn()));
+      if (!this.finished) this.guard(() => this.turn());
     }
   }
 
@@ -1021,7 +1111,7 @@ class Host {
     if (!this.fetches.has(id) || this.finished) return;
     this.guard(() => {
       f();
-      this.schedule(this.exports.tsllvm_turn());
+      return this.turn();
     });
   }
 
@@ -1048,19 +1138,15 @@ class Host {
     this.sockets.set(id, ws);
     const into = (f) => {
       if (!this.sockets.has(id) || this.finished) return;
-      this.guard(() => {
-        f();
-        this.schedule(this.exports.tsllvm_turn());
-      });
+      this.guard(() => this.after(f(), () => this.turn()));
     };
     const enc = new TextEncoder();
-    ws.addEventListener("open", () => into(() => {
-      this.exports.tsllvm_ws_open(id, this.wsGive(enc.encode(`${ws.protocol}\n${ws.extensions}`)));
-    }));
+    ws.addEventListener("open", () => into(() =>
+      this.exports.tsllvm_ws_open(id, this.wsGive(enc.encode(`${ws.protocol}\n${ws.extensions}`)))));
     ws.addEventListener("message", (e) => into(() => {
       const text = typeof e.data === "string";
       const bytes = text ? enc.encode(e.data) : new Uint8Array(e.data);
-      this.exports.tsllvm_ws_message(id, this.wsGive(bytes), text ? 0 : 1);
+      return this.exports.tsllvm_ws_message(id, this.wsGive(bytes), text ? 0 : 1);
     }));
     ws.addEventListener("error", () => into(() => this.exports.tsllvm_ws_error(id)));
     ws.addEventListener("close", (e) => {
@@ -1068,10 +1154,9 @@ class Host {
       this.sockets.delete(id);
       this.pending--;
       if (this.finished) return;
-      this.guard(() => {
-        this.exports.tsllvm_ws_close(id, e.code, this.wsGive(enc.encode(e.reason)), e.wasClean ? 1 : 0);
-        this.schedule(this.exports.tsllvm_turn());
-      });
+      this.guard(() => this.after(
+        this.exports.tsllvm_ws_close(id, e.code, this.wsGive(enc.encode(e.reason)), e.wasClean ? 1 : 0),
+        () => this.turn()));
     });
     return 0;
   }
@@ -1256,10 +1341,7 @@ class Host {
         this.exports.tsllvm_dom_fire(id, this.hold(event));
         return;
       }
-      this.guard(() => {
-        this.exports.tsllvm_dom_fire(id, this.hold(event));
-        this.schedule(this.exports.tsllvm_turn());
-      });
+      this.guard(() => this.after(this.exports.tsllvm_dom_fire(id, this.hold(event)), () => this.turn()));
     };
     this.listeners.set(id, { node, type, f });
     node.addEventListener(type, f, { once: once !== 0 });
@@ -1336,7 +1418,7 @@ class Host {
       } else {
         this.exports.tsllvm_dom_settle(id, 1, 0, 0);
       }
-      this.schedule(this.exports.tsllvm_turn());
+      return this.turn();
     });
   }
 
@@ -1348,10 +1430,7 @@ class Host {
     const handle = requestAnimationFrame((t) => {
       this.frames.delete(id);
       this.pending--;
-      this.guard(() => {
-        this.exports.tsllvm_dom_frame(id, t);
-        this.schedule(this.exports.tsllvm_turn());
-      });
+      this.guard(() => this.after(this.exports.tsllvm_dom_frame(id, t), () => this.turn()));
     });
     this.frames.set(id, handle);
   }
