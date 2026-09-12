@@ -23,3 +23,5 @@ await r.step("two", async () => {
   r.order.push("two");
 });
 console.log(r.order.join(","));
+
+export {};
