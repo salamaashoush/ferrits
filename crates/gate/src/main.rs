@@ -18,6 +18,7 @@ mod oracle;
 mod proc;
 mod program;
 mod sched;
+mod test262;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -81,6 +82,7 @@ USAGE
                               site/src/data/ledger.json and the counts in docs/roadmap.md
     gate list                 the groups and what each holds
     gate bench [...]          the benchmarks; `gate bench --help`
+    gate test262 PATH         attempt a local Test262 corpus; diagnostic report
     gate tui-update           rewrite the terminal golden files from the scenes
     gate cache [stats|clear]  what the gate remembers between runs
 
@@ -93,6 +95,7 @@ OPTIONS
     --timeout S        the wall-clock limit per program (default 60)
     --json PATH        write every result as JSON (default target/gate/last.json)
     --junit PATH       write a JUnit report
+    --test262 PATH     additionally attempt Test262 from PATH (never enabled by default)
 "
     );
     std::process::exit(2)
@@ -110,6 +113,7 @@ struct Args {
     timeout: Duration,
     json: Option<PathBuf>,
     junit: Option<PathBuf>,
+    test262: Option<String>,
     rest: Vec<String>,
 }
 
@@ -126,6 +130,7 @@ fn parse(argv: &[String]) -> Args {
         timeout: Duration::from_secs(60),
         json: None,
         junit: None,
+        test262: None,
         rest: Vec::new(),
     };
     let mut it = argv.iter();
@@ -146,6 +151,7 @@ fn parse(argv: &[String]) -> Args {
             }
             "--json" => a.json = Some(PathBuf::from(value(&mut it, arg))),
             "--junit" => a.junit = Some(PathBuf::from(value(&mut it, arg))),
+            "--test262" => a.test262 = Some(value(&mut it, arg)),
             "--profile" => {
                 a.profile = Some(match value(&mut it, arg).as_str() {
                     "check" => Profile::Check,
@@ -158,7 +164,7 @@ fn parse(argv: &[String]) -> Args {
                 fatal(&format!("unknown option {s}; `gate --help`"))
             }
             s if a.command.is_empty() => a.command = s.to_string(),
-            s if a.command == "bench" || a.command == "cache" || a.command == "ledger" => a.rest.push(s.to_string()),
+            s if matches!(a.command.as_str(), "bench" | "cache" | "ledger" | "test262") => a.rest.push(s.to_string()),
             s => a.groups.push(s.to_string()),
         }
     }
@@ -218,7 +224,7 @@ fn main() {
     let profile = match args.command.as_str() {
         "check" => args.profile.unwrap_or(Profile::Check),
         "ready" | "full" => args.profile.unwrap_or(Profile::Full),
-        "run" | "bench" | "tui-update" | "ledger" => args.profile.unwrap_or(Profile::Check),
+        "run" | "bench" | "tui-update" | "ledger" | "test262" => args.profile.unwrap_or(Profile::Check),
         other => fatal(&format!("no command called {other}; `gate --help`")),
     };
     let jobs = args.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get));
@@ -238,6 +244,11 @@ fn main() {
     }
     if args.command == "ledger" {
         let ok = ledger::main(&ctx, &args.rest);
+        std::process::exit(i32::from(!ok));
+    }
+    if args.command == "test262" {
+        let path = args.json.clone().unwrap_or_else(|| ctx.root.join("target/gate/test262.json"));
+        let ok = test262::run(&ctx, &args.rest, args.filter.as_deref(), &path, args.junit.as_deref());
         std::process::exit(i32::from(!ok));
     }
 
@@ -286,7 +297,11 @@ fn main() {
     if let Some(p) = &args.junit {
         sched::write_junit(&results, p);
     }
-    let ok = sched::report(&ctx, &results, started);
+    let mut ok = sched::report(&ctx, &results, started);
+    if let Some(corpus) = args.test262 {
+        let report = json.with_extension("test262.json");
+        ok &= test262::run(&ctx, &[corpus], args.filter.as_deref(), &report, None);
+    }
     std::process::exit(i32::from(!ok));
 }
 
@@ -295,4 +310,16 @@ fn cache_root() -> PathBuf {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         home.join(".cache").join("tsllvm-gate")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test262_requires_explicit_opt_in() {
+        let default = super::parse(&["ready".into()]);
+        assert!(default.test262.is_none());
+        let enabled = super::parse(&["ready".into(), "--test262".into(), "/tmp/test262".into()]);
+        assert_eq!(enabled.command, "ready");
+        assert_eq!(enabled.test262.as_deref(), Some("/tmp/test262"));
+    }
 }

@@ -48,6 +48,29 @@ hashed "no such file" 4,200 times a run and called it reproducible.
 
 ## The shape
 
+Test262 is disabled in the default gate. `cargo gate ready --test262
+/path/to/test262` explicitly adds it after the normal checks and writes a
+separate `last.test262.json` report beside the ordinary report.
+`cargo gate test262 /path/to/test262 --json target/gate/test262.json` attempts
+every test in a local Test262 checkout. `-k` selects paths or variants;
+`--profile ready` uses release program builds. The checkout is not modified.
+Python 3 reads metadata through Test262's own packaging parser; Rust runs the
+checks through the existing scheduler, compiler cache and process timeouts.
+Files containing `_FIXTURE` are dependencies rather than standalone tests.
+Strict, non-strict, module and raw variants follow the upstream flags. There
+is no feature filter, including for staging or ECMA-402.
+
+This command currently exits unsuccessfully because its environment is
+incomplete. It preserves the upstream assertion harness and executes every
+successfully compiled program, but cannot yet install Test262's global script
+environment and host API. Even an exit-zero program is classified as
+`executed-host-incomplete`. A compiler error is never accepted as an expected
+negative result without phase and exception-type evidence. Reports retain
+metadata, source revision and dirty status, selection counts, diagnostics and
+the host limitations. These are execution diagnostics, not certified passes.
+The ordinary `ready` profile does not implicitly download or run this external
+corpus; the runner's own regression tests run in the workspace unit group.
+
 One Rust binary, `cargo gate`, a workspace member with the compiler's lints
 and two dependencies the compiler already carries. It is not the compiler's
 own test runner on purpose: a gate that tests the compiler with the thing
