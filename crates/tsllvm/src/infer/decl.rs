@@ -8030,11 +8030,17 @@ impl<'a> Infer<'a> {
             let mut implemented: HashSet<String> = HashSet::default();
             for el in &class.body.body {
                 if let ClassElement::MethodDefinition(m) = el
-                    && m.kind == MethodDefinitionKind::Method
                     && m.value.body.is_some()
-                    && let Some(n) = self.key_name(&m.key)
                 {
-                    implemented.insert(n);
+                    // A constructor's overloads are filed under the same rule
+                    // and under `constructor`, which no method may be called.
+                    if m.kind == MethodDefinitionKind::Constructor {
+                        implemented.insert("constructor".to_string());
+                    } else if m.kind == MethodDefinitionKind::Method
+                        && let Some(n) = self.key_name(&m.key)
+                    {
+                        implemented.insert(n);
+                    }
                 }
             }
             for el in &class.body.body {
@@ -8266,6 +8272,28 @@ impl<'a> Infer<'a> {
                                         m.span,
                                         "a constructor cannot take a rest parameter yet",
                                     );
+                                }
+                                // An overload signature beside the
+                                // implementation: one of the argument lists
+                                // `new X` accepts. Recorded and not built, as
+                                // a method's is, since the implementation is
+                                // the only one of them with a body to run and
+                                // its parameters are what the object's layout
+                                // is read from.
+                                if f.body.is_none() && implemented.contains("constructor") {
+                                    let over = Overload {
+                                        params: params.clone(),
+                                        min_args: required_args(&f.params),
+                                        rest: f.params.rest.is_some(),
+                                        ret: Ty::Class(name.to_string()),
+                                        predicate: None,
+                                    };
+                                    self.a
+                                        .overloads
+                                        .entry(format!("{name}.constructor"))
+                                        .or_default()
+                                        .push(over);
+                                    continue;
                                 }
                                 // A parameter written `public`, `private`,
                                 // `protected` or `readonly` declares a field

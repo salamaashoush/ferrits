@@ -3528,7 +3528,15 @@ impl<'a> Infer<'a> {
         let Some(flat) = self.flat_arguments(&n.arguments, n.span) else {
             return Ty::Class(cname);
         };
-        if flat.len() < min || flat.len() > params.len() {
+        // The signatures declared beside the constructor say which argument
+        // lists `new X` accepts, exactly as a method's overloads do. The
+        // implementation still governs what runs and the object's layout: its
+        // parameter list is the union of theirs, so a call one of these
+        // accepts is one it accepts too, and the arity below is the
+        // implementation's own, which a matched signature has already
+        // answered.
+        let matched = self.ctor_overloads(&cname, &flat, n.span);
+        if matched != Some(true) && (flat.len() < min || flat.len() > params.len()) {
             self.err(
                 n.span,
                 format!(
@@ -6382,6 +6390,51 @@ impl<'a> Infer<'a> {
         self.errors.truncate(before);
         self.type_params.truncate(depth);
         inst
+    }
+
+    /// A construction against the signatures a class declares beside its
+    /// constructor: `Some(true)` where one took these arguments, `Some(false)`
+    /// where the class declares some and none did, which it has said, and
+    /// `None` where the class declares none and the implementation is the
+    /// whole of what it accepts.
+    fn ctor_overloads(
+        &mut self, cname: &str, flat: &[Flat<'a>], span: Span,
+    ) -> Option<bool> {
+        let overloads = self.a.overloads.get(&format!("{cname}.constructor"))?.clone();
+        // A spread stands for however many arguments it holds, so there is no
+        // count here to match a signature against.
+        let args: Vec<&'a Expression<'a>> = flat
+            .iter()
+            .filter_map(|f| match f {
+                Flat::Expr(e) => Some(*e),
+                _ => None,
+            })
+            .collect();
+        if args.len() != flat.len() {
+            return None;
+        }
+        let (fits, got) = self.overload_fit(&args, &overloads, None);
+        if fits.is_some() {
+            return Some(true);
+        }
+        let shapes: Vec<String> = overloads
+            .iter()
+            .map(|o| {
+                let ps: Vec<String> =
+                    o.params.iter().map(|p| self.a.show(p).to_string()).collect();
+                format!("({})", ps.join(", "))
+            })
+            .collect();
+        let shown: Vec<String> = got.iter().map(|g| self.a.show(g).to_string()).collect();
+        self.err(
+            span,
+            format!(
+                "no overload of `new {cname}` takes ({}); it is declared as {}",
+                shown.join(", "),
+                shapes.join(" and ")
+            ),
+        );
+        Some(false)
     }
 
     /// A call against the signatures an overload set declares.
