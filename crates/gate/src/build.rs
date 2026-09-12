@@ -168,7 +168,7 @@ pub fn run(ctx: &Ctx, program: &Program, art: &Artifact, spec: &RunSpec<'_>) -> 
     // after it: 220 lines against 225, reported as the counting disagreeing
     // with itself.
     let inputs: Vec<u64> = spec.args.iter().map(|a| input_stamp(Path::new(a))).collect();
-    let key = Key::of(&("run", art.hash, spec.args, &inputs, spec.stdin, spec.env, spec.cwd.map(Path::to_path_buf), spec.launcher));
+    let key = Key::of(&("run", ctx.execution_context, art.hash, spec.args, &inputs, spec.stdin, spec.env, spec.cwd.map(Path::to_path_buf), spec.launcher));
     if ctx.use_cache
         && let Some(bytes) = ctx.cache.get("run", key)
         && let Some(o) = decode_output(&bytes)

@@ -76,6 +76,14 @@ invalidation because there is nothing to invalidate:
 - an object of the runtime for the C tests: keyed on the source, the flags
   and every header.
 
+Execution results also depend on the host boot, working tree, inherited
+environment and available parallelism. Native, Node and Bun runs share that
+context in their keys; compiler and type-checker artifacts retain their own
+keys. A cached OS result must not survive a reboot with different host facts.
+Without a stable boot identifier, execution results are reused only within
+the current gate invocation. PTY golden checks remove inherited color
+overrides before setting their fixed terminal and truecolor environment.
+
 Entries are swept by age. `just cache` shows what is held.
 
 **Two profiles, one difference.** `check` builds programs at `-O1` and

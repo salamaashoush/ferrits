@@ -83,6 +83,7 @@ pub struct Ctx {
     pub timeout: Duration,
     pub verbose: bool,
     pub use_cache: bool,
+    pub execution_context: Key,
     pub node: Node,
     pub bun: Option<Tool>,
     pub tsc: Option<Tool>,
@@ -250,6 +251,7 @@ pub fn open(root: PathBuf, opts: &Options) -> Ctx {
     sweep_scratch(cache.root());
     let scratch = Scratch::new(cache.root().join(format!("scratch-{}", std::process::id())));
 
+    let execution_context = crate::cache::execution_context(&root);
     Ctx {
         root,
         tsllvm,
@@ -259,6 +261,7 @@ pub fn open(root: PathBuf, opts: &Options) -> Ctx {
         timeout: opts.timeout,
         verbose: opts.verbose,
         use_cache: opts.use_cache,
+        execution_context,
         node,
         bun,
         tsc,

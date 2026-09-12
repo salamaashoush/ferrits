@@ -29,7 +29,7 @@ pub fn node_again(ctx: &Ctx, program: &Program, file: &Path, stdin: Option<&[u8]
 }
 
 fn node_run(ctx: &Ctx, program: &Program, file: &Path, stdin: Option<&[u8]>, args: &[String], use_cached: bool) -> Output {
-    let key = Key::of(&("node", ctx.node.identity(), program.closure, file.to_path_buf(), stdin, args));
+    let key = Key::of(&("node", ctx.execution_context, ctx.node.identity(), program.closure, file.to_path_buf(), stdin, args));
     if use_cached && let Some(o) = cached(ctx, key) {
         return o;
     }
@@ -43,7 +43,7 @@ fn node_run(ctx: &Ctx, program: &Program, file: &Path, stdin: Option<&[u8]>, arg
 /// Node with the arguments the caller chose rather than the gate's, for a
 /// comparison that names its own flags.
 pub fn node_with(ctx: &Ctx, closure: u64, node_args: &[String], file: &Path, args: &[String], timeout: Duration) -> Output {
-    let key = Key::of(&("node-with", ctx.node.identity(), closure, node_args, file.to_path_buf(), args));
+    let key = Key::of(&("node-with", ctx.execution_context, ctx.node.identity(), closure, node_args, file.to_path_buf(), args));
     if let Some(o) = cached(ctx, key) {
         return o;
     }
@@ -57,7 +57,7 @@ pub fn node_with(ctx: &Ctx, closure: u64, node_args: &[String], file: &Path, arg
 /// Bun running the file, where bun is installed.
 pub fn bun(ctx: &Ctx, program: &Program, file: &Path, stdin: Option<&[u8]>, args: &[String]) -> Option<Output> {
     let bun = ctx.bun.as_ref()?;
-    let key = Key::of(&("bun", &bun.version, program.closure, file.to_path_buf(), stdin, args));
+    let key = Key::of(&("bun", ctx.execution_context, &bun.version, program.closure, file.to_path_buf(), stdin, args));
     if let Some(o) = cached(ctx, key) {
         return Some(o);
     }

@@ -57,16 +57,24 @@ fn python(ctx: &Ctx) -> Result<PathBuf, Outcome> {
     ctx.python.clone().ok_or_else(|| Outcome::Skip("no python3 for the pty".into()))
 }
 
-/// Runs a program on the pty, keeping every byte it wrote to the terminal
-/// on stdout and anything it wrote to stderr apart.
-fn on_pty(ctx: &Ctx, py: &Path, term: &str, exe: &Path, feed: Option<&Path>) -> Output {
+fn pty_command(ctx: &Ctx, py: &Path, term: &str) -> std::process::Command {
     let mut cmd = command(py);
     cmd.current_dir(&ctx.root)
         .arg(ctx.root.join("benchmarks/tui/onpty.py"))
         .arg(COLS)
         .arg(ROWS)
         .arg(term)
-        .arg(exe);
+        .env_remove("NO_COLOR")
+        .env_remove("NODE_DISABLE_COLORS")
+        .env_remove("FORCE_COLOR");
+    cmd
+}
+
+/// Runs a program on the pty, keeping every byte it wrote to the terminal
+/// on stdout and anything it wrote to stderr apart.
+fn on_pty(ctx: &Ctx, py: &Path, term: &str, exe: &Path, feed: Option<&Path>) -> Output {
+    let mut cmd = pty_command(ctx, py, term);
+    cmd.arg(exe);
     cmd.env("TUI_FEED", feed.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
     ctx.run_for(&mut cmd, Stdin::Null, Capture::Split, Duration::from_secs(90))
 }
@@ -128,13 +136,8 @@ fn scene(ctx: &Ctx, p: &Program, flags: &[&str]) -> Outcome {
             Ok(p) => p,
             Err(o) => return o,
         };
-        let mut cmd = command(&py);
-        cmd.current_dir(&ctx.root)
-            .arg(ctx.root.join("benchmarks/tui/onpty.py"))
-            .arg(COLS)
-            .arg(ROWS)
-            .arg(TERM)
-            .arg(&ctx.node.tool.path)
+        let mut cmd = pty_command(ctx, &py, TERM);
+        cmd.arg(&ctx.node.tool.path)
             .arg(&p.path)
             .env("TUI_FEED", "");
         let theirs = ctx.run_for(&mut cmd, Stdin::Null, Capture::Split, Duration::from_secs(90));

@@ -56,6 +56,23 @@ pub fn hash_file(path: &Path) -> Option<u64> {
     std::fs::read(path).ok().map(|b| hash_bytes(&b))
 }
 
+pub fn execution_context(root: &Path) -> Key {
+    let boot = std::fs::read("/proc/sys/kernel/random/boot_id").ok().or_else(|| {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let out = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.boottime"]).output().ok()?;
+        out.status.success().then_some(out.stdout)
+    }).unwrap_or_else(|| {
+        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos().to_le_bytes().to_vec()
+    });
+    let mut env: Vec<_> = std::env::vars_os().collect();
+    env.sort();
+    Key::of(&(root, boot, env, std::thread::available_parallelism().ok()))
+}
+
 impl Cache {
     pub fn open(root: PathBuf) -> Cache {
         if let Err(e) = std::fs::create_dir_all(&root) {
