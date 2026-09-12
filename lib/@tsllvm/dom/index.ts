@@ -18,8 +18,253 @@ export interface AssignedNodesOptions {
   flatten?: boolean;
 }
 
+export interface BlobPropertyBag {
+  type?: string;
+  endings?: EndingTypes;
+}
+
+export interface ClipboardEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  clipboardData?: DataTransfer | null;
+}
+
+/// `detail` is an `any`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+export interface CustomEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+}
+
+export interface DragEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  view?: Window | null;
+  detail?: number;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+  modifierAltGraph?: boolean;
+  modifierCapsLock?: boolean;
+  modifierFn?: boolean;
+  modifierFnLock?: boolean;
+  modifierNumLock?: boolean;
+  modifierOS?: boolean;
+  modifierScrollLock?: boolean;
+  modifierSymbol?: boolean;
+  modifierSymbolLock?: boolean;
+  screenX?: number;
+  screenY?: number;
+  clientX?: number;
+  clientY?: number;
+  button?: number;
+  buttons?: number;
+  relatedTarget?: EventTarget | null;
+  movementX?: number;
+  movementY?: number;
+  dataTransfer?: DataTransfer | null;
+}
+
+/// `error` is an `any`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+export interface ErrorEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  message?: string;
+  filename?: string;
+  lineno?: number;
+  colno?: number;
+}
+
+export interface EventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+}
+
+export interface FilePropertyBag {
+  type?: string;
+  lastModified?: number;
+}
+
+export interface FocusEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  view?: Window | null;
+  detail?: number;
+  relatedTarget?: EventTarget | null;
+}
+
 export interface GetRootNodeOptions {
   composed?: boolean;
+}
+
+/// `targetRanges` is a `sequence<StaticRange>`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+export interface InputEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  view?: Window | null;
+  detail?: number;
+  isComposing?: boolean;
+  inputType?: string;
+  data?: string | null;
+  dataTransfer?: DataTransfer | null;
+}
+
+/// `threshold` is a `(double or sequence<double>)`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+export interface IntersectionObserverInit {
+  root?: Element | null;
+  rootMargin?: string;
+}
+
+export interface KeyboardEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  view?: Window | null;
+  detail?: number;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+  modifierAltGraph?: boolean;
+  modifierCapsLock?: boolean;
+  modifierFn?: boolean;
+  modifierFnLock?: boolean;
+  modifierNumLock?: boolean;
+  modifierOS?: boolean;
+  modifierScrollLock?: boolean;
+  modifierSymbol?: boolean;
+  modifierSymbolLock?: boolean;
+  key?: string;
+  code?: string;
+  location?: number;
+  repeat?: boolean;
+  isComposing?: boolean;
+  charCode?: number;
+  keyCode?: number;
+  which?: number;
+}
+
+/// `data` is an `any`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+/// `source` is a `MessageEventSource?`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+/// `ports` is a `sequence<MessagePort>`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+export interface MessageEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  origin?: string;
+  lastEventId?: string;
+}
+
+export interface MouseEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  view?: Window | null;
+  detail?: number;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+  modifierAltGraph?: boolean;
+  modifierCapsLock?: boolean;
+  modifierFn?: boolean;
+  modifierFnLock?: boolean;
+  modifierNumLock?: boolean;
+  modifierOS?: boolean;
+  modifierScrollLock?: boolean;
+  modifierSymbol?: boolean;
+  modifierSymbolLock?: boolean;
+  screenX?: number;
+  screenY?: number;
+  clientX?: number;
+  clientY?: number;
+  button?: number;
+  buttons?: number;
+  relatedTarget?: EventTarget | null;
+  movementX?: number;
+  movementY?: number;
+}
+
+/// `attributeFilter` is a `sequence<DOMString>`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+export interface MutationObserverInit {
+  childList?: boolean;
+  attributes?: boolean;
+  characterData?: boolean;
+  subtree?: boolean;
+  attributeOldValue?: boolean;
+  characterDataOldValue?: boolean;
+  nativeAnonymousChildList?: boolean;
+  animations?: boolean;
+}
+
+/// `coalescedEvents` is a `sequence<PointerEvent>`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+export interface PointerEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  view?: Window | null;
+  detail?: number;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+  modifierAltGraph?: boolean;
+  modifierCapsLock?: boolean;
+  modifierFn?: boolean;
+  modifierFnLock?: boolean;
+  modifierNumLock?: boolean;
+  modifierOS?: boolean;
+  modifierScrollLock?: boolean;
+  modifierSymbol?: boolean;
+  modifierSymbolLock?: boolean;
+  screenX?: number;
+  screenY?: number;
+  clientX?: number;
+  clientY?: number;
+  button?: number;
+  buttons?: number;
+  relatedTarget?: EventTarget | null;
+  movementX?: number;
+  movementY?: number;
+  pointerId?: number;
+  width?: number;
+  height?: number;
+  pressure?: number;
+  tangentialPressure?: number;
+  tiltX?: number;
+  tiltY?: number;
+  twist?: number;
+  pointerType?: string;
+  isPrimary?: boolean;
+}
+
+export interface ProgressEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  lengthComputable?: boolean;
+  loaded?: number;
+  total?: number;
+}
+
+export interface ResizeObserverOptions {
+  box?: ResizeObserverBoxOptions;
 }
 
 export interface ScrollToOptions {
@@ -32,6 +277,92 @@ export interface ShadowRootInit {
   mode: ShadowRootMode;
 }
 
+/// `touches` is a `sequence<Touch>`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+/// `targetTouches` is a `sequence<Touch>`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+/// `changedTouches` is a `sequence<Touch>`, which the wire does not carry, so it is not
+/// declared: a program that writes it is told so by name.
+export interface TouchEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  view?: Window | null;
+  detail?: number;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+  modifierAltGraph?: boolean;
+  modifierCapsLock?: boolean;
+  modifierFn?: boolean;
+  modifierFnLock?: boolean;
+  modifierNumLock?: boolean;
+  modifierOS?: boolean;
+  modifierScrollLock?: boolean;
+  modifierSymbol?: boolean;
+  modifierSymbolLock?: boolean;
+}
+
+export interface TouchInit {
+  identifier: number;
+  target: EventTarget;
+  clientX?: number;
+  clientY?: number;
+  screenX?: number;
+  screenY?: number;
+  pageX?: number;
+  pageY?: number;
+  radiusX?: number;
+  radiusY?: number;
+  rotationAngle?: number;
+  force?: number;
+}
+
+export interface UIEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  view?: Window | null;
+  detail?: number;
+}
+
+export interface WheelEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  view?: Window | null;
+  detail?: number;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+  modifierAltGraph?: boolean;
+  modifierCapsLock?: boolean;
+  modifierFn?: boolean;
+  modifierFnLock?: boolean;
+  modifierNumLock?: boolean;
+  modifierOS?: boolean;
+  modifierScrollLock?: boolean;
+  modifierSymbol?: boolean;
+  modifierSymbolLock?: boolean;
+  screenX?: number;
+  screenY?: number;
+  clientX?: number;
+  clientY?: number;
+  button?: number;
+  buttons?: number;
+  relatedTarget?: EventTarget | null;
+  movementX?: number;
+  movementY?: number;
+  deltaX?: number;
+  deltaY?: number;
+  deltaZ?: number;
+  deltaMode?: number;
+}
+
+export type EndingTypes = "transparent" | "native";
+export type ResizeObserverBoxOptions = "border-box" | "content-box" | "device-pixel-content-box";
 export type ScrollBehavior = "auto" | "instant" | "smooth";
 export type ScrollRestoration = "auto" | "manual";
 export type SelectionMode = "select" | "start" | "end" | "preserve";
@@ -39,7 +370,10 @@ export type ShadowRootMode = "open" | "closed";
 
 export class EventTarget {
   readonly raw: JsHandle;
-  constructor(raw: JsHandle) { this.raw = raw; }
+  constructor(raw?: JsHandle) {
+    if (raw === undefined) this.raw = makeEventTarget();
+    else this.raw = raw;
+  }
   /// A listener, which is a closure this side keeps and a number the
   /// page holds: a function is not a value a page's table can hold, so
   /// what crosses is that number and what comes back is the event as a
@@ -57,7 +391,12 @@ export class EventTarget {
 
 export class Event {
   readonly raw: JsHandle;
-  constructor(raw: JsHandle) { this.raw = raw; }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: EventInit);
+  constructor(type: JsHandle | string, eventInitDict?: EventInit) {
+    if (typeof type === "string") this.raw = makeEvent(type, eventInitDict);
+    else this.raw = type;
+  }
   static readonly NONE = 0;
   static readonly CAPTURING_PHASE = 1;
   static readonly AT_TARGET = 2;
@@ -95,6 +434,12 @@ export class Event {
 
 export class UIEvent extends Event {
   static from(v: Event): UIEvent { return new UIEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: UIEventInit);
+  constructor(type: JsHandle | string, eventInitDict?: UIEventInit) {
+    if (typeof type === "string") super(makeUIEvent(type, eventInitDict));
+    else super(type);
+  }
   static readonly SCROLL_PAGE_UP = -32768;
   static readonly SCROLL_PAGE_DOWN = 32768;
   get detail(): number { return raw.uiEventDetailGet(this.raw); }
@@ -116,6 +461,12 @@ export class UIEvent extends Event {
 
 export class MouseEvent extends UIEvent {
   static from(v: Event): MouseEvent { return new MouseEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(typeArg: string, mouseEventInitDict?: MouseEventInit);
+  constructor(typeArg: JsHandle | string, mouseEventInitDict?: MouseEventInit) {
+    if (typeof typeArg === "string") super(makeMouseEvent(typeArg, mouseEventInitDict));
+    else super(typeArg);
+  }
   get screenX(): number { return raw.mouseEventScreenXGet(this.raw); }
   get screenY(): number { return raw.mouseEventScreenYGet(this.raw); }
   get clientX(): number { return raw.mouseEventClientXGet(this.raw); }
@@ -160,6 +511,12 @@ export class MouseEvent extends UIEvent {
 
 export class KeyboardEvent extends UIEvent {
   static from(v: Event): KeyboardEvent { return new KeyboardEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(typeArg: string, keyboardEventInitDict?: KeyboardEventInit);
+  constructor(typeArg: JsHandle | string, keyboardEventInitDict?: KeyboardEventInit) {
+    if (typeof typeArg === "string") super(makeKeyboardEvent(typeArg, keyboardEventInitDict));
+    else super(typeArg);
+  }
   static readonly DOM_KEY_LOCATION_STANDARD = 0x00;
   static readonly DOM_KEY_LOCATION_LEFT = 0x01;
   static readonly DOM_KEY_LOCATION_RIGHT = 0x02;
@@ -194,6 +551,12 @@ export class KeyboardEvent extends UIEvent {
 
 export class InputEvent extends UIEvent {
   static from(v: Event): InputEvent { return new InputEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: InputEventInit);
+  constructor(type: JsHandle | string, eventInitDict?: InputEventInit) {
+    if (typeof type === "string") super(makeInputEvent(type, eventInitDict));
+    else super(type);
+  }
   get isComposing(): boolean { return raw.inputEventIsComposingGet(this.raw); }
   get inputType(): string { return raw.inputEventInputTypeGet(this.raw); }
   get data(): string | null { return raw.inputEventDataGet(this.raw); }
@@ -202,11 +565,23 @@ export class InputEvent extends UIEvent {
 
 export class FocusEvent extends UIEvent {
   static from(v: Event): FocusEvent { return new FocusEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(typeArg: string, focusEventInitDict?: FocusEventInit);
+  constructor(typeArg: JsHandle | string, focusEventInitDict?: FocusEventInit) {
+    if (typeof typeArg === "string") super(makeFocusEvent(typeArg, focusEventInitDict));
+    else super(typeArg);
+  }
   get relatedTarget(): EventTarget | null { return wrapEventTarget(raw.focusEventRelatedTargetGet(this.raw)); }
 }
 
 export class WheelEvent extends MouseEvent {
   static from(v: Event): WheelEvent { return new WheelEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: WheelEventInit);
+  constructor(type: JsHandle | string, eventInitDict?: WheelEventInit) {
+    if (typeof type === "string") super(makeWheelEvent(type, eventInitDict));
+    else super(type);
+  }
   static readonly DOM_DELTA_PIXEL = 0x00;
   static readonly DOM_DELTA_LINE = 0x01;
   static readonly DOM_DELTA_PAGE = 0x02;
@@ -218,6 +593,12 @@ export class WheelEvent extends MouseEvent {
 
 export class PointerEvent extends MouseEvent {
   static from(v: Event): PointerEvent { return new PointerEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: PointerEventInit);
+  constructor(type: JsHandle | string, eventInitDict?: PointerEventInit) {
+    if (typeof type === "string") super(makePointerEvent(type, eventInitDict));
+    else super(type);
+  }
   get pointerId(): number { return raw.pointerEventPointerIdGet(this.raw); }
   get width(): number { return raw.pointerEventWidthGet(this.raw); }
   get height(): number { return raw.pointerEventHeightGet(this.raw); }
@@ -235,6 +616,12 @@ export class PointerEvent extends MouseEvent {
 
 export class DragEvent extends MouseEvent {
   static from(v: Event): DragEvent { return new DragEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: DragEventInit);
+  constructor(type: JsHandle | string, eventInitDict?: DragEventInit) {
+    if (typeof type === "string") super(makeDragEvent(type, eventInitDict));
+    else super(type);
+  }
   get dataTransfer(): DataTransfer | null { return wrapDataTransfer(raw.dragEventDataTransferGet(this.raw)); }
   initDragEvent(type: string, canBubble?: boolean, cancelable?: boolean, aView?: Window | null, aDetail?: number, aScreenX?: number, aScreenY?: number, aClientX?: number, aClientY?: number, aCtrlKey?: boolean, aAltKey?: boolean, aShiftKey?: boolean, aMetaKey?: boolean, aButton?: number, aRelatedTarget?: EventTarget | null, aDataTransfer?: DataTransfer | null): void {
     if (canBubble === undefined) { raw.dragEventInitDragEvent(this.raw, type); return; }
@@ -258,6 +645,12 @@ export class DragEvent extends MouseEvent {
 
 export class TouchEvent extends UIEvent {
   static from(v: Event): TouchEvent { return new TouchEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: TouchEventInit);
+  constructor(type: JsHandle | string, eventInitDict?: TouchEventInit) {
+    if (typeof type === "string") super(makeTouchEvent(type, eventInitDict));
+    else super(type);
+  }
   get touches(): TouchList { return new TouchList(raw.touchEventTouchesGet(this.raw)); }
   get targetTouches(): TouchList { return new TouchList(raw.touchEventTargetTouchesGet(this.raw)); }
   get changedTouches(): TouchList { return new TouchList(raw.touchEventChangedTouchesGet(this.raw)); }
@@ -283,7 +676,12 @@ export class TouchEvent extends UIEvent {
 
 export class Touch {
   readonly raw: JsHandle;
-  constructor(raw: JsHandle) { this.raw = raw; }
+  constructor(raw: JsHandle);
+  constructor(touchInitDict: TouchInit);
+  constructor(touchInitDict: JsHandle | TouchInit) {
+    if ("identifier" in touchInitDict) this.raw = makeTouch(touchInitDict);
+    else this.raw = touchInitDict;
+  }
   get identifier(): number { return raw.touchIdentifierGet(this.raw); }
   get target(): EventTarget | null { return wrapEventTarget(raw.touchTargetGet(this.raw)); }
   get screenX(): number { return raw.touchScreenXGet(this.raw); }
@@ -301,6 +699,11 @@ export class Touch {
 export class TouchList {
   readonly raw: JsHandle;
   constructor(raw: JsHandle) { this.raw = raw; }
+  /// `for (const x of list)` and `[...list]`, over `item(i)` under `length`:
+  /// `list[i]` has no spelling on a class here, and `item(i)` is it.
+  *[Symbol.iterator](): IterableIterator<Touch> {
+    for (let i = 0; i < this.length; i++) yield this.item(i)!;
+  }
   get length(): number { return raw.touchListLengthGet(this.raw); }
   item(index: number): Touch | null {
     return wrapTouch(raw.touchListItem(this.raw, index));
@@ -309,6 +712,12 @@ export class TouchList {
 
 export class CustomEvent extends Event {
   static from(v: Event): CustomEvent { return new CustomEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: CustomEventInit);
+  constructor(type: JsHandle | string, eventInitDict?: CustomEventInit) {
+    if (typeof type === "string") super(makeCustomEvent(type, eventInitDict));
+    else super(type);
+  }
   initCustomEvent(type: string, canBubble?: boolean, cancelable?: boolean): void {
     if (canBubble === undefined) { raw.customEventInitCustomEvent(this.raw, type); return; }
     if (cancelable === undefined) { raw.customEventInitCustomEventCanBubble(this.raw, type, canBubble); return; }
@@ -318,17 +727,72 @@ export class CustomEvent extends Event {
 
 export class ClipboardEvent extends Event {
   static from(v: Event): ClipboardEvent { return new ClipboardEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: ClipboardEventInit);
+  constructor(type: JsHandle | string, eventInitDict?: ClipboardEventInit) {
+    if (typeof type === "string") super(makeClipboardEvent(type, eventInitDict));
+    else super(type);
+  }
   get clipboardData(): DataTransfer | null { return wrapDataTransfer(raw.clipboardEventClipboardDataGet(this.raw)); }
+}
+
+export class ErrorEvent extends Event {
+  static from(v: Event): ErrorEvent { return new ErrorEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: ErrorEventInit);
+  constructor(type: JsHandle | string, eventInitDict?: ErrorEventInit) {
+    if (typeof type === "string") super(makeErrorEvent(type, eventInitDict));
+    else super(type);
+  }
+  get message(): string { return raw.errorEventMessageGet(this.raw); }
+  get filename(): string { return raw.errorEventFilenameGet(this.raw); }
+  get lineno(): number { return raw.errorEventLinenoGet(this.raw); }
+  get colno(): number { return raw.errorEventColnoGet(this.raw); }
+}
+
+export class MessageEvent extends Event {
+  static from(v: Event): MessageEvent { return new MessageEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: MessageEventInit);
+  constructor(type: JsHandle | string, eventInitDict?: MessageEventInit) {
+    if (typeof type === "string") super(makeMessageEvent(type, eventInitDict));
+    else super(type);
+  }
+  get origin(): string { return raw.messageEventOriginGet(this.raw); }
+  get lastEventId(): string { return raw.messageEventLastEventIdGet(this.raw); }
+}
+
+export class ProgressEvent extends Event {
+  static from(v: Event): ProgressEvent { return new ProgressEvent(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(type: string, eventInitDict?: ProgressEventInit);
+  constructor(type: JsHandle | string, eventInitDict?: ProgressEventInit) {
+    if (typeof type === "string") super(makeProgressEvent(type, eventInitDict));
+    else super(type);
+  }
+  get lengthComputable(): boolean { return raw.progressEventLengthComputableGet(this.raw); }
+  get loaded(): number { return raw.progressEventLoadedGet(this.raw); }
+  get total(): number { return raw.progressEventTotalGet(this.raw); }
+}
+
+export class PromiseRejectionEvent extends Event {
+  static from(v: Event): PromiseRejectionEvent { return new PromiseRejectionEvent(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
 }
 
 export class DataTransfer {
   readonly raw: JsHandle;
-  constructor(raw: JsHandle) { this.raw = raw; }
+  constructor(raw?: JsHandle) {
+    if (raw === undefined) this.raw = makeDataTransfer();
+    else this.raw = raw;
+  }
   get dropEffect(): string { return raw.dataTransferDropEffectGet(this.raw); }
   set dropEffect(value: string) { raw.dataTransferDropEffectSet(this.raw, value); }
   get effectAllowed(): string { return raw.dataTransferEffectAllowedGet(this.raw); }
   set effectAllowed(value: string) { raw.dataTransferEffectAllowedSet(this.raw, value); }
+  get items(): DataTransferItemList { return new DataTransferItemList(raw.dataTransferItemsGet(this.raw)); }
   get types(): string[] { return raw.dataTransferTypesGet(this.raw); }
+  get files(): FileList | null { return wrapFileList(raw.dataTransferFilesGet(this.raw)); }
   setDragImage(image: Element, x: number, y: number): void {
     raw.dataTransferSetDragImage(this.raw, image.raw, x, y);
   }
@@ -344,8 +808,94 @@ export class DataTransfer {
   }
 }
 
+export class DataTransferItemList {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  /// `for (const x of list)` and `[...list]`, over the standard's own indexed getter under
+  /// `length`, since `list[i]` has no spelling on a class here and this
+  /// interface has no `item(i)` either.
+  *[Symbol.iterator](): IterableIterator<DataTransferItem> {
+    for (let i = 0; i < this.length; i++) yield new DataTransferItem(raw.dataTransferItemListIndexed(this.raw, i));
+  }
+  get length(): number { return raw.dataTransferItemListLengthGet(this.raw); }
+  add(data: File): DataTransferItem | null;
+  add(data: string, type: string): DataTransferItem | null;
+  add(a0: File | string, a1?: string): DataTransferItem | null {
+    if (a1 !== undefined && typeof a0 === "string") { return wrapDataTransferItem(raw.dataTransferItemListAdd(this.raw, a0, a1)); }
+    if (typeof a0 === "object") { return wrapDataTransferItem(raw.dataTransferItemListAddData(this.raw, a0.raw)); }
+    throw new TypeError("no overload of `add` takes these arguments");
+  }
+  remove(index: number): void {
+    raw.dataTransferItemListRemove(this.raw, index);
+  }
+  clear(): void {
+    raw.dataTransferItemListClear(this.raw);
+  }
+}
+
+export class DataTransferItem {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  get kind(): string { return raw.dataTransferItemKindGet(this.raw); }
+  get type(): string { return raw.dataTransferItemTypeGet(this.raw); }
+  getAsFile(): File | null {
+    return wrapFile(raw.dataTransferItemGetAsFile(this.raw));
+  }
+}
+
+export class Blob {
+  readonly raw: JsHandle;
+  /// A `blobParts` item is one of the alternatives the wire carries; `BufferSource` is not.
+  constructor(raw: JsHandle);
+  constructor(blobParts?: (Blob | string)[], options?: BlobPropertyBag);
+  constructor(blobParts?: JsHandle | (Blob | string)[], options?: BlobPropertyBag) {
+    if (blobParts === undefined) this.raw = makeBlob(blobParts, options);
+    else if (Array.isArray(blobParts)) this.raw = makeBlob(blobParts, options);
+    else this.raw = blobParts;
+  }
+  get size(): number { return raw.blobSizeGet(this.raw); }
+  get type(): string { return raw.blobTypeGet(this.raw); }
+  slice(start?: number, end?: number, contentType?: string): Blob {
+    if (start === undefined) { return new Blob(raw.blobSlice(this.raw)); }
+    if (end === undefined) { return new Blob(raw.blobSliceStart(this.raw, start)); }
+    if (contentType === undefined) { return new Blob(raw.blobSliceStartEnd(this.raw, start, end)); }
+    return new Blob(raw.blobSliceStartEndContentType(this.raw, start, end, contentType));
+  }
+  text(): Promise<string> {
+    return raw.blobText(this.raw);
+  }
+}
+
+export class File extends Blob {
+  static from(v: Blob): File { return new File(v.raw); }
+  /// A `fileBits` item is one of the alternatives the wire carries; `BufferSource` is not.
+  constructor(raw: JsHandle);
+  constructor(fileBits: (Blob | string)[], fileName: string, options?: FilePropertyBag);
+  constructor(fileBits: JsHandle | (Blob | string)[], fileName?: string, options?: FilePropertyBag) {
+    if (Array.isArray(fileBits)) super(makeFile(fileBits, fileName!, options));
+    else super(fileBits);
+  }
+  get name(): string { return raw.fileNameGet(this.raw); }
+  get lastModified(): number { return raw.fileLastModifiedGet(this.raw); }
+}
+
+export class FileList {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  /// `for (const x of list)` and `[...list]`, over `item(i)` under `length`:
+  /// `list[i]` has no spelling on a class here, and `item(i)` is it.
+  *[Symbol.iterator](): IterableIterator<File> {
+    for (let i = 0; i < this.length; i++) yield this.item(i)!;
+  }
+  get length(): number { return raw.fileListLengthGet(this.raw); }
+  item(index: number): File | null {
+    return wrapFile(raw.fileListItem(this.raw, index));
+  }
+}
+
 export class Node extends EventTarget {
   static from(v: EventTarget): Node { return new Node(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   static readonly ELEMENT_NODE = 1;
   static readonly ATTRIBUTE_NODE = 2;
   static readonly TEXT_NODE = 3;
@@ -431,6 +981,10 @@ export class Node extends EventTarget {
 
 export class Document extends Node {
   static from(v: EventTarget): Document { return new Document(v.raw); }
+  constructor(raw?: JsHandle) {
+    if (raw === undefined) super(makeDocument());
+    else super(raw);
+  }
   get URL(): string { return raw.documentURLGet(this.raw); }
   get documentURI(): string { return raw.documentDocumentURIGet(this.raw); }
   get compatMode(): string { return raw.documentCompatModeGet(this.raw); }
@@ -476,6 +1030,7 @@ export class Document extends Node {
   get activeElement(): Element | null { return wrapElement(raw.documentActiveElementGet(this.raw)); }
   get pointerLockElement(): Element | null { return wrapElement(raw.documentPointerLockElementGet(this.raw)); }
   get fullscreenElement(): Element | null { return wrapElement(raw.documentFullscreenElementGet(this.raw)); }
+  get styleSheets(): StyleSheetList { return new StyleSheetList(raw.documentStyleSheetsGet(this.raw)); }
   getElementsByTagName(localName: string): HTMLCollection {
     return new HTMLCollection(raw.documentGetElementsByTagName(this.raw, localName));
   }
@@ -711,6 +1266,10 @@ export class Document extends Node {
 
 export class DocumentFragment extends Node {
   static from(v: EventTarget): DocumentFragment { return new DocumentFragment(v.raw); }
+  constructor(raw?: JsHandle) {
+    if (raw === undefined) super(makeDocumentFragment());
+    else super(raw);
+  }
   get children(): HTMLCollection { return new HTMLCollection(raw.documentFragmentChildrenGet(this.raw)); }
   get firstElementChild(): Element | null { return wrapElement(raw.documentFragmentFirstElementChildGet(this.raw)); }
   get lastElementChild(): Element | null { return wrapElement(raw.documentFragmentLastElementChildGet(this.raw)); }
@@ -749,11 +1308,13 @@ export class DocumentFragment extends Node {
 
 export class ShadowRoot extends DocumentFragment {
   static from(v: EventTarget): ShadowRoot { return new ShadowRoot(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get mode(): string { return raw.shadowRootModeGet(this.raw); }
   get host(): Element { return new Element(raw.shadowRootHostGet(this.raw)); }
   get activeElement(): Element | null { return wrapElement(raw.shadowRootActiveElementGet(this.raw)); }
   get pointerLockElement(): Element | null { return wrapElement(raw.shadowRootPointerLockElementGet(this.raw)); }
   get fullscreenElement(): Element | null { return wrapElement(raw.shadowRootFullscreenElementGet(this.raw)); }
+  get styleSheets(): StyleSheetList { return new StyleSheetList(raw.shadowRootStyleSheetsGet(this.raw)); }
   getElementById(elementId: string): Element | null {
     return wrapElement(raw.shadowRootGetElementById(this.raw, elementId));
   }
@@ -776,6 +1337,7 @@ export class ShadowRoot extends DocumentFragment {
 
 export class DocumentType extends Node {
   static from(v: EventTarget): DocumentType { return new DocumentType(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get name(): string { return raw.documentTypeNameGet(this.raw); }
   get publicId(): string { return raw.documentTypePublicIdGet(this.raw); }
   get systemId(): string { return raw.documentTypeSystemIdGet(this.raw); }
@@ -807,6 +1369,7 @@ export class DocumentType extends Node {
 
 export class CharacterData extends Node {
   static from(v: EventTarget): CharacterData { return new CharacterData(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get data(): string { return raw.characterDataDataGet(this.raw); }
   set data(value: string) { raw.characterDataDataSet(this.raw, value); }
   get length(): number { return raw.characterDataLengthGet(this.raw); }
@@ -855,6 +1418,13 @@ export class CharacterData extends Node {
 
 export class Text extends CharacterData {
   static from(v: EventTarget): Text { return new Text(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(data?: string);
+  constructor(data?: JsHandle | string) {
+    if (data === undefined) super(makeText(data));
+    else if (typeof data === "string") super(makeText(data));
+    else super(data);
+  }
   get wholeText(): string { return raw.textWholeTextGet(this.raw); }
   get assignedSlot(): HTMLSlotElement | null { return wrapHTMLSlotElement(raw.textAssignedSlotGet(this.raw)); }
   splitText(offset: number): Text {
@@ -864,10 +1434,18 @@ export class Text extends CharacterData {
 
 export class Comment extends CharacterData {
   static from(v: EventTarget): Comment { return new Comment(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(data?: string);
+  constructor(data?: JsHandle | string) {
+    if (data === undefined) super(makeComment(data));
+    else if (typeof data === "string") super(makeComment(data));
+    else super(data);
+  }
 }
 
 export class Attr extends Node {
   static from(v: EventTarget): Attr { return new Attr(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get localName(): string { return raw.attrLocalNameGet(this.raw); }
   get value(): string { return raw.attrValueGet(this.raw); }
   set value(value: string) { raw.attrValueSet(this.raw, value); }
@@ -880,6 +1458,11 @@ export class Attr extends Node {
 export class NamedNodeMap {
   readonly raw: JsHandle;
   constructor(raw: JsHandle) { this.raw = raw; }
+  /// `for (const x of list)` and `[...list]`, over `item(i)` under `length`:
+  /// `list[i]` has no spelling on a class here, and `item(i)` is it.
+  *[Symbol.iterator](): IterableIterator<Attr> {
+    for (let i = 0; i < this.length; i++) yield this.item(i)!;
+  }
   get length(): number { return raw.namedNodeMapLengthGet(this.raw); }
   getNamedItem(name: string): Attr | null {
     return wrapAttr(raw.namedNodeMapGetNamedItem(this.raw, name));
@@ -906,6 +1489,7 @@ export class NamedNodeMap {
 
 export class Element extends Node {
   static from(v: EventTarget): Element { return new Element(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get namespaceURI(): string | null { return raw.elementNamespaceURIGet(this.raw); }
   get prefix(): string | null { return raw.elementPrefixGet(this.raw); }
   get localName(): string { return raw.elementLocalNameGet(this.raw); }
@@ -1119,6 +1703,7 @@ export class Element extends Node {
 
 export class HTMLElement extends Element {
   static from(v: EventTarget): HTMLElement { return new HTMLElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get title(): string { return raw.htmlElementTitleGet(this.raw); }
   set title(value: string) { raw.htmlElementTitleSet(this.raw, value); }
   get scrollHeight(): number { return raw.htmlElementScrollHeightGet(this.raw); }
@@ -1182,6 +1767,7 @@ export class HTMLElement extends Element {
 
 export class HTMLAnchorElement extends HTMLElement {
   static from(v: EventTarget): HTMLAnchorElement { return new HTMLAnchorElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get target(): string { return raw.htmlAnchorElementTargetGet(this.raw); }
   set target(value: string) { raw.htmlAnchorElementTargetSet(this.raw, value); }
   get download(): string { return raw.htmlAnchorElementDownloadGet(this.raw); }
@@ -1237,6 +1823,7 @@ export class HTMLAnchorElement extends HTMLElement {
 
 export class HTMLAreaElement extends HTMLElement {
   static from(v: EventTarget): HTMLAreaElement { return new HTMLAreaElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get alt(): string { return raw.htmlAreaElementAltGet(this.raw); }
   set alt(value: string) { raw.htmlAreaElementAltSet(this.raw, value); }
   get coords(): string { return raw.htmlAreaElementCoordsGet(this.raw); }
@@ -1284,12 +1871,14 @@ export class HTMLAreaElement extends HTMLElement {
 
 export class HTMLBRElement extends HTMLElement {
   static from(v: EventTarget): HTMLBRElement { return new HTMLBRElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get clear(): string { return raw.htmlbrElementClearGet(this.raw); }
   set clear(value: string) { raw.htmlbrElementClearSet(this.raw, value); }
 }
 
 export class HTMLBodyElement extends HTMLElement {
   static from(v: EventTarget): HTMLBodyElement { return new HTMLBodyElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get text(): string { return raw.htmlBodyElementTextGet(this.raw); }
   set text(value: string) { raw.htmlBodyElementTextSet(this.raw, value); }
   get link(): string { return raw.htmlBodyElementLinkGet(this.raw); }
@@ -1306,6 +1895,7 @@ export class HTMLBodyElement extends HTMLElement {
 
 export class HTMLButtonElement extends HTMLElement {
   static from(v: EventTarget): HTMLButtonElement { return new HTMLButtonElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get autofocus(): boolean { return raw.htmlButtonElementAutofocusGet(this.raw); }
   set autofocus(value: boolean) { raw.htmlButtonElementAutofocusSet(this.raw, value); }
   get disabled(): boolean { return raw.htmlButtonElementDisabledGet(this.raw); }
@@ -1343,6 +1933,7 @@ export class HTMLButtonElement extends HTMLElement {
 
 export class HTMLCanvasElement extends HTMLElement {
   static from(v: EventTarget): HTMLCanvasElement { return new HTMLCanvasElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get width(): number { return raw.htmlCanvasElementWidthGet(this.raw); }
   set width(value: number) { raw.htmlCanvasElementWidthSet(this.raw, value); }
   get height(): number { return raw.htmlCanvasElementHeightGet(this.raw); }
@@ -1355,29 +1946,34 @@ export class HTMLCanvasElement extends HTMLElement {
 
 export class HTMLDListElement extends HTMLElement {
   static from(v: EventTarget): HTMLDListElement { return new HTMLDListElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get compact(): boolean { return raw.htmldListElementCompactGet(this.raw); }
   set compact(value: boolean) { raw.htmldListElementCompactSet(this.raw, value); }
 }
 
 export class HTMLDataElement extends HTMLElement {
   static from(v: EventTarget): HTMLDataElement { return new HTMLDataElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get value(): string { return raw.htmlDataElementValueGet(this.raw); }
   set value(value: string) { raw.htmlDataElementValueSet(this.raw, value); }
 }
 
 export class HTMLDataListElement extends HTMLElement {
   static from(v: EventTarget): HTMLDataListElement { return new HTMLDataListElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get options(): HTMLCollection { return new HTMLCollection(raw.htmlDataListElementOptionsGet(this.raw)); }
 }
 
 export class HTMLDetailsElement extends HTMLElement {
   static from(v: EventTarget): HTMLDetailsElement { return new HTMLDetailsElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get open(): boolean { return raw.htmlDetailsElementOpenGet(this.raw); }
   set open(value: boolean) { raw.htmlDetailsElementOpenSet(this.raw, value); }
 }
 
 export class HTMLDialogElement extends HTMLElement {
   static from(v: EventTarget): HTMLDialogElement { return new HTMLDialogElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get open(): boolean { return raw.htmlDialogElementOpenGet(this.raw); }
   set open(value: boolean) { raw.htmlDialogElementOpenSet(this.raw, value); }
   get returnValue(): string { return raw.htmlDialogElementReturnValueGet(this.raw); }
@@ -1396,12 +1992,14 @@ export class HTMLDialogElement extends HTMLElement {
 
 export class HTMLDivElement extends HTMLElement {
   static from(v: EventTarget): HTMLDivElement { return new HTMLDivElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get align(): string { return raw.htmlDivElementAlignGet(this.raw); }
   set align(value: string) { raw.htmlDivElementAlignSet(this.raw, value); }
 }
 
 export class HTMLFieldSetElement extends HTMLElement {
   static from(v: EventTarget): HTMLFieldSetElement { return new HTMLFieldSetElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get disabled(): boolean { return raw.htmlFieldSetElementDisabledGet(this.raw); }
   set disabled(value: boolean) { raw.htmlFieldSetElementDisabledSet(this.raw, value); }
   get form(): HTMLFormElement | null { return wrapHTMLFormElement(raw.htmlFieldSetElementFormGet(this.raw)); }
@@ -1424,6 +2022,13 @@ export class HTMLFieldSetElement extends HTMLElement {
 
 export class HTMLFormElement extends HTMLElement {
   static from(v: EventTarget): HTMLFormElement { return new HTMLFormElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
+  /// `for (const x of list)` and `[...list]`, over the standard's own indexed getter under
+  /// `length`, since `list[i]` has no spelling on a class here and this
+  /// interface has no `item(i)` either.
+  *[Symbol.iterator](): IterableIterator<Element> {
+    for (let i = 0; i < this.length; i++) yield new Element(raw.htmlFormElementIndexed(this.raw, i));
+  }
   get acceptCharset(): string { return raw.htmlFormElementAcceptCharsetGet(this.raw); }
   set acceptCharset(value: string) { raw.htmlFormElementAcceptCharsetSet(this.raw, value); }
   get action(): string { return raw.htmlFormElementActionGet(this.raw); }
@@ -1464,6 +2069,7 @@ export class HTMLFormElement extends HTMLElement {
 
 export class HTMLHRElement extends HTMLElement {
   static from(v: EventTarget): HTMLHRElement { return new HTMLHRElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get align(): string { return raw.htmlhrElementAlignGet(this.raw); }
   set align(value: string) { raw.htmlhrElementAlignSet(this.raw, value); }
   get color(): string { return raw.htmlhrElementColorGet(this.raw); }
@@ -1478,22 +2084,26 @@ export class HTMLHRElement extends HTMLElement {
 
 export class HTMLHeadElement extends HTMLElement {
   static from(v: EventTarget): HTMLHeadElement { return new HTMLHeadElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
 }
 
 export class HTMLHeadingElement extends HTMLElement {
   static from(v: EventTarget): HTMLHeadingElement { return new HTMLHeadingElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get align(): string { return raw.htmlHeadingElementAlignGet(this.raw); }
   set align(value: string) { raw.htmlHeadingElementAlignSet(this.raw, value); }
 }
 
 export class HTMLHtmlElement extends HTMLElement {
   static from(v: EventTarget): HTMLHtmlElement { return new HTMLHtmlElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get version(): string { return raw.htmlHtmlElementVersionGet(this.raw); }
   set version(value: string) { raw.htmlHtmlElementVersionSet(this.raw, value); }
 }
 
 export class HTMLIFrameElement extends HTMLElement {
   static from(v: EventTarget): HTMLIFrameElement { return new HTMLIFrameElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get src(): string { return raw.htmliFrameElementSrcGet(this.raw); }
   set src(value: string) { raw.htmliFrameElementSrcSet(this.raw, value); }
   get name(): string { return raw.htmliFrameElementNameGet(this.raw); }
@@ -1529,6 +2139,7 @@ export class HTMLIFrameElement extends HTMLElement {
 
 export class HTMLImageElement extends HTMLElement {
   static from(v: EventTarget): HTMLImageElement { return new HTMLImageElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get alt(): string { return raw.htmlImageElementAltGet(this.raw); }
   set alt(value: string) { raw.htmlImageElementAltSet(this.raw, value); }
   get src(): string { return raw.htmlImageElementSrcGet(this.raw); }
@@ -1574,6 +2185,7 @@ export class HTMLImageElement extends HTMLElement {
 
 export class HTMLInputElement extends HTMLElement {
   static from(v: EventTarget): HTMLInputElement { return new HTMLInputElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get accept(): string { return raw.htmlInputElementAcceptGet(this.raw); }
   set accept(value: string) { raw.htmlInputElementAcceptSet(this.raw, value); }
   get alt(): string { return raw.htmlInputElementAltGet(this.raw); }
@@ -1589,6 +2201,8 @@ export class HTMLInputElement extends HTMLElement {
   get disabled(): boolean { return raw.htmlInputElementDisabledGet(this.raw); }
   set disabled(value: boolean) { raw.htmlInputElementDisabledSet(this.raw, value); }
   get form(): HTMLFormElement | null { return wrapHTMLFormElement(raw.htmlInputElementFormGet(this.raw)); }
+  get files(): FileList | null { return wrapFileList(raw.htmlInputElementFilesGet(this.raw)); }
+  set files(value: FileList | null) { raw.htmlInputElementFilesSet(this.raw, value?.raw ?? null); }
   get formAction(): string { return raw.htmlInputElementFormActionGet(this.raw); }
   set formAction(value: string) { raw.htmlInputElementFormActionSet(this.raw, value); }
   get formEnctype(): string { return raw.htmlInputElementFormEnctypeGet(this.raw); }
@@ -1686,6 +2300,7 @@ export class HTMLInputElement extends HTMLElement {
 
 export class HTMLLIElement extends HTMLElement {
   static from(v: EventTarget): HTMLLIElement { return new HTMLLIElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get value(): number { return raw.htmlliElementValueGet(this.raw); }
   set value(value: number) { raw.htmlliElementValueSet(this.raw, value); }
   get type(): string { return raw.htmlliElementTypeGet(this.raw); }
@@ -1694,6 +2309,7 @@ export class HTMLLIElement extends HTMLElement {
 
 export class HTMLLabelElement extends HTMLElement {
   static from(v: EventTarget): HTMLLabelElement { return new HTMLLabelElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get form(): HTMLFormElement | null { return wrapHTMLFormElement(raw.htmlLabelElementFormGet(this.raw)); }
   get htmlFor(): string { return raw.htmlLabelElementHtmlForGet(this.raw); }
   set htmlFor(value: string) { raw.htmlLabelElementHtmlForSet(this.raw, value); }
@@ -1702,6 +2318,7 @@ export class HTMLLabelElement extends HTMLElement {
 
 export class HTMLLegendElement extends HTMLElement {
   static from(v: EventTarget): HTMLLegendElement { return new HTMLLegendElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get form(): HTMLFormElement | null { return wrapHTMLFormElement(raw.htmlLegendElementFormGet(this.raw)); }
   get align(): string { return raw.htmlLegendElementAlignGet(this.raw); }
   set align(value: string) { raw.htmlLegendElementAlignSet(this.raw, value); }
@@ -1709,6 +2326,7 @@ export class HTMLLegendElement extends HTMLElement {
 
 export class HTMLLinkElement extends HTMLElement {
   static from(v: EventTarget): HTMLLinkElement { return new HTMLLinkElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get disabled(): boolean { return raw.htmlLinkElementDisabledGet(this.raw); }
   set disabled(value: boolean) { raw.htmlLinkElementDisabledSet(this.raw, value); }
   get href(): string { return raw.htmlLinkElementHrefGet(this.raw); }
@@ -1737,10 +2355,12 @@ export class HTMLLinkElement extends HTMLElement {
   set integrity(value: string) { raw.htmlLinkElementIntegritySet(this.raw, value); }
   get as(): string { return raw.htmlLinkElementAsGet(this.raw); }
   set as(value: string) { raw.htmlLinkElementAsSet(this.raw, value); }
+  get sheet(): StyleSheet | null { return wrapStyleSheet(raw.htmlLinkElementSheetGet(this.raw)); }
 }
 
 export class HTMLMapElement extends HTMLElement {
   static from(v: EventTarget): HTMLMapElement { return new HTMLMapElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get name(): string { return raw.htmlMapElementNameGet(this.raw); }
   set name(value: string) { raw.htmlMapElementNameSet(this.raw, value); }
   get areas(): HTMLCollection { return new HTMLCollection(raw.htmlMapElementAreasGet(this.raw)); }
@@ -1748,6 +2368,7 @@ export class HTMLMapElement extends HTMLElement {
 
 export class HTMLMediaElement extends HTMLElement {
   static from(v: EventTarget): HTMLMediaElement { return new HTMLMediaElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   static readonly NETWORK_EMPTY = 0;
   static readonly NETWORK_IDLE = 1;
   static readonly NETWORK_LOADING = 2;
@@ -1807,10 +2428,12 @@ export class HTMLMediaElement extends HTMLElement {
 
 export class HTMLAudioElement extends HTMLMediaElement {
   static from(v: EventTarget): HTMLAudioElement { return new HTMLAudioElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
 }
 
 export class HTMLVideoElement extends HTMLMediaElement {
   static from(v: EventTarget): HTMLVideoElement { return new HTMLVideoElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get width(): number { return raw.htmlVideoElementWidthGet(this.raw); }
   set width(value: number) { raw.htmlVideoElementWidthSet(this.raw, value); }
   get height(): number { return raw.htmlVideoElementHeightGet(this.raw); }
@@ -1823,6 +2446,7 @@ export class HTMLVideoElement extends HTMLMediaElement {
 
 export class HTMLMenuElement extends HTMLElement {
   static from(v: EventTarget): HTMLMenuElement { return new HTMLMenuElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get type(): string { return raw.htmlMenuElementTypeGet(this.raw); }
   set type(value: string) { raw.htmlMenuElementTypeSet(this.raw, value); }
   get label(): string { return raw.htmlMenuElementLabelGet(this.raw); }
@@ -1833,6 +2457,7 @@ export class HTMLMenuElement extends HTMLElement {
 
 export class HTMLMetaElement extends HTMLElement {
   static from(v: EventTarget): HTMLMetaElement { return new HTMLMetaElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get name(): string { return raw.htmlMetaElementNameGet(this.raw); }
   set name(value: string) { raw.htmlMetaElementNameSet(this.raw, value); }
   get httpEquiv(): string { return raw.htmlMetaElementHttpEquivGet(this.raw); }
@@ -1845,6 +2470,7 @@ export class HTMLMetaElement extends HTMLElement {
 
 export class HTMLMeterElement extends HTMLElement {
   static from(v: EventTarget): HTMLMeterElement { return new HTMLMeterElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get value(): number { return raw.htmlMeterElementValueGet(this.raw); }
   set value(value: number) { raw.htmlMeterElementValueSet(this.raw, value); }
   get min(): number { return raw.htmlMeterElementMinGet(this.raw); }
@@ -1862,6 +2488,7 @@ export class HTMLMeterElement extends HTMLElement {
 
 export class HTMLModElement extends HTMLElement {
   static from(v: EventTarget): HTMLModElement { return new HTMLModElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get cite(): string { return raw.htmlModElementCiteGet(this.raw); }
   set cite(value: string) { raw.htmlModElementCiteSet(this.raw, value); }
   get dateTime(): string { return raw.htmlModElementDateTimeGet(this.raw); }
@@ -1870,6 +2497,7 @@ export class HTMLModElement extends HTMLElement {
 
 export class HTMLOListElement extends HTMLElement {
   static from(v: EventTarget): HTMLOListElement { return new HTMLOListElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get reversed(): boolean { return raw.htmloListElementReversedGet(this.raw); }
   set reversed(value: boolean) { raw.htmloListElementReversedSet(this.raw, value); }
   get start(): number { return raw.htmloListElementStartGet(this.raw); }
@@ -1882,6 +2510,7 @@ export class HTMLOListElement extends HTMLElement {
 
 export class HTMLOptGroupElement extends HTMLElement {
   static from(v: EventTarget): HTMLOptGroupElement { return new HTMLOptGroupElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get disabled(): boolean { return raw.htmlOptGroupElementDisabledGet(this.raw); }
   set disabled(value: boolean) { raw.htmlOptGroupElementDisabledSet(this.raw, value); }
   get label(): string { return raw.htmlOptGroupElementLabelGet(this.raw); }
@@ -1890,6 +2519,7 @@ export class HTMLOptGroupElement extends HTMLElement {
 
 export class HTMLOptionElement extends HTMLElement {
   static from(v: EventTarget): HTMLOptionElement { return new HTMLOptionElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get disabled(): boolean { return raw.htmlOptionElementDisabledGet(this.raw); }
   set disabled(value: boolean) { raw.htmlOptionElementDisabledSet(this.raw, value); }
   get form(): HTMLFormElement | null { return wrapHTMLFormElement(raw.htmlOptionElementFormGet(this.raw)); }
@@ -1908,6 +2538,7 @@ export class HTMLOptionElement extends HTMLElement {
 
 export class HTMLOutputElement extends HTMLElement {
   static from(v: EventTarget): HTMLOutputElement { return new HTMLOutputElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get htmlFor(): DOMTokenList { return new DOMTokenList(raw.htmlOutputElementHtmlForGet(this.raw)); }
   get form(): HTMLFormElement | null { return wrapHTMLFormElement(raw.htmlOutputElementFormGet(this.raw)); }
   get name(): string { return raw.htmlOutputElementNameGet(this.raw); }
@@ -1933,22 +2564,26 @@ export class HTMLOutputElement extends HTMLElement {
 
 export class HTMLParagraphElement extends HTMLElement {
   static from(v: EventTarget): HTMLParagraphElement { return new HTMLParagraphElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get align(): string { return raw.htmlParagraphElementAlignGet(this.raw); }
   set align(value: string) { raw.htmlParagraphElementAlignSet(this.raw, value); }
 }
 
 export class HTMLPictureElement extends HTMLElement {
   static from(v: EventTarget): HTMLPictureElement { return new HTMLPictureElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
 }
 
 export class HTMLPreElement extends HTMLElement {
   static from(v: EventTarget): HTMLPreElement { return new HTMLPreElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get width(): number { return raw.htmlPreElementWidthGet(this.raw); }
   set width(value: number) { raw.htmlPreElementWidthSet(this.raw, value); }
 }
 
 export class HTMLProgressElement extends HTMLElement {
   static from(v: EventTarget): HTMLProgressElement { return new HTMLProgressElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get value(): number { return raw.htmlProgressElementValueGet(this.raw); }
   set value(value: number) { raw.htmlProgressElementValueSet(this.raw, value); }
   get max(): number { return raw.htmlProgressElementMaxGet(this.raw); }
@@ -1959,12 +2594,19 @@ export class HTMLProgressElement extends HTMLElement {
 
 export class HTMLQuoteElement extends HTMLElement {
   static from(v: EventTarget): HTMLQuoteElement { return new HTMLQuoteElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get cite(): string { return raw.htmlQuoteElementCiteGet(this.raw); }
   set cite(value: string) { raw.htmlQuoteElementCiteSet(this.raw, value); }
 }
 
 export class HTMLSelectElement extends HTMLElement {
   static from(v: EventTarget): HTMLSelectElement { return new HTMLSelectElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
+  /// `for (const x of list)` and `[...list]`, over `item(i)` under `length`:
+  /// `list[i]` has no spelling on a class here, and `item(i)` is it.
+  *[Symbol.iterator](): IterableIterator<Element> {
+    for (let i = 0; i < this.length; i++) yield this.item(i)!;
+  }
   get autofocus(): boolean { return raw.htmlSelectElementAutofocusGet(this.raw); }
   set autofocus(value: boolean) { raw.htmlSelectElementAutofocusSet(this.raw, value); }
   get autocomplete(): string { return raw.htmlSelectElementAutocompleteGet(this.raw); }
@@ -1998,6 +2640,9 @@ export class HTMLSelectElement extends HTMLElement {
   namedItem(name: string): HTMLOptionElement | null {
     return wrapHTMLOptionElement(raw.htmlSelectElementNamedItem(this.raw, name));
   }
+  add(element: HTMLOptionElement | HTMLOptGroupElement): void {
+    raw.htmlSelectElementAdd(this.raw, element.raw);
+  }
   remove(): void;
   remove(index: number): void;
   remove(a0?: number): void {
@@ -2017,6 +2662,7 @@ export class HTMLSelectElement extends HTMLElement {
 
 export class HTMLSlotElement extends HTMLElement {
   static from(v: EventTarget): HTMLSlotElement { return new HTMLSlotElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get name(): string { return raw.htmlSlotElementNameGet(this.raw); }
   set name(value: string) { raw.htmlSlotElementNameSet(this.raw, value); }
   assignedNodes(options?: AssignedNodesOptions): Node[] {
@@ -2027,6 +2673,7 @@ export class HTMLSlotElement extends HTMLElement {
 
 export class HTMLSourceElement extends HTMLElement {
   static from(v: EventTarget): HTMLSourceElement { return new HTMLSourceElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get src(): string { return raw.htmlSourceElementSrcGet(this.raw); }
   set src(value: string) { raw.htmlSourceElementSrcSet(this.raw, value); }
   get type(): string { return raw.htmlSourceElementTypeGet(this.raw); }
@@ -2041,26 +2688,31 @@ export class HTMLSourceElement extends HTMLElement {
 
 export class HTMLSpanElement extends HTMLElement {
   static from(v: EventTarget): HTMLSpanElement { return new HTMLSpanElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
 }
 
 export class HTMLStyleElement extends HTMLElement {
   static from(v: EventTarget): HTMLStyleElement { return new HTMLStyleElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get disabled(): boolean { return raw.htmlStyleElementDisabledGet(this.raw); }
   set disabled(value: boolean) { raw.htmlStyleElementDisabledSet(this.raw, value); }
   get media(): string { return raw.htmlStyleElementMediaGet(this.raw); }
   set media(value: string) { raw.htmlStyleElementMediaSet(this.raw, value); }
   get type(): string { return raw.htmlStyleElementTypeGet(this.raw); }
   set type(value: string) { raw.htmlStyleElementTypeSet(this.raw, value); }
+  get sheet(): StyleSheet | null { return wrapStyleSheet(raw.htmlStyleElementSheetGet(this.raw)); }
 }
 
 export class HTMLTableCaptionElement extends HTMLElement {
   static from(v: EventTarget): HTMLTableCaptionElement { return new HTMLTableCaptionElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get align(): string { return raw.htmlTableCaptionElementAlignGet(this.raw); }
   set align(value: string) { raw.htmlTableCaptionElementAlignSet(this.raw, value); }
 }
 
 export class HTMLTableCellElement extends HTMLElement {
   static from(v: EventTarget): HTMLTableCellElement { return new HTMLTableCellElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get colSpan(): number { return raw.htmlTableCellElementColSpanGet(this.raw); }
   set colSpan(value: number) { raw.htmlTableCellElementColSpanSet(this.raw, value); }
   get rowSpan(): number { return raw.htmlTableCellElementRowSpanGet(this.raw); }
@@ -2094,6 +2746,7 @@ export class HTMLTableCellElement extends HTMLElement {
 
 export class HTMLTableColElement extends HTMLElement {
   static from(v: EventTarget): HTMLTableColElement { return new HTMLTableColElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get span(): number { return raw.htmlTableColElementSpanGet(this.raw); }
   set span(value: number) { raw.htmlTableColElementSpanSet(this.raw, value); }
   get align(): string { return raw.htmlTableColElementAlignGet(this.raw); }
@@ -2110,6 +2763,7 @@ export class HTMLTableColElement extends HTMLElement {
 
 export class HTMLTableElement extends HTMLElement {
   static from(v: EventTarget): HTMLTableElement { return new HTMLTableElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get caption(): HTMLTableCaptionElement | null { return wrapHTMLTableCaptionElement(raw.htmlTableElementCaptionGet(this.raw)); }
   set caption(value: HTMLTableCaptionElement | null) { raw.htmlTableElementCaptionSet(this.raw, value?.raw ?? null); }
   get tHead(): HTMLTableSectionElement | null { return wrapHTMLTableSectionElement(raw.htmlTableElementTHeadGet(this.raw)); }
@@ -2168,6 +2822,7 @@ export class HTMLTableElement extends HTMLElement {
 
 export class HTMLTableRowElement extends HTMLElement {
   static from(v: EventTarget): HTMLTableRowElement { return new HTMLTableRowElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get rowIndex(): number { return raw.htmlTableRowElementRowIndexGet(this.raw); }
   get sectionRowIndex(): number { return raw.htmlTableRowElementSectionRowIndexGet(this.raw); }
   get cells(): HTMLCollection { return new HTMLCollection(raw.htmlTableRowElementCellsGet(this.raw)); }
@@ -2192,6 +2847,7 @@ export class HTMLTableRowElement extends HTMLElement {
 
 export class HTMLTableSectionElement extends HTMLElement {
   static from(v: EventTarget): HTMLTableSectionElement { return new HTMLTableSectionElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get rows(): HTMLCollection { return new HTMLCollection(raw.htmlTableSectionElementRowsGet(this.raw)); }
   get align(): string { return raw.htmlTableSectionElementAlignGet(this.raw); }
   set align(value: string) { raw.htmlTableSectionElementAlignSet(this.raw, value); }
@@ -2212,11 +2868,13 @@ export class HTMLTableSectionElement extends HTMLElement {
 
 export class HTMLTemplateElement extends HTMLElement {
   static from(v: EventTarget): HTMLTemplateElement { return new HTMLTemplateElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get content(): DocumentFragment { return new DocumentFragment(raw.htmlTemplateElementContentGet(this.raw)); }
 }
 
 export class HTMLTextAreaElement extends HTMLElement {
   static from(v: EventTarget): HTMLTextAreaElement { return new HTMLTextAreaElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get autocomplete(): string { return raw.htmlTextAreaElementAutocompleteGet(this.raw); }
   set autocomplete(value: string) { raw.htmlTextAreaElementAutocompleteSet(this.raw, value); }
   get autofocus(): boolean { return raw.htmlTextAreaElementAutofocusGet(this.raw); }
@@ -2285,18 +2943,21 @@ export class HTMLTextAreaElement extends HTMLElement {
 
 export class HTMLTimeElement extends HTMLElement {
   static from(v: EventTarget): HTMLTimeElement { return new HTMLTimeElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get dateTime(): string { return raw.htmlTimeElementDateTimeGet(this.raw); }
   set dateTime(value: string) { raw.htmlTimeElementDateTimeSet(this.raw, value); }
 }
 
 export class HTMLTitleElement extends HTMLElement {
   static from(v: EventTarget): HTMLTitleElement { return new HTMLTitleElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get text(): string { return raw.htmlTitleElementTextGet(this.raw); }
   set text(value: string) { raw.htmlTitleElementTextSet(this.raw, value); }
 }
 
 export class HTMLTrackElement extends HTMLElement {
   static from(v: EventTarget): HTMLTrackElement { return new HTMLTrackElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   static readonly NONE = 0;
   static readonly LOADING = 1;
   static readonly LOADED = 2;
@@ -2316,6 +2977,7 @@ export class HTMLTrackElement extends HTMLElement {
 
 export class HTMLUListElement extends HTMLElement {
   static from(v: EventTarget): HTMLUListElement { return new HTMLUListElement(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get compact(): boolean { return raw.htmluListElementCompactGet(this.raw); }
   set compact(value: boolean) { raw.htmluListElementCompactSet(this.raw, value); }
   get type(): string { return raw.htmluListElementTypeGet(this.raw); }
@@ -2324,6 +2986,7 @@ export class HTMLUListElement extends HTMLElement {
 
 export class Window extends EventTarget {
   static from(v: EventTarget): Window { return new Window(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   /// A frame callback, fired once at the display's next frame with the
   /// page's own timestamp; the answer is what `cancelAnimationFrame` takes.
   requestAnimationFrame(callback: (time: number) => void): number {
@@ -2516,6 +3179,7 @@ export class Navigator {
 
 export class Clipboard extends EventTarget {
   static from(v: EventTarget): Clipboard { return new Clipboard(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   readText(): Promise<string> {
     return raw.clipboardReadText(this.raw);
   }
@@ -2526,6 +3190,7 @@ export class Clipboard extends EventTarget {
 
 export class Screen extends EventTarget {
   static from(v: EventTarget): Screen { return new Screen(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get availWidth(): number { return raw.screenAvailWidthGet(this.raw); }
   get availHeight(): number { return raw.screenAvailHeightGet(this.raw); }
   get width(): number { return raw.screenWidthGet(this.raw); }
@@ -2540,6 +3205,7 @@ export class Screen extends EventTarget {
 
 export class MediaQueryList extends EventTarget {
   static from(v: EventTarget): MediaQueryList { return new MediaQueryList(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get media(): string { return raw.mediaQueryListMediaGet(this.raw); }
   get matches(): boolean { return raw.mediaQueryListMatchesGet(this.raw); }
 }
@@ -2547,6 +3213,11 @@ export class MediaQueryList extends EventTarget {
 export class NodeList {
   readonly raw: JsHandle;
   constructor(raw: JsHandle) { this.raw = raw; }
+  /// `for (const x of list)` and `[...list]`, over `item(i)` under `length`:
+  /// `list[i]` has no spelling on a class here, and `item(i)` is it.
+  *[Symbol.iterator](): IterableIterator<Node> {
+    for (let i = 0; i < this.length; i++) yield this.item(i)!;
+  }
   get length(): number { return raw.nodeListLengthGet(this.raw); }
   item(index: number): Node | null {
     return wrapNode(raw.nodeListItem(this.raw, index));
@@ -2556,6 +3227,11 @@ export class NodeList {
 export class HTMLCollection {
   readonly raw: JsHandle;
   constructor(raw: JsHandle) { this.raw = raw; }
+  /// `for (const x of list)` and `[...list]`, over `item(i)` under `length`:
+  /// `list[i]` has no spelling on a class here, and `item(i)` is it.
+  *[Symbol.iterator](): IterableIterator<Element> {
+    for (let i = 0; i < this.length; i++) yield this.item(i)!;
+  }
   get length(): number { return raw.htmlCollectionLengthGet(this.raw); }
   item(index: number): Element | null {
     return wrapElement(raw.htmlCollectionItem(this.raw, index));
@@ -2567,10 +3243,14 @@ export class HTMLCollection {
 
 export class HTMLOptionsCollection extends HTMLCollection {
   static from(v: HTMLCollection): HTMLOptionsCollection { return new HTMLOptionsCollection(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get length(): number { return raw.htmlOptionsCollectionLengthGet(this.raw); }
   set length(value: number) { raw.htmlOptionsCollectionLengthSet(this.raw, value); }
   get selectedIndex(): number { return raw.htmlOptionsCollectionSelectedIndexGet(this.raw); }
   set selectedIndex(value: number) { raw.htmlOptionsCollectionSelectedIndexSet(this.raw, value); }
+  add(element: HTMLOptionElement | HTMLOptGroupElement): void {
+    raw.htmlOptionsCollectionAdd(this.raw, element.raw);
+  }
   remove(index: number): void {
     raw.htmlOptionsCollectionRemove(this.raw, index);
   }
@@ -2579,6 +3259,11 @@ export class HTMLOptionsCollection extends HTMLCollection {
 export class DOMTokenList {
   readonly raw: JsHandle;
   constructor(raw: JsHandle) { this.raw = raw; }
+  /// `for (const x of list)` and `[...list]`, over `item(i)` under `length`:
+  /// `list[i]` has no spelling on a class here, and `item(i)` is it.
+  *[Symbol.iterator](): IterableIterator<string> {
+    for (let i = 0; i < this.length; i++) yield this.item(i)!;
+  }
   get length(): number { return raw.domTokenListLengthGet(this.raw); }
   get value(): string { return raw.domTokenListValueGet(this.raw); }
   set value(value: string) { raw.domTokenListValueSet(this.raw, value); }
@@ -2617,6 +3302,13 @@ export class DOMTokenList {
 
 export class DOMRect extends DOMRectReadOnly {
   static from(v: DOMRectReadOnly): DOMRect { return new DOMRect(v.raw); }
+  constructor(raw: JsHandle);
+  constructor(x?: number, y?: number, width?: number, height?: number);
+  constructor(x?: JsHandle | number, y?: number, width?: number, height?: number) {
+    if (x === undefined) super(makeDOMRect(x, y, width, height));
+    else if (typeof x === "number") super(makeDOMRect(x, y, width, height));
+    else super(x);
+  }
   get x(): number { return raw.domRectXGet(this.raw); }
   set x(value: number) { raw.domRectXSet(this.raw, value); }
   get y(): number { return raw.domRectYGet(this.raw); }
@@ -2629,7 +3321,13 @@ export class DOMRect extends DOMRectReadOnly {
 
 export class DOMRectReadOnly {
   readonly raw: JsHandle;
-  constructor(raw: JsHandle) { this.raw = raw; }
+  constructor(raw: JsHandle);
+  constructor(x?: number, y?: number, width?: number, height?: number);
+  constructor(x?: JsHandle | number, y?: number, width?: number, height?: number) {
+    if (x === undefined) this.raw = makeDOMRectReadOnly(x, y, width, height);
+    else if (typeof x === "number") this.raw = makeDOMRectReadOnly(x, y, width, height);
+    else this.raw = x;
+  }
   get x(): number { return raw.domRectReadOnlyXGet(this.raw); }
   get y(): number { return raw.domRectReadOnlyYGet(this.raw); }
   get width(): number { return raw.domRectReadOnlyWidthGet(this.raw); }
@@ -2643,9 +3341,15 @@ export class DOMRectReadOnly {
 export class CSSStyleDeclaration {
   readonly raw: JsHandle;
   constructor(raw: JsHandle) { this.raw = raw; }
+  /// `for (const x of list)` and `[...list]`, over `item(i)` under `length`:
+  /// `list[i]` has no spelling on a class here, and `item(i)` is it.
+  *[Symbol.iterator](): IterableIterator<string> {
+    for (let i = 0; i < this.length; i++) yield this.item(i);
+  }
   get cssText(): string { return raw.cssStyleDeclarationCssTextGet(this.raw); }
   set cssText(value: string) { raw.cssStyleDeclarationCssTextSet(this.raw, value); }
   get length(): number { return raw.cssStyleDeclarationLengthGet(this.raw); }
+  get parentRule(): CSSRule | null { return wrapCSSRule(raw.cssStyleDeclarationParentRuleGet(this.raw)); }
   item(index: number): string {
     return raw.cssStyleDeclarationItem(this.raw, index);
   }
@@ -2687,6 +3391,7 @@ export class Storage {
 
 export class Performance extends EventTarget {
   static from(v: EventTarget): Performance { return new Performance(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
   get timeOrigin(): number { return raw.performanceTimeOriginGet(this.raw); }
   now(): number {
     return raw.performanceNow(this.raw);
@@ -2727,6 +3432,10 @@ export class AbstractRange {
 
 export class Range extends AbstractRange {
   static from(v: AbstractRange): Range { return new Range(v.raw); }
+  constructor(raw?: JsHandle) {
+    if (raw === undefined) super(makeRange());
+    else super(raw);
+  }
   static readonly START_TO_START = 0;
   static readonly START_TO_END = 1;
   static readonly END_TO_END = 2;
@@ -2875,6 +3584,233 @@ export class Selection {
   }
 }
 
+export class StyleSheet {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  get type(): string { return raw.styleSheetTypeGet(this.raw); }
+  get href(): string | null { return raw.styleSheetHrefGet(this.raw); }
+  get ownerNode(): Node | null { return wrapNode(raw.styleSheetOwnerNodeGet(this.raw)); }
+  get parentStyleSheet(): StyleSheet | null { return wrapStyleSheet(raw.styleSheetParentStyleSheetGet(this.raw)); }
+  get title(): string | null { return raw.styleSheetTitleGet(this.raw); }
+  get media(): MediaList { return new MediaList(raw.styleSheetMediaGet(this.raw)); }
+  get disabled(): boolean { return raw.styleSheetDisabledGet(this.raw); }
+  set disabled(value: boolean) { raw.styleSheetDisabledSet(this.raw, value); }
+}
+
+export class CSSStyleSheet extends StyleSheet {
+  static from(v: StyleSheet): CSSStyleSheet { return new CSSStyleSheet(v.raw); }
+  constructor(raw?: JsHandle) {
+    if (raw === undefined) super(makeCSSStyleSheet());
+    else super(raw);
+  }
+  get ownerRule(): CSSRule | null { return wrapCSSRule(raw.cssStyleSheetOwnerRuleGet(this.raw)); }
+  get cssRules(): CSSRuleList { return new CSSRuleList(raw.cssStyleSheetCssRulesGet(this.raw)); }
+  insertRule(rule: string, index?: number): number {
+    if (index === undefined) { return raw.cssStyleSheetInsertRule(this.raw, rule); }
+    return raw.cssStyleSheetInsertRuleIndex(this.raw, rule, index);
+  }
+  deleteRule(index: number): void {
+    raw.cssStyleSheetDeleteRule(this.raw, index);
+  }
+  replace(text: string): Promise<CSSStyleSheet> {
+    return raw.cssStyleSheetReplace(this.raw, text).then((h: JsHandle) => new CSSStyleSheet(h));
+  }
+  replaceSync(text: string): void {
+    raw.cssStyleSheetReplaceSync(this.raw, text);
+  }
+}
+
+export class StyleSheetList {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  /// `for (const x of list)` and `[...list]`, over `item(i)` under `length`:
+  /// `list[i]` has no spelling on a class here, and `item(i)` is it.
+  *[Symbol.iterator](): IterableIterator<StyleSheet> {
+    for (let i = 0; i < this.length; i++) yield this.item(i)!;
+  }
+  get length(): number { return raw.styleSheetListLengthGet(this.raw); }
+  item(index: number): StyleSheet | null {
+    return wrapStyleSheet(raw.styleSheetListItem(this.raw, index));
+  }
+}
+
+export class CSSRule {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  static readonly STYLE_RULE = 1;
+  static readonly CHARSET_RULE = 2;
+  static readonly IMPORT_RULE = 3;
+  static readonly MEDIA_RULE = 4;
+  static readonly FONT_FACE_RULE = 5;
+  static readonly PAGE_RULE = 6;
+  static readonly NAMESPACE_RULE = 10;
+  static readonly KEYFRAMES_RULE = 7;
+  static readonly KEYFRAME_RULE = 8;
+  static readonly COUNTER_STYLE_RULE = 11;
+  static readonly SUPPORTS_RULE = 12;
+  static readonly DOCUMENT_RULE = 13;
+  static readonly FONT_FEATURE_VALUES_RULE = 14;
+  get type(): number { return raw.cssRuleTypeGet(this.raw); }
+  get cssText(): string { return raw.cssRuleCssTextGet(this.raw); }
+  set cssText(value: string) { raw.cssRuleCssTextSet(this.raw, value); }
+  get parentRule(): CSSRule | null { return wrapCSSRule(raw.cssRuleParentRuleGet(this.raw)); }
+  get parentStyleSheet(): CSSStyleSheet | null { return wrapCSSStyleSheet(raw.cssRuleParentStyleSheetGet(this.raw)); }
+}
+
+export class CSSStyleRule extends CSSRule {
+  static from(v: CSSRule): CSSStyleRule { return new CSSStyleRule(v.raw); }
+  constructor(raw: JsHandle) { super(raw); }
+  get selectorText(): string { return raw.cssStyleRuleSelectorTextGet(this.raw); }
+  set selectorText(value: string) { raw.cssStyleRuleSelectorTextSet(this.raw, value); }
+  get style(): CSSStyleDeclaration { return new CSSStyleDeclaration(raw.cssStyleRuleStyleGet(this.raw)); }
+}
+
+export class CSSRuleList {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  /// `for (const x of list)` and `[...list]`, over `item(i)` under `length`:
+  /// `list[i]` has no spelling on a class here, and `item(i)` is it.
+  *[Symbol.iterator](): IterableIterator<CSSRule> {
+    for (let i = 0; i < this.length; i++) yield this.item(i)!;
+  }
+  get length(): number { return raw.cssRuleListLengthGet(this.raw); }
+  item(index: number): CSSRule | null {
+    return wrapCSSRule(raw.cssRuleListItem(this.raw, index));
+  }
+}
+
+export class MediaList {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  /// `for (const x of list)` and `[...list]`, over `item(i)` under `length`:
+  /// `list[i]` has no spelling on a class here, and `item(i)` is it.
+  *[Symbol.iterator](): IterableIterator<string> {
+    for (let i = 0; i < this.length; i++) yield this.item(i)!;
+  }
+  get mediaText(): string { return raw.mediaListMediaTextGet(this.raw); }
+  set mediaText(value: string) { raw.mediaListMediaTextSet(this.raw, value); }
+  get length(): number { return raw.mediaListLengthGet(this.raw); }
+  toString(): string {
+    return raw.mediaListToString(this.raw);
+  }
+  item(index: number): string | null {
+    return raw.mediaListItem(this.raw, index);
+  }
+  deleteMedium(oldMedium: string): void {
+    raw.mediaListDeleteMedium(this.raw, oldMedium);
+  }
+  appendMedium(newMedium: string): void {
+    raw.mediaListAppendMedium(this.raw, newMedium);
+  }
+}
+
+export class ResizeObserver {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle);
+  constructor(callback: (entries: ResizeObserverEntry[], observer: ResizeObserver) => void);
+  constructor(callback: JsHandle | ((entries: ResizeObserverEntry[], observer: ResizeObserver) => void)) {
+    if (typeof callback === "function") this.raw = makeResizeObserver(callback);
+    else this.raw = callback;
+  }
+  observe(target: Element, options?: ResizeObserverOptions): void {
+    if (options === undefined) { raw.resizeObserverObserve(this.raw, target.raw); return; }
+    raw.resizeObserverObserveOptions(this.raw, target.raw, options.box ?? null);
+  }
+  unobserve(target: Element): void {
+    raw.resizeObserverUnobserve(this.raw, target.raw);
+  }
+  disconnect(): void {
+    raw.resizeObserverDisconnect(this.raw);
+  }
+}
+
+export class ResizeObserverEntry {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  get target(): Element { return new Element(raw.resizeObserverEntryTargetGet(this.raw)); }
+  get contentRect(): DOMRectReadOnly { return new DOMRectReadOnly(raw.resizeObserverEntryContentRectGet(this.raw)); }
+  get borderBoxSize(): ResizeObserverSize[] { return raw.resizeObserverEntryBorderBoxSizeGet(this.raw).map((h: JsHandle) => new ResizeObserverSize(h)); }
+  get contentBoxSize(): ResizeObserverSize[] { return raw.resizeObserverEntryContentBoxSizeGet(this.raw).map((h: JsHandle) => new ResizeObserverSize(h)); }
+  get devicePixelContentBoxSize(): ResizeObserverSize[] { return raw.resizeObserverEntryDevicePixelContentBoxSizeGet(this.raw).map((h: JsHandle) => new ResizeObserverSize(h)); }
+}
+
+export class ResizeObserverSize {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  get inlineSize(): number { return raw.resizeObserverSizeInlineSizeGet(this.raw); }
+  get blockSize(): number { return raw.resizeObserverSizeBlockSizeGet(this.raw); }
+}
+
+export class MutationObserver {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle);
+  constructor(mutationCallback: (entries: MutationRecord[], observer: MutationObserver) => void);
+  constructor(mutationCallback: JsHandle | ((entries: MutationRecord[], observer: MutationObserver) => void)) {
+    if (typeof mutationCallback === "function") this.raw = makeMutationObserver(mutationCallback);
+    else this.raw = mutationCallback;
+  }
+  observe(target: Node, options?: MutationObserverInit): void {
+    if (options === undefined) { raw.mutationObserverObserve(this.raw, target.raw); return; }
+    raw.mutationObserverObserveOptions(this.raw, target.raw, options.childList === undefined ? -1 : options.childList ? 1 : 0, options.attributes === undefined ? -1 : options.attributes ? 1 : 0, options.characterData === undefined ? -1 : options.characterData ? 1 : 0, options.subtree === undefined ? -1 : options.subtree ? 1 : 0, options.attributeOldValue === undefined ? -1 : options.attributeOldValue ? 1 : 0, options.characterDataOldValue === undefined ? -1 : options.characterDataOldValue ? 1 : 0, options.nativeAnonymousChildList === undefined ? -1 : options.nativeAnonymousChildList ? 1 : 0, options.animations === undefined ? -1 : options.animations ? 1 : 0);
+  }
+  disconnect(): void {
+    raw.mutationObserverDisconnect(this.raw);
+  }
+  takeRecords(): MutationRecord[] {
+    return raw.mutationObserverTakeRecords(this.raw).map((h: JsHandle) => new MutationRecord(h));
+  }
+}
+
+export class MutationRecord {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  get type(): string { return raw.mutationRecordTypeGet(this.raw); }
+  get target(): Node | null { return wrapNode(raw.mutationRecordTargetGet(this.raw)); }
+  get addedNodes(): NodeList { return new NodeList(raw.mutationRecordAddedNodesGet(this.raw)); }
+  get removedNodes(): NodeList { return new NodeList(raw.mutationRecordRemovedNodesGet(this.raw)); }
+  get previousSibling(): Node | null { return wrapNode(raw.mutationRecordPreviousSiblingGet(this.raw)); }
+  get nextSibling(): Node | null { return wrapNode(raw.mutationRecordNextSiblingGet(this.raw)); }
+  get attributeName(): string | null { return raw.mutationRecordAttributeNameGet(this.raw); }
+  get attributeNamespace(): string | null { return raw.mutationRecordAttributeNamespaceGet(this.raw); }
+  get oldValue(): string | null { return raw.mutationRecordOldValueGet(this.raw); }
+}
+
+export class IntersectionObserver {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle);
+  constructor(intersectionCallback: (entries: IntersectionObserverEntry[], observer: IntersectionObserver) => void, options?: IntersectionObserverInit);
+  constructor(intersectionCallback: JsHandle | ((entries: IntersectionObserverEntry[], observer: IntersectionObserver) => void), options?: IntersectionObserverInit) {
+    if (typeof intersectionCallback === "function") this.raw = makeIntersectionObserver(intersectionCallback, options);
+    else this.raw = intersectionCallback;
+  }
+  get root(): Element | null { return wrapElement(raw.intersectionObserverRootGet(this.raw)); }
+  get rootMargin(): string { return raw.intersectionObserverRootMarginGet(this.raw); }
+  observe(target: Element): void {
+    raw.intersectionObserverObserve(this.raw, target.raw);
+  }
+  unobserve(target: Element): void {
+    raw.intersectionObserverUnobserve(this.raw, target.raw);
+  }
+  disconnect(): void {
+    raw.intersectionObserverDisconnect(this.raw);
+  }
+  takeRecords(): IntersectionObserverEntry[] {
+    return raw.intersectionObserverTakeRecords(this.raw).map((h: JsHandle) => new IntersectionObserverEntry(h));
+  }
+}
+
+export class IntersectionObserverEntry {
+  readonly raw: JsHandle;
+  constructor(raw: JsHandle) { this.raw = raw; }
+  get time(): number { return raw.intersectionObserverEntryTimeGet(this.raw); }
+  get rootBounds(): DOMRectReadOnly | null { return wrapDOMRectReadOnly(raw.intersectionObserverEntryRootBoundsGet(this.raw)); }
+  get boundingClientRect(): DOMRectReadOnly { return new DOMRectReadOnly(raw.intersectionObserverEntryBoundingClientRectGet(this.raw)); }
+  get intersectionRect(): DOMRectReadOnly { return new DOMRectReadOnly(raw.intersectionObserverEntryIntersectionRectGet(this.raw)); }
+  get isIntersecting(): boolean { return raw.intersectionObserverEntryIsIntersectingGet(this.raw); }
+  get intersectionRatio(): number { return raw.intersectionObserverEntryIntersectionRatioGet(this.raw); }
+  get target(): Element { return new Element(raw.intersectionObserverEntryTargetGet(this.raw)); }
+}
+
 function wrapEventTarget(h: JsHandle | null): EventTarget | null {
   return h === null ? null : new EventTarget(h);
 }
@@ -2920,8 +3856,35 @@ function wrapCustomEvent(h: JsHandle | null): CustomEvent | null {
 function wrapClipboardEvent(h: JsHandle | null): ClipboardEvent | null {
   return h === null ? null : new ClipboardEvent(h);
 }
+function wrapErrorEvent(h: JsHandle | null): ErrorEvent | null {
+  return h === null ? null : new ErrorEvent(h);
+}
+function wrapMessageEvent(h: JsHandle | null): MessageEvent | null {
+  return h === null ? null : new MessageEvent(h);
+}
+function wrapProgressEvent(h: JsHandle | null): ProgressEvent | null {
+  return h === null ? null : new ProgressEvent(h);
+}
+function wrapPromiseRejectionEvent(h: JsHandle | null): PromiseRejectionEvent | null {
+  return h === null ? null : new PromiseRejectionEvent(h);
+}
 function wrapDataTransfer(h: JsHandle | null): DataTransfer | null {
   return h === null ? null : new DataTransfer(h);
+}
+function wrapDataTransferItemList(h: JsHandle | null): DataTransferItemList | null {
+  return h === null ? null : new DataTransferItemList(h);
+}
+function wrapDataTransferItem(h: JsHandle | null): DataTransferItem | null {
+  return h === null ? null : new DataTransferItem(h);
+}
+function wrapBlob(h: JsHandle | null): Blob | null {
+  return h === null ? null : new Blob(h);
+}
+function wrapFile(h: JsHandle | null): File | null {
+  return h === null ? null : new File(h);
+}
+function wrapFileList(h: JsHandle | null): FileList | null {
+  return h === null ? null : new FileList(h);
 }
 function wrapNode(h: JsHandle | null): Node | null {
   return h === null ? null : new Node(h);
@@ -3192,6 +4155,208 @@ function wrapRange(h: JsHandle | null): Range | null {
 }
 function wrapSelection(h: JsHandle | null): Selection | null {
   return h === null ? null : new Selection(h);
+}
+function wrapStyleSheet(h: JsHandle | null): StyleSheet | null {
+  return h === null ? null : new StyleSheet(h);
+}
+function wrapCSSStyleSheet(h: JsHandle | null): CSSStyleSheet | null {
+  return h === null ? null : new CSSStyleSheet(h);
+}
+function wrapStyleSheetList(h: JsHandle | null): StyleSheetList | null {
+  return h === null ? null : new StyleSheetList(h);
+}
+function wrapCSSRule(h: JsHandle | null): CSSRule | null {
+  return h === null ? null : new CSSRule(h);
+}
+function wrapCSSStyleRule(h: JsHandle | null): CSSStyleRule | null {
+  return h === null ? null : new CSSStyleRule(h);
+}
+function wrapCSSRuleList(h: JsHandle | null): CSSRuleList | null {
+  return h === null ? null : new CSSRuleList(h);
+}
+function wrapMediaList(h: JsHandle | null): MediaList | null {
+  return h === null ? null : new MediaList(h);
+}
+function wrapResizeObserver(h: JsHandle | null): ResizeObserver | null {
+  return h === null ? null : new ResizeObserver(h);
+}
+function wrapResizeObserverEntry(h: JsHandle | null): ResizeObserverEntry | null {
+  return h === null ? null : new ResizeObserverEntry(h);
+}
+function wrapResizeObserverSize(h: JsHandle | null): ResizeObserverSize | null {
+  return h === null ? null : new ResizeObserverSize(h);
+}
+function wrapMutationObserver(h: JsHandle | null): MutationObserver | null {
+  return h === null ? null : new MutationObserver(h);
+}
+function wrapMutationRecord(h: JsHandle | null): MutationRecord | null {
+  return h === null ? null : new MutationRecord(h);
+}
+function wrapIntersectionObserver(h: JsHandle | null): IntersectionObserver | null {
+  return h === null ? null : new IntersectionObserver(h);
+}
+function wrapIntersectionObserverEntry(h: JsHandle | null): IntersectionObserverEntry | null {
+  return h === null ? null : new IntersectionObserverEntry(h);
+}
+
+function makeEventTarget(): JsHandle {
+  return raw.newEventTarget();
+}
+
+function makeEvent(type: string, eventInitDict?: EventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newEvent(type);
+  return raw.newEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0);
+}
+
+function makeUIEvent(type: string, eventInitDict?: UIEventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newUIEvent(type);
+  return raw.newUIEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0, eventInitDict.view?.raw ?? null, eventInitDict.detail ?? NaN);
+}
+
+function makeMouseEvent(typeArg: string, mouseEventInitDict?: MouseEventInit): JsHandle {
+  if (mouseEventInitDict === undefined) return raw.newMouseEvent(typeArg);
+  return raw.newMouseEventMouseEventInitDict(typeArg, mouseEventInitDict.bubbles === undefined ? -1 : mouseEventInitDict.bubbles ? 1 : 0, mouseEventInitDict.cancelable === undefined ? -1 : mouseEventInitDict.cancelable ? 1 : 0, mouseEventInitDict.composed === undefined ? -1 : mouseEventInitDict.composed ? 1 : 0, mouseEventInitDict.view?.raw ?? null, mouseEventInitDict.detail ?? NaN, mouseEventInitDict.ctrlKey === undefined ? -1 : mouseEventInitDict.ctrlKey ? 1 : 0, mouseEventInitDict.shiftKey === undefined ? -1 : mouseEventInitDict.shiftKey ? 1 : 0, mouseEventInitDict.altKey === undefined ? -1 : mouseEventInitDict.altKey ? 1 : 0, mouseEventInitDict.metaKey === undefined ? -1 : mouseEventInitDict.metaKey ? 1 : 0, mouseEventInitDict.modifierAltGraph === undefined ? -1 : mouseEventInitDict.modifierAltGraph ? 1 : 0, mouseEventInitDict.modifierCapsLock === undefined ? -1 : mouseEventInitDict.modifierCapsLock ? 1 : 0, mouseEventInitDict.modifierFn === undefined ? -1 : mouseEventInitDict.modifierFn ? 1 : 0, mouseEventInitDict.modifierFnLock === undefined ? -1 : mouseEventInitDict.modifierFnLock ? 1 : 0, mouseEventInitDict.modifierNumLock === undefined ? -1 : mouseEventInitDict.modifierNumLock ? 1 : 0, mouseEventInitDict.modifierOS === undefined ? -1 : mouseEventInitDict.modifierOS ? 1 : 0, mouseEventInitDict.modifierScrollLock === undefined ? -1 : mouseEventInitDict.modifierScrollLock ? 1 : 0, mouseEventInitDict.modifierSymbol === undefined ? -1 : mouseEventInitDict.modifierSymbol ? 1 : 0, mouseEventInitDict.modifierSymbolLock === undefined ? -1 : mouseEventInitDict.modifierSymbolLock ? 1 : 0, mouseEventInitDict.screenX ?? NaN, mouseEventInitDict.screenY ?? NaN, mouseEventInitDict.clientX ?? NaN, mouseEventInitDict.clientY ?? NaN, mouseEventInitDict.button ?? NaN, mouseEventInitDict.buttons ?? NaN, mouseEventInitDict.relatedTarget?.raw ?? null, mouseEventInitDict.movementX ?? NaN, mouseEventInitDict.movementY ?? NaN);
+}
+
+function makeKeyboardEvent(typeArg: string, keyboardEventInitDict?: KeyboardEventInit): JsHandle {
+  if (keyboardEventInitDict === undefined) return raw.newKeyboardEvent(typeArg);
+  return raw.newKeyboardEventKeyboardEventInitDict(typeArg, keyboardEventInitDict.bubbles === undefined ? -1 : keyboardEventInitDict.bubbles ? 1 : 0, keyboardEventInitDict.cancelable === undefined ? -1 : keyboardEventInitDict.cancelable ? 1 : 0, keyboardEventInitDict.composed === undefined ? -1 : keyboardEventInitDict.composed ? 1 : 0, keyboardEventInitDict.view?.raw ?? null, keyboardEventInitDict.detail ?? NaN, keyboardEventInitDict.ctrlKey === undefined ? -1 : keyboardEventInitDict.ctrlKey ? 1 : 0, keyboardEventInitDict.shiftKey === undefined ? -1 : keyboardEventInitDict.shiftKey ? 1 : 0, keyboardEventInitDict.altKey === undefined ? -1 : keyboardEventInitDict.altKey ? 1 : 0, keyboardEventInitDict.metaKey === undefined ? -1 : keyboardEventInitDict.metaKey ? 1 : 0, keyboardEventInitDict.modifierAltGraph === undefined ? -1 : keyboardEventInitDict.modifierAltGraph ? 1 : 0, keyboardEventInitDict.modifierCapsLock === undefined ? -1 : keyboardEventInitDict.modifierCapsLock ? 1 : 0, keyboardEventInitDict.modifierFn === undefined ? -1 : keyboardEventInitDict.modifierFn ? 1 : 0, keyboardEventInitDict.modifierFnLock === undefined ? -1 : keyboardEventInitDict.modifierFnLock ? 1 : 0, keyboardEventInitDict.modifierNumLock === undefined ? -1 : keyboardEventInitDict.modifierNumLock ? 1 : 0, keyboardEventInitDict.modifierOS === undefined ? -1 : keyboardEventInitDict.modifierOS ? 1 : 0, keyboardEventInitDict.modifierScrollLock === undefined ? -1 : keyboardEventInitDict.modifierScrollLock ? 1 : 0, keyboardEventInitDict.modifierSymbol === undefined ? -1 : keyboardEventInitDict.modifierSymbol ? 1 : 0, keyboardEventInitDict.modifierSymbolLock === undefined ? -1 : keyboardEventInitDict.modifierSymbolLock ? 1 : 0, keyboardEventInitDict.key ?? null, keyboardEventInitDict.code ?? null, keyboardEventInitDict.location ?? NaN, keyboardEventInitDict.repeat === undefined ? -1 : keyboardEventInitDict.repeat ? 1 : 0, keyboardEventInitDict.isComposing === undefined ? -1 : keyboardEventInitDict.isComposing ? 1 : 0, keyboardEventInitDict.charCode ?? NaN, keyboardEventInitDict.keyCode ?? NaN, keyboardEventInitDict.which ?? NaN);
+}
+
+function makeInputEvent(type: string, eventInitDict?: InputEventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newInputEvent(type);
+  return raw.newInputEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0, eventInitDict.view?.raw ?? null, eventInitDict.detail ?? NaN, eventInitDict.isComposing === undefined ? -1 : eventInitDict.isComposing ? 1 : 0, eventInitDict.inputType ?? null, eventInitDict.data ?? null, eventInitDict.dataTransfer?.raw ?? null);
+}
+
+function makeFocusEvent(typeArg: string, focusEventInitDict?: FocusEventInit): JsHandle {
+  if (focusEventInitDict === undefined) return raw.newFocusEvent(typeArg);
+  return raw.newFocusEventFocusEventInitDict(typeArg, focusEventInitDict.bubbles === undefined ? -1 : focusEventInitDict.bubbles ? 1 : 0, focusEventInitDict.cancelable === undefined ? -1 : focusEventInitDict.cancelable ? 1 : 0, focusEventInitDict.composed === undefined ? -1 : focusEventInitDict.composed ? 1 : 0, focusEventInitDict.view?.raw ?? null, focusEventInitDict.detail ?? NaN, focusEventInitDict.relatedTarget?.raw ?? null);
+}
+
+function makeWheelEvent(type: string, eventInitDict?: WheelEventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newWheelEvent(type);
+  return raw.newWheelEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0, eventInitDict.view?.raw ?? null, eventInitDict.detail ?? NaN, eventInitDict.ctrlKey === undefined ? -1 : eventInitDict.ctrlKey ? 1 : 0, eventInitDict.shiftKey === undefined ? -1 : eventInitDict.shiftKey ? 1 : 0, eventInitDict.altKey === undefined ? -1 : eventInitDict.altKey ? 1 : 0, eventInitDict.metaKey === undefined ? -1 : eventInitDict.metaKey ? 1 : 0, eventInitDict.modifierAltGraph === undefined ? -1 : eventInitDict.modifierAltGraph ? 1 : 0, eventInitDict.modifierCapsLock === undefined ? -1 : eventInitDict.modifierCapsLock ? 1 : 0, eventInitDict.modifierFn === undefined ? -1 : eventInitDict.modifierFn ? 1 : 0, eventInitDict.modifierFnLock === undefined ? -1 : eventInitDict.modifierFnLock ? 1 : 0, eventInitDict.modifierNumLock === undefined ? -1 : eventInitDict.modifierNumLock ? 1 : 0, eventInitDict.modifierOS === undefined ? -1 : eventInitDict.modifierOS ? 1 : 0, eventInitDict.modifierScrollLock === undefined ? -1 : eventInitDict.modifierScrollLock ? 1 : 0, eventInitDict.modifierSymbol === undefined ? -1 : eventInitDict.modifierSymbol ? 1 : 0, eventInitDict.modifierSymbolLock === undefined ? -1 : eventInitDict.modifierSymbolLock ? 1 : 0, eventInitDict.screenX ?? NaN, eventInitDict.screenY ?? NaN, eventInitDict.clientX ?? NaN, eventInitDict.clientY ?? NaN, eventInitDict.button ?? NaN, eventInitDict.buttons ?? NaN, eventInitDict.relatedTarget?.raw ?? null, eventInitDict.movementX ?? NaN, eventInitDict.movementY ?? NaN, eventInitDict.deltaX ?? NaN, eventInitDict.deltaY ?? NaN, eventInitDict.deltaZ ?? NaN, eventInitDict.deltaMode ?? NaN);
+}
+
+function makePointerEvent(type: string, eventInitDict?: PointerEventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newPointerEvent(type);
+  return raw.newPointerEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0, eventInitDict.view?.raw ?? null, eventInitDict.detail ?? NaN, eventInitDict.ctrlKey === undefined ? -1 : eventInitDict.ctrlKey ? 1 : 0, eventInitDict.shiftKey === undefined ? -1 : eventInitDict.shiftKey ? 1 : 0, eventInitDict.altKey === undefined ? -1 : eventInitDict.altKey ? 1 : 0, eventInitDict.metaKey === undefined ? -1 : eventInitDict.metaKey ? 1 : 0, eventInitDict.modifierAltGraph === undefined ? -1 : eventInitDict.modifierAltGraph ? 1 : 0, eventInitDict.modifierCapsLock === undefined ? -1 : eventInitDict.modifierCapsLock ? 1 : 0, eventInitDict.modifierFn === undefined ? -1 : eventInitDict.modifierFn ? 1 : 0, eventInitDict.modifierFnLock === undefined ? -1 : eventInitDict.modifierFnLock ? 1 : 0, eventInitDict.modifierNumLock === undefined ? -1 : eventInitDict.modifierNumLock ? 1 : 0, eventInitDict.modifierOS === undefined ? -1 : eventInitDict.modifierOS ? 1 : 0, eventInitDict.modifierScrollLock === undefined ? -1 : eventInitDict.modifierScrollLock ? 1 : 0, eventInitDict.modifierSymbol === undefined ? -1 : eventInitDict.modifierSymbol ? 1 : 0, eventInitDict.modifierSymbolLock === undefined ? -1 : eventInitDict.modifierSymbolLock ? 1 : 0, eventInitDict.screenX ?? NaN, eventInitDict.screenY ?? NaN, eventInitDict.clientX ?? NaN, eventInitDict.clientY ?? NaN, eventInitDict.button ?? NaN, eventInitDict.buttons ?? NaN, eventInitDict.relatedTarget?.raw ?? null, eventInitDict.movementX ?? NaN, eventInitDict.movementY ?? NaN, eventInitDict.pointerId ?? NaN, eventInitDict.width ?? NaN, eventInitDict.height ?? NaN, eventInitDict.pressure ?? NaN, eventInitDict.tangentialPressure ?? NaN, eventInitDict.tiltX ?? NaN, eventInitDict.tiltY ?? NaN, eventInitDict.twist ?? NaN, eventInitDict.pointerType ?? null, eventInitDict.isPrimary === undefined ? -1 : eventInitDict.isPrimary ? 1 : 0);
+}
+
+function makeDragEvent(type: string, eventInitDict?: DragEventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newDragEvent(type);
+  return raw.newDragEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0, eventInitDict.view?.raw ?? null, eventInitDict.detail ?? NaN, eventInitDict.ctrlKey === undefined ? -1 : eventInitDict.ctrlKey ? 1 : 0, eventInitDict.shiftKey === undefined ? -1 : eventInitDict.shiftKey ? 1 : 0, eventInitDict.altKey === undefined ? -1 : eventInitDict.altKey ? 1 : 0, eventInitDict.metaKey === undefined ? -1 : eventInitDict.metaKey ? 1 : 0, eventInitDict.modifierAltGraph === undefined ? -1 : eventInitDict.modifierAltGraph ? 1 : 0, eventInitDict.modifierCapsLock === undefined ? -1 : eventInitDict.modifierCapsLock ? 1 : 0, eventInitDict.modifierFn === undefined ? -1 : eventInitDict.modifierFn ? 1 : 0, eventInitDict.modifierFnLock === undefined ? -1 : eventInitDict.modifierFnLock ? 1 : 0, eventInitDict.modifierNumLock === undefined ? -1 : eventInitDict.modifierNumLock ? 1 : 0, eventInitDict.modifierOS === undefined ? -1 : eventInitDict.modifierOS ? 1 : 0, eventInitDict.modifierScrollLock === undefined ? -1 : eventInitDict.modifierScrollLock ? 1 : 0, eventInitDict.modifierSymbol === undefined ? -1 : eventInitDict.modifierSymbol ? 1 : 0, eventInitDict.modifierSymbolLock === undefined ? -1 : eventInitDict.modifierSymbolLock ? 1 : 0, eventInitDict.screenX ?? NaN, eventInitDict.screenY ?? NaN, eventInitDict.clientX ?? NaN, eventInitDict.clientY ?? NaN, eventInitDict.button ?? NaN, eventInitDict.buttons ?? NaN, eventInitDict.relatedTarget?.raw ?? null, eventInitDict.movementX ?? NaN, eventInitDict.movementY ?? NaN, eventInitDict.dataTransfer?.raw ?? null);
+}
+
+function makeTouchEvent(type: string, eventInitDict?: TouchEventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newTouchEvent(type);
+  return raw.newTouchEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0, eventInitDict.view?.raw ?? null, eventInitDict.detail ?? NaN, eventInitDict.ctrlKey === undefined ? -1 : eventInitDict.ctrlKey ? 1 : 0, eventInitDict.shiftKey === undefined ? -1 : eventInitDict.shiftKey ? 1 : 0, eventInitDict.altKey === undefined ? -1 : eventInitDict.altKey ? 1 : 0, eventInitDict.metaKey === undefined ? -1 : eventInitDict.metaKey ? 1 : 0, eventInitDict.modifierAltGraph === undefined ? -1 : eventInitDict.modifierAltGraph ? 1 : 0, eventInitDict.modifierCapsLock === undefined ? -1 : eventInitDict.modifierCapsLock ? 1 : 0, eventInitDict.modifierFn === undefined ? -1 : eventInitDict.modifierFn ? 1 : 0, eventInitDict.modifierFnLock === undefined ? -1 : eventInitDict.modifierFnLock ? 1 : 0, eventInitDict.modifierNumLock === undefined ? -1 : eventInitDict.modifierNumLock ? 1 : 0, eventInitDict.modifierOS === undefined ? -1 : eventInitDict.modifierOS ? 1 : 0, eventInitDict.modifierScrollLock === undefined ? -1 : eventInitDict.modifierScrollLock ? 1 : 0, eventInitDict.modifierSymbol === undefined ? -1 : eventInitDict.modifierSymbol ? 1 : 0, eventInitDict.modifierSymbolLock === undefined ? -1 : eventInitDict.modifierSymbolLock ? 1 : 0);
+}
+
+function makeTouch(touchInitDict: TouchInit): JsHandle {
+  return raw.newTouch(touchInitDict.identifier ?? NaN, touchInitDict.target?.raw ?? null, touchInitDict.clientX ?? NaN, touchInitDict.clientY ?? NaN, touchInitDict.screenX ?? NaN, touchInitDict.screenY ?? NaN, touchInitDict.pageX ?? NaN, touchInitDict.pageY ?? NaN, touchInitDict.radiusX ?? NaN, touchInitDict.radiusY ?? NaN, touchInitDict.rotationAngle ?? NaN, touchInitDict.force ?? NaN);
+}
+
+function makeCustomEvent(type: string, eventInitDict?: CustomEventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newCustomEvent(type);
+  return raw.newCustomEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0);
+}
+
+function makeClipboardEvent(type: string, eventInitDict?: ClipboardEventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newClipboardEvent(type);
+  return raw.newClipboardEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0, eventInitDict.clipboardData?.raw ?? null);
+}
+
+function makeErrorEvent(type: string, eventInitDict?: ErrorEventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newErrorEvent(type);
+  return raw.newErrorEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0, eventInitDict.message ?? null, eventInitDict.filename ?? null, eventInitDict.lineno ?? NaN, eventInitDict.colno ?? NaN);
+}
+
+function makeMessageEvent(type: string, eventInitDict?: MessageEventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newMessageEvent(type);
+  return raw.newMessageEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0, eventInitDict.origin ?? null, eventInitDict.lastEventId ?? null);
+}
+
+function makeProgressEvent(type: string, eventInitDict?: ProgressEventInit): JsHandle {
+  if (eventInitDict === undefined) return raw.newProgressEvent(type);
+  return raw.newProgressEventEventInitDict(type, eventInitDict.bubbles === undefined ? -1 : eventInitDict.bubbles ? 1 : 0, eventInitDict.cancelable === undefined ? -1 : eventInitDict.cancelable ? 1 : 0, eventInitDict.composed === undefined ? -1 : eventInitDict.composed ? 1 : 0, eventInitDict.lengthComputable === undefined ? -1 : eventInitDict.lengthComputable ? 1 : 0, eventInitDict.loaded ?? NaN, eventInitDict.total ?? NaN);
+}
+
+function makeDataTransfer(): JsHandle {
+  return raw.newDataTransfer();
+}
+
+function makeBlob(blobParts?: (Blob | string)[], options?: BlobPropertyBag): JsHandle {
+  for (const it of blobParts ?? []) {
+    if (typeof it === "string") raw.stageText(it);
+    else raw.stageNode(it.raw);
+  }
+  if (options === undefined) return raw.newBlob();
+  return raw.newBlobOptions(options.type ?? null, options.endings ?? null);
+}
+
+function makeFile(fileBits: (Blob | string)[], fileName: string, options?: FilePropertyBag): JsHandle {
+  for (const it of fileBits) {
+    if (typeof it === "string") raw.stageText(it);
+    else raw.stageNode(it.raw);
+  }
+  if (options === undefined) return raw.newFile(fileName);
+  return raw.newFileOptions(fileName, options.type ?? null, options.lastModified ?? NaN);
+}
+
+function makeDocument(): JsHandle {
+  return raw.newDocument();
+}
+
+function makeDocumentFragment(): JsHandle {
+  return raw.newDocumentFragment();
+}
+
+function makeText(data?: string): JsHandle {
+  if (data === undefined) return raw.newText();
+  return raw.newTextData(data);
+}
+
+function makeComment(data?: string): JsHandle {
+  if (data === undefined) return raw.newComment();
+  return raw.newCommentData(data);
+}
+
+function makeDOMRect(x?: number, y?: number, width?: number, height?: number): JsHandle {
+  if (x === undefined) return raw.newDOMRect();
+  if (y === undefined) return raw.newDOMRectX(x);
+  if (width === undefined) return raw.newDOMRectXY(x, y);
+  if (height === undefined) return raw.newDOMRectXYWidth(x, y, width);
+  return raw.newDOMRectXYWidthHeight(x, y, width, height);
+}
+
+function makeDOMRectReadOnly(x?: number, y?: number, width?: number, height?: number): JsHandle {
+  if (x === undefined) return raw.newDOMRectReadOnly();
+  if (y === undefined) return raw.newDOMRectReadOnlyX(x);
+  if (width === undefined) return raw.newDOMRectReadOnlyXY(x, y);
+  if (height === undefined) return raw.newDOMRectReadOnlyXYWidth(x, y, width);
+  return raw.newDOMRectReadOnlyXYWidthHeight(x, y, width, height);
+}
+
+function makeRange(): JsHandle {
+  return raw.newRange();
+}
+
+function makeCSSStyleSheet(): JsHandle {
+  return raw.newCSSStyleSheet();
+}
+
+function makeResizeObserver(callback: (entries: ResizeObserverEntry[], observer: ResizeObserver) => void): JsHandle {
+  return raw.newResizeObserver((hs: JsHandle[], o: JsHandle) => callback(hs.map((h: JsHandle) => new ResizeObserverEntry(h)), new ResizeObserver(o)));
+}
+
+function makeMutationObserver(mutationCallback: (entries: MutationRecord[], observer: MutationObserver) => void): JsHandle {
+  return raw.newMutationObserver((hs: JsHandle[], o: JsHandle) => mutationCallback(hs.map((h: JsHandle) => new MutationRecord(h)), new MutationObserver(o)));
+}
+
+function makeIntersectionObserver(intersectionCallback: (entries: IntersectionObserverEntry[], observer: IntersectionObserver) => void, options?: IntersectionObserverInit): JsHandle {
+  if (options === undefined) return raw.newIntersectionObserver((hs: JsHandle[], o: JsHandle) => intersectionCallback(hs.map((h: JsHandle) => new IntersectionObserverEntry(h)), new IntersectionObserver(o)));
+  return raw.newIntersectionObserverOptions((hs: JsHandle[], o: JsHandle) => intersectionCallback(hs.map((h: JsHandle) => new IntersectionObserverEntry(h)), new IntersectionObserver(o)), options.root?.raw ?? null, options.rootMargin ?? null);
 }
 
 /// The page itself, and the document in it. A handle has to come from

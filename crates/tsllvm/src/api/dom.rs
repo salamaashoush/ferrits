@@ -15,8 +15,8 @@
 //! it is called at, named by the arguments that set it apart, and a
 //! dictionary argument is one line per member of it.
 //!
-//! 106 interfaces, 1480 members built, 870 declared and refused by
-//! name, 7 indexers and iterables with no spelling here.
+//! 129 interfaces, 1651 members built, 891 declared and refused by
+//! name, 8 indexers and iterables with no spelling here.
 
 use super::*;
 
@@ -45,6 +45,9 @@ members! {
 
         fn eventTargetDispatchEvent(JsValue, JsValue) -> Bool =
             Lower::Rt("ts_dom_event_target_dispatch_event", &[At(0), At(1)]);
+
+        fn newEventTarget() -> JsValue =
+            Lower::Rt("ts_dom_event_target_new", &[]);
 
         fn eventTypeGet(JsValue) -> Str =
             Lower::Rt("ts_dom_event_type_get", &[At(0)]);
@@ -109,6 +112,12 @@ members! {
         fn eventCancelBubbleSet(JsValue, Bool) -> Void =
             Lower::Rt("ts_dom_event_cancel_bubble_set", &[At(0), At(1)]);
 
+        fn newEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_event_new", &[At(0)]);
+
+        fn newEventEventInitDict(Str, Num, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_event_event_init_dict_new", &[At(0), At(1), At(2), At(3)]);
+
         // a `WindowProxy?` result, which is not a type the table can spell
         fn uiEventViewGet(JsValue) -> _ = Lower::Todo;
 
@@ -150,6 +159,12 @@ members! {
 
         fn uiEventRangeOffsetGet(JsValue) -> Num =
             Lower::Rt("ts_dom_ui_event_range_offset_get", &[At(0)]);
+
+        fn newUIEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_ui_event_new", &[At(0)]);
+
+        fn newUIEventEventInitDict(Str, Num, Num, Num, (Null<JsValue>), Num) -> JsValue =
+            Lower::Rt("ts_dom_ui_event_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
 
         fn mouseEventScreenXGet(JsValue) -> Num =
             Lower::Rt("ts_dom_mouse_event_screen_x_get", &[At(0)]);
@@ -259,6 +274,12 @@ members! {
         fn mouseEventGetModifierState(JsValue, Str) -> Bool =
             Lower::Rt("ts_dom_mouse_event_get_modifier_state", &[At(0), At(1)]);
 
+        fn newMouseEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_mouse_event_new", &[At(0)]);
+
+        fn newMouseEventMouseEventInitDict(Str, Num, Num, Num, (Null<JsValue>), Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, (Null<JsValue>), Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_mouse_event_mouse_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14), At(15), At(16), At(17), At(18), At(19), At(20), At(21), At(22), At(23), At(24), At(25), At(26), At(27)]);
+
         fn keyboardEventCharCodeGet(JsValue) -> Num =
             Lower::Rt("ts_dom_keyboard_event_char_code_get", &[At(0)]);
 
@@ -328,6 +349,12 @@ members! {
         // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
         fn keyboardEventInitDictGet(JsValue) -> _ = Lower::Todo;
 
+        fn newKeyboardEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_keyboard_event_new", &[At(0)]);
+
+        fn newKeyboardEventKeyboardEventInitDict(Str, Num, Num, Num, (Null<JsValue>), Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, (Null<Str>), (Null<Str>), Num, Num, Num, Num, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_keyboard_event_keyboard_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14), At(15), At(16), At(17), At(18), At(19), At(20), At(21), At(22), At(23), At(24), At(25), At(26)]);
+
         fn inputEventIsComposingGet(JsValue) -> Bool =
             Lower::Rt("ts_dom_input_event_is_composing_get", &[At(0)]);
 
@@ -343,8 +370,20 @@ members! {
         // a `sequence<StaticRange>` result, which is not a type the table can spell
         fn inputEventGetTargetRanges(JsValue) -> _ = Lower::Todo;
 
+        fn newInputEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_input_event_new", &[At(0)]);
+
+        fn newInputEventEventInitDict(Str, Num, Num, Num, (Null<JsValue>), Num, Num, (Null<Str>), (Null<Str>), (Null<JsValue>)) -> JsValue =
+            Lower::Rt("ts_dom_input_event_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
+
         fn focusEventRelatedTargetGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_focus_event_related_target_get", &[At(0)]);
+
+        fn newFocusEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_focus_event_new", &[At(0)]);
+
+        fn newFocusEventFocusEventInitDict(Str, Num, Num, Num, (Null<JsValue>), Num, (Null<JsValue>)) -> JsValue =
+            Lower::Rt("ts_dom_focus_event_focus_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
 
         fn wheelEventDeltaXGet(JsValue) -> Num =
             Lower::Rt("ts_dom_wheel_event_delta_x_get", &[At(0)]);
@@ -357,6 +396,12 @@ members! {
 
         fn wheelEventDeltaModeGet(JsValue) -> Num =
             Lower::Rt("ts_dom_wheel_event_delta_mode_get", &[At(0)]);
+
+        fn newWheelEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_wheel_event_new", &[At(0)]);
+
+        fn newWheelEventEventInitDict(Str, Num, Num, Num, (Null<JsValue>), Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, (Null<JsValue>), Num, Num, Num, Num, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_wheel_event_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14), At(15), At(16), At(17), At(18), At(19), At(20), At(21), At(22), At(23), At(24), At(25), At(26), At(27), At(28), At(29), At(30), At(31)]);
 
         fn pointerEventPointerIdGet(JsValue) -> Num =
             Lower::Rt("ts_dom_pointer_event_pointer_id_get", &[At(0)]);
@@ -390,6 +435,12 @@ members! {
 
         fn pointerEventGetCoalescedEvents(JsValue) -> ([JsValue]) =
             Lower::Rt("ts_dom_pointer_event_get_coalesced_events", &[At(0)]);
+
+        fn newPointerEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_pointer_event_new", &[At(0)]);
+
+        fn newPointerEventEventInitDict(Str, Num, Num, Num, (Null<JsValue>), Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, (Null<JsValue>), Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, (Null<Str>), Num) -> JsValue =
+            Lower::Rt("ts_dom_pointer_event_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14), At(15), At(16), At(17), At(18), At(19), At(20), At(21), At(22), At(23), At(24), At(25), At(26), At(27), At(28), At(29), At(30), At(31), At(32), At(33), At(34), At(35), At(36), At(37)]);
 
         fn dragEventDataTransferGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_drag_event_data_transfer_get", &[At(0)]);
@@ -441,6 +492,12 @@ members! {
 
         fn dragEventInitDragEventCanBubbleCancelableAViewADetailAScreenXAScreenYAClientXAClientYACtrlKeyAAltKeyAShiftKeyAMetaKeyAButtonARelatedTargetADataTransfer(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Num, Num, Num, Num, Bool, Bool, Bool, Bool, Num, (Null<JsValue>), (Null<JsValue>)) -> Void =
             Lower::Rt("ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_ya_client_xa_client_ya_ctrl_key_a_alt_key_a_shift_key_a_meta_key_a_button_a_related_target_a_data_transfer", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14), At(15), At(16)]);
+
+        fn newDragEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_drag_event_new", &[At(0)]);
+
+        fn newDragEventEventInitDict(Str, Num, Num, Num, (Null<JsValue>), Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, (Null<JsValue>), Num, Num, (Null<JsValue>)) -> JsValue =
+            Lower::Rt("ts_dom_drag_event_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14), At(15), At(16), At(17), At(18), At(19), At(20), At(21), At(22), At(23), At(24), At(25), At(26), At(27), At(28)]);
 
         fn touchEventTouchesGet(JsValue) -> JsValue =
             Lower::Rt("ts_dom_touch_event_touches_get", &[At(0)]);
@@ -499,6 +556,12 @@ members! {
         fn touchEventInitTouchEventCanBubbleCancelableViewDetailCtrlKeyAltKeyShiftKeyMetaKeyTouchesTargetTouchesChangedTouches(JsValue, Str, Bool, Bool, (Null<JsValue>), Num, Bool, Bool, Bool, Bool, (Null<JsValue>), (Null<JsValue>), (Null<JsValue>)) -> Void =
             Lower::Rt("ts_dom_touch_event_init_touch_event_can_bubble_cancelable_view_detail_ctrl_key_alt_key_shift_key_meta_key_touches_target_touches_changed_touches", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12)]);
 
+        fn newTouchEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_touch_event_new", &[At(0)]);
+
+        fn newTouchEventEventInitDict(Str, Num, Num, Num, (Null<JsValue>), Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_touch_event_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11), At(12), At(13), At(14), At(15), At(16), At(17), At(18)]);
+
         fn touchIdentifierGet(JsValue) -> Num =
             Lower::Rt("ts_dom_touch_identifier_get", &[At(0)]);
 
@@ -535,6 +598,9 @@ members! {
         fn touchForceGet(JsValue) -> Num =
             Lower::Rt("ts_dom_touch_force_get", &[At(0)]);
 
+        fn newTouch(Num, (Null<JsValue>), Num, Num, Num, Num, Num, Num, Num, Num, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_touch_new", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10), At(11)]);
+
         fn touchListLengthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_touch_list_length_get", &[At(0)]);
 
@@ -556,11 +622,107 @@ members! {
         // an `any` argument, which is not a type the table can spell
         fn customEventInitCustomEventCanBubbleCancelableDetail(JsValue, _, _, _, _) -> _ = Lower::Todo;
 
-        // a constructor, which this binding does not build yet: a class here is made over a handle the page answered
-        fn newClipboardEvent(_) -> _ = Lower::Todo;
+        fn newCustomEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_custom_event_new", &[At(0)]);
+
+        fn newCustomEventEventInitDict(Str, Num, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_custom_event_event_init_dict_new", &[At(0), At(1), At(2), At(3)]);
+
+        fn newClipboardEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_clipboard_event_new", &[At(0)]);
+
+        fn newClipboardEventEventInitDict(Str, Num, Num, Num, (Null<JsValue>)) -> JsValue =
+            Lower::Rt("ts_dom_clipboard_event_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4)]);
 
         fn clipboardEventClipboardDataGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_clipboard_event_clipboard_data_get", &[At(0)]);
+
+        fn errorEventMessageGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_error_event_message_get", &[At(0)]);
+
+        fn errorEventFilenameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_error_event_filename_get", &[At(0)]);
+
+        fn errorEventLinenoGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_error_event_lineno_get", &[At(0)]);
+
+        fn errorEventColnoGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_error_event_colno_get", &[At(0)]);
+
+        // an `any` result, which is not a type the table can spell
+        fn errorEventErrorGet(JsValue) -> _ = Lower::Todo;
+
+        fn newErrorEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_error_event_new", &[At(0)]);
+
+        fn newErrorEventEventInitDict(Str, Num, Num, Num, (Null<Str>), (Null<Str>), Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_error_event_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
+
+        // an `any` result, which is not a type the table can spell
+        fn messageEventDataGet(JsValue) -> _ = Lower::Todo;
+
+        fn messageEventOriginGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_message_event_origin_get", &[At(0)]);
+
+        fn messageEventLastEventIdGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_message_event_last_event_id_get", &[At(0)]);
+
+        // a `MessageEventSource?` result, which is not a type the table can spell
+        fn messageEventSourceGet(JsValue) -> _ = Lower::Todo;
+
+        // a `sequence<MessagePort>` result, which is not a type the table can spell
+        fn messageEventPortsGet(JsValue) -> _ = Lower::Todo;
+
+        // a `MessagePort` argument, which is not a type the table can spell
+        fn messageEventInitMessageEvent(JsValue, _) -> _ = Lower::Todo;
+
+        // a `MessagePort` argument, which is not a type the table can spell
+        fn messageEventInitMessageEventBubbles(JsValue, _, _) -> _ = Lower::Todo;
+
+        // a `MessagePort` argument, which is not a type the table can spell
+        fn messageEventInitMessageEventBubblesCancelable(JsValue, _, _, _) -> _ = Lower::Todo;
+
+        // a `MessagePort` argument, which is not a type the table can spell
+        fn messageEventInitMessageEventBubblesCancelableData(JsValue, _, _, _, _) -> _ = Lower::Todo;
+
+        // a `MessagePort` argument, which is not a type the table can spell
+        fn messageEventInitMessageEventBubblesCancelableDataOrigin(JsValue, _, _, _, _, _) -> _ = Lower::Todo;
+
+        // a `MessagePort` argument, which is not a type the table can spell
+        fn messageEventInitMessageEventBubblesCancelableDataOriginLastEventId(JsValue, _, _, _, _, _, _) -> _ = Lower::Todo;
+
+        // a `MessagePort` argument, which is not a type the table can spell
+        fn messageEventInitMessageEventBubblesCancelableDataOriginLastEventIdSource(JsValue, _, _, _, _, _, _, _) -> _ = Lower::Todo;
+
+        fn newMessageEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_message_event_new", &[At(0)]);
+
+        fn newMessageEventEventInitDict(Str, Num, Num, Num, (Null<Str>), (Null<Str>)) -> JsValue =
+            Lower::Rt("ts_dom_message_event_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+
+        fn progressEventLengthComputableGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_progress_event_length_computable_get", &[At(0)]);
+
+        fn progressEventLoadedGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_progress_event_loaded_get", &[At(0)]);
+
+        fn progressEventTotalGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_progress_event_total_get", &[At(0)]);
+
+        fn newProgressEvent(Str) -> JsValue =
+            Lower::Rt("ts_dom_progress_event_new", &[At(0)]);
+
+        fn newProgressEventEventInitDict(Str, Num, Num, Num, Num, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_progress_event_event_init_dict_new", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+
+        // a `Promise<any>` result, which is not a type the table can spell
+        fn promiseRejectionEventPromiseGet(JsValue) -> _ = Lower::Todo;
+
+        // an `any` result, which is not a type the table can spell
+        fn promiseRejectionEventReasonGet(JsValue) -> _ = Lower::Todo;
+
+        // a `PromiseRejectionEventInit` argument, whose required member `promise` is a `Promise<any>`
+        fn newPromiseRejectionEvent(_, _) -> _ = Lower::Todo;
 
         fn dataTransferDropEffectGet(JsValue) -> Str =
             Lower::Rt("ts_dom_data_transfer_drop_effect_get", &[At(0)]);
@@ -574,8 +736,8 @@ members! {
         fn dataTransferEffectAllowedSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_data_transfer_effect_allowed_set", &[At(0), At(1)]);
 
-        // a `DataTransferItemList` result, which is not a type the table can spell
-        fn dataTransferItemsGet(JsValue) -> _ = Lower::Todo;
+        fn dataTransferItemsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_data_transfer_items_get", &[At(0)]);
 
         fn dataTransferSetDragImage(JsValue, JsValue, Num, Num) -> Void =
             Lower::Rt("ts_dom_data_transfer_set_drag_image", &[At(0), At(1), At(2), At(3)]);
@@ -595,14 +757,104 @@ members! {
         fn dataTransferClearDataFormat(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_data_transfer_clear_data_format", &[At(0), At(1)]);
 
-        // a `FileList?` result, which is not a type the table can spell
-        fn dataTransferFilesGet(JsValue) -> _ = Lower::Todo;
+        fn dataTransferFilesGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_data_transfer_files_get", &[At(0)]);
 
         // a member behind a Gecko preference, which no other browser has by that name
         fn dataTransferGetFilesAndDirectories(JsValue) -> _ = Lower::Todo;
 
         // a member behind a Gecko preference, which no other browser has by that name
         fn dataTransferGetFiles(JsValue) -> _ = Lower::Todo;
+
+        fn newDataTransfer() -> JsValue =
+            Lower::Rt("ts_dom_data_transfer_new", &[]);
+
+        fn dataTransferItemListLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_data_transfer_item_list_length_get", &[At(0)]);
+
+        fn dataTransferItemListIndexed(JsValue, Num) -> JsValue =
+            Lower::Rt("ts_dom_data_transfer_item_list_indexed", &[At(0), At(1)]);
+
+        fn dataTransferItemListAdd(JsValue, Str, Str) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_data_transfer_item_list_add", &[At(0), At(1), At(2)]);
+
+        fn dataTransferItemListAddData(JsValue, JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_data_transfer_item_list_add_data", &[At(0), At(1)]);
+
+        fn dataTransferItemListRemove(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_data_transfer_item_list_remove", &[At(0), At(1)]);
+
+        fn dataTransferItemListClear(JsValue) -> Void =
+            Lower::Rt("ts_dom_data_transfer_item_list_clear", &[At(0)]);
+
+        fn dataTransferItemKindGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_data_transfer_item_kind_get", &[At(0)]);
+
+        fn dataTransferItemTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_data_transfer_item_type_get", &[At(0)]);
+
+        // a `FunctionStringCallback?` argument, which is a callback of a shape this binding does not carry: a function crosses only as the observers' `(entries, observer)`
+        fn dataTransferItemGetAsString(JsValue, _) -> _ = Lower::Todo;
+
+        fn dataTransferItemGetAsFile(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_data_transfer_item_get_as_file", &[At(0)]);
+
+        // a member behind a Gecko preference, which no other browser has by that name
+        fn dataTransferItemWebkitGetAsEntry(JsValue) -> _ = Lower::Todo;
+
+        fn blobSizeGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_blob_size_get", &[At(0)]);
+
+        fn blobTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_blob_type_get", &[At(0)]);
+
+        fn blobSlice(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_blob_slice", &[At(0)]);
+
+        fn blobSliceStart(JsValue, Num) -> JsValue =
+            Lower::Rt("ts_dom_blob_slice_start", &[At(0), At(1)]);
+
+        fn blobSliceStartEnd(JsValue, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_blob_slice_start_end", &[At(0), At(1), At(2)]);
+
+        fn blobSliceStartEndContentType(JsValue, Num, Num, Str) -> JsValue =
+            Lower::Rt("ts_dom_blob_slice_start_end_content_type", &[At(0), At(1), At(2), At(3)]);
+
+        // a `ReadableStream` result, which is not a type the table can spell
+        fn blobStream(JsValue) -> _ = Lower::Todo;
+
+        fn blobText(JsValue) -> (Promise<Str>) =
+            Lower::Rt("ts_dom_blob_text", &[At(0)]);
+
+        // a `Promise<ArrayBuffer>` result, which is not a type the table can spell
+        fn blobArrayBuffer(JsValue) -> _ = Lower::Todo;
+
+        // a `Promise<Uint8Array>` result, which is not a type the table can spell
+        fn blobBytes(JsValue) -> _ = Lower::Todo;
+
+        fn newBlob() -> JsValue =
+            Lower::Rt("ts_dom_blob_new", &[]);
+
+        fn newBlobOptions((Null<Str>), (Null<Str>)) -> JsValue =
+            Lower::Rt("ts_dom_blob_options_new", &[At(0), At(1)]);
+
+        fn fileNameGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_file_name_get", &[At(0)]);
+
+        fn fileLastModifiedGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_file_last_modified_get", &[At(0)]);
+
+        fn newFile(Str) -> JsValue =
+            Lower::Rt("ts_dom_file_new", &[At(0)]);
+
+        fn newFileOptions(Str, (Null<Str>), Num) -> JsValue =
+            Lower::Rt("ts_dom_file_options_new", &[At(0), At(1), At(2)]);
+
+        fn fileListItem(JsValue, Num) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_file_list_item", &[At(0), At(1)]);
+
+        fn fileListLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_file_list_length_get", &[At(0)]);
 
         fn nodeNodeTypeGet(JsValue) -> Num =
             Lower::Rt("ts_dom_node_node_type_get", &[At(0)]);
@@ -1618,14 +1870,17 @@ members! {
         fn documentFullscreenElementGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_document_fullscreen_element_get", &[At(0)]);
 
-        // a `StyleSheetList` result, which is not a type the table can spell
-        fn documentStyleSheetsGet(JsValue) -> _ = Lower::Todo;
+        fn documentStyleSheetsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_document_style_sheets_get", &[At(0)]);
 
         // an `ObservableArray<CSSStyleSheet>` result, which is not a type the table can spell
         fn documentAdoptedStyleSheetsGet(JsValue) -> _ = Lower::Todo;
 
         // an `ObservableArray<CSSStyleSheet>` argument, which is not a type the table can spell
         fn documentAdoptedStyleSheetsSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn newDocument() -> JsValue =
+            Lower::Rt("ts_dom_document_new", &[]);
 
         fn documentFragmentGetElementById(JsValue, Str) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_document_fragment_get_element_by_id", &[At(0), At(1)]);
@@ -1656,6 +1911,9 @@ members! {
 
         fn documentFragmentReplaceChildren(JsValue) -> Void =
             Lower::Rt("ts_dom_document_fragment_replace_children", &[At(0)]);
+
+        fn newDocumentFragment() -> JsValue =
+            Lower::Rt("ts_dom_document_fragment_new", &[]);
 
         fn shadowRootModeGet(JsValue) -> Str =
             Lower::Rt("ts_dom_shadow_root_mode_get", &[At(0)]);
@@ -1696,8 +1954,8 @@ members! {
         fn shadowRootFullscreenElementGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_shadow_root_fullscreen_element_get", &[At(0)]);
 
-        // a `StyleSheetList` result, which is not a type the table can spell
-        fn shadowRootStyleSheetsGet(JsValue) -> _ = Lower::Todo;
+        fn shadowRootStyleSheetsGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_shadow_root_style_sheets_get", &[At(0)]);
 
         // an `ObservableArray<CSSStyleSheet>` result, which is not a type the table can spell
         fn shadowRootAdoptedStyleSheetsGet(JsValue) -> _ = Lower::Todo;
@@ -1788,6 +2046,18 @@ members! {
 
         // a member behind a Gecko preference, which no other browser has by that name
         fn textConvertPointFromNode(JsValue, _, _) -> _ = Lower::Todo;
+
+        fn newText() -> JsValue =
+            Lower::Rt("ts_dom_text_new", &[]);
+
+        fn newTextData(Str) -> JsValue =
+            Lower::Rt("ts_dom_text_data_new", &[At(0)]);
+
+        fn newComment() -> JsValue =
+            Lower::Rt("ts_dom_comment_new", &[]);
+
+        fn newCommentData(Str) -> JsValue =
+            Lower::Rt("ts_dom_comment_data_new", &[At(0)]);
 
         fn attrLocalNameGet(JsValue) -> Str =
             Lower::Rt("ts_dom_attr_local_name_get", &[At(0)]);
@@ -3361,7 +3631,7 @@ members! {
         // an `any` argument, which is not a type the table can spell
         fn htmlCanvasElementToDataURLTypeEncoderOptions(JsValue, _, _) -> _ = Lower::Todo;
 
-        // a `BlobCallback` argument, which is a callback: a function is not a value a page's table can hold
+        // a `BlobCallback` argument, which is a callback of a shape this binding does not carry: a function crosses only as the observers' `(entries, observer)`
         fn htmlCanvasElementToBlob(JsValue, _) -> _ = Lower::Todo;
 
         // an `OffscreenCanvas` result, which is not a type the table can spell
@@ -3519,6 +3789,9 @@ members! {
 
         fn htmlFormElementLengthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_html_form_element_length_get", &[At(0)]);
+
+        fn htmlFormElementIndexed(JsValue, Num) -> JsValue =
+            Lower::Rt("ts_dom_html_form_element_indexed", &[At(0), At(1)]);
 
         fn htmlFormElementSubmit(JsValue) -> Void =
             Lower::Rt("ts_dom_html_form_element_submit", &[At(0)]);
@@ -3838,11 +4111,11 @@ members! {
         fn htmlInputElementFormGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_html_input_element_form_get", &[At(0)]);
 
-        // a `FileList?` result, which is not a type the table can spell
-        fn htmlInputElementFilesGet(JsValue) -> _ = Lower::Todo;
+        fn htmlInputElementFilesGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_input_element_files_get", &[At(0)]);
 
-        // a `FileList?` argument, which is not a type the table can spell
-        fn htmlInputElementFilesSet(JsValue, _) -> _ = Lower::Todo;
+        fn htmlInputElementFilesSet(JsValue, (Null<JsValue>)) -> Void =
+            Lower::Rt("ts_dom_html_input_element_files_set", &[At(0), At(1)]);
 
         fn htmlInputElementFormActionGet(JsValue) -> Str =
             Lower::Rt("ts_dom_html_input_element_form_action_get", &[At(0)]);
@@ -4228,8 +4501,8 @@ members! {
         fn htmlLinkElementAsSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_html_link_element_as_set", &[At(0), At(1)]);
 
-        // a `StyleSheet?` result, which is not a type the table can spell
-        fn htmlLinkElementSheetGet(JsValue) -> _ = Lower::Todo;
+        fn htmlLinkElementSheetGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_link_element_sheet_get", &[At(0)]);
 
         fn htmlMapElementNameGet(JsValue) -> Str =
             Lower::Rt("ts_dom_html_map_element_name_get", &[At(0)]);
@@ -4753,8 +5026,11 @@ members! {
         fn htmlSelectElementNamedItem(JsValue, Str) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_html_select_element_named_item", &[At(0), At(1)]);
 
-        // a `(HTMLOptionElement or HTMLOptGroupElement)` argument, which is not a type the table can spell
-        fn htmlSelectElementAdd(JsValue, _) -> _ = Lower::Todo;
+        fn htmlSelectElementAdd(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_html_select_element_add", &[At(0), At(1)]);
+
+        // a `(HTMLElement or long)?` argument, which is not a type the table can spell
+        fn htmlSelectElementAddBefore(JsValue, _, _) -> _ = Lower::Todo;
 
         fn htmlSelectElementRemove(JsValue, Num) -> Void =
             Lower::Rt("ts_dom_html_select_element_remove", &[At(0), At(1)]);
@@ -4873,8 +5149,8 @@ members! {
         fn htmlStyleElementTypeSet(JsValue, Str) -> Void =
             Lower::Rt("ts_dom_html_style_element_type_set", &[At(0), At(1)]);
 
-        // a `StyleSheet?` result, which is not a type the table can spell
-        fn htmlStyleElementSheetGet(JsValue) -> _ = Lower::Todo;
+        fn htmlStyleElementSheetGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_html_style_element_sheet_get", &[At(0)]);
 
         fn htmlTableCaptionElementAlignGet(JsValue) -> Str =
             Lower::Rt("ts_dom_html_table_caption_element_align_get", &[At(0)]);
@@ -6562,8 +6838,8 @@ members! {
         fn clipboardReadText(JsValue) -> (Promise<Str>) =
             Lower::Rt("ts_dom_clipboard_read_text", &[At(0)]);
 
-        // a `ClipboardItems` argument, which is not a type the table can spell
-        fn clipboardWrite(JsValue, _) -> _ = Lower::Todo;
+        // a `ClipboardItem` argument, which is not a type the table can spell
+        fn clipboardWrite(JsValue) -> _ = Lower::Todo;
 
         fn clipboardWriteText(JsValue, Str) -> (Promise<Void>) =
             Lower::Rt("ts_dom_clipboard_write_text", &[At(0), At(1)]);
@@ -6652,8 +6928,11 @@ members! {
         fn htmlOptionsCollectionLengthSet(JsValue, Num) -> Void =
             Lower::Rt("ts_dom_html_options_collection_length_set", &[At(0), At(1)]);
 
-        // a `(HTMLOptionElement or HTMLOptGroupElement)` argument, which is not a type the table can spell
-        fn htmlOptionsCollectionAdd(JsValue, _) -> _ = Lower::Todo;
+        fn htmlOptionsCollectionAdd(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_html_options_collection_add", &[At(0), At(1)]);
+
+        // a `(HTMLElement or long)?` argument, which is not a type the table can spell
+        fn htmlOptionsCollectionAddBefore(JsValue, _, _) -> _ = Lower::Todo;
 
         fn htmlOptionsCollectionRemove(JsValue, Num) -> Void =
             Lower::Rt("ts_dom_html_options_collection_remove", &[At(0), At(1)]);
@@ -6724,6 +7003,21 @@ members! {
         fn domRectHeightSet(JsValue, Num) -> Void =
             Lower::Rt("ts_dom_dom_rect_height_set", &[At(0), At(1)]);
 
+        fn newDOMRect() -> JsValue =
+            Lower::Rt("ts_dom_dom_rect_new", &[]);
+
+        fn newDOMRectX(Num) -> JsValue =
+            Lower::Rt("ts_dom_dom_rect_x_new", &[At(0)]);
+
+        fn newDOMRectXY(Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_dom_rect_x_y_new", &[At(0), At(1)]);
+
+        fn newDOMRectXYWidth(Num, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_dom_rect_xy_width_new", &[At(0), At(1), At(2)]);
+
+        fn newDOMRectXYWidthHeight(Num, Num, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_dom_rect_xy_width_height_new", &[At(0), At(1), At(2), At(3)]);
+
         fn domRectReadOnlyXGet(JsValue) -> Num =
             Lower::Rt("ts_dom_dom_rect_read_only_x_get", &[At(0)]);
 
@@ -6750,6 +7044,21 @@ members! {
 
         // an `object` result, which is not a type the table can spell
         fn domRectReadOnlyToJSON(JsValue) -> _ = Lower::Todo;
+
+        fn newDOMRectReadOnly() -> JsValue =
+            Lower::Rt("ts_dom_dom_rect_read_only_new", &[]);
+
+        fn newDOMRectReadOnlyX(Num) -> JsValue =
+            Lower::Rt("ts_dom_dom_rect_read_only_x_new", &[At(0)]);
+
+        fn newDOMRectReadOnlyXY(Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_dom_rect_read_only_x_y_new", &[At(0), At(1)]);
+
+        fn newDOMRectReadOnlyXYWidth(Num, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_dom_rect_read_only_xy_width_new", &[At(0), At(1), At(2)]);
+
+        fn newDOMRectReadOnlyXYWidthHeight(Num, Num, Num, Num) -> JsValue =
+            Lower::Rt("ts_dom_dom_rect_read_only_xy_width_height_new", &[At(0), At(1), At(2), At(3)]);
 
         fn cssStyleDeclarationCssTextGet(JsValue) -> Str =
             Lower::Rt("ts_dom_css_style_declaration_css_text_get", &[At(0)]);
@@ -6781,8 +7090,8 @@ members! {
         fn cssStyleDeclarationRemoveProperty(JsValue, Str) -> Str =
             Lower::Rt("ts_dom_css_style_declaration_remove_property", &[At(0), At(1)]);
 
-        // a `CSSRule?` result, which is not a type the table can spell
-        fn cssStyleDeclarationParentRuleGet(JsValue) -> _ = Lower::Todo;
+        fn cssStyleDeclarationParentRuleGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_css_style_declaration_parent_rule_get", &[At(0)]);
 
         fn storageLengthGet(JsValue) -> Num =
             Lower::Rt("ts_dom_storage_length_get", &[At(0)]);
@@ -6976,6 +7285,9 @@ members! {
         // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
         fn rangeGetClientRectsAndTexts(JsValue) -> _ = Lower::Todo;
 
+        fn newRange() -> JsValue =
+            Lower::Rt("ts_dom_range_new", &[]);
+
         fn selectionAnchorNodeGet(JsValue) -> (Null<JsValue>) =
             Lower::Rt("ts_dom_selection_anchor_node_get", &[At(0)]);
 
@@ -7092,5 +7404,269 @@ members! {
 
         // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
         fn selectionResetColors(JsValue) -> _ = Lower::Todo;
+
+        fn styleSheetTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_style_sheet_type_get", &[At(0)]);
+
+        fn styleSheetHrefGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_style_sheet_href_get", &[At(0)]);
+
+        fn styleSheetOwnerNodeGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_style_sheet_owner_node_get", &[At(0)]);
+
+        fn styleSheetParentStyleSheetGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_style_sheet_parent_style_sheet_get", &[At(0)]);
+
+        fn styleSheetTitleGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_style_sheet_title_get", &[At(0)]);
+
+        fn styleSheetMediaGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_style_sheet_media_get", &[At(0)]);
+
+        fn styleSheetDisabledGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_style_sheet_disabled_get", &[At(0)]);
+
+        fn styleSheetDisabledSet(JsValue, Bool) -> Void =
+            Lower::Rt("ts_dom_style_sheet_disabled_set", &[At(0), At(1)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn styleSheetSourceMapURLGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn styleSheetSourceURLGet(JsValue) -> _ = Lower::Todo;
+
+        fn newCSSStyleSheet() -> JsValue =
+            Lower::Rt("ts_dom_css_style_sheet_new", &[]);
+
+        fn cssStyleSheetOwnerRuleGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_css_style_sheet_owner_rule_get", &[At(0)]);
+
+        fn cssStyleSheetCssRulesGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_css_style_sheet_css_rules_get", &[At(0)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn cssStyleSheetParsingModeGet(JsValue) -> _ = Lower::Todo;
+
+        fn cssStyleSheetInsertRule(JsValue, Str) -> Num =
+            Lower::Rt("ts_dom_css_style_sheet_insert_rule", &[At(0), At(1)]);
+
+        fn cssStyleSheetInsertRuleIndex(JsValue, Str, Num) -> Num =
+            Lower::Rt("ts_dom_css_style_sheet_insert_rule_index", &[At(0), At(1), At(2)]);
+
+        fn cssStyleSheetDeleteRule(JsValue, Num) -> Void =
+            Lower::Rt("ts_dom_css_style_sheet_delete_rule", &[At(0), At(1)]);
+
+        fn cssStyleSheetReplace(JsValue, Str) -> (Promise<JsValue>) =
+            Lower::Rt("ts_dom_css_style_sheet_replace", &[At(0), At(1)]);
+
+        fn cssStyleSheetReplaceSync(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_css_style_sheet_replace_sync", &[At(0), At(1)]);
+
+        fn styleSheetListLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_style_sheet_list_length_get", &[At(0)]);
+
+        fn styleSheetListItem(JsValue, Num) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_style_sheet_list_item", &[At(0), At(1)]);
+
+        fn cssRuleTypeGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_css_rule_type_get", &[At(0)]);
+
+        fn cssRuleCssTextGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_css_rule_css_text_get", &[At(0)]);
+
+        fn cssRuleCssTextSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_css_rule_css_text_set", &[At(0), At(1)]);
+
+        fn cssRuleParentRuleGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_css_rule_parent_rule_get", &[At(0)]);
+
+        fn cssRuleParentStyleSheetGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_css_rule_parent_style_sheet_get", &[At(0)]);
+
+        fn cssStyleRuleSelectorTextGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_css_style_rule_selector_text_get", &[At(0)]);
+
+        fn cssStyleRuleSelectorTextSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_css_style_rule_selector_text_set", &[At(0), At(1)]);
+
+        fn cssStyleRuleStyleGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_css_style_rule_style_get", &[At(0)]);
+
+        fn cssRuleListLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_css_rule_list_length_get", &[At(0)]);
+
+        fn cssRuleListItem(JsValue, Num) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_css_rule_list_item", &[At(0), At(1)]);
+
+        fn mediaListToString(JsValue) -> Str =
+            Lower::Rt("ts_dom_media_list_to_string", &[At(0)]);
+
+        fn mediaListMediaTextGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_media_list_media_text_get", &[At(0)]);
+
+        fn mediaListMediaTextSet(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_media_list_media_text_set", &[At(0), At(1)]);
+
+        fn mediaListLengthGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_media_list_length_get", &[At(0)]);
+
+        fn mediaListItem(JsValue, Num) -> (Null<Str>) =
+            Lower::Rt("ts_dom_media_list_item", &[At(0), At(1)]);
+
+        fn mediaListDeleteMedium(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_media_list_delete_medium", &[At(0), At(1)]);
+
+        fn mediaListAppendMedium(JsValue, Str) -> Void =
+            Lower::Rt("ts_dom_media_list_append_medium", &[At(0), At(1)]);
+
+        fn newResizeObserver((Fn([JsValue], JsValue) -> Void)) -> JsValue =
+            Lower::Rt("ts_dom_resize_observer_new", &[At(0)]);
+
+        fn resizeObserverObserve(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_resize_observer_observe", &[At(0), At(1)]);
+
+        fn resizeObserverObserveOptions(JsValue, JsValue, (Null<Str>)) -> Void =
+            Lower::Rt("ts_dom_resize_observer_observe_options", &[At(0), At(1), At(2)]);
+
+        fn resizeObserverUnobserve(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_resize_observer_unobserve", &[At(0), At(1)]);
+
+        fn resizeObserverDisconnect(JsValue) -> Void =
+            Lower::Rt("ts_dom_resize_observer_disconnect", &[At(0)]);
+
+        fn resizeObserverEntryTargetGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_resize_observer_entry_target_get", &[At(0)]);
+
+        fn resizeObserverEntryContentRectGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_resize_observer_entry_content_rect_get", &[At(0)]);
+
+        fn resizeObserverEntryBorderBoxSizeGet(JsValue) -> ([JsValue]) =
+            Lower::Rt("ts_dom_resize_observer_entry_border_box_size_get", &[At(0)]);
+
+        fn resizeObserverEntryContentBoxSizeGet(JsValue) -> ([JsValue]) =
+            Lower::Rt("ts_dom_resize_observer_entry_content_box_size_get", &[At(0)]);
+
+        fn resizeObserverEntryDevicePixelContentBoxSizeGet(JsValue) -> ([JsValue]) =
+            Lower::Rt("ts_dom_resize_observer_entry_device_pixel_content_box_size_get", &[At(0)]);
+
+        fn resizeObserverSizeInlineSizeGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_resize_observer_size_inline_size_get", &[At(0)]);
+
+        fn resizeObserverSizeBlockSizeGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_resize_observer_size_block_size_get", &[At(0)]);
+
+        fn mutationObserverObserve(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_mutation_observer_observe", &[At(0), At(1)]);
+
+        fn mutationObserverObserveOptions(JsValue, JsValue, Num, Num, Num, Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_dom_mutation_observer_observe_options", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
+
+        fn mutationObserverDisconnect(JsValue) -> Void =
+            Lower::Rt("ts_dom_mutation_observer_disconnect", &[At(0)]);
+
+        fn mutationObserverTakeRecords(JsValue) -> ([JsValue]) =
+            Lower::Rt("ts_dom_mutation_observer_take_records", &[At(0)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn mutationObserverGetObservingInfo(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn mutationObserverMutationCallbackGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn mutationObserverMergeAttributeRecordsGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn mutationObserverMergeAttributeRecordsSet(JsValue, _) -> _ = Lower::Todo;
+
+        fn newMutationObserver((Fn([JsValue], JsValue) -> Void)) -> JsValue =
+            Lower::Rt("ts_dom_mutation_observer_new", &[At(0)]);
+
+        fn mutationRecordTypeGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_mutation_record_type_get", &[At(0)]);
+
+        fn mutationRecordTargetGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_mutation_record_target_get", &[At(0)]);
+
+        fn mutationRecordAddedNodesGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_mutation_record_added_nodes_get", &[At(0)]);
+
+        fn mutationRecordRemovedNodesGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_mutation_record_removed_nodes_get", &[At(0)]);
+
+        fn mutationRecordPreviousSiblingGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_mutation_record_previous_sibling_get", &[At(0)]);
+
+        fn mutationRecordNextSiblingGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_mutation_record_next_sibling_get", &[At(0)]);
+
+        fn mutationRecordAttributeNameGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_mutation_record_attribute_name_get", &[At(0)]);
+
+        fn mutationRecordAttributeNamespaceGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_mutation_record_attribute_namespace_get", &[At(0)]);
+
+        fn mutationRecordOldValueGet(JsValue) -> (Null<Str>) =
+            Lower::Rt("ts_dom_mutation_record_old_value_get", &[At(0)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn mutationRecordAddedAnimationsGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn mutationRecordChangedAnimationsGet(JsValue) -> _ = Lower::Todo;
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn mutationRecordRemovedAnimationsGet(JsValue) -> _ = Lower::Todo;
+
+        fn intersectionObserverRootGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_intersection_observer_root_get", &[At(0)]);
+
+        fn intersectionObserverRootMarginGet(JsValue) -> Str =
+            Lower::Rt("ts_dom_intersection_observer_root_margin_get", &[At(0)]);
+
+        // a `sequence<double>` result, which is not a type the table can spell
+        fn intersectionObserverThresholdsGet(JsValue) -> _ = Lower::Todo;
+
+        fn intersectionObserverObserve(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_intersection_observer_observe", &[At(0), At(1)]);
+
+        fn intersectionObserverUnobserve(JsValue, JsValue) -> Void =
+            Lower::Rt("ts_dom_intersection_observer_unobserve", &[At(0), At(1)]);
+
+        fn intersectionObserverDisconnect(JsValue) -> Void =
+            Lower::Rt("ts_dom_intersection_observer_disconnect", &[At(0)]);
+
+        fn intersectionObserverTakeRecords(JsValue) -> ([JsValue]) =
+            Lower::Rt("ts_dom_intersection_observer_take_records", &[At(0)]);
+
+        // a `[ChromeOnly]` member, which Gecko exposes to its own UI and to no page
+        fn intersectionObserverIntersectionCallbackGet(JsValue) -> _ = Lower::Todo;
+
+        fn newIntersectionObserver((Fn([JsValue], JsValue) -> Void)) -> JsValue =
+            Lower::Rt("ts_dom_intersection_observer_new", &[At(0)]);
+
+        fn newIntersectionObserverOptions((Fn([JsValue], JsValue) -> Void), (Null<JsValue>), (Null<Str>)) -> JsValue =
+            Lower::Rt("ts_dom_intersection_observer_options_new", &[At(0), At(1), At(2)]);
+
+        fn intersectionObserverEntryTimeGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_intersection_observer_entry_time_get", &[At(0)]);
+
+        fn intersectionObserverEntryRootBoundsGet(JsValue) -> (Null<JsValue>) =
+            Lower::Rt("ts_dom_intersection_observer_entry_root_bounds_get", &[At(0)]);
+
+        fn intersectionObserverEntryBoundingClientRectGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_intersection_observer_entry_bounding_client_rect_get", &[At(0)]);
+
+        fn intersectionObserverEntryIntersectionRectGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_intersection_observer_entry_intersection_rect_get", &[At(0)]);
+
+        fn intersectionObserverEntryIsIntersectingGet(JsValue) -> Bool =
+            Lower::Rt("ts_dom_intersection_observer_entry_is_intersecting_get", &[At(0)]);
+
+        fn intersectionObserverEntryIntersectionRatioGet(JsValue) -> Num =
+            Lower::Rt("ts_dom_intersection_observer_entry_intersection_ratio_get", &[At(0)]);
+
+        fn intersectionObserverEntryTargetGet(JsValue) -> JsValue =
+            Lower::Rt("ts_dom_intersection_observer_entry_target_get", &[At(0)]);
     }
 }

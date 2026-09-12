@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 4450,
-      "declared": 1107,
+      "built": 4644,
+      "declared": 1128,
       "undeclared": 1446,
       "no-type": 420,
       "no-module": 164,
       "unclear": 705,
-      "total": 8292
+      "total": 8507
     },
     "realms": {
       "ecmascript": {
@@ -72,13 +72,13 @@
         "total": 3117
       },
       "tsllvm": {
-        "built": 2748,
-        "declared": 898,
+        "built": 2942,
+        "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 3646
+        "total": 3861
       }
     },
     "editions": {
@@ -61706,7 +61706,52 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom",
       "surface": "tsllvm:dom",
+      "name": "Blob",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "CSSRule",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "CSSRuleList",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
       "name": "CSSStyleDeclaration",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "CSSStyleRule",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "CSSStyleSheet",
       "kind": "class",
       "verdict": "built",
       "source": "package"
@@ -61796,6 +61841,24 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom",
       "surface": "tsllvm:dom",
+      "name": "DataTransferItem",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "DataTransferItemList",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
       "name": "Document",
       "kind": "class",
       "verdict": "built",
@@ -61841,6 +61904,15 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom",
       "surface": "tsllvm:dom",
+      "name": "ErrorEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
       "name": "Event",
       "kind": "class",
       "verdict": "built",
@@ -61851,6 +61923,24 @@
       "group": "tsllvm:dom",
       "surface": "tsllvm:dom",
       "name": "EventTarget",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "File",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "FileList",
       "kind": "class",
       "verdict": "built",
       "source": "package"
@@ -62444,6 +62534,24 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom",
       "surface": "tsllvm:dom",
+      "name": "IntersectionObserver",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "IntersectionObserverEntry",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
       "name": "KeyboardEvent",
       "kind": "class",
       "verdict": "built",
@@ -62462,6 +62570,15 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom",
       "surface": "tsllvm:dom",
+      "name": "MediaList",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
       "name": "MediaQueryList",
       "kind": "class",
       "verdict": "built",
@@ -62471,7 +62588,34 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom",
       "surface": "tsllvm:dom",
+      "name": "MessageEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
       "name": "MouseEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "MutationObserver",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "MutationRecord",
       "kind": "class",
       "verdict": "built",
       "source": "package"
@@ -62534,7 +62678,52 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom",
       "surface": "tsllvm:dom",
+      "name": "ProgressEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "PromiseRejectionEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
       "name": "Range",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "ResizeObserver",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "ResizeObserverEntry",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "ResizeObserverSize",
       "kind": "class",
       "verdict": "built",
       "source": "package"
@@ -62571,6 +62760,24 @@
       "group": "tsllvm:dom",
       "surface": "tsllvm:dom",
       "name": "Storage",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "StyleSheet",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom",
+      "surface": "tsllvm:dom",
+      "name": "StyleSheetList",
       "kind": "class",
       "verdict": "built",
       "source": "package"
@@ -62777,6 +62984,99 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
+      "name": "blobArrayBuffer",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.blobArrayBuffer` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "blobBytes",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.blobBytes` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "blobSizeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "blobSlice",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "blobSliceStart",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "blobSliceStartEnd",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "blobSliceStartEndContentType",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "blobStream",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.blobStream` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "blobText",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "blobTypeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
       "name": "cancelAnimationFrame",
       "kind": "method",
       "verdict": "built",
@@ -62959,6 +63259,69 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
+      "name": "cssRuleCssTextGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssRuleCssTextSet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssRuleListItem",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssRuleListLengthGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssRuleParentRuleGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssRuleParentStyleSheetGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssRuleTypeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
       "name": "cssStyleDeclarationCssTextGet",
       "kind": "method",
       "verdict": "built",
@@ -63025,8 +63388,7 @@
       "surface": "tsllvm:dom/raw",
       "name": "cssStyleDeclarationParentRuleGet",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`dom/raw.cssStyleDeclarationParentRuleGet` is declared and not built yet",
+      "verdict": "built",
       "source": "table"
     },
     {
@@ -63052,6 +63414,106 @@
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
       "name": "cssStyleDeclarationSetPropertyPriority",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssStyleRuleSelectorTextGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssStyleRuleSelectorTextSet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssStyleRuleStyleGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssStyleSheetCssRulesGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssStyleSheetDeleteRule",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssStyleSheetInsertRule",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssStyleSheetInsertRuleIndex",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssStyleSheetOwnerRuleGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssStyleSheetParsingModeGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.cssStyleSheetParsingModeGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssStyleSheetReplace",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "cssStyleSheetReplaceSync",
       "kind": "method",
       "verdict": "built",
       "source": "table"
@@ -63163,8 +63625,7 @@
       "surface": "tsllvm:dom/raw",
       "name": "dataTransferFilesGet",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`dom/raw.dataTransferFilesGet` is declared and not built yet",
+      "verdict": "built",
       "source": "table"
     },
     {
@@ -63200,10 +63661,110 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
-      "name": "dataTransferItemsGet",
+      "name": "dataTransferItemGetAsFile",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "dataTransferItemGetAsString",
       "kind": "method",
       "verdict": "declared",
-      "reason": "`dom/raw.dataTransferItemsGet` is declared and not built yet",
+      "reason": "`dom/raw.dataTransferItemGetAsString` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "dataTransferItemKindGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "dataTransferItemListAdd",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "dataTransferItemListAddData",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "dataTransferItemListClear",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "dataTransferItemListIndexed",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "dataTransferItemListLengthGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "dataTransferItemListRemove",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "dataTransferItemTypeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "dataTransferItemWebkitGetAsEntry",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.dataTransferItemWebkitGetAsEntry` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "dataTransferItemsGet",
+      "kind": "method",
+      "verdict": "built",
       "source": "table"
     },
     {
@@ -66277,8 +66838,7 @@
       "surface": "tsllvm:dom/raw",
       "name": "documentStyleSheetsGet",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`dom/raw.documentStyleSheetsGet` is declared and not built yet",
+      "verdict": "built",
       "source": "table"
     },
     {
@@ -67785,6 +68345,52 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
+      "name": "errorEventColnoGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "errorEventErrorGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.errorEventErrorGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "errorEventFilenameGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "errorEventLinenoGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "errorEventMessageGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
       "name": "eventBubblesGet",
       "kind": "method",
       "verdict": "built",
@@ -67977,6 +68583,42 @@
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
       "name": "eventTypeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "fileLastModifiedGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "fileListItem",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "fileListLengthGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "fileNameGet",
       "kind": "method",
       "verdict": "built",
       "source": "table"
@@ -72343,6 +72985,15 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
+      "name": "htmlFormElementIndexed",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
       "name": "htmlFormElementLengthGet",
       "kind": "method",
       "verdict": "built",
@@ -73029,8 +73680,7 @@
       "surface": "tsllvm:dom/raw",
       "name": "htmlInputElementFilesGet",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`dom/raw.htmlInputElementFilesGet` is declared and not built yet",
+      "verdict": "built",
       "source": "table"
     },
     {
@@ -73039,8 +73689,7 @@
       "surface": "tsllvm:dom/raw",
       "name": "htmlInputElementFilesSet",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`dom/raw.htmlInputElementFilesSet` is declared and not built yet",
+      "verdict": "built",
       "source": "table"
     },
     {
@@ -74097,8 +74746,7 @@
       "surface": "tsllvm:dom/raw",
       "name": "htmlLinkElementSheetGet",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`dom/raw.htmlLinkElementSheetGet` is declared and not built yet",
+      "verdict": "built",
       "source": "table"
     },
     {
@@ -75144,8 +75792,17 @@
       "surface": "tsllvm:dom/raw",
       "name": "htmlOptionsCollectionAdd",
       "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "htmlOptionsCollectionAddBefore",
+      "kind": "method",
       "verdict": "declared",
-      "reason": "`dom/raw.htmlOptionsCollectionAdd` is declared and not built yet",
+      "reason": "`dom/raw.htmlOptionsCollectionAddBefore` is declared and not built yet",
       "source": "table"
     },
     {
@@ -75452,8 +76109,17 @@
       "surface": "tsllvm:dom/raw",
       "name": "htmlSelectElementAdd",
       "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "htmlSelectElementAddBefore",
+      "kind": "method",
       "verdict": "declared",
-      "reason": "`dom/raw.htmlSelectElementAdd` is declared and not built yet",
+      "reason": "`dom/raw.htmlSelectElementAddBefore` is declared and not built yet",
       "source": "table"
     },
     {
@@ -75990,8 +76656,7 @@
       "surface": "tsllvm:dom/raw",
       "name": "htmlStyleElementSheetGet",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`dom/raw.htmlStyleElementSheetGet` is declared and not built yet",
+      "verdict": "built",
       "source": "table"
     },
     {
@@ -78273,6 +78938,143 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverDisconnect",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverEntryBoundingClientRectGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverEntryIntersectionRatioGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverEntryIntersectionRectGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverEntryIsIntersectingGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverEntryRootBoundsGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverEntryTargetGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverEntryTimeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverIntersectionCallbackGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.intersectionObserverIntersectionCallbackGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverObserve",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverRootGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverRootMarginGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverTakeRecords",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverThresholdsGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.intersectionObserverThresholdsGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "intersectionObserverUnobserve",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
       "name": "keyboardEventAltKeyGet",
       "kind": "method",
       "verdict": "built",
@@ -78679,6 +79481,69 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
+      "name": "mediaListAppendMedium",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mediaListDeleteMedium",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mediaListItem",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mediaListLengthGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mediaListMediaTextGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mediaListMediaTextSet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mediaListToString",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
       "name": "mediaQueryListAddListener",
       "kind": "method",
       "verdict": "declared",
@@ -78731,6 +79596,124 @@
       "kind": "method",
       "verdict": "declared",
       "reason": "`dom/raw.mediaQueryListRemoveListener` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventDataGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.messageEventDataGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventInitMessageEvent",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.messageEventInitMessageEvent` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventInitMessageEventBubbles",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.messageEventInitMessageEventBubbles` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventInitMessageEventBubblesCancelable",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.messageEventInitMessageEventBubblesCancelable` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventInitMessageEventBubblesCancelableData",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.messageEventInitMessageEventBubblesCancelableData` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventInitMessageEventBubblesCancelableDataOrigin",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.messageEventInitMessageEventBubblesCancelableDataOrigin` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventInitMessageEventBubblesCancelableDataOriginLastEventId",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.messageEventInitMessageEventBubblesCancelableDataOriginLastEventId` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventInitMessageEventBubblesCancelableDataOriginLastEventIdSource",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.messageEventInitMessageEventBubblesCancelableDataOriginLastEventIdSource` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventLastEventIdGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventOriginGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventPortsGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.messageEventPortsGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "messageEventSourceGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.messageEventSourceGet` is declared and not built yet",
       "source": "table"
     },
     {
@@ -79053,6 +80036,193 @@
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
       "name": "mouseEventYGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationObserverDisconnect",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationObserverGetObservingInfo",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.mutationObserverGetObservingInfo` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationObserverMergeAttributeRecordsGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.mutationObserverMergeAttributeRecordsGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationObserverMergeAttributeRecordsSet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.mutationObserverMergeAttributeRecordsSet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationObserverMutationCallbackGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.mutationObserverMutationCallbackGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationObserverObserve",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationObserverObserveOptions",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationObserverTakeRecords",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordAddedAnimationsGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.mutationRecordAddedAnimationsGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordAddedNodesGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordAttributeNameGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordAttributeNamespaceGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordChangedAnimationsGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.mutationRecordChangedAnimationsGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordNextSiblingGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordOldValueGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordPreviousSiblingGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordRemovedAnimationsGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.mutationRecordRemovedAnimationsGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordRemovedNodesGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordTargetGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "mutationRecordTypeGet",
       "kind": "method",
       "verdict": "built",
       "source": "table"
@@ -79508,10 +80678,541 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
+      "name": "newBlob",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newBlobOptions",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newCSSStyleSheet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
       "name": "newClipboardEvent",
       "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newClipboardEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newComment",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newCommentData",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newCustomEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newCustomEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDOMRect",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDOMRectReadOnly",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDOMRectReadOnlyX",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDOMRectReadOnlyXY",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDOMRectReadOnlyXYWidth",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDOMRectReadOnlyXYWidthHeight",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDOMRectX",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDOMRectXY",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDOMRectXYWidth",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDOMRectXYWidthHeight",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDataTransfer",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDocument",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDocumentFragment",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDragEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newDragEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newErrorEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newErrorEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newEventTarget",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newFile",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newFileOptions",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newFocusEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newFocusEventFocusEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newInputEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newInputEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newIntersectionObserver",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newIntersectionObserverOptions",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newKeyboardEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newKeyboardEventKeyboardEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newMessageEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newMessageEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newMouseEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newMouseEventMouseEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newMutationObserver",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newPointerEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newPointerEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newProgressEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newProgressEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newPromiseRejectionEvent",
+      "kind": "method",
       "verdict": "declared",
-      "reason": "`dom/raw.newClipboardEvent` is declared and not built yet",
+      "reason": "`dom/raw.newPromiseRejectionEvent` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newRange",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newResizeObserver",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newText",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newTextData",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newTouch",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newTouchEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newTouchEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newUIEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newUIEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newWheelEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "newWheelEventEventInitDict",
+      "kind": "method",
+      "verdict": "built",
       "source": "table"
     },
     {
@@ -80120,6 +81821,53 @@
       "realm": "tsllvm",
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
+      "name": "progressEventLengthComputableGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "progressEventLoadedGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "progressEventTotalGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "promiseRejectionEventPromiseGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.promiseRejectionEventPromiseGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "promiseRejectionEventReasonGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.promiseRejectionEventReasonGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
       "name": "rangeCloneContents",
       "kind": "method",
       "verdict": "built",
@@ -80420,6 +82168,105 @@
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
       "name": "requestAnimationFrame",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "resizeObserverDisconnect",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "resizeObserverEntryBorderBoxSizeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "resizeObserverEntryContentBoxSizeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "resizeObserverEntryContentRectGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "resizeObserverEntryDevicePixelContentBoxSizeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "resizeObserverEntryTargetGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "resizeObserverObserve",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "resizeObserverObserveOptions",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "resizeObserverSizeBlockSizeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "resizeObserverSizeInlineSizeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "resizeObserverUnobserve",
       "kind": "method",
       "verdict": "built",
       "source": "table"
@@ -81070,8 +82917,7 @@
       "surface": "tsllvm:dom/raw",
       "name": "shadowRootStyleSheetsGet",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`dom/raw.shadowRootStyleSheetsGet` is declared and not built yet",
+      "verdict": "built",
       "source": "table"
     },
     {
@@ -81152,6 +82998,116 @@
       "group": "tsllvm:dom/raw",
       "surface": "tsllvm:dom/raw",
       "name": "storageSetItem",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetDisabledGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetDisabledSet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetHrefGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetListItem",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetListLengthGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetMediaGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetOwnerNodeGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetParentStyleSheetGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetSourceMapURLGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.styleSheetSourceMapURLGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetSourceURLGet",
+      "kind": "method",
+      "verdict": "declared",
+      "reason": "`dom/raw.styleSheetSourceURLGet` is declared and not built yet",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetTitleGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:dom/raw",
+      "surface": "tsllvm:dom/raw",
+      "name": "styleSheetTypeGet",
       "kind": "method",
       "verdict": "built",
       "source": "table"

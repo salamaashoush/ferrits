@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **4450** built
-- **1107** declared and refused by name
+- **4644** built
+- **1128** declared and refused by name
 - **1446** refused, and not in the API table at all
 - **420** on a type that does not exist here
 - **164** on a module this compiler does not implement
 - **705** known to the checker, no probe could call them
-- 8292 members in all
+- 8507 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -3307,21 +3307,24 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 
 ## tsllvm:
 
-### `tsllvm:dom`: 108 of 108 built
+### `tsllvm:dom`: 131 of 131 built
 
 
-### `tsllvm:dom/raw`: 1488 of 2358 built
+### `tsllvm:dom/raw`: 1659 of 2550 built
 
+- `blobArrayBuffer` declared: `dom/raw.blobArrayBuffer` is declared and not built yet
+- `blobBytes` declared: `dom/raw.blobBytes` is declared and not built yet
+- `blobStream` declared: `dom/raw.blobStream` is declared and not built yet
 - `clipboardRead` declared: `dom/raw.clipboardRead` is declared and not built yet
 - `clipboardWrite` declared: `dom/raw.clipboardWrite` is declared and not built yet
 - `cssStyleDeclarationGetCSSImageURLs` declared: `dom/raw.cssStyleDeclarationGetCSSImageURLs` is declared and not built yet
-- `cssStyleDeclarationParentRuleGet` declared: `dom/raw.cssStyleDeclarationParentRuleGet` is declared and not built yet
+- `cssStyleSheetParsingModeGet` declared: `dom/raw.cssStyleSheetParsingModeGet` is declared and not built yet
 - `customEventDetailGet` declared: `dom/raw.customEventDetailGet` is declared and not built yet
 - `customEventInitCustomEventCanBubbleCancelableDetail` declared: `dom/raw.customEventInitCustomEventCanBubbleCancelableDetail` is declared and not built yet
-- `dataTransferFilesGet` declared: `dom/raw.dataTransferFilesGet` is declared and not built yet
 - `dataTransferGetFiles` declared: `dom/raw.dataTransferGetFiles` is declared and not built yet
 - `dataTransferGetFilesAndDirectories` declared: `dom/raw.dataTransferGetFilesAndDirectories` is declared and not built yet
-- `dataTransferItemsGet` declared: `dom/raw.dataTransferItemsGet` is declared and not built yet
+- `dataTransferItemGetAsString` declared: `dom/raw.dataTransferItemGetAsString` is declared and not built yet
+- `dataTransferItemWebkitGetAsEntry` declared: `dom/raw.dataTransferItemWebkitGetAsEntry` is declared and not built yet
 - `documentAdoptedStyleSheetsGet` declared: `dom/raw.documentAdoptedStyleSheetsGet` is declared and not built yet
 - `documentAdoptedStyleSheetsSet` declared: `dom/raw.documentAdoptedStyleSheetsSet` is declared and not built yet
 - `documentCaretPositionFromPoint` declared: `dom/raw.documentCaretPositionFromPoint` is declared and not built yet
@@ -3552,7 +3555,6 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `documentRootElementGet` declared: `dom/raw.documentRootElementGet` is declared and not built yet
 - `documentSandboxFlagsAsStringGet` declared: `dom/raw.documentSandboxFlagsAsStringGet` is declared and not built yet
 - `documentStyleSheetSetsGet` declared: `dom/raw.documentStyleSheetSetsGet` is declared and not built yet
-- `documentStyleSheetsGet` declared: `dom/raw.documentStyleSheetsGet` is declared and not built yet
 - `documentTimelineGet` declared: `dom/raw.documentTimelineGet` is declared and not built yet
 - `documentUserHasInteractedGet` declared: `dom/raw.documentUserHasInteractedGet` is declared and not built yet
 - `domRectReadOnlyToJSON` declared: `dom/raw.domRectReadOnlyToJSON` is declared and not built yet
@@ -3577,6 +3579,7 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `elementScrollByNoFlush` declared: `dom/raw.elementScrollByNoFlush` is declared and not built yet
 - `elementScrollIntoViewArg` declared: `dom/raw.elementScrollIntoViewArg` is declared and not built yet
 - `elementSetCaptureAlways` declared: `dom/raw.elementSetCaptureAlways` is declared and not built yet
+- `errorEventErrorGet` declared: `dom/raw.errorEventErrorGet` is declared and not built yet
 - `eventDefaultPreventedByChromeGet` declared: `dom/raw.eventDefaultPreventedByChromeGet` is declared and not built yet
 - `eventDefaultPreventedByContentGet` declared: `dom/raw.eventDefaultPreventedByContentGet` is declared and not built yet
 - `historyPushState` declared: `dom/raw.historyPushState` is declared and not built yet
@@ -3806,8 +3809,6 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `htmlElementOnwheelSet` declared: `dom/raw.htmlElementOnwheelSet` is declared and not built yet
 - `htmlElementShowPopoverOptions` declared: `dom/raw.htmlElementShowPopoverOptions` is declared and not built yet
 - `htmlFieldSetElementValidityGet` declared: `dom/raw.htmlFieldSetElementValidityGet` is declared and not built yet
-- `htmlInputElementFilesGet` declared: `dom/raw.htmlInputElementFilesGet` is declared and not built yet
-- `htmlInputElementFilesSet` declared: `dom/raw.htmlInputElementFilesSet` is declared and not built yet
 - `htmlInputElementGetDateTimeInputBoxValue` declared: `dom/raw.htmlInputElementGetDateTimeInputBoxValue` is declared and not built yet
 - `htmlInputElementGetMaximum` declared: `dom/raw.htmlInputElementGetMaximum` is declared and not built yet
 - `htmlInputElementGetMinimum` declared: `dom/raw.htmlInputElementGetMinimum` is declared and not built yet
@@ -3821,7 +3822,6 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `htmlInputElementWebkitEntriesGet` declared: `dom/raw.htmlInputElementWebkitEntriesGet` is declared and not built yet
 - `htmlInputElementWebkitdirectoryGet` declared: `dom/raw.htmlInputElementWebkitdirectoryGet` is declared and not built yet
 - `htmlInputElementWebkitdirectorySet` declared: `dom/raw.htmlInputElementWebkitdirectorySet` is declared and not built yet
-- `htmlLinkElementSheetGet` declared: `dom/raw.htmlLinkElementSheetGet` is declared and not built yet
 - `htmlMediaElementAddTextTrack` declared: `dom/raw.htmlMediaElementAddTextTrack` is declared and not built yet
 - `htmlMediaElementAudioTracksGet` declared: `dom/raw.htmlMediaElementAudioTracksGet` is declared and not built yet
 - `htmlMediaElementBufferedGet` declared: `dom/raw.htmlMediaElementBufferedGet` is declared and not built yet
@@ -3842,16 +3842,15 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `htmlMediaElementSrcObjectSet` declared: `dom/raw.htmlMediaElementSrcObjectSet` is declared and not built yet
 - `htmlMediaElementTextTracksGet` declared: `dom/raw.htmlMediaElementTextTracksGet` is declared and not built yet
 - `htmlMediaElementVideoTracksGet` declared: `dom/raw.htmlMediaElementVideoTracksGet` is declared and not built yet
-- `htmlOptionsCollectionAdd` declared: `dom/raw.htmlOptionsCollectionAdd` is declared and not built yet
+- `htmlOptionsCollectionAddBefore` declared: `dom/raw.htmlOptionsCollectionAddBefore` is declared and not built yet
 - `htmlOutputElementValidityGet` declared: `dom/raw.htmlOutputElementValidityGet` is declared and not built yet
-- `htmlSelectElementAdd` declared: `dom/raw.htmlSelectElementAdd` is declared and not built yet
+- `htmlSelectElementAddBefore` declared: `dom/raw.htmlSelectElementAddBefore` is declared and not built yet
 - `htmlSelectElementGetAutocompleteInfo` declared: `dom/raw.htmlSelectElementGetAutocompleteInfo` is declared and not built yet
 - `htmlSelectElementOpenInParentProcessGet` declared: `dom/raw.htmlSelectElementOpenInParentProcessGet` is declared and not built yet
 - `htmlSelectElementOpenInParentProcessSet` declared: `dom/raw.htmlSelectElementOpenInParentProcessSet` is declared and not built yet
 - `htmlSelectElementPreviewValueGet` declared: `dom/raw.htmlSelectElementPreviewValueGet` is declared and not built yet
 - `htmlSelectElementPreviewValueSet` declared: `dom/raw.htmlSelectElementPreviewValueSet` is declared and not built yet
 - `htmlSelectElementValidityGet` declared: `dom/raw.htmlSelectElementValidityGet` is declared and not built yet
-- `htmlStyleElementSheetGet` declared: `dom/raw.htmlStyleElementSheetGet` is declared and not built yet
 - `htmlTextAreaElementValidityGet` declared: `dom/raw.htmlTextAreaElementValidityGet` is declared and not built yet
 - `htmlTrackElementTrackGet` declared: `dom/raw.htmlTrackElementTrackGet` is declared and not built yet
 - `htmlVideoElementGetVideoPlaybackQuality` declared: `dom/raw.htmlVideoElementGetVideoPlaybackQuality` is declared and not built yet
@@ -3859,11 +3858,30 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `htmliFrameElementSrcdocGet` declared: `dom/raw.htmliFrameElementSrcdocGet` is declared and not built yet
 - `htmliFrameElementSrcdocSet` declared: `dom/raw.htmliFrameElementSrcdocSet` is declared and not built yet
 - `inputEventGetTargetRanges` declared: `dom/raw.inputEventGetTargetRanges` is declared and not built yet
+- `intersectionObserverIntersectionCallbackGet` declared: `dom/raw.intersectionObserverIntersectionCallbackGet` is declared and not built yet
+- `intersectionObserverThresholdsGet` declared: `dom/raw.intersectionObserverThresholdsGet` is declared and not built yet
 - `keyboardEventInitDictGet` declared: `dom/raw.keyboardEventInitDictGet` is declared and not built yet
 - `mediaQueryListAddListener` declared: `dom/raw.mediaQueryListAddListener` is declared and not built yet
 - `mediaQueryListOnchangeGet` declared: `dom/raw.mediaQueryListOnchangeGet` is declared and not built yet
 - `mediaQueryListOnchangeSet` declared: `dom/raw.mediaQueryListOnchangeSet` is declared and not built yet
 - `mediaQueryListRemoveListener` declared: `dom/raw.mediaQueryListRemoveListener` is declared and not built yet
+- `messageEventDataGet` declared: `dom/raw.messageEventDataGet` is declared and not built yet
+- `messageEventInitMessageEvent` declared: `dom/raw.messageEventInitMessageEvent` is declared and not built yet
+- `messageEventInitMessageEventBubbles` declared: `dom/raw.messageEventInitMessageEventBubbles` is declared and not built yet
+- `messageEventInitMessageEventBubblesCancelable` declared: `dom/raw.messageEventInitMessageEventBubblesCancelable` is declared and not built yet
+- `messageEventInitMessageEventBubblesCancelableData` declared: `dom/raw.messageEventInitMessageEventBubblesCancelableData` is declared and not built yet
+- `messageEventInitMessageEventBubblesCancelableDataOrigin` declared: `dom/raw.messageEventInitMessageEventBubblesCancelableDataOrigin` is declared and not built yet
+- `messageEventInitMessageEventBubblesCancelableDataOriginLastEventId` declared: `dom/raw.messageEventInitMessageEventBubblesCancelableDataOriginLastEventId` is declared and not built yet
+- `messageEventInitMessageEventBubblesCancelableDataOriginLastEventIdSource` declared: `dom/raw.messageEventInitMessageEventBubblesCancelableDataOriginLastEventIdSource` is declared and not built yet
+- `messageEventPortsGet` declared: `dom/raw.messageEventPortsGet` is declared and not built yet
+- `messageEventSourceGet` declared: `dom/raw.messageEventSourceGet` is declared and not built yet
+- `mutationObserverGetObservingInfo` declared: `dom/raw.mutationObserverGetObservingInfo` is declared and not built yet
+- `mutationObserverMergeAttributeRecordsGet` declared: `dom/raw.mutationObserverMergeAttributeRecordsGet` is declared and not built yet
+- `mutationObserverMergeAttributeRecordsSet` declared: `dom/raw.mutationObserverMergeAttributeRecordsSet` is declared and not built yet
+- `mutationObserverMutationCallbackGet` declared: `dom/raw.mutationObserverMutationCallbackGet` is declared and not built yet
+- `mutationRecordAddedAnimationsGet` declared: `dom/raw.mutationRecordAddedAnimationsGet` is declared and not built yet
+- `mutationRecordChangedAnimationsGet` declared: `dom/raw.mutationRecordChangedAnimationsGet` is declared and not built yet
+- `mutationRecordRemovedAnimationsGet` declared: `dom/raw.mutationRecordRemovedAnimationsGet` is declared and not built yet
 - `navigatorActiveVRDisplaysGet` declared: `dom/raw.navigatorActiveVRDisplaysGet` is declared and not built yet
 - `navigatorConnectionGet` declared: `dom/raw.navigatorConnectionGet` is declared and not built yet
 - `navigatorCredentialsGet` declared: `dom/raw.navigatorCredentialsGet` is declared and not built yet
@@ -3888,7 +3906,7 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `navigatorServiceWorkerGet` declared: `dom/raw.navigatorServiceWorkerGet` is declared and not built yet
 - `navigatorStorageGet` declared: `dom/raw.navigatorStorageGet` is declared and not built yet
 - `navigatorWebdriverGet` declared: `dom/raw.navigatorWebdriverGet` is declared and not built yet
-- `newClipboardEvent` declared: `dom/raw.newClipboardEvent` is declared and not built yet
+- `newPromiseRejectionEvent` declared: `dom/raw.newPromiseRejectionEvent` is declared and not built yet
 - `performanceGetEntries` declared: `dom/raw.performanceGetEntries` is declared and not built yet
 - `performanceGetEntriesByName` declared: `dom/raw.performanceGetEntriesByName` is declared and not built yet
 - `performanceGetEntriesByType` declared: `dom/raw.performanceGetEntriesByType` is declared and not built yet
@@ -3897,6 +3915,8 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `performanceOnresourcetimingbufferfullSet` declared: `dom/raw.performanceOnresourcetimingbufferfullSet` is declared and not built yet
 - `performanceTimingGet` declared: `dom/raw.performanceTimingGet` is declared and not built yet
 - `performanceToJSON` declared: `dom/raw.performanceToJSON` is declared and not built yet
+- `promiseRejectionEventPromiseGet` declared: `dom/raw.promiseRejectionEventPromiseGet` is declared and not built yet
+- `promiseRejectionEventReasonGet` declared: `dom/raw.promiseRejectionEventReasonGet` is declared and not built yet
 - `rangeGetClientRects` declared: `dom/raw.rangeGetClientRects` is declared and not built yet
 - `rangeGetClientRectsAndTexts` declared: `dom/raw.rangeGetClientRectsAndTexts` is declared and not built yet
 - `screenColorGamutGet` declared: `dom/raw.screenColorGamutGet` is declared and not built yet
@@ -3918,8 +3938,9 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `shadowRootAdoptedStyleSheetsSet` declared: `dom/raw.shadowRootAdoptedStyleSheetsSet` is declared and not built yet
 - `shadowRootInnerHTMLGet` declared: `dom/raw.shadowRootInnerHTMLGet` is declared and not built yet
 - `shadowRootInnerHTMLSet` declared: `dom/raw.shadowRootInnerHTMLSet` is declared and not built yet
-- `shadowRootStyleSheetsGet` declared: `dom/raw.shadowRootStyleSheetsGet` is declared and not built yet
 - `storageIsSessionOnlyGet` declared: `dom/raw.storageIsSessionOnlyGet` is declared and not built yet
+- `styleSheetSourceMapURLGet` declared: `dom/raw.styleSheetSourceMapURLGet` is declared and not built yet
+- `styleSheetSourceURLGet` declared: `dom/raw.styleSheetSourceURLGet` is declared and not built yet
 - `textConvertPointFromNode` declared: `dom/raw.textConvertPointFromNode` is declared and not built yet
 - `textConvertQuadFromNode` declared: `dom/raw.textConvertQuadFromNode` is declared and not built yet
 - `textConvertRectFromNode` declared: `dom/raw.textConvertRectFromNode` is declared and not built yet

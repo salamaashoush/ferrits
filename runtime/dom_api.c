@@ -14,6 +14,10 @@ int32_t ts_dom_event_target_dispatch_event(TsJsValue *self, TsJsValue *event) {
   return tsi_dom_EventTarget_dispatchEvent(tsi_js_idx(self), tsi_js_idx(event));
 }
 
+TsJsValue *ts_dom_event_target_new(void) {
+  return tsi_js_wrap(tsi_dom_EventTarget_new());
+}
+
 TsString *ts_dom_event_type_get(TsJsValue *self) {
   return tsi_js_string(tsi_dom_Event_type_get(tsi_js_idx(self)));
 }
@@ -90,6 +94,14 @@ void ts_dom_event_cancel_bubble_set(TsJsValue *self, int32_t value) {
   tsi_dom_Event_cancelBubble_set(tsi_js_idx(self), value);
 }
 
+TsJsValue *ts_dom_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_Event_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed) {
+  return tsi_js_wrap(tsi_dom_EventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed));
+}
+
 double ts_dom_ui_event_detail_get(TsJsValue *self) {
   return (double)tsi_dom_UIEvent_detail_get(tsi_js_idx(self));
 }
@@ -140,6 +152,14 @@ TsJsValue *ts_dom_ui_event_range_parent_get(TsJsValue *self) {
 
 double ts_dom_ui_event_range_offset_get(TsJsValue *self) {
   return (double)tsi_dom_UIEvent_rangeOffset_get(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_ui_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_UIEvent_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_ui_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed, TsJsValue *eventInitDict_view, double eventInitDict_detail) {
+  return tsi_js_wrap(tsi_dom_UIEventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed, tsi_js_idx(eventInitDict_view), eventInitDict_detail));
 }
 
 double ts_dom_mouse_event_screen_x_get(TsJsValue *self) {
@@ -286,6 +306,14 @@ int32_t ts_dom_mouse_event_get_modifier_state(TsJsValue *self, TsString *keyArg)
   return tsi_dom_MouseEvent_getModifierState(tsi_js_idx(self), tsi_bytes(keyArg), (int32_t)keyArg->len);
 }
 
+TsJsValue *ts_dom_mouse_event_new(TsString *typeArg) {
+  return tsi_js_wrap(tsi_dom_MouseEvent_new(tsi_bytes(typeArg), (int32_t)typeArg->len));
+}
+
+TsJsValue *ts_dom_mouse_event_mouse_event_init_dict_new(TsString *typeArg, int32_t mouseEventInitDict_bubbles, int32_t mouseEventInitDict_cancelable, int32_t mouseEventInitDict_composed, TsJsValue *mouseEventInitDict_view, double mouseEventInitDict_detail, int32_t mouseEventInitDict_ctrlKey, int32_t mouseEventInitDict_shiftKey, int32_t mouseEventInitDict_altKey, int32_t mouseEventInitDict_metaKey, int32_t mouseEventInitDict_modifierAltGraph, int32_t mouseEventInitDict_modifierCapsLock, int32_t mouseEventInitDict_modifierFn, int32_t mouseEventInitDict_modifierFnLock, int32_t mouseEventInitDict_modifierNumLock, int32_t mouseEventInitDict_modifierOS, int32_t mouseEventInitDict_modifierScrollLock, int32_t mouseEventInitDict_modifierSymbol, int32_t mouseEventInitDict_modifierSymbolLock, double mouseEventInitDict_screenX, double mouseEventInitDict_screenY, double mouseEventInitDict_clientX, double mouseEventInitDict_clientY, double mouseEventInitDict_button, double mouseEventInitDict_buttons, TsJsValue *mouseEventInitDict_relatedTarget, double mouseEventInitDict_movementX, double mouseEventInitDict_movementY) {
+  return tsi_js_wrap(tsi_dom_MouseEventMouseEventInitDict_new(tsi_bytes(typeArg), (int32_t)typeArg->len, mouseEventInitDict_bubbles, mouseEventInitDict_cancelable, mouseEventInitDict_composed, tsi_js_idx(mouseEventInitDict_view), mouseEventInitDict_detail, mouseEventInitDict_ctrlKey, mouseEventInitDict_shiftKey, mouseEventInitDict_altKey, mouseEventInitDict_metaKey, mouseEventInitDict_modifierAltGraph, mouseEventInitDict_modifierCapsLock, mouseEventInitDict_modifierFn, mouseEventInitDict_modifierFnLock, mouseEventInitDict_modifierNumLock, mouseEventInitDict_modifierOS, mouseEventInitDict_modifierScrollLock, mouseEventInitDict_modifierSymbol, mouseEventInitDict_modifierSymbolLock, mouseEventInitDict_screenX, mouseEventInitDict_screenY, mouseEventInitDict_clientX, mouseEventInitDict_clientY, mouseEventInitDict_button, mouseEventInitDict_buttons, tsi_js_idx(mouseEventInitDict_relatedTarget), mouseEventInitDict_movementX, mouseEventInitDict_movementY));
+}
+
 double ts_dom_keyboard_event_char_code_get(TsJsValue *self) {
   return (double)tsi_dom_KeyboardEvent_charCode_get(tsi_js_idx(self));
 }
@@ -374,6 +402,14 @@ void ts_dom_keyboard_event_init_keyboard_event_bubbles_arg_cancelable_arg_view_a
   tsi_dom_KeyboardEvent_initKeyboardEventBubblesArgCancelableArgViewArgKeyArgLocationArgCtrlKeyAltKeyShiftKeyMetaKey(tsi_js_idx(self), tsi_bytes(typeArg), (int32_t)typeArg->len, bubblesArg, cancelableArg, tsi_js_idx(viewArg), tsi_bytes(keyArg), (int32_t)keyArg->len, locationArg, ctrlKey, altKey, shiftKey, metaKey);
 }
 
+TsJsValue *ts_dom_keyboard_event_new(TsString *typeArg) {
+  return tsi_js_wrap(tsi_dom_KeyboardEvent_new(tsi_bytes(typeArg), (int32_t)typeArg->len));
+}
+
+TsJsValue *ts_dom_keyboard_event_keyboard_event_init_dict_new(TsString *typeArg, int32_t keyboardEventInitDict_bubbles, int32_t keyboardEventInitDict_cancelable, int32_t keyboardEventInitDict_composed, TsJsValue *keyboardEventInitDict_view, double keyboardEventInitDict_detail, int32_t keyboardEventInitDict_ctrlKey, int32_t keyboardEventInitDict_shiftKey, int32_t keyboardEventInitDict_altKey, int32_t keyboardEventInitDict_metaKey, int32_t keyboardEventInitDict_modifierAltGraph, int32_t keyboardEventInitDict_modifierCapsLock, int32_t keyboardEventInitDict_modifierFn, int32_t keyboardEventInitDict_modifierFnLock, int32_t keyboardEventInitDict_modifierNumLock, int32_t keyboardEventInitDict_modifierOS, int32_t keyboardEventInitDict_modifierScrollLock, int32_t keyboardEventInitDict_modifierSymbol, int32_t keyboardEventInitDict_modifierSymbolLock, TsString *keyboardEventInitDict_key, TsString *keyboardEventInitDict_code, double keyboardEventInitDict_location, int32_t keyboardEventInitDict_repeat, int32_t keyboardEventInitDict_isComposing, double keyboardEventInitDict_charCode, double keyboardEventInitDict_keyCode, double keyboardEventInitDict_which) {
+  return tsi_js_wrap(tsi_dom_KeyboardEventKeyboardEventInitDict_new(tsi_bytes(typeArg), (int32_t)typeArg->len, keyboardEventInitDict_bubbles, keyboardEventInitDict_cancelable, keyboardEventInitDict_composed, tsi_js_idx(keyboardEventInitDict_view), keyboardEventInitDict_detail, keyboardEventInitDict_ctrlKey, keyboardEventInitDict_shiftKey, keyboardEventInitDict_altKey, keyboardEventInitDict_metaKey, keyboardEventInitDict_modifierAltGraph, keyboardEventInitDict_modifierCapsLock, keyboardEventInitDict_modifierFn, keyboardEventInitDict_modifierFnLock, keyboardEventInitDict_modifierNumLock, keyboardEventInitDict_modifierOS, keyboardEventInitDict_modifierScrollLock, keyboardEventInitDict_modifierSymbol, keyboardEventInitDict_modifierSymbolLock, (void *)keyboardEventInitDict_key == tsi_null || !keyboardEventInitDict_key ? NULL : tsi_bytes(keyboardEventInitDict_key), (void *)keyboardEventInitDict_key == tsi_null || !keyboardEventInitDict_key ? -1 : (int32_t)keyboardEventInitDict_key->len, (void *)keyboardEventInitDict_code == tsi_null || !keyboardEventInitDict_code ? NULL : tsi_bytes(keyboardEventInitDict_code), (void *)keyboardEventInitDict_code == tsi_null || !keyboardEventInitDict_code ? -1 : (int32_t)keyboardEventInitDict_code->len, keyboardEventInitDict_location, keyboardEventInitDict_repeat, keyboardEventInitDict_isComposing, keyboardEventInitDict_charCode, keyboardEventInitDict_keyCode, keyboardEventInitDict_which));
+}
+
 int32_t ts_dom_input_event_is_composing_get(TsJsValue *self) {
   return tsi_dom_InputEvent_isComposing_get(tsi_js_idx(self));
 }
@@ -390,8 +426,24 @@ TsJsValue *ts_dom_input_event_data_transfer_get(TsJsValue *self) {
   return tsi_js_wrap(tsi_dom_InputEvent_dataTransfer_get(tsi_js_idx(self)));
 }
 
+TsJsValue *ts_dom_input_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_InputEvent_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_input_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed, TsJsValue *eventInitDict_view, double eventInitDict_detail, int32_t eventInitDict_isComposing, TsString *eventInitDict_inputType, TsString *eventInitDict_data, TsJsValue *eventInitDict_dataTransfer) {
+  return tsi_js_wrap(tsi_dom_InputEventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed, tsi_js_idx(eventInitDict_view), eventInitDict_detail, eventInitDict_isComposing, (void *)eventInitDict_inputType == tsi_null || !eventInitDict_inputType ? NULL : tsi_bytes(eventInitDict_inputType), (void *)eventInitDict_inputType == tsi_null || !eventInitDict_inputType ? -1 : (int32_t)eventInitDict_inputType->len, (void *)eventInitDict_data == tsi_null || !eventInitDict_data ? NULL : tsi_bytes(eventInitDict_data), (void *)eventInitDict_data == tsi_null || !eventInitDict_data ? -1 : (int32_t)eventInitDict_data->len, tsi_js_idx(eventInitDict_dataTransfer)));
+}
+
 TsJsValue *ts_dom_focus_event_related_target_get(TsJsValue *self) {
   return tsi_js_wrap(tsi_dom_FocusEvent_relatedTarget_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_focus_event_new(TsString *typeArg) {
+  return tsi_js_wrap(tsi_dom_FocusEvent_new(tsi_bytes(typeArg), (int32_t)typeArg->len));
+}
+
+TsJsValue *ts_dom_focus_event_focus_event_init_dict_new(TsString *typeArg, int32_t focusEventInitDict_bubbles, int32_t focusEventInitDict_cancelable, int32_t focusEventInitDict_composed, TsJsValue *focusEventInitDict_view, double focusEventInitDict_detail, TsJsValue *focusEventInitDict_relatedTarget) {
+  return tsi_js_wrap(tsi_dom_FocusEventFocusEventInitDict_new(tsi_bytes(typeArg), (int32_t)typeArg->len, focusEventInitDict_bubbles, focusEventInitDict_cancelable, focusEventInitDict_composed, tsi_js_idx(focusEventInitDict_view), focusEventInitDict_detail, tsi_js_idx(focusEventInitDict_relatedTarget)));
 }
 
 double ts_dom_wheel_event_delta_x_get(TsJsValue *self) {
@@ -408,6 +460,14 @@ double ts_dom_wheel_event_delta_z_get(TsJsValue *self) {
 
 double ts_dom_wheel_event_delta_mode_get(TsJsValue *self) {
   return (double)tsi_dom_WheelEvent_deltaMode_get(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_wheel_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_WheelEvent_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_wheel_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed, TsJsValue *eventInitDict_view, double eventInitDict_detail, int32_t eventInitDict_ctrlKey, int32_t eventInitDict_shiftKey, int32_t eventInitDict_altKey, int32_t eventInitDict_metaKey, int32_t eventInitDict_modifierAltGraph, int32_t eventInitDict_modifierCapsLock, int32_t eventInitDict_modifierFn, int32_t eventInitDict_modifierFnLock, int32_t eventInitDict_modifierNumLock, int32_t eventInitDict_modifierOS, int32_t eventInitDict_modifierScrollLock, int32_t eventInitDict_modifierSymbol, int32_t eventInitDict_modifierSymbolLock, double eventInitDict_screenX, double eventInitDict_screenY, double eventInitDict_clientX, double eventInitDict_clientY, double eventInitDict_button, double eventInitDict_buttons, TsJsValue *eventInitDict_relatedTarget, double eventInitDict_movementX, double eventInitDict_movementY, double eventInitDict_deltaX, double eventInitDict_deltaY, double eventInitDict_deltaZ, double eventInitDict_deltaMode) {
+  return tsi_js_wrap(tsi_dom_WheelEventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed, tsi_js_idx(eventInitDict_view), eventInitDict_detail, eventInitDict_ctrlKey, eventInitDict_shiftKey, eventInitDict_altKey, eventInitDict_metaKey, eventInitDict_modifierAltGraph, eventInitDict_modifierCapsLock, eventInitDict_modifierFn, eventInitDict_modifierFnLock, eventInitDict_modifierNumLock, eventInitDict_modifierOS, eventInitDict_modifierScrollLock, eventInitDict_modifierSymbol, eventInitDict_modifierSymbolLock, eventInitDict_screenX, eventInitDict_screenY, eventInitDict_clientX, eventInitDict_clientY, eventInitDict_button, eventInitDict_buttons, tsi_js_idx(eventInitDict_relatedTarget), eventInitDict_movementX, eventInitDict_movementY, eventInitDict_deltaX, eventInitDict_deltaY, eventInitDict_deltaZ, eventInitDict_deltaMode));
 }
 
 double ts_dom_pointer_event_pointer_id_get(TsJsValue *self) {
@@ -452,6 +512,14 @@ int32_t ts_dom_pointer_event_is_primary_get(TsJsValue *self) {
 
 TsArray *ts_dom_pointer_event_get_coalesced_events(TsJsValue *self) {
   return tsi_js_value_array(tsi_dom_PointerEvent_getCoalescedEvents(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_pointer_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_PointerEvent_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_pointer_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed, TsJsValue *eventInitDict_view, double eventInitDict_detail, int32_t eventInitDict_ctrlKey, int32_t eventInitDict_shiftKey, int32_t eventInitDict_altKey, int32_t eventInitDict_metaKey, int32_t eventInitDict_modifierAltGraph, int32_t eventInitDict_modifierCapsLock, int32_t eventInitDict_modifierFn, int32_t eventInitDict_modifierFnLock, int32_t eventInitDict_modifierNumLock, int32_t eventInitDict_modifierOS, int32_t eventInitDict_modifierScrollLock, int32_t eventInitDict_modifierSymbol, int32_t eventInitDict_modifierSymbolLock, double eventInitDict_screenX, double eventInitDict_screenY, double eventInitDict_clientX, double eventInitDict_clientY, double eventInitDict_button, double eventInitDict_buttons, TsJsValue *eventInitDict_relatedTarget, double eventInitDict_movementX, double eventInitDict_movementY, double eventInitDict_pointerId, double eventInitDict_width, double eventInitDict_height, double eventInitDict_pressure, double eventInitDict_tangentialPressure, double eventInitDict_tiltX, double eventInitDict_tiltY, double eventInitDict_twist, TsString *eventInitDict_pointerType, int32_t eventInitDict_isPrimary) {
+  return tsi_js_wrap(tsi_dom_PointerEventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed, tsi_js_idx(eventInitDict_view), eventInitDict_detail, eventInitDict_ctrlKey, eventInitDict_shiftKey, eventInitDict_altKey, eventInitDict_metaKey, eventInitDict_modifierAltGraph, eventInitDict_modifierCapsLock, eventInitDict_modifierFn, eventInitDict_modifierFnLock, eventInitDict_modifierNumLock, eventInitDict_modifierOS, eventInitDict_modifierScrollLock, eventInitDict_modifierSymbol, eventInitDict_modifierSymbolLock, eventInitDict_screenX, eventInitDict_screenY, eventInitDict_clientX, eventInitDict_clientY, eventInitDict_button, eventInitDict_buttons, tsi_js_idx(eventInitDict_relatedTarget), eventInitDict_movementX, eventInitDict_movementY, eventInitDict_pointerId, eventInitDict_width, eventInitDict_height, eventInitDict_pressure, eventInitDict_tangentialPressure, eventInitDict_tiltX, eventInitDict_tiltY, eventInitDict_twist, (void *)eventInitDict_pointerType == tsi_null || !eventInitDict_pointerType ? NULL : tsi_bytes(eventInitDict_pointerType), (void *)eventInitDict_pointerType == tsi_null || !eventInitDict_pointerType ? -1 : (int32_t)eventInitDict_pointerType->len, eventInitDict_isPrimary));
 }
 
 TsJsValue *ts_dom_drag_event_data_transfer_get(TsJsValue *self) {
@@ -520,6 +588,14 @@ void ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_s
 
 void ts_dom_drag_event_init_drag_event_can_bubble_cancelable_a_view_a_detail_a_screen_xa_screen_ya_client_xa_client_ya_ctrl_key_a_alt_key_a_shift_key_a_meta_key_a_button_a_related_target_a_data_transfer(TsJsValue *self, TsString *type, int32_t canBubble, int32_t cancelable, TsJsValue *aView, int32_t aDetail, int32_t aScreenX, int32_t aScreenY, int32_t aClientX, int32_t aClientY, int32_t aCtrlKey, int32_t aAltKey, int32_t aShiftKey, int32_t aMetaKey, int32_t aButton, TsJsValue *aRelatedTarget, TsJsValue *aDataTransfer) {
   tsi_dom_DragEvent_initDragEventCanBubbleCancelableAViewADetailAScreenXAScreenYAClientXAClientYACtrlKeyAAltKeyAShiftKeyAMetaKeyAButtonARelatedTargetADataTransfer(tsi_js_idx(self), tsi_bytes(type), (int32_t)type->len, canBubble, cancelable, tsi_js_idx(aView), aDetail, aScreenX, aScreenY, aClientX, aClientY, aCtrlKey, aAltKey, aShiftKey, aMetaKey, aButton, tsi_js_idx(aRelatedTarget), tsi_js_idx(aDataTransfer));
+}
+
+TsJsValue *ts_dom_drag_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_DragEvent_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_drag_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed, TsJsValue *eventInitDict_view, double eventInitDict_detail, int32_t eventInitDict_ctrlKey, int32_t eventInitDict_shiftKey, int32_t eventInitDict_altKey, int32_t eventInitDict_metaKey, int32_t eventInitDict_modifierAltGraph, int32_t eventInitDict_modifierCapsLock, int32_t eventInitDict_modifierFn, int32_t eventInitDict_modifierFnLock, int32_t eventInitDict_modifierNumLock, int32_t eventInitDict_modifierOS, int32_t eventInitDict_modifierScrollLock, int32_t eventInitDict_modifierSymbol, int32_t eventInitDict_modifierSymbolLock, double eventInitDict_screenX, double eventInitDict_screenY, double eventInitDict_clientX, double eventInitDict_clientY, double eventInitDict_button, double eventInitDict_buttons, TsJsValue *eventInitDict_relatedTarget, double eventInitDict_movementX, double eventInitDict_movementY, TsJsValue *eventInitDict_dataTransfer) {
+  return tsi_js_wrap(tsi_dom_DragEventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed, tsi_js_idx(eventInitDict_view), eventInitDict_detail, eventInitDict_ctrlKey, eventInitDict_shiftKey, eventInitDict_altKey, eventInitDict_metaKey, eventInitDict_modifierAltGraph, eventInitDict_modifierCapsLock, eventInitDict_modifierFn, eventInitDict_modifierFnLock, eventInitDict_modifierNumLock, eventInitDict_modifierOS, eventInitDict_modifierScrollLock, eventInitDict_modifierSymbol, eventInitDict_modifierSymbolLock, eventInitDict_screenX, eventInitDict_screenY, eventInitDict_clientX, eventInitDict_clientY, eventInitDict_button, eventInitDict_buttons, tsi_js_idx(eventInitDict_relatedTarget), eventInitDict_movementX, eventInitDict_movementY, tsi_js_idx(eventInitDict_dataTransfer)));
 }
 
 TsJsValue *ts_dom_touch_event_touches_get(TsJsValue *self) {
@@ -598,6 +674,14 @@ void ts_dom_touch_event_init_touch_event_can_bubble_cancelable_view_detail_ctrl_
   tsi_dom_TouchEvent_initTouchEventCanBubbleCancelableViewDetailCtrlKeyAltKeyShiftKeyMetaKeyTouchesTargetTouchesChangedTouches(tsi_js_idx(self), tsi_bytes(type), (int32_t)type->len, canBubble, cancelable, tsi_js_idx(view), detail, ctrlKey, altKey, shiftKey, metaKey, tsi_js_idx(touches), tsi_js_idx(targetTouches), tsi_js_idx(changedTouches));
 }
 
+TsJsValue *ts_dom_touch_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_TouchEvent_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_touch_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed, TsJsValue *eventInitDict_view, double eventInitDict_detail, int32_t eventInitDict_ctrlKey, int32_t eventInitDict_shiftKey, int32_t eventInitDict_altKey, int32_t eventInitDict_metaKey, int32_t eventInitDict_modifierAltGraph, int32_t eventInitDict_modifierCapsLock, int32_t eventInitDict_modifierFn, int32_t eventInitDict_modifierFnLock, int32_t eventInitDict_modifierNumLock, int32_t eventInitDict_modifierOS, int32_t eventInitDict_modifierScrollLock, int32_t eventInitDict_modifierSymbol, int32_t eventInitDict_modifierSymbolLock) {
+  return tsi_js_wrap(tsi_dom_TouchEventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed, tsi_js_idx(eventInitDict_view), eventInitDict_detail, eventInitDict_ctrlKey, eventInitDict_shiftKey, eventInitDict_altKey, eventInitDict_metaKey, eventInitDict_modifierAltGraph, eventInitDict_modifierCapsLock, eventInitDict_modifierFn, eventInitDict_modifierFnLock, eventInitDict_modifierNumLock, eventInitDict_modifierOS, eventInitDict_modifierScrollLock, eventInitDict_modifierSymbol, eventInitDict_modifierSymbolLock));
+}
+
 double ts_dom_touch_identifier_get(TsJsValue *self) {
   return (double)tsi_dom_Touch_identifier_get(tsi_js_idx(self));
 }
@@ -646,6 +730,10 @@ double ts_dom_touch_force_get(TsJsValue *self) {
   return (double)tsi_dom_Touch_force_get(tsi_js_idx(self));
 }
 
+TsJsValue *ts_dom_touch_new(double touchInitDict_identifier, TsJsValue *touchInitDict_target, double touchInitDict_clientX, double touchInitDict_clientY, double touchInitDict_screenX, double touchInitDict_screenY, double touchInitDict_pageX, double touchInitDict_pageY, double touchInitDict_radiusX, double touchInitDict_radiusY, double touchInitDict_rotationAngle, double touchInitDict_force) {
+  return tsi_js_wrap(tsi_dom_Touch_new(touchInitDict_identifier, tsi_js_idx(touchInitDict_target), touchInitDict_clientX, touchInitDict_clientY, touchInitDict_screenX, touchInitDict_screenY, touchInitDict_pageX, touchInitDict_pageY, touchInitDict_radiusX, touchInitDict_radiusY, touchInitDict_rotationAngle, touchInitDict_force));
+}
+
 double ts_dom_touch_list_length_get(TsJsValue *self) {
   return (double)tsi_dom_TouchList_length_get(tsi_js_idx(self));
 }
@@ -666,8 +754,84 @@ void ts_dom_custom_event_init_custom_event_can_bubble_cancelable(TsJsValue *self
   tsi_dom_CustomEvent_initCustomEventCanBubbleCancelable(tsi_js_idx(self), tsi_bytes(type), (int32_t)type->len, canBubble, cancelable);
 }
 
+TsJsValue *ts_dom_custom_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_CustomEvent_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_custom_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed) {
+  return tsi_js_wrap(tsi_dom_CustomEventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed));
+}
+
+TsJsValue *ts_dom_clipboard_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_ClipboardEvent_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_clipboard_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed, TsJsValue *eventInitDict_clipboardData) {
+  return tsi_js_wrap(tsi_dom_ClipboardEventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed, tsi_js_idx(eventInitDict_clipboardData)));
+}
+
 TsJsValue *ts_dom_clipboard_event_clipboard_data_get(TsJsValue *self) {
   return tsi_js_wrap(tsi_dom_ClipboardEvent_clipboardData_get(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_error_event_message_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_ErrorEvent_message_get(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_error_event_filename_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_ErrorEvent_filename_get(tsi_js_idx(self)));
+}
+
+double ts_dom_error_event_lineno_get(TsJsValue *self) {
+  return (double)tsi_dom_ErrorEvent_lineno_get(tsi_js_idx(self));
+}
+
+double ts_dom_error_event_colno_get(TsJsValue *self) {
+  return (double)tsi_dom_ErrorEvent_colno_get(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_error_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_ErrorEvent_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_error_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed, TsString *eventInitDict_message, TsString *eventInitDict_filename, double eventInitDict_lineno, double eventInitDict_colno) {
+  return tsi_js_wrap(tsi_dom_ErrorEventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed, (void *)eventInitDict_message == tsi_null || !eventInitDict_message ? NULL : tsi_bytes(eventInitDict_message), (void *)eventInitDict_message == tsi_null || !eventInitDict_message ? -1 : (int32_t)eventInitDict_message->len, (void *)eventInitDict_filename == tsi_null || !eventInitDict_filename ? NULL : tsi_bytes(eventInitDict_filename), (void *)eventInitDict_filename == tsi_null || !eventInitDict_filename ? -1 : (int32_t)eventInitDict_filename->len, eventInitDict_lineno, eventInitDict_colno));
+}
+
+TsString *ts_dom_message_event_origin_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_MessageEvent_origin_get(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_message_event_last_event_id_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_MessageEvent_lastEventId_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_message_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_MessageEvent_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_message_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed, TsString *eventInitDict_origin, TsString *eventInitDict_lastEventId) {
+  return tsi_js_wrap(tsi_dom_MessageEventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed, (void *)eventInitDict_origin == tsi_null || !eventInitDict_origin ? NULL : tsi_bytes(eventInitDict_origin), (void *)eventInitDict_origin == tsi_null || !eventInitDict_origin ? -1 : (int32_t)eventInitDict_origin->len, (void *)eventInitDict_lastEventId == tsi_null || !eventInitDict_lastEventId ? NULL : tsi_bytes(eventInitDict_lastEventId), (void *)eventInitDict_lastEventId == tsi_null || !eventInitDict_lastEventId ? -1 : (int32_t)eventInitDict_lastEventId->len));
+}
+
+int32_t ts_dom_progress_event_length_computable_get(TsJsValue *self) {
+  return tsi_dom_ProgressEvent_lengthComputable_get(tsi_js_idx(self));
+}
+
+double ts_dom_progress_event_loaded_get(TsJsValue *self) {
+  return (double)tsi_dom_ProgressEvent_loaded_get(tsi_js_idx(self));
+}
+
+double ts_dom_progress_event_total_get(TsJsValue *self) {
+  return (double)tsi_dom_ProgressEvent_total_get(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_progress_event_new(TsString *type) {
+  return tsi_js_wrap(tsi_dom_ProgressEvent_new(tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_progress_event_event_init_dict_new(TsString *type, int32_t eventInitDict_bubbles, int32_t eventInitDict_cancelable, int32_t eventInitDict_composed, int32_t eventInitDict_lengthComputable, double eventInitDict_loaded, double eventInitDict_total) {
+  return tsi_js_wrap(tsi_dom_ProgressEventEventInitDict_new(tsi_bytes(type), (int32_t)type->len, eventInitDict_bubbles, eventInitDict_cancelable, eventInitDict_composed, eventInitDict_lengthComputable, eventInitDict_loaded, eventInitDict_total));
 }
 
 TsString *ts_dom_data_transfer_drop_effect_get(TsJsValue *self) {
@@ -684,6 +848,10 @@ TsString *ts_dom_data_transfer_effect_allowed_get(TsJsValue *self) {
 
 void ts_dom_data_transfer_effect_allowed_set(TsJsValue *self, TsString *value) {
   tsi_dom_DataTransfer_effectAllowed_set(tsi_js_idx(self), tsi_bytes(value), (int32_t)value->len);
+}
+
+TsJsValue *ts_dom_data_transfer_items_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_DataTransfer_items_get(tsi_js_idx(self)));
 }
 
 void ts_dom_data_transfer_set_drag_image(TsJsValue *self, TsJsValue *image, int32_t x, int32_t y) {
@@ -708,6 +876,110 @@ void ts_dom_data_transfer_clear_data(TsJsValue *self) {
 
 void ts_dom_data_transfer_clear_data_format(TsJsValue *self, TsString *format) {
   tsi_dom_DataTransfer_clearDataFormat(tsi_js_idx(self), tsi_bytes(format), (int32_t)format->len);
+}
+
+TsJsValue *ts_dom_data_transfer_files_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_DataTransfer_files_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_data_transfer_new(void) {
+  return tsi_js_wrap(tsi_dom_DataTransfer_new());
+}
+
+double ts_dom_data_transfer_item_list_length_get(TsJsValue *self) {
+  return (double)tsi_dom_DataTransferItemList_length_get(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_data_transfer_item_list_indexed(TsJsValue *self, int32_t index) {
+  return tsi_js_wrap(tsi_dom_DataTransferItemList_indexed(tsi_js_idx(self), index));
+}
+
+TsJsValue *ts_dom_data_transfer_item_list_add(TsJsValue *self, TsString *data, TsString *type) {
+  return tsi_js_wrap(tsi_dom_DataTransferItemList_add(tsi_js_idx(self), tsi_bytes(data), (int32_t)data->len, tsi_bytes(type), (int32_t)type->len));
+}
+
+TsJsValue *ts_dom_data_transfer_item_list_add_data(TsJsValue *self, TsJsValue *data) {
+  return tsi_js_wrap(tsi_dom_DataTransferItemList_addData(tsi_js_idx(self), tsi_js_idx(data)));
+}
+
+void ts_dom_data_transfer_item_list_remove(TsJsValue *self, int32_t index) {
+  tsi_dom_DataTransferItemList_remove(tsi_js_idx(self), index);
+}
+
+void ts_dom_data_transfer_item_list_clear(TsJsValue *self) {
+  tsi_dom_DataTransferItemList_clear(tsi_js_idx(self));
+}
+
+TsString *ts_dom_data_transfer_item_kind_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_DataTransferItem_kind_get(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_data_transfer_item_type_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_DataTransferItem_type_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_data_transfer_item_get_as_file(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_DataTransferItem_getAsFile(tsi_js_idx(self)));
+}
+
+double ts_dom_blob_size_get(TsJsValue *self) {
+  return (double)tsi_dom_Blob_size_get(tsi_js_idx(self));
+}
+
+TsString *ts_dom_blob_type_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_Blob_type_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_blob_slice(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_Blob_slice(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_blob_slice_start(TsJsValue *self, double start) {
+  return tsi_js_wrap(tsi_dom_Blob_sliceStart(tsi_js_idx(self), start));
+}
+
+TsJsValue *ts_dom_blob_slice_start_end(TsJsValue *self, double start, double end) {
+  return tsi_js_wrap(tsi_dom_Blob_sliceStartEnd(tsi_js_idx(self), start, end));
+}
+
+TsJsValue *ts_dom_blob_slice_start_end_content_type(TsJsValue *self, double start, double end, TsString *contentType) {
+  return tsi_js_wrap(tsi_dom_Blob_sliceStartEndContentType(tsi_js_idx(self), start, end, tsi_bytes(contentType), (int32_t)contentType->len));
+}
+
+TsPromise *ts_dom_blob_text(TsJsValue *self) {
+  return tsi_js_promise(tsi_dom_Blob_text(tsi_js_idx(self)), TS_JSP_STR);
+}
+
+TsJsValue *ts_dom_blob_new(void) {
+  return tsi_js_wrap(tsi_dom_Blob_new());
+}
+
+TsJsValue *ts_dom_blob_options_new(TsString *options_type, TsString *options_endings) {
+  return tsi_js_wrap(tsi_dom_BlobOptions_new((void *)options_type == tsi_null || !options_type ? NULL : tsi_bytes(options_type), (void *)options_type == tsi_null || !options_type ? -1 : (int32_t)options_type->len, (void *)options_endings == tsi_null || !options_endings ? NULL : tsi_bytes(options_endings), (void *)options_endings == tsi_null || !options_endings ? -1 : (int32_t)options_endings->len));
+}
+
+TsString *ts_dom_file_name_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_File_name_get(tsi_js_idx(self)));
+}
+
+double ts_dom_file_last_modified_get(TsJsValue *self) {
+  return (double)tsi_dom_File_lastModified_get(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_file_new(TsString *fileName) {
+  return tsi_js_wrap(tsi_dom_File_new(tsi_bytes(fileName), (int32_t)fileName->len));
+}
+
+TsJsValue *ts_dom_file_options_new(TsString *fileName, TsString *options_type, double options_lastModified) {
+  return tsi_js_wrap(tsi_dom_FileOptions_new(tsi_bytes(fileName), (int32_t)fileName->len, (void *)options_type == tsi_null || !options_type ? NULL : tsi_bytes(options_type), (void *)options_type == tsi_null || !options_type ? -1 : (int32_t)options_type->len, options_lastModified));
+}
+
+TsJsValue *ts_dom_file_list_item(TsJsValue *self, int32_t index) {
+  return tsi_js_wrap(tsi_dom_FileList_item(tsi_js_idx(self), index));
+}
+
+double ts_dom_file_list_length_get(TsJsValue *self) {
+  return (double)tsi_dom_FileList_length_get(tsi_js_idx(self));
 }
 
 double ts_dom_node_node_type_get(TsJsValue *self) {
@@ -1142,6 +1414,14 @@ TsJsValue *ts_dom_document_fullscreen_element_get(TsJsValue *self) {
   return tsi_js_wrap(tsi_dom_Document_fullscreenElement_get(tsi_js_idx(self)));
 }
 
+TsJsValue *ts_dom_document_style_sheets_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_Document_styleSheets_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_document_new(void) {
+  return tsi_js_wrap(tsi_dom_Document_new());
+}
+
 TsJsValue *ts_dom_document_fragment_get_element_by_id(TsJsValue *self, TsString *elementId) {
   return tsi_js_wrap(tsi_dom_DocumentFragment_getElementById(tsi_js_idx(self), tsi_bytes(elementId), (int32_t)elementId->len));
 }
@@ -1180,6 +1460,10 @@ void ts_dom_document_fragment_append(TsJsValue *self) {
 
 void ts_dom_document_fragment_replace_children(TsJsValue *self) {
   tsi_dom_DocumentFragment_replaceChildren(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_document_fragment_new(void) {
+  return tsi_js_wrap(tsi_dom_DocumentFragment_new());
 }
 
 TsString *ts_dom_shadow_root_mode_get(TsJsValue *self) {
@@ -1224,6 +1508,10 @@ TsJsValue *ts_dom_shadow_root_pointer_lock_element_get(TsJsValue *self) {
 
 TsJsValue *ts_dom_shadow_root_fullscreen_element_get(TsJsValue *self) {
   return tsi_js_wrap(tsi_dom_ShadowRoot_fullscreenElement_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_shadow_root_style_sheets_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_ShadowRoot_styleSheets_get(tsi_js_idx(self)));
 }
 
 TsString *ts_dom_document_type_name_get(TsJsValue *self) {
@@ -1320,6 +1608,22 @@ TsString *ts_dom_text_whole_text_get(TsJsValue *self) {
 
 TsJsValue *ts_dom_text_assigned_slot_get(TsJsValue *self) {
   return tsi_js_wrap(tsi_dom_Text_assignedSlot_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_text_new(void) {
+  return tsi_js_wrap(tsi_dom_Text_new());
+}
+
+TsJsValue *ts_dom_text_data_new(TsString *data) {
+  return tsi_js_wrap(tsi_dom_TextData_new(tsi_bytes(data), (int32_t)data->len));
+}
+
+TsJsValue *ts_dom_comment_new(void) {
+  return tsi_js_wrap(tsi_dom_Comment_new());
+}
+
+TsJsValue *ts_dom_comment_data_new(TsString *data) {
+  return tsi_js_wrap(tsi_dom_CommentData_new(tsi_bytes(data), (int32_t)data->len));
 }
 
 TsString *ts_dom_attr_local_name_get(TsJsValue *self) {
@@ -2650,6 +2954,10 @@ double ts_dom_html_form_element_length_get(TsJsValue *self) {
   return (double)tsi_dom_HTMLFormElement_length_get(tsi_js_idx(self));
 }
 
+TsJsValue *ts_dom_html_form_element_indexed(TsJsValue *self, int32_t index) {
+  return tsi_js_wrap(tsi_dom_HTMLFormElement_indexed(tsi_js_idx(self), index));
+}
+
 void ts_dom_html_form_element_submit(TsJsValue *self) {
   tsi_dom_HTMLFormElement_submit(tsi_js_idx(self));
 }
@@ -3060,6 +3368,14 @@ void ts_dom_html_input_element_disabled_set(TsJsValue *self, int32_t value) {
 
 TsJsValue *ts_dom_html_input_element_form_get(TsJsValue *self) {
   return tsi_js_wrap(tsi_dom_HTMLInputElement_form_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_html_input_element_files_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_HTMLInputElement_files_get(tsi_js_idx(self)));
+}
+
+void ts_dom_html_input_element_files_set(TsJsValue *self, TsJsValue *value) {
+  tsi_dom_HTMLInputElement_files_set(tsi_js_idx(self), tsi_js_idx(value));
 }
 
 TsString *ts_dom_html_input_element_form_action_get(TsJsValue *self) {
@@ -3520,6 +3836,10 @@ TsString *ts_dom_html_link_element_as_get(TsJsValue *self) {
 
 void ts_dom_html_link_element_as_set(TsJsValue *self, TsString *value) {
   tsi_dom_HTMLLinkElement_as_set(tsi_js_idx(self), tsi_bytes(value), (int32_t)value->len);
+}
+
+TsJsValue *ts_dom_html_link_element_sheet_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_HTMLLinkElement_sheet_get(tsi_js_idx(self)));
 }
 
 TsString *ts_dom_html_map_element_name_get(TsJsValue *self) {
@@ -4130,6 +4450,10 @@ TsJsValue *ts_dom_html_select_element_named_item(TsJsValue *self, TsString *name
   return tsi_js_wrap(tsi_dom_HTMLSelectElement_namedItem(tsi_js_idx(self), tsi_bytes(name), (int32_t)name->len));
 }
 
+void ts_dom_html_select_element_add(TsJsValue *self, TsJsValue *element) {
+  tsi_dom_HTMLSelectElement_add(tsi_js_idx(self), tsi_js_idx(element));
+}
+
 void ts_dom_html_select_element_remove(TsJsValue *self, int32_t index) {
   tsi_dom_HTMLSelectElement_remove(tsi_js_idx(self), index);
 }
@@ -4260,6 +4584,10 @@ TsString *ts_dom_html_style_element_type_get(TsJsValue *self) {
 
 void ts_dom_html_style_element_type_set(TsJsValue *self, TsString *value) {
   tsi_dom_HTMLStyleElement_type_set(tsi_js_idx(self), tsi_bytes(value), (int32_t)value->len);
+}
+
+TsJsValue *ts_dom_html_style_element_sheet_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_HTMLStyleElement_sheet_get(tsi_js_idx(self)));
 }
 
 TsString *ts_dom_html_table_caption_element_align_get(TsJsValue *self) {
@@ -5442,6 +5770,10 @@ void ts_dom_html_options_collection_length_set(TsJsValue *self, int32_t value) {
   tsi_dom_HTMLOptionsCollection_length_set(tsi_js_idx(self), value);
 }
 
+void ts_dom_html_options_collection_add(TsJsValue *self, TsJsValue *element) {
+  tsi_dom_HTMLOptionsCollection_add(tsi_js_idx(self), tsi_js_idx(element));
+}
+
 void ts_dom_html_options_collection_remove(TsJsValue *self, int32_t index) {
   tsi_dom_HTMLOptionsCollection_remove(tsi_js_idx(self), index);
 }
@@ -5534,6 +5866,26 @@ void ts_dom_dom_rect_height_set(TsJsValue *self, double value) {
   tsi_dom_DOMRect_height_set(tsi_js_idx(self), value);
 }
 
+TsJsValue *ts_dom_dom_rect_new(void) {
+  return tsi_js_wrap(tsi_dom_DOMRect_new());
+}
+
+TsJsValue *ts_dom_dom_rect_x_new(double x) {
+  return tsi_js_wrap(tsi_dom_DOMRectX_new(x));
+}
+
+TsJsValue *ts_dom_dom_rect_x_y_new(double x, double y) {
+  return tsi_js_wrap(tsi_dom_DOMRectXY_new(x, y));
+}
+
+TsJsValue *ts_dom_dom_rect_xy_width_new(double x, double y, double width) {
+  return tsi_js_wrap(tsi_dom_DOMRectXYWidth_new(x, y, width));
+}
+
+TsJsValue *ts_dom_dom_rect_xy_width_height_new(double x, double y, double width, double height) {
+  return tsi_js_wrap(tsi_dom_DOMRectXYWidthHeight_new(x, y, width, height));
+}
+
 double ts_dom_dom_rect_read_only_x_get(TsJsValue *self) {
   return (double)tsi_dom_DOMRectReadOnly_x_get(tsi_js_idx(self));
 }
@@ -5564,6 +5916,26 @@ double ts_dom_dom_rect_read_only_bottom_get(TsJsValue *self) {
 
 double ts_dom_dom_rect_read_only_left_get(TsJsValue *self) {
   return (double)tsi_dom_DOMRectReadOnly_left_get(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_dom_rect_read_only_new(void) {
+  return tsi_js_wrap(tsi_dom_DOMRectReadOnly_new());
+}
+
+TsJsValue *ts_dom_dom_rect_read_only_x_new(double x) {
+  return tsi_js_wrap(tsi_dom_DOMRectReadOnlyX_new(x));
+}
+
+TsJsValue *ts_dom_dom_rect_read_only_x_y_new(double x, double y) {
+  return tsi_js_wrap(tsi_dom_DOMRectReadOnlyXY_new(x, y));
+}
+
+TsJsValue *ts_dom_dom_rect_read_only_xy_width_new(double x, double y, double width) {
+  return tsi_js_wrap(tsi_dom_DOMRectReadOnlyXYWidth_new(x, y, width));
+}
+
+TsJsValue *ts_dom_dom_rect_read_only_xy_width_height_new(double x, double y, double width, double height) {
+  return tsi_js_wrap(tsi_dom_DOMRectReadOnlyXYWidthHeight_new(x, y, width, height));
 }
 
 TsString *ts_dom_css_style_declaration_css_text_get(TsJsValue *self) {
@@ -5600,6 +5972,10 @@ void ts_dom_css_style_declaration_set_property_priority(TsJsValue *self, TsStrin
 
 TsString *ts_dom_css_style_declaration_remove_property(TsJsValue *self, TsString *property) {
   return tsi_js_string(tsi_dom_CSSStyleDeclaration_removeProperty(tsi_js_idx(self), tsi_bytes(property), (int32_t)property->len));
+}
+
+TsJsValue *ts_dom_css_style_declaration_parent_rule_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_CSSStyleDeclaration_parentRule_get(tsi_js_idx(self)));
 }
 
 double ts_dom_storage_length_get(TsJsValue *self) {
@@ -5814,6 +6190,10 @@ TsJsValue *ts_dom_range_get_bounding_client_rect(TsJsValue *self) {
   return tsi_js_wrap(tsi_dom_Range_getBoundingClientRect(tsi_js_idx(self)));
 }
 
+TsJsValue *ts_dom_range_new(void) {
+  return tsi_js_wrap(tsi_dom_Range_new());
+}
+
 TsJsValue *ts_dom_selection_anchor_node_get(TsJsValue *self) {
   return tsi_js_wrap(tsi_dom_Selection_anchorNode_get(tsi_js_idx(self)));
 }
@@ -5928,5 +6308,309 @@ double ts_dom_selection_caret_bidi_level_get(TsJsValue *self) {
 
 void ts_dom_selection_caret_bidi_level_set(TsJsValue *self, int32_t value) {
   tsi_dom_Selection_caretBidiLevel_set(tsi_js_idx(self), value);
+}
+
+TsString *ts_dom_style_sheet_type_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_StyleSheet_type_get(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_style_sheet_href_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_StyleSheet_href_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_style_sheet_owner_node_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_StyleSheet_ownerNode_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_style_sheet_parent_style_sheet_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_StyleSheet_parentStyleSheet_get(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_style_sheet_title_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_StyleSheet_title_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_style_sheet_media_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_StyleSheet_media_get(tsi_js_idx(self)));
+}
+
+int32_t ts_dom_style_sheet_disabled_get(TsJsValue *self) {
+  return tsi_dom_StyleSheet_disabled_get(tsi_js_idx(self));
+}
+
+void ts_dom_style_sheet_disabled_set(TsJsValue *self, int32_t value) {
+  tsi_dom_StyleSheet_disabled_set(tsi_js_idx(self), value);
+}
+
+TsJsValue *ts_dom_css_style_sheet_new(void) {
+  return tsi_js_wrap(tsi_dom_CSSStyleSheet_new());
+}
+
+TsJsValue *ts_dom_css_style_sheet_owner_rule_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_CSSStyleSheet_ownerRule_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_css_style_sheet_css_rules_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_CSSStyleSheet_cssRules_get(tsi_js_idx(self)));
+}
+
+double ts_dom_css_style_sheet_insert_rule(TsJsValue *self, TsString *rule) {
+  return (double)tsi_dom_CSSStyleSheet_insertRule(tsi_js_idx(self), tsi_bytes(rule), (int32_t)rule->len);
+}
+
+double ts_dom_css_style_sheet_insert_rule_index(TsJsValue *self, TsString *rule, int32_t index) {
+  return (double)tsi_dom_CSSStyleSheet_insertRuleIndex(tsi_js_idx(self), tsi_bytes(rule), (int32_t)rule->len, index);
+}
+
+void ts_dom_css_style_sheet_delete_rule(TsJsValue *self, int32_t index) {
+  tsi_dom_CSSStyleSheet_deleteRule(tsi_js_idx(self), index);
+}
+
+TsPromise *ts_dom_css_style_sheet_replace(TsJsValue *self, TsString *text) {
+  return tsi_js_promise(tsi_dom_CSSStyleSheet_replace(tsi_js_idx(self), tsi_bytes(text), (int32_t)text->len), TS_JSP_OBJ);
+}
+
+void ts_dom_css_style_sheet_replace_sync(TsJsValue *self, TsString *text) {
+  tsi_dom_CSSStyleSheet_replaceSync(tsi_js_idx(self), tsi_bytes(text), (int32_t)text->len);
+}
+
+double ts_dom_style_sheet_list_length_get(TsJsValue *self) {
+  return (double)tsi_dom_StyleSheetList_length_get(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_style_sheet_list_item(TsJsValue *self, int32_t index) {
+  return tsi_js_wrap(tsi_dom_StyleSheetList_item(tsi_js_idx(self), index));
+}
+
+double ts_dom_css_rule_type_get(TsJsValue *self) {
+  return (double)tsi_dom_CSSRule_type_get(tsi_js_idx(self));
+}
+
+TsString *ts_dom_css_rule_css_text_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_CSSRule_cssText_get(tsi_js_idx(self)));
+}
+
+void ts_dom_css_rule_css_text_set(TsJsValue *self, TsString *value) {
+  tsi_dom_CSSRule_cssText_set(tsi_js_idx(self), tsi_bytes(value), (int32_t)value->len);
+}
+
+TsJsValue *ts_dom_css_rule_parent_rule_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_CSSRule_parentRule_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_css_rule_parent_style_sheet_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_CSSRule_parentStyleSheet_get(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_css_style_rule_selector_text_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_CSSStyleRule_selectorText_get(tsi_js_idx(self)));
+}
+
+void ts_dom_css_style_rule_selector_text_set(TsJsValue *self, TsString *value) {
+  tsi_dom_CSSStyleRule_selectorText_set(tsi_js_idx(self), tsi_bytes(value), (int32_t)value->len);
+}
+
+TsJsValue *ts_dom_css_style_rule_style_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_CSSStyleRule_style_get(tsi_js_idx(self)));
+}
+
+double ts_dom_css_rule_list_length_get(TsJsValue *self) {
+  return (double)tsi_dom_CSSRuleList_length_get(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_css_rule_list_item(TsJsValue *self, int32_t index) {
+  return tsi_js_wrap(tsi_dom_CSSRuleList_item(tsi_js_idx(self), index));
+}
+
+TsString *ts_dom_media_list_to_string(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_MediaList_toString(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_media_list_media_text_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_MediaList_mediaText_get(tsi_js_idx(self)));
+}
+
+void ts_dom_media_list_media_text_set(TsJsValue *self, TsString *value) {
+  tsi_dom_MediaList_mediaText_set(tsi_js_idx(self), tsi_bytes(value), (int32_t)value->len);
+}
+
+double ts_dom_media_list_length_get(TsJsValue *self) {
+  return (double)tsi_dom_MediaList_length_get(tsi_js_idx(self));
+}
+
+TsString *ts_dom_media_list_item(TsJsValue *self, int32_t index) {
+  return tsi_js_string(tsi_dom_MediaList_item(tsi_js_idx(self), index));
+}
+
+void ts_dom_media_list_delete_medium(TsJsValue *self, TsString *oldMedium) {
+  tsi_dom_MediaList_deleteMedium(tsi_js_idx(self), tsi_bytes(oldMedium), (int32_t)oldMedium->len);
+}
+
+void ts_dom_media_list_append_medium(TsJsValue *self, TsString *newMedium) {
+  tsi_dom_MediaList_appendMedium(tsi_js_idx(self), tsi_bytes(newMedium), (int32_t)newMedium->len);
+}
+
+TsJsValue *ts_dom_resize_observer_new(void *callback) {
+  return tsi_js_wrap(tsi_dom_ResizeObserver_new(tsi_dom_listener_new(callback)));
+}
+
+void ts_dom_resize_observer_observe(TsJsValue *self, TsJsValue *target) {
+  tsi_dom_ResizeObserver_observe(tsi_js_idx(self), tsi_js_idx(target));
+}
+
+void ts_dom_resize_observer_observe_options(TsJsValue *self, TsJsValue *target, TsString *options_box) {
+  tsi_dom_ResizeObserver_observeOptions(tsi_js_idx(self), tsi_js_idx(target), (void *)options_box == tsi_null || !options_box ? NULL : tsi_bytes(options_box), (void *)options_box == tsi_null || !options_box ? -1 : (int32_t)options_box->len);
+}
+
+void ts_dom_resize_observer_unobserve(TsJsValue *self, TsJsValue *target) {
+  tsi_dom_ResizeObserver_unobserve(tsi_js_idx(self), tsi_js_idx(target));
+}
+
+void ts_dom_resize_observer_disconnect(TsJsValue *self) {
+  tsi_dom_ResizeObserver_disconnect(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_resize_observer_entry_target_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_ResizeObserverEntry_target_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_resize_observer_entry_content_rect_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_ResizeObserverEntry_contentRect_get(tsi_js_idx(self)));
+}
+
+TsArray *ts_dom_resize_observer_entry_border_box_size_get(TsJsValue *self) {
+  return tsi_js_value_array(tsi_dom_ResizeObserverEntry_borderBoxSize_get(tsi_js_idx(self)));
+}
+
+TsArray *ts_dom_resize_observer_entry_content_box_size_get(TsJsValue *self) {
+  return tsi_js_value_array(tsi_dom_ResizeObserverEntry_contentBoxSize_get(tsi_js_idx(self)));
+}
+
+TsArray *ts_dom_resize_observer_entry_device_pixel_content_box_size_get(TsJsValue *self) {
+  return tsi_js_value_array(tsi_dom_ResizeObserverEntry_devicePixelContentBoxSize_get(tsi_js_idx(self)));
+}
+
+double ts_dom_resize_observer_size_inline_size_get(TsJsValue *self) {
+  return (double)tsi_dom_ResizeObserverSize_inlineSize_get(tsi_js_idx(self));
+}
+
+double ts_dom_resize_observer_size_block_size_get(TsJsValue *self) {
+  return (double)tsi_dom_ResizeObserverSize_blockSize_get(tsi_js_idx(self));
+}
+
+void ts_dom_mutation_observer_observe(TsJsValue *self, TsJsValue *target) {
+  tsi_dom_MutationObserver_observe(tsi_js_idx(self), tsi_js_idx(target));
+}
+
+void ts_dom_mutation_observer_observe_options(TsJsValue *self, TsJsValue *target, int32_t options_childList, int32_t options_attributes, int32_t options_characterData, int32_t options_subtree, int32_t options_attributeOldValue, int32_t options_characterDataOldValue, int32_t options_nativeAnonymousChildList, int32_t options_animations) {
+  tsi_dom_MutationObserver_observeOptions(tsi_js_idx(self), tsi_js_idx(target), options_childList, options_attributes, options_characterData, options_subtree, options_attributeOldValue, options_characterDataOldValue, options_nativeAnonymousChildList, options_animations);
+}
+
+void ts_dom_mutation_observer_disconnect(TsJsValue *self) {
+  tsi_dom_MutationObserver_disconnect(tsi_js_idx(self));
+}
+
+TsArray *ts_dom_mutation_observer_take_records(TsJsValue *self) {
+  return tsi_js_value_array(tsi_dom_MutationObserver_takeRecords(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_mutation_observer_new(void *mutationCallback) {
+  return tsi_js_wrap(tsi_dom_MutationObserver_new(tsi_dom_listener_new(mutationCallback)));
+}
+
+TsString *ts_dom_mutation_record_type_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_MutationRecord_type_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_mutation_record_target_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_MutationRecord_target_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_mutation_record_added_nodes_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_MutationRecord_addedNodes_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_mutation_record_removed_nodes_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_MutationRecord_removedNodes_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_mutation_record_previous_sibling_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_MutationRecord_previousSibling_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_mutation_record_next_sibling_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_MutationRecord_nextSibling_get(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_mutation_record_attribute_name_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_MutationRecord_attributeName_get(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_mutation_record_attribute_namespace_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_MutationRecord_attributeNamespace_get(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_mutation_record_old_value_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_MutationRecord_oldValue_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_intersection_observer_root_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_IntersectionObserver_root_get(tsi_js_idx(self)));
+}
+
+TsString *ts_dom_intersection_observer_root_margin_get(TsJsValue *self) {
+  return tsi_js_string(tsi_dom_IntersectionObserver_rootMargin_get(tsi_js_idx(self)));
+}
+
+void ts_dom_intersection_observer_observe(TsJsValue *self, TsJsValue *target) {
+  tsi_dom_IntersectionObserver_observe(tsi_js_idx(self), tsi_js_idx(target));
+}
+
+void ts_dom_intersection_observer_unobserve(TsJsValue *self, TsJsValue *target) {
+  tsi_dom_IntersectionObserver_unobserve(tsi_js_idx(self), tsi_js_idx(target));
+}
+
+void ts_dom_intersection_observer_disconnect(TsJsValue *self) {
+  tsi_dom_IntersectionObserver_disconnect(tsi_js_idx(self));
+}
+
+TsArray *ts_dom_intersection_observer_take_records(TsJsValue *self) {
+  return tsi_js_value_array(tsi_dom_IntersectionObserver_takeRecords(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_intersection_observer_new(void *intersectionCallback) {
+  return tsi_js_wrap(tsi_dom_IntersectionObserver_new(tsi_dom_listener_new(intersectionCallback)));
+}
+
+TsJsValue *ts_dom_intersection_observer_options_new(void *intersectionCallback, TsJsValue *options_root, TsString *options_rootMargin) {
+  return tsi_js_wrap(tsi_dom_IntersectionObserverOptions_new(tsi_dom_listener_new(intersectionCallback), tsi_js_idx(options_root), (void *)options_rootMargin == tsi_null || !options_rootMargin ? NULL : tsi_bytes(options_rootMargin), (void *)options_rootMargin == tsi_null || !options_rootMargin ? -1 : (int32_t)options_rootMargin->len));
+}
+
+double ts_dom_intersection_observer_entry_time_get(TsJsValue *self) {
+  return (double)tsi_dom_IntersectionObserverEntry_time_get(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_intersection_observer_entry_root_bounds_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_IntersectionObserverEntry_rootBounds_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_intersection_observer_entry_bounding_client_rect_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_IntersectionObserverEntry_boundingClientRect_get(tsi_js_idx(self)));
+}
+
+TsJsValue *ts_dom_intersection_observer_entry_intersection_rect_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_IntersectionObserverEntry_intersectionRect_get(tsi_js_idx(self)));
+}
+
+int32_t ts_dom_intersection_observer_entry_is_intersecting_get(TsJsValue *self) {
+  return tsi_dom_IntersectionObserverEntry_isIntersecting_get(tsi_js_idx(self));
+}
+
+double ts_dom_intersection_observer_entry_intersection_ratio_get(TsJsValue *self) {
+  return (double)tsi_dom_IntersectionObserverEntry_intersectionRatio_get(tsi_js_idx(self));
+}
+
+TsJsValue *ts_dom_intersection_observer_entry_target_get(TsJsValue *self) {
+  return tsi_js_wrap(tsi_dom_IntersectionObserverEntry_target_get(tsi_js_idx(self)));
 }
 

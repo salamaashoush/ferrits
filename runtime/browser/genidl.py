@@ -19,7 +19,12 @@ than left out, which is the project's rule and what makes the gap countable:
 `Lower::Todo` in the table, and the reason in a comment above it. The parse
 therefore reads whole statements rather than lines, so a member written over
 two lines, one typed `sequence<T>` or one behind a `[ChromeOnly]` on the line
-above is seen and named rather than dropped.
+above is seen and named rather than dropped. A constructor is read off the
+declaration's own attributes, where these files spell it, and becomes the
+class's second constructor beside the one over a handle; a callback of the
+observers' shape is a closure kept under a number, as a listener is; a
+`sequence<T>` argument is staged item by item as a variadic is; and an
+interface the standard indexes gets `[Symbol.iterator]` over `item(i)`.
 
     python3 runtime/browser/genidl.py
 """
@@ -51,7 +56,16 @@ INTERFACES = [
     "TouchList",
     "CustomEvent",
     "ClipboardEvent",
+    "ErrorEvent",
+    "MessageEvent",
+    "ProgressEvent",
+    "PromiseRejectionEvent",
     "DataTransfer",
+    "DataTransferItemList",
+    "DataTransferItem",
+    "Blob",
+    "File",
+    "FileList",
     "Node",
     "Document",
     "DocumentFragment",
@@ -142,6 +156,20 @@ INTERFACES = [
     "AbstractRange",
     "Range",
     "Selection",
+    "StyleSheet",
+    "CSSStyleSheet",
+    "StyleSheetList",
+    "CSSRule",
+    "CSSStyleRule",
+    "CSSRuleList",
+    "MediaList",
+    "ResizeObserver",
+    "ResizeObserverEntry",
+    "ResizeObserverSize",
+    "MutationObserver",
+    "MutationRecord",
+    "IntersectionObserver",
+    "IntersectionObserverEntry",
 ]
 
 # What `document.createElement(tag)` answers, by tag, which is TypeScript's
@@ -272,6 +300,16 @@ UNGATED = {
     "dom.forms.inputmode",
     "dom.forms.datetime",
     "beacon.enabled",
+    "dom.IntersectionObserver.enabled",
+    "mozilla::dom::DOMPrefs::PromiseRejectionEventsEnabled",
+    # Touch Events, which every browser implements and Gecko exposes on a
+    # desktop only where there is a touchscreen: the surface is the
+    # standard's and is built, and a program that constructs a `Touch` in a
+    # desktop Firefox is told by name that the page has no such global,
+    # which is the same answer a page with no sound card gives `audio.open`.
+    "mozilla::dom::Touch::PrefEnabled",
+    "mozilla::dom::TouchList::PrefEnabled",
+    "mozilla::dom::TouchEvent::PrefEnabled",
 }
 
 # A WebIDL argument may be named what JavaScript reserves: `createEvent` takes
@@ -347,10 +385,21 @@ class Type:
             s = self.idl
         return s + ("?" if self.nullable else "")
 
+    def resolved(self, idl):
+        """This type with a typedef followed: `BlobPart` is the union it
+        names, and a `?` on the alias stays on the result."""
+        if self.idl in idl.typedefs and not self.args:
+            inner = idl.typedefs[self.idl].resolved(idl)
+            return Type(inner.idl, inner.nullable or self.nullable, inner.args)
+        return self
+
     def kind(self, idl):
         """What this is on the wire, or None for a type the table cannot
         spell. `dict` and `staged` are for parameters and the sequences and
         promises for results, and `spell_why` says which is which."""
+        r = self.resolved(idl)
+        if r is not self:
+            return r.kind(idl)
         if self.idl in SCALARS:
             return "bool" if self.idl == "boolean" else "num"
         if self.idl in STRINGS or self.idl in idl.enums:
@@ -375,16 +424,61 @@ class Type:
             return "dict" if idl.dict_fields(self.idl) is not None else None
         return None
 
+    def kind_in(self, idl):
+        """What this is on the wire where the value flows into the page: a
+        parameter or a dictionary member. Two more shapes are spellable
+        there than as a result. A union of interfaces is a handle, since
+        all the call needs of it is `.raw`, where a union answered could
+        not say which class to make. A callback taking a sequence of
+        handles and a handle, which is what the three observers take, is a
+        closure this side keeps and a number the page holds, exactly as a
+        listener is."""
+        k = self.kind(idl)
+        if k is not None:
+            return k
+        r = self.resolved(idl)
+        if r.idl == "union" and all(a.kind(idl) == "obj" and not a.nullable for a in r.args):
+            return "obj"
+        if r.idl in idl.callbacks and not r.nullable and self.callback_shape(idl) is not None:
+            return "cb"
+        return None
+
+    def callback_shape(self, idl):
+        """`(sequence<A>, B)` answering nothing: the element and the
+        observer, or None for a callback of another shape."""
+        sig = idl.callbacks.get(self.resolved(idl).idl)
+        if not sig:
+            return None
+        ret, params = sig
+        if ret.kind(idl) != "void" or len(params) != 2:
+            return None
+        seq, obs = params[0].ty, params[1].ty
+        if seq.kind(idl) != "seq_obj" or obs.kind(idl) != "obj":
+            return None
+        return (seq.args[0].idl, obs.idl)
+
+    def union_alts(self, idl):
+        """The alternatives of a union a staged item may be, and the ones it
+        may not: a `BlobPart` is a `Blob` or a string here and a
+        `BufferSource` is named as not carried."""
+        r = self.resolved(idl)
+        alts = r.args if r.idl == "union" else [r]
+        ok = [a for a in alts if a.kind(idl) in ("str", "obj") and not a.nullable]
+        dropped = [str(a) for a in alts if a not in ok]
+        return ok, dropped
+
     def why(self, idl, where):
         """The sentence for a type the table cannot spell."""
         shown = str(self)
+        r = self.resolved(idl)
         if self.idl.endswith("EventHandler"):
             return "an `EventHandler`, which `addEventListener` is the spelling of here"
-        if self.idl in idl.dicts and idl.dict_fields(self.idl) is None:
-            bad = idl.dict_bad_field(self.idl)
-            return f"a `{shown}` {where}, whose member `{bad[0]}` is a `{bad[1]}`"
-        if self.idl in idl.callbacks:
-            return f"a `{shown}` {where}, which is a callback: a function is not a value a page's table can hold"
+        if r.idl in idl.dicts and idl.dict_fields(r.idl) is None:
+            bad = idl.dict_bad_field(r.idl)
+            return f"a `{shown}` {where}, whose required member `{bad[0]}` is a `{bad[1]}`"
+        if r.idl in idl.callbacks:
+            return (f"a `{shown}` {where}, which is a callback of a shape this binding does not carry: "
+                    "a function crosses only as the observers' `(entries, observer)`")
         article = "an" if shown[0].lower() in "aeiou" else "a"
         return f"{article} `{shown}` {where}, which is not a type the table can spell"
 
@@ -451,7 +545,7 @@ class Param:
 
 
 class Member:
-    def __init__(self, iface, kind, name, ret, params, attrs, why=None):
+    def __init__(self, iface, kind, name, ret, params, attrs, why=None, indexed=False):
         self.iface = iface
         self.kind = kind          # "attr", "attr-set", "op", "ctor" or "static"
         self.name = name
@@ -459,6 +553,10 @@ class Member:
         self.params = params      # [Param]
         self.attrs = attrs        # the extended attributes, as written
         self.why = why            # refused, and the sentence saying so
+        # The standard's anonymous indexed getter, which is `list[i]` and has
+        # no name: the page reads it by index, the class does not offer it as
+        # a method the standard has not got, and the iterator walks it.
+        self.indexed = indexed
 
     @property
     def fn(self):
@@ -475,11 +573,13 @@ class Variant:
     required ones and some prefix of the optional ones, or the required ones
     and a variadic tail the program stages first."""
 
-    def __init__(self, member, params, suffix, staged=None, why=None):
+    def __init__(self, member, params, suffix, staged=None, staged_at=None, narrowed=None, why=None):
         self.member = member
-        self.params = params
+        self.params = params      # what crosses in the call, the staged one left out
         self.suffix = suffix
-        self.staged = staged
+        self.staged = staged      # the Param the program stages first, or None
+        self.staged_at = staged_at  # where in the page's call the staged list goes
+        self.narrowed = narrowed  # (name, [alternatives not carried]) of the staged item's union
         self.why = why
 
     @property
@@ -494,7 +594,9 @@ class Variant:
     @property
     def key(self):
         m = self.member
-        tail = {"attr": "_get", "attr-set": "_set", "op": "", "ctor": "_new", "static": "_static"}[m.kind]
+        if m.kind == "ctor":
+            return f"{m.iface}{self.suffix}_new"
+        tail = {"attr": "_get", "attr-set": "_set", "op": "", "static": "_static"}[m.kind]
         return f"{m.iface}_{m.name}{self.suffix}{tail}"
 
     @property
@@ -535,13 +637,16 @@ def strip_comments(text):
 # may sit on the line above the member they belong to.
 EXT = re.compile(r"^\s*\[([^\]]*)\]\s*")
 
+# A declaration and the extended attributes in front of it, which are where
+# these files spell a constructor (`[Constructor(DOMString type, ...)]`) and
+# where a gate on a whole interface sits.
 DECL = re.compile(
-    r"(?:\[[^\]]*\]\s*)*(partial\s+)?(callback\s+interface|interface|dictionary|enum|namespace)\s+"
+    r"((?:\[[^\]]*\]\s*)*)(partial\s+)?(callback\s+interface|interface|dictionary|enum|namespace)\s+"
     r"(mixin\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([A-Za-z_][A-Za-z0-9_]*))?\s*\{"
 )
 INCLUDES = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s+includes\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
-CALLBACK = re.compile(r"^\s*callback\s+([A-Za-z_][A-Za-z0-9_]*)\s*=")
-TYPEDEF = re.compile(r"^\s*typedef\s+(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
+CALLBACK = re.compile(r"^\s*callback\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*\((.*)\)\s*$", re.S)
+TYPEDEF = re.compile(r"^\s*typedef\s+(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", re.S)
 
 
 class Idl:
@@ -551,18 +656,21 @@ class Idl:
     does not recognise inside an interface is reported rather than skipped."""
 
     def __init__(self):
-        self.bodies = {}      # interface or mixin -> [statement]
+        self.bodies = {}      # interface or mixin -> [(statement, the declaration's attributes)]
         self.bases = {}
         self.includes = {}
         self.enums = {}       # name -> [value]
         self.dicts = {}       # name -> Dictionary
-        self.callbacks = set()
-        self.typedefs = {}
+        self.callbacks = {}   # name -> (Type, [Param])
+        self.typedefs = {}    # name -> Type
+        self.ctors = {}       # interface -> [(arguments as written, the declaration's attributes)]
         self.wanted = set()
         self._dict_fields = {}
         self._dict_bad = {}
+        self._dict_out = {}
         self.unread = []      # (interface, statement) this parse could not read
         self.indexers = 0     # anonymous getters, setters, iterables
+        self.indexed = {}     # interface -> the Type `item(i)` answers, or `iterable<T>`'s T
 
     def read(self, path):
         text = strip_comments(path.read_text())
@@ -571,7 +679,7 @@ class Idl:
             m = DECL.search(text, pos)
             if not m:
                 break
-            what, name, base = m.group(2), m.group(4), m.group(5)
+            attrs, partial, what, name, base = m.group(1), m.group(2), m.group(3), m.group(5), m.group(6)
             depth = 1
             i = m.end()
             while i < len(text) and depth:
@@ -582,6 +690,7 @@ class Idl:
             head = text[pos:m.start()]
             self.read_loose(head)
             pos = i
+            decl_attrs, _ = take_ext(attrs)
             if what == "enum":
                 self.enums[name] = re.findall(r'"([^"]*)"', body)
             elif what == "dictionary":
@@ -594,7 +703,15 @@ class Idl:
             elif what in ("interface", "callback interface"):
                 if base:
                     self.bases[name] = base
-                self.bodies.setdefault(name, []).extend(split_top(body, ";"))
+                # A gate on the declaration gates every member under it,
+                # and a partial's gate only the partial's.
+                gates = [a for a in decl_attrs if a.partition("=")[0].strip() in GATED]
+                self.bodies.setdefault(name, []).extend((s, gates) for s in split_top(body, ";"))
+                if not partial:
+                    for a in decl_attrs:
+                        cm = re.match(r"^Constructor\s*(?:\((.*)\))?$", a, flags=re.S)
+                        if cm:
+                            self.ctors.setdefault(name, []).append((cm.group(1) or "", gates))
         self.read_loose(text[pos:])
 
     def read_loose(self, text):
@@ -605,11 +722,12 @@ class Idl:
                 continue
             m = CALLBACK.match(stmt)
             if m:
-                self.callbacks.add(m.group(1))
+                params, bad = self.params(m.group(3))
+                self.callbacks[m.group(1)] = (parse_type(m.group(2)), params if bad is None else [])
                 continue
             m = TYPEDEF.match(stmt)
             if m:
-                self.typedefs[m.group(2)] = m.group(1)
+                self.typedefs[m.group(2)] = parse_type(m.group(1))
 
     def dict_field(self, stmt):
         stmt = stmt.strip()
@@ -638,24 +756,32 @@ class Idl:
         return out
 
     def dict_fields(self, name):
-        """The flattened members, base first, or None where one is a type a
-        flattened argument cannot carry."""
+        """The flattened members, base first. A member the wire cannot carry
+        is left out where the standard makes it optional, and named as left
+        out on the interface the class declares, so a program that writes
+        it is told so by name; one the standard requires refuses the whole
+        dictionary, since the page would refuse the object without it."""
         if name in self._dict_fields:
             return self._dict_fields[name]
         chain = self.dict_chain(name)
         fields = []
+        out = []
         bad = None
         if chain is None:
             bad = ("?", "dictionary this parse has not seen")
         else:
             for d in reversed(chain):
                 for fname, ty, required, default in d.fields:
-                    k = ty.kind(self)
+                    k = ty.kind_in(self)
                     if k not in ("bool", "num", "str", "obj") or ty.nullable and k in ("bool", "num"):
-                        bad = bad or (fname, str(ty))
+                        if required:
+                            bad = bad or (fname, str(ty))
+                        else:
+                            out.append((fname, str(ty)))
                         continue
                     fields.append((fname, ty, required, default))
         self._dict_bad[name] = bad
+        self._dict_out[name] = out
         self._dict_fields[name] = None if bad else fields
         return self._dict_fields[name]
 
@@ -663,9 +789,14 @@ class Idl:
         self.dict_fields(name)
         return self._dict_bad[name]
 
+    def dict_left_out(self, name):
+        self.dict_fields(name)
+        return self._dict_out[name]
+
     def members(self, iface):
         """The members of one interface, its mixins included and its base's
-        left to the class that extends it."""
+        left to the class that extends it, and its constructor where the
+        declaration carries one."""
         out = []
         seen = set()
         for name in [iface] + self.includes.get(iface, []):
@@ -673,8 +804,8 @@ class Idl:
                 if name in ABSENT_MIXINS:
                     continue
                 sys.exit(f"{iface} includes {name}, which is not in the WebIDL under {IDL} and not named absent")
-            for stmt in self.bodies.get(name, []):
-                for m in self.member(iface, stmt):
+            for stmt, gates in self.bodies.get(name, []):
+                for m in self.member(iface, stmt, gates):
                     # The same member declared in the interface and again in
                     # a mixin or a partial is one member; a second with other
                     # arguments is an overload and stays.
@@ -683,20 +814,29 @@ class Idl:
                         continue
                     seen.add(sig)
                     out.append(m)
+        for args, gates in self.ctors.get(iface, []):
+            out.append(self.ctor(iface, args, self.gate_of(gates)))
         return out
 
-    def member(self, iface, stmt):
-        attrs, body = take_ext(stmt)
-        body = body.strip()
-        if not body:
-            return []
-        gate = None
+    def gate_of(self, attrs):
         for a in attrs:
             key, _, value = a.partition("=")
             key = key.strip()
             if key in GATED and GATED[key] and value.strip().strip('"') not in UNGATED:
-                gate = GATED[key]
-                break
+                return GATED[key]
+        return None
+
+    def ctor(self, iface, args, gate):
+        params, bad = self.params(args)
+        why = gate or bad or self.refuse(iface, "new", None, params, "")
+        return Member(iface, "ctor", "new", Type(iface), params, [], why)
+
+    def member(self, iface, stmt, decl_gates=()):
+        attrs, body = take_ext(stmt)
+        body = body.strip()
+        if not body:
+            return []
+        gate = self.gate_of(list(attrs) + list(decl_gates))
         words = body.split()
         head = words[0].split("<")[0]
         second = words[1].split("<")[0] if len(words) > 1 else ""
@@ -704,6 +844,9 @@ class Idl:
             head in ("async", "readonly") and second in ("iterable", "maplike", "setlike")
         ):
             self.indexers += 1
+            m = re.match(r"^(?:async\s+|readonly\s+)?iterable\s*<(.*)>$", body, flags=re.S)
+            if m and head == "iterable" and len(split_top(m.group(1), ",")) == 1:
+                self.indexed.setdefault(iface, parse_type(m.group(1)))
             return []
         if words[0] == "const":
             m = re.match(r"^const\s+(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", body, flags=re.S)
@@ -715,25 +858,33 @@ class Idl:
             rest = body[len(words[0]):].strip()
             # A special operation with a name is an ordinary member as well;
             # one without is the indexing a class here has no spelling for.
+            # An indexed getter named `item` is what the iterator below reads
+            # through, `list[i]` having no spelling on a class here either.
             m = re.match(r"^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$", rest, flags=re.S)
             if not m or m.group(2) in TYPE_WORDS:
                 self.indexers += 1
+                anon = re.match(r"^(.+?)\s*\(\s*unsigned long\s+([A-Za-z_][A-Za-z0-9_]*)\s*\)$", rest, flags=re.S)
+                if words[0] == "getter" and anon:
+                    ty = parse_type(anon.group(1))
+                    self.indexed.setdefault(iface, ty)
+                    return [Member(iface, "op", "indexed", ty, [Param(anon.group(2), Type("unsigned long"))],
+                                   attrs, gate or self.refuse(iface, "indexed", ty, [], "result"), indexed=True)]
                 return []
+            if words[0] == "getter" and m.group(2) == "item" and "unsigned long" in m.group(3):
+                self.indexed.setdefault(iface, parse_type(m.group(1)))
             body = rest
         if body.startswith("stringifier"):
             rest = body[len("stringifier"):].strip()
             out = [Member(iface, "op", "toString", Type("DOMString"), [], attrs, gate)]
             if rest.startswith("attribute") or rest.startswith("readonly"):
-                out.extend(self.member(iface, rest))
+                out.extend(self.member(iface, rest, decl_gates))
             return out
         if body.startswith("constructor"):
             m = re.match(r"^constructor\s*\((.*)\)$", body, flags=re.S)
             if not m:
                 self.unread.append((iface, stmt))
                 return []
-            params, bad = self.params(m.group(1))
-            why = gate or bad or "a constructor, which this binding does not build yet: a class here is made over a handle the page answered"
-            return [Member(iface, "ctor", "new", Type(iface), params, attrs, why)]
+            return [self.ctor(iface, m.group(1), gate)]
         static = body.startswith("static ")
         if static:
             body = body[len("static "):].strip()
@@ -790,14 +941,26 @@ class Idl:
         if ret is not None and ret.kind(self) is None:
             return ret.why(self, "result")
         for p in params:
-            if p.optional or p.variadic:
+            if p.optional or p.variadic or staged_item(self, p) is not None:
                 # Refused at the variant that would carry it, so the
                 # required prefix is still built.
                 continue
-            k = p.ty.kind(self)
+            k = p.ty.kind_in(self)
             if k in (None, "void") or k.startswith("seq_") or k.startswith("promise_"):
                 return p.ty.why(self, "argument")
         return None
+
+
+def staged_item(idl, p):
+    """The item type a parameter is staged by, where it is one the program
+    stages item by item: a variadic tail, or a `sequence<T>` in any
+    position. None for an ordinary parameter."""
+    ty = p.ty.resolved(idl)
+    if p.variadic:
+        return ty
+    if ty.idl in ("sequence", "FrozenArray") and len(ty.args) == 1 and not ty.nullable:
+        return ty.args[0]
+    return None
 
 
 def take_ext(stmt):
@@ -818,35 +981,50 @@ def take_ext(stmt):
 def variants_of(idl, m):
     """The arities one member is called at. Each optional trailing argument
     is one more arity, with WebIDL's own rule that an argument left out is
-    absent rather than a default this side supplies; a variadic tail is one
-    variant the program stages item by item."""
+    absent rather than a default this side supplies. A variadic tail or a
+    `sequence<T>` argument is staged item by item and is not an arity of
+    its own: the list the program staged is the argument, empty where the
+    standard made it optional and the program left it out."""
     if m.kind == "const":
         return []
     if m.kind in ("attr", "attr-set"):
         return [Variant(m, m.params, "", why=m.why)]
-    if m.why and m.kind != "op" or m.why and "argument" not in m.why and "cannot read" not in m.why:
+    if m.why and m.kind not in ("op", "ctor") or m.why and "argument" not in m.why and "cannot read" not in m.why:
         return [Variant(m, [p for p in m.params if not p.optional and not p.variadic], "", why=m.why)]
-    req = [p for p in m.params if not p.optional and not p.variadic]
-    opts = [p for p in m.params if p.optional]
-    var = next((p for p in m.params if p.variadic), None)
+    staged = [p for p in m.params if staged_item(idl, p) is not None]
+    req = [p for p in m.params if not p.optional and not p.variadic and p not in staged]
+    opts = [p for p in m.params if p.optional and p not in staged]
     if m.why:
         return [Variant(m, req, "", why=m.why)]
-    if var is not None:
-        k = var.ty.kind(idl)
-        ok = k in ("str", "obj") or (
-            var.ty.idl == "union" and all(a.kind(idl) in ("str", "obj") for a in var.ty.args)
-        )
-        why = None if ok else var.ty.why(idl, "variadic argument")
-        return [Variant(m, req + opts, "", staged=var, why=why)]
-    out = [Variant(m, req, "")]
-    stopped = None
+    if len(staged) > 1:
+        return [Variant(m, req, "", why="two sequence arguments, where the list the page stages holds one")]
+    sp = staged[0] if staged else None
+    narrowed = None
+    why = None
+    at = 0
+    if sp is not None:
+        ok, dropped = staged_item(idl, sp).union_alts(idl)
+        if not ok:
+            why = staged_item(idl, sp).why(idl, "variadic argument" if sp.variadic else "argument")
+        elif dropped:
+            narrowed = (sp.name, dropped)
+        at = m.params.index(sp)
+        if sp.variadic:
+            return [Variant(m, req + opts, "", staged=sp, staged_at=len(req + opts), narrowed=narrowed, why=why)]
+
+    def variant(params, suffix, why):
+        pos = sum(1 for p in params if m.params.index(p) < at) if sp is not None else None
+        return Variant(m, params, suffix, staged=sp, staged_at=pos, narrowed=narrowed, why=why)
+
+    out = [variant(req, "", why)]
+    stopped = why
     for i, p in enumerate(opts):
-        k = p.ty.kind(idl)
+        k = p.ty.kind_in(idl)
         params = req + opts[: i + 1]
         suffix = "".join(cap(q.idl_name) for q in opts[: i + 1])
         if stopped is None and (k in (None, "void") or k.startswith("seq_") or k.startswith("promise_")):
             stopped = p.ty.why(idl, "argument")
-        out.append(Variant(m, params, suffix, why=stopped))
+        out.append(variant(params, suffix, stopped))
     return out
 
 
@@ -892,7 +1070,7 @@ def name_variants(idl, members):
 class Slot:
     def __init__(self, name, kind, ty, absent=False, field=None):
         self.name = name
-        self.kind = kind          # "bool", "num", "str", "obj", "tri", "dnum"
+        self.kind = kind          # "bool", "num", "str", "obj", "tri", "dnum", "cb"
         self.ty = ty
         self.field = field        # the dictionary member this carries, or None
 
@@ -905,6 +1083,8 @@ class Slot:
             return f"TsString *{self.name}"
         if self.kind == "obj":
             return f"TsJsValue *{self.name}"
+        if self.kind == "cb":
+            return f"void *{self.name}"
         if self.kind in ("tri", "bool"):
             return f"int32_t {self.name}"
         if self.kind == "dnum":
@@ -919,21 +1099,21 @@ class Slot:
             return f"tsi_bytes({n}), (int32_t){n}->len"
         if self.kind == "obj":
             return f"tsi_js_idx({n})"
+        if self.kind == "cb":
+            return f"tsi_dom_listener_new({n})"
         return n
 
     def h_decl(self):
         if self.kind == "str":
             return f"const char *{self.name}, int32_t {self.name}_len"
-        if self.kind == "obj":
-            return f"int32_t {self.name}"
-        if self.kind in ("tri", "bool"):
+        if self.kind in ("obj", "cb", "tri", "bool"):
             return f"int32_t {self.name}"
         if self.kind == "dnum":
             return f"double {self.name}"
         return f"{SCALARS[self.ty.idl][1]} {self.name}"
 
     def rt(self):
-        if self.kind in ("str", "obj"):
+        if self.kind in ("str", "obj", "cb"):
             return "ptr"
         if self.kind in ("tri", "bool"):
             return "i32"
@@ -946,6 +1126,8 @@ class Slot:
             return "(Null<Str>)" if self.nullable else "Str"
         if self.kind == "obj":
             return "(Null<JsValue>)" if self.nullable else "JsValue"
+        if self.kind == "cb":
+            return "(Fn([JsValue], JsValue) -> Void)"
         if self.kind == "bool":
             return "Bool"
         return "Num"
@@ -967,6 +1149,8 @@ class Slot:
             return f"s({n}, {n}_len)"
         if self.kind == "obj":
             return f"h({n})"
+        if self.kind == "cb":
+            return f"cb({n})"
         if self.kind == "bool":
             return f"!!{n}"
         return n
@@ -975,10 +1159,10 @@ class Slot:
 def slots_of(idl, params):
     out = []
     for p in params:
-        k = p.ty.kind(idl)
+        k = p.ty.kind_in(idl)
         if k == "dict":
-            for fname, fty, _required, _default in idl.dict_fields(p.ty.idl):
-                fk = fty.kind(idl)
+            for fname, fty, _required, _default in idl.dict_fields(p.ty.resolved(idl).idl):
+                fk = fty.kind_in(idl)
                 kind = {"bool": "tri", "num": "dnum", "str": "str", "obj": "obj"}[fk]
                 out.append(Slot(f"{p.name}_{fname}", kind, fty, field=(p, fname)))
         else:
@@ -1099,11 +1283,14 @@ def main():
     write_api(idl, variants, built, refused)
     write_js(idl, built)
     write_ts(idl, built, variants, [m for m in members if m.kind == "const"])
+    ctors_built = sum(1 for v in built if v.member.kind == "ctor")
     ctors = sum(1 for v in refused if v.member.kind == "ctor")
     consts = sum(1 for m in members if m.kind == "const")
+    iterated = sum(1 for i in INTERFACES if i in idl.indexed)
     print(
-        f"{len(INTERFACES)} interfaces: {len(built)} members built, {len(refused)} refused by name "
-        f"({ctors} constructors), {consts} constants, {idl.indexers} indexers and iterables not spelled"
+        f"{len(INTERFACES)} interfaces: {len(built)} members built ({ctors_built} constructors), "
+        f"{len(refused)} refused by name ({ctors} constructors), {consts} constants, "
+        f"{iterated} iterators spelled, {idl.indexers} indexers and iterables not"
     )
 
 
@@ -1135,6 +1322,10 @@ def write_imports(idl, built):
         'TS_DOM_IMPORT("dom_raf_cancel") void tsi_web_dom_raf_cancel(int32_t id);',
         'TS_DOM_IMPORT("dom_stage_text") void tsi_web_dom_stage_text(const char *text, int32_t len);',
         'TS_DOM_IMPORT("dom_stage_node") void tsi_web_dom_stage_node(int32_t idx);',
+        "",
+        "// An observer's callback, kept as a listener is: `runtime/dom.c` holds",
+        "// the closure and answers the number the page fires it by.",
+        "int32_t tsi_dom_listener_new(void *closure);",
         "",
     ]
     for v in built:
@@ -1296,6 +1487,9 @@ def write_js(idl, built):
         "  const strs = (v) => host.giveStrings(v);",
         "  const objs = (v) => host.giveValues(v);",
         "  const pr = (p, kind) => host.promise(p, kind);",
+        "  // An observer's callback: a number the module keeps a closure under,",
+        "  // fired with the entries and the observer, as a listener is with an event.",
+        "  const cb = (id) => (list, obj) => host.notify(id, list, obj);",
         "  return {",
         "    js_drop: (idx) => host.release(idx),",
         "    dom_listen: (target, type, len, id, once) => host.listen(target, s(type, len), id, once),",
@@ -1327,13 +1521,19 @@ def write_js(idl, built):
             js.append(s_.js_expr())
             i += 1
         if v.staged is not None:
-            js.append("...host.takeStaged()")
+            # The list the program staged, spread where the standard's
+            # argument is variadic and passed whole where it is a sequence.
+            js.insert(v.staged_at, "...host.takeStaged()" if v.staged.variadic else "host.takeStaged()")
         call = ", ".join(js)
         m = v.member
         if m.kind == "attr":
             body = f"h(self).{m.name}"
         elif m.kind == "attr-set":
             body = f"h(self).{m.name} = {call}"
+        elif m.kind == "ctor":
+            body = f"new {m.iface}({call})"
+        elif m.indexed:
+            body = f"h(self)[{call}]"
         elif m.name == "toString" and not v.params:
             body = "String(h(self))"
         else:
@@ -1362,23 +1562,52 @@ def write_js(idl, built):
 
 def ts_type(idl, ty, used_enums):
     """A TypeScript type for a parameter or a dictionary member."""
-    k = ty.kind(idl)
+    k = ty.kind_in(idl)
+    r = ty.resolved(idl)
     if k == "str":
-        if ty.idl in idl.enums:
-            used_enums.add(ty.idl)
-            base = ty.idl
+        if r.idl in idl.enums:
+            used_enums.add(r.idl)
+            base = r.idl
         else:
             base = "string"
         return f"{base} | null" if ty.nullable else base
     if k == "obj":
-        return f"{ty.idl} | null" if ty.nullable else ty.idl
+        base = " | ".join(a.idl for a in r.args) if r.idl == "union" else r.idl
+        return f"{base} | null" if ty.nullable else base
     if k == "bool":
         return "boolean"
     if k == "num":
         return "number"
     if k == "dict":
-        return ty.idl
+        return r.idl
+    if k == "cb":
+        entry, observer = ty.callback_shape(idl)
+        return f"(entries: {entry}[], observer: {observer}) => void"
     raise AssertionError(str(ty))
+
+
+def ts_item_type(idl, ty, used_enums):
+    """The TypeScript type of one staged item: the alternatives the wire
+    carries, which for a `BlobPart` is `string | Blob`."""
+    ok, _dropped = ty.union_alts(idl)
+    return " | ".join(ts_type(idl, a, used_enums) for a in ok)
+
+
+def ts_stage_lines(idl, p, expr, indent):
+    """The statements that stage every item of `expr`, a string as text and
+    a handle as a node, before the call that takes the list."""
+    ok, _dropped = staged_item(idl, p).union_alts(idl)
+    kinds = {a.kind(idl) for a in ok}
+    lines = [f"{indent}for (const it of {expr}) {{"]
+    if kinds == {"str"}:
+        lines.append(f"{indent}  raw.stageText(it);")
+    elif kinds == {"obj"}:
+        lines.append(f"{indent}  raw.stageNode(it.raw);")
+    else:
+        lines.append(f'{indent}  if (typeof it === "string") raw.stageText(it);')
+        lines.append(f"{indent}  else raw.stageNode(it.raw);")
+    lines.append(f"{indent}}}")
+    return lines
 
 
 def ts_ret(idl, ty):
@@ -1411,27 +1640,32 @@ def ts_ret(idl, ty):
     raise AssertionError(str(ty))
 
 
-def ts_args(idl, v):
+def ts_args(idl, v, names=None):
     """What the class passes to the raw call for each parameter, flattened
-    the way the wire is."""
+    the way the wire is. `names` renames the parameters, which the
+    overload implementations do."""
     out = []
-    for p in v.params:
-        k = p.ty.kind(idl)
+    for i, p in enumerate(v.params):
+        n = names[i] if names else p.name
+        k = p.ty.kind_in(idl)
         if k == "obj":
-            out.append(f"{p.name}?.raw ?? null" if p.ty.nullable else f"{p.name}.raw")
+            out.append(f"{n}?.raw ?? null" if p.ty.nullable else f"{n}.raw")
         elif k == "dict":
-            for fname, fty, _required, _default in idl.dict_fields(p.ty.idl):
-                fk = fty.kind(idl)
+            for fname, fty, _required, _default in idl.dict_fields(p.ty.resolved(idl).idl):
+                fk = fty.kind_in(idl)
                 if fk == "num":
-                    out.append(f"{p.name}.{fname} ?? NaN")
+                    out.append(f"{n}.{fname} ?? NaN")
                 elif fk == "bool":
-                    out.append(f"{p.name}.{fname} === undefined ? -1 : {p.name}.{fname} ? 1 : 0")
+                    out.append(f"{n}.{fname} === undefined ? -1 : {n}.{fname} ? 1 : 0")
                 elif fk == "str":
-                    out.append(f"{p.name}.{fname} ?? null")
+                    out.append(f"{n}.{fname} ?? null")
                 else:
-                    out.append(f"{p.name}.{fname}?.raw ?? null")
+                    out.append(f"{n}.{fname}?.raw ?? null")
+        elif k == "cb":
+            entry, observer = p.ty.callback_shape(idl)
+            out.append(f"(hs: JsHandle[], o: JsHandle) => {n}(hs.map((h: JsHandle) => new {entry}(h)), new {observer}(o))")
         else:
-            out.append(p.name)
+            out.append(n)
     return out
 
 
@@ -1473,34 +1707,13 @@ def method_lines(idl, name, vs, used_enums):
     members = list(by_member.values())
     ret_ty = vs[0].member.ret
     ret = ts_ret(idl, ret_ty)
-    staged = vs[0].staged
-    if len(members) == 1 and staged is not None:
-        v = vs[0]
-        fixed = [f"{p.name}: {ts_type(idl, p.ty, used_enums)}" for p in v.params]
-        item = staged.ty
-        alts = item.args if item.idl == "union" else [item]
-        item_ts = " | ".join(ts_type(idl, a, used_enums) for a in alts)
-        items = f"({item_ts})[]" if len(alts) > 1 else f"{item_ts}[]"
-        lines.append(f"  {name}({', '.join(fixed + [f'...{staged.name}: {items}'])}): {ret} {{")
-        lines.append(f"    for (const it of {staged.name}) {{")
-        if len(alts) == 1:
-            lines.append(f"      raw.stage{'Text' if alts[0].kind(idl) == 'str' else 'Node'}({'it' if alts[0].kind(idl) == 'str' else 'it.raw'});")
-        else:
-            lines.append('      if (typeof it === "string") raw.stageText(it);')
-            lines.append("      else raw.stageNode(it.raw);")
-        lines.append("    }")
-        call = ts_call(idl, v)
-        lines.append(f"    {'return ' if ret != 'void' else ''}{ts_wrap(idl, ret_ty, call)};")
-        lines.append("  }")
-        return lines
+    lines.extend(narrowed_lines(vs))
     if len(members) == 1:
         arities = sorted(vs, key=lambda v: len(v.params))
         full = arities[-1]
-        sig = []
-        for i, p in enumerate(full.params):
-            opt = "?" if i >= len(arities[0].params) else ""
-            sig.append(f"{p.name}{opt}: {ts_type(idl, p.ty, used_enums)}")
+        sig = signature(idl, full, len(arities[0].params), used_enums)
         lines.append(f"  {name}({', '.join(sig)}): {ret} {{")
+        lines.extend(stage_lines(idl, full, full.staged.name if full.staged else None, "    "))
         for v in arities[:-1]:
             nxt = full.params[len(v.params)].name
             call = ts_wrap(idl, ret_ty, ts_call(idl, v))
@@ -1511,6 +1724,8 @@ def method_lines(idl, name, vs, used_enums):
         return lines
     # Overloads. One declaration per arity built, then the implementation.
     all_vs = sorted(vs, key=lambda v: (len(v.params), vs.index(v)))
+    if any(v.staged is not None for v in all_vs):
+        sys.exit(f"an overload of {name} stages a list, which the implementation cannot tell from the others")
     for v in all_vs:
         sig = [f"{p.name}: {ts_type(idl, p.ty, used_enums)}" for p in v.params]
         lines.append(f"  {name}({', '.join(sig)}): {ret};")
@@ -1539,29 +1754,12 @@ def method_lines(idl, name, vs, used_enums):
         v = cands[0]
         guards = []
         for i, p in enumerate(v.params):
-            k = p.ty.kind(idl)
+            k = p.ty.kind_in(idl)
             kinds_here = {ts_type(idl, w.params[i].ty, set()) for w in all_vs if i < len(w.params)}
             if len(kinds_here) > 1:
                 want = {"num": "number", "str": "string", "bool": "boolean"}.get(k, "object")
                 guards.append(f'typeof a{i} === "{want}"')
-        args = []
-        for i, p in enumerate(v.params):
-            k = p.ty.kind(idl)
-            if k == "obj":
-                args.append(f"a{i}?.raw ?? null" if p.ty.nullable else f"a{i}.raw")
-            elif k == "dict":
-                for fname, fty, _r, _d in idl.dict_fields(p.ty.idl):
-                    fk = fty.kind(idl)
-                    if fk == "num":
-                        args.append(f"a{i}.{fname} ?? NaN")
-                    elif fk == "bool":
-                        args.append(f"a{i}.{fname} === undefined ? -1 : a{i}.{fname} ? 1 : 0")
-                    elif fk == "str":
-                        args.append(f"a{i}.{fname} ?? null")
-                    else:
-                        args.append(f"a{i}.{fname}?.raw ?? null")
-            else:
-                args.append(f"a{i}")
+        args = ts_args(idl, v, [f"a{i}" for i in range(len(v.params))])
         call = ts_wrap(idl, ret_ty, ts_call(idl, v, args))
         test = " && ".join(cond + guards)
         if test:
@@ -1575,13 +1773,57 @@ def method_lines(idl, name, vs, used_enums):
     return lines
 
 
+def signature(idl, full, required, used_enums):
+    """The parameters of one member's widest arity, in the standard's own
+    order with the staged list among them, `?` past the required ones."""
+    sig = []
+    params = list(full.params)
+    if full.staged is not None:
+        params.insert(full.staged_at, full.staged)
+    for i, p in enumerate(params):
+        if p is full.staged:
+            items = ts_item_type(idl, staged_item(idl, p), used_enums)
+            items = f"({items})[]" if " | " in items else f"{items}[]"
+            if p.variadic:
+                sig.append(f"...{p.name}: {items}")
+            else:
+                sig.append(f"{p.name}{'?' if p.optional else ''}: {items}")
+            continue
+        before = sum(1 for q in params[:i] if q is not full.staged)
+        opt = "?" if before >= required else ""
+        sig.append(f"{p.name}{opt}: {ts_type(idl, p.ty, used_enums)}")
+    return sig
+
+
+def stage_lines(idl, v, expr, indent):
+    """The staging of a list before the call that takes it, where the
+    member has one; an optional list left out is an empty one."""
+    if v.staged is None:
+        return []
+    if v.staged.optional and not v.staged.variadic:
+        expr = f"{expr} ?? []"
+    return ts_stage_lines(idl, v.staged, expr, indent)
+
+
+def narrowed_lines(vs):
+    """The alternatives of a staged item the wire does not carry, named on
+    the method, so a program that reaches for one reads why the type
+    refused it."""
+    for v in vs:
+        if v.narrowed:
+            name, dropped = v.narrowed
+            return [f"  /// A `{name}` item is one of the alternatives the wire carries; {', '.join(f'`{d}`' for d in dropped)} "
+                    f"{'is' if len(dropped) == 1 else 'are'} not."]
+    return []
+
+
 def write_ts(idl, built, variants, consts):
     used_enums = set()
     used_dicts = set()
     for v in built:
         for p in v.params:
-            if p.ty.kind(idl) == "dict":
-                used_dicts.add(p.ty.idl)
+            if p.ty.kind_in(idl) == "dict":
+                used_dicts.add(p.ty.resolved(idl).idl)
     lines = [
         "// The DOM, as the classes the Web platform names.",
         "//",
@@ -1609,11 +1851,15 @@ def write_ts(idl, built, variants, consts):
         extends = f" extends {base}" if base in idl.wanted else ""
         root = root_of(idl, iface)
         body.append(f"export class {iface}{extends} {{")
+        vs = by_iface.get(iface, [])
+        ctors = [v for v in vs if v.member.kind == "ctor"]
         if not extends:
             body.append("  readonly raw: JsHandle;")
-            body.append("  constructor(raw: JsHandle) { this.raw = raw; }")
-        else:
+        if extends:
             body.append(f"  static from(v: {root}): {iface} {{ return new {iface}(v.raw); }}")
+        body.extend(ctor_lines(idl, iface, bool(extends), ctors, used_enums))
+        if iface in idl.indexed:
+            body.extend(iterator_lines(idl, iface, vs))
         if iface == "EventTarget":
             body.append("  /// A listener, which is a closure this side keeps and a number the")
             body.append("  /// page holds: a function is not a value a page's table can hold, so")
@@ -1635,7 +1881,6 @@ def write_ts(idl, built, variants, consts):
         for c in consts:
             if c.iface == iface:
                 body.append(f"  static readonly {c.name} = {c.why};")
-        vs = by_iface.get(iface, [])
         attrs = [v for v in vs if v.member.kind == "attr"]
         setters = {v.member.name: v for v in vs if v.member.kind == "attr-set"}
         for v in attrs:
@@ -1651,7 +1896,7 @@ def write_ts(idl, built, variants, consts):
             body.append(f"  set {s.member.name}(value: {ts_type(idl, p.ty, used_enums)}) {{ {ts_call(idl, s)}; }}")
         ops = {}
         for v in vs:
-            if v.member.kind == "op":
+            if v.member.kind == "op" and not v.member.indexed:
                 ops.setdefault(v.member.name, []).append(v)
         for name, group in ops.items():
             if iface == "Document" and name == "createElement":
@@ -1665,6 +1910,11 @@ def write_ts(idl, built, variants, consts):
         body.append(f"  return h === null ? null : new {iface}(h);")
         body.append("}")
     body.append("")
+    for iface in INTERFACES:
+        ctors = [v for v in by_iface.get(iface, []) if v.member.kind == "ctor"]
+        if ctors:
+            body.extend(make_lines(idl, iface, ctors, used_enums))
+            body.append("")
     body.append("/// The page itself, and the document in it. A handle has to come from")
     body.append("/// somewhere, and these two are where: everything else is reached")
     body.append("/// through them.")
@@ -1673,6 +1923,10 @@ def write_ts(idl, built, variants, consts):
     # The dictionaries and enums the classes above name, written after the
     # classes have said which they use.
     for name in sorted(used_dicts):
+        for fname, fty in idl.dict_left_out(name):
+            article = "an" if fty[0].lower() in "aeiou" else "a"
+            lines.append(f"/// `{fname}` is {article} `{fty}`, which the wire does not carry, so it is not")
+            lines.append("/// declared: a program that writes it is told so by name.")
         lines.append(f"export interface {name} {{")
         for fname, fty, required, _default in idl.dict_fields(name):
             lines.append(f"  {fname}{'' if required else '?'}: {ts_type(idl, fty, used_enums)};")
@@ -1711,6 +1965,140 @@ def create_element_lines(idl, group, used_enums):
     lines.append("    }")
     lines.append("  }")
     return lines
+
+
+def ctor_params(idl, full):
+    """A constructor's parameters in the standard's order, the staged list
+    among them."""
+    params = list(full.params)
+    if full.staged is not None:
+        params.insert(full.staged_at, full.staged)
+    return params
+
+
+def ctor_test(idl, p):
+    """The test that tells a construction from the handle constructor by
+    its first argument, or None where nothing can: a handle and a
+    dictionary with no required member both look like an object."""
+    n = p.name
+    if staged_item(idl, p) is not None:
+        return f"Array.isArray({n})"
+    k = p.ty.kind_in(idl)
+    if k in ("str", "num", "bool"):
+        return f'typeof {n} === "{ {"str": "string", "num": "number", "bool": "boolean"}[k] }"'
+    if k == "cb":
+        return f'typeof {n} === "function"'
+    if k == "dict":
+        for fname, _ty, required, _default in idl.dict_fields(p.ty.resolved(idl).idl):
+            if required:
+                return f'"{fname}" in {n}'
+    return None
+
+
+def ctor_lines(idl, iface, derived, ctors, used_enums):
+    """The class's constructor. Every class is made over a handle the page
+    answered, and one whose interface declares a constructor takes the
+    standard's arguments as well, as `lib.dom` declares them: the two are
+    overloads told apart by the first argument, a string, a number, a
+    function, a list or a dictionary's required member being none of them
+    a handle. `make<Iface>` below is the construction itself. A derived
+    class without a constructor of its own still declares the handle one,
+    so a base's construction is not inherited under its name."""
+    assign = (lambda x: f"super({x});") if derived else (lambda x: f"this.raw = {x};")
+    if not ctors:
+        return [f"  constructor(raw: JsHandle) {{ {assign('raw')} }}"]
+    if len({id(v.member) for v in ctors}) > 1:
+        sys.exit(f"{iface} declares two constructors, which one implementation cannot tell apart")
+    arities = sorted(ctors, key=lambda v: len(v.params))
+    full = arities[-1]
+    params = ctor_params(idl, full)
+    sig = signature(idl, full, len(arities[0].params), used_enums)
+    names = [p.name for p in params]
+    lines = []
+    if not params:
+        lines.append("  constructor(raw?: JsHandle) {")
+        lines.append(f"    if (raw === undefined) {assign(f'make{iface}()')}")
+        lines.append(f"    else {assign('raw')}")
+        lines.append("  }")
+        return lines
+    first = params[0]
+    # The construction's own arguments, which the implementation signature
+    # takes as optional because the handle constructor beside it passes one:
+    # a required one is `name!` there, as a program writing these two
+    # overloads by hand would.
+    make = f"make{iface}({', '.join(n if i == 0 or p.optional or p.variadic else n + '!' for i, (n, p) in enumerate(zip(names, params)))})"
+    test = None if first.variadic else ctor_test(idl, first)
+    if test is None:
+        lines.append(f"  /// `new {iface}({first.name})` cannot be told from the handle constructor by its")
+        lines.append("  /// first argument, so the construction is `create`.")
+        lines.append(f"  static create({', '.join(sig)}): {iface} {{ return new {iface}({make}); }}")
+        lines.append(f"  constructor(raw: JsHandle) {{ {assign('raw')} }}")
+        return lines
+    optional = first.optional
+    lines.append("  constructor(raw: JsHandle);")
+    lines.append(f"  constructor({', '.join(sig)});")
+    lines = narrowed_lines(ctors) + lines
+    impl = []
+    for i, (one, p) in enumerate(zip(sig, params)):
+        head, _, tail = one.partition(": ")
+        if i == 0:
+            if "=>" in tail:
+                tail = f"({tail})"
+            impl.append(f"{first.name}{'?' if optional else ''}: JsHandle | {tail}")
+        elif p.variadic:
+            impl.append(one)
+        else:
+            impl.append(f"{p.name}?: {tail}")
+    lines.append(f"  constructor({', '.join(impl)}) {{")
+    if optional:
+        lines.append(f"    if ({first.name} === undefined) {assign(make)}")
+        lines.append(f"    else if ({test}) {assign(make)}")
+    else:
+        lines.append(f"    if ({test}) {assign(make)}")
+    lines.append(f"    else {assign(first.name)}")
+    lines.append("  }")
+    return lines
+
+
+def make_lines(idl, iface, ctors, used_enums):
+    """The construction behind `new Iface(...)`: the staging, then the
+    arity the arguments given select."""
+    arities = sorted(ctors, key=lambda v: len(v.params))
+    full = arities[-1]
+    sig = signature(idl, full, len(arities[0].params), used_enums)
+    lines = [f"function make{iface}({', '.join(sig)}): JsHandle {{"]
+    lines.extend(stage_lines(idl, full, full.staged.name if full.staged else None, "  "))
+    for v in arities[:-1]:
+        nxt = full.params[len(v.params)].name
+        lines.append(f"  if ({nxt} === undefined) return {ts_call(idl, v)};")
+    lines.append(f"  return {ts_call(idl, full)};")
+    lines.append("}")
+    return lines
+
+
+def iterator_lines(idl, iface, vs):
+    """`for (const x of list)` and `[...list]` over an interface the
+    standard indexes: `list[i]` has no spelling on a class here, `item(i)`
+    is what it reads, and the iterator walks that under `length`."""
+    item = next((v for v in vs if v.member.kind == "op" and v.member.name == "item" and len(v.params) == 1), None)
+    indexed = next((v for v in vs if v.member.kind == "op" and v.member.indexed), None)
+    length = next((v for v in vs if v.member.kind == "attr" and v.member.name == "length"), None)
+    v = item or indexed
+    if v is None or length is None:
+        return []
+    elem = v.member.ret
+    t = ts_ret(idl, Type(elem.idl, False, elem.args))
+    read = f"this.item(i)" if item is not None else ts_call(idl, indexed, ["i"])
+    read = ts_wrap(idl, elem, read) if item is None else read
+    how = ("`item(i)` under `length`:\n  /// `list[i]` has no spelling on a class here, and `item(i)` is it."
+           if item is not None else
+           "the standard's own indexed getter under\n  /// `length`, since `list[i]` has no spelling on a class here and this\n  /// interface has no `item(i)` either.")
+    return [
+        f"  /// `for (const x of list)` and `[...list]`, over {how}",
+        f"  *[Symbol.iterator](): IterableIterator<{t}> {{",
+        f"    for (let i = 0; i < this.length; i++) yield {read}{'!' if elem.nullable else ''};",
+        "  }",
+    ]
 
 
 if __name__ == "__main__":

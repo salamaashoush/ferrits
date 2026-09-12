@@ -79,6 +79,7 @@ const GFX: &[(&str, &str)] = &[
 const PAGE: &[(&str, &str)] = &[
     ("tests/browser/fetch.ts", "fetch: ok"),
     ("tests/browser/dom.ts", "dom: ok"),
+    ("tests/browser/dom_make.ts", "dom make: ok"),
     ("tests/browser/input.ts", "input: ok"),
     ("tests/browser/jspi.ts", "jspi: ok"),
 ];

@@ -68,6 +68,10 @@ class Host {
     this.spare = [];
     this.listeners = new Map();
     this.staged = [];
+    this.armed = new Set();
+    // How many times the module has been entered, which is what tells a turn's
+    // answer from a stale one: see `turn`.
+    this.entries = 0;
     this.frames = new Map();
     this.nextPromise = 1;
     this.sockets = new Map();
@@ -130,7 +134,7 @@ class Host {
     // own and a program that reaches no `tsllvm:dom` never fetches it.
     const module = await WebAssembly.compileStreaming(fetch(this.url));
     if (WebAssembly.Module.imports(module).some((i) => i.module === "dom")) {
-      imports.dom = (await import("./tsllvm-dom.js")).imports(this);
+      imports.dom = this.observing((await import("./tsllvm-dom.js")).imports(this));
     }
     const instance = await WebAssembly.instantiate(module, imports);
     this.exports = this.promising(instance.exports);
@@ -153,9 +157,41 @@ class Host {
   promising(exports) {
     if (!this.jspi) return exports;
     const out = Object.assign({}, exports);
-    for (const name of ["__main_void", "tsllvm_turn", "tsllvm_dom_fire", "tsllvm_dom_frame",
+    for (const name of ["__main_void", "tsllvm_turn", "tsllvm_dom_fire", "tsllvm_dom_frame", "tsllvm_dom_notify",
       "tsllvm_ws_open", "tsllvm_ws_message", "tsllvm_ws_error", "tsllvm_ws_close"]) {
       if (typeof exports[name] === "function") out[name] = WebAssembly.promising(exports[name]);
+    }
+    return out;
+  }
+
+  // An observer with an observation outstanding, which is the one page-side
+  // registration that guarantees a callback: a `ResizeObserver`'s and an
+  // `IntersectionObserver`'s arrive at the page's next rendering step and a
+  // `MutationObserver`'s at its next microtask checkpoint, none of them
+  // needing anything further from the program or from a person. So one holds
+  // the program open exactly as an outstanding frame does, where a listener
+  // does not, and the delivery releases it. `unobserve` releases it too: a
+  // target dropped before its first callback would otherwise hold a program
+  // open for a callback the page has stopped promising.
+  //
+  // Written here over the generated table's own names rather than in the
+  // generator, since what these three share is the guarantee and not a shape
+  // a parse can see.
+  observing(table) {
+    const out = {};
+    for (const [key, f] of Object.entries(table)) {
+      const arm = /^[A-Za-z]+Observer_observe/.test(key);
+      const release = /^[A-Za-z]+Observer_(disconnect|unobserve)$/.test(key);
+      if (!arm && !release) {
+        out[key] = f;
+        continue;
+      }
+      out[key] = (self, ...rest) => {
+        const r = f(self, ...rest);
+        if (arm) this.armed.add(this.value(self));
+        else this.armed.delete(this.value(self));
+        return r;
+      };
     }
     return out;
   }
@@ -167,8 +203,21 @@ class Host {
   }
 
   // One turn and the timer it asks for.
+  //
+  // Under JSPI a turn answers a promise, so its answer may arrive after the
+  // page has delivered something else into the module: a `-1` meaning
+  // "nothing left" was true when the turn ran and is not true now, and
+  // acting on it ends the program in the middle of the work the delivery
+  // queued. Every entry into the module counts, and a turn whose count has
+  // moved on is left to the turn that delivery runs after itself.
   turn() {
-    return this.after(this.exports.tsllvm_turn(), (ms) => this.schedule(ms));
+    const at = this.entries;
+    if (this.trace === "loop") this.say(`[loop] turn ${at} depth=${this.depth} pending=${this.pending} armed=${this.armed.size}`);
+    return this.after(this.exports.tsllvm_turn(), (ms) => {
+      if (this.trace === "loop") this.say(`[loop] turn ${at} answered ${ms}, now at ${this.entries}`);
+      if (at !== this.entries) return;
+      this.schedule(ms);
+    });
   }
 
   // A nested pump asking to be suspended until the page has delivered
@@ -184,7 +233,7 @@ class Host {
     if (!this.jspi) why = "this browser has no JavaScript Promise Integration, so a nested wait cannot be suspended";
     else if (this.suspended) why = "a second nested wait while one is suspended, which one stack cannot hold";
     else if (this.depth > 1) why = "a nested wait inside a listener the program dispatched itself";
-    else if (this.pending === 0 && this.timer === null && ms < 0 && this.listeners.size === 0) why = "nothing the page holds could settle it";
+    else if (this.pending === 0 && this.timer === null && ms < 0 && this.listeners.size === 0 && this.armed.size === 0) why = "nothing the page holds could settle it";
     if (why !== null) {
       if (!this.saidNoJspi) {
         this.saidNoJspi = true;
@@ -221,6 +270,7 @@ class Host {
   // way node reports it.
   guard(f) {
     if (this.finished) return;
+    this.entries++;
     this.depth++;
     let r;
     try {
@@ -242,7 +292,13 @@ class Host {
       this.finish(e.code);
     } else {
       console.error(e);
-      this.write(2, new TextEncoder().encode(String(e && e.stack ? e.stack : e) + "\n"));
+      // Chrome's `stack` starts with the message and Firefox's does not, so
+      // what goes to the program's standard error is the error itself and
+      // then the frames, with the message never left out.
+      const shown = String(e);
+      const stack = e && e.stack ? String(e.stack) : "";
+      const text = stack.startsWith(shown) ? stack : stack ? `${shown}\n${stack}` : shown;
+      this.write(2, new TextEncoder().encode(text + "\n"));
       this.finish(1);
     }
   }
@@ -250,16 +306,17 @@ class Host {
   // ------------------------------------------------------------------ loop
 
   schedule(ms) {
+    if (this.trace === "loop") this.say(`[loop] schedule ${ms} pending=${this.pending} armed=${this.armed.size}`);
     if (this.finished) return;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
     }
     if (ms < 0) {
-      // Nothing of the loop's own is left. A frame or a fetch the page holds
-      // will call back into a turn; with none, the program is over, which
-      // is the point node exits at.
-      if (this.pending === 0) this.finish(0);
+      // Nothing of the loop's own is left. A frame, a fetch or an observer
+      // the page holds will call back into a turn; with none, the program is
+      // over, which is the point node exits at.
+      if (this.pending === 0 && this.armed.size === 0) this.finish(0);
       return;
     }
     this.timer = setTimeout(() => this.tick(), ms);
@@ -296,6 +353,10 @@ class Host {
     const text = this.decoders[fd].decode(bytes, { stream: true });
     if (text) this.show(fd, text);
   }
+
+  // `?trace=loop`, which writes the loop's own turns and what each answered
+  // where the program's standard error goes.
+  say(text) { this.write(2, new TextEncoder().encode(text + "\n")); }
 
   show(fd, text) {
     this.lines[fd] += text;
@@ -1345,6 +1406,22 @@ class Host {
     };
     this.listeners.set(id, { node, type, f });
     node.addEventListener(type, f, { once: once !== 0 });
+  }
+
+  // An observer's callback, which is a listener fired with a list: the
+  // entries go through the room and the observer crosses as a handle, and
+  // a turn runs after it as after any delivery. A `MutationObserver`'s
+  // callback is a microtask of the page's, so it never arrives while the
+  // module is running; a `ResizeObserver`'s is the rendering step's.
+  notify(id, list, obj) {
+    this.armed.delete(obj);
+    if (this.finished) return;
+    const deliver = () => this.exports.tsllvm_dom_notify(id, this.giveValues(list), this.hold(obj));
+    if (this.depth > 0) {
+      deliver();
+      return;
+    }
+    this.guard(() => this.after(deliver(), () => this.turn()));
   }
 
   unlisten(target, type, id) {

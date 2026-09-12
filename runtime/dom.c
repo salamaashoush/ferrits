@@ -113,7 +113,7 @@ static DomListener *dom_listeners;
 static int32_t dom_listener_count;
 static int32_t dom_listener_cap;
 
-static int32_t dom_listener_new(void *closure) {
+int32_t tsi_dom_listener_new(void *closure) {
   if (dom_listener_count == dom_listener_cap) {
     int32_t cap = dom_listener_cap ? dom_listener_cap * 2 : 16;
     DomListener *grown = realloc(dom_listeners, (size_t)cap * sizeof(DomListener));
@@ -148,7 +148,7 @@ TS_WEB_EXPORT("tsllvm_dom_fire") void tsi_web_dom_fire(int32_t id, int32_t event
 // function. It is written by hand rather than generated because a closure is
 // not a value the page can hold: what crosses is the number above.
 double ts_dom_add_listener(TsJsValue *target, TsString *type, void *closure, int32_t once) {
-  int32_t id = dom_listener_new(closure);
+  int32_t id = tsi_dom_listener_new(closure);
   tsi_web_dom_listen(tsi_js_idx(target), tsi_bytes(type), (int32_t)type->len, id, once);
   return (double)id;
 }
@@ -300,7 +300,7 @@ TS_WEB_EXPORT("tsllvm_dom_settle") void tsi_web_dom_settle(int32_t id, int32_t o
 // numbers are never reused.
 double ts_dom_request_frame(TsJsValue *target, void *closure) {
   (void)target;
-  int32_t id = dom_listener_new(closure);
+  int32_t id = tsi_dom_listener_new(closure);
   tsi_web_dom_raf(id);
   return (double)id;
 }
@@ -326,6 +326,29 @@ TS_WEB_EXPORT("tsllvm_dom_frame") void tsi_web_dom_frame(int32_t id, double time
   l->closure = NULL;
   ((void (*)(void *, double, int64_t))c->code)(c->env, time, 1);
   ts_closure_drop(c);
+}
+
+// ----------------------------------------------------------- the observers
+
+// An observer's callback is a listener under another name: the closure is
+// kept in the same table, and the page fires it with the entries as a list
+// in the room and the observer as a handle, so a `ResizeObserver`'s
+// callback reads `(entries, observer)` as the standard has it. The entries
+// and the observer are wrapped for the call and released after it, as an
+// event is.
+TS_WEB_EXPORT("tsllvm_dom_notify") void tsi_web_dom_notify(int32_t id, int32_t len, int32_t observer) {
+  // Read out of the room and wrapped however this ends: the entries and the
+  // observer are entries the page has already taken, and dropping them here
+  // is what gives them back, including for a callback that has gone.
+  TsArray *entries = tsi_js_value_array(len);
+  TsJsValue *o = tsi_js_wrap(observer);
+  DomListener *l = id > 0 && id <= dom_listener_count ? &dom_listeners[id - 1] : NULL;
+  if (l && l->live) {
+    TsClosureRef *c = l->closure;
+    ((void (*)(void *, void *, void *, int64_t))c->code)(c->env, entries, o, 2);
+  }
+  ts_js_drop(o);
+  ts_array_drop(entries);
 }
 
 // ------------------------------------------------------------ the staging

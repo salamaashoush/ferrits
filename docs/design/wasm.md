@@ -985,6 +985,16 @@ once a frame and `requestAnimationFrame` settles through `tsllvm_frame`,
 so the frame drawn after the `await` is drawn inside the browser's own
 frame callback at the display's time; on a desktop the same promise is
 already settled when it is answered and the `await` costs a microtask.
+A turn's answer can be stale, which only JSPI makes possible and which
+ended a program in the middle of its work: `tsllvm_turn` is one of the
+exports wrapped `promising`, so it answers a promise, and a delivery into
+the module can land before that promise settles. The `-1` it then carries
+means "nothing left" as of when the turn ran, and the delivery has queued
+work since. Every entry into the module counts, a turn remembers the count
+it was issued at, and an answer from an older one is left to the turn that
+delivery runs after itself. `?trace=loop` writes the turns and their
+answers where the program's standard error goes, which is what that was
+found with.
 What the page calls is kept by `used` on each definition, since the release
 link internalises a function nothing in the module names before the backend
 reads its export name; naming them to the linker instead, which is what this
@@ -1153,17 +1163,16 @@ wrappers (`dom_api.c`), the runtime table, the member table under
 module imports it) and the classes. It reads statements rather than lines,
 so a member written over two lines, one typed `sequence<T>` or one behind
 a `[ChromeOnly]` on the line above is seen and named rather than dropped,
-which the first version did to a hundred of them without a word. 106
-interfaces, 1,480 members built and 870 declared and refused by name, each
+which the first version did to a hundred of them without a word. 129
+interfaces, 1,651 members built and 891 declared and refused by name, each
 with its reason: the `on*` event-handler attributes, which
 `addEventListener` is the spelling of; the members Gecko's files gate
 behind `[ChromeOnly]`, a preference or a function, which no other browser
 has by that name (the handful every browser has since shipped, Shadow DOM
 and unprefixed fullscreen among them, are named ungated in the generator);
-`any`, callbacks, and the interfaces not vendored; and the one constructor
-declared, since a class here is made over a handle the page answered.
-Forty-eight constants are `static readonly` on their classes, and the seven
-indexers and iterables have no spelling, `item(i)` being the member.
+`any`, a callback of a shape this binding does not carry, and the
+interfaces not vendored. Sixty-one constants are `static readonly` on their
+classes.
 
 Four more things cross now, each with one rule. An optional argument is
 one arity each, `nodeCloneNode` and `nodeCloneNodeDeep`, and leaving it out
@@ -1176,7 +1185,11 @@ are declared one each on the class and told apart by count and `typeof`.
 A variadic of nodes and strings, `append(a, "b", c)`, is staged item by
 item into a list the page keeps and taken whole by the call, so the page's
 own method sees one call with every argument and `after` keeps its order;
-nothing runs between the stage and the call, the module being one thread.
+nothing runs between the stage and the call, the module being one thread. A
+`sequence<T>` argument is staged the same way wherever it sits, which is
+what `new Blob(["hello", " ", "world"])` is, and the alternatives of its
+item the wire does not carry are named on the method rather than dropped: a
+`BlobPart` is a string or a `Blob` here and a `BufferSource` is not.
 A sequence answered comes back through the room as a count and then each
 item, and a `Promise` answered is held by number until the page's own
 settles, which is a task of the page's and so a turn of the program's
@@ -1184,6 +1197,50 @@ after it: a rejection crosses as the error's name and message, so `catch`
 reads the browser's own `EncodingError`. `requestAnimationFrame` is written
 by hand beside `addEventListener`, a listener fired once with the page's
 time.
+
+**A class is made over a handle the page answered, and over the standard's
+own arguments where its interface declares a constructor.** `new
+CustomEvent("ping", { cancelable: true })` and `new Event(type)` are what a
+program that wants an event of its own writes, and `document.createEvent`
+plus `initEvent` is what it had instead. The two are overloads on one
+class, told apart by the first argument: a string, a number, a function, a
+list, or a dictionary with a member the standard requires, none of which a
+handle is. Fifty-nine constructors are built this way, from the eleven
+events through `Blob`, `File`, `DOMRect`, `Range`, `Text`, `DataTransfer`
+and the three observers; one is refused, `PromiseRejectionEvent`, whose
+dictionary requires a `Promise<any>`. Where nothing about the first
+argument can tell the two apart the construction is a static `create`
+instead, which is the shape this checker can express, and no interface
+here needs it yet. The implementation signature takes the union and every
+argument past the first as optional, since the handle constructor beside it
+passes one; what a call may write is the two signatures above it, which the
+checker now reads. It collected a class's constructor overloads and threw
+them away, so a declared signature was worth nothing and the
+implementation's own arity was the whole rule:
+`tests/types/constructor_overload.ts` pins both against `tsc` and node.
+
+**An observer's callback is a listener under another name.** The three,
+`ResizeObserver`, `MutationObserver` and `IntersectionObserver`, take a
+function, which is not a value a page's table can hold, so it crosses as
+the number `runtime/dom.c` keeps the closure under, exactly as
+`addEventListener`'s does, and the page fires it through
+`tsllvm_dom_notify` with the entries as a list in the room and the observer
+as a handle. What that adds to the loop is a registration: an observer with
+an observation outstanding holds the program open as an outstanding frame
+does, because each of the three guarantees a callback with nothing further
+from the program or from a person, at the page's next rendering step or its
+next microtask checkpoint. `observe` arms it and the delivery, `disconnect`
+or `unobserve` releases it. A listener does not hold, which is what lets
+`dom.ts` end while its listeners are still registered.
+
+**An interface the standard indexes is iterated over `item(i)`.**
+`list[i]` has no spelling on a class here, an index signature not being a
+class element this checker takes, so `for (const n of list)` and
+`[...list]` are what a program writes, generated as a `[Symbol.iterator]`
+over `length` on thirteen of them. Where the standard gives no `item`
+either, which `DataTransferItemList` is, the iterator reads the anonymous
+indexed getter through a member of its own rather than inventing a name the
+interface has not got.
 
 `createElement("button")` is an `HTMLButtonElement` by TypeScript's own
 `lib.dom` overloads, which the class declares one per tag and answers by
@@ -1201,8 +1258,9 @@ dispatched synchronously, which the browser's `dispatchEvent` swallows as
 it does for any listener. `innerHTML` and its siblings are refused on
 purpose: a string the page parses as markup is how a page is broken into.
 `tests/browser/dom.ts` mutates the document and reads it back through
-every one of these, and every other target refuses the module by name
-before anything links.
+every one of these, `dom_make.ts` makes the objects rather than finding
+them, and every other target refuses the module by name before anything
+links.
 
 **`WebSocket` is the page's socket under the runtime's object, and
 `EventSource` is the runtime's own over the page's `fetch`.** Every other
@@ -1305,7 +1363,8 @@ whose last check is the worklet having taken samples from the page; and
 `interact.ts` and the frame benchmark to their own verdicts. `tests/browser/`
 is what only a page can run, held the same way: `fetch.ts` fetches the page
 it is running in, which is a relative URL and therefore a claim node cannot
-be asked to check; `dom.ts` mutates the document; `ws.ts` and `events.ts`
+be asked to check; `dom.ts` mutates the document and `dom_make.ts`
+constructs, observes and iterates over it; `ws.ts` and `events.ts`
 run against `net_server.ts`, which the gate builds natively and starts
 first, reading the ports off its first line and ending it after. The group
 skips by name without wasi-sdk
@@ -1324,21 +1383,25 @@ when the engines that run wasi-threads are gone. A `.wasm` inside a
 `.wasm` build is refused, the reader's IR being the native personality's
 shape.
 
-Under the browser. The rest of the DOM: the 870 members refused by name,
-of which the ones worth building first are the constructors, `new
-CustomEvent(type, init)` above all, since a class here is made over a
-handle and a program that wants an event of its own has `createEvent` and
-nothing else; then the observers, `ResizeObserver` and `MutationObserver`,
-whose constructors take a callback, which is the listener mechanism under
-another name; then the interfaces not vendored yet, `CSSStyleSheet`,
-`FileList` and `Animation` among them; the indexers, `list[i]` and `for
-(const n of list)`, which want an indexer and an iterator on the class.
-A gamepad in the gate, which wants a pad the page can be handed and no
-headless browser has one. A second suspended activation under JSPI, which
-wants a shadow stack per activation, wasi-libc having one. And Safari, which
-has no headless mode and no build for this machine: Firefox runs every
-page fixture and the graphics and audio gates under `TSLLVM_BROWSER=firefox`,
-measured on 155.0.1, and Safari is a browser a person opens the page in.
+Under the browser. The rest of the DOM: the 891 members refused by name,
+of which the ones worth building next are the interfaces still not
+vendored, `Animation` and the Web Animations API, `FormData`, `URL` and
+`URLSearchParams` (which the runtime has of its own, so what a page's
+would be is a second spelling and has to be decided rather than
+generated), and `AbortController` beside the one `fetch` already takes;
+then `list[i]` itself, which wants an index signature on a class and is a
+checker change rather than a generator one, the iterator being what stands
+in for it. A gamepad in the gate, which wants a pad a page can be handed and has
+nowhere to get one: no headless browser carries a synthetic pad, Gecko's
+own `GamepadServiceTest` is `[ChromeOnly]` and so out of a page's reach,
+and a virtual pad through `/dev/uinput` wants a privilege the user running
+the gate has not got. What holds that path today is a person with a pad
+plugged in and a headed run, and nothing in `just ready` does. A second suspended activation under JSPI,
+which wants a shadow stack per activation, wasi-libc having one. And
+Safari, which has no headless mode and no build for this machine: Firefox
+runs every page fixture and the graphics and audio gates under
+`TSLLVM_BROWSER=firefox`, measured on 155.0.1, and Safari is a browser a
+person opens the page in.
 
 Under the reader, in the order a program meets them. A `v128` or a
 reference crossing the boundary. An imported table or global once
