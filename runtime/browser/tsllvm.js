@@ -25,6 +25,13 @@
 // served by `tsllvm run`, back to it, so a terminal sees what it would see
 // from the native build. `docs/design/wasm.md` is the design.
 
+// What one suspended activation's shadow stack holds, and how many of them
+// the page will hand out: the C runtime's address-taken locals are all that
+// is on a stack here, and a program with more nested waits than this at once
+// is told so by name rather than given a stack another is using.
+const STACK_BYTES = 1 << 20;
+const STACKS = 8;
+
 const ERRNO = { SUCCESS: 0, E2BIG: 1, EBADF: 8, EEXIST: 20, EINVAL: 28, EISDIR: 31, ENOENT: 44, ENOSYS: 52,
   ENOTDIR: 54, ENOTEMPTY: 55, ENOTSUP: 58, ENOTCAPABLE: 76 };
 
@@ -75,11 +82,17 @@ class Host {
     this.frames = new Map();
     this.nextPromise = 1;
     this.sockets = new Map();
-    // JSPI: whether this browser can suspend the module, the one activation
-    // suspended at a time, and what wakes it.
+    // JSPI: whether this browser can suspend the module, how many
+    // activations are suspended, what wakes each, and the stacks a call
+    // entered while one is suspended runs on. `onStack` is the rule.
     this.jspi = typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
-    this.suspended = false;
+    this.suspended = 0;
     this.waiters = [];
+    this.sp = null;
+    this.stacks = [];
+    this.live = 0;
+    this.made = 0;
+    this.stackless = 0;
     this.saidNoJspi = false;
     this.trace = null;
     this.nextIno = 1;
@@ -137,6 +150,7 @@ class Host {
       imports.dom = this.observing((await import("./tsllvm-dom.js")).imports(this));
     }
     const instance = await WebAssembly.instantiate(module, imports);
+    this.sp = instance.exports.__stack_pointer ?? null;
     this.exports = this.promising(instance.exports);
     this.memory = instance.exports.memory;
     this.guard(() => {
@@ -159,9 +173,112 @@ class Host {
     const out = Object.assign({}, exports);
     for (const name of ["__main_void", "tsllvm_turn", "tsllvm_dom_fire", "tsllvm_dom_frame", "tsllvm_dom_notify",
       "tsllvm_ws_open", "tsllvm_ws_message", "tsllvm_ws_error", "tsllvm_ws_close"]) {
-      if (typeof exports[name] === "function") out[name] = WebAssembly.promising(exports[name]);
+      if (typeof exports[name] !== "function") continue;
+      const call = WebAssembly.promising(exports[name]);
+      out[name] = (...args) => this.onStack(call, args);
     }
     return out;
+  }
+
+  // A call into the module, on a stack of its own where another activation
+  // is suspended.
+  //
+  // wasi-libc keeps one shadow stack pointer in a global. An activation
+  // suspends with it where its own frames end, so a call entered after
+  // that starts below and overlaps nothing; what overlaps is the first one
+  // resuming, which carries on below its own suspension point and writes
+  // exactly where the second one's frames are. So a call entered while
+  // anything is suspended gets a block the module allocated, the global is
+  // switched to its top for the length of the call, and put back after,
+  // suspended or not: a suspended activation's own pointer is restored by
+  // `wait` when the page wakes it.
+  //
+  // Where the module exports no stack pointer, which is any build but this
+  // target's, or where there is no block to be had, the call runs on the
+  // one stack and `wait` refuses to suspend inside it rather than let two
+  // activations share it.
+  onStack(call, args) {
+    if (!this.sp || this.live === 0) return this.counting(call, args);
+    // Taken, never allocated: a block is allocated by `wait` on the way to
+    // suspending, which is the one moment nothing else's frames are below
+    // the stack pointer and `malloc`'s own frame can go there safely.
+    const block = this.stacks.pop() ?? 0;
+    if (block === 0) {
+      this.stackless++;
+      try {
+        return this.counting(call, args);
+      } finally {
+        this.stackless--;
+      }
+    }
+    const saved = this.sp.value;
+    if (this.trace === "loop") this.say(`[loop] a stack of its own, ${this.live} live and ${this.suspended} suspended`);
+    this.sp.value = block;
+    const give = () => {
+      this.sp.value = saved;
+      this.stacks.push(block);
+    };
+    let answer;
+    try {
+      answer = this.counting(call, args);
+    } catch (e) {
+      give();
+      throw e;
+    }
+    if (answer && typeof answer.then === "function") {
+      // Suspended or not, the global goes back now: what the activation
+      // itself needs is restored when it wakes, and what runs in the
+      // meantime must not start inside this block.
+      this.sp.value = saved;
+      return answer.then((v) => {
+        this.stacks.push(block);
+        return v;
+      }, (e) => {
+        this.stacks.push(block);
+        throw e;
+      });
+    }
+    give();
+    return answer;
+  }
+
+  // The call itself, counted: an activation that has not answered yet is one
+  // whose frames are live, whether it is suspended now or woken and waiting
+  // for its microtask, and what enters while one is live is what needs a
+  // stack of its own.
+  counting(call, args) {
+    this.live++;
+    let answer;
+    try {
+      answer = call(...args);
+    } catch (e) {
+      this.live--;
+      throw e;
+    }
+    if (answer && typeof answer.then === "function") {
+      return answer.then((v) => {
+        this.live--;
+        return v;
+      }, (e) => {
+        this.live--;
+        throw e;
+      });
+    }
+    this.live--;
+    return answer;
+  }
+
+  // One spare block, from the module's own allocator, kept for whatever the
+  // page enters next while this activation is suspended. Called on the way
+  // into a suspension and nowhere else, for the reason above.
+  spareStack() {
+    if (this.stacks.length || this.made >= STACKS || !this.sp) return;
+    if (typeof this.exports.tsllvm_stack_alloc !== "function") return;
+    const base = this.exports.tsllvm_stack_alloc(STACK_BYTES);
+    if (base === 0) return;
+    this.made++;
+    // The top, sixteen-byte aligned, since the stack grows down.
+    this.stacks.push((base + STACK_BYTES) & ~15);
   }
 
   // An observer with an observation outstanding, which is the one page-side
@@ -212,7 +329,7 @@ class Host {
   // moved on is left to the turn that delivery runs after itself.
   turn() {
     const at = this.entries;
-    if (this.trace === "loop") this.say(`[loop] turn ${at} depth=${this.depth} pending=${this.pending} armed=${this.armed.size}`);
+    if (this.trace === "loop") this.say(`[loop] turn ${at} depth=${this.depth} pending=${this.pending} armed=${this.armed.size} live=${this.live}`);
     return this.after(this.exports.tsllvm_turn(), (ms) => {
       if (this.trace === "loop") this.say(`[loop] turn ${at} answered ${ms}, now at ${this.entries}`);
       if (at !== this.entries) return;
@@ -231,7 +348,7 @@ class Host {
   wait(ms) {
     let why = null;
     if (!this.jspi) why = "this browser has no JavaScript Promise Integration, so a nested wait cannot be suspended";
-    else if (this.suspended) why = "a second nested wait while one is suspended, which one stack cannot hold";
+    else if (this.stackless > 0) why = "more nested waits at once than the page has stacks for, and two cannot share one";
     else if (this.depth > 1) why = "a nested wait inside a listener the program dispatched itself";
     else if (this.pending === 0 && this.timer === null && ms < 0 && this.listeners.size === 0 && this.armed.size === 0) why = "nothing the page holds could settle it";
     if (why !== null) {
@@ -241,14 +358,20 @@ class Host {
       }
       return 0;
     }
-    this.suspended = true;
+    this.suspended++;
+    this.spareStack();
+    // Where this activation's own frames end. The global is the next
+    // caller's to use while this one is suspended, so what wakes it puts
+    // this back first.
+    const sp = this.sp ? this.sp.value : 0;
     return new Promise((resolve) => {
       let done = false;
       const wake = () => {
         if (done) return;
         done = true;
-        this.suspended = false;
+        this.suspended--;
         if (handle !== null) clearTimeout(handle);
+        if (this.sp) this.sp.value = sp;
         resolve(1);
       };
       const handle = ms >= 0 ? setTimeout(wake, ms) : null;
@@ -258,11 +381,16 @@ class Host {
 
   // Something was delivered into the module: a suspended pump gets to look
   // again. A wake with nothing for it costs one check and one more wait.
+  //
+  // One at a time, since each resumption wants the stack pointer its own
+  // suspension left and the write has to be the last one before the engine
+  // takes over: the resumption is a microtask of the promise being
+  // resolved, so the next wake is queued behind it.
   wake() {
     if (!this.waiters.length) return;
-    const ws = this.waiters;
-    this.waiters = [];
-    for (const w of ws) w();
+    const first = this.waiters.shift();
+    first();
+    if (this.waiters.length) queueMicrotask(() => this.wake());
   }
 
   // Every entry into the module goes through this: an exit unwinds to

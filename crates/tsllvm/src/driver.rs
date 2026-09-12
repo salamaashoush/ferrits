@@ -704,6 +704,13 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
         // extracting the archive member that defines each: naming those to
         // the linker put raylib's platform in a program with no window.
         cc.arg("-Wl,--export=tsllvm_turn");
+        // The shadow stack's pointer, which the page switches for a call it
+        // starts while another activation is suspended: one stack cannot
+        // hold two, since the first to resume carries on below its own
+        // suspension point and that is where the second's frames are.
+        // `runtime/async.c`'s `tsllvm_stack_alloc` is where the blocks come
+        // from and `docs/design/wasm.md` has the rule.
+        cc.arg("-Wl,--export=__stack_pointer");
     }
     let status = cc
         .args(link.objects)

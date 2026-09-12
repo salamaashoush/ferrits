@@ -1033,14 +1033,38 @@ the call and looks again. The entries that run the program's own code,
 `__main_void`, the turn, a DOM listener or frame callback and a socket's
 events, are wrapped with `WebAssembly.promising` so an activation may
 suspend inside one, and `guard` reads what an export answered through
-`after`, which is the value or a promise of it. Three refusals keep it
-sound, each written where the program's output goes before the exit 13 node
-would give: a browser without JSPI; a second wait while one is suspended,
-since two suspended activations would share the one shadow stack in linear
-memory and the first to resume would write over the second's frames; and a
-wait inside a listener the program dispatched itself, where a frame of the
+`after`, which is the value or a promise of it. Two refusals keep it sound, each written where the program's output goes
+before the exit 13 node would give: a browser without JSPI, and a wait
+inside a listener the program dispatched itself, where a frame of the
 page's sits between the export and the import and cannot be suspended
-across. `tests/browser/jspi.ts` holds all three pumps, inside the top level
+across.
+
+**A second activation gets a shadow stack of its own.** wasi-libc keeps one
+stack pointer in a global, and what is on that stack is the C runtime's
+address-taken locals, the program's own IR passing no struct by value. An
+activation suspends with the pointer where its own frames end, so a call
+entered after that starts below and overlaps nothing; what overlaps is the
+first one resuming, since it carries on below its own suspension point and
+that is exactly where the second one's frames are. So a call entered while
+another has not answered yet runs on a block of its own: `__stack_pointer`
+is exported by the browser link, `tsllvm_stack_alloc` is where a megabyte
+block comes from, the page switches the global for the length of the call
+and puts it back after, and `wait` restores the suspending activation's own
+pointer when it wakes it. The blocks are the module's to allocate and are
+allocated on the way into a suspension, which is the one moment nothing
+else's frames are below the pointer for `malloc`'s own frame to land on.
+Eight of them, reused; a program with more calls than that live at once is
+refused by name rather than handed a stack another is using, and none has
+reached it. `?trace=loop` counts them: one in `tests/browser/jspi.ts`,
+whose last two checks are a pump resumed under another one's.
+
+What that replaced was a refusal that never fired. The page held one
+boolean for "an activation is suspended", and every delivery cleared it
+before the next entry, so two pumps suspended at once were the ordinary
+case rather than the refused one and the hazard above was live. The
+condition that matters is not how many are suspended at an instant but how
+many have been entered and not answered, which is what the page counts
+now. `tests/browser/jspi.ts` holds all three pumps, inside the top level
 and inside a turn. Chrome ships JSPI; Firefox has it behind a preference
 the runner's profile sets; Safari has it in progress.
 
@@ -1396,8 +1420,7 @@ nowhere to get one: no headless browser carries a synthetic pad, Gecko's
 own `GamepadServiceTest` is `[ChromeOnly]` and so out of a page's reach,
 and a virtual pad through `/dev/uinput` wants a privilege the user running
 the gate has not got. What holds that path today is a person with a pad
-plugged in and a headed run, and nothing in `just ready` does. A second suspended activation under JSPI,
-which wants a shadow stack per activation, wasi-libc having one. And
+plugged in and a headed run, and nothing in `just ready` does. And
 Safari, which has no headless mode and no build for this machine: Firefox
 runs every page fixture and the graphics and audio gates under
 `TSLLVM_BROWSER=firefox`, measured on 155.0.1, and Safari is a browser a

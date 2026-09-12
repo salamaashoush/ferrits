@@ -1502,6 +1502,22 @@ static int web_nested_wait(TsLoop *lp) {
   double ms = timers_live(lp) ? lp->timers[0]->due_ms - now_ms_f() : -1;
   return tsi_web_wait(ms < 0 && timers_live(lp) ? 0 : ms);
 }
+
+// A stack for a call the page starts while another activation is suspended.
+//
+// wasi-libc keeps one shadow stack, and what is on it is the C runtime's
+// address-taken locals. A suspended activation's frames stay where they
+// are and the pointer stays where the suspension left it, so a call entered
+// after it starts below and overlaps nothing. What does overlap is the
+// first one resuming: it carries on below its own suspension point, which
+// is where the second one's frames are. So the page gives such a call a
+// block of its own and switches `__stack_pointer` to it for its length,
+// and the block is the module's to allocate because a page may not
+// allocate in the module's memory. Zero where there is none, which the
+// page reads as a wait it cannot take rather than a stack it can share.
+TS_WEB_EXPORT("tsllvm_stack_alloc") uint32_t tsi_web_stack_alloc(uint32_t size) {
+  return (uint32_t)(uintptr_t)malloc((size_t)size);
+}
 #endif
 
 static void await_settled(TsPromise *p) {
