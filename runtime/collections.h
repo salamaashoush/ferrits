@@ -93,6 +93,17 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks);
 // slots, tombstones included, and a slot that is not live answers zero.
 int64_t tsi_map_slots(const TsMap *m);
 int tsi_map_at(const TsMap *m, int64_t i, TsString **key, void **val);
+typedef struct {
+  uint32_t index;
+  int64_t position;
+} TsPropertyOrder;
+TsArray *tsi_record_order(TsMap *m);
+static inline int64_t tsi_record_position(const TsArray *order, int64_t i) {
+  if (!order) return i;
+  TsPropertyOrder entry;
+  memcpy(&entry, order->data + i * (int64_t)sizeof entry, sizeof entry);
+  return entry.position;
+}
 const TsElemOps *tsi_map_vops(const TsMap *m);
 // The three halves of one entry, which `tsi_map_at` answers two of: a key is
 // a number, a string or an object, and a copy has to put back whichever of

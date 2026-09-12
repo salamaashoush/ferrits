@@ -56,7 +56,7 @@ void *ts_current_exc_unknown(void);
 
 // A `using` disposal that threw while an exception was already in flight: the
 // two become one `SuppressedError`, which is what the scope leaves with.
-void *ts_suppress(void *newer, void *older);
+void *ts_suppress(void *newer);
 void ts_discard_exc(void);
 
 // `String(e)` for an error: its name and its message, which is what node

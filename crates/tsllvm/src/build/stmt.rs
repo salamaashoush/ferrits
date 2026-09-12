@@ -280,7 +280,7 @@ impl<'a> Builder<'a> {
         self.start(body_b);
         self.unwind.push(pad_b);
         let depth = self.cleanups.len();
-        self.cleanups.push(Cleanup::Dispose { local, ty: ty.clone() });
+        self.cleanups.push(Cleanup::Dispose { local, ty: ty.clone(), unwind_depth: self.unwind.len() - 1 });
         self.scoped(&stmts[i + 1..])?;
         self.cleanups.truncate(depth);
         self.unwind.pop();
@@ -310,49 +310,37 @@ impl<'a> Builder<'a> {
             let e = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
             self.emit(StmtKind::Assign(Place::Local(saved), e));
         } else {
-            // No error yet. `undefined` is the null pointer an `unknown` holds
-            // for it, and no throw can put one there, so it is the answer to
-            // "did anything go wrong" as well as a value.
             self.emit(StmtKind::Assign(
                 Place::Local(saved),
                 RValue::Use(Operand::Const(Const::Undef)),
             ));
         }
         let pad = self.fresh();
-        let after = self.fresh();
+        let clean = self.fresh();
+        let raise = self.fresh();
         self.body.blocks[pad as usize].catches = true;
         self.unwind.push(pad);
         let called = self.dispose_call(local, ty)?;
         self.unwind.pop();
-        self.terminate(Term::Goto(after));
+        self.terminate(Term::Goto(if seeded { raise } else { clean }));
 
         self.start(pad);
         if called {
             let now = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
             let now = self.into_temp(now, Ty::Unknown, Repr::F64);
-            let combined = self.rt_call(
-                "ts_suppress",
-                vec![now, Operand::Copy(Place::Local(saved))],
-                Ty::Unknown,
-                Repr::F64,
-            );
+            let combined = if seeded {
+                self.rt_call(
+                    "ts_suppress",
+                    vec![now],
+                    Ty::Unknown,
+                    Repr::F64,
+                )
+            } else {
+                RValue::Use(now)
+            };
             self.emit(StmtKind::Assign(Place::Local(saved), combined));
         }
-        self.terminate(Term::Goto(after));
-
-        self.start(after);
-        let none = self.into_temp(
-            RValue::Binary(
-                BinOp::Eq,
-                Operand::Copy(Place::Local(saved)),
-                Operand::Const(Const::Undef),
-            ),
-            Ty::Bool,
-            Repr::Int,
-        );
-        let clean = self.fresh();
-        let raise = self.fresh();
-        self.terminate(Term::If { cond: none, then: clean, else_: raise });
+        self.terminate(Term::Goto(raise));
 
         self.start(raise);
         let v = self.owned(
@@ -1887,7 +1875,7 @@ impl<'a> Builder<'a> {
         if matches!(ot.inner(), Ty::Dict(_)) {
             let arr_ty = Ty::Array(Box::new(Ty::Str));
             self.runtime_array(&Ty::Str, "for...in", s.span)?;
-            let rv = self.rt_call("ts_map_keys", vec![subject], arr_ty.clone(), Repr::F64);
+            let rv = self.rt_call("ts_record_keys", vec![subject], arr_ty.clone(), Repr::F64);
             let keys = self.into_temp(rv, arr_ty, Repr::F64);
             return self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false);
         }
@@ -2261,8 +2249,11 @@ impl<'a> Builder<'a> {
                 // same way falling off the end does, so it owes the same
                 // disposal. Nothing is in flight on this path, so a disposal
                 // that throws is the error the scope leaves with.
-                Cleanup::Dispose { local, ty } => {
-                    self.dispose_sequence(local, &ty, false)?;
+                Cleanup::Dispose { local, ty, unwind_depth } => {
+                    let handlers = self.unwind.split_off(unwind_depth);
+                    let built = self.dispose_sequence(local, &ty, false);
+                    self.unwind.extend(handlers);
+                    built?;
                 }
             }
         }

@@ -9707,7 +9707,7 @@ fn key_index(s: &str) -> Option<u64> {
     if s.len() > 1 && s.starts_with('0') {
         return None;
     }
-    s.parse().ok()
+    s.parse::<u64>().ok().filter(|&index| index < u32::MAX as u64)
 }
 
 /// JavaScript's own property order: an integer-like key comes first and in

@@ -38,6 +38,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_clear", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_size", "double", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_own_names", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_record_keys", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_record_values", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_record_own_names", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_keys", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_values", "ptr", &["ptr"], Flag::NOUNWIND),
     // The walk in place a `for...of` over a table is: the next live position

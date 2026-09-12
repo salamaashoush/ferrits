@@ -1670,10 +1670,13 @@ void *tsi_json_try(TsString *text, char *err, size_t err_cap) {
 // stringifies a document a million deep, and recursion here would be a stack
 // overflow on what it parsed.
 
+enum { JSON_W_ARRAY, JSON_W_OBJECT, JSON_W_ORDERED_OBJECT };
+
 typedef struct {
   void *box;
+  TsArray *order;
   int64_t i;
-  int32_t is_obj;
+  int32_t kind;
 } JsonW;
 
 void ts_json_unknown(void *w, void *v) {
@@ -1723,8 +1726,9 @@ void ts_json_unknown(void *w, void *v) {
         cap = grown;
       }
       st[n].box = bare;
+      st[n].order = is_obj ? tsi_record_order(bare) : NULL;
       st[n].i = 0;
-      st[n].is_obj = is_obj;
+      st[n].kind = st[n].order ? JSON_W_ORDERED_OBJECT : is_obj ? JSON_W_OBJECT : JSON_W_ARRAY;
       n++;
     }
 
@@ -1736,13 +1740,29 @@ void ts_json_unknown(void *w, void *v) {
         return;
       }
       JsonW *f = &st[n - 1];
-      if (f->is_obj) {
+      if (f->kind == JSON_W_OBJECT) {
         TsString *key = NULL;
         void *val = NULL;
         int64_t slots = tsi_map_slots(f->box);
         while (f->i < slots && !tsi_map_at(f->box, f->i, &key, &val)) f->i++;
         if (f->i == slots) {
           ts_json_obj_close(w);
+          n--;
+          continue;
+        }
+        f->i++;
+        ts_json_key_str(w, key);
+        v = val;
+        break;
+      }
+      if (f->kind == JSON_W_ORDERED_OBJECT) {
+        TsString *key = NULL;
+        void *val = NULL;
+        int64_t slots = f->order->len;
+        while (f->i < slots && !tsi_map_at(f->box, tsi_record_position(f->order, f->i), &key, &val)) f->i++;
+        if (f->i == slots) {
+          ts_json_obj_close(w);
+          ts_array_drop(f->order);
           n--;
           continue;
         }

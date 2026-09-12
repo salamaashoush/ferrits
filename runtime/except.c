@@ -133,18 +133,12 @@ void ts_discard_exc(void) {
 // a compile error naming them rather than fields this class has slots for.
 // `crates/tsllvm/src/api/dispose.rs` is where both are declared and refused.
 //
-// Both arguments are borrowed: what let them go is the release the emitted
-// code already owes for each. A program with no `Error` class of its own has
+// The argument is borrowed: what lets it go is the release the emitted
+// code already owes. A program with no `Error` class of its own has
 // nothing to build, and the later error is what carries on, that being the one
 // a program with no error class could still have thrown.
-void *ts_suppress(void *newer, void *older) {
-  // Nothing to suppress: the body left cleanly and this disposal is the only
-  // thing that went wrong, so it is what the scope leaves with. `undefined` is
-  // the null pointer an `unknown` holds, which is what the emitted code seeds
-  // the slot with.
-  void *e = older ? tsi_error_named("SuppressedError",
-                                    "An error was suppressed during disposal")
-                  : NULL;
+void *ts_suppress(void *newer) {
+  void *e = tsi_error_named("SuppressedError", "An error was suppressed during disposal");
   if (!e) {
     if (newer && tsi_unknown_ops && tsi_unknown_ops->dup) tsi_unknown_ops->dup(newer);
     return newer;

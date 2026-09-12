@@ -336,8 +336,8 @@ impl<'a> Builder<'a> {
                 let open =
                     self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(open));
-                let ka = self.json_snapshot(v.clone(), "ts_map_keys", &Ty::Str, span)?;
-                let va = self.json_snapshot(v, "ts_map_values", &vt, span)?;
+                let ka = self.json_snapshot(v.clone(), "ts_record_keys", &Ty::Str, span)?;
+                let va = self.json_snapshot(v, "ts_record_values", &vt, span)?;
                 let vr = self.a.elem_repr(&vt);
                 let len = self.into_temp(
                     RValue::Len(Operand::Copy(Place::Local(ka))),

@@ -202,8 +202,7 @@ impl<'a> Builder<'a> {
         };
         let (rv, at, ar) = self.expr(arg)?;
         let o = self.materialise(rv, at.clone(), ar);
-        // A record's keys, values and pairs are the table's, in insertion
-        // order, which is the order a JavaScript object enumerates in too.
+        // Array indices precede other strings in a record, unlike a Map.
         if let Ty::Dict(v) = at.inner() {
             let v = (**v).clone();
             let rv = match prop {
@@ -213,10 +212,10 @@ impl<'a> Builder<'a> {
                         _ => Ty::Void,
                     };
                     self.runtime_array(&e, prop, c.span)?;
-                    let helper = if own_names { "ts_map_own_names" } else if prop == "keys" { "ts_map_keys" } else { "ts_map_values" };
+                    let helper = if own_names { "ts_record_own_names" } else if prop == "keys" { "ts_record_keys" } else { "ts_record_values" };
                     self.rt_call(helper, vec![o], ty.clone(), repr)
                 }
-                "entries" => self.map_entries(o, &Ty::Str, &v, c.span)?,
+                "entries" => self.zip_entries(o, "ts_record_keys", "ts_record_values", &Ty::Str, &v, c.span)?,
                 other => {
                     return err(
                         self.file,

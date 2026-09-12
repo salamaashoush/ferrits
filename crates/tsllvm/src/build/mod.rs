@@ -71,7 +71,7 @@ enum Cleanup<'x> {
     /// A `using` binding, disposed at every way out of the scope that declared
     /// it. The stack is walked innermost first, which is the reverse
     /// declaration order the specification asks for.
-    Dispose { local: LocalId, ty: Ty },
+    Dispose { local: LocalId, ty: Ty, unwind_depth: usize },
 }
 
 /// The runtime helpers one stepping loop is written against.

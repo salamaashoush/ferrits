@@ -783,11 +783,10 @@ typedef struct TsMap {
   int32_t rc;
   int32_t kind;
   int32_t key_kind;
-  // Whether this table stands for an object made without a prototype, which
-  // node prints as `[Object: null prototype] { ... }` and a program can see.
-  // `querystring.parse` is what answers one. It sits in the four bytes the
-  // alignment of `len` was already spending, so a table costs no more for it.
-  int32_t null_proto;
+  // Bit zero is the null prototype. The rest cache an ordered slot count:
+  // appending invalidates by changing `used`, without work on that path.
+  // Compaction and clear must invalidate before reusing a previous slot count.
+  uint32_t flags;
   int64_t len;       // live entries
   int64_t used;      // entries array occupancy, including tombstones
   int64_t cap;
@@ -802,6 +801,11 @@ typedef struct TsMap {
   MapEntry inline_entries[TS_MAP_INLINE];
   int64_t inline_index[TS_MAP_INDEX_INLINE];
 } TsMap;
+
+static void map_forget_order(TsMap *m) {
+  uint32_t flags = __atomic_load_n(&m->flags, __ATOMIC_RELAXED);
+  __atomic_store_n(&m->flags, flags & 1u, __ATOMIC_RELAXED);
+}
 
 static void map_release_entry(TsMap *m, MapEntry *e) {
   if (m->key_kind == TS_MAP_KEY_STR) ts_str_drop(e->ks);
@@ -1070,8 +1074,8 @@ static int32_t map_kind(int32_t key_kind, const TsElemOps *kops,
   return (int32_t)(TS_OBJ_MAP | (children ? TS_TRACED : 0));
 }
 
-void tsi_map_null_proto(TsMap *m) { m->null_proto = 1; }
-int32_t ts_map_is_null_proto(const TsMap *m) { return m->null_proto; }
+void tsi_map_null_proto(TsMap *m) { __atomic_fetch_or(&m->flags, 1u, __ATOMIC_RELAXED); }
+int32_t ts_map_is_null_proto(const TsMap *m) { return (int32_t)(__atomic_load_n(&m->flags, __ATOMIC_RELAXED) & 1u); }
 
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {
   // Only the index has to arrive zeroed, a zero there meaning an empty slot.
@@ -1084,7 +1088,7 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
   m->rc = 1;
   m->kind = map_kind(key_kind, kops, vops);
   m->key_kind = key_kind;
-  m->null_proto = 0;
+  m->flags = 0;
   m->kops = kops;
   m->vops = vops;
   m->property_get = NULL;
@@ -1120,6 +1124,7 @@ refill:;
 }
 
 static void map_compact(TsMap *m) {
+  map_forget_order(m);
   int64_t w = 0;
   for (int64_t i = 0; i < m->used; i++)
     if (m->entries[i].live) m->entries[w++] = m->entries[i];
@@ -1589,6 +1594,7 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
 }
 
 void ts_map_clear(TsMap *m) {
+  map_forget_order(m);
   for (int64_t i = 0; i < m->used; i++) {
     if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
     m->entries[i].live = 0;
@@ -1805,7 +1811,7 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   d->key_kind = m->key_kind;
   // Node's clone answers an ordinary object for one made without a prototype,
   // the copy getting `%Object.prototype%` whatever the source had.
-  d->null_proto = 0;
+  d->flags = 0;
   d->len = m->len;
   d->used = m->used;
   d->cap = m->cap;
@@ -1865,7 +1871,10 @@ void tsi_map_put_entry(TsMap *m, int64_t i, void *ks, void *val) {
 
 // The key alone, for a copy whose value is not a pointer and was carried
 // over as the word it is.
-void tsi_map_put_key(TsMap *m, int64_t i, void *ks) { m->entries[i].ks = ks; }
+void tsi_map_put_key(TsMap *m, int64_t i, void *ks) {
+  map_forget_order(m);
+  m->entries[i].ks = ks;
+}
 
 // The value as the word the slot holds, which is a number's bits or a
 // pointer, for a copy that must not know which.
@@ -1894,6 +1903,86 @@ static TsArray *map_keys(TsMap *m, int all) {
 
 TsArray *ts_map_keys(TsMap *m) { return map_keys(m, 0); }
 TsArray *ts_map_own_names(TsMap *m) { return map_keys(m, 1); }
+
+static uint32_t record_index(TsString *key) {
+  int64_t len = key->len;
+  if (len == 0) return UINT32_MAX;
+  const unsigned char *bytes = (const unsigned char *)tsi_bytes(key);
+  if (bytes[0] < '0' || bytes[0] > '9') return UINT32_MAX;
+  if (len > 10) return UINT32_MAX;
+  if (len > 1 && bytes[0] == '0') return UINT32_MAX;
+  uint64_t index = 0;
+  for (int64_t i = 0; i < len; i++) {
+    if (bytes[i] < '0' || bytes[i] > '9') return UINT32_MAX;
+    index = index * 10 + bytes[i] - '0';
+  }
+  return index < UINT32_MAX ? (uint32_t)index : UINT32_MAX;
+}
+
+static int record_order_compare(const void *a, const void *b) {
+  const TsPropertyOrder *left = a, *right = b;
+  if (left->index != right->index) return left->index < right->index ? -1 : 1;
+  return (left->position > right->position) - (left->position < right->position);
+}
+
+__attribute__((noinline, cold)) static TsArray *record_order_slow(TsMap *m) {
+  uint32_t previous = 0;
+  int ordered = 1;
+  for (int64_t i = 0; i < m->used; i++) {
+    if (!m->entries[i].live) continue;
+    uint32_t index = record_index(m->entries[i].ks);
+    if (index < previous) {
+      ordered = 0;
+      break;
+    }
+    previous = index;
+  }
+  if (ordered) {
+    if (m->used <= INT32_MAX) {
+      uint32_t flags = __atomic_load_n(&m->flags, __ATOMIC_RELAXED);
+      flags = (flags & 1u) | ((uint32_t)m->used << 1);
+      __atomic_store_n(&m->flags, flags, __ATOMIC_RELAXED);
+    }
+    return NULL;
+  }
+  TsArray *order = ts_array_new(sizeof(TsPropertyOrder), 0, NULL);
+  for (int64_t i = 0; i < m->used; i++) {
+    if (!m->entries[i].live) continue;
+    TsPropertyOrder *entry = ts_array_push_slot(order);
+    entry->index = record_index(m->entries[i].ks);
+    entry->position = i;
+  }
+  qsort(order->data, (size_t)order->len, sizeof(TsPropertyOrder), record_order_compare);
+  return order;
+}
+
+TsArray *tsi_record_order(TsMap *m) {
+  uint32_t flags = __atomic_load_n(&m->flags, __ATOMIC_RELAXED);
+  if ((int64_t)(flags >> 1) == m->used) return NULL;
+  return record_order_slow(m);
+}
+
+static TsArray *record_snapshot(TsMap *m, int values, int all) {
+  const TsElemOps *ops = values ? m->vops : &ts_elem_str;
+  int64_t width = tsi_elem_width(ops);
+  TsArray *a = ts_array_new(width, 0, ops);
+  TsArray *order = tsi_record_order(m);
+  int64_t len = order ? order->len : m->used;
+  for (int64_t i = 0; i < len; i++) {
+    const MapEntry *entry = &m->entries[tsi_record_position(order, i)];
+    if (!entry->live || (!all && !entry->enumerable)) continue;
+    void *slot = ts_array_push_slot(a);
+    if (values) memcpy(slot, &entry->val, (size_t)width);
+    else ts_store_ptr(slot, entry->ks);
+  }
+  ts_array_drop(order);
+  array_retain_all(a);
+  return a;
+}
+
+TsArray *ts_record_keys(TsMap *m) { return record_snapshot(m, 0, 0); }
+TsArray *ts_record_values(TsMap *m) { return record_snapshot(m, 1, 0); }
+TsArray *ts_record_own_names(TsMap *m) { return record_snapshot(m, 0, 1); }
 
 TsArray *ts_map_values(TsMap *m) {
   // At the width the compiled code reads the element back at, which for a

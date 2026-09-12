@@ -727,8 +727,8 @@ impl<'a> Builder<'a> {
                     Repr::Int,
                 );
                 self.emit(StmtKind::Eval(begin));
-                let ka = self.ins_snapshot(o.clone(), "ts_map_keys", &Ty::Str)?;
-                let va = self.ins_snapshot(o, "ts_map_values", &vt)?;
+                let ka = self.ins_snapshot(o.clone(), "ts_record_keys", &Ty::Str)?;
+                let va = self.ins_snapshot(o, "ts_record_values", &vt)?;
                 let vr = self.a.elem_repr(&vt);
                 self.ins_pairs(ka, va, &Ty::Str, Repr::F64, &vt, vr, depth, true)?;
                 call0(self, "ts_ins_end");
