@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser callbacks</title>
+<pre id="output"></pre>
+<pre id="measurement"></pre>
+<script type="module">
+import { run } from "./tsllvm.js";
+
+const instantiate = WebAssembly.instantiate;
+let initialMemory = 0;
+WebAssembly.instantiate = async (...args) => {
+  const instance = await instantiate(...args);
+  initialMemory = instance.exports.memory.buffer.byteLength;
+  return instance;
+};
+
+try {
+  const host = await run("./callbacks.wasm", {
+    args: [new URLSearchParams(location.search).get("count") ?? "1000000"],
+    output: document.getElementById("output"),
+  });
+  while (!host.finished) await new Promise((resolve) => setTimeout(resolve, 10));
+  const result = {
+    browser: navigator.userAgent,
+    initialMemory,
+    finalMemory: host.memory?.buffer.byteLength,
+    exitCode: host.exitCode,
+  };
+  document.getElementById("measurement").textContent = JSON.stringify(result, null, 2);
+} finally {
+  WebAssembly.instantiate = instantiate;
+}
+</script>

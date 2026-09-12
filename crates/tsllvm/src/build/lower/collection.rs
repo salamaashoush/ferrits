@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::Cx;
+pub(in crate::build) use crate::api::map::Walk;
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn collection_query(&mut self, collection: &Ty) -> R<String> {
@@ -46,14 +47,14 @@ impl<'a> Builder<'a> {
             }
             let (rv, ty, repr) = self.convert(RValue::Use(key), Ty::Unknown, Repr::F64, &key_ty, Repr::F64);
             let key = self.materialise(rv, ty, repr);
-            let (kn, ks) = self.map_key(key, &key_ty);
+            let key = self.map_key(key, &key_ty);
             let deleting = self.into_temp(RValue::Binary(BinOp::Eq, operation.clone(),
                 Operand::Const(Const::Int(2))), Ty::Bool, Repr::Int);
             let delete = self.fresh();
             let read = self.fresh();
             self.terminate(Term::If { cond: deleting, then: delete, else_: read });
             self.start(delete);
-            let deleted = self.collection_lookup("delete", receiver.clone(), (kn.clone(), ks.clone()),
+            let deleted = self.collection_lookup("delete", receiver.clone(), key.clone(),
                 &value_ty, (&Ty::Bool, Repr::Int));
             let (rv, ty, repr) = self.convert(deleted, Ty::Bool, Repr::Int, &Ty::Unknown, Repr::F64);
             let value = self.materialise(rv, ty, repr);
@@ -67,14 +68,14 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::If { cond: get, then: value, else_: has });
                 self.start(value);
                 let held = value_ty.clone().opt();
-                let rv = self.collection_lookup("get", receiver.clone(), (kn.clone(), ks.clone()),
+                let rv = self.collection_lookup("get", receiver.clone(), key.clone(),
                     &value_ty, (&held, Repr::F64));
                 let (rv, ty, repr) = self.convert(rv, held, Repr::F64, &Ty::Unknown, Repr::F64);
                 let value = self.materialise(rv, ty, repr);
                 self.terminate(Term::Return(Some(value)));
                 self.start(has);
             }
-            let rv = self.collection_lookup("has", receiver, (kn, ks), &value_ty, (&Ty::Bool, Repr::Int));
+            let rv = self.collection_lookup("has", receiver, key, &value_ty, (&Ty::Bool, Repr::Int));
             let (rv, ty, repr) = self.convert(rv, Ty::Bool, Repr::Int, &Ty::Unknown, Repr::F64);
             let value = self.materialise(rv, ty, repr);
             self.terminate(Term::Return(Some(value)));
@@ -85,100 +86,181 @@ impl<'a> Builder<'a> {
         Ok(name)
     }
 
-    /// `forEach`, over the snapshots `entries` and `for...of` already walk.
+    /// `forEach`, as the walk in place `for...of` is, with the callback as
+    /// the body.
     ///
     /// A set's callback is handed its element twice, a map's the value and
     /// then the key, which is the order the standard gives every collection
     /// and the opposite of the one a destructured `for...of` reads in.
-    ///
-    /// The snapshot is what makes this the same walk `for (const x of m)` is,
-    /// and it carries the same difference from node: an entry added by the
-    /// callback is not visited, where node visits it. `ROADMAP.md` names that
-    /// once for both rather than this having a second answer.
     fn collection_for_each(
         &mut self,
         recv: Operand,
         cb: Operand,
-        kty: &Ty,
-        vty: &Ty,
+        cty: &Ty,
         is_set: bool,
         span: Span,
     ) -> R<()> {
-        self.runtime_array(kty, "walking a collection", span)?;
-        let kt = Ty::Array(Box::new(kty.clone()));
-        let krv = self.rt_call("ts_map_keys", vec![recv.clone()], kt.clone(), Repr::F64);
-        let keys = self.materialise(krv, kt, Repr::F64);
-        let Some(kbase) = keys.local() else {
-            return err(self.file, span, "this collection is not supported yet in the MIR builder");
-        };
-        // A set holds no value beside its key, so there is nothing to snapshot
-        // and the callback is handed the key twice.
-        let vals = if is_set {
-            None
-        } else {
-            self.runtime_array(vty, "walking a collection", span)?;
-            let vt = Ty::Array(Box::new(vty.clone()));
-            let vrv = self.rt_call("ts_map_values", vec![recv], vt.clone(), Repr::F64);
-            let v = self.materialise(vrv, vt, Repr::F64);
-            match v.local() {
-                Some(b) => Some(b),
-                None => {
-                    return err(
-                        self.file,
-                        span,
-                        "this collection is not supported yet in the MIR builder",
-                    );
-                }
-            }
-        };
+        let walk = if is_set { Walk::Keys } else { Walk::Entries };
+        self.walk_table(recv, cty, walk, span, |b, item, _, _| {
+            let (v, k) = match item {
+                WalkItem::Key(k, _) => (k.clone(), k),
+                WalkItem::Value(v, _) => (v.clone(), v),
+                WalkItem::Entry { key, val, .. } => (val, key),
+            };
+            let call = b.closure_call(Callee::Closure(cb), vec![v, k], 2, Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(call));
+            Ok(())
+        })
+    }
 
-        let len = self.into_temp(RValue::Len(keys), Ty::Num, Repr::Int);
-        let idx = self.body.new_temp(Ty::Num, Repr::Int);
-        self.emit(StmtKind::Assign(
-            Place::Local(idx),
-            RValue::Use(Operand::Const(Const::Int(0))),
-        ));
+    /// The loop a walk over a table in place is, with its body written by the
+    /// caller: `for...of` binds the item and `forEach` calls the callback.
+    ///
+    /// The position is the loop's rather than a cursor's, so a `set` in the
+    /// body that moves the entries is a reload on the next turn and an entry
+    /// it appended is reached, which is what node does. `open` and `close`
+    /// bracket the loop so a `delete` inside it leaves the positions alone;
+    /// the close is a cleanup, so a `return` runs it, and the pad after the
+    /// body runs it for a throw. What the body reads is the entry's own
+    /// fields through interior pointers borrowing the table, exactly as a
+    /// lookup's slot does, so a body that touches nothing keeps nothing.
+    ///
+    /// The body starts in the turn's block, is handed the loop's head and
+    /// end for `continue` and `break`, and may leave its block open or
+    /// terminated.
+    pub(in crate::build) fn walk_table(
+        &mut self,
+        recv: Operand,
+        cty: &Ty,
+        walk: Walk,
+        span: Span,
+        body: impl FnOnce(&mut Self, WalkItem, BlockId, BlockId) -> R<()>,
+    ) -> R<()> {
+        let (kty, vty, is_set) = match cty.inner() {
+            Ty::Map(k, v) => ((**k).clone(), (**v).clone(), false),
+            Ty::Set(e) => ((**e).clone(), (**e).clone(), true),
+            Ty::Dict(v) => (Ty::Str, (**v).clone(), false),
+            other => return err(self.file, span, format!("`{other}` is not a table to walk")),
+        };
+        self.walk_entries(recv, kty, vty, is_set, walk, span, body)
+    }
+
+    /// The walk itself, over a table whose key and value types the caller
+    /// names: a record is a table of strings under another type.
+    fn walk_entries(
+        &mut self,
+        recv: Operand,
+        kty: Ty,
+        vty: Ty,
+        is_set: bool,
+        walk: Walk,
+        span: Span,
+        body: impl FnOnce(&mut Self, WalkItem, BlockId, BlockId) -> R<()>,
+    ) -> R<()> {
+        if recv.local().is_none() {
+            return err(self.file, span, "walking a table needs it in a local");
+        }
+
+        let open = self.rt_call("ts_map_walk_open", vec![recv.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(open));
+        let pos = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(pos), RValue::Use(Operand::Const(Const::Int(0)))));
         let head = self.fresh();
-        let body_b = self.fresh();
-        let exit = self.fresh();
+        let turn = self.fresh();
+        let end = self.fresh();
         self.terminate(Term::Goto(head));
 
         self.start(head);
+        let next = self.rt_call(
+            "ts_map_walk_next",
+            vec![recv.clone(), Operand::Copy(Place::Local(pos))],
+            Ty::Num,
+            Repr::Int,
+        );
+        let at = self.into_temp(next, Ty::Num, Repr::Int);
         let more = self.into_temp(
-            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+            RValue::Binary(BinOp::Ge, at.clone(), Operand::Const(Const::Int(0))),
             Ty::Bool,
             Repr::Int,
         );
-        self.terminate(Term::If { cond: more, then: body_b, else_: exit });
+        self.terminate(Term::If { cond: more, then: turn, else_: end });
 
-        self.start(body_b);
-        let at = || Box::new(Operand::Copy(Place::Local(idx)));
-        let k = self.into_temp(
-            RValue::Load(Place::Index { base: kbase, index: at() }),
-            kty.clone(),
-            Repr::F64,
-        );
-        let v = match vals {
-            Some(vbase) => self.into_temp(
-                RValue::Load(Place::Index { base: vbase, index: at() }),
-                vty.clone(),
-                Repr::F64,
-            ),
-            None => k.clone(),
-        };
-        let call = self.closure_call(Callee::Closure(cb), vec![v, k], 2, Ty::Void, Repr::Int);
-        self.emit(StmtKind::Eval(call));
+        self.start(turn);
         self.emit(StmtKind::Assign(
-            Place::Local(idx),
-            RValue::Binary(
-                BinOp::Add,
-                Operand::Copy(Place::Local(idx)),
-                Operand::Const(Const::Int(1)),
-            ),
+            Place::Local(pos),
+            RValue::Binary(BinOp::Add, at.clone(), Operand::Const(Const::Int(1))),
         ));
+        let close_pad = self.fresh();
+        self.body.blocks[close_pad as usize].catches = true;
+        self.unwind.push(close_pad);
+        let depth = self.cleanups.len();
+        self.cleanups.push(Cleanup::Iterator { value: recv.clone(), close: "ts_map_walk_close" });
+        // A set's value is its key, so a walk over one reads the key alone
+        // whatever it was asked for.
+        let item = match walk {
+            Walk::Keys => WalkItem::Key(self.walk_key(&recv, at, &kty), kty),
+            Walk::Values if is_set => WalkItem::Value(self.walk_key(&recv, at, &kty), kty),
+            Walk::Values => WalkItem::Value(self.walk_val(&recv, at, &vty), vty),
+            Walk::Entries => {
+                let key = self.walk_key(&recv, at.clone(), &kty);
+                let val = if is_set { key.clone() } else { self.walk_val(&recv, at, &vty) };
+                WalkItem::Entry { key, kty, val, vty }
+            }
+        };
+        body(self, item, head, end)?;
         self.terminate(Term::Goto(head));
-        self.start(exit);
+        self.unwind.pop();
+        self.start(close_pad);
+        self.close_iterator_on_throw(recv, "ts_map_walk_close")?;
+
+        self.start(end);
+        self.run_cleanups(depth)?;
+        self.cleanups.truncate(depth);
         Ok(())
+    }
+
+    /// The key of the entry at `at`, read through the field that holds it: a
+    /// number key is the double in `kn`, and every other kind is the word in
+    /// `ks`, which is the key as the program holds it.
+    fn walk_key(&mut self, recv: &Operand, at: Operand, kty: &Ty) -> Operand {
+        // An optional number's table is keyed by objects for the table's
+        // purposes, and its key is still the double in `kn`: see `map_key`.
+        let optional_number = matches!(kty, Ty::Opt(inner, _) if inner.is_num());
+        if key_kind(kty) == 0 || optional_number {
+            let read_as = if optional_number { kty.clone() } else { Ty::Num };
+            let slot = self.slot_temp(read_as.clone(), Repr::F64, recv);
+            let call = self.rt_call("ts_map_walk_kn", vec![recv.clone(), at], Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(slot), call));
+            let k = self.into_temp(RValue::Load(Place::Cell(slot)), read_as, Repr::F64);
+            if kty.is_bool() {
+                return self.into_temp(
+                    RValue::Binary(BinOp::Ne, k, Operand::Const(Const::F64(0f64.to_bits()))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+            }
+            return k;
+        }
+        let slot = self.slot_temp(kty.clone(), Repr::F64, recv);
+        let call = self.rt_call("ts_map_walk_ks", vec![recv.clone(), at], Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        self.into_temp(RValue::Load(Place::Cell(slot)), kty.clone(), Repr::F64)
+    }
+
+    /// The value of the entry at `at`, read the way a lookup's hit reads its
+    /// slot: a counted value as itself, anything else as the bits the store
+    /// wrote.
+    fn walk_val(&mut self, recv: &Operand, at: Operand, vty: &Ty) -> Operand {
+        let held = crate::rc::runtime_counts(vty);
+        let (slot_ty, slot_repr) = if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
+        let slot = self.slot_temp(slot_ty, slot_repr, recv);
+        let call = self.rt_call("ts_map_walk_val", vec![recv.clone(), at], Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        if held {
+            return self.into_temp(RValue::Load(Place::Cell(slot)), vty.clone(), Repr::F64);
+        }
+        let bits = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::Int);
+        self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64)
     }
 
     /// The entries `new Map(...)` and `new Set(...)` were written with.
@@ -221,10 +303,9 @@ impl<'a> Builder<'a> {
                     return err(self.file, span, "a hole in a collection's entries has no value");
                 };
                 if is_set {
-                    let (rv, t, r) = self.expr_as(e, kty, Repr::F64)?;
-                    let o = self.materialise(rv, t, r);
-                    let (kn, ks) = self.map_key(o, kty);
-                    self.map_store(recv.clone(), kn, ks, None);
+                    let (rv, t, r) = self.expr(e)?;
+                    let key = self.map_key_from(rv, t, r, kty, false);
+                    self.map_store(recv.clone(), key, None);
                     continue;
                 }
                 // A pair written out is two expressions, so neither the tuple
@@ -242,12 +323,11 @@ impl<'a> Builder<'a> {
                 ) else {
                     return err(self.file, e.span(), "a `Map` entry is a key and a value");
                 };
-                let (krv, kt, kr) = self.expr_as(k, kty, Repr::F64)?;
-                let ko = self.materialise(krv, kt, kr);
-                let (kn, ks) = self.map_key(ko, kty);
+                let (krv, kt, kr) = self.expr(k)?;
+                let key = self.map_key_from(krv, kt, kr, kty, false);
                 let (vrv, vt, vr) = self.expr_as(v, vty, Repr::F64)?;
                 let vo = self.materialise(vrv, vt, vr);
-                self.map_store(recv.clone(), kn, ks, Some(vo));
+                self.map_store(recv.clone(), key, Some(vo));
             }
             return Ok(());
         }
@@ -314,10 +394,8 @@ impl<'a> Builder<'a> {
         let item =
             self.into_temp(RValue::Load(Place::Index { base, index: at() }), elem.clone(), er);
         if is_set {
-            let (o, t, r) = self.convert(RValue::Use(item), elem, er, kty, Repr::F64);
-            let o = self.materialise(o, t, r);
-            let (kn, ks) = self.map_key(o, kty);
-            self.map_store(recv.clone(), kn, ks, None);
+            let key = self.map_key_from(RValue::Use(item), elem, er, kty, false);
+            self.map_store(recv.clone(), key, None);
         } else {
             let Ty::Tuple(items) = elem.inner().clone() else {
                 return err(self.file, span, "a `Map`'s entries are `[key, value]` pairs");
@@ -351,12 +429,10 @@ impl<'a> Builder<'a> {
                 items[1].clone(),
                 vr,
             );
-            let (ko, kt, kr2) = self.convert(RValue::Use(k), items[0].clone(), kr, kty, Repr::F64);
-            let ko = self.materialise(ko, kt, kr2);
-            let (kn, ks) = self.map_key(ko, kty);
+            let key = self.map_key_from(RValue::Use(k), items[0].clone(), kr, kty, false);
             let (vo, vt, vr2) = self.convert(RValue::Use(v), items[1].clone(), vr, vty, Repr::F64);
             let vo = self.materialise(vo, vt, vr2);
-            self.map_store(recv.clone(), kn, ks, Some(vo));
+            self.map_store(recv.clone(), key, Some(vo));
         }
         self.emit(StmtKind::Assign(
             Place::Local(idx),
@@ -371,17 +447,57 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// `map.entries()` and `for...of` over a Map both want an array of `[K, V]`
-    /// pairs. The runtime builds the two snapshots but knows nothing of tuple
-    /// layouts, so the pairs are zipped here.
+    /// `map.entries()`, `Object.entries(record)` and `[...map]` all want an
+    /// array of `[K, V]` pairs. The runtime knows nothing of tuple layouts, so
+    /// the pairs are built here, by one walk over the entries in place: no
+    /// snapshot of either half, and a number value read as the double the
+    /// table holds rather than through an array whose element width the
+    /// program decided.
     pub(in crate::build) fn map_entries(&mut self, map: Operand, k: &Ty, v: &Ty, span: Span) -> R<RValue> {
-        self.zip_entries(map, "ts_map_keys", "ts_map_values", k, v, span)
+        let pair = Ty::tuple(vec![k.clone(), v.clone()]);
+        let arr_ty = Ty::Array(Box::new(pair.clone()));
+        let out = self.temp(arr_ty.clone(), Repr::F64);
+        let seed = self.rt_call(
+            "ts_array_new",
+            vec![Operand::Const(Const::Int(self.a.target.ptr_bytes as i64)), Operand::Const(Const::Int(0)), elem_ops_operand(&pair)],
+            arr_ty,
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), seed));
+        let out_o = Operand::Copy(Place::Local(out));
+        self.walk_entries(map, k.clone(), v.clone(), false, Walk::Entries, span, |b, item, _, _| {
+            let (tup, _) = item.element(b, span)?;
+            let slot = b.slot_temp(pair.clone(), Repr::F64, &out_o);
+            let call = b.rt_call("ts_array_push_slot", vec![out_o.clone()], pair.clone(), Repr::F64);
+            b.emit(StmtKind::Assign(Place::Local(slot), call));
+            b.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(tup)));
+            Ok(())
+        })?;
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
     }
 
-    /// The same, over whichever pair of helpers answers the two halves. A
-    /// `URLSearchParams` is the second caller: its keys and values are two
-    /// dense snapshots too, and what it takes to make pairs of them is the
-    /// tuple layout, which only the compiler has.
+    /// A `[K, V]` pair out of a table entry's two halves, at the layout the
+    /// tuple type has. A number key arrives as the double the table holds,
+    /// whatever the program's representation for one.
+    pub(in crate::build) fn table_pair(
+        &mut self, key: Operand, kty: &Ty, val: Operand, vty: &Ty, span: Span,
+    ) -> R<(Operand, Ty)> {
+        let items = vec![kty.clone(), vty.clone()];
+        let Some(&shape) = self.a.tuple_shape.get(&items) else {
+            return err(self.file, span, "this tuple type has no layout");
+        };
+        let kr = self.operand_repr(&key);
+        let key = self.coerce(key, kty.clone(), kr, Repr::F64);
+        let pair = Ty::tuple(items);
+        let tup = self.into_temp(RValue::tuple(shape, vec![key, val]), pair.clone(), Repr::F64);
+        Ok((tup, pair))
+    }
+
+    /// An array of `[K, V]` pairs zipped from two dense snapshots, the keys
+    /// and the values, over whichever pair of helpers answers them. A
+    /// `URLSearchParams` is what is left on this path: its two halves are
+    /// snapshots the runtime builds, and what it takes to make pairs of them
+    /// is the tuple layout, which only the compiler has.
     pub(in crate::build) fn zip_entries(
         &mut self,
         map: Operand,
@@ -415,7 +531,7 @@ impl<'a> Builder<'a> {
         let seed = self.rt_call(
             "ts_array_new",
             vec![
-                Operand::Const(Const::Int(8)),
+                Operand::Const(Const::Int(self.a.target.ptr_bytes as i64)),
                 len.clone(),
                 elem_ops_operand(&pair),
             ],
@@ -557,8 +673,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn map_store(
         &mut self,
         recv: Operand,
-        kn: Operand,
-        ks: Operand,
+        key: MapKey,
         value: Option<Operand>,
     ) {
         let bits = match value {
@@ -571,8 +686,31 @@ impl<'a> Builder<'a> {
                 }
             }
         };
-        let call = self.rt_call("ts_map_set_value", vec![recv, kn, ks, bits], Ty::Void, Repr::Int);
+        let call = match key {
+            MapKey::Int(k) => self.rt_call("ts_map_set_int", vec![recv, k, bits], Ty::Void, Repr::Int),
+            MapKey::F64(k) => self.rt_call("ts_map_set_f64", vec![recv, k, bits], Ty::Void, Repr::Int),
+            MapKey::Str(k) => self.rt_call("ts_map_set_str", vec![recv, k, bits], Ty::Void, Repr::Int),
+            key @ (MapKey::SumInt(..) | MapKey::SumF64(..) | MapKey::SumStr(..) | MapKey::Any { .. }) => {
+                let (kn, ks) = self.map_key_pair(key);
+                self.rt_call("ts_map_set_value", vec![recv, kn, ks, bits], Ty::Void, Repr::Int)
+            }
+        };
         self.emit(StmtKind::Eval(call));
+    }
+
+    /// The slot a key has, or null: the probe for the key's kind where the
+    /// table's is known, and the general one otherwise.
+    fn map_slot_call(&mut self, recv: Operand, key: MapKey, ty: Ty, repr: Repr) -> RValue {
+        let tag = |t: u8| Operand::Const(Const::Int(i64::from(t)));
+        match key {
+            MapKey::Int(k) => self.rt_call("ts_map_slot_int", vec![recv, k], ty, repr),
+            MapKey::F64(k) => self.rt_call("ts_map_slot_f64", vec![recv, k], ty, repr),
+            MapKey::Str(k) => self.rt_call("ts_map_slot_str", vec![recv, k], ty, repr),
+            MapKey::SumInt(k, t, _) => self.rt_call("ts_map_slot_sum_int", vec![recv, k, tag(t)], ty, repr),
+            MapKey::SumF64(k, t, _) => self.rt_call("ts_map_slot_sum_f64", vec![recv, k, tag(t)], ty, repr),
+            MapKey::SumStr(k, t, _) => self.rt_call("ts_map_slot_sum_str", vec![recv, k, tag(t)], ty, repr),
+            MapKey::Any { kn, ks } => self.rt_call("ts_map_slot", vec![recv, kn, ks], ty, repr),
+        }
     }
 
     /// Reading one entry back, as the value or `undefined` when the key is not
@@ -581,13 +719,12 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn map_read(
         &mut self,
         recv: Operand,
-        kn: Operand,
-        ks: Operand,
+        key: MapKey,
         vty: &Ty,
         ty: Ty,
         repr: Repr,
     ) -> RValue {
-        let call = self.rt_call("ts_map_slot", vec![recv.clone(), kn, ks], Ty::Num, Repr::Int);
+        let call = self.map_slot_call(recv.clone(), key, Ty::Num, Repr::Int);
         self.map_read_slot(recv, call, vty, ty, repr)
     }
 
@@ -648,7 +785,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn map_get_or_insert(
         &mut self,
         recv: Operand,
-        hashed: (Operand, Operand),
+        hashed: MapKey,
         key: Option<Operand>,
         vty: &Ty,
         made: Operand,
@@ -656,16 +793,11 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> RValue {
-        // The two halves the table hashes on, only one of which is live. They
-        // travel as the pair `map_key` answers rather than as two parameters,
-        // which is also what keeps this under clippy's argument count.
-        let (kn, ks) = hashed;
         let held = crate::rc::runtime_counts(vty);
         let (slot_ty, slot_repr) =
             if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
         let slot = self.slot_temp(slot_ty, slot_repr, &recv);
-        let call =
-            self.rt_call("ts_map_slot", vec![recv.clone(), kn.clone(), ks.clone()], Ty::Num, Repr::Int);
+        let call = self.map_slot_call(recv.clone(), hashed.clone(), Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(Place::Local(slot), call));
         let out = self.temp(ty.clone(), repr);
         let found = self.into_temp(
@@ -707,7 +839,7 @@ impl<'a> Builder<'a> {
         } else {
             made
         };
-        self.map_store(recv, kn, ks, Some(value.clone()));
+        self.map_store(recv, hashed, Some(value.clone()));
         let (conv, _, _) = self.convert(RValue::Use(value), vty.clone(), Repr::F64, &ty, repr);
         self.emit(StmtKind::Assign(Place::Local(out), conv));
         self.terminate(Term::Goto(join));
@@ -737,12 +869,33 @@ impl<'a> Builder<'a> {
             _ => return err(self.file, span, "not a collection"),
         };
         let is_set = matches!(base, Ty::Set(_));
-        if matches!(kty, Ty::Any | Ty::Unknown) && matches!(prop, "get" | "has" | "delete") {
+        // A `Map<any, any>` is what `instanceof` narrows an `unknown` to, and
+        // the table behind it may be of any kind; a map whose type names
+        // either half was built with exactly those operations, nothing
+        // narrower ever standing in for one, and takes the typed path.
+        let dynamic = matches!(kty, Ty::Any | Ty::Unknown) && matches!(vty, Ty::Any | Ty::Unknown);
+        if dynamic && matches!(prop, "get" | "has" | "delete") {
             let Some(key) = c.arguments.first().and_then(|a| a.as_expression()) else {
                 return err(self.file, span, format!("`{prop}` needs a key"));
             };
             let (rv, kt, kr) = self.expr(key)?;
             let key = self.materialise(rv, kt.clone(), kr);
+            // A number or a string finds its slot in a table of any kind
+            // without being boxed into the key the table would hold, so
+            // `has` is that probe, and `get` reads the slot back where the
+            // runtime can say what the values are.
+            if prop != "delete"
+                && let Some(slot) = self.dynamic_slot(recv.clone(), key.clone(), &kt, kr)
+            {
+                let found = self.into_temp(
+                    RValue::Binary(BinOp::Ne, Operand::Copy(Place::Local(slot)), Operand::Const(Const::Undef)),
+                    Ty::Bool, Repr::Int);
+                if prop == "has" {
+                    let (rv, _, _) = self.convert(RValue::Use(found), Ty::Bool, Repr::Int, &ty, repr);
+                    return Ok((rv, ty, repr));
+                }
+                return self.dynamic_get(recv, slot, found, (key, kt, kr), (base, &vty), (ty, repr));
+            }
             let matches = self.rt_call("ts_map_matches", vec![recv.clone(),
                 Operand::Const(Const::Int(2)), elem_ops_operand(&kty),
                 elem_ops_operand(if is_set { &Ty::Void } else { &vty })], Ty::Bool, Repr::Int);
@@ -756,13 +909,13 @@ impl<'a> Builder<'a> {
             let rv = if prop == "get" && matches!(kt, Ty::Num | Ty::NumSet(_)) {
                 let (rv, nt, nr) = self.convert(RValue::Use(key.clone()), kt.clone(), kr, &Ty::Num, Repr::F64);
                 let number = self.materialise(rv, nt, nr);
-                let call = self.rt_call("ts_map_slot_number", vec![recv.clone(), number], Ty::Num, Repr::Int);
+                let call = self.rt_call("ts_map_slot_any_f64", vec![recv.clone(), number], Ty::Num, Repr::Int);
                 self.map_read_slot(recv.clone(), call, &vty, ty.clone(), repr)
             } else {
                 let (rv, bt, br) = self.convert(RValue::Use(key.clone()), kt.clone(), kr, &Ty::Unknown, Repr::F64);
                 let boxed = self.materialise(rv, bt, br);
-                let (kn, ks) = self.map_key(boxed, &kty);
-                self.collection_lookup(prop, recv.clone(), (kn, ks), &vty, (&ty, repr))
+                let key = self.map_key(boxed, &kty);
+                self.collection_lookup(prop, recv.clone(), key, &vty, (&ty, repr))
             };
             self.emit(StmtKind::Assign(Place::Local(out), rv));
             self.terminate(Term::Goto(join));
@@ -790,16 +943,15 @@ impl<'a> Builder<'a> {
         );
         let key = match c.arguments.first().and_then(|a| a.as_expression()) {
             Some(e) if takes_key => {
-                let (rv, t, r) = self.expr_as(e, &kty, Repr::F64)?;
-                let o = self.materialise(rv, t, r);
-                Some(self.map_key(o, &kty))
+                let (rv, t, r) = self.expr(e)?;
+                Some(self.map_key_from(rv, t, r, &kty, !matches!(prop, "set" | "add")))
             }
             _ => None,
         };
 
         match prop {
             "set" | "add" => {
-                let Some((kn, ks)) = key else {
+                let Some(key) = key else {
                     return err(self.file, span, format!("`{prop}` needs a key"));
                 };
                 let value = if is_set {
@@ -811,17 +963,17 @@ impl<'a> Builder<'a> {
                     let (rv, t, r) = self.expr_as(e, &vty, Repr::F64)?;
                     Some(self.materialise(rv, t, r))
                 };
-                self.map_store(recv.clone(), kn, ks, value);
+                self.map_store(recv.clone(), key, value);
                 Ok((RValue::Use(recv), ty, repr))
             }
             "get" | "has" | "delete" => {
-                let Some((kn, ks)) = key else {
+                let Some(key) = key else {
                     return err(self.file, span, format!("`{prop}` needs a key"));
                 };
-                Ok((self.collection_lookup(prop, recv, (kn, ks), &vty, (&ty, repr)), ty, repr))
+                Ok((self.collection_lookup(prop, recv, key, &vty, (&ty, repr)), ty, repr))
             }
             "getOrInsert" | "getOrInsertComputed" => {
-                let Some((kn, ks)) = key else {
+                let Some(key) = key else {
                     return err(self.file, span, format!("`{prop}` needs a key"));
                 };
                 let computed = prop == "getOrInsertComputed";
@@ -855,7 +1007,7 @@ impl<'a> Builder<'a> {
                     None
                 };
                 let out = self.map_get_or_insert(
-                    recv, (kn, ks), key_arg, &vty, made, computed, ty.clone(), repr,
+                    recv, key, key_arg, &vty, made, computed, ty.clone(), repr,
                 );
                 Ok((out, ty, repr))
             }
@@ -873,7 +1025,7 @@ impl<'a> Builder<'a> {
                 )));
                 let (frv, ft, fr) = self.expr_as(e, &want, Repr::F64)?;
                 let cb = self.materialise(frv, ft, fr);
-                self.collection_for_each(recv, cb, &kty, &vty, is_set, span)?;
+                self.collection_for_each(recv, cb, base, is_set, span)?;
                 Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
             }
             "clear" => {
@@ -881,34 +1033,16 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(rv));
                 Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
             }
-            "entries" => {
-                let (kt, vt) = match base.inner() {
-                    Ty::Map(k, v) => ((**k).clone(), (**v).clone()),
-                    Ty::Set(t) => ((**t).clone(), (**t).clone()),
-                    _ => return err(self.file, span, "`entries` needs a collection"),
+            // The three views are cursors over the entries in place, so an
+            // entry added after the cursor was made is reached, as node's is.
+            "entries" | "keys" | "values" => {
+                let walk = match prop {
+                    "entries" => Walk::Entries,
+                    "keys" => Walk::Keys,
+                    _ => Walk::Values,
                 };
-                let pair = Ty::tuple(vec![kt.clone(), vt.clone()]);
-                let arr_ty = Ty::Array(Box::new(pair));
-                let rv = self.map_entries(recv, &kt, &vt, span)?;
-                let arr = self.materialise(rv, arr_ty, Repr::F64);
-                let rv = self.rt_call("ts_iter_new", vec![arr], ty.clone(), repr);
-                Ok((rv, ty, repr))
-            }
-            "keys" | "values" => {
-                let helper: &'static str = if prop == "keys" || is_set {
-                    "ts_map_keys"
-                } else {
-                    "ts_map_values"
-                };
-                self.runtime_array(&kty, prop, span)?;
-                let arr = self.into_temp(
-                    self.rt_call_args(helper, vec![recv]),
-                    Ty::Array(Box::new(kty)),
-                    Repr::F64,
-                );
-                self.used_rt.insert(helper);
-                let rv = self.rt_call("ts_iter_new", vec![arr], ty.clone(), repr);
-                Ok((rv, ty, repr))
+                let (rv, out) = self.map_view_iterator(recv, base, walk, span)?;
+                Ok((rv, out, Repr::F64))
             }
             other => err(self.file,
                 span,
@@ -917,47 +1051,557 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// `m.get(k)` on a `Map<any, any>` for a number or a string key, with the
+    /// slot already found: `undefined` where there is none, the value read as
+    /// the declared type where the table holds exactly that, boxed into an
+    /// `unknown` where its values have a shape one can hold, and through the
+    /// query the table's own type wrote for anything else.
+    fn dynamic_get(
+        &mut self, recv: Operand, slot: LocalId, found: Operand, (key, kt, kr): (Operand, Ty, Repr),
+        (base, vty): (&Ty, &Ty), (ty, repr): (Ty, Repr),
+    ) -> R<(RValue, Ty, Repr)> {
+        let out = self.temp(ty.clone(), repr);
+        let hit = self.fresh();
+        let miss = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: found, then: hit, else_: miss });
+        self.start(miss);
+        let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        // The slot is read as the value type where the table holds exactly
+        // that, which a table this type was declared with does and one that
+        // arrived through a wider type may not.
+        self.start(hit);
+        let vops = elem_ops_operand(vty);
+        let same = self.rt_call("ts_map_values_are", vec![recv.clone(), vops], Ty::Bool, Repr::Int);
+        let same = self.materialise(same, Ty::Bool, Repr::Int);
+        let direct = self.fresh();
+        let other = self.fresh();
+        self.terminate(Term::If { cond: same, then: direct, else_: other });
+        self.start(direct);
+        let rv = self.map_read_slot(recv.clone(), RValue::Use(Operand::Copy(Place::Local(slot))),
+            vty, ty.clone(), repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        // Values of a kind an `unknown` has a shape for are boxed here; a
+        // class or a narrower sum goes through the query the table's own type
+        // wrote, with the key boxed the way it takes.
+        self.start(other);
+        let adapt = self.fresh();
+        let boxable = self.rt_call("ts_map_values_boxable", vec![recv.clone()], Ty::Bool, Repr::Int);
+        let boxable = self.materialise(boxable, Ty::Bool, Repr::Int);
+        let build = self.fresh();
+        self.terminate(Term::If { cond: boxable, then: build, else_: adapt });
+        self.start(build);
+        let word = self.rt_call("ts_map_slot_unknown",
+            vec![recv.clone(), Operand::Copy(Place::Local(slot))], Ty::Num, Repr::Int);
+        let bits = self.into_temp(word, Ty::Num, Repr::Int);
+        let value = self.into_temp(RValue::FromBits(bits, Ty::Unknown), Ty::Unknown, Repr::F64);
+        let (rv, _, _) = self.convert(RValue::Use(value), Ty::Unknown, Repr::F64, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(adapt);
+        let (rv, bt, br) = self.convert(RValue::Use(key), kt, kr, &Ty::Unknown, Repr::F64);
+        let boxed = self.materialise(rv, bt, br);
+        let fallback = self.collection_query(base)?;
+        let rv = self.rt_call("ts_map_query", vec![recv, boxed,
+            Operand::Const(Const::Int(0)), Operand::Const(Const::FnRef(fallback))],
+            Ty::Unknown, Repr::F64);
+        let (rv, _, _) = self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
+    /// The slot a number or a string has in a table whose key kind the type
+    /// does not say, as a local borrowing the receiver; `None` for a key of
+    /// any other type, which has to be boxed to be looked up.
+    fn dynamic_slot(&mut self, recv: Operand, key: Operand, kt: &Ty, kr: Repr) -> Option<LocalId> {
+        if !primitive_key(kt) {
+            return None;
+        }
+        let call = if matches!(kt.inner(), Ty::Num | Ty::NumSet(_)) {
+            if kr == Repr::Int {
+                self.rt_call("ts_map_slot_any_int", vec![recv.clone(), key], Ty::Num, Repr::Int)
+            } else {
+                let (rv, nt, nr) = self.convert(RValue::Use(key), kt.clone(), kr, &Ty::Num, Repr::F64);
+                let number = self.materialise(rv, nt, nr);
+                self.rt_call("ts_map_slot_any_f64", vec![recv.clone(), number], Ty::Num, Repr::Int)
+            }
+        } else if matches!(kt.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+            self.rt_call("ts_map_slot_any_str", vec![recv.clone(), key], Ty::Num, Repr::Int)
+        } else {
+            return None;
+        };
+        let slot = self.slot_temp(Ty::Num, Repr::Int, &recv);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        Some(slot)
+    }
+
+    /// `m.get(k) as T | undefined` where the map's values are `any`, for a
+    /// `T` that is a number or a string: the slot without boxing the key, and
+    /// the value read as `T` by what the runtime says the table holds, with
+    /// the narrowing's own failure where it holds something else. Through
+    /// the general path the value was boxed into an `unknown` to be unboxed
+    /// by the cast, which on `benchmarks/core/map_dynamic.ts` was two
+    /// allocations and two calls a lookup.
+    ///
+    /// `None` where the shape is not this one, and the cast lowers as it did.
+    pub(in crate::build) fn dynamic_map_narrow(
+        &mut self, c: &'a CallExpression<'a>, want: &Ty,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let Expression::StaticMemberExpression(m) = &c.callee else { return Ok(None) };
+        if c.optional || m.optional || m.property.name.as_str() != "get" || c.arguments.len() != 1 {
+            return Ok(None);
+        }
+        let Some(key_expr) = c.arguments[0].as_expression() else { return Ok(None) };
+        let recv_ty = self.node_ty(m.object.node_id());
+        let Ty::Map(kty, vty) = recv_ty.inner() else { return Ok(None) };
+        if !matches!(**vty, Ty::Any | Ty::Unknown) || !matches!(**kty, Ty::Any | Ty::Unknown) {
+            return Ok(None);
+        }
+        let nullish = want.nullish().unwrap_or(crate::ty::Nullish { null: false, undef: false });
+        if !matches!(want.inner(), Ty::Num | Ty::Str) {
+            return Ok(None);
+        }
+        if !primitive_key(&self.node_ty(key_expr.node_id())) {
+            return Ok(None);
+        }
+        let (rrv, rt, rr) = self.expr(&m.object)?;
+        let recv = self.materialise(rrv, rt, rr);
+        let (krv, kt, kr) = self.expr(key_expr)?;
+        let key = self.materialise(krv, kt.clone(), kr);
+        let slot = self.dynamic_slot(recv.clone(), key, &kt, kr).expect("a number or a string key finds its slot");
+        let found = self.into_temp(
+            RValue::Binary(BinOp::Ne, Operand::Copy(Place::Local(slot)), Operand::Const(Const::Undef)),
+            Ty::Bool, Repr::Int);
+        let hit = self.fresh();
+        let miss = self.fresh();
+        let join = self.fresh();
+        let bad = self.fresh();
+        let good = self.fresh();
+        // The value as `T | null | undefined`, with the absence a miss is.
+        let full = want.inner().clone().opt_with(crate::ty::Nullish { null: true, undef: true });
+        let out = self.temp(full.clone(), Repr::F64);
+        self.terminate(Term::If { cond: found, then: hit, else_: miss });
+        self.start(miss);
+        let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &full, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(hit);
+        let read = self.dynamic_slot_read(recv, slot, want.inner(), bad);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(read)));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        // An absence the cast did not name is what the cast throws on, the
+        // same as the checked narrowing it stands in for.
+        let value = Operand::Copy(Place::Local(out));
+        let mut refused = Operand::Const(Const::Bool(false));
+        for (allowed, absent) in [(nullish.undef, Const::Undef), (nullish.null, Const::Null)] {
+            if allowed {
+                continue;
+            }
+            let hit_absent = self.into_temp(
+                RValue::Binary(BinOp::Eq, value.clone(), Operand::Const(absent)), Ty::Bool, Repr::Int);
+            refused = self.into_temp(RValue::Binary(BinOp::BitOr, refused, hit_absent), Ty::Bool, Repr::Int);
+        }
+        self.terminate(Term::If { cond: refused, then: bad, else_: good });
+        self.start(bad);
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        self.start(good);
+        let (rv, t, r) = self.convert_unguarded(RValue::Use(value), full, Repr::F64, want, Repr::F64);
+        Ok(Some((rv, t, r)))
+    }
+
+    /// What a slot of a `Map<any, any>` holds, read as `T | null | undefined`
+    /// for a `T` that is a number or a string, by what the runtime says the
+    /// table's values are. `bad` is taken for a slot holding anything else,
+    /// which is the narrowing's own failure.
+    fn dynamic_slot_read(&mut self, recv: Operand, slot: LocalId, to: &Ty, bad: BlockId) -> Operand {
+        let full = to.clone().opt_with(crate::ty::Nullish { null: true, undef: true });
+        let slot = Operand::Copy(Place::Local(slot));
+        let ok = self.fresh();
+        if to.is_num() {
+            let bits = self.rt_call("ts_map_slot_read_number", vec![recv, slot], Ty::Num, Repr::Int);
+            let bits = self.into_temp(bits, Ty::Num, Repr::Int);
+            let other = self.into_temp(
+                RValue::Binary(BinOp::Eq, bits.clone(), Operand::Const(Const::Int(crate::ty::MAP_NOT_A_NUMBER as i64))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond: other, then: bad, else_: ok });
+            self.start(ok);
+            return self.into_temp(RValue::FromBits(bits, full.clone()), full, Repr::F64);
+        }
+        let holds = self.rt_call("ts_map_slot_holds_string", vec![recv.clone(), slot.clone()], Ty::Bool, Repr::Int);
+        let holds = self.materialise(holds, Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: holds, then: ok, else_: bad });
+        self.start(ok);
+        let rv = self.rt_call("ts_map_slot_read_string", vec![recv, slot], full.clone(), Repr::F64);
+        self.into_temp(rv, full, Repr::F64)
+    }
+
+    /// `m.get(k) ?? d` and `r[k] ?? d`: the slot, and `d` where there is
+    /// none.
+    ///
+    /// Lowered apart, the lookup answers `T | undefined` as a number's spare
+    /// NaN or a null pointer and `??` tests for it, and the optimiser cannot
+    /// fold that test on the hit path because nothing tells it a stored
+    /// number is never the sentinel. Testing the slot instead is the same
+    /// question with an answer the optimiser can see: six instructions off
+    /// every turn of `benchmarks/core/map_typed.ts`, and the shape a counter
+    /// written as `counts[w] ?? 0` is.
+    ///
+    /// A cast over the lookup, `(m.get(k) as T | undefined) ?? d` on a map
+    /// whose values are `any`, is the same shape with the narrowing done on
+    /// the value the slot holds: an absence the cast allows is `d`, one it
+    /// does not is the cast's own failure, and a value of another type is
+    /// that failure too, exactly as the checked narrowing it stands in for.
+    /// Where the map's type says nothing about the table, the runtime reads
+    /// the slot as `T` by what its values are.
+    ///
+    /// `None` where the shape is not this one, and `??` lowers as it did.
+    pub(in crate::build) fn lookup_or(
+        &mut self, left: &'a Expression<'a>, right: &'a Expression<'a>, ty: &Ty, repr: Repr,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        // `as T | undefined` written over a lookup that already answers that
+        // is the programmer restating the type, and is read through; one that
+        // narrows is kept to be done on the value.
+        let mut left = left.without_parentheses();
+        let mut cast: Option<Ty> = None;
+        while let Expression::TSAsExpression(a) = left {
+            let (Some(to), Some(from)) = (self.node_ty_opt(a.node_id()), self.node_ty_opt(a.expression.node_id())) else {
+                return Ok(None);
+            };
+            if to != from {
+                if cast.is_some() {
+                    return Ok(None);
+                }
+                cast = Some(to);
+            }
+            left = a.expression.without_parentheses();
+        }
+        let (object, key_expr, kty, vty) = match left {
+            Expression::CallExpression(c) => {
+                let Expression::StaticMemberExpression(m) = &c.callee else { return Ok(None) };
+                if c.optional || m.optional || m.property.name.as_str() != "get" || c.arguments.len() != 1 {
+                    return Ok(None);
+                }
+                let Some(key_expr) = c.arguments[0].as_expression() else { return Ok(None) };
+                let Ty::Map(k, v) = self.node_ty(m.object.node_id()).inner().clone() else { return Ok(None) };
+                (&m.object, key_expr, *k, *v)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                if m.optional {
+                    return Ok(None);
+                }
+                let Ty::Dict(v) = self.node_ty(m.object.node_id()).inner().clone() else { return Ok(None) };
+                (&m.object, &m.expression, Ty::Str, *v)
+            }
+            _ => return Ok(None),
+        };
+        // Without a cast, a value that may itself be an absence still has to
+        // be tested; with one, the values have to be `any` and the cast a
+        // number or a string, which is what the runtime can read a slot as.
+        let narrow = match &cast {
+            None => {
+                if vty.nullish().is_some()
+                    || matches!(vty.inner(), Ty::Any | Ty::Unknown | Ty::Sum(_) | Ty::Void | Ty::Never)
+                {
+                    return Ok(None);
+                }
+                None
+            }
+            Some(to) => {
+                if !matches!(vty, Ty::Any | Ty::Unknown) || !matches!(to.inner(), Ty::Num | Ty::Str) {
+                    return Ok(None);
+                }
+                Some((to.inner().clone(), to.nullish().unwrap_or(crate::ty::Nullish { null: false, undef: false })))
+            }
+        };
+        let dynamic = matches!(kty, Ty::Any | Ty::Unknown) && matches!(vty, Ty::Any | Ty::Unknown);
+        // Decided before anything is built: a lowering that backed out after
+        // emitting the receiver would have the caller emit it a second time.
+        if dynamic && !primitive_key(&self.node_ty(key_expr.node_id())) {
+            return Ok(None);
+        }
+        let (rrv, rt, rr) = self.expr(object)?;
+        let recv = self.materialise(rrv, rt, rr);
+        let (krv, kt, kr) = self.expr(key_expr)?;
+        let slot = if dynamic {
+            let key = self.materialise(krv, kt.clone(), kr);
+            self.dynamic_slot(recv.clone(), key, &kt, kr).expect("a number or a string key finds its slot")
+        } else {
+            let key = self.map_key_from(krv, kt, kr, &kty, true);
+            let call = self.map_slot_call(recv.clone(), key, Ty::Num, Repr::Int);
+            let held = crate::rc::runtime_counts(&vty);
+            let (slot_ty, slot_repr) = if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
+            let slot = self.slot_temp(slot_ty, slot_repr, &recv);
+            self.emit(StmtKind::Assign(Place::Local(slot), call));
+            slot
+        };
+        let out = self.temp(ty.clone(), repr);
+        let found = self.into_temp(
+            RValue::Binary(BinOp::Ne, Operand::Copy(Place::Local(slot)), Operand::Const(Const::Undef)),
+            Ty::Bool, Repr::Int);
+        let hit = self.fresh();
+        let miss = self.fresh();
+        let join = self.fresh();
+        let bad = self.fresh();
+        self.terminate(Term::If { cond: found, then: hit, else_: miss });
+        self.start(hit);
+        match &narrow {
+            None => {
+                let held = crate::rc::runtime_counts(&vty);
+                let v = if held {
+                    self.into_temp(RValue::Load(Place::Cell(slot)), vty.clone(), Repr::F64)
+                } else {
+                    let bits = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::Int);
+                    self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64)
+                };
+                let (conv, _, _) = self.convert(RValue::Use(v), vty, Repr::F64, ty, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), conv));
+                self.terminate(Term::Goto(join));
+            }
+            Some((to, nullish)) if dynamic => {
+                let value = self.dynamic_slot_read(recv.clone(), slot, to, bad);
+                let full = to.clone().opt_with(crate::ty::Nullish { null: true, undef: true });
+                let arms = LookupArms { out, miss, bad, join };
+                self.absent_or_narrowed(value, &full, (to, *nullish), (ty, repr), arms);
+            }
+            Some((to, nullish)) => {
+                let v = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Unknown, Repr::F64);
+                let arms = LookupArms { out, miss, bad, join };
+                self.absent_or_narrowed(v, &Ty::Unknown, (to, *nullish), (ty, repr), arms);
+            }
+        }
+        self.start(bad);
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        self.start(miss);
+        // A key that is not there is `undefined`, which a cast naming no
+        // absence refuses before `??` could answer.
+        if narrow.as_ref().is_some_and(|(_, nullish)| !nullish.undef) {
+            self.terminate(Term::Goto(bad));
+        } else {
+            let (rrv, _, _) = self.expr_as(right, ty, repr)?;
+            self.emit(StmtKind::Assign(Place::Local(out), rrv));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(join);
+        Ok(Some((RValue::Use(Operand::Copy(Place::Local(out))), ty.clone(), repr)))
+    }
+
+    /// The hit arm of a cast over a lookup: an absence the cast allows takes
+    /// `??`'s right side, one it does not is the cast's failure, and a value
+    /// is narrowed to `T` with the failure on the same block.
+    fn absent_or_narrowed(
+        &mut self, value: Operand, of: &Ty, (to, nullish): (&Ty, crate::ty::Nullish),
+        (ty, repr): (&Ty, Repr), arms: LookupArms,
+    ) {
+        for (allowed, absent) in [(nullish.undef, Const::Undef), (nullish.null, Const::Null)] {
+            let is = self.into_temp(RValue::Binary(BinOp::Eq, value.clone(), Operand::Const(absent)), Ty::Bool, Repr::Int);
+            let next = self.fresh();
+            self.terminate(Term::If { cond: is, then: if allowed { arms.miss } else { arms.bad }, else_: next });
+            self.start(next);
+        }
+        if *of == Ty::Unknown {
+            let ok = self.narrow_test(&value, of, to).expect("a number or a string narrows out of an unknown");
+            let good = self.fresh();
+            self.terminate(Term::If { cond: ok, then: good, else_: arms.bad });
+            self.start(good);
+        }
+        let (rv, t, r) = self.convert_unguarded(RValue::Use(value), of.clone(), Repr::F64, to, Repr::F64);
+        let narrowed = self.materialise(rv, t, r);
+        let (conv, _, _) = self.convert(RValue::Use(narrowed), to.clone(), Repr::F64, ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(arms.out), conv));
+        self.terminate(Term::Goto(arms.join));
+    }
+
     fn collection_lookup(
-        &mut self, prop: &str, recv: Operand, (kn, ks): (Operand, Operand),
+        &mut self, prop: &str, recv: Operand, key: MapKey,
         value: &Ty, (ty, repr): (&Ty, Repr),
     ) -> RValue {
         match prop {
-            "get" => self.map_read(recv, kn, ks, value, ty.clone(), repr),
+            "get" => self.map_read(recv, key, value, ty.clone(), repr),
             "has" => {
-                let rv = self.rt_call("ts_map_slot", vec![recv, kn, ks], Ty::Undef, Repr::F64);
+                let rv = self.map_slot_call(recv, key, Ty::Undef, Repr::F64);
                 let slot = self.materialise(rv, Ty::Undef, Repr::F64);
                 RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef))
             }
-            "delete" => self.rt_call("ts_map_delete", vec![recv, kn, ks], Ty::Bool, Repr::Int),
+            "delete" => {
+                let (kn, ks) = self.map_key_pair(key);
+                self.rt_call("ts_map_delete", vec![recv, kn, ks], Ty::Bool, Repr::Int)
+            }
             _ => unreachable!("a collection query is get, has or delete"),
         }
     }
 
-    /// A key travels as a number and a string; the table reads whichever it was
-    /// made for and ignores the other.
-    /// A key as the two forms the table takes: a number and a pointer, only
-    /// one of which the map reads.
+    /// A key as the table's typed entry points take it: a number at the
+    /// representation the program holds it, a string, or the general pair.
     ///
+    /// The pair is a number and a pointer, only one of which the map reads.
     /// An object goes in the pointer slot the way a string does, and the map
     /// compares it by identity rather than by its bytes. Coercing it to a
     /// number instead produced a `sitofp` of a pointer, which is IR that does
     /// not verify.
-    pub(in crate::build) fn map_key(&mut self, o: Operand, kty: &Ty) -> (Operand, Operand) {
+    pub(in crate::build) fn map_key(&mut self, o: Operand, kty: &Ty) -> MapKey {
         if kty.is_bool() {
-            return (self.bool_to_number(o, Repr::F64), Operand::Const(Const::Undef));
+            return MapKey::F64(self.bool_to_number(o, Repr::F64));
         }
+        // An optional number is a double with two NaNs spoken for, and it
+        // goes in the number half of the pair as the double it is: the
+        // pointer half is not sixty-four bits on every target.
         if matches!(kty, Ty::Opt(inner, _) if inner.is_num()) {
-            let bits = self.into_temp(RValue::ToBits(o), Ty::Num, Repr::Int);
-            let pointer = self.into_temp(RValue::FromBits(bits, Ty::Undef), Ty::Undef, Repr::F64);
-            return (Operand::Const(Const::F64(0)), pointer);
+            return MapKey::Any { kn: o, ks: Operand::Const(Const::Undef) };
         }
         if matches!(kty, Ty::Num | Ty::NumSet(_)) {
-            let held = self.operand_repr(&o);
-            let n = self.coerce(o, Ty::Num, held, Repr::F64);
-            return (n, Operand::Const(Const::Undef));
+            return match self.operand_repr(&o) {
+                Repr::Int => MapKey::Int(o),
+                held => MapKey::F64(self.coerce(o, Ty::Num, held, Repr::F64)),
+            };
         }
-        (Operand::Const(Const::F64(0)), o)
+        if matches!(kty, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+            return MapKey::Str(o);
+        }
+        MapKey::Any { kn: Operand::Const(Const::F64(0)), ks: o }
     }
+
+    /// A key from the value the program wrote, converted to the map's key type
+    /// at the representation it already has: a number the program holds as an
+    /// `i64` reaches the table as one, and hashes without a conversion.
+    ///
+    /// A number or a string looked up in a table keyed by a sum is probed
+    /// under the member's tag rather than boxed into the key the table would
+    /// hold, which for `Map<any, V>` was a cell allocated and freed per
+    /// lookup. A store keeps the key, so it boxes as before.
+    pub(in crate::build) fn map_key_from(&mut self, rv: RValue, ty: Ty, repr: Repr, kty: &Ty, lookup: bool) -> MapKey {
+        if lookup && matches!(kty.inner(), Ty::Sum(_) | Ty::Unknown | Ty::Any) {
+            let of = if matches!(kty.inner(), Ty::Any) { Ty::Unknown } else { kty.inner().clone() };
+            let primitive = match ty.inner() {
+                Ty::Num | Ty::NumSet(_) => Some(Ty::Num),
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(Ty::Str),
+                _ => None,
+            };
+            if let Some(member) = primitive
+                && let Some(tag) = self.tagged_member_for(&of, &member).and_then(|m| self.a.slot_of(&of, &m)).map(|(_, tag)| tag)
+            {
+                let (rv, t, r) = self.convert(rv, ty, repr, &member, if member.is_num() { repr } else { Repr::F64 });
+                let o = self.materialise(rv, t, r);
+                return match (member, r) {
+                    (Ty::Str, _) => MapKey::SumStr(o, tag, of),
+                    (_, Repr::Int) => MapKey::SumInt(o, tag, of),
+                    _ => MapKey::SumF64(o, tag, of),
+                };
+            }
+        }
+        let wr = if matches!(kty, Ty::Num | Ty::NumSet(_)) && ty.is_num() { repr } else { Repr::F64 };
+        let (rv, t, r) = self.convert(rv, ty, repr, kty, wr);
+        let o = self.materialise(rv, t, r);
+        self.map_key(o, kty)
+    }
+
+    /// The general pair for a typed key, for the helpers that take only that.
+    pub(in crate::build) fn map_key_pair(&mut self, key: MapKey) -> (Operand, Operand) {
+        match key {
+            MapKey::Int(k) => {
+                (self.coerce(k, Ty::Num, Repr::Int, Repr::F64), Operand::Const(Const::Undef))
+            }
+            MapKey::F64(k) => (k, Operand::Const(Const::Undef)),
+            MapKey::Str(k) => (Operand::Const(Const::F64(0)), k),
+            MapKey::SumInt(k, _, of) => {
+                let (rv, t, r) = self.convert(RValue::Use(k), Ty::Num, Repr::Int, &of, Repr::F64);
+                (Operand::Const(Const::F64(0)), self.materialise(rv, t, r))
+            }
+            MapKey::SumF64(k, _, of) => {
+                let (rv, t, r) = self.convert(RValue::Use(k), Ty::Num, Repr::F64, &of, Repr::F64);
+                (Operand::Const(Const::F64(0)), self.materialise(rv, t, r))
+            }
+            MapKey::SumStr(k, _, of) => {
+                let (rv, t, r) = self.convert(RValue::Use(k), Ty::Str, Repr::F64, &of, Repr::F64);
+                (Operand::Const(Const::F64(0)), self.materialise(rv, t, r))
+            }
+            MapKey::Any { kn, ks } => (kn, ks),
+        }
+    }
+}
+
+/// One turn of a walk over a table, as the loop asked for it: the key, the
+/// value, or both halves of the entry at the position, each read through an
+/// interior pointer borrowing the table, with the type it is read as. A
+/// number is a double either side, which is how the table holds it.
+pub(in crate::build) enum WalkItem {
+    Key(Operand, Ty),
+    Value(Operand, Ty),
+    Entry { key: Operand, kty: Ty, val: Operand, vty: Ty },
+}
+
+impl WalkItem {
+    /// The element the walk yields, which for an entry is the `[K, V]` pair.
+    pub(in crate::build) fn element(self, b: &mut Builder<'_>, span: Span) -> R<(Operand, Ty)> {
+        match self {
+            WalkItem::Key(k, kty) => {
+                let kr = b.operand_repr(&k);
+                Ok((b.coerce(k, kty.clone(), kr, Repr::F64), kty))
+            }
+            WalkItem::Value(v, vty) => {
+                let vr = b.operand_repr(&v);
+                Ok((b.coerce(v, vty.clone(), vr, Repr::F64), vty))
+            }
+            WalkItem::Entry { key, kty, val, vty } => b.table_pair(key, &kty, val, &vty, span),
+        }
+    }
+}
+
+/// The kind of key a table is made with. The runtime keeps the three apart
+/// because hashing and comparing them are different operations: a number by
+/// value, a string by its bytes, and anything else by identity, which is what
+/// the specification says two objects are equal by.
+pub(in crate::build) fn key_kind(kty: &Ty) -> i64 {
+    match kty {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 1,
+        Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) => 0,
+        _ => 2,
+    }
+}
+
+/// A key a table of any kind can be probed by without boxing it: a number or
+/// a string.
+fn primitive_key(ty: &Ty) -> bool {
+    matches!(ty.inner(), Ty::Num | Ty::NumSet(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+}
+
+/// The blocks a fused lookup joins at: its answer, the arm that takes `??`'s
+/// right side, the cast's failure and the block after.
+struct LookupArms {
+    out: LocalId,
+    miss: BlockId,
+    bad: BlockId,
+    join: BlockId,
+}
+
+/// A key the way the table is asked for it. The runtime keeps three kinds of
+/// key apart, and where the map's type says which, the lookup is that kind's
+/// own probe with the hash and the comparison written in, which is what lets
+/// it inline; where it does not, the general entry reads `key_kind` and the
+/// pair carries whichever half is live.
+#[derive(Clone)]
+pub(in crate::build) enum MapKey {
+    Int(Operand),
+    F64(Operand),
+    Str(Operand),
+    /// A number or a string looked up in a table keyed by a sum, under the
+    /// tag the sum holds that member at, with the sum for the one operation
+    /// that has to box it after all: a store keeps the key.
+    SumInt(Operand, u8, Ty),
+    SumF64(Operand, u8, Ty),
+    SumStr(Operand, u8, Ty),
+    Any { kn: Operand, ks: Operand },
 }
 
 /// `Map` and `Set` together: the receiver is what says which, and the two

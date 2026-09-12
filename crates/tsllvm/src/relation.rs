@@ -173,6 +173,19 @@ impl TypeRelation<'_> {
                 a.required_count() >= b.required_count() && a.len() <= b.len()
                     && a.iter().zip(b.iter()).all(|(from, to)| self.compatible(from, to))
             }
+            // A tuple is an array of whatever its positions hold, which is
+            // what `tsc` says and what `Promise.all` answers into a
+            // `Promise<number[]>`. The builder copies the positions into an
+            // array where one is wanted, `tuple_array`, so the aliasing a
+            // view would carry does not arise.
+            (Ty::Tuple(items), Ty::Array(e)) => items.iter().all(|t| self.compatible(t, e)),
+            (Ty::Tuple(items), Ty::ArrayMin(b, minimum)) => {
+                items.required_count() >= *minimum && self.compatible(got, b)
+            }
+            // Into an `unknown` the same way, as an array of unknowns: an
+            // array has a tag of its own there, and a tuple under the described
+            // tag answered `Array.isArray` false where node answers true.
+            (Ty::Tuple(items), Ty::Unknown) => items.iter().all(|t| self.compatible(t, &Ty::Unknown)),
             (Ty::Shape(i), Ty::Dict(v)) => {
                 let want = (**v).clone().opt();
                 self.a.shapes[*i as usize]

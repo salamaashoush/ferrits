@@ -1288,6 +1288,7 @@ impl<'a> Infer<'a> {
         match stmt {
             Statement::VariableDeclaration(decl) => self.tc_var_decl(decl),
             Statement::ExpressionStatement(e) => {
+                if crate::loader::side_effect_import(&e.expression) { return; }
                 self.tc_expr(&e.expression, None);
                 // `assertIsString(v)`, whose annotation says what holds if it
                 // returns at all. It narrows from here to the end of the
@@ -1345,7 +1346,7 @@ impl<'a> Infer<'a> {
                 // function so they cannot disagree: a branch elided there and
                 // checked here would be typed against a module that was never
                 // loaded, which is the error this used to report.
-                if let Some(live) = crate::loader::fold_bool(&s.test) {
+                if let Some(live) = self.graph.fold_bool(self.file, &s.test) {
                     // The test itself is not checked. What it names are this
                     // compiler's own constants rather than the program's
                     // values, and `globalThis` is not a value here at all, so

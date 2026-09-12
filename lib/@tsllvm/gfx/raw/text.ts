@@ -20,10 +20,6 @@ import { Font, GlyphInfo, Image, Texture } from "./types";
 
 const RW = new Float64Array(80);
 
-export function getFontDefault(): Font {
-  return Font.of(raw.getFontDefault());
-}
-
 export function loadFont(fileName: string): Font {
   return Font.of(raw.loadFont(fileName));
 }
@@ -217,6 +213,8 @@ export function textToFloat(text: string): number {
 
 export function genImageFontAtlas(glyphs: number, glyphCount: number, fontSize: number, padding: number, packMethod: number, outRecs: Int32Array): number { return raw.genImageFontAtlas(glyphs, glyphCount, fontSize, padding, packMethod, outRecs); }
 
+export function getFontDefault(): Font { return Font.of(raw.getFontDefault()); }
+
 export function loadCodepoints(text: string): Int32Array { return raw.loadCodepoints(text); }
 
 export function loadFontData(fileData: Uint8Array, fontSize: number, codepoints: Int32Array, type: number, outCount: Int32Array): number { return raw.loadFontData(fileData, fontSize, codepoints, type, outCount); }
@@ -230,6 +228,10 @@ export function textSplit(text: string, delimiter: number): string[] { return ra
 export function unloadFontData(glyphs: number, glyphCount: number): void { raw.unloadFontData(glyphs, glyphCount); }
 
 export function makeFont(a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number): number { return raw.makeFont(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9); }
+
+export function drawTextDefault(text: string, position: Vector2, fontSize: number, spacing: number, tint: Color): void { raw.drawTextDefault(text, position.x, position.y, fontSize, spacing, tint.rgba); }
+
+export function measureTextDefault(text: string, fontSize: number, spacing: number): Vector2 { raw.measureTextDefault(text, fontSize, spacing, RW); return T.readVector2(RW); }
 
 export function getFontBaseSize(v: Font): number { return raw.getFontBaseSize(v.handle); }
 

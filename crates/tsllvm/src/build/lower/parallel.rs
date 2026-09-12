@@ -662,10 +662,10 @@ impl Elems {
     }
 
     /// What one slot occupies.
-    fn size(&self) -> i64 {
+    fn size(&self, t: crate::target::Target) -> i64 {
         match self {
             Elems::Width(p) => p.size(),
-            Elems::Held(t, r) => t.layout(*r).0 as i64,
+            Elems::Held(ty, r) => ty.layout(*r, t).0 as i64,
         }
     }
 
@@ -906,7 +906,7 @@ fn map_counted<'a>(
     let n = b.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
     let er = b.a.elem_repr(&elem);
     let or = b.a.elem_repr(&out);
-    let (size, _) = out.layout(or);
+    let (size, _) = out.layout(or, b.a.target);
     let arr_ty = Ty::Array(Box::new(out.clone()));
     let dst = b.rt_call(
         "ts_array_new",
@@ -1285,7 +1285,7 @@ fn partials_for<'a>(
     let arr = b.rt_call(
         "ts_array_new",
         vec![
-            Operand::Const(Const::Int(e.size())),
+            Operand::Const(Const::Int(e.size(b.a.target))),
             wi.clone(),
             Operand::Const(Const::AnyOps(e.ty())),
         ],
@@ -2294,7 +2294,7 @@ pub fn filter<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let dst = b.rt_call(
         "ts_array_new",
         vec![
-            Operand::Const(Const::Int(e.size())),
+            Operand::Const(Const::Int(e.size(b.a.target))),
             kept,
             Operand::Const(Const::AnyOps(e.ty())),
         ],

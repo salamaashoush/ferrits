@@ -50,7 +50,7 @@ impl<'a> Builder<'a> {
     fn promise_tuple_inputs(&mut self, source: Operand, items: &crate::ty::TupleTy) -> R<Operand> {
         let promise = Ty::Promise(Box::new(Ty::Unknown));
         let array = Ty::Array(Box::new(promise.clone()));
-        let output = self.into_temp(RValue::Array { elem: promise.clone(), elem_repr: Repr::F64, items: Vec::new() }, array, Repr::F64);
+        let output = self.into_temp(RValue::Array { elem: promise.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false }, array, Repr::F64);
         let length = self.tuple_length(&source, items);
         let source_ty = Ty::Tuple(items.clone());
         for index in 0..items.len() {
@@ -776,7 +776,7 @@ impl<'a> Builder<'a> {
         let errs_rv = self.rt_call(
             "ts_array_new",
             vec![
-                Operand::Const(Const::Int(8)),
+                Operand::Const(Const::Int(self.a.target.ptr_bytes as i64)),
                 n.clone(),
                 Operand::Const(Const::AnyOps(Ty::Class("Error".into()))),
             ],
@@ -1103,11 +1103,11 @@ impl<'a> Builder<'a> {
         let n = self.into_temp(RValue::Len(ps), Ty::Num, Repr::Int);
         let arr_ty = Ty::Array(Box::new(elem.clone()));
         // `ts_array_new` takes the element size first, not a capacity. Every
-        // element here is a pointer to a member layout, so eight bytes.
+        // element here is a pointer to a member layout.
         let out_rv = self.rt_call(
             "ts_array_new",
             vec![
-                Operand::Const(Const::Int(8)),
+                Operand::Const(Const::Int(elem.layout(Repr::F64, self.a.target).0 as i64)),
                 n.clone(),
                 Operand::Const(Const::AnyOps(elem.clone())),
             ],
@@ -1204,7 +1204,7 @@ impl<'a> Builder<'a> {
             shape: ok_shape,
             fields: ok_fields.into_iter().map(|(_, o)| o).collect(),
             present: u32::MAX,
-            spread: Vec::new(),
+            spread: Vec::new(), on_stack: false
         };
         let made = self.into_temp(built, Ty::Shape(ok_shape), Repr::F64);
         self.emit(StmtKind::Assign(
@@ -1231,7 +1231,7 @@ impl<'a> Builder<'a> {
             shape: bad_shape,
             fields: bad_fields.into_iter().map(|(_, o)| o).collect(),
             present: u32::MAX,
-            spread: Vec::new(),
+            spread: Vec::new(), on_stack: false
         };
         let made = self.into_temp(built, Ty::Shape(bad_shape), Repr::F64);
         self.emit(StmtKind::Assign(
@@ -1354,7 +1354,7 @@ impl<'a> Builder<'a> {
                         shape,
                         fields: fields.into_iter().map(|(_, o)| o).collect(),
                         present: u32::MAX,
-                        spread: Vec::new(),
+                        spread: Vec::new(), on_stack: false
                     }
                 }
                 "any" => {

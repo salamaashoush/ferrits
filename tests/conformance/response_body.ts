@@ -107,6 +107,17 @@ console.log("init status:", page.status);
 console.log("init type:", page.headers.get("content-type"));
 console.log("init header:", page.headers.get("x-made-by"));
 
+// What the second read rejects with, which is a `TypeError` and not the bare
+// `Error` a runtime rejection used to carry: `name` is a field a program may
+// read, and reading one nothing had filled in crashed rather than answered.
+const twice = new Response("hi");
+await twice.text();
+try {
+  await twice.text();
+} catch (e) {
+  console.log("second read:", e instanceof TypeError, (e as Error).name, (e as Error).message);
+}
+
 const computed = 200 + 3;
 console.log("computed status:", new Response("see", { status: computed }).status);
 console.log("no init:", new Response("plain").status);

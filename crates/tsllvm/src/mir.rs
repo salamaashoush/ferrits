@@ -82,6 +82,14 @@ pub struct Body {
     pub argc: Option<LocalId>,
     pub blocks: Vec<Block>,
     pub ret: (Ty, Repr),
+    /// The body answers the bits of whatever it returns, in an `i64`: a
+    /// double's, a pointer's, a boolean's. For a callback the runtime calls
+    /// through one pointer type whatever the element, the way an iterator's
+    /// cursor does. The `Return` still hands the value over owned, which is
+    /// what makes this a flag on the body rather than a `ToBits` at the
+    /// return: that reads the value without taking it, and the release pass
+    /// would release it behind the runtime's back.
+    pub returns_bits: bool,
     /// The body runs as a coroutine, so a return resolves a promise instead of
     /// returning, and every parked point is a place a value can be held.
     pub is_async: bool,
@@ -143,6 +151,13 @@ pub struct Body {
     /// ran the same non-atomic increment on one header, which is what `--tsan`
     /// reported.
     pub env_borrowed: bool,
+    /// The body is the slow path of a dispatch and is emitted `cold`: what
+    /// that buys is in the caller, whose register allocator then keeps the
+    /// fast path's values in registers and spills them around this call
+    /// alone. The `.fallback` of a call through `any` is one, and with the
+    /// spill in the loop instead of behind it `benchmarks/core/any_calls.ts`
+    /// ran 2.7 ms against bun's 1.9; with it there, 1.9.
+    pub cold: bool,
     /// Where a call that is not inside any `try` unwinds to: one block per
     /// body, holding nothing but a `Resume`, created the first time something
     /// needs it. Whether it earns a landing pad is not knowable until `rc.rs`
@@ -161,6 +176,7 @@ impl Body {
             params: Vec::new(),
             blocks: Vec::new(),
             ret,
+            returns_bits: false,
             is_async: false,
             is_generator: false,
             yields: None,
@@ -172,6 +188,7 @@ impl Body {
             is_worker: false,
             is_teardown: false,
             env_borrowed: false,
+            cold: false,
             fallback_pad: None,
         }
     }
@@ -188,6 +205,7 @@ impl Body {
             on_stack: false,
             borrowed: false,
             nonnull_elems: false,
+            frozen_of: None,
             cell: false,
         });
         id
@@ -208,6 +226,7 @@ impl Body {
             on_stack: false,
             borrowed: false,
             nonnull_elems: false,
+            frozen_of: None,
             cell: false,
         });
         id
@@ -854,6 +873,14 @@ pub struct LocalDecl {
     /// compiles to fold. Only `rc::apply_frozen_facts` sets it, and only for a
     /// module-level binding whose contents the whole program cannot change.
     pub nonnull_elems: bool,
+    /// The frozen module-level binding whose array this local names, in a
+    /// body that reads the binding once at entry. The emitter loads the
+    /// payload pointer beside that read and every index through the local
+    /// goes through it, rather than through a header that a call in the
+    /// loop could have replaced as far as LLVM can tell. Only
+    /// `rc::apply_frozen_facts` sets it, and only where `rc::hoist_stable_loads`
+    /// put the read at entry.
+    pub frozen_of: Option<String>,
     /// The local holds a heap cell: a variable a closure captured and something
     /// assigns to, so the frame and every closure share one location. `boxed`
     /// alone does not say this, because a slot a runtime helper handed back is
@@ -1143,11 +1170,19 @@ pub enum RValue {
     /// edge: a constructor runs the program's own code and can throw, and a
     /// `new` inside a `try` has to be caught by it.
     New { class: String, args: Vec<Operand>, on_stack: bool, ctor: bool },
-    /// An array literal or a `new Array`-shaped construction.
-    Array { elem: Ty, elem_repr: Repr, items: Vec<Operand> },
+    /// An array literal or a `new Array`-shaped construction. `on_stack` is
+    /// the rest array packed for a call whose callee keeps it in no way and
+    /// never resizes it, which escape analysis proved: the header and the
+    /// payload are then the caller's frame, and its count reads as
+    /// persistent so nothing counts or frees it.
+    Array { elem: Ty, elem_repr: Repr, items: Vec<Operand>, on_stack: bool },
     Object {
         shape: u32,
         fields: Vec<Operand>,
+        /// The storage for a call's answer that escape analysis kept in the
+        /// caller's frame, filled by the callee: an `alloca` with a count
+        /// that reads as persistent, exactly as `New` places one.
+        on_stack: bool,
         /// Which fields this literal wrote, one bit each, for a layout that
         /// records that. `infer::tracks_presence` says which layouts do and
         /// why; one that does not never reads this.
@@ -1587,6 +1622,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::ErrorEvent
         | Ty::ServerSentEvents
         | Ty::EventSource
+        | Ty::JsValue
         | Ty::Blob
         | Ty::File
         | Ty::Timeout
@@ -1760,9 +1796,12 @@ impl std::fmt::Display for RValue {
                 let where_ = if *on_stack { "stack " } else { "" };
                 write!(f, "{where_}new {class}({})", join(args))
             }
-            RValue::Array { items, .. } => write!(f, "[{}]", join(items)),
-            RValue::Object { shape, fields, present, .. } => {
-                write!(f, "shape#{shape} {{{}}} present {present:#x}", join(fields))
+            RValue::Array { items, on_stack, .. } => {
+                write!(f, "{}[{}]", if *on_stack { "frame " } else { "" }, join(items))
+            }
+            RValue::Object { shape, fields, present, on_stack, .. } => {
+                let frame = if *on_stack { "frame " } else { "" };
+                write!(f, "{frame}shape#{shape} {{{}}} present {present:#x}", join(fields))
             }
             RValue::UnionTag { value, union } => write!(f, "tag#{union}({value})"),
             RValue::UnionIndex(value) => write!(f, "layout {value}"),

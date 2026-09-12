@@ -48,7 +48,7 @@ BIN=./target/release/tsllvm
 # what is compared is what the loop added. Counting them raw once read as a
 # regression that was not there.
 allocs() {
-  "$BIN" emit --release "$1" 2>/dev/null \
+  "$BIN" build --release --emit llvm-ir "$1" 2>/dev/null \
     | awk '/^define.*@main/,/^}/' | grep -c "ts_alloc" || true
 }
 chain=$(allocs benchmarks/gfx/alloc_chain.ts)
@@ -58,6 +58,27 @@ if [ "$chain" != "$base" ]; then
   exit 1
 fi
 echo "ok    chaining Vector2 and Color allocates nothing ($base at module load, 0 in the loop)"
+
+# And the shaped layer held to the table, which needs no screen either.
+# `overhead_shaped.ts` draws a frame through `tsllvm:gfx` and `overhead_raw.ts`
+# the same frame through raylib's own names; `docs/design/gfx.md` has the
+# instruction counts, which are the bar and need a quiet machine. What can be
+# held here is what the counts came down to: the frame body allocates nothing
+# on the heap for a vector or a rectangle it hands to a draw call, and asks
+# the runtime for no object at all. A `new` left on the heap there is the
+# escape analysis no longer seeing through the method, which is the first
+# thing that went wrong.
+frame_body() { # <file> -> the MIR of the frame callback, the lambda that clears
+  "$BIN" build --release --emit mir "$1" 2>/dev/null \
+    | awk '/^fn lambda/{on=1; body=""} on{body=body"\n"$0} /^}/{ if (on && body ~ /Draw\.clear/) print body; on=0 }'
+}
+heap=$(frame_body benchmarks/gfx/overhead_shaped.ts | grep -c " = new " || true)
+stack=$(frame_body benchmarks/gfx/overhead_shaped.ts | grep -c " = stack new " || true)
+if [ "$heap" != 0 ] || [ "$stack" = 0 ]; then
+  echo "FAIL  the shaped frame keeps $heap values on the heap and $stack in the frame"
+  exit 1
+fi
+echo "ok    the shaped frame keeps every vector and rectangle in the frame ($stack of them)"
 
 # And the maths, which needs no screen either. `lib/@tsllvm/gfx/math.ts` is a port of
 # raymath rather than a binding to it -- raymath is `static inline` in C, so
@@ -93,6 +114,15 @@ out=$("$BIN" run "$@" benchmarks/gfx/golden.ts 2>&1) || {
 echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
 echo "$out" | grep -q '^golden: ok$'
 
+# And the audio, which is a device rather than a screen and is its own file
+# so that the pixels can be asked of a browser, where there is no audio yet.
+out=$("$BIN" run "$@" benchmarks/gfx/golden_audio.ts 2>&1) || {
+  echo "$out"
+  exit 1
+}
+echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
+echo "$out" | grep -q '^golden audio: ok$'
+
 # And the frame loop, which is a claim about time rather than about pixels: a
 # window drawing at the display's rate while a socket, a timer and a fetch all
 # go on beside it. It fails where the loop starves any of them.
@@ -102,6 +132,34 @@ out=$("$BIN" run "$@" examples/gfx/coexist.ts 2>&1) || {
 }
 echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
 echo "$out" | grep -q '^coexist: ok$'
+
+# And the same loop without the server and the fetch, which is what a page
+# runs; here it is the desktop answering the same counts.
+out=$("$BIN" run "$@" benchmarks/gfx/pace.ts 2>&1) || {
+  echo "$out"
+  exit 1
+}
+echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
+echo "$out" | grep -q '^pace: ok$'
+
+# And the same again in a page, where the frame is the browser's animation
+# frame and the interval the page's own timer, on the quiet machine the
+# rate needs; the browser gate holds the pixels and leaves the rate to here.
+if [ -n "${TSLLVM_CHROME:-}" ] || command -v google-chrome-stable >/dev/null 2>&1 \
+   || command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1; then
+  if [ -n "${WASI_SDK_PATH:-}" ] || [ -d /opt/wasi-sdk ] || ls -d "$HOME"/.local/share/wasi-sdk* >/dev/null 2>&1; then
+    out=$(TSLLVM_HEADLESS=1 "$BIN" run --target wasm32-browser "$@" benchmarks/gfx/pace.ts 2>&1) || {
+      echo "$out"
+      exit 1
+    }
+    echo "$out" | grep -vE '^(INFO|WARNING):|^ +> '
+    echo "$out" | grep -q '^pace: ok$'
+  else
+    echo "gfx: no wasi-sdk, skipping the page's pacing"
+  fi
+else
+  echo "gfx: no Chrome, skipping the page's pacing"
+fi
 
 # And the controls respond. `golden.ts` checks the marshalling and `coexist.ts`
 # the timing; neither says whether a click does anything. raylib's automation

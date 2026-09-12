@@ -35,6 +35,7 @@ void *ts_map_query(TsMap *m, void *key, int64_t operation,
                    void *(*fallback)(void *, void *, int64_t));
 int32_t ts_map_matches(TsMap *m, int32_t key_kind,
                        const TsElemOps *kops, const TsElemOps *vops);
+int32_t ts_map_values_are(TsMap *m, const TsElemOps *vops);
 void tsi_map_persist(TsMap *m);
 // Whether this table stands for an object made without a prototype, which
 // `console.log` prints in front of it. Set by `querystring.parse` and read by
@@ -46,10 +47,44 @@ int32_t ts_map_is_null_proto(const TsMap *m);
 // entry nor releases the value that is there, which is what a caller that
 // wants to combine the two rather than replace one needs.
 uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks);
-uint64_t *ts_map_slot_number(TsMap *m, double key);
+// The same, for a table the compiler knows the key kind of: a number as an
+// integer or a double, or a string. Each is the general probe with the kind's
+// hash and comparison written in and no test of `key_kind`, which is what lets
+// the link-time pass put the lookup at the call site.
+uint64_t *ts_map_slot_int(TsMap *m, int64_t key);
+uint64_t *ts_map_slot_f64(TsMap *m, double key);
+uint64_t *ts_map_slot_str(TsMap *m, TsString *key);
+// The same for a table the compiler knows is keyed by a sum, probed under the
+// tag the sum holds that kind of member at.
+uint64_t *ts_map_slot_sum_int(TsMap *m, int64_t key, int64_t tag);
+uint64_t *ts_map_slot_sum_f64(TsMap *m, double key, int64_t tag);
+uint64_t *ts_map_slot_sum_str(TsMap *m, TsString *key, int64_t tag);
+// The slot a number or a string has in a table of any key kind, for a lookup
+// through a type that does not say which: the kind is read and the probe
+// above for it taken.
+uint64_t *ts_map_slot_any_int(TsMap *m, int64_t key);
+uint64_t *ts_map_slot_any_f64(TsMap *m, double key);
+uint64_t *ts_map_slot_any_str(TsMap *m, TsString *key);
+uint64_t ts_map_slot_read_number(TsMap *m, const uint64_t *slot);
+int32_t ts_map_slot_holds_string(TsMap *m, const uint64_t *slot);
+TsString *ts_map_slot_read_string(TsMap *m, const uint64_t *slot);
+int32_t ts_map_values_boxable(TsMap *m);
+// A walk over the entries in place: the next live position at or after
+// `pos`, or -1, and the three fields of the entry there. `open` and `close`
+// bracket the loop so a delete inside it leaves the positions alone.
+void ts_map_walk_open(TsMap *m);
+void ts_map_walk_close(TsMap *m);
+int64_t ts_map_walk_next(TsMap *m, int64_t pos);
+double *ts_map_walk_kn(TsMap *m, int64_t pos);
+TsString **ts_map_walk_ks(TsMap *m, int64_t pos);
+uint64_t *ts_map_walk_val(TsMap *m, int64_t pos);
+uint64_t ts_map_slot_unknown(TsMap *m, const uint64_t *slot);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
 // Borrow a value, retaining it before releasing the previous entry.
 void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits);
+void ts_map_set_int(TsMap *m, int64_t key, uint64_t bits);
+void ts_map_set_f64(TsMap *m, double key, uint64_t bits);
+void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits);
 // Removing an entry, which releases the key and the value through the tables
 // the map was made with. A `Set` of objects is keyed by the pointer, so this
 // is how a socket leaves `wss.clients`.
@@ -77,6 +112,8 @@ TsMap *tsi_map_dense_copy(const TsMap *m);
 // one runtime object.
 TsMap *ts_dict_from_map(TsMap *m);
 void tsi_map_put_entry(TsMap *m, int64_t i, void *ks, void *val);
+void tsi_map_put_key(TsMap *m, int64_t i, void *ks);
+uint64_t tsi_map_word(const TsMap *m, int64_t i);
 // One release of a key, through whichever pair the key kind names. What
 // `runtime/clone.c` needs it for is that `ts_map_insert` takes a reference of
 // its own, so the copy the walk made is one reference too many.
@@ -104,6 +141,14 @@ TsIter *tsi_iter_source_new(const TsIterSource *source, const TsElemOps *element
 void *tsi_iter_source_state(TsIter *iterator);
 
 TsIter *ts_iter_new(TsArray *a);
+// A cursor over a table's entries in place, with the element built by the
+// callback out of the entry's fields. `ts_map_iter` and `ts_map_iter_values`
+// hand the callback a reference to the value it owns; `ts_map_iter_keys`
+// takes none, its callback reading the key alone. The first builds an
+// `unknown`, the other two the typed element.
+TsIter *ts_map_iter(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements);
+TsIter *ts_map_iter_values(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements);
+TsIter *ts_map_iter_keys(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);
 

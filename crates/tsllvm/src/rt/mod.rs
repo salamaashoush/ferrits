@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Flag(u8);
+pub struct Flag(u16);
 
 impl Flag {
     pub const NONE: Flag = Flag(0);
@@ -49,6 +49,13 @@ impl Flag {
     /// name, and for the same reason: sqlite calls the closure, so a value has
     /// to be built where there is no emitted code to build one.
     pub const SQLCELL: Flag = Flag(128);
+    /// The helper is a lookup: it reads what it is handed, keeps none of it,
+    /// answers nothing that is one of its arguments, and writes nothing a
+    /// program can reach. A borrow of an element stays open across a call to
+    /// one, where any other call may pop, splice or reassign the container
+    /// holding it, which is `rc::mark_element_borrows`'s question and what
+    /// `m.get(keys[i])` used to pay an increment and a decrement a turn for.
+    pub const READONLY: Flag = Flag(1 << 8);
 
     pub fn has(self, f: Flag) -> bool {
         self.0 & f.0 != 0

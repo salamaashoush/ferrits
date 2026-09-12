@@ -769,6 +769,15 @@ impl<'a> Infer<'a> {
                 let spec = m.id.value.as_str();
                 let target = match self.dep_of(spec) {
                     Some(crate::loader::Dep::File(t)) => t,
+                    // A built-in module has no layout here to add to, so an
+                    // augmentation of one may only redeclare what this
+                    // compiler builds. That is how a program tells tsc about
+                    // a member of this compiler's own, `WASI.handle`, which
+                    // node's types have not got.
+                    Some(crate::loader::Dep::Builtin(_)) => {
+                        self.check_builtin_augmentation(spec, inner);
+                        continue;
+                    }
                     _ => {
                         self.err(
                             m.span,
@@ -821,6 +830,42 @@ impl<'a> Infer<'a> {
                         sh.fields.push(f);
                     }
                     super::decl::sort_layout(&mut sh.fields);
+                }
+            }
+        }
+    }
+
+    /// `declare module "node:wasi" { interface WASI { handle(...) } }`,
+    /// checked: every member named is one the table builds on that
+    /// surface, or the augmentation is refused naming the one that is not.
+    fn check_builtin_augmentation(&mut self, spec: &str, inner: &'a [Statement<'a>]) {
+        for member in inner {
+            let d = match member {
+                Statement::TSInterfaceDeclaration(d) => &**d,
+                Statement::ExportDeclaration(e) => match &e.declaration {
+                    Declaration::TSInterfaceDeclaration(d) => &**d,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let name = d.id.name.as_str();
+            let surface = format!("{name}.prototype");
+            for sig in &d.body.body {
+                let (key, span) = match sig {
+                    TSSignature::TSMethodSignature(m) => (m.key.static_name(), m.span),
+                    TSSignature::TSPropertySignature(p) => (p.key.static_name(), p.span),
+                    _ => continue,
+                };
+                let Some(key) = key else { continue };
+                if crate::api::surface_has(&surface, &key) != Some(true) {
+                    self.err(
+                        span,
+                        format!(
+                            "`{spec}` is a built-in module, and `{name}.{key}` is not a member this \
+                             compiler builds; an augmentation of a built-in module may only redeclare \
+                             one that is, which is how tsc is told about a member node's types lack"
+                        ),
+                    );
                 }
             }
         }

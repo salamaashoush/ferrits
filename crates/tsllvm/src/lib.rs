@@ -6,10 +6,14 @@
 //! representation and its passes, the emitter, and the runtime it links.
 
 pub mod abi;
+pub mod browser;
 pub mod api;
 pub mod build;
 pub mod cache;
 pub mod config;
+pub mod compilation;
+pub mod cpu;
+pub mod features;
 pub mod coro;
 pub mod cycle;
 pub mod devirt;
@@ -26,6 +30,7 @@ mod relation;
 pub mod rt;
 pub mod runtime;
 pub mod shard;
+pub mod target;
 pub mod testrun;
 pub mod toolchain;
 pub mod ty;

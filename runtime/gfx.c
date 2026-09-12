@@ -131,6 +131,15 @@ static int box_take(void *p) {
   return 0;
 }
 
+static int box_has(const void *p) {
+  if (box_cap == 0) return 0;
+  size_t mask = box_cap - 1;
+  for (size_t i = box_hash(p) & mask; box_slot[i] != NULL; i = (i + 1) & mask) {
+    if (box_slot[i] == p) return 1;
+  }
+  return 0;
+}
+
 int64_t tsi_gfx_box(const void *v, size_t n) {
   void *p = malloc(n);
   if (p == NULL) tsi_throw_named("Error", "out of memory");
@@ -142,6 +151,39 @@ int64_t tsi_gfx_box(const void *v, size_t n) {
 void tsi_gfx_unbox(int64_t h) {
   void *p = (void *)(intptr_t)h;
   if (p != NULL && box_take(p)) free(p);
+}
+
+// --------------------------------------------------------- the default font
+
+// `GetFontDefault` answers the same struct on every call, so the box is made
+// once and handed out until the font behind it changes, which `CloseWindow`
+// does, or until a program unloads the box, which the registry says. A box
+// per call was a malloc and a registry insert on every label drawn without a
+// font, and nothing ever freed one.
+static int64_t default_font_box;
+static unsigned int default_font_texture;
+
+int64_t ts_gfx_get_font_default(void) {
+  Font r = GetFontDefault();
+  if (default_font_box != 0 && default_font_texture == r.texture.id
+      && box_has((const void *)(intptr_t)default_font_box)) {
+    return default_font_box;
+  }
+  default_font_box = tsi_gfx_box(&r, sizeof r);
+  default_font_texture = r.texture.id;
+  return default_font_box;
+}
+
+void ts_gfx_draw_text_default(TsString *text, double x, double y, double size,
+                              double spacing, int64_t tint) {
+  Vector2 at = {(float)x, (float)y};
+  DrawTextEx(GetFontDefault(), tsi_cstr(text), at, (float)size, (float)spacing,
+             tsi_gfx_color(tint));
+}
+
+void ts_gfx_measure_text_default(TsString *text, double size, double spacing, TsArray *out) {
+  tsi_gfx_write_vector2(
+      out, MeasureTextEx(GetFontDefault(), tsi_cstr(text), (float)size, (float)spacing));
 }
 
 // --------------------------------------------------------------- the window
@@ -213,14 +255,21 @@ TsString *tsi_gfx_str_owned(char *s) {
 static int gfx_window_open;
 static int gfx_audio_open;
 
-static void tsi_gfx_restore(void) {
-  if (gfx_audio_open) {
-    gfx_audio_open = 0;
-    CloseAudioDevice();
-  }
+// One hook per device, each registered by its own open: a hook naming both
+// would put raudio in every program with a window, and under a browser the
+// page's pull export would then keep the whole mixer alive in a program
+// that never opens a sound.
+static void tsi_gfx_close_window_at_exit(void) {
   if (gfx_window_open) {
     gfx_window_open = 0;
     CloseWindow();
+  }
+}
+
+static void tsi_gfx_close_audio_at_exit(void) {
+  if (gfx_audio_open) {
+    gfx_audio_open = 0;
+    CloseAudioDevice();
   }
 }
 
@@ -234,7 +283,7 @@ void ts_gfx_init_window(int64_t width, int64_t height, TsString *title) {
   static int hooked;
   if (!hooked) {
     hooked = 1;
-    atexit(tsi_gfx_restore);
+    atexit(tsi_gfx_close_window_at_exit);
   }
   InitWindow((int)width, (int)height, tsi_cstr(title));
   if (!IsWindowReady()) {
@@ -258,7 +307,7 @@ void ts_gfx_init_audio_device(void) {
   static int hooked;
   if (!hooked) {
     hooked = 1;
-    atexit(tsi_gfx_restore);
+    atexit(tsi_gfx_close_audio_at_exit);
   }
   InitAudioDevice();
   if (!IsAudioDeviceReady()) {

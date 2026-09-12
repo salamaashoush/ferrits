@@ -1113,6 +1113,10 @@ int32_t ts_gfx_is_file_extension(TsString *fileName, TsString *ext) {
     return IsFileExtension(tsi_cstr(fileName), tsi_cstr(ext)) ? 1 : 0;
 }
 
+int32_t ts_gfx_is_file_hidden(TsString *filePath) {
+    return IsFileHidden(tsi_cstr(filePath)) ? 1 : 0;
+}
+
 int64_t ts_gfx_get_file_length(TsString *fileName) {
     return (int64_t)(GetFileLength(tsi_cstr(fileName)));
 }

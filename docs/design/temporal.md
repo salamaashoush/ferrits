@@ -186,18 +186,29 @@ locale's is its own.
 ## What it costs, and how it is held
 
 `benchmarks/micro/temporal.ts`, 200,000 turns a loop, `--release` on both
-sides. Node's Temporal is Rust behind a C++ boundary; this is TypeScript this
-compiler compiled.
+sides. Node's Temporal is temporal_rs, Rust behind a C++ boundary; bun's is
+JavaScriptCore's own C++ with an `Int128` inside each instant; this is
+TypeScript this compiler compiled, with the instant a `bigint`.
 
-| loop | tsllvm | node |
-| --- | --- | --- |
-| whole benchmark | 230 ms | 733 ms |
-| `toTemporalInstant` | 6 ms | 54 ms |
-| `Instant.add` | 32 ms | 107 ms |
-| `Instant.toString` | 58 ms | 188 ms |
-| `PlainDate.add` | 27 ms | 116 ms |
-| `PlainDate.toString` | 35 ms | 143 ms |
-| `ZonedDateTime.add` | 67 ms | 125 ms |
+| loop | tsllvm | bun | node |
+| --- | --- | --- | --- |
+| whole benchmark | 134 ms | 179 ms | 733 ms |
+| `toTemporalInstant` | 3 ms | 8 ms | 54 ms |
+| `Instant.add` | 13 ms | 18 ms | 107 ms |
+| `Instant.toString` | 31 ms | 35 ms | 188 ms |
+| `PlainDate.add` | 20 ms | 30 ms | 116 ms |
+| `PlainDate.toString` | 30 ms | 41 ms | 143 ms |
+| `ZonedDateTime.add` | 37 ms | 45 ms | 125 ms |
+
+The instant rows are where JSC's `Int128` used to win, at 19 and 37 ms
+against its 18 and 35. What closed them was not this library. A `bigint` that
+fits sixty-two bits is a word in the runtime now, with 128-bit arithmetic on
+two of them; an epoch in nanoseconds is sixty-one bits, so it is added and
+compared in registers and allocates nothing, which is what the `Int128` bought
+JSC. `runtime/bigint.h` has the representation. Two counting rules landed on
+the same profile: a copy keeps its source only where the copy is kept, so
+`whole` stopped counting its error message on every call, and `%` over two
+whole doubles is the machine's remainder rather than `fmod`.
 
 `tests/conformance/temporal.ts` holds the surface against node,
 `temporal_range.ts` the epoch limits and their five messages,

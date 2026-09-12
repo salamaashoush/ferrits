@@ -316,8 +316,8 @@ pub struct StackCall {
     /// after it. Kept whole so the builder can check it against the callee it
     /// resolved for itself and decline where the two disagree.
     pub func: String,
-    /// The class of the storage the caller supplies.
-    pub class: String,
+    /// The layout of the storage the caller supplies: a class or a shape.
+    pub storage: Ty,
     /// The callee may answer with nothing, so it says whether it wrote and the
     /// caller ends up holding either the storage or `undefined`.
     pub optional: bool,
@@ -1380,6 +1380,12 @@ pub struct Analysis {
     /// and nothing that decides a branch. The binding is what names it, so
     /// this is keyed by the symbol the way its type is.
     pub var_predicate: HashMap<SymbolId, Predicate>,
+    /// The bindings a program's own guard has narrowed: the argument of a
+    /// call to a function declaring `v is T` or `asserts v is T`. Every other
+    /// narrowing is a test the compiler wrote, so a read of a binding nothing
+    /// writes may trust it; one of these keeps the tag test at every read,
+    /// because the guard's answer is the program's claim and not a proof.
+    pub predicate_narrowed: HashSet<SymbolId>,
     pub var_repr: HashMap<SymbolId, Repr>,
     pub var_mut: HashMap<SymbolId, bool>,
     pub is_global: HashSet<SymbolId>,
@@ -1413,6 +1419,9 @@ pub struct Analysis {
     /// The bodies `stack_call` names, which are emitted a second time taking
     /// that storage as their first parameter.
     pub out_bodies: HashSet<String>,
+    /// Calls whose rest array the callee neither keeps nor resizes, so the
+    /// caller packs it in its own frame rather than on the heap.
+    pub stack_rest: HashSet<NodeId>,
     /// One instantiation of a program-declared extension per receiver type:
     /// the surface, the member and the receiver, to the key its signature is
     /// filed under in `fns`.
@@ -1438,6 +1447,9 @@ pub struct Analysis {
     /// gave a value, by the name a program reads it under.
     pub ext_globals: HashMap<String, ExtGlobal>,
     pub unchecked_index: bool,
+    /// What the program is being built for. Every byte count the compiler
+    /// computes of its own reads the pointer width from here.
+    pub target: crate::target::Target,
     /// Layout index for each tuple type that appears in the program.
     pub tuple_shape: HashMap<Vec<Ty>, u32>,
     /// Structural object layouts, indexed by `Ty::Shape`.
@@ -3169,6 +3181,9 @@ impl Effects {
 pub struct Options {
     pub strict_f64: bool,
     pub unchecked_index: bool,
+    /// What the program is being built for, which decides how wide a pointer
+    /// is in every layout the checker settles.
+    pub target: crate::target::Target,
 }
 
 /// Type check the program, and again if it turns out to box.
@@ -3599,6 +3614,7 @@ fn analyze_once<'a>(
     // syntactic, and it has to run first because whether `a[i]` has type `T`
     // or `T | undefined` depends on it.
     inf.a.unchecked_index = opts.unchecked_index;
+    inf.a.target = opts.target;
     inf.each_file(|inf, p| inf.bce_pass(p));
 
     // Pass A: type every expression, bind variable types, report type errors.
@@ -3707,6 +3723,7 @@ fn analyze_once<'a>(
             );
         }
     }
+    inf.check_wasm_imports();
     if !inf.errors.is_empty() {
         return Err(inf.errors);
     }

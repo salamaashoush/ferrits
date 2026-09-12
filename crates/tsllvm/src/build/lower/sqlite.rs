@@ -66,7 +66,7 @@ pub fn prepare<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let items: Vec<Operand> =
         names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
     let list = b.into_temp(
-        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
         Ty::Array(Box::new(Ty::Str)),
         Repr::F64,
     );
@@ -452,7 +452,7 @@ pub fn read_row<'a>(
             }
             let present = if fields.len() >= 32 { u32::MAX } else { (1u32 << fields.len()) - 1 };
             Ok(b.into_temp(
-                RValue::Object { shape: *shape, fields: items, present, spread: Vec::new() },
+                RValue::Object { shape: *shape, fields: items, present, spread: Vec::new(), on_stack: false },
                 row.clone(),
                 Repr::F64,
             ))
@@ -555,7 +555,7 @@ pub fn run<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             shape: *shape,
             fields: vec![changes, rowid],
             present: 0b11,
-            spread: Vec::new(),
+            spread: Vec::new(), on_stack: false
         },
         ty,
         Repr::F64,
@@ -597,7 +597,7 @@ pub fn all<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let bigints = bigint_flag(b, &stmt);
     let ty = cx.ty.clone();
     let rows = b.into_temp(
-        RValue::Array { elem: row.clone(), elem_repr: Repr::F64, items: Vec::new() },
+        RValue::Array { elem: row.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
         ty.clone(),
         Repr::F64,
     );

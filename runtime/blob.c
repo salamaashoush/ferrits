@@ -144,8 +144,7 @@ TsBlob *ts_blob_from_strings(TsArray *parts, TsString *type) {
   int64_t n = parts ? parts->len : 0;
   TsBlob *b = blob_alloc(n, type);
   for (int64_t i = 0; i < n; i++) {
-    TsString *s;
-    memcpy(&s, parts->data + i * 8, 8);
+    TsString *s = ts_load_ptr(parts->data + i * TS_PTR);
     if (!s) continue;
     blob_add(b, tsi_bytes(s), s->len);
   }
@@ -156,8 +155,7 @@ TsBlob *ts_blob_from_bytes(TsArray *parts, TsString *type) {
   int64_t n = parts ? parts->len : 0;
   TsBlob *b = blob_alloc(n, type);
   for (int64_t i = 0; i < n; i++) {
-    TsArray *a;
-    memcpy(&a, parts->data + i * 8, 8);
+    TsArray *a = ts_load_ptr(parts->data + i * TS_PTR);
     if (!a) continue;
     blob_add(b, a->data, a->len * a->elem_size);
   }
@@ -170,14 +168,12 @@ TsBlob *ts_blob_from_blobs(TsArray *parts, TsString *type) {
   int64_t n = parts ? parts->len : 0;
   int64_t total = 0;
   for (int64_t i = 0; i < n; i++) {
-    TsBlob *o;
-    memcpy(&o, parts->data + i * 8, 8);
+    TsBlob *o = ts_load_ptr(parts->data + i * TS_PTR);
     if (o) total += o->nparts;
   }
   TsBlob *b = blob_alloc(total, type);
   for (int64_t i = 0; i < n; i++) {
-    TsBlob *o;
-    memcpy(&o, parts->data + i * 8, 8);
+    TsBlob *o = ts_load_ptr(parts->data + i * TS_PTR);
     if (!o) continue;
     for (int64_t k = 0; k < o->nparts; k++) {
       blob_add(b, o->parts[k].data, o->parts[k].len);

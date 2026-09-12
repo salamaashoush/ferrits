@@ -1,3 +1,4 @@
+// engine-lacks: wasi reverse lookup, `wasi:sockets` resolving a name to addresses and never an address to a name
 // bun-diverges: bun answers `undefined` where node answers the port's own
 // digits for a service with no name, and its two argument errors are worded
 // differently; its inspector also breaks a two-field object across lines that

@@ -36,7 +36,7 @@ impl<'a> Builder<'a> {
             let mapped = self.materialise(mrv, mapped_ty, repr);
             let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
             let out_repr = self.elem_r(&out_elem);
-            let (size, _) = out_elem.layout(out_repr);
+            let (size, _) = out_elem.layout(out_repr, self.a.target);
             let rv = self.rt_call(
                 "ts_array_flat",
                 vec![
@@ -254,7 +254,7 @@ impl<'a> Builder<'a> {
                 };
                 let out_elem = ty.inner().clone().into_elem().unwrap_or(Ty::Num);
                 let out_repr = self.elem_r(&out_elem);
-                let (size, _) = out_elem.layout(out_repr);
+                let (size, _) = out_elem.layout(out_repr, self.a.target);
                 let rv = self.rt_call(
                     "ts_array_flat",
                     vec![
@@ -388,7 +388,7 @@ impl<'a> Builder<'a> {
                 let num_repr = self.elem_r(&Ty::Num);
                 let idx_ty = Ty::Array(Box::new(Ty::Num));
                 let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
-                let (size, _) = Ty::Num.layout(num_repr);
+                let (size, _) = Ty::Num.layout(num_repr, self.a.target);
                 let seed = self.rt_call(
                     "ts_array_new",
                     vec![
@@ -451,7 +451,7 @@ impl<'a> Builder<'a> {
                 let seed = self.rt_call(
                     "ts_array_new",
                     vec![
-                        Operand::Const(Const::Int(8)),
+                        Operand::Const(Const::Int(self.a.target.ptr_bytes as i64)),
                         len.clone(),
                         elem_ops_operand(&pair),
                     ],
@@ -634,6 +634,12 @@ impl<'a> Builder<'a> {
                     // `includes` scans by `SameValueZero` and the other two by
                     // `===`, which differ over `NaN` alone.
                     self.sum_eq_call(item, elem, needle, elem, !want_index)
+                } else if *elem == Ty::BigInt {
+                    // By value, as `===` on two of them is: two `bigint`s of
+                    // one value are two words or two allocations.
+                    let c = self.rt_call("ts_bigint_cmp", vec![item, needle], Ty::Num, Repr::Int);
+                    let c = self.into_temp(c, Ty::Num, Repr::Int);
+                    RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(0)))
                 } else {
                     RValue::Binary(BinOp::Eq, item, needle)
                 };
@@ -687,6 +693,32 @@ impl<'a> Builder<'a> {
                     None => Operand::Const(Const::Undef),
                 };
                 let kind = crate::rt::elem_kind(elem, elem_repr == Repr::Int);
+                // A comparator written at the call is a lambda whose code the
+                // emitter names, and a sort handed that name inlines it: the
+                // merge sort is inlined here and the comparison becomes a
+                // direct call. A boolean payload is a byte, which that sort
+                // does not take.
+                let written = c.arguments.first().and_then(|a| a.as_expression()).and_then(|e| {
+                    let node = match e.without_parentheses() {
+                        Expression::ArrowFunctionExpression(f) if !f.r#async => f.node_id(),
+                        Expression::FunctionExpression(f) if !f.r#async && !f.generator => f.node_id(),
+                        _ => return None,
+                    };
+                    self.a.lambdas.get(&(self.scope, node)).map(|lam| lam.ll_name.clone())
+                });
+                if let Some(name) = written
+                    && !elem.is_bool()
+                {
+                    let code = Operand::Const(Const::FnRef(name.trim_start_matches('@').to_string()));
+                    let rv = self.rt_call(
+                        "ts_array_sort_by",
+                        vec![recv.clone(), cmp, Operand::Const(Const::Int(kind as i64)), code],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(rv));
+                    return Ok((RValue::Use(recv), ty, repr));
+                }
                 // What the elements themselves hold, for an array of arrays.
                 // A sort with no comparator orders by the string each element
                 // converts to, and for an array that is its own elements
@@ -894,7 +926,7 @@ impl<'a> Builder<'a> {
                 };
                 let size = match out_prim {
                     Some(p) => p.size(),
-                    None => out_elem.layout(out_repr).0 as i64,
+                    None => out_elem.layout(out_repr, self.a.target).0 as i64,
                 };
                 // A payload of raw bytes releases nothing, which is what
                 // `Ty::Num` spells here: a `BigInt64Array` holds eight bytes
@@ -1323,7 +1355,7 @@ pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             None => Operand::Const(Const::Str(b.intern(","))),
         };
         let texts = b.into_temp(RValue::Array {
-            elem: Ty::Str, elem_repr: Repr::F64, items: Vec::new(),
+            elem: Ty::Str, elem_repr: Repr::F64, items: Vec::new(), on_stack: false
         }, Ty::Array(Box::new(Ty::Str)), Repr::F64);
         b.walk_tuple(&recv, items, |b, _, ty, load| {
             let value = b.materialise(load, ty.clone(), Repr::F64);
@@ -1474,7 +1506,7 @@ impl<'a> Builder<'a> {
         });
 
         let elem_repr = self.elem_r(elem);
-        let (size, _) = elem.layout(elem_repr);
+        let (size, _) = elem.layout(elem_repr, self.a.target);
         let made = self.rt_call(
             "ts_array_new",
             vec![

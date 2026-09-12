@@ -24,13 +24,50 @@ typedef struct TsWasmMemory {
 } TsWasmMemory;
 
 TsWasmMemory *ts_wasm_mem_new(int64_t pages, int64_t max_pages);
+// A shared memory, which threads read and write at once: the bytes never
+// move, so a grow is a length that goes up in place rather than a new
+// buffer, and the space is reserved at the start.
+TsWasmMemory *ts_wasm_mem_new_shared(int64_t pages, int64_t max_pages);
+// A memory the program made, handed to a module that imports one: held to
+// the limits the module declared, as node's instantiation holds it, and
+// counted for the module.
+void ts_wasm_mem_bind(TsWasmMemory *m, int64_t min_pages, int64_t max_pages);
 void ts_wasm_mem_dup(TsWasmMemory *m);
 void ts_wasm_mem_drop(TsWasmMemory *m);
 TsBuffer *ts_wasm_mem_buffer(TsWasmMemory *m);
 int64_t ts_wasm_mem_size(TsWasmMemory *m);
 int64_t ts_wasm_mem_grow(TsWasmMemory *m, int64_t delta);
 
+// A table: per entry the function's index, one past its canonical type and
+// its address, three arrays because `call_indirect` reads the type and the
+// address and a `table.get` reads the index. The module's own storage holds
+// the initial size, laid out while compiling so instantiation costs nothing;
+// a grow past it moves the three to the heap.
+typedef struct TsWasmTable {
+  int32_t *idx;
+  int32_t *ty;
+  void **fp;
+  int64_t n;
+  int64_t cap;
+  int32_t owned;
+} TsWasmTable;
+
+// Room for `cap` entries with the first `n` kept. 1 where the machine had
+// it, 0 where it had not, which `table.grow` answers as -1.
+int32_t ts_wasm_table_reserve(TsWasmTable *t, int64_t cap);
+
 [[noreturn]] void ts_wasm_trap(const char *message);
+
+// `memory.atomic.wait32` and `wait64` over an address in linear memory, and
+// the `notify` that wakes them: the runtime's own parking lot.
+int32_t ts_wasm_atomic_wait(void *p, int64_t expected, int64_t timeout_ns, int32_t bits);
+int32_t ts_wasm_atomic_notify(void *p, int32_t count);
+
+// `wasi.thread-spawn`: a thread running a second instance of the module
+// over the same memory, which is the module's own thread entry handed the
+// thread's id and its argument. Answers the id, or a negative errno.
+typedef void (*TsWasmThreadEntry)(int32_t tid, int32_t arg);
+int32_t ts_wasi_thread_spawn(TsWasmMemory *m, TsWasmThreadEntry entry, int32_t arg);
 
 // A wasm exception: the tag it was thrown with and the values it carries.
 //

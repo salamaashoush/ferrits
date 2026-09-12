@@ -1,26 +1,54 @@
 //! `Map` and `Set`.
 
-use super::{Flag, Rt, rt};
+use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_new", "ptr", &["i32", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_map_extend", "void", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_map_slot", "ptr", &["ptr", "double", "ptr"], Flag::NOUNWIND),
+    rt("ts_map_slot", "ptr", &["ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_int", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_f64", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_str", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_is_null_proto", "i32", &["ptr"], Flag::NOUNWIND),
-    rt("ts_map_slot_number", "ptr", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_map_slot_sum_int", "ptr", &["ptr", "i64", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_sum_f64", "ptr", &["ptr", "double", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_sum_str", "ptr", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    // The three that read the table's key kind first, for a lookup through a
+    // type that does not say it.
+    rt("ts_map_slot_any_int", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_any_f64", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_any_str", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_read_number", "i64", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_holds_string", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_read_string", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_map_values_boxable", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_slot_unknown", "i64", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_map_set_query", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_map_query", "ptr", &["ptr", "ptr", "i64", "ptr"], Flag::NONE),
     rt("ts_map_matches", "i32", &["ptr", "i32", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_map_values_are", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_set_property_get", "void", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_map_property_get", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_map_property_get", "ptr", &["ptr", "ptr", "i64"], Flag::NONE),
     rt("ts_map_set_value", "void", &["ptr", "double", "ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_map_set_int", "void", &["ptr", "i64", "i64"], Flag::NOUNWIND),
+    rt("ts_map_set_f64", "void", &["ptr", "double", "i64"], Flag::NOUNWIND),
+    rt("ts_map_set_str", "void", &["ptr", "ptr", "i64"], Flag::NOUNWIND),
     rt("ts_map_insert", "ptr", &["ptr", "double", "ptr"], Flag::NOUNWIND),
     rt("ts_map_delete", "i32", &["ptr", "double", "ptr"], Flag::NOUNWIND),
     rt("ts_map_clear", "void", &["ptr"], Flag::NOUNWIND),
-    rt("ts_map_size", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_map_size", "double", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_own_names", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_keys", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_values", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The walk in place a `for...of` over a table is: the next live position
+    // and the three fields of the entry there, each an interior pointer that
+    // borrows the table exactly as a lookup's slot does.
+    rt("ts_map_walk_open", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_map_walk_close", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_map_walk_next", "i64", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_walk_kn", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_walk_ks", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
+    rt("ts_map_walk_val", "ptr", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::READONLY)),
     // The seven set operations the 2025 standard adds. Each answers a fresh
     // set and changes neither argument, so each is a counted value the caller
     // owns and none of them can throw.

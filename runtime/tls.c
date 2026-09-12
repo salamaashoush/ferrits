@@ -746,27 +746,19 @@ static void name_add(TsMap *m, TsString *key, TsString *value) {
   uint64_t *slot = ts_map_slot(m, 0, key);
   if (!slot) {
     slot = ts_map_insert(m, 0, key);
-    void *tagged = tsi_unknown(value, TSI_UNK_STR);
-    memcpy(slot, &tagged, 8);
+    *slot = tsi_ptr_word(tsi_unknown(value, TSI_UNK_STR));
     return;
   }
-  void *held;
-  memcpy(&held, slot, 8);
+  void *held = tsi_word_ptr(*slot);
   if (unk_slot(held) == TSI_UNK_ARR) {
     TsArray *a = unk_bare(held);
-    void **cell = ts_array_push_slot(a);
-    void *tagged = tsi_unknown(value, TSI_UNK_STR);
-    memcpy(cell, &tagged, 8);
+    ts_store_ptr(ts_array_push_slot(a), tsi_unknown(value, TSI_UNK_STR));
     return;
   }
-  TsArray *a = ts_array_new(8, 0, tsi_unknown_ops);
-  void **first = ts_array_push_slot(a);
-  memcpy(first, &held, 8);
-  void **second = ts_array_push_slot(a);
-  void *tagged = tsi_unknown(value, TSI_UNK_STR);
-  memcpy(second, &tagged, 8);
-  void *arr = tsi_unknown(a, TSI_UNK_ARR);
-  memcpy(slot, &arr, 8);
+  TsArray *a = ts_array_new(TS_PTR, 0, tsi_unknown_ops);
+  ts_store_ptr(ts_array_push_slot(a), held);
+  ts_store_ptr(ts_array_push_slot(a), tsi_unknown(value, TSI_UNK_STR));
+  *slot = tsi_ptr_word(tsi_unknown(a, TSI_UNK_ARR));
 }
 
 static TsMap *name_map(X509_NAME *nm) {
@@ -875,14 +867,12 @@ TsMap *ts_tls_cert_info_access(TsWatch *w) {
     TsString *key = ts_str_new_lit(kbuf);
     uint64_t *slot = ts_map_slot(m, 0, key);
     if (!slot) slot = ts_map_insert(m, 0, key);
-    TsArray *a;
-    memcpy(&a, slot, 8);
+    TsArray *a = tsi_word_ptr(*slot);
     if (!a) {
-      a = ts_array_new(8, 0, &ts_elem_str);
-      memcpy(slot, &a, 8);
+      a = ts_array_new(TS_PTR, 0, &ts_elem_str);
+      *slot = tsi_ptr_word(a);
     }
-    void **cell = ts_array_push_slot(a);
-    memcpy(cell, &val, 8);
+    ts_store_ptr(ts_array_push_slot(a), val);
     ts_str_drop(key);
   }
   AUTHORITY_INFO_ACCESS_free(aia);
@@ -1079,7 +1069,7 @@ TsString *ts_tls_cert_serial(TsWatch *w) {
 // numbers here even where OpenSSL has a short name, which is the opposite of
 // what it does for a name's attributes.
 TsArray *ts_tls_cert_ext_key_usage(TsWatch *w) {
-  TsArray *a = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *a = ts_array_new(TS_PTR, 0, &ts_elem_str);
   X509 *x = peer_cert(w);
   if (!x) return a;
   EXTENDED_KEY_USAGE *eku = X509_get_ext_d2i(x, NID_ext_key_usage, NULL, NULL);
@@ -1090,9 +1080,7 @@ TsArray *ts_tls_cert_ext_key_usage(TsWatch *w) {
   for (size_t i = 0; i < sk_ASN1_OBJECT_num(eku); i++) {
     char buf[128];
     OBJ_obj2txt(buf, sizeof buf, sk_ASN1_OBJECT_value(eku, i), 1);
-    TsString *s = ts_str_new_lit(buf);
-    void **cell = ts_array_push_slot(a);
-    memcpy(cell, &s, 8);
+    ts_store_ptr(ts_array_push_slot(a), ts_str_new_lit(buf));
   }
   EXTENDED_KEY_USAGE_free(eku);
   X509_free(x);
@@ -1108,7 +1096,7 @@ TsArray *ts_tls_cert_ext_key_usage(TsWatch *w) {
 // verification itself. A machine with no store answers an empty array rather
 // than throwing: the question is what is trusted, and the answer is nothing.
 TsArray *ts_tls_root_certificates(void) {
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   const char *path = NULL;
   for (size_t i = 0; i < sizeof CA_FILES / sizeof *CA_FILES; i++) {
     FILE *probe = fopen(CA_FILES[i], "rb");
@@ -1150,8 +1138,7 @@ TsArray *ts_tls_root_certificates(void) {
       inside = 0;
       char *copy = tsi_bump_k(len + 1, TS_K_STR_DATA);
       memcpy(copy, block, len + 1);
-      TsString *s = tsi_str_known(copy, (int64_t)len, (int64_t)len);
-      memcpy(ts_array_push_slot(out), &s, 8);
+      ts_store_ptr(ts_array_push_slot(out), tsi_str_known(copy, (int64_t)len, (int64_t)len));
     }
   }
   free(block);
@@ -1251,8 +1238,7 @@ void *ts_tls_check_identity(TsString *host, TsString *alt, TsMap *subject) {
     uint64_t *slot = ts_map_slot(subject, 0, cn);
     ts_str_drop(cn);
     if (slot) {
-      void *held;
-      memcpy(&held, slot, 8);
+      void *held = tsi_word_ptr(*slot);
       if (unk_slot(held) == TSI_UNK_STR) {
         TsString *v = unk_bare(held);
         if (host_matches(h, hn, tsi_bytes(v), (size_t)v->len)) return NULL;

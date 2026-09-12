@@ -28,7 +28,7 @@
 // monitor's own number, so a 144 Hz screen gets 144 frames and a 60 Hz screen
 // gets 60, and `setFps` overrides it for a program that wants otherwise.
 //
-// Between drawing and that deadline, `pumpLoop` waits **on the event loop's
+// Between drawing and that deadline, `frameGap` waits **on the event loop's
 // own descriptors** with what is left of the frame as its timeout. A socket that
 // becomes readable wakes it the moment the byte lands; a timer due before the
 // frame fires on time; and if nothing happens it returns at the deadline, to
@@ -51,7 +51,7 @@
 // already past its deadline.
 
 import { getFrameTime, getMonitorRefreshRate, getCurrentMonitor, beginDrawing,
-         endDrawing, windowShouldClose, isWindowOpen, pumpLoop } from "./raw/core";
+         endDrawing, windowShouldClose, isWindowOpen, frameGap } from "./raw/core";
 
 /// What a frame callback is handed: seconds since the last one, which is the
 /// number every piece of game logic is written against.
@@ -194,8 +194,12 @@ async function run(): Promise<void> {
     const now = performance.now();
     if (nextFrame < now) nextFrame = now;
     // Everything the event loop can do, waiting on its own descriptors for
-    // what is left of the frame. This is the whole mechanism.
-    pumpLoop(nextFrame - now);
+    // what is left of the frame. This is the whole mechanism. It is awaited
+    // rather than called because a page cannot wait: there the promise is
+    // the next animation frame's, and the frame drawn after it is drawn at
+    // the display's own time; on a desktop it is already settled by the
+    // time it is answered, and the `await` costs one microtask a frame.
+    await frameGap(nextFrame - now);
   }
   queued = [];
   running = null;

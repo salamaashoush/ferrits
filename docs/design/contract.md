@@ -106,6 +106,13 @@ the answer.
 
 **The language and its values.**
 
+- Target and feature guards select source before semantic checking through
+  `Tsllvm.build` or `tsllvm:build`. An inactive branch still has to parse, but
+  its dependencies are not loaded and its expressions are not type-checked.
+  Ordinary `tsc` checks both branches. [conditional-compilation.md](conditional-compilation.md)
+  describes this extension; `crates/tsllvm/tests/configuration.rs` holds
+  exclusion, shadowing and short-circuit effects.
+
 - Integers beyond 2^53 are exact rather than rounded, being held in `i64`.
   `--strict-f64` disables representation selection and reproduces the double
   answer. `tests/divergent/int_edge.ts`.
@@ -158,8 +165,6 @@ the answer.
   chain stored and walked later has already run its callbacks. `flatMap` is a
   loop per element, so a `take` after it stops the walk where node stops the
   callbacks.
-- An entry added to a collection while it is being walked is not visited,
-  `for...of` and `forEach` both reading a snapshot.
 - A `WeakMap` and a `WeakSet` retain their keys. Nothing a program can ask
   differs, a weak table having no `size` and no iteration; what differs is what
   is kept. `WeakRef` and `FinalizationRegistry` are refused rather than
@@ -250,6 +255,68 @@ the answer.
 **WebAssembly.** A NaN an arithmetic operation synthesises may carry a sign
 node's does not, the specification leaving it open and matching node meaning
 no constant folding of float arithmetic.
+
+**Under `--target wasm32-wasip1`**, where the machine the program describes is
+the host's and a module has none of it ([wasm.md](wasm.md)):
+
+- `os.platform()` is `wasi`, `os.arch()` is `wasm32`, and the release,
+  hostname, home directory, load and memory figures are empty or zero.
+- `chmod` and its siblings are accepted and change nothing, there being no
+  mode to set; a `stat` answers a mode without permission bits.
+- `util.getSystemErrorMap` walks wasi-libc's errno numbering, not Linux's, so
+  the names are the same and the numbers are not.
+- A symlink to an absolute path is refused by the sandbox with `EPERM`, and
+  `statfs` with `ENOSYS`.
+- Local time is UTC unless `TZ` names a zone and the host has handed
+  `/usr/share/zoneinfo` in; the gate does both.
+- `process.getuid()` and its three siblings answer zero, and the setters
+  throw `ENOSYS`.
+- `Atomics.wait` with a timeout sleeps it out and answers `timed-out`, there
+  being no second thread to notify it; `wasm32-wasip1-threads` has one and
+  answers what node answers.
+- `tsllvm:parallel`'s pool is one wide under `wasm32-wasip1-threads` unless
+  `TSLLVM_PAR_THREADS` says otherwise, WASI having no way to ask how many
+  processors there are and wasi-libc answering one.
+
+**Under `--target wasm32-browser`**, where `fetch` is the page's own and the
+browser's rules are the page's ([wasm.md](wasm.md)):
+
+- `redirect: "manual"` answers what a browser answers, an opaque redirect
+  with status 0 and no headers, where node answers the 3xx itself. A page
+  cannot see a redirect it did not follow.
+- A cross-origin request is the browser's to allow, so a fetch that would
+  have connected natively fails with `fetch failed`, the browser's reason
+  going to the console; node names some of those reasons itself, a GET
+  with a body among them. A browser also keeps `set-cookie` out of a
+  response's headers. A relative URL, which every other target refuses,
+  resolves against the page.
+- `tsllvm:dom` hands the same node over as a new handle each time, so
+  `===` on two handles to one node is false; `isSameNode` is the answer.
+  A program's exception thrown inside a listener the program itself
+  dispatched synchronously is swallowed by the browser's `dispatchEvent`,
+  as it is for any listener there.
+- `WebSocket` is the page's own socket under the runtime's object
+  (`runtime/ws_web.c`). `ping()` and `pong()` throw `InvalidStateError`
+  by name, a browser answering pings itself and giving a page no control
+  frame; `terminate()` is the browser's `close`, so the code reported is
+  the page's rather than 1006; a close code outside 1000 and 3000 to 4999
+  is the browser's `InvalidAccessError` where the native unit sends it; and
+  a URL that is not `ws:` or `wss:` resolves against the page, as `fetch`'s
+  does, where the native unit throws `SyntaxError`. What `ws`'s third
+  argument says about certificates and deflate is read and left, both
+  being the browser's.
+- The time zone database, the file system and the sockets are the page's,
+  which is the list above under preview 1 with the page's own reasons; a
+  fixture that needs one carries `engine-lacks: browser`.
+
+**Under `--target wasm32-wasip2` and `wasm32-wasip3`**, which have sockets and
+two things the socket layer of the host has not:
+
+- `dns.lookupService` rejects with `getnameinfo EAI_FAIL` for every address,
+  `wasi:sockets` resolving a name to addresses and never an address to a
+  name; node answers `localhost` for `127.0.0.1`.
+- `socket.setBroadcast` on a datagram socket changes nothing, wasi-libc
+  declaring no `SO_BROADCAST`, where node sets it.
 
 ## Invariants a contributor keeps
 

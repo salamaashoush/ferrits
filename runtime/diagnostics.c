@@ -64,11 +64,7 @@ static TsChannel *channel_for(TsString *name) {
     tsi_map_persist(registry);
   }
   uint64_t *slot = ts_map_slot(registry, 0, name);
-  if (slot) {
-    TsChannel *found;
-    memcpy(&found, slot, 8);
-    return found;
-  }
+  if (slot) return tsi_word_ptr(*slot);
   TsChannel *c = ts_alloc((int64_t)sizeof(TsChannel));
   c->rc = TS_RC_PERSISTENT;
   c->kind = TS_OBJ_CHANNEL;
@@ -76,7 +72,7 @@ static TsChannel *channel_for(TsString *name) {
   c->name = name;
   c->subs = NULL;
   slot = ts_map_insert(registry, 0, name);
-  memcpy(slot, &c, 8);
+  *slot = tsi_ptr_word(c);
   return c;
 }
 

@@ -28,9 +28,13 @@
 #include "except.h"
 
 #include <stdlib.h>
+#ifndef __wasi__
 #include <sys/ioctl.h>
+#endif
 #include <sys/stat.h>
+#ifndef __wasi__
 #include <termios.h>
+#endif
 #include <unistd.h>
 
 // One per descriptor, and never freed: they outlive every value that names
@@ -125,6 +129,11 @@ TsStdio *ts_tty_open(double fd) {
 // The first call saves what the terminal was, so that turning it off restores
 // exactly that rather than a guess at what it should be.
 void tsi_stdio_raw(TsStdio *s, int on) {
+#ifdef __wasi__
+  (void)s;
+  (void)on;
+  return;
+#else
   struct termios t;
   if (on) {
     if (s->raw) return;
@@ -138,6 +147,7 @@ void tsi_stdio_raw(TsStdio *s, int on) {
   if (!s->raw) return;
   tcsetattr(s->fd, TCSAFLUSH, &s->saved);
   s->raw = 0;
+#endif
 }
 
 void ts_stdio_set_raw(TsStdio *s, int32_t on) {
@@ -245,9 +255,14 @@ void *ts_stdio_is_tty(TsStdio *s) {
 // answers a double: there is nothing to allocate.
 static double size_of(TsStdio *s, int want_rows) {
   if (!is_tty(s)) return tsi_opt_num_absent();
+#ifdef __wasi__
+  (void)want_rows;
+  return tsi_opt_num_absent();
+#else
   struct winsize ws;
   if (ioctl(s->fd, TIOCGWINSZ, &ws) < 0) return tsi_opt_num_absent();
   return want_rows ? (double)ws.ws_row : (double)ws.ws_col;
+#endif
 }
 
 double ts_stdio_columns(TsStdio *s) { return size_of(s, 0); }

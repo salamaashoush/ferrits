@@ -2,6 +2,7 @@
 //! chain lowers to.
 
 use super::*;
+use crate::build::lower::collection::Walk;
 use super::stmt::SyncIterator;
 
 impl<'a> Builder<'a> {
@@ -36,9 +37,82 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// A tuple out of an array of unknowns, which is what narrowing an
+    /// `unknown` to a tuple type reads. Each position is the element there
+    /// narrowed to what the tuple says, with the narrowing's own stop where
+    /// it is not that; an optional position past the array's end is left
+    /// absent, and a required one stops the program as a narrowing to any
+    /// other member would.
+    pub(in crate::build) fn array_tuple(&mut self, array: &Operand, items: &crate::ty::TupleTy) -> R<Operand> {
+        let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
+            return err(self.file, self.span, "this tuple type has no layout");
+        };
+        let Some(base) = array.local() else {
+            return err(self.file, self.span, "this array is not supported yet in the MIR builder");
+        };
+        let length = self.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
+        let required = items.required_count();
+        let enough = self.into_temp(
+            RValue::Binary(BinOp::Ge, length.clone(), Operand::Const(Const::Int(required as i64))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let ok = self.fresh();
+        let short = self.fresh();
+        self.terminate(Term::If { cond: enough, then: ok, else_: short });
+        self.start(short);
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        self.start(ok);
+        let mut fields = Vec::with_capacity(items.len());
+        for (index, ty) in items.iter().enumerate() {
+            let slot = self.temp(ty.clone(), Repr::F64);
+            let present = self.fresh();
+            let absent = self.fresh();
+            let join = self.fresh();
+            let has = self.into_temp(
+                RValue::Binary(BinOp::Gt, length.clone(), Operand::Const(Const::Int(index as i64))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond: has, then: present, else_: absent });
+            self.start(present);
+            let load = RValue::Load(Place::Index { base, index: Box::new(Operand::Const(Const::Int(index as i64))) });
+            let (rv, got, r) = self.checked_narrow(load, Ty::Unknown, Repr::F64, ty)?;
+            let (rv, _, _) = self.convert(rv, got, r, ty, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(slot), rv));
+            self.terminate(Term::Goto(join));
+            self.start(absent);
+            let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, ty, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(slot), rv));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            fields.push(Operand::Copy(Place::Local(slot)));
+        }
+        // The tuple's own length is the array's, capped at its positions, so
+        // an optional slot the array did not fill reads as absent.
+        let most = Operand::Const(Const::Int(items.len() as i64));
+        let over = self.into_temp(RValue::Binary(BinOp::Gt, length.clone(), most.clone()), Ty::Bool, Repr::Int);
+        let count = self.temp(Ty::Num, Repr::Int);
+        let capped = self.fresh();
+        let whole = self.fresh();
+        let counted = self.fresh();
+        self.terminate(Term::If { cond: over, then: capped, else_: whole });
+        self.start(capped);
+        self.emit(StmtKind::Assign(Place::Local(count), RValue::Use(most)));
+        self.terminate(Term::Goto(counted));
+        self.start(whole);
+        self.emit(StmtKind::Assign(Place::Local(count), RValue::Use(length)));
+        self.terminate(Term::Goto(counted));
+        self.start(counted);
+        let tuple = RValue::Tuple { shape, items: fields, length: Operand::Copy(Place::Local(count)) };
+        Ok(self.into_temp(tuple, Ty::Tuple(items.clone()), Repr::F64))
+    }
+
     pub(in crate::build) fn tuple_array(&mut self, value: &Operand, items: &crate::ty::TupleTy, elem: &Ty) -> R<Operand> {
         let repr = self.elem_r(elem);
-        let array = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new() },
+        let array = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new(), on_stack: false },
             Ty::Array(Box::new(elem.clone())), Repr::F64);
         self.walk_tuple(value, items, |b, _, ty, load| {
             let (rv, ty, repr) = b.convert(load, ty.clone(), Repr::F64, elem, repr);
@@ -95,6 +169,38 @@ impl<'a> Builder<'a> {
             return err(self.file, o.span, "an object literal of this type is not supported yet in the MIR builder");
         };
         self.object_lit_at(o, idx, ty)
+    }
+
+    /// The literal built into storage the caller handed over, field by field,
+    /// which is what a body whose every `return` is a literal does with the
+    /// slot it was given. The literal is lowered as it always is and its
+    /// fields stored rather than allocated for; escape analysis admits only a
+    /// literal written out in full, so there is no spread word to carry.
+    pub(in crate::build) fn object_into(&mut self, slot: LocalId, o: &'a ObjectExpression<'a>) -> R<()> {
+        let Ty::Shape(idx) = self.body.ty_of(slot).clone() else {
+            return err(self.file, o.span, "a result slot for a literal has to be a layout");
+        };
+        let (rv, _, _) = self.object_lit_at(o, idx, Ty::Shape(idx))?;
+        let RValue::Object { fields, present, spread, .. } = rv else {
+            return err(self.file, o.span, "this literal cannot be built into the caller's storage");
+        };
+        if !spread.is_empty() {
+            return err(self.file, o.span, "a literal with a spread cannot be built into the caller's storage");
+        }
+        let owner = FieldOwner::Shape(idx);
+        for (i, value) in fields.into_iter().enumerate() {
+            self.emit(StmtKind::Assign(
+                Place::Field { base: slot, index: i as u32, owner: owner.clone() },
+                RValue::Use(value),
+            ));
+        }
+        if let Some(at) = self.presence_of(&owner) {
+            self.emit(StmtKind::Assign(
+                Place::Field { base: slot, index: at, owner },
+                RValue::Use(Operand::Const(Const::Int(i64::from(present)))),
+            ));
+        }
+        Ok(())
     }
 
     /// The literal built at one layout, whatever type the node answers.
@@ -210,7 +316,7 @@ impl<'a> Builder<'a> {
                 None => zero_of(&shape.fields[i].ty, shape.fields[i].repr),
             });
         }
-        Ok((RValue::Object { shape: idx, fields, present: written, spread }, ty, Repr::F64))
+        Ok((RValue::Object { shape: idx, fields, present: written, spread, on_stack: false }, ty, Repr::F64))
     }
 
     /// One field carried over by a spread, or by `Object.assign`.
@@ -317,13 +423,13 @@ impl<'a> Builder<'a> {
                     self.rest_impure(a.elements[seen + 1..].iter().map(|x| x.as_expression()));
                 items.push(self.snapshot(o, &t, r, later));
             }
-            return Ok((RValue::Array { elem: (*elem).clone(), elem_repr, items }, ty, Repr::F64));
+            return Ok((RValue::Array { elem: (*elem).clone(), elem_repr, items, on_stack: false }, ty, Repr::F64));
         }
 
         // With a spread the length is not known until it is run, so the array
         // is grown as it goes.
         let out = self.temp(ty.clone(), Repr::F64);
-        let (size, _) = elem.layout(elem_repr);
+        let (size, _) = elem.layout(elem_repr, self.a.target);
         let seed = self.rt_call(
             "ts_array_new",
             vec![
@@ -338,8 +444,29 @@ impl<'a> Builder<'a> {
         for el in &a.elements {
             match el {
                 ArrayExpressionElement::SpreadElement(sp) => {
+                    // A table, or one of the three views over it, is walked
+                    // straight into the array: one pass over the entries in
+                    // place rather than a snapshot copied a second time.
+                    if let Some((table, walk)) = crate::api::map::walked(&sp.argument)
+                        && let Some(cty) = self.node_ty_opt(table.node_id())
+                        && matches!(cty.inner(), Ty::Map(..) | Ty::Set(_))
+                    {
+                        let (rv, t, r) = self.expr(table)?;
+                        let recv = self.materialise(rv, t, r);
+                        self.spread_table(out, recv, &cty, walk, &elem, elem_repr, sp.span)?;
+                        continue;
+                    }
                     let (rv, st, sr) = self.expr(&sp.argument)?;
                     let src = self.materialise(rv, st.clone(), sr);
+                    let table_walk = match st.inner() {
+                        Ty::Map(..) => Some(Walk::Entries),
+                        Ty::Set(_) => Some(Walk::Keys),
+                        _ => None,
+                    };
+                    if let Some(walk) = table_walk {
+                        self.spread_table(out, src, &st, walk, &elem, elem_repr, sp.span)?;
+                        continue;
+                    }
                     // A generator is drained a step at a time rather than
                     // snapshotted first: it may be endless, and an array of
                     // everything it will ever yield is not a thing to build on
@@ -415,32 +542,6 @@ impl<'a> Builder<'a> {
                             Ok(())
                         })?;
                         continue;
-                    } else if let Ty::Map(kty, vty) = st.inner().clone() {
-                        // Spreading a Map yields its entries, and an entry is
-                        // a tuple the runtime never holds one of: the keys and
-                        // the values are two dense snapshots, and the layout
-                        // that zips them into pairs is the compiler's. This
-                        // read `ts_map_values`, which answers the values
-                        // alone, while the element type here says each is a
-                        // pair; every later read of one loaded a `number` and
-                        // used it as a pointer, so `[...m]` compiled, verified
-                        // and then took the bus error `[...m.entries()]` never
-                        // did.
-                        let pair = Ty::tuple(vec![(*kty).clone(), (*vty).clone()]);
-                        let arr_ty = Ty::Array(Box::new(pair));
-                        let rv = self.map_entries(src, &kty, &vty, sp.span)?;
-                        self.materialise(rv, arr_ty, Repr::F64)
-                    } else if matches!(st.inner(), Ty::Set(_)) {
-                        // A Set's elements are its keys, and the runtime's
-                        // dense snapshot is already in that order.
-                        self.runtime_array(&elem, "spreading", sp.span)?;
-                        let arr = self.rt_call(
-                            "ts_map_keys",
-                            vec![src],
-                            Ty::Array(elem.clone()),
-                            Repr::F64,
-                        );
-                        self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
                     } else {
                         return err(self.file, 
                             sp.span,
@@ -475,6 +576,22 @@ impl<'a> Builder<'a> {
             }
         }
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64))
+    }
+
+    /// `[...m]`, `[...s]` and a spread of one of the three views: the walk
+    /// in place with a push as its body, each element converted to what the
+    /// array holds.
+    fn spread_table(
+        &mut self, out: LocalId, recv: Operand, cty: &Ty, walk: Walk, elem: &Ty, elem_repr: Repr, span: Span,
+    ) -> R<()> {
+        let array = Operand::Copy(Place::Local(out));
+        self.walk_table(recv, cty, walk, span, |b, item, _, _| {
+            let (value, ty) = item.element(b, span)?;
+            let (rv, t, r) = b.convert(RValue::Use(value), ty, Repr::F64, elem, elem_repr);
+            let value = b.materialise(rv, t, r);
+            b.push_array(&array, value, elem, elem_repr);
+            Ok(())
+        })
     }
 
     /// Every value a generator has left, appended to an array as it arrives.
@@ -700,7 +817,7 @@ impl<'a> Builder<'a> {
         let made = self.rt_call(
             "ts_array_new",
             vec![
-                Operand::Const(Const::Int(8)),
+                Operand::Const(Const::Int(Ty::Str.layout(Repr::F64, self.a.target).0 as i64)),
                 len,
                 Operand::Const(Const::ElemOps(Ty::Str)),
             ],

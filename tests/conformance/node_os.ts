@@ -1,3 +1,4 @@
+// engine-lacks: wasi a machine to describe: the platform, release, hostname and memory are the host's, and a module has none
 // bun-diverges: bun's `os.cpus()` entries carry a `toJSON` beside node's three
 // properties, and its `os.userInfo()` enumerates in a different order
 // (`homedir, username, shell, uid, gid` against node's `uid, gid, username,

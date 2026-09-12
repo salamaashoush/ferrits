@@ -1026,6 +1026,12 @@ impl<'a> Infer<'a> {
     }
 
     pub fn namespace_of(&self, e: &Expression<'_>) -> Option<&'static str> {
+        if let Some(path) = self.graph.evaluator(self.file).path(e) {
+            if path == "Tsllvm" { return Some("Tsllvm"); }
+            if path.starts_with("tsllvm:build") {
+                return crate::api::surface_name(&path);
+            }
+        }
         if let Some(surface) = Analysis::global_surface(e, |root| self.sym_of(root).is_none()) { return Some(surface); }
         if let Some(Dep::Builtin(m)) = self.module_of(e) {
             return Some(m);
@@ -2362,7 +2368,7 @@ impl<'a> Infer<'a> {
 
     /// The one type a set of them widens to, or `None` where there is none a
     /// value can be held as.
-    fn join_types(&mut self, mut ts: Vec<Ty>) -> Option<Ty> {
+    pub(super) fn join_types(&mut self, mut ts: Vec<Ty>) -> Option<Ty> {
         ts.dedup();
         if ts.len() == 1 {
             return ts.pop();
@@ -5296,6 +5302,11 @@ impl<'a> Infer<'a> {
                 "FormData" => return self.formdata_ty(),
                 "FormDataEntryValue" => return Ty::Sum(self.intern_sum(vec![Ty::Str, Ty::File])),
                 "Headers" => return Ty::Headers,
+                // A value the page holds, which is what every `tsllvm:dom`
+                // call takes and answers: `lib/@tsllvm/dom/` writes it in
+                // every class it generates, and a program that reaches past
+                // those classes names it too.
+                "JsValue" => return Ty::JsValue,
                 "Blob" => return Ty::Blob,
                 // A blob with a name and a modification time, which is what
                 // `formData` hands back and what a program writing one out
@@ -7529,7 +7540,7 @@ impl<'a> Infer<'a> {
         self.define_class(class, local, &key);
         let captures = self.class_free_vars(class);
         for sym in &captures {
-            if self.a.var_mut.get(sym) == Some(&true) || self.initializing.contains(sym) {
+            if self.written(*sym) || self.initializing.contains(sym) {
                 self.a.boxed.insert(*sym);
             }
         }
@@ -8025,11 +8036,17 @@ impl<'a> Infer<'a> {
             let mut implemented: HashSet<String> = HashSet::default();
             for el in &class.body.body {
                 if let ClassElement::MethodDefinition(m) = el
-                    && m.kind == MethodDefinitionKind::Method
                     && m.value.body.is_some()
-                    && let Some(n) = self.key_name(&m.key)
                 {
-                    implemented.insert(n);
+                    // A constructor's overloads are filed under the same rule
+                    // and under `constructor`, which no method may be called.
+                    if m.kind == MethodDefinitionKind::Constructor {
+                        implemented.insert("constructor".to_string());
+                    } else if m.kind == MethodDefinitionKind::Method
+                        && let Some(n) = self.key_name(&m.key)
+                    {
+                        implemented.insert(n);
+                    }
                 }
             }
             for el in &class.body.body {
@@ -8261,6 +8278,28 @@ impl<'a> Infer<'a> {
                                         m.span,
                                         "a constructor cannot take a rest parameter yet",
                                     );
+                                }
+                                // An overload signature beside the
+                                // implementation: one of the argument lists
+                                // `new X` accepts. Recorded and not built, as
+                                // a method's is, since the implementation is
+                                // the only one of them with a body to run and
+                                // its parameters are what the object's layout
+                                // is read from.
+                                if f.body.is_none() && implemented.contains("constructor") {
+                                    let over = Overload {
+                                        params: params.clone(),
+                                        min_args: required_args(&f.params),
+                                        rest: f.params.rest.is_some(),
+                                        ret: Ty::Class(name.to_string()),
+                                        predicate: None,
+                                    };
+                                    self.a
+                                        .overloads
+                                        .entry(format!("{name}.constructor"))
+                                        .or_default()
+                                        .push(over);
+                                    continue;
                                 }
                                 // A parameter written `public`, `private`,
                                 // `protected` or `readonly` declares a field
@@ -8756,7 +8795,7 @@ impl<'a> Infer<'a> {
             let mut size = 0u64;
             let mut al = 1u64;
             for f in &sh.fields {
-                let (fs, fa) = f.ty.layout(f.repr);
+                let (fs, fa) = f.ty.layout(f.repr, a.target);
                 size = size.div_ceil(fa) * fa + fs;
                 al = al.max(fa);
             }
@@ -8768,10 +8807,11 @@ impl<'a> Infer<'a> {
         }
         for name in a.class_order.clone() {
             let c = a.classes.get_mut(&name).unwrap();
-            let mut size: u64 = if c.polymorphic { 8 } else { 0 };
-            let mut max_align: u64 = if c.polymorphic { 8 } else { 1 };
+            let vtable = if c.polymorphic { a.target.ptr_bytes } else { 0 };
+            let mut size: u64 = vtable;
+            let mut max_align: u64 = vtable.max(1);
             for f in &c.fields {
-                let (s, al) = f.ty.layout(f.repr);
+                let (s, al) = f.ty.layout(f.repr, a.target);
                 size = size.div_ceil(al) * al + s;
                 max_align = max_align.max(al);
             }
@@ -10745,12 +10785,22 @@ impl Infer<'_> {
     pub(super) fn declare_wasm(&mut self) {
         for i in 0..self.a.wasm.len() {
             let inst = self.a.wasm[i].clone();
+            // A component's linking modules export what its own module
+            // imports, and nothing in the program names them.
+            if inst.hidden {
+                continue;
+            }
             for name in inst.module.exports.iter().map(|e| e.name.clone()).collect::<Vec<_>>() {
                 if !inst.is_func(&name) {
                     continue;
                 }
                 match inst.func_sig(&name) {
                     Ok(s) => {
+                        // Several results are a tuple, laid out with the
+                        // program's own so the wrapper can build one.
+                        if let Ty::Tuple(items) = &s.ret {
+                            self.tuple_shape(items.as_slice());
+                        }
                         let key = crate::wasm::fn_key(inst.id, &name);
                         self.a.wasm_fns.insert(key.clone());
                         self.a.fns.insert(
@@ -10783,6 +10833,103 @@ impl Infer<'_> {
 
     fn wasm_at(&self, w: u32) -> &crate::wasm::Instance {
         &self.a.wasm[w as usize]
+    }
+
+    /// Every import a module binds to a source file's export, held to the
+    /// type the module declared for it: a function's parameters and result
+    /// cross as node's boundary has them, `i32`, `f32` and `f64` a `number`
+    /// and `i64` a `bigint`, and a memory is a `WebAssembly.Memory`. The
+    /// error goes on the `import` that reached the module, a `.wasm` having
+    /// no lines of its own.
+    pub(super) fn check_wasm_imports(&mut self) {
+        let keep = self.file;
+        for w in 0..self.a.wasm.len() {
+            let (file, lo, hi) = self.a.wasm[w].from;
+            let path = self.a.wasm[w].path.clone();
+            let imports = self.a.wasm[w].module.imports.clone();
+            let types = self.a.wasm[w].module.types.clone();
+            let binds = self.a.wasm[w].binds.clone();
+            self.file = file;
+            let span = Span::new(lo, hi);
+            for (k, imp) in imports.iter().enumerate() {
+                let Some(crate::wasm::Bind::Module { file: dep, name }) = binds.get(k) else { continue };
+                let export = self.a.exports.get(*dep as usize).and_then(|e| e.get(name)).cloned();
+                let Some(export) = export else {
+                    self.err(span, format!("{path} imports `{name}` from `{}`, which exports no such name", imp.module));
+                    continue;
+                };
+                match imp.ty {
+                    crate::wasm::ExternTy::Func(t) => {
+                        let want = types.get(t as usize).cloned().unwrap_or_default();
+                        let Some(sig) = export.func.as_ref().and_then(|k| self.a.fns.get(k)).cloned() else {
+                            self.err(
+                                span,
+                                format!(
+                                    "{path} imports `{name}` from `{}` as a function, and that export is not a declared one: \
+                                     a module's import is bound to an `export function`, not to a value holding one",
+                                    imp.module
+                                ),
+                            );
+                            continue;
+                        };
+                        if sig.is_async || sig.is_generator {
+                            self.err(span, format!("{path} imports `{name}` from `{}`, which is async; a module calls a plain function", imp.module));
+                            continue;
+                        }
+                        if sig.params.len() != want.params.len() || sig.min_args != sig.params.len() || sig.rest {
+                            self.err(
+                                span,
+                                format!(
+                                    "{path} imports `{name}` from `{}` taking {} argument(s), and the function declares {}",
+                                    imp.module,
+                                    want.params.len(),
+                                    sig.params.len()
+                                ),
+                            );
+                            continue;
+                        }
+                        for (i, (wp, tp)) in want.params.iter().zip(&sig.params).enumerate() {
+                            if !wasm_crosses_as(*wp, tp) {
+                                self.err(
+                                    span,
+                                    format!(
+                                        "{path} imports `{name}` from `{}` with parameter {i} a `{}`, which crosses as a `{}`; the function declares `{}`",
+                                        imp.module,
+                                        wp.name(),
+                                        wasm_ts_name(*wp),
+                                        self.a.show(tp)
+                                    ),
+                                );
+                            }
+                        }
+                        if want.results.len() > 1 {
+                            self.err(span, format!("{path} imports `{name}` answering {} values, and this compiler binds an import answering at most one", want.results.len()));
+                        } else if let Some(r) = want.results.first()
+                            && !wasm_crosses_as(*r, &sig.ret)
+                        {
+                            self.err(
+                                span,
+                                format!(
+                                    "{path} imports `{name}` from `{}` answering a `{}`, which crosses as a `{}`; the function answers `{}`",
+                                    imp.module,
+                                    r.name(),
+                                    wasm_ts_name(*r),
+                                    self.a.show(&sig.ret)
+                                ),
+                            );
+                        }
+                    }
+                    crate::wasm::ExternTy::Memory(_) => {
+                        let ty = export.var.and_then(|s| self.a.var_ty.get(&s)).cloned();
+                        if ty.as_ref().map(Ty::inner) != Some(&Ty::WasmMemory) {
+                            self.err(span, format!("{path} imports `{name}` from `{}` as its memory, and that export is not a `WebAssembly.Memory`", imp.module));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.file = keep;
     }
 
     /// `import { add } from "./add.wasm"`.
@@ -11282,5 +11429,23 @@ fn type_kind(t: &TSType<'_>) -> &'static str {
         TSType::TSFunctionType(_) => "this function type",
         TSType::TSTypeLiteral(_) => "this type literal",
         _ => "this type",
+    }
+}
+
+/// Whether a wasm value of this type crosses into TypeScript as the type
+/// given, which is node's own boundary: the three numbers are a `number`
+/// and `i64` is a `bigint`.
+fn wasm_crosses_as(v: crate::wasm::ValTy, t: &Ty) -> bool {
+    match v {
+        crate::wasm::ValTy::I32 | crate::wasm::ValTy::F32 | crate::wasm::ValTy::F64 => t.inner().is_num(),
+        crate::wasm::ValTy::I64 => t.inner() == &Ty::BigInt,
+        _ => false,
+    }
+}
+
+fn wasm_ts_name(v: crate::wasm::ValTy) -> &'static str {
+    match v {
+        crate::wasm::ValTy::I64 => "bigint",
+        _ => "number",
     }
 }

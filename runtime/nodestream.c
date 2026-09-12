@@ -560,7 +560,9 @@ TsReadable *ts_create_read_stream(TsString *path) {
 TsReadable *ts_fh_create_read_stream(TsFileHandle *h) {
   int fd = tsi_fh_take(h);
   if (fd < 0) fh_descriptor_gone();
-  off_t at = lseek(fd, 0, SEEK_CUR);
+  // Parenthesised so that wasi-libc's macro over `lseek`, a GNU statement
+  // expression, is not expanded under `-Wpedantic`; the call is the same.
+  off_t at = (lseek)(fd, 0, SEEK_CUR);
   FileSource *s = NULL;
   return readable_over(fd, at > 0 ? (int64_t)at : 0, NULL, &s);
 }

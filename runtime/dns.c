@@ -53,12 +53,6 @@
 #include "except.h"
 #include "poll.h"
 
-#ifdef MSG_NOSIGNAL
-#define TS_SEND_FLAGS MSG_NOSIGNAL
-#else
-#define TS_SEND_FLAGS 0
-#endif
-
 // The fields in layout order, which is alphabetical and is not the order node
 // documents them in. `abi-check` is what holds this to the compiler's answer.
 typedef struct {
@@ -142,7 +136,7 @@ static void lookup_run(TsWork *ww) {
   int32_t i = 0;
   for (struct addrinfo *a = res; a && i < n; a = a->ai_next) {
     if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
-    struct sockaddr_storage ss;
+    TsSockAddr ss;
     memset(&ss, 0, sizeof ss);
     memcpy(&ss, a->ai_addr, a->ai_addrlen < sizeof ss ? a->ai_addrlen : sizeof ss);
     int32_t port = 0;
@@ -158,12 +152,11 @@ static void lookup_done(TsWork *ww) {
   LookupWork *l = (LookupWork *)ww;
   TsPromise *p = l->promise;
   if (l->gai) {
-    tsi_reject_lookup(p, l->gai, l->host);
+    tsi_reject_lookup(p, "getaddrinfo", l->gai, l->host);
   } else if (l->all) {
-    TsArray *out = ts_array_new(8, 0, l->ops);
+    TsArray *out = ts_array_new(tsi_elem_width(l->ops), 0, l->ops);
     for (int32_t i = 0; i < l->count; i++) {
-      void *r = lookup_record(l->texts[i], l->families[i]);
-      memcpy(ts_array_push_slot(out), &r, 8);
+      ts_store_ptr(ts_array_push_slot(out), lookup_record(l->texts[i], l->families[i]));
     }
     tsi_promise_settle_array(p, out);
   } else {
@@ -231,7 +224,7 @@ static void service_free(ServiceWork *s) {
 
 static void service_run(TsWork *ww) {
   ServiceWork *s = (ServiceWork *)ww;
-  struct sockaddr_storage ss;
+  TsSockAddr ss;
   socklen_t len = 0;
   // The address is parsed on this thread and no name lookup happens in it: an
   // input that is not already an address is refused rather than resolved, for
@@ -247,8 +240,10 @@ static void service_run(TsWork *ww) {
     s->gai = -1;
     return;
   }
-  s->gai = getnameinfo((const struct sockaddr *)&ss, len, s->host,
-                       sizeof s->host, s->service, sizeof s->service, 0);
+  // `NI_NAMEREQD`, which is libuv's flag: an address with no name is a
+  // failure node reports as `ENOTFOUND`, not the digits handed back.
+  s->gai = getnameinfo(&ss.sa, len, s->host, sizeof s->host, s->service, sizeof s->service,
+                       NI_NAMEREQD);
 }
 
 static void service_done(TsWork *ww) {
@@ -260,7 +255,7 @@ static void service_done(TsWork *ww) {
              s->address);
     tsi_promise_settle_error(p, msg);
   } else if (s->gai) {
-    tsi_reject_lookup(p, s->gai, s->address);
+    tsi_reject_lookup(p, "getnameinfo", s->gai, "");
   } else {
     TsRecServiceName *r = ts_alloc((int64_t)sizeof(TsRecServiceName));
     r->hostname = ts_str_new_lit(s->host);
@@ -440,7 +435,7 @@ static int name_skip(const uint8_t *msg, size_t len, size_t *off) {
 typedef struct {
   int loaded;
   int n;
-  struct sockaddr_storage addr[DNS_MAX_SERVERS];
+  TsSockAddr addr[DNS_MAX_SERVERS];
   int32_t timeout_ms;
   int32_t attempts;
 } DnsConf;
@@ -450,7 +445,7 @@ static DnsConf conf;
 // One server, in any of the four forms node accepts: a bare address of either
 // family, `1.2.3.4:5353`, and `[2001:db8::1]:5353`. Answers 0 for anything
 // else, which is a throw at the call rather than a server silently missing.
-static int conf_parse(const char *text, struct sockaddr_storage *out) {
+static int conf_parse(const char *text, TsSockAddr *out) {
   char host[80];
   int port = 53;
   size_t n = strlen(text);
@@ -495,14 +490,14 @@ static int conf_parse(const char *text, struct sockaddr_storage *out) {
   struct in_addr v4;
   struct in6_addr v6;
   if (inet_pton(AF_INET, host, &v4) == 1) {
-    struct sockaddr_in *a = (struct sockaddr_in *)(void *)out;
+    struct sockaddr_in *a = &out->in;
     a->sin_family = AF_INET;
     a->sin_addr = v4;
     a->sin_port = htons((uint16_t)port);
     return 1;
   }
   if (inet_pton(AF_INET6, host, &v6) == 1) {
-    struct sockaddr_in6 *a = (struct sockaddr_in6 *)(void *)out;
+    struct sockaddr_in6 *a = &out->in6;
     a->sin6_family = AF_INET6;
     a->sin6_addr = v6;
     a->sin6_port = htons((uint16_t)port);
@@ -513,7 +508,7 @@ static int conf_parse(const char *text, struct sockaddr_storage *out) {
 
 static void conf_add(const char *text) {
   if (conf.n >= DNS_MAX_SERVERS) return;
-  struct sockaddr_storage ss;
+  TsSockAddr ss;
   if (conf_parse(text, &ss)) conf.addr[conf.n++] = ss;
 }
 
@@ -713,10 +708,10 @@ static TsDnsSock *sock_for(int32_t server) {
   s->kind = TS_OBJ_DNSQ;
   s->server = server;
 
-  const struct sockaddr_storage *srv = &conf.addr[server];
-  socklen_t slen = srv->ss_family == AF_INET6 ? sizeof(struct sockaddr_in6)
+  const TsSockAddr *srv = &conf.addr[server];
+  socklen_t slen = srv->sa.sa_family == AF_INET6 ? sizeof(struct sockaddr_in6)
                                               : sizeof(struct sockaddr_in);
-  int fd = socket(srv->ss_family, SOCK_DGRAM, 0);
+  int fd = socket(srv->sa.sa_family, SOCK_DGRAM, 0);
   if (fd < 0) return NULL;
   int fl = fcntl(fd, F_GETFL, 0);
   if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
@@ -852,8 +847,7 @@ static void each_address(const uint8_t *m, size_t len, size_t rdata,
   int fam = rdlen == 4 ? AF_INET : rdlen == 16 ? AF_INET6 : 0;
   if (!fam) return;
   if (!inet_ntop(fam, m + rdata, text, sizeof text)) return;
-  TsString *s = ts_str_new_lit(text);
-  memcpy(ts_array_push_slot(out), &s, 8);
+  ts_store_ptr(ts_array_push_slot(out), ts_str_new_lit(text));
 }
 
 // A name, for CNAME, NS and PTR.
@@ -864,8 +858,7 @@ static void each_name(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
   char text[DNS_MAX_NAME + 2];
   size_t p = rdata;
   if (!name_decode(m, len, &p, text, sizeof text)) return;
-  TsString *s = ts_str_new_lit(text);
-  memcpy(ts_array_push_slot(out), &s, 8);
+  ts_store_ptr(ts_array_push_slot(out), ts_str_new_lit(text));
 }
 
 // TXT, which node answers as an array per record rather than a flat list: one
@@ -875,7 +868,7 @@ static void each_txt(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
                      void *ctx) {
   (void)len;
   TsArray *out = ctx;
-  TsArray *one = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *one = ts_array_new(TS_PTR, 0, &ts_elem_str);
   size_t p = rdata;
   size_t end = rdata + rdlen;
   while (p < end) {
@@ -888,11 +881,10 @@ static void each_txt(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
     char *buf = tsi_bump_k(l + 1, TS_K_STR_DATA);
     memcpy(buf, m + p + 1, l);
     buf[l] = '\0';
-    TsString *s = tsi_str_alloc(buf, (int64_t)l);
-    memcpy(ts_array_push_slot(one), &s, 8);
+    ts_store_ptr(ts_array_push_slot(one), tsi_str_alloc(buf, (int64_t)l));
     p += 1 + l;
   }
-  memcpy(ts_array_push_slot(out), &one, 8);
+  ts_store_ptr(ts_array_push_slot(out), one);
 }
 
 // ------------------------------------------------------------- the records
@@ -957,7 +949,7 @@ static void each_mx(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
   r->exchange = ts_str_new_lit(name);
   r->priority = (double)rd16(m + rdata);
   r->type = ts_str_new_lit("MX");
-  memcpy(ts_array_push_slot(c->out), &r, 8);
+  ts_store_ptr(ts_array_push_slot(c->out), r);
 }
 
 static void each_srv(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
@@ -973,7 +965,7 @@ static void each_srv(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
   r->priority = (double)rd16(m + rdata);
   r->type = ts_str_new_lit("SRV");
   r->weight = (double)rd16(m + rdata + 2);
-  memcpy(ts_array_push_slot(c->out), &r, 8);
+  ts_store_ptr(ts_array_push_slot(c->out), r);
 }
 
 static void each_soa(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
@@ -996,7 +988,7 @@ static void each_soa(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
   r->minttl = (double)rd32(m + p + 16);
   r->type = NULL;
   r->present = 0xff;
-  memcpy(ts_array_push_slot(c->out), &r, 8);
+  ts_store_ptr(ts_array_push_slot(c->out), r);
 }
 
 // -------------------------------------------------------------- the driver
@@ -1162,7 +1154,7 @@ static void dispatch(TsDnsSock *s, const uint8_t *buf, size_t n) {
   }
 
   RecordFn fn = reader_for(q->qtype);
-  TsArray *out = ts_array_new(8, 0, out_ops(q));
+  TsArray *out = ts_array_new(tsi_elem_width(out_ops(q)), 0, out_ops(q));
   RecCtx rc = { out, q->ops };
   // The record readers want the element operations as well as the array; the
   // string ones want only the array, and passing the context to both would
@@ -1350,20 +1342,20 @@ TsPromise *ts_dns_reverse(TsString *ip) {
   size_t n = ip ? (size_t)ip->len : 0;
 
   if (kind == 4) {
-    struct sockaddr_storage ss;
+    TsSockAddr ss;
     socklen_t len = 0;
     if (!tsi_addr_parse(ip, 0, &ss, &len)) kind = 0;
     else {
-      const uint8_t *b = (const uint8_t *)&((struct sockaddr_in *)(void *)&ss)->sin_addr;
+      const uint8_t *b = (const uint8_t *)&ss.in.sin_addr;
       snprintf(arpa, sizeof arpa, "%u.%u.%u.%u.in-addr.arpa", b[3], b[2], b[1], b[0]);
     }
   } else if (kind == 6) {
-    struct sockaddr_storage ss;
+    TsSockAddr ss;
     socklen_t len = 0;
     if (!tsi_addr_parse(ip, 0, &ss, &len)) kind = 0;
     else {
       const uint8_t *b =
-          (const uint8_t *)&((struct sockaddr_in6 *)(void *)&ss)->sin6_addr;
+          (const uint8_t *)&ss.in6.sin6_addr;
       static const char hex[] = "0123456789abcdef";
       char *o = arpa;
       // Every nibble, least significant first, each its own label.
@@ -1396,7 +1388,7 @@ TsPromise *ts_dns_reverse(TsString *ip) {
 // `setServers` reads back, so the pair round-trips.
 TsArray *ts_dns_get_servers(void) {
   conf_load();
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   for (int i = 0; i < conf.n; i++) {
     char text[INET6_ADDRSTRLEN];
     int32_t port = 0;
@@ -1404,13 +1396,12 @@ TsArray *ts_dns_get_servers(void) {
     char full[INET6_ADDRSTRLEN + 16];
     if (port == 53) {
       snprintf(full, sizeof full, "%s", text);
-    } else if (conf.addr[i].ss_family == AF_INET6) {
+    } else if (conf.addr[i].sa.sa_family == AF_INET6) {
       snprintf(full, sizeof full, "[%s]:%d", text, port);
     } else {
       snprintf(full, sizeof full, "%s:%d", text, port);
     }
-    TsString *s = ts_str_new_lit(full);
-    memcpy(ts_array_push_slot(out), &s, 8);
+    ts_store_ptr(ts_array_push_slot(out), ts_str_new_lit(full));
   }
   return out;
 }
@@ -1421,12 +1412,12 @@ void ts_dns_set_servers(TsArray *list) {
   // address in the middle leaves the resolver as it was rather than half
   // replaced. Node throws on the same input and this is what makes the throw
   // mean the same thing.
-  struct sockaddr_storage parsed[DNS_MAX_SERVERS];
+  TsSockAddr parsed[DNS_MAX_SERVERS];
   int n = 0;
   for (int64_t i = 0; i < list->len; i++) {
-    TsString *s = ts_load_ptr(list->data + i * 8);
+    TsString *s = ts_load_ptr(list->data + i * TS_PTR);
     const char *text = s ? tsi_cstr(s) : "";
-    struct sockaddr_storage one;
+    TsSockAddr one;
     if (!conf_parse(text ? text : "", &one)) {
       char msg[160];
       snprintf(msg, sizeof msg, "Invalid IP address: %s", text ? text : "");

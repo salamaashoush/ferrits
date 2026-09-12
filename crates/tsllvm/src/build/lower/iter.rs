@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::Cx;
+use crate::api::map::Walk;
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn boxed_iterator(&mut self, value: Operand) -> R<Operand> {
@@ -185,7 +186,10 @@ impl<'a> Builder<'a> {
         let name = format!("ts.iter.boxed.pair.{}", self.boxed_iterators.len());
         self.boxed_iterators.insert(ty.clone(), name.clone());
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        // Answered as the word's bits, as every box callback is: see
+        // `map_view_callback`.
+        self.body = Body::new(name.clone(), (Ty::Num, Repr::Int));
+        self.body.returns_bits = true;
         let number = self.body.new_local(Ty::Num, Repr::F64, None);
         let optional_number = matches!(&key, Ty::Opt(inner, _) if inner.is_num());
         let pointer = self.body.new_local(if key.is_num() || key.is_bool() || optional_number { Ty::Undef } else { key.clone() }, Repr::F64, None);
@@ -195,11 +199,10 @@ impl<'a> Builder<'a> {
         self.start_entry(entry);
         let (key_value, repr) = if key.is_bool() {
             (self.truthy(Operand::Copy(Place::Local(number)), &Ty::Num), Repr::Int)
-        } else if optional_number {
-            let bits = self.into_temp(RValue::ToBits(Operand::Copy(Place::Local(pointer))), Ty::Num, Repr::Int);
-            (self.into_temp(RValue::FromBits(bits, key.clone()), key.clone(), Repr::F64), Repr::F64)
         } else {
-            (Operand::Copy(Place::Local(if key.is_num() { number } else { pointer })), Repr::F64)
+            // An optional number is the double in the number half, as a
+            // number is: `map_key` in `collection.rs` puts it there.
+            (Operand::Copy(Place::Local(if key.is_num() || optional_number { number } else { pointer })), Repr::F64)
         };
         let (rv, _, _) = self.convert(RValue::Use(key_value), key, repr, &Ty::Unknown, Repr::F64);
         let key_value = self.into_temp(rv, Ty::Unknown, Repr::F64);
@@ -208,13 +211,104 @@ impl<'a> Builder<'a> {
             let (rv, _, _) = self.convert(rv, value, Repr::F64, &Ty::Unknown, Repr::F64);
             let value = self.into_temp(rv, Ty::Unknown, Repr::F64);
             let arr = Ty::Array(Box::new(Ty::Unknown));
-            let rv = RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: vec![key_value, value] };
+            let rv = RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: vec![key_value, value], on_stack: false };
             let (rv, _, _) = self.convert(rv, arr, Repr::F64, &Ty::Unknown, Repr::F64);
             self.into_temp(rv, Ty::Unknown, Repr::F64)
         } else { key_value };
         self.terminate(Term::Return(Some(result)));
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    /// The cursor `keys()`, `values()` or `entries()` answers over a table,
+    /// walking the entries in place, with the element built by a callback
+    /// written once per table type and view.
+    ///
+    /// The callback is `ts.iter.view.<n>(kn, ks, bits)`, handed the entry's
+    /// three fields, and answers the element as the word the cursor keeps:
+    /// a counted element as its pointer, owned, and a number or a boolean as
+    /// its bits, because the runtime reads the answer as one word whatever
+    /// the type. A value is handed over owned by the cursor that took it,
+    /// which `values()` and `entries()` ask for and `keys()` does not.
+    pub(in crate::build) fn map_view_iterator(&mut self, recv: Operand, cty: &Ty, walk: Walk, span: Span) -> R<(RValue, Ty)> {
+        let (kty, vty, is_set) = match cty.inner() {
+            Ty::Map(k, v) => ((**k).clone(), (**v).clone(), false),
+            Ty::Set(e) => ((**e).clone(), (**e).clone(), true),
+            other => return err(self.file, span, format!("`{other}` has no cursor to hand back")),
+        };
+        let elem = match walk {
+            Walk::Keys => kty.clone(),
+            Walk::Values => vty.clone(),
+            Walk::Entries => Ty::tuple(vec![kty.clone(), vty.clone()]),
+        };
+        let keys_only = is_set || walk == Walk::Keys;
+        let callback = self.map_view_callback(cty, walk, &kty, &vty, is_set, span)?;
+        let helper = if keys_only { "ts_map_iter_keys" } else { "ts_map_iter_values" };
+        let out = Ty::Iter(Box::new(elem.clone()));
+        let rv = self.rt_call(
+            helper,
+            vec![recv, Operand::Const(Const::FnRef(callback)), Operand::Const(Const::ValueOps(elem))],
+            out.clone(),
+            Repr::F64,
+        );
+        Ok((rv, out))
+    }
+
+    fn map_view_callback(
+        &mut self, cty: &Ty, walk: Walk, kty: &Ty, vty: &Ty, is_set: bool, span: Span,
+    ) -> R<String> {
+        if let Some(name) = self.view_callbacks.get(&(cty.clone(), walk)) {
+            return Ok(name.clone());
+        }
+        let name = format!("ts.iter.view.{}", self.view_callbacks.len());
+        self.view_callbacks.insert((cty.clone(), walk), name.clone());
+        // The element goes back as the bits of the word the cursor keeps: a
+        // number's or a boolean's as themselves, a pointer's as its address.
+        // One signature whatever the element, because the cursor calls
+        // every callback through one pointer type and a WebAssembly
+        // `call_indirect` holds the callee to it.
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Num, Repr::Int));
+        self.body.returns_bits = true;
+        let number = self.body.new_local(Ty::Num, Repr::F64, None);
+        let optional_number = matches!(kty, Ty::Opt(inner, _) if inner.is_num());
+        let pointer_ty = if kty.is_num() || kty.is_bool() || optional_number { Ty::Undef } else { kty.clone() };
+        let pointer = self.body.new_local(pointer_ty, Repr::F64, None);
+        let bits = self.body.new_local(Ty::Num, Repr::Int, None);
+        self.body.params.extend([number, pointer, bits]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let key = |b: &mut Self| -> Operand {
+                if kty.is_bool() {
+                    b.truthy(Operand::Copy(Place::Local(number)), &Ty::Num)
+                } else {
+                    Operand::Copy(Place::Local(if kty.is_num() || optional_number { number } else { pointer }))
+                }
+            };
+            let value = |b: &mut Self| -> Operand {
+                if is_set {
+                    return key(b);
+                }
+                b.into_temp(RValue::FromBits(Operand::Copy(Place::Local(bits)), vty.clone()), vty.clone(), Repr::F64)
+            };
+            let element = match walk {
+                Walk::Keys => key(self),
+                Walk::Values => value(self),
+                Walk::Entries => {
+                    let k = key(self);
+                    let v = value(self);
+                    self.table_pair(k, kty, v, vty, span)?.0
+                }
+            };
+            self.terminate(Term::Return(Some(element)));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
         self.extra.push(body);
         Ok(name)
     }
@@ -281,7 +375,7 @@ impl<'a> Builder<'a> {
                 }
             })
             .collect();
-        Ok((RValue::Object { shape: idx, fields, present: u32::MAX, spread: Vec::new() }, ty, Repr::F64))
+        Ok((RValue::Object { shape: idx, fields, present: u32::MAX, spread: Vec::new(), on_stack: false }, ty, Repr::F64))
     }
 
     /// `it.next()` on an async generator: `Promise<{ value, done }>`.
@@ -443,7 +537,7 @@ impl<'a> Builder<'a> {
                 }
             })
             .collect();
-        let obj = self.into_temp(RValue::Object { shape: shape_idx, fields, present: u32::MAX, spread: Vec::new() }, result.clone(), Repr::F64);
+        let obj = self.into_temp(RValue::Object { shape: shape_idx, fields, present: u32::MAX, spread: Vec::new(), on_stack: false }, result.clone(), Repr::F64);
         self.terminate(Term::Return(Some(obj)));
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
@@ -509,7 +603,7 @@ impl<'a> Builder<'a> {
                 }
             })
             .collect();
-        Ok((RValue::Object { shape: idx, fields, present: u32::MAX, spread: Vec::new() }, ty, Repr::F64))
+        Ok((RValue::Object { shape: idx, fields, present: u32::MAX, spread: Vec::new(), on_stack: false }, ty, Repr::F64))
     }
 }
 
@@ -617,7 +711,7 @@ pub fn concat<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         Some(o) => o,
         None => {
             let er = b.elem_r(elem_of(&arr));
-            let (size, _) = elem_of(&arr).layout(er);
+            let (size, _) = elem_of(&arr).layout(er, b.a.target);
             let rv = b.rt_call(
                 "ts_array_new",
                 vec![
@@ -760,7 +854,7 @@ pub fn zip<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let arr_ty = Ty::Array(Box::new(step.inner().clone()));
     b.runtime_array(step.inner(), "zipping", cx.span)?;
     let out = b.temp(arr_ty.clone(), Repr::F64);
-    let (size, _) = step.inner().layout(Repr::F64);
+    let (size, _) = step.inner().layout(Repr::F64, b.a.target);
     let seed = b.rt_call(
         "ts_array_new",
         vec![
@@ -813,7 +907,7 @@ pub fn zip<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             // that ran out is what stops the walk rather than what leaves a
             // hole.
             let present = if items.len() >= 32 { u32::MAX } else { (1u32 << items.len()) - 1 };
-            RValue::Object { shape: *i, fields: items, present, spread: Vec::new() }
+            RValue::Object { shape: *i, fields: items, present, spread: Vec::new(), on_stack: false }
         },
         other => {
             return err(b.file, cx.span, format!("a zipped step is not a `{other}`"));

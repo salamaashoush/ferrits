@@ -227,14 +227,80 @@ impl<'a> Builder<'a> {
 
     fn build_top_level(&mut self, name: String, files: &[FileId]) -> R<Body> {
         let worker = name != "main";
+        // A page cannot wait, and a module's top-level `await` is otherwise a
+        // wait: with no coroutine around it, `coro::split` lowers it to
+        // `ts_await`, which pumps the loop until the promise settles, and a
+        // promise a frame settles never can from inside that pump. So under a
+        // browser the top level is a coroutine of its own with no arguments,
+        // `main.body`, and `main` is the spawn of it: the body runs to its
+        // first `await` inside the spawn, exactly as an async function does,
+        // and the rest of it runs from the turns the page drives, which is
+        // node's own shape for a module's top level. A worker keeps its own
+        // loop and its own thread and needs none of this.
+        if !worker && self.a.target.browser {
+            let frame = self.frames.len() as u32;
+            self.frames.push(Vec::new());
+            self.frame_of.insert("main".into(), frame);
+            self.body = Body::new("main.body".into(), (Ty::Void, Repr::Int));
+            self.body.is_async = true;
+            self.body.coroutine = Some(Coroutine { frame, param_lls: Vec::new(), state_slot: None });
+            let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+            self.body.params.push(fr);
+            let entry = self.fresh();
+            self.reachable.clear();
+            self.start_entry(entry);
+            self.top_level_statements(files)?;
+            self.terminate(Term::Return(None));
+            let coroutine = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.extra.push(coroutine);
+
+            self.body = Body::new(name, (Ty::Void, Repr::Int));
+            self.body.is_entry = true;
+            let entry = self.fresh();
+            self.reachable.clear();
+            self.start_entry(entry);
+            let fr = self.into_temp(
+                RValue::Call {
+                    func: Callee::Runtime("ts_alloc"),
+                    args: vec![Operand::Const(Const::FrameSize(frame))],
+                },
+                Ty::Undef,
+                Repr::F64,
+            );
+            self.used_rt.insert("ts_alloc");
+            self.used_rt.insert("ts_spawn");
+            let call = self.rt_call(
+                "ts_spawn",
+                vec![
+                    Operand::Const(Const::FnRef("main.body".into())),
+                    fr,
+                    Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame}"))),
+                    Operand::Const(Const::ValueOps(Ty::Void)),
+                ],
+                Ty::Promise(Box::new(Ty::Void)),
+                Repr::F64,
+            );
+            let _promise = self.into_temp(call, Ty::Promise(Box::new(Ty::Void)), Repr::F64);
+            self.terminate(Term::Return(None));
+            return Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))));
+        }
         self.body = Body::new(name, (Ty::Void, Repr::Int));
         self.body.is_entry = !worker;
         self.body.is_worker = worker;
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        self.top_level_statements(files)?;
+        self.terminate(Term::Return(None));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// Every module body in `files`, in dependency order, into the body
+    /// being built.
+    fn top_level_statements(&mut self, files: &[FileId]) -> R<()> {
         for f in files.iter().copied() {
             self.file = f;
+            self.instantiate_wasm_at(f)?;
             let body = &self.graph.unit(f).program.body;
             for top in crate::loader::top_level(body) {
                 // A class body is evaluated where it is written, and what that
@@ -288,8 +354,54 @@ impl<'a> Builder<'a> {
                 self.stmt(stmt)?;
             }
         }
-        self.terminate(Term::Return(None));
-        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+        Ok(())
+    }
+
+    /// The wasm modules whose instantiation belongs at the head of this
+    /// file's top level: those with an import bound to a source module's
+    /// export. Each exported memory is handed over first, then the module's
+    /// own initialisation runs, and each exported function it calls gets the
+    /// value thunk the call goes through.
+    fn instantiate_wasm_at(&mut self, f: FileId) -> R<()> {
+        for w in 0..self.a.wasm.len() {
+            if self.a.wasm[w].importer != Some(f) {
+                continue;
+            }
+            let (init, imports, binds) = {
+                let inst = &self.a.wasm[w];
+                (inst.init_symbol(), inst.module.imports.clone(), inst.binds.clone())
+            };
+            let mut mems = 0u32;
+            for (k, imp) in imports.iter().enumerate() {
+                let index = mems;
+                if matches!(imp.ty, crate::wasm::ExternTy::Memory(_)) {
+                    mems += 1;
+                }
+                let Some(crate::wasm::Bind::Module { file, name }) = binds.get(k) else { continue };
+                let export = self.a.exports.get(*file as usize).and_then(|e| e.get(name)).cloned().unwrap_or_default();
+                match imp.ty {
+                    crate::wasm::ExternTy::Func(_) => {
+                        if let Some(key) = export.func {
+                            self.fn_thunks.insert(key);
+                        }
+                    }
+                    crate::wasm::ExternTy::Memory(_) => {
+                        let Some(sym) = export.var else { continue };
+                        let Some((g, _, _)) = self.globals.get(&sym).cloned() else { continue };
+                        let bind = self.a.wasm[w].bindmem_symbol(index);
+                        let rv = RValue::Call {
+                            func: Callee::Static(bind),
+                            args: vec![Operand::Copy(Place::Global(g))],
+                        };
+                        self.emit(StmtKind::Eval(rv));
+                    }
+                    _ => {}
+                }
+            }
+            let rv = RValue::Call { func: Callee::Static(init), args: Vec::new() };
+            self.emit(StmtKind::Eval(rv));
+        }
+        Ok(())
     }
 
     /// Every function declaration in the module, as its own body. Nested
@@ -532,9 +644,20 @@ impl<'a> Builder<'a> {
                 Some(g) => g.body().map(|b| self.build_one(&sig, g.params(), b, g.span())),
                 None => None,
             };
+            // The storage-taking variant, where a caller was found to want
+            // one, exactly as a function without type parameters gets it.
+            let built_out = match found {
+                Some(g) if self.a.out_bodies.contains(&sig.ll_name) => {
+                    g.body().map(|b| self.build_one_out(&sig, g.params(), b, g.span()))
+                }
+                _ => None,
+            };
             self.file = save_file;
             self.scope = save_scope;
             if let Some(r) = built {
+                out.push(r?);
+            }
+            if let Some(r) = built_out {
                 out.push(r?);
             }
             // An `async` or generator instance needs its spawner too, which
@@ -1006,10 +1129,11 @@ impl<'a> Builder<'a> {
 
         self.ret_slot_optional = optional;
         if out {
-            let Ty::Class(d) = sig.ret.inner().clone() else {
-                return err(self.file, span, "an out-parameter body must answer with a class");
-            };
-            let slot = self.body.new_local(Ty::Class(d), Repr::F64, Some("out".into()));
+            let storage = sig.ret.inner().clone();
+            if !matches!(storage, Ty::Class(_) | Ty::Shape(_)) {
+                return err(self.file, span, "an out-parameter body must answer with a class or a layout");
+            }
+            let slot = self.body.new_local(storage, Repr::F64, Some("out".into()));
             self.body.params.push(slot);
             self.ret_slot = Some(slot);
         }
@@ -1158,10 +1282,11 @@ impl<'a> Builder<'a> {
 
         self.ret_slot_optional = optional;
         if out {
-            let Ty::Class(d) = sig.ret.inner().clone() else {
-                return err(self.file, span, "an out-parameter body must answer with a class");
-            };
-            let slot = self.body.new_local(Ty::Class(d), Repr::F64, Some("out".into()));
+            let storage = sig.ret.inner().clone();
+            if !matches!(storage, Ty::Class(_) | Ty::Shape(_)) {
+                return err(self.file, span, "an out-parameter body must answer with a class or a layout");
+            }
+            let slot = self.body.new_local(storage, Repr::F64, Some("out".into()));
             self.body.params.push(slot);
             self.ret_slot = Some(slot);
         }

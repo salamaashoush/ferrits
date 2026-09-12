@@ -169,10 +169,12 @@ instead: one static constant per element type, holding that type's dup and
 drop, where the element keeps its count for the collector, and how two elements
 under a sum tag compare. That is what keeps `Map.keys()`, which hands back the
 map's own keys, from being released by an array that never took a reference to
-them, and it is why `for (const k of m.keys())` is safe when the loop reads the
-map for the last time while building the snapshot: the array owns its elements
-rather than borrowing them. A closure carries the same thing for its
-environment, because a function type says nothing about what a lambda captured.
+them, and it is why `const ks = [...m.keys()]` is safe when that read is the
+map's last: the array owns its elements rather than borrowing them. A
+`for...of` over the map itself never builds the array; it walks the entries in
+place and keeps the map for the walk, as [optimisations.md](optimisations.md)
+says. A closure carries the same thing for its environment, because a function
+type says nothing about what a lambda captured.
 
 Everything the compiler lays out gets a release the emitter writes from the
 layout, `ts.drop.C.<class>`, `ts.drop.S.<shape>`, `ts.drop.Env.<n>` and so on,
@@ -218,14 +220,28 @@ one sentence.
 its own release lands where the call returns, so the callee needs no reference
 unless it keeps the value somewhere that outlives the call. Keeping it means a
 container store, an aggregate element, a box, a `return`, a `throw`, or a copy
-into a local that might do any of those. `rc::mark_borrowed_params` asks
+into a local that does any of those. `rc::mark_borrowed_params` asks
 `retained_locals` that question, and every counted parameter not in the answer
 is borrowed. Before this every counted parameter was incremented on entry and
 released on the way out, and on `benchmarks/suite/09_method_calls.ts`, ten
-million calls to a one-line method, that was 15 ms against 0. The last clause
-is what makes the rule conservative: a copy into a local is how almost
-everything is written, and following the copy to see whether *it* is retained
-needs a fixed point over the call graph that is not built.
+million calls to a one-line method, that was 15 ms against 0.
+
+A copy keeps its source only where the copy is itself kept, which is a fixed
+point over the copies in the body. A copy into a counted local takes a
+reference of its own where it is made, so whatever the copy goes on to do is
+paid for there. Reading every copy as a keep counted two strings on every
+call of `whole` in `lib/global/temporal/duration.ts`, whose only keep is the
+message of the error it throws on its cold path, and the library calls it
+once per field of every duration it takes; the increments now sit on the
+throw arms alone. The copies of a parameter the body only reads are the same
+borrow under other names, joined by `close_borrow_group` exactly as a stable
+binding's copies are below.
+
+A parameter the body writes is not borrowed at all. A borrowed local emits no
+counting, so an owned value assigned into one, `p = p + "x"`, was held by
+nothing and released by nobody: 128 bytes a turn, which
+`tests/leaks/reassigned_parameter.ts` holds flat. Counted, the write releases
+what the parameter held and the exit releases what it wrote.
 
 **A frame object is not counted at all.** A local every one of whose values the
 escape analysis kept in the frame is marked `on_stack`; the mark is
@@ -256,7 +272,33 @@ argument to a runtime helper. The last is the one worth stating: a helper that
 keeps a reference keeps it by storing through a slot, which is a store the test
 sees and refuses. That is the shape a hot loop has, where `xs[i].m()` was
 paying an increment and a decrement a turn for a reference the array held
-throughout.
+throughout. A call to a helper the runtime table marks `READONLY` does not end
+the run. Such a helper is a lookup, `ts_map_slot_str` and its siblings: it
+reads what it is handed, keeps none of it, answers nothing that is one of its
+arguments and writes nothing a program can reach, so it can neither take the
+element away nor hold on to it. `m.get(keys[i])` was the shape that paid for
+that, an increment and a decrement of a string the array held, on every turn of
+`benchmarks/core/map_string_keys.ts`.
+
+**A value read out of a slot and consumed where it was read borrows the
+container.** `m.get(k) as number` on a `Map<K, any>` loads the cell the table
+holds and takes the number out of it; the value is the table's for as long as
+nothing touches the table, and a narrowing touches nothing. The seed is a load
+through an interior pointer whose `borrows` names the container, and
+`rc::mark_slot_borrows` makes the group of locals the value moves into a
+borrow of that container under three conditions. Every assignment into the
+group is the seed, a move within it or a null. Every read of it keeps nothing,
+which is the field reads and questions `borrow_use_is_safe` allows plus the
+tag, payload and identity questions a narrowing asks. And no statement the
+value is live across calls anything but a lookup or a throwing helper, stores
+through a cell or a global, or reassigns the container. Marking the group
+`borrows` is what keeps the container alive across every read, as it does for
+the slot itself. It is computed over liveness rather than reachability because
+the container is usually a module binding reloaded at the top of the loop,
+which reachability from the seed would have refused. Counting the value put an
+increment, a release and the two tag switches behind them on every lookup of
+`benchmarks/core/map_boxed_values.ts`, which was twice bun's time on a table
+that never changes.
 
 **A module binding nothing assigns again is stable, and a local read out of it
 borrows.** `rc::stable_globals` asks the whole program rather than one body,

@@ -698,6 +698,17 @@ pub enum Ty {
     /// is; the difference is that a channel has no file to key it by, so it is
     /// keyed by the `new` expression that made it.
     MessageChannel(Box<Ty>, Box<Ty>),
+    /// A value the page holds, which is what every `tsllvm:dom` call takes
+    /// and answers ([../../../docs/design/wasm.md](../../../docs/design/wasm.md)).
+    ///
+    /// A JavaScript value has no shape a module can hold, so what crosses is
+    /// an index into a table the page keeps and what this side holds is a
+    /// counted object with that index in it, whose drop tells the page to
+    /// forget the entry. One type for every interface rather than one per
+    /// interface: which interface a handle is, is the TypeScript over it in
+    /// `lib/@tsllvm/dom/`, where an `Element` is a class holding one of
+    /// these, exactly as a `Texture` is a class holding raylib's handle.
+    JsValue,
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -1609,14 +1620,23 @@ impl Ty {
         }
     }
 
-    pub fn layout(&self, r: Repr) -> (u64, u64) {
+    /// The size and alignment of a value held in a field or an element.
+    ///
+    /// A number is eight bytes under either representation and an optional
+    /// number is a double with two NaNs spoken for, so both are eight; a
+    /// boolean is a byte. Everything else is a pointer, which is what `ll`
+    /// answers for it, and how wide a pointer is belongs to the target: the
+    /// same class is sixteen bytes on x86-64 and twelve on wasm32, and the
+    /// runtime is compiled for the same target, so the two agree.
+    pub fn layout(&self, r: Repr, t: crate::target::Target) -> (u64, u64) {
         match self {
             Ty::Bool | Ty::BoolLit(_) => (1, 1),
             Ty::Void | Ty::Never => (0, 1),
             Ty::Num | Ty::NumSet(_) => match r {
                 Repr::Int | Repr::F64 => (8, 8),
             },
-            _ => (8, 8),
+            Ty::Opt(inner, _) if **inner == Ty::Num => (8, 8),
+            _ => (t.ptr_bytes, t.ptr_bytes),
         }
     }
 
@@ -1873,6 +1893,7 @@ impl Ty {
             | Ty::ParScope
             | Ty::MessagePort(..)
             | Ty::MessageChannel(..)
+            | Ty::JsValue
             | Ty::Blob
             | Ty::File
             | Ty::WebSocket
@@ -2131,6 +2152,7 @@ impl std::fmt::Display for Ty {
             Ty::EventTarget => f.write_str("EventTarget"),
             Ty::ServerSentEvents => f.write_str("ServerSentEvents"),
             Ty::EventSource => f.write_str("EventSource"),
+            Ty::JsValue => f.write_str("JsValue"),
             Ty::Blob => f.write_str("Blob"),
             Ty::File => f.write_str("File"),
             Ty::Timeout => f.write_str("Timeout"),
@@ -2282,14 +2304,14 @@ pub fn same_but_receiver(a: &Ty, b: &Ty) -> Option<Ty> {
 /// an `unknown` is a pointer. And whether the pointer is tagged, a cell
 /// carrying its member in the low bits reading as an object of that member's
 /// type otherwise, which is the same width and not the same value.
-pub fn abi_same(a: &Ty, b: &Ty) -> bool {
+pub fn abi_same(a: &Ty, b: &Ty, t: crate::target::Target) -> bool {
     // An interface pointer names a witness carrying data and a dispatch
     // table, whereas a class pointer names the instance itself.
     if matches!(a.inner(), Ty::Iface(_)) || matches!(b.inner(), Ty::Iface(_)) {
         return a == b;
     }
     if let (Ty::Fn(a), Ty::Fn(b)) = (a.inner(), b.inner()) {
-        return fn_abi_same(a, b);
+        return fn_abi_same(a, b, t);
     }
     let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
     if tagged(a) || tagged(b) {
@@ -2306,7 +2328,15 @@ pub fn abi_same(a: &Ty, b: &Ty) -> bool {
 ///
 /// The arity and the rest have to agree, a call site passing what the slot
 /// declares, and every parameter and the return have to be the same word.
-pub fn fn_abi_same(a: &FnTy, b: &FnTy) -> bool {
+///
+/// On WebAssembly the two have to be the same signature outright. A native
+/// call passes its arguments in registers and a body that reads fewer of
+/// them, or leaves an answer nobody reads, is the ordinary calling
+/// convention; a `call_indirect` checks the callee's type against the
+/// call's and traps on any difference. So there a body declaring fewer
+/// parameters than the slot passes goes behind an adapter, which keeps its
+/// identity through `TsClosureRef.identity` the way every adapter does.
+pub fn fn_abi_same(a: &FnTy, b: &FnTy, t: crate::target::Target) -> bool {
     // A body may declare fewer parameters than the slot passes and the extra
     // ones are simply ignored, which is what a JavaScript callback does and
     // what the calling convention already gives: `t.addEventListener("z", f)`
@@ -2316,7 +2346,7 @@ pub fn fn_abi_same(a: &FnTy, b: &FnTy) -> bool {
     // Not where either packs a rest. There the array sits at a position both
     // sides have to agree about, and a value one short of it takes an element
     // where the whole array was meant.
-    let widths = if a.rest || b.rest {
+    let widths = if a.rest || b.rest || t.wasm {
         a.params.len() == b.params.len()
     } else {
         a.params.len() <= b.params.len()
@@ -2330,13 +2360,13 @@ pub fn fn_abi_same(a: &FnTy, b: &FnTy) -> bool {
         && a.rest == b.rest
         && rest_layout
         && widths
-        && a.params.iter().zip(&b.params).all(|(x, y)| abi_same(x, y))
+        && a.params.iter().zip(&b.params).all(|(x, y)| abi_same(x, y, t))
         // A slot that reads nothing takes a body that answers something: the
         // value is left in the register and the caller never looks. That is
         // most callbacks written as an expression, `(c) => heard.push(c.size)`
         // in a `(curr, prev) => void` position being one, and wrapping it
         // would cost `unwatchFile` the identity it compares.
-        && (matches!(b.ret, Ty::Void | Ty::Never) || abi_same(&a.ret, &b.ret))
+        && ((matches!(b.ret, Ty::Void | Ty::Never) && !t.wasm) || abi_same(&a.ret, &b.ret, t))
 }
 
 /// A builtin object type: a counted runtime pointer carrying no type of its
@@ -2557,6 +2587,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::ErrorEvent, Some("ErrorEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
     b(Ty::CustomEvent, Some("CustomEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
     b(Ty::EventTarget, Some("EventTarget.prototype"), ("ts_target_dup", "ts_target_drop"), "@ts_elem_target"),
+    b(Ty::JsValue, Some("JsValue.prototype"), ("ts_js_dup", "ts_js_drop"), "@ts_elem_js"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     // The same object and the same pair: a file is a blob with two more
     // fields, and what tells them apart is the surface.
@@ -2896,6 +2927,7 @@ pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
         Ty::Bool => Some(Ty::Bool),
         Ty::Null => Some(Ty::Null),
         Ty::Array(e) if describable(e) => Some(Ty::Array(Box::new(Ty::Unknown))),
+        Ty::Tuple(items) if items.iter().all(describable) => Some(Ty::Array(Box::new(Ty::Unknown))),
         Ty::Dict(_) => Some(Ty::Dict(Box::new(Ty::Unknown))),
         other if boxable(other) => Some(Ty::Described),
         _ => None,
@@ -2920,7 +2952,9 @@ pub fn unknown_member_for(t: &Ty) -> Option<Ty> {
 /// not, `number` and `boolean`, are members in their own right already.
 pub fn boxable(t: &Ty) -> bool {
     match t {
-        Ty::Array(_) | Ty::Dict(_) => false,
+        // A tuple is an array to `Array.isArray` and to node, so it crosses
+        // as one: its positions become the unknowns of an array.
+        Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_) => false,
         Ty::Sum(_) | Ty::Unknown | Ty::Any | Ty::Described | Ty::Opt(..) => false,
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Bool
         | Ty::BoolLit(_) => false,
@@ -2961,6 +2995,9 @@ pub fn describable(elem: &Ty) -> bool {
 /// compared with itself, which is the whole point and also the trap.
 pub const OPT_NUM_UNDEF: u64 = 0x7FF8_0000_0000_0011;
 pub const OPT_NUM_NULL: u64 = 0x7FF8_0000_0000_0012;
+/// The third, which `ts_map_slot_read_number` answers for a slot that holds
+/// neither a number nor an absence. `runtime/rt.h` names it beside the two.
+pub const MAP_NOT_A_NUMBER: u64 = 0x7FF8_0000_0000_0013;
 
 /// Whether `T | null` has to put `T` on the heap to make room for the absence.
 ///

@@ -39,11 +39,28 @@ enum Command {
     Test(Test),
     /// Remove everything the cache holds
     Clean(Clean),
+    /// Print the resolved target and package features as JSON
+    Config(Configuration),
 }
 
 /// The flags every command that compiles takes.
 #[derive(Args)]
 struct BuildOptions {
+    /// Enable declared application features
+    #[usage(long, delimiter = ',', help_heading = "Semantics")]
+    features: Vec<String>,
+    /// Disable the project's default features
+    #[usage(long, help_heading = "Semantics")]
+    no_default_features: bool,
+    /// Enable every declared root package feature
+    #[usage(long, help_heading = "Semantics")]
+    all_features: bool,
+    /// Select the backend CPU, including native for this machine
+    #[usage(long, help_heading = "Optimisation")]
+    target_cpu: Option<String>,
+    /// Enable or disable backend instruction features, such as +avx2,-fma
+    #[usage(long, delimiter = ',', allow_hyphen_values, help_heading = "Optimisation")]
+    target_features: Vec<String>,
     /// Build for shipping: -O3, with the runtime inlined across the link
     ///
     /// The default is -O1 without either, which builds 7.8x faster and runs
@@ -91,12 +108,18 @@ struct BuildOptions {
     #[usage(long, help_heading = "Optimisation")]
     fast_math: bool,
 
-    /// Build for another platform; needs zig on the path
+    /// Build for another platform: a Linux triple, or a `wasm32-wasi*` one
     ///
-    /// zig carries that platform's headers and libc, and clang carries
-    /// neither. `<arch>-linux-gnu` or `<arch>-linux-musl`; pin the glibc
-    /// where the machine it will run on is older, as in
-    /// `aarch64-linux-gnu.2.39`. Any other triple is refused by name.
+    /// `<arch>-linux-gnu` or `<arch>-linux-musl` needs zig on the path,
+    /// which carries that platform's headers and libc where clang carries
+    /// neither; pin the glibc where the machine it will run on is older, as
+    /// in `aarch64-linux-gnu.2.39`. `wasm32-wasip1` needs wasi-sdk, found
+    /// through `WASI_SDK_PATH`, and writes a `.wasm` that runs under
+    /// wasmtime, node's `node:wasi` or a browser shim; `wasm32-wasip2` and
+    /// `wasm32-wasip3` write a component with sockets, which wasmtime runs;
+    /// `wasm32-wasip1-threads` writes a module with a shared memory and
+    /// threads, which wasmtime 37 to 46 run. Any other triple is refused by
+    /// name.
     #[usage(long, value_name = "TRIPLE", help_heading = "Optimisation")]
     target: Option<String>,
 
@@ -169,6 +192,13 @@ impl BuildOptions {
             IcuSlice::Named(self.icu.clone())
         };
         Options {
+            project_entry: None,
+            testing: false,
+            features: self.features.clone(),
+            no_default_features: self.no_default_features,
+            all_features: self.all_features,
+            target_cpu: self.target_cpu.clone(),
+            target_features: self.target_features.clone(),
             release: self.release,
             opt: self.opt.as_ref().map(|level| format!("-O{level}")),
             lto: self.lto,
@@ -185,7 +215,7 @@ impl BuildOptions {
             sanitize: self.sanitize,
             tsan: self.tsan,
             fips_module: self.fips_module,
-            target: self.target.clone(),
+            target: self.target.as_ref().map(|t| tsllvm::target::Wasm::of(t).map_or_else(|| t.clone(), |w| w.name().to_string())),
         }
     }
 }
@@ -217,9 +247,9 @@ impl Run for Build {
     type Output = ();
     fn run(self) {
         let opts = self.options.resolve();
-        let tc = Toolchain::select(opts.target.clone());
         let allocator = Allocator::default();
-        let graph = driver::load(&self.file, &allocator);
+        let graph = driver::load(&self.file, &allocator, &opts);
+        let tc = Toolchain::select(graph.compilation.target.triple.clone());
         let analysis = driver::analyze(&graph, &opts);
         if let Some(kind) = self.emit.as_deref() {
             let text = match kind {
@@ -243,7 +273,7 @@ impl Run for Build {
             return;
         }
         let module = driver::module(&graph, &analysis, &self.file, &opts);
-        let exe = driver::exe_path(&self.file, self.output.as_deref(), false);
+        let exe = driver::exe_path(&self.file, self.output.as_deref(), false, tc.wasm.is_some());
         driver::link(&module, &opts, &tc, &exe);
         eprintln!("wrote {}", exe.display());
     }
@@ -272,14 +302,14 @@ impl Run for RunProgram {
     type Output = ();
     fn run(self) {
         let opts = self.options.resolve();
-        let tc = Toolchain::select(opts.target.clone());
         let allocator = Allocator::default();
-        let graph = driver::load(&self.file, &allocator);
+        let graph = driver::load(&self.file, &allocator, &opts);
+        let tc = Toolchain::select(graph.compilation.target.triple.clone());
         let analysis = driver::analyze(&graph, &opts);
         let module = driver::module(&graph, &analysis, &self.file, &opts);
-        let exe = driver::exe_path(&self.file, None, true);
+        let exe = driver::exe_path(&self.file, None, true, tc.wasm.is_some());
         driver::link(&module, &opts, &tc, &exe);
-        driver::run(&exe, &self.args);
+        driver::run(&exe, &self.args, &tc);
     }
 }
 
@@ -300,11 +330,22 @@ impl Run for Check {
     type Output = ();
     fn run(self) {
         let opts = self.options.resolve();
-        Toolchain::select(opts.target.clone());
+        // A check compiles no C, so a WebAssembly triple needs no wasi-sdk
+        // here: the spelling is held to and what the target refuses is read
+        // off the module below.
+        match opts.target.as_deref() {
+            Some(t) if tsllvm::target::is_wasm(t) => {
+                tsllvm::toolchain::wasm_of(t);
+            }
+            _ => {
+                Toolchain::select(opts.target.clone());
+            }
+        }
         let allocator = Allocator::default();
-        let graph = driver::load(&self.file, &allocator);
+        let graph = driver::load(&self.file, &allocator, &opts);
         let analysis = driver::analyze(&graph, &opts);
-        driver::module(&graph, &analysis, &self.file, &opts);
+        let module = driver::module(&graph, &analysis, &self.file, &opts);
+        driver::refusals(&module.ir, opts.target.as_deref());
         eprintln!("{}: ok", self.file.display());
     }
 }
@@ -398,6 +439,14 @@ impl Test {
             out.push(format!("--shards={n}"));
         }
         let o = &self.options;
+        if o.all_features { out.push("--all-features".into()); }
+        if let Some(cpu) = &o.target_cpu { out.push(format!("--target-cpu={cpu}")); }
+        if !o.target_features.is_empty() { out.push(format!("--target-features={}", o.target_features.join(","))); }
+        if o.no_default_features { out.push("--no-default-features".into()); }
+        let mut features = o.features.clone();
+        features.sort();
+        features.dedup();
+        if !features.is_empty() { out.push(format!("--features={}", features.join(","))); }
         for (on, flag) in [
             (o.release, "--release"),
             (o.fast_math, "--fast-math"),
@@ -463,10 +512,12 @@ impl Run for Test {
             Ok(e) => e,
             Err(e) => fail(&e),
         };
-        let opts = self.options.resolve();
-        let tc = Toolchain::select(opts.target.clone());
+        let mut opts = self.options.resolve();
+        opts.project_entry = files.first().cloned();
+        opts.testing = true;
         let allocator = Allocator::default();
-        let graph = driver::load(&entry, &allocator);
+        let graph = driver::load(&entry, &allocator, &opts);
+        let tc = Toolchain::select(graph.compilation.target.triple.clone());
 
         // A build of this exact graph may already be on disk. The key is
         // every source the loader reached plus the compiler's own runtime
@@ -475,7 +526,7 @@ impl Run for Test {
         // what makes a watch loop cost the tests and not the compile.
         let _ = std::fs::create_dir_all(&root);
         let stamp = testrun::graph_stamp(&graph);
-        let exe = testrun::cached(&stamp, &root);
+        let exe = testrun::cached(&stamp, &root, &graph.compilation.cache_identity(&opts, &graph.config.build));
         let shards = self.shards.unwrap_or_else(|| {
             let costs = testrun::read_timings(&testrun::timings_path(&exe), &files);
             let measured: f64 = costs.iter().filter(|c| **c >= 0.0).sum();
@@ -560,7 +611,7 @@ fn human(bytes: u64) -> String {
 /// a request for help or the version, or usage's own endpoints.
 fn is_command(word: &OsStr) -> bool {
     let Some(w) = word.to_str() else { return false };
-    matches!(w, "build" | "run" | "check" | "test" | "clean" | "help" | "-h" | "--help" | "-V" | "--version")
+    matches!(w, "build" | "run" | "check" | "test" | "clean" | "config" | "help" | "-h" | "--help" | "-V" | "--version")
         || w.starts_with("__usage_")
 }
 
@@ -611,6 +662,35 @@ fn main() {
     };
     cli.command.run();
 }
+
+#[derive(Args)]
+struct Configuration {
+    #[usage(flatten)]
+    options: BuildOptions,
+    file: PathBuf,
+}
+
+impl Run for Configuration {
+    type Output = ();
+    fn run(self) {
+        let opts = self.options.resolve();
+        let allocator = Allocator::default();
+        let graph = driver::load(&self.file, &allocator, &opts);
+        let build = &graph.compilation;
+        let cpu = build.cpu.info().unwrap_or_else(|e| fail(&e));
+        let packages: Vec<_> = build.features.packages.iter().map(|(root, package)| serde_json::json!({
+            "path": root, "features": package.enabled, "dependencies": package.edges
+        })).collect();
+        let value = serde_json::json!({
+            "target": { "arch": build.target.arch, "os": build.target.os, "environment": build.target.environment,
+                "abi": build.target.abi, "vendor": build.target.vendor, "pointerWidth": build.target.layout.ptr_bytes * 8,
+                "threads": build.target.threads, "cpu": cpu.cpu, "features": cpu.enabled },
+            "debug": build.debug, "packages": packages
+        });
+        println!("{}", serde_json::to_string_pretty(&value).unwrap());
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -676,6 +756,20 @@ mod tests {
         assert_eq!(t.forwarded(), ["--test-reporter=tap", "--test-timeout=200"]);
         assert_eq!(t.shards, Some(3));
         assert_eq!(t.paths, ["x"]);
+    }
+
+    #[test]
+    fn watched_tests_preserve_configuration_flags() {
+        let Command::Test(test) = parse(&["test", "--all-features", "--no-default-features", "--features=physics,acme-renderer/high", "--target-cpu=x86-64-v3", "--target-features=+avx2,-fma,+fma", "main.ts"]).command else { panic!() };
+        let mut words = vec!["test".to_string()];
+        words.extend(test.rerun_args());
+        words.extend(test.paths.iter().cloned());
+        let refs: Vec<_> = words.iter().map(String::as_str).collect();
+        let Command::Test(rerun) = parse(&refs).command else { panic!() };
+        assert!(rerun.options.all_features && rerun.options.no_default_features);
+        assert_eq!(rerun.options.features, ["acme-renderer/high", "physics"]);
+        assert_eq!(rerun.options.target_cpu.as_deref(), Some("x86-64-v3"));
+        assert_eq!(rerun.options.target_features, ["+avx2", "-fma", "+fma"]);
     }
 
     #[test]

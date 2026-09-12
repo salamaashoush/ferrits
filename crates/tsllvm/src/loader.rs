@@ -110,6 +110,7 @@ impl Timing {
 }
 
 pub struct Unit<'a> {
+    pub bindings: crate::compilation::Bindings,
     pub path: PathBuf,
     pub source: &'a str,
     pub program: &'a Program<'a>,
@@ -268,10 +269,20 @@ pub struct Graph<'a> {
     /// in `infer` because the loader is what has the entry's path, and the
     /// file it names is one more thing a compilation depends on.
     pub config: crate::config::Config,
+    pub compilation: crate::compilation::Compilation,
     pub timing: Timing,
 }
 
 impl<'a> Graph<'a> {
+    pub fn evaluator(&self, f: FileId) -> crate::compilation::Eval<'_, 'a> {
+        let unit = self.unit(f);
+        crate::compilation::Eval { compilation: &self.compilation, file: &unit.path, semantic: &unit.semantic, bindings: &unit.bindings }
+    }
+
+    pub fn fold_bool(&self, f: FileId, e: &Expression<'_>) -> Option<bool> {
+        self.evaluator(f).boolean(e)
+    }
+
     pub fn unit(&self, f: FileId) -> &Unit<'a> {
         &self.units[f as usize]
     }
@@ -856,7 +867,7 @@ fn on_path(cmd: &str) -> bool {
 /// `types` is not among them: the type half of a specifier goes through
 /// `resolve_dts`, which is TypeScript's own algorithm, and asking for `types`
 /// here is what made a declaration arrive where the implementation belonged.
-fn resolver() -> oxc_resolver::Resolver {
+fn resolver(browser: bool) -> oxc_resolver::Resolver {
     oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
         // The declaration spellings come last, so a file with code in it wins
         // over one that only describes code. `import type { P } from "./p"`
@@ -916,7 +927,7 @@ fn resolver() -> oxc_resolver::Resolver {
             "tsllvm".into(),
             "source".into(),
             "import".into(),
-            "node".into(),
+            if browser { "browser" } else { "node" }.into(),
             "default".into(),
         ],
         // The project's own `node_modules`, walked upward as node does, and
@@ -961,13 +972,7 @@ fn dts_resolver(code: &oxc_resolver::Resolver) -> oxc_resolver::Resolver {
             (".cjs".into(), vec![".d.cts".into(), ".cts".into(), ".cjs".into()]),
         ],
         main_fields: vec!["source".into(), "types".into(), "typings".into(), "module".into()],
-        condition_names: vec![
-            "source".into(),
-            "types".into(),
-            "import".into(),
-            "node".into(),
-            "default".into(),
-        ],
+        condition_names: std::iter::once("types".into()).chain(code.options().condition_names.iter().filter(|s| s.as_str() != "types").cloned()).collect(),
         tsconfig: Some(oxc_resolver::TsconfigDiscovery::Auto),
         ..oxc_resolver::ResolveOptions::default()
     })
@@ -976,8 +981,11 @@ fn dts_resolver(code: &oxc_resolver::Resolver) -> oxc_resolver::Resolver {
 /// Reads the entry file and everything it reaches. The graph comes back even
 /// when something failed, because the errors name files and the caller needs
 /// their text to print a line under each one.
-pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
-    let code = resolver();
+pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Options) -> (Graph<'a>, Vec<Error>) {
+    let entry = absolute(entry);
+    let (config, said) = crate::config::Config::find(&absolute(opts.project_entry.as_deref().unwrap_or(&entry)));
+    let target = crate::target::Description::resolve(opts.target.as_deref()).unwrap_or_else(|e| crate::fail(&e));
+    let code = resolver(target.layout.browser);
     let dts = dts_resolver(&code);
     let mut l = Loader {
         alloc,
@@ -1003,13 +1011,26 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         pending_references: Vec::new(),
     };
 
-    let entry = absolute(entry);
+    let metadata = l.resolver.clone_with_options(oxc_resolver::ResolveOptions {
+        exports_fields: Vec::new(),
+        ..l.resolver.options().clone()
+    });
+    let compilation = crate::compilation::Compilation::resolve(target, opts, &config, &absolute(opts.project_entry.as_deref().unwrap_or(&entry)), |file, spec| {
+        let manifest = format!("{spec}/package.json");
+        let mut resolved = metadata.resolve_file(file, &manifest);
+        if resolved.is_err() && l.install_once(file) {
+            metadata.clear_cache();
+            resolved = metadata.resolve_file(file, &manifest);
+        }
+        let resolution = resolved.map_err(|e| format!("cannot resolve dependency `{spec}` from {}: {e}", file.display()))?;
+        resolution.path().parent().map(Path::to_path_buf).ok_or_else(|| format!("dependency `{spec}` has no package directory"))
+    }).unwrap_or_else(|e| crate::fail(&e));
+
     // What this compiler was told about the program, which is a file of this
     // project's own rather than a key in `tsconfig.json`; `src/config.rs` says
     // why. Read before the entry so that a config error is the first thing a
     // program hears, and so that the graph carries it whichever way the load
     // goes.
-    let (config, said) = crate::config::Config::find(&entry);
     // The global type packages before the entry, so that what they declare is
     // in scope for every file: `declare_types` files a global script's names
     // as it reads it, and the order a unit is added in is the order that runs.
@@ -1036,7 +1057,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 wasm: l.wasm,
                 addons: l.addons,
                 worker_only: Default::default(),
-                config: crate::config::Config::default(),
+                config,
+                compilation,
                 timing: l.timing,
             },
             l.errors,
@@ -1051,7 +1073,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         let t = Instant::now();
         let scan = {
             let u = &l.units[id as usize];
-            specifiers(u.program, &u.semantic, id, u.global_script, u.declaration, &mut l.errors)
+            specifiers(u, &compilation, id, &mut l.errors)
         };
         for (spec, name) in &scan.type_imports {
             let Some(module) = builtin(spec) else { continue };
@@ -1068,7 +1090,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
         l.units[id as usize].value_deps = scan.values;
         l.units[id as usize].body_deps = scan.body;
         l.units[id as usize].worker_specs = scan.workers;
-        let mut globals = globals_used(&l.units[id as usize].semantic);
+        let mut globals: Vec<_> = scan.globals.into_iter().collect();
         for g in scan.members {
             if !globals.contains(&g) {
                 globals.push(g);
@@ -1119,6 +1141,10 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
             let worker = is_worker_key(&l.units[id as usize], &spec);
             let before = l.errors.len();
             let usage = if type_only { DependencyUse::Type } else { DependencyUse::Value };
+            if let Err(msg) = compilation.features.check_import(&file, &spec) {
+                l.errors.push(Error { file: id, span, msg });
+                continue;
+            }
             let dep = l.dep(&file, &spec, id, span, usage);
             // A bare `new Worker("./w.ts")` is relative to the working
             // directory, which is node's rule, so compiling from a directory
@@ -1148,7 +1174,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 wasm: l.wasm,
                 addons: l.addons,
                 worker_only: Default::default(),
-                config: crate::config::Config::default(),
+                config,
+                compilation,
                 timing: l.timing,
             },
             l.errors,
@@ -1158,6 +1185,20 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
     let sorted = order(&l.units);
     l.timing.order = t.elapsed();
     let entry = entry_file.unwrap_or(0);
+    // A module with an import bound to a source file is instantiated at the
+    // head of the earliest file that imports it, so that every file its
+    // imports name has run and no file that calls it has.
+    if let Ok((order, _)) = &sorted {
+        for w in 0..l.wasm.len() {
+            if !l.wasm[w].binds.iter().any(|b| matches!(b, crate::wasm::Bind::Module { .. })) {
+                continue;
+            }
+            l.wasm[w].importer = order
+                .iter()
+                .copied()
+                .find(|f| l.units[*f as usize].deps.iter().any(|(_, d)| matches!(d, Dep::Wasm(x) if *x as usize == w)));
+        }
+    }
     match sorted {
         Ok((order, cycle)) => (
             Graph {
@@ -1168,6 +1209,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 wasm: l.wasm,
                 addons: l.addons,
                 config,
+                compilation,
                 timing: l.timing,
             },
             Vec::new(),
@@ -1181,6 +1223,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator) -> (Graph<'a>, Vec<Error>) {
                 addons: l.addons,
                 worker_only: Default::default(),
                 config,
+                compilation,
                 timing: l.timing,
             },
             vec![e],
@@ -1582,28 +1625,85 @@ impl<'a> Loader<'a> {
                 return None;
             }
         };
-        let id = self.wasm.len() as u32;
+        let base = self.wasm.len() as u32;
         let display = shortest(&path);
-        match crate::wasm::parse(&bytes) {
-            Ok(module) => {
-                self.by_wasm.insert(path, id);
-                // Tags are numbered across the whole program: the unwinder
-                // carries one number and two modules may each declare a tag
-                // zero.
-                let tag_base = self.wasm.iter().map(|w| w.module.tags.len() as u32).sum();
-                self.wasm.push(crate::wasm::Instance {
-                    id,
-                    module,
-                    path: display,
-                    from: (from, span.start, span.end),
-                    tag_base,
-                });
+        // A component is several instances, in the order it instantiates
+        // them, and the one the `import` sees is whichever its exports
+        // reach; a core module is one.
+        match crate::wasm::load(&bytes, base) {
+            Ok(loaded) => {
+                let id = base + loaded.primary as u32;
+                self.by_wasm.insert(path.clone(), id);
+                for (k, li) in loaded.instances.into_iter().enumerate() {
+                    let mut binds = li.binds;
+                    if k == loaded.primary {
+                        self.bind_module_imports(&path, &display, &mut binds, from, span);
+                    }
+                    // Tags are numbered across the whole program: the
+                    // unwinder carries one number and two modules may each
+                    // declare a tag zero.
+                    let tag_base = self.wasm.iter().map(|w| w.module.tags.len() as u32).sum();
+                    self.wasm.push(crate::wasm::Instance {
+                        id: base + k as u32,
+                        module: li.module,
+                        path: display.clone(),
+                        from: (from, span.start, span.end),
+                        tag_base,
+                        binds,
+                        elems_from: li.elems_from,
+                        lowers: li.lowers,
+                        entry: li.entry,
+                        hidden: li.hidden,
+                        importer: None,
+                    });
+                }
                 Some(id)
             }
             Err(r) => {
                 self.err(from, span, format!("{display}: {r}"));
                 None
             }
+        }
+    }
+
+    /// A module's own imports, resolved the way node's ESM integration
+    /// resolves them: the module name is a specifier relative to the `.wasm`,
+    /// and what it names is a source file whose export the import is bound
+    /// to. That file becomes a dependency of the file that imported the
+    /// module, so it has run before the module is instantiated.
+    fn bind_module_imports(
+        &mut self,
+        wasm: &Path,
+        display: &str,
+        binds: &mut [crate::wasm::Bind],
+        from: FileId,
+        span: Span,
+    ) {
+        for bind in binds.iter_mut() {
+            let crate::wasm::Bind::Unbound { module, name } = bind else { continue };
+            let (module, name) = (module.clone(), name.clone());
+            if !(module.starts_with("./") || module.starts_with("../") || module.starts_with('/')) {
+                self.err(
+                    from,
+                    span,
+                    format!(
+                        "{display}: `{module}.{name}` is imported from a module nothing supplies: node resolves \
+                         a module's import names as specifiers relative to the `.wasm`, so `./env.ts` is the \
+                         spelling that names a file, and `wasi_snapshot_preview1` the one this runtime answers"
+                    ),
+                );
+                continue;
+            }
+            let resolved = match self.resolver.resolve_file(wasm, &module) {
+                Ok(r) => r.into_path_buf(),
+                Err(e) => {
+                    self.err(from, span, format!("cannot resolve `{module}` from {display}: {e}"));
+                    continue;
+                }
+            };
+            let Some(f) = self.add(&resolved, Some((from, span))) else { continue };
+            self.units[from as usize].deps.push((format!("\0wasm:{}:{module}", display), Dep::File(f)));
+            *bind = crate::wasm::Bind::Module { file: f, name };
         }
     }
 
@@ -1902,6 +2002,7 @@ impl<'a> Loader<'a> {
         let global_script = declaration && ambient.is_none() && !program.body.iter().any(is_external_module_indicator);
         if ambient.is_none() { self.by_path.insert(path.clone(), id); }
         self.units.push(Unit {
+            bindings: crate::compilation::Bindings::new(program),
             declaration,
             global_script,
             ambient,
@@ -2195,6 +2296,12 @@ pub fn module_specifier<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
     }
 }
 
+pub fn side_effect_import(e: &Expression<'_>) -> bool {
+    matches!(e.without_parentheses(), Expression::AwaitExpression(a)
+        if matches!(a.argument.without_parentheses(), Expression::ImportExpression(i)
+            if matches!(i.source, Expression::StringLiteral(_)) && i.options.is_none()))
+}
+
 /// A declaration whose one binding is a class expression, as the class it is.
 fn class_binding<'a>(v: &'a VariableDeclaration<'a>) -> Option<Top<'a>> {
     if v.declarations.len() != 1 {
@@ -2371,24 +2478,11 @@ fn references(program: &Program<'_>, source: &str) -> Vec<(String, Span)> {
     out
 }
 
-/// The `lib/` modules a file reaches by naming a global rather than by
-/// importing one.
-///
-/// A name the file binds itself is not one of these: it resolves, so it is not
-/// in the unresolved set, and the program's own binding is what it means.
-fn globals_used(sem: &Semantic<'_>) -> Vec<&'static str> {
-    let free = sem.scoping().root_unresolved_references();
-    crate::api::libs::GLOBAL_SOURCES
-        .iter()
-        .map(|(name, _)| *name)
-        .filter(|name| free.contains_key(*name))
-        .collect()
-}
-
 /// What one scan of a file found: every specifier it names, which of them it
 /// reaches for a value, which of them it reads while its own body runs, and
 /// which a `new Worker(...)` named.
 struct Scan {
+    globals: HashSet<&'static str>,
     type_imports: Vec<(String, String)>,
     specs: Vec<(String, Span)>,
     values: HashSet<String>,
@@ -2399,14 +2493,18 @@ struct Scan {
 }
 
 fn specifiers<'a>(
-    program: &'a Program<'a>,
-    sem: &'a Semantic<'a>,
+    unit: &Unit<'a>,
+    compilation: &crate::compilation::Compilation,
     file: FileId,
-    ambient_declarations: bool,
-    declaration: bool,
     errors: &mut Vec<Error>,
 ) -> Scan {
+    let program = unit.program;
+    let sem = &unit.semantic;
+    let declaration = unit.declaration;
+    let ambient_declarations = unit.global_script;
     let mut v = Specs {
+        globals: HashSet::default(),
+        eval: crate::compilation::Eval { compilation, file: &unit.path, semantic: sem, bindings: &unit.bindings },
         out: Vec::new(),
         type_imports: Vec::new(),
         declaration,
@@ -2437,10 +2535,12 @@ fn specifiers<'a>(
     // something that is not true, and a cycle through one is not a cycle.
     let keys: HashSet<String> = v.workers.values().cloned().collect();
     body.retain(|s| !keys.contains(s));
-    Scan { type_imports: v.type_imports, specs: v.out, values: v.values, body, workers: v.workers, members: v.members }
+    Scan { globals: v.globals, type_imports: v.type_imports, specs: v.out, values: v.values, body, workers: v.workers, members: v.members }
 }
 
 struct Specs<'a, 'e> {
+    globals: HashSet<&'static str>,
+    eval: crate::compilation::Eval<'e, 'a>,
     type_imports: Vec<(String, String)>,
     declaration: bool,
     ambient_declarations: bool,
@@ -2518,22 +2618,30 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     /// ones cost nothing: a branch reaching for `bun:sqlite` is not a module
     /// this compiler has to have, because on this target the branch is gone.
     fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
-        match fold_bool(&it.test) {
+        self.visit_expression(&it.test);
+        match self.eval.boolean(&it.test) {
             Some(true) => self.visit_statement(&it.consequent),
             Some(false) => {
                 if let Some(alt) = &it.alternate {
                     self.visit_statement(alt);
                 }
             }
-            None => walk::walk_if_statement(self, it),
+            None => {
+                self.visit_statement(&it.consequent);
+                if let Some(alt) = &it.alternate { self.visit_statement(alt); }
+            }
         }
     }
 
     fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
-        match fold_bool(&it.test) {
+        self.visit_expression(&it.test);
+        match self.eval.boolean(&it.test) {
             Some(true) => self.visit_expression(&it.consequent),
             Some(false) => self.visit_expression(&it.alternate),
-            None => walk::walk_conditional_expression(self, it),
+            None => {
+                self.visit_expression(&it.consequent);
+                self.visit_expression(&it.alternate);
+            }
         }
     }
 
@@ -2541,8 +2649,8 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     /// Only the side that can still run is walked.
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
         let dead_right = match it.operator {
-            LogicalOperator::And => fold_bool(&it.left) == Some(false),
-            LogicalOperator::Or => fold_bool(&it.left) == Some(true),
+            LogicalOperator::And => self.eval.boolean(&it.left) == Some(false),
+            LogicalOperator::Or => self.eval.boolean(&it.left) == Some(true),
             LogicalOperator::Coalesce => false,
         };
         self.visit_expression(&it.left);
@@ -2655,6 +2763,11 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     /// while that body runs. Everything else waits for a call, which is after
     /// every module body in the program has run.
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        if it.reference_id.get().is_some_and(|r| self.sem.scoping().get_reference(r).symbol_id().is_none())
+            && let Some((name, _)) = crate::api::libs::GLOBAL_SOURCES.iter().find(|(name, _)| *name == it.name.as_str())
+        {
+            self.globals.insert(name);
+        }
         if self.depth == 0 && self.types == 0 {
             self.read.insert(it.name.to_string());
         }
@@ -2728,6 +2841,11 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if self.eval.member(&it.callee).is_some_and(|m| matches!(m.lower, crate::api::Lower::Query(_)))
+            && let Err(msg) = self.eval.query(it)
+        {
+            self.errors.push(Error { file: self.file, span: it.span, msg });
+        }
         if let Expression::Identifier(id) = &it.callee {
             // A program that declares its own `require` means that one, not
             // the module loader.
@@ -2824,186 +2942,6 @@ fn proto_key<'a>(program: &'a Program<'a>) -> Option<Span> {
     let mut v = Proto { found: None };
     v.visit_program(program);
     v.found
-}
-
-// ------------------------------------------------------- a runtime check
-
-/// Folds the expressions a cross-runtime program branches on.
-///
-/// A program that ships one implementation per runtime picks between them with
-/// a handful of shapes, and every one of them is a constant when the target is
-/// known. `unjs/std-env` is the library that names them and these are its
-/// forms: `typeof X`, `"X" in globalThis`, `globalThis.X`,
-/// `process.versions.node` with or without the optional chain, and a
-/// comparison of `process.platform` against a literal.
-///
-/// Folding them in the loader rather than in the checker is the whole point.
-/// The dead arm's imports are never collected, so the file behind them is
-/// never read, never parsed and never compiled, and a branch that reaches for
-/// `bun:sqlite` costs a program nothing on a target that is not bun.
-///
-/// `None` means the expression is not one of these shapes, which is the answer
-/// for nearly every expression and the safe one: an arm that does not fold is
-/// walked.
-pub fn fold_bool(e: &Expression<'_>) -> Option<bool> {
-    match e {
-        Expression::ParenthesizedExpression(p) => fold_bool(&p.expression),
-        Expression::BooleanLiteral(b) => Some(b.value),
-        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
-            fold_bool(&u.argument).map(|v| !v)
-        }
-        Expression::LogicalExpression(l) => match l.operator {
-            LogicalOperator::And => match (fold_bool(&l.left), fold_bool(&l.right)) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            },
-            LogicalOperator::Or => match (fold_bool(&l.left), fold_bool(&l.right)) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            },
-            LogicalOperator::Coalesce => None,
-        },
-        Expression::BinaryExpression(b) => fold_binary(b),
-        // `if (globalThis.Bun)` and `if (process.versions.node)`, which are the
-        // truthiness of something this compiler knows the presence of.
-        _ => fold_present(e),
-    }
-}
-
-/// A comparison whose two sides are both settled at compile time.
-fn fold_binary(b: &BinaryExpression<'_>) -> Option<bool> {
-    let eq = match b.operator {
-        BinaryOperator::StrictEquality | BinaryOperator::Equality => true,
-        BinaryOperator::StrictInequality | BinaryOperator::Inequality => false,
-        // `"Bun" in globalThis`, which is how `std-env` asks and is not a
-        // comparison at all, and `"trimStart" in String.prototype`, which is
-        // how a polyfill asks the same thing about a method. Every polyfill
-        // bundle that ships is written the second way, guarding an assignment
-        // this compiler refuses; folding the guard is what stops the refusal
-        // firing for a member that is already here.
-        BinaryOperator::In => {
-            let Expression::StringLiteral(name) = &b.left else { return None };
-            let name = name.value.as_str();
-            if is_global_this(&b.right) {
-                return crate::api::global_typeof(name).map(|t| t != "undefined");
-            }
-            let (obj, prop) = static_member(&b.right)?;
-            if prop != "prototype" {
-                return None;
-            }
-            return crate::api::surface_has(&format!("{obj}.prototype"), name);
-        }
-        _ => return None,
-    };
-    let same = fold_str(&b.left)? == fold_str(&b.right)?;
-    Some(same == eq)
-}
-
-/// A string this compiler already knows: `typeof X` for a global whose answer
-/// cannot vary, `process.platform`, `process.arch`, and a literal.
-fn fold_str(e: &Expression<'_>) -> Option<String> {
-    match e {
-        Expression::ParenthesizedExpression(p) => fold_str(&p.expression),
-        Expression::StringLiteral(s) => Some(s.value.as_str().to_string()),
-        Expression::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => {
-            let name = global_name(&u.argument)?;
-            crate::api::global_typeof(&name).map(str::to_string)
-        }
-        _ => {
-            let (obj, prop) = static_member(e)?;
-            if obj != "process" {
-                return None;
-            }
-            // The one table, so the fold and what the program prints cannot
-            // disagree: these are `Lower::Const` on this target and a call on
-            // one where they are not settled.
-            match crate::api::find("process", &prop).map(|m| m.lower) {
-                Some(crate::api::Lower::Const(crate::api::Lit::Str(v))) => Some(v.to_string()),
-                _ => None,
-            }
-        }
-    }
-}
-
-/// Whether something the runtime either has or has not is there.
-fn fold_present(e: &Expression<'_>) -> Option<bool> {
-    // `process.versions.node`, with or without the optional chain, is how
-    // `std-env` asks whether the node surface is here. It is, and it is a
-    // string, so the test is true.
-    if let Some(chain) = versions_node(e) {
-        return Some(chain);
-    }
-    // `globalThis.Bun` and the like.
-    let (obj, prop) = static_member(e)?;
-    if !matches!(obj.as_str(), "globalThis" | "global") {
-        return None;
-    }
-    crate::api::global_typeof(&prop).map(|t| t != "undefined")
-}
-
-/// `process.versions.node`, `process?.versions?.node` and the same read
-/// through `globalThis`.
-fn versions_node(e: &Expression<'_>) -> Option<bool> {
-    let (obj, prop) = static_member(e)?;
-    if prop != "node" {
-        return None;
-    }
-    // The object has to be `process.versions`, however it was spelled.
-    let inner = obj;
-    if inner != "versions" {
-        return None;
-    }
-    Some(true)
-}
-
-/// The `a.b` of a static member expression, with an optional chain and any
-/// parentheses seen through, as (the object's last name, the property).
-fn static_member(e: &Expression<'_>) -> Option<(String, String)> {
-    let m = match e {
-        Expression::ParenthesizedExpression(p) => return static_member(&p.expression),
-        Expression::ChainExpression(c) => match &c.expression {
-            ChainElement::StaticMemberExpression(m) => &**m,
-            _ => return None,
-        },
-        Expression::StaticMemberExpression(m) => &**m,
-        _ => return None,
-    };
-    let obj = last_name(&m.object)?;
-    Some((obj, m.property.name.as_str().to_string()))
-}
-
-/// The rightmost name of a member chain, so `globalThis.process.versions`
-/// answers `versions` and a bare `process` answers itself.
-fn last_name(e: &Expression<'_>) -> Option<String> {
-    match e {
-        Expression::ParenthesizedExpression(p) => last_name(&p.expression),
-        Expression::ChainExpression(c) => match &c.expression {
-            ChainElement::StaticMemberExpression(m) => {
-                Some(m.property.name.as_str().to_string())
-            }
-            _ => None,
-        },
-        Expression::Identifier(id) => Some(id.name.as_str().to_string()),
-        Expression::StaticMemberExpression(m) => Some(m.property.name.as_str().to_string()),
-        _ => None,
-    }
-}
-
-/// The name `typeof` was applied to, seen through `globalThis.`.
-fn global_name(e: &Expression<'_>) -> Option<String> {
-    match e {
-        Expression::ParenthesizedExpression(p) => global_name(&p.expression),
-        Expression::Identifier(id) => Some(id.name.as_str().to_string()),
-        _ => static_member(e).and_then(|(obj, prop)| {
-            matches!(obj.as_str(), "globalThis" | "global").then_some(prop)
-        }),
-    }
-}
-
-fn is_global_this(e: &Expression<'_>) -> bool {
-    matches!(e, Expression::Identifier(id) if matches!(id.name.as_str(), "globalThis" | "global"))
 }
 
 /// A file with no type annotations in it, which is every JavaScript spelling.

@@ -512,6 +512,10 @@ export function isFileExtension(fileName: string, ext: string): boolean {
   return raw.isFileExtension(fileName, ext);
 }
 
+export function isFileHidden(filePath: string): boolean {
+  return raw.isFileHidden(filePath);
+}
+
 export function getFileLength(fileName: string): number {
   return raw.getFileLength(fileName);
 }
@@ -861,6 +865,8 @@ export function traceLogMessage(logLevel: number, text: string): void { raw.trac
 export function isWindowOpen(): boolean { return raw.isWindowOpen(); }
 
 export function pumpLoop(a0: number): void { raw.pumpLoop(a0); }
+
+export function frameGap(a0: number): Promise<void> { return raw.frameGap(a0); }
 
 export function getAutomationEventListCapacity(v: AutomationEventList): number { return raw.getAutomationEventListCapacity(v.handle); }
 

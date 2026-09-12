@@ -17,6 +17,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // throws. Claiming otherwise cost the `try` around a `sort` its landing
     // pad, and the throw walked out of the process instead.
     rt("ts_array_sort", "void", &["ptr", "ptr", "i32", "i32"], Flag::NONE),
+    rt("ts_array_sort_by", "void", &["ptr", "ptr", "i32", "ptr"], Flag::NONE),
     rt("ts_array_adopt", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     // The removed elements move into the array this answers rather than being
     // retained into it, so neither of these touches a count.

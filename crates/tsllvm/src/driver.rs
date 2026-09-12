@@ -55,6 +55,13 @@ impl std::str::FromStr for Lto {
 /// config and then the default, so a flag on the command line wins over the
 /// file and the file over what `--release` implies.
 pub struct Options {
+    pub project_entry: Option<std::path::PathBuf>,
+    pub testing: bool,
+    pub features: Vec<String>,
+    pub no_default_features: bool,
+    pub all_features: bool,
+    pub target_cpu: Option<String>,
+    pub target_features: Vec<String>,
     /// Build for shipping, which is `-O3` and fat LTO unless one of the two
     /// below says otherwise.
     pub release: bool,
@@ -92,6 +99,7 @@ pub struct Options {
 /// The module the emitter wrote for a program, and what the link needs to
 /// know about the program beyond it.
 pub struct Module {
+    pub cpu: crate::cpu::Config,
     pub ir: String,
     /// What `tsllvm.toml`'s `[build]` said, for `link` to resolve the
     /// command line against.
@@ -104,8 +112,8 @@ pub struct Module {
 
 /// Loads the program's whole graph, reporting every error and stopping on
 /// the first file that does not load.
-pub fn load<'a>(input: &Path, allocator: &'a Allocator) -> loader::Graph<'a> {
-    let (graph, load_errors) = loader::load(input, allocator);
+pub fn load<'a>(input: &Path, allocator: &'a Allocator, opts: &Options) -> loader::Graph<'a> {
+    let (graph, load_errors) = loader::load(input, allocator, opts);
     if std::env::var_os("TSLLVM_PHASES").is_some() {
         let t = &graph.timing;
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
@@ -155,7 +163,11 @@ pub fn analyze(graph: &loader::Graph<'_>, opts: &Options) -> infer::Analysis {
     let t = std::time::Instant::now();
     let mut analysis = match infer::analyze(
         graph,
-        infer::Options { strict_f64: opts.strict_f64, unchecked_index: opts.unchecked_index },
+        infer::Options {
+            strict_f64: opts.strict_f64,
+            unchecked_index: opts.unchecked_index,
+            target: graph.compilation.target.layout,
+        },
     ) {
         Ok(a) => a,
         Err(errs) => {
@@ -198,6 +210,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     }
     let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &all);
     for body in &mut all {
+        rc::hoist_stable_loads(body, &slots);
         rc::apply_frozen_facts(body, &slots);
         rc::insert(body, &slots);
         rc::finish_unwind_edges(body);
@@ -231,23 +244,25 @@ pub fn module(
     if std::env::var_os("TSLLVM_PHASES").is_some() {
         eprintln!("total mir and ir: {} ms", t1.elapsed().as_millis());
     }
-    Module { ir, icu, napi: napi_link(graph), config: graph.config.build.clone() }
+    Module { cpu: graph.compilation.cpu.clone(), ir, icu, napi: napi_link(graph), config: graph.config.build.clone() }
 }
 
 /// Where a build goes. `run` builds into a cache directory so repeated runs do
 /// not litter the source tree.
-pub fn exe_path(input: &Path, output: Option<&Path>, run: bool) -> PathBuf {
+pub fn exe_path(input: &Path, output: Option<&Path>, run: bool, wasm: bool) -> PathBuf {
+    let ext = if wasm { "wasm" } else { "" };
     match (output, run) {
         (Some(o), _) => o.to_path_buf(),
-        (None, false) => input.with_extension(""),
+        (None, false) => input.with_extension(ext),
         (None, true) => {
             let mut p = cache_root().join("run");
             let _ = std::fs::create_dir_all(&p);
-            // A day, because a binary here is one `tsllvm run` and the next
-            // run of the same file writes over it: nothing answers from one,
-            // and unswept they were 1,282 binaries and 549 MB.
             sweep_paced(&p, std::time::Duration::from_secs(24 * 3600));
-            p.push(input.file_stem().unwrap_or_default());
+            // Concurrent runs may share both the input name and configuration.
+            p.push(format!("{}-{}", input.file_stem().unwrap_or_default().to_string_lossy(), std::process::id()));
+            if wasm {
+                p.set_extension(ext);
+            }
             p
         }
     }
@@ -280,7 +295,8 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         .unwrap_or_else(|| if opts.release { "-O3" } else { "-O1" }.to_string());
     let lto = opts.lto.or(build.lto).unwrap_or(if opts.release { Lto::Fat } else { Lto::Off });
     let linker = opts.linker.clone().or_else(|| build.linker.clone());
-    let cflags_user: Vec<String> = build.cflags.iter().chain(&opts.cflags).cloned().collect();
+    let cpu = &module.cpu;
+    let cflags_user = &cpu.flags;
     let debug_symbols = cflags_user.iter().rev().find_map(|flag| match flag.as_str() {
         "-g0" | "-ggdb0" => Some(false),
         "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-ggdb1" | "-ggdb2" | "-ggdb3"
@@ -289,17 +305,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     }).unwrap_or(false);
     let ldflags_user: Vec<String> = build.ldflags.iter().chain(&opts.ldflags).cloned().collect();
 
-    // raylib is not in a cross build's archive, its own headers belonging to
-    // the window system rather than to any compiler. Said here, where the
-    // program that reached it is still the subject and before 449 translation
-    // units are compiled for a link that cannot happen.
-    if let Some(t) = &tc.target
-        && ir.contains("@ts_gfx_")
-    {
-        fail(&format!(
-            "--target {t}: `tsllvm:gfx` needs that platform's X11 or Cocoa headers, which no compiler bundles"
-        ));
-    }
+    refusals(ir, tc.wasm.as_ref().map(|w| w.name()).or(tc.target.as_deref()));
 
     let dir = scratch_dir();
 
@@ -307,6 +313,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // command, so a flag added here and not passed to `runtime_objects` would
     // hand back objects built for a different program.
     let mut cflags = base_cflags(opt);
+    cflags.extend(tc.arch_flags(cflags_user));
     if opts.stats {
         cflags.push("-DTS_STATS".into());
     }
@@ -376,6 +383,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // Everything that reaches the program's own module, which is the key of
     // the object cache as well as the command that fills it.
     let mut asm_flags: Vec<String> = vec![opt.clone(), "-Wno-override-module".into()];
+    asm_flags.extend(tc.arch_flags(cflags_user));
     // A section per function and per constant, which is what lets
     // `--gc-sections` take the program's own object apart the way it already
     // takes the runtime archive apart.
@@ -406,6 +414,26 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // is the one worth 31.6 MB.
     if let Some(o) = icu_data_object(&dir, ir, &module.icu, &opts.icu, opt, tc) {
         objects.push(o);
+    }
+    if let Some(w) = &tc.wasm {
+        let strip = !(sanitize || opts.rc_check || debug_symbols);
+        link_wasm(
+            &WasmLink {
+                features: &crate::toolchain::wasm_opt_features(cpu.info().unwrap_or_else(|e| fail(&e))),
+                objects: &objects,
+                runtime: &runtime,
+                asm_flags: &asm_flags,
+                ldflags_user: &ldflags_user,
+                scratch: &dir,
+                strip,
+                release: opts.release,
+            },
+            tc,
+            w,
+            exe,
+        );
+        drop_scratch(&dir);
+        return;
     }
 
     let mut cc = tc.command(false);
@@ -532,14 +560,360 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
 }
 
 /// Runs a linked program with its arguments and exits with its status.
-pub fn run(exe: &Path, args: &[String]) -> ! {
+///
+/// A `.wasm` runs under wasmtime with what a native build would see of the
+/// machine handed in, which `wasmtime_args` is. The arguments after it are
+/// the program's.
+pub fn run(exe: &Path, args: &[String], tc: &Toolchain) -> ! {
     let path = if exe.is_absolute() { exe.to_path_buf() } else { PathBuf::from(".").join(exe) };
-    let code = Command::new(path)
-        .args(args)
-        .status()
-        .map(|s| s.code().unwrap_or(1))
-        .unwrap_or(1);
+    if let Some(w) = &tc.wasm
+        && w.browser
+    {
+        crate::browser::run(&path, args);
+    }
+    let mut cmd = match &tc.wasm {
+        Some(w) => {
+            let Some(wasmtime) = crate::toolchain::wasmtime_for(w) else {
+                if w.threads {
+                    fail(&format!(
+                        "running a `{}` build needs a wasmtime that carries wasi-threads and compiles the \
+                         exceptions proposal, which is {} to {}: on the path as `wasmtime44` or named by \
+                         `TSLLVM_WASMTIME_THREADS`",
+                        w.triple(),
+                        crate::toolchain::WASMTIME_EXCEPTIONS,
+                        crate::toolchain::WASMTIME_DROPPED_THREADS - 1
+                    ));
+                }
+                fail("running a WebAssembly build needs wasmtime, on the path or under ~/.wasmtime/bin");
+            };
+            let mut c = Command::new(wasmtime);
+            c.args(wasmtime_args(w)).arg(&path);
+            c
+        }
+        None => Command::new(path),
+    };
+    let code = cmd.args(args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
     std::process::exit(code);
+}
+
+/// What wasmtime is told, so a module sees of the machine what a native
+/// build would.
+///
+/// The working directory, `/tmp`, and the zone database with the machine's
+/// own zone named, since wasi-libc answers UTC for a module told nothing. A
+/// preview 2 or 3 build is also handed the host's network, TCP, UDP and the
+/// resolver, which is what its `wasi:sockets` imports reach and what
+/// wasmtime withholds unless asked. The gate runs a module with the same
+/// arguments, so a program behaves under `tsllvm run` as it does under
+/// `just wasm`.
+pub fn wasmtime_args(w: &crate::target::Wasm) -> Vec<String> {
+    let mut v = vec!["run".to_string(), "--dir=.".to_string()];
+    for dir in ["/tmp", "/usr/share/zoneinfo"] {
+        if Path::new(dir).is_dir() {
+            v.push(format!("--dir={dir}"));
+        }
+    }
+    if let Some(zone) = crate::toolchain::host_zone() {
+        v.push(format!("--env=TZ={zone}"));
+    }
+    if w.sockets() {
+        for s in ["inherit-network", "tcp", "udp", "allow-ip-name-lookup"] {
+            v.push(format!("-S{s}"));
+        }
+    }
+    // The engine that runs a threaded module is an older one, where the
+    // exceptions proposal and a shared memory are each behind a switch that
+    // 48 has on by default, and wasi-threads is the switch 48 has not got.
+    if w.threads {
+        for s in ["-Sthreads", "-Wexceptions", "-Wshared-memory"] {
+            v.push(s.to_string());
+        }
+    }
+    v
+}
+
+/// The link of a WebAssembly build, which shares the program's objects and
+/// the runtime archive with the native one and nothing after them.
+///
+/// wasm-ld strips unreached sections without being asked and knows none of
+/// the ELF flags, so the line is shorter. What it needs that the other does
+/// not: the two backend options again, because LTO runs the backend over
+/// the whole program here and a module half in each exception form does not
+/// link; the emulation libraries wasi-libc keeps beside itself; `setjmp`,
+/// libunwind for the exception tag, and libc++ for `ada`, which the C driver
+/// does not add on its own; and a stack the size node gives a program,
+/// because wasm-ld's default is sixty-four kilobytes and a recursion a few
+/// hundred deep is a trap rather than an answer.
+struct WasmLink<'a> {
+    features: &'a [String],
+    objects: &'a [PathBuf],
+    runtime: &'a [PathBuf],
+    asm_flags: &'a [String],
+    ldflags_user: &'a [String],
+    scratch: &'a Path,
+    strip: bool,
+    release: bool,
+}
+
+fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: &Path) {
+    let mut cc = tc.command(false);
+    if link.release
+        && w.component()
+        && let Some(script) = wasm_ld_then_opt(link.scratch, tc, link.features)
+    {
+        cc.arg(format!("-Wl,--wasm-ld-path={}", script.display()));
+    }
+    // The compile flags, less the `-mllvm` pairs, which the link has no
+    // backend run to hand them to and warns about; `wasm_link_features` is
+    // the same options in the spelling the linker takes.
+    let mut skip = false;
+    let flags = link.asm_flags.iter().filter(|f| {
+        if skip {
+            skip = false;
+            return false;
+        }
+        if *f == "-mllvm" {
+            skip = true;
+            return false;
+        }
+        true
+    });
+    cc.args(flags);
+    cc.args(crate::toolchain::wasm_link_features(w));
+    // A threaded module's memory is the host's to hand to every thread, so
+    // it is imported and exported rather than defined, and a shared memory
+    // has to say how far it may grow: the whole of wasm32's four gigabytes,
+    // since a thread that spawns is a program that may also allocate. The
+    // triple itself puts `--shared-memory` and `-lpthread` on the line.
+    if w.threads {
+        cc.arg("-Wl,--import-memory,--export-memory,--max-memory=4294967296");
+    }
+    // A page hosts a reactor rather than a command: wasi-libc's `_start`
+    // would call `main` and then `exit`, and the loop has to outlive `main`
+    // by however long the page keeps it. So there is no `_start`; the page
+    // calls `_initialize` and then `__main_void`, which is the same fetch of
+    // the arguments and call of `__main_argc_argv` that `_start` makes, and
+    // drives the loop through `tsllvm_turn` from there.
+    if w.browser {
+        cc.arg("-mexec-model=reactor");
+        cc.arg("-Wl,--export=__main_void");
+        // `tsllvm_turn` is the program's own function, written by the
+        // emitter, and the release link internalises what nothing in the
+        // module names before the backend reads its export name, so the
+        // linker is told to keep it. The runtime's own exports carry
+        // `used` instead, which keeps them through the same pass without
+        // extracting the archive member that defines each: naming those to
+        // the linker put raylib's platform in a program with no window.
+        cc.arg("-Wl,--export=tsllvm_turn");
+        // The shadow stack's pointer, which the page switches for a call it
+        // starts while another activation is suspended: one stack cannot
+        // hold two, since the first to resume carries on below its own
+        // suspension point and that is where the second's frames are.
+        // `runtime/async.c`'s `tsllvm_stack_alloc` is where the blocks come
+        // from and `docs/design/wasm.md` has the rule.
+        cc.arg("-Wl,--export=__stack_pointer");
+    }
+    let status = cc
+        .args(link.objects)
+        .args(link.runtime)
+        .args(crate::toolchain::WASM_LIBS)
+        .args(["-lc++", "-lc++abi"])
+        .arg("-Wl,-z,stack-size=8388608")
+        .args(if link.strip { &["-Wl,--strip-all"][..] } else { &[][..] })
+        .args(link.ldflags_user)
+        .arg("-o")
+        .arg(exe)
+        .status();
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(_) => fail("clang failed to link the module"),
+        Err(e) => fail(&format!("could not run clang: {e}")),
+    }
+    if link.release && !w.component() {
+        wasm_opt(w, exe, link.features);
+    }
+    if w.browser {
+        write_browser_host(exe);
+    }
+}
+
+/// The page half of a browser build, written beside the module.
+///
+/// `tsllvm.js` is the host: the WASI a page can supply, the loop driven
+/// from the page's timers and animation frames, the canvas as the window,
+/// and WebGL 2 behind raylib's GL imports. It is this project's and is
+/// written over on every build. `<name>.html` is a page that loads it and
+/// is written once: it is the program's, and a program that has made its
+/// own keeps it.
+fn write_browser_host(exe: &Path) {
+    let host = crate::runtime_dir().join("browser");
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    // The host, and the DOM's imports beside it: `tsllvm.js` loads the
+    // second only where the module asks for one, so a program that reaches
+    // no `tsllvm:dom` never fetches it and every program has it to hand.
+    for (from, to) in [("tsllvm.js", "tsllvm.js"), ("dom.js", "tsllvm-dom.js")] {
+        let at = dir.join(to);
+        if let Err(e) = std::fs::copy(host.join(from), &at) {
+            fail(&format!("writing {}: {e}", at.display()));
+        }
+    }
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
+    let html = dir.join(format!("{stem}.html"));
+    if html.exists() {
+        return;
+    }
+    let page = match std::fs::read_to_string(host.join("index.html")) {
+        Ok(t) => t.replace("{{module}}", &format!("{stem}.wasm")).replace("{{title}}", stem),
+        Err(e) => fail(&format!("reading the page template: {e}")),
+    };
+    if let Err(e) = std::fs::write(&html, page) {
+        fail(&format!("writing {}: {e}", html.display()));
+    }
+}
+
+/// binaryen's second pass over a core module, where the machine has it.
+///
+/// After the link and only at `--release`, since a development build is
+/// timed by how fast it links. A component is wrapped by the time the link
+/// returns, and `wasm-opt` reads no component, so that target's pass is
+/// `wasm_ld_then_opt`, inside the link. Written beside the module and
+/// moved over it, so a failure leaves what wasm-ld wrote.
+fn wasm_opt(w: &crate::target::Wasm, exe: &Path, features: &[String]) {
+    let Some(tool) = crate::toolchain::wasm_opt() else { return };
+    let staged = exe.with_extension("opt.wasm");
+    let mut cmd = Command::new(&tool);
+    cmd.arg("-O3").args(features);
+    if w.threads {
+        cmd.arg("--enable-threads");
+    }
+    let status = cmd.arg(exe).arg("-o").arg(&staged).status();
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(_) => fail(&format!("{} failed over the linked module", tool.display())),
+        Err(e) => fail(&format!("could not run {}: {e}", tool.display())),
+    }
+    if let Err(e) = std::fs::rename(&staged, exe) {
+        fail(&format!("moving the optimised module over {}: {e}", exe.display()));
+    }
+}
+
+/// The same pass on a component, as the linker `wasm-component-ld` is told
+/// to run: a script that runs the SDK's own wasm-ld and then `wasm-opt` over
+/// what it wrote, before the component is wrapped around it.
+///
+/// `wasm-component-ld` takes a linker by path and nothing to run between
+/// the two steps, so the script is the seam. It is written into the link's
+/// scratch directory, which goes with the objects. The core module keeps
+/// the custom sections the wrapping reads, `wasm-opt` copying what it does
+/// not understand. None where the machine has no `wasm-opt`.
+fn wasm_ld_then_opt(scratch: &Path, tc: &Toolchain, features: &[String]) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tool = crate::toolchain::wasm_opt()?;
+    let ld = Path::new(&tc.cc[0]).with_file_name("wasm-ld");
+    let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    let features = features.join(" ");
+    let script = format!(
+        "#!/bin/sh\nset -e\nout=\nprev=\nfor a in \"$@\"; do\n  [ \"$prev\" = -o ] && out=$a\n  prev=$a\ndone\n\
+         {ld} \"$@\"\n{opt} -O3 {features} \"$out\" -o \"$out.opt\"\nmv \"$out.opt\" \"$out\"\n",
+        ld = quote(&ld),
+        opt = quote(&tool),
+    );
+    let path = scratch.join("wasm-ld-opt.sh");
+    if let Err(e) = std::fs::write(&path, script) {
+        fail(&format!("writing {}: {e}", path.display()));
+    }
+    if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)) {
+        fail(&format!("marking {} executable: {e}", path.display()));
+    }
+    Some(path)
+}
+
+/// What a target refuses of a program, said by the surface's name while the
+/// program is still the subject, and before anything is compiled.
+///
+/// raylib is not in a cross build's archive, its own headers belonging to
+/// the window system rather than to any compiler, so `tsllvm:gfx` is refused
+/// under every target before 449 translation units are compiled for a link
+/// that cannot happen. A WebAssembly build leaves out more, which
+/// `wasm_refusal` reads off the module. `link` asks this, and so does
+/// `tsllvm check` with a `--target`, so what a check accepts is what a build
+/// would link.
+pub fn refusals(ir: &str, target: Option<&str>) {
+    // The spelling a person wrote: `wasm32-browser` is compiled as the
+    // preview 1 triple, and the difference is the whole of this question.
+    let wasm = target.and_then(crate::target::Wasm::of);
+    let browser = wasm.is_some_and(|w| w.browser);
+    // `tsllvm:dom` is a page's alone. Every other build, the native one
+    // first, has no document, and its link would say so as four hundred
+    // undefined symbols rather than as the sentence.
+    if (ir.contains("@ts_dom_") || ir.contains("@ts_js_")) && !browser {
+        fail("`tsllvm:dom`: a document is a page's, and this build is not `--target wasm32-browser`");
+    }
+    let Some(t) = target else { return };
+    if ir.contains("@ts_gfx_") && !browser {
+        fail(&format!(
+            "--target {t}: `tsllvm:gfx` needs that platform's X11 or Cocoa headers, which no compiler bundles"
+        ));
+    }
+    if let Some(w) = wasm
+        && let Some(why) = wasm_refusal(ir, &w)
+    {
+        fail(&format!("--target {}: {why}", w.name()));
+    }
+}
+
+/// The `ts_` helpers a unit defines, read off its own source: a line at
+/// column zero naming one with its parameter list is a definition, since a
+/// call is indented and a declaration lives in a header. That is the one
+/// place the two are joined, and joining them by the table would need each
+/// row to say which unit defines it, which nothing else wants to know.
+fn helpers_in(unit: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(unit) else { return Vec::new() };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(c) = line.chars().next() else { continue };
+        if c.is_whitespace() || c == '#' || c == '/' || c == '}' {
+            continue;
+        }
+        let Some(at) = line.find("ts_") else { continue };
+        let name: String = line[at..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if line[at + name.len()..].starts_with('(') && !line.starts_with("static") {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Why a program cannot be a WebAssembly build, if it reaches a helper of a
+/// unit `WASM_ABSENT` leaves out, by the first such helper's unit.
+fn wasm_refusal(ir: &str, w: &crate::target::Wasm) -> Option<String> {
+    let root = crate::runtime_dir();
+    let mut absent: Vec<(String, &'static str)> = Vec::new();
+    for (unit, why) in crate::runtime::units::wasm_absent_units(w) {
+        for name in helpers_in(&root.join(unit)) {
+            absent.push((name, why));
+        }
+    }
+    // A unit this target carries instead answers some of what an absent one
+    // would have: `fetch` under the browser is the page's own, so a program
+    // that reaches it is not refused for the socket client it does not use.
+    if w.browser {
+        for unit in crate::runtime::units::BROWSER_ONLY {
+            for name in helpers_in(&root.join(unit)) {
+                absent.retain(|(had, _)| *had != name);
+            }
+        }
+    }
+    for line in ir.lines() {
+        let Some(rest) = line.strip_prefix("declare ") else { continue };
+        let Some(at) = rest.find(" @ts_") else { continue };
+        let name: String =
+            rest[at + 2..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if let Some((_, why)) = absent.iter().find(|(n, _)| *n == name) {
+            return Some((*why).to_string());
+        }
+    }
+    None
 }
 
 /// Prints what representation selection decided, one line per `number`.
@@ -652,7 +1026,9 @@ fn build_via_mir(
         }
         // The same order and for the same reason: a bounds check this folds
         // away takes an arm with it, and the counting pass reads the graph
-        // that is left rather than one with a branch nothing reaches.
+        // that is left rather than one with a branch nothing reaches. The
+        // hoist comes first, so the facts are marked on the read at entry.
+        rc::hoist_stable_loads(body, &slots);
         rc::apply_frozen_facts(body, &slots);
         let r = rc::insert(body, &slots);
         // Which unwind edges earned a landing pad is only answerable once the
@@ -757,34 +1133,6 @@ fn build_via_mir(
     let strings = b.strings.clone();
     let mut e = emit::Emitter::new(analysis, &strings);
 
-    // The wasm modules, compiled before the emitter walks the bodies so that a
-    // construct one of them uses and this compiler does not build is an error
-    // naming it and the byte it was found at, reported against the `import`
-    // that reached it. A wasm binary has no lines, so the caret goes on the
-    // specifier.
-    let mut wasm = wasm::Emitted::empty();
-    let mut wasm_inits = Vec::new();
-    if !analysis.wasm.is_empty() {
-        let (mem, hdr) = e.wasm_tbaa();
-        wasm.ir.push_str(&wasm::preamble());
-        for inst in &analysis.wasm {
-            match wasm::module_ir(inst, (&mem, &hdr)) {
-                Ok(one) => {
-                    wasm.absorb(one);
-                    wasm_inits.push(inst.init_symbol());
-                }
-                Err(r) => {
-                    let (file, lo, hi) = inst.from;
-                    return Err(infer::Error {
-                        file,
-                        span: oxc_span::Span::new(lo, hi),
-                        msg: format!("{}: {r}", inst.path),
-                    });
-                }
-            }
-        }
-    }
-    e.set_wasm(wasm, wasm_inits);
     e.envs = std::mem::take(&mut b.envs);
     e.frames = frames;
     e.fn_thunks = std::mem::take(&mut b.fn_thunks);
@@ -807,6 +1155,47 @@ fn build_via_mir(
             eprintln!("  candidate {n}");
         }
     }
+
+    // The wasm modules, compiled before the emitter walks the bodies so that a
+    // construct one of them uses and this compiler does not build is an error
+    // naming it and the byte it was found at, reported against the `import`
+    // that reached it. A wasm binary has no lines, so the caret goes on the
+    // specifier. After the cycle analysis, because a multi-value export
+    // answers a tuple whose header the emitter tags by what that found.
+    let mut wasm = wasm::Emitted::empty();
+    let mut wasm_inits = Vec::new();
+    if !analysis.wasm.is_empty() {
+        let (mem, hdr) = e.wasm_tbaa();
+        wasm.ir.push_str(&wasm::preamble());
+        let resolve = |file: u32, name: &str| -> Option<(String, infer::FnSig)> {
+            let key = analysis.exports.get(file as usize)?.get(name)?.func.clone()?;
+            let sig = analysis.fns.get(&key)?.clone();
+            Some((key, sig))
+        };
+        let tuples = |items: &[crate::ty::Ty]| e.tuple_layout(items);
+        let mut ids = wasm::TypeIds::default();
+        for inst in &analysis.wasm {
+            match wasm::module_ir(inst, (&mem, &hdr), &resolve, &tuples, &mut ids) {
+                Ok(one) => {
+                    wasm.absorb(one);
+                    // One instantiated where a file's top level asks for it
+                    // is placed by the builder rather than run here.
+                    if inst.importer.is_none() {
+                        wasm_inits.push(inst.init_symbol());
+                    }
+                }
+                Err(r) => {
+                    let (file, lo, hi) = inst.from;
+                    return Err(infer::Error {
+                        file,
+                        span: oxc_span::Span::new(lo, hi),
+                        msg: format!("{}: {r}", inst.path),
+                    });
+                }
+            }
+        }
+    }
+    e.set_wasm(wasm, wasm_inits);
     e.live_classes = live.classes;
     e.globals_of(&b.global_defs());
     let ir = e.module(&bodies, module_name);

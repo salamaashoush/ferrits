@@ -8,35 +8,35 @@
 
 use super::*;
 
-struct Reader<'a> {
-    b: &'a [u8],
-    p: usize,
+pub(super) struct Reader<'a> {
+    pub(super) b: &'a [u8],
+    pub(super) p: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(b: &'a [u8]) -> Reader<'a> {
+    pub(super) fn new(b: &'a [u8]) -> Reader<'a> {
         Reader { b, p: 0 }
     }
 
-    fn eof(&self) -> bool {
+    pub(super) fn eof(&self) -> bool {
         self.p >= self.b.len()
     }
 
-    fn short(&self, what: &str) -> Refusal {
+    pub(super) fn short(&self, what: &str) -> Refusal {
         Refusal::at(self.p, format!("the module ends in the middle of {what}"))
     }
 
-    fn byte(&mut self, what: &str) -> WResult<u8> {
+    pub(super) fn byte(&mut self, what: &str) -> WResult<u8> {
         let v = *self.b.get(self.p).ok_or_else(|| self.short(what))?;
         self.p += 1;
         Ok(v)
     }
 
-    fn peek(&self) -> Option<u8> {
+    pub(super) fn peek(&self) -> Option<u8> {
         self.b.get(self.p).copied()
     }
 
-    fn bytes(&mut self, n: usize, what: &str) -> WResult<&'a [u8]> {
+    pub(super) fn bytes(&mut self, n: usize, what: &str) -> WResult<&'a [u8]> {
         if self.p + n > self.b.len() {
             return Err(self.short(what));
         }
@@ -48,7 +48,7 @@ impl<'a> Reader<'a> {
     /// An unsigned LEB128. Capped at five bytes for a `u32`, because a longer
     /// encoding of a value that fits is what a fuzzer writes and what a decoder
     /// that accepts it reads as a different number than the producer meant.
-    fn u32(&mut self, what: &str) -> WResult<u32> {
+    pub(super) fn u32(&mut self, what: &str) -> WResult<u32> {
         let mut out: u64 = 0;
         let mut shift = 0;
         loop {
@@ -66,7 +66,7 @@ impl<'a> Reader<'a> {
             .map_err(|_| Refusal::at(self.p, format!("an integer too large for {what}")))
     }
 
-    fn u64_leb(&mut self, what: &str) -> WResult<u64> {
+    pub(super) fn u64_leb(&mut self, what: &str) -> WResult<u64> {
         let mut out: u64 = 0;
         let mut shift = 0;
         loop {
@@ -83,7 +83,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn i64_leb(&mut self, bits: u32, what: &str) -> WResult<i64> {
+    pub(super) fn i64_leb(&mut self, bits: u32, what: &str) -> WResult<i64> {
         let mut out: i64 = 0;
         let mut shift: u32 = 0;
         loop {
@@ -105,22 +105,22 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    fn i32_leb(&mut self, what: &str) -> WResult<i32> {
+    pub(super) fn i32_leb(&mut self, what: &str) -> WResult<i32> {
         let v = self.i64_leb(32, what)?;
         Ok(v as i32)
     }
 
-    fn f32_bits(&mut self) -> WResult<u32> {
+    pub(super) fn f32_bits(&mut self) -> WResult<u32> {
         let b = self.bytes(4, "an f32 literal")?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn f64_bits(&mut self) -> WResult<u64> {
+    pub(super) fn f64_bits(&mut self) -> WResult<u64> {
         let b = self.bytes(8, "an f64 literal")?;
         Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
 
-    fn name(&mut self, what: &str) -> WResult<String> {
+    pub(super) fn name(&mut self, what: &str) -> WResult<String> {
         let n = self.u32(what)? as usize;
         let at = self.p;
         let b = self.bytes(n, what)?;
@@ -128,7 +128,7 @@ impl<'a> Reader<'a> {
             .map_err(|_| Refusal::at(at, format!("{what} is not valid UTF-8")))
     }
 
-    fn val_ty(&mut self) -> WResult<ValTy> {
+    pub(super) fn val_ty(&mut self) -> WResult<ValTy> {
         let at = self.p;
         let b = self.byte("a value type")?;
         match b {
@@ -146,7 +146,7 @@ impl<'a> Reader<'a> {
 
     /// The three bits a size limit carries: whether a maximum follows, whether
     /// the memory is shared, and whether its addresses are 64 bits.
-    fn limits(&mut self) -> WResult<Limits> {
+    pub(super) fn limits(&mut self) -> WResult<Limits> {
         let at = self.p;
         let flag = self.byte("a size limit")?;
         if flag & !0x07 != 0 {
@@ -154,11 +154,11 @@ impl<'a> Reader<'a> {
         }
         let shared = flag & 0x02 != 0;
         let index64 = flag & 0x04 != 0;
-        if shared {
-            return Err(Refusal::at(at, "a shared memory: this compiler does not build the threads proposal"));
-        }
         let min = self.u64_leb("a minimum size")?;
         let max = if flag & 0x01 != 0 { Some(self.u64_leb("a maximum size")?) } else { None };
+        if shared && max.is_none() {
+            return Err(Refusal::at(at, "a shared memory with no maximum, which the threads proposal requires"));
+        }
         Ok(Limits { min, max, index64, shared })
     }
 }
@@ -170,8 +170,21 @@ pub fn parse(bytes: &[u8]) -> WResult<Module> {
     if &magic[0..4] != b"\0asm" {
         return Err(Refusal::at(0, "not a WebAssembly module: the magic number is wrong"));
     }
-    let version = u32::from_le_bytes([magic[4], magic[5], magic[6], magic[7]]);
-    if version != 1 {
+    // A core module writes its version as one word; a component writes a
+    // version and a layer as two halves, the layer being one. That is a
+    // preview 2 or 3 build wrapped by `wasm-component-ld`, which this reader
+    // does not read, and the answer is the target that produces what it does.
+    let version = u16::from_le_bytes([magic[4], magic[5]]);
+    let layer = u16::from_le_bytes([magic[6], magic[7]]);
+    if layer == 1 {
+        return Err(Refusal::at(
+            4,
+            "a component rather than a core module, which this reader does not read: a program \
+             built for `wasm32-wasip2` or `wasm32-wasip3` runs under wasmtime, and one built for \
+             `wasm32-wasip1` is what an import reads",
+        ));
+    }
+    if version != 1 || layer != 0 {
         return Err(Refusal::at(4, format!("a WebAssembly version this compiler does not know: {version}")));
     }
 
@@ -484,7 +497,7 @@ fn elems(r: &mut Reader<'_>, m: &mut Module) -> WResult<()> {
                 funcs.push(r.u32("a function index")?);
             }
         }
-        m.elems.push(Elem { table, offset, funcs });
+        m.elems.push(Elem { table, offset, passive: matches!(flags, 1 | 5), funcs });
     }
     Ok(())
 }
@@ -858,7 +871,10 @@ fn instr(r: &mut Reader<'_>, m: &mut Module) -> WResult<Instr> {
             let sub = r.u32("a vector opcode")?;
             simd(r, m, at, sub)?
         }
-        0xfe => return Err(Refusal::at(at, "an atomic instruction: this compiler does not build the threads proposal")),
+        0xfe => {
+            let sub = r.u32("an atomic opcode")?;
+            atomic(r, at, sub)?
+        }
         0xfb => return Err(Refusal::at(at, "a garbage-collection instruction: this compiler does not build the GC proposal")),
         0x08 => Instr::Throw(r.u32("a tag index")?),
         0x0a => Instr::ThrowRef,
@@ -964,6 +980,71 @@ fn float_block(shape: Shape, k: u32) -> Option<SimdOp> {
         10 => Binary { shape, op: VBin::PMin },
         11 => Binary { shape, op: VBin::PMax },
         _ => return None,
+    })
+}
+
+/// The threads proposal's opcodes, under the `0xfe` prefix.
+///
+/// Every read-modify-write comes in seven widths in one order, `i32`,
+/// `i64`, and then the narrow forms `i32` from 8 and 16 bits and `i64` from
+/// 8, 16 and 32, so one table of that order serves the seven operations.
+fn atomic(r: &mut Reader<'_>, at: usize, sub: u32) -> WResult<Instr> {
+    use Width::{W32, W64};
+    fn widths(k: u32) -> (Width, u32) {
+        match k {
+            0 => (W32, 32),
+            1 => (W64, 64),
+            2 => (W32, 8),
+            3 => (W32, 16),
+            4 => (W64, 8),
+            5 => (W64, 16),
+            _ => (W64, 32),
+        }
+    }
+    Ok(match sub {
+        0x00 => Instr::AtomicNotify(mem_arg(r)?),
+        0x01 => Instr::AtomicWait(W32, mem_arg(r)?),
+        0x02 => Instr::AtomicWait(W64, mem_arg(r)?),
+        0x03 => {
+            let flag = r.byte("a fence")?;
+            if flag != 0 {
+                return Err(Refusal::at(at, format!("an `atomic.fence` with a flag this compiler does not know: 0x{flag:02x}")));
+            }
+            Instr::AtomicFence
+        }
+        0x10..=0x16 => {
+            let (to, bits) = widths(sub - 0x10);
+            let kind = match (to, bits) {
+                (W32, 32) => LoadKind::I32,
+                (W64, 64) => LoadKind::I64,
+                _ => LoadKind::Narrow { bits, signed: false, to },
+            };
+            Instr::AtomicLoad(kind, mem_arg(r)?)
+        }
+        0x17..=0x1d => {
+            let (from, bits) = widths(sub - 0x17);
+            let kind = match (from, bits) {
+                (W32, 32) => StoreKind::I32,
+                (W64, 64) => StoreKind::I64,
+                _ => StoreKind::Narrow { bits, from },
+            };
+            Instr::AtomicStore(kind, mem_arg(r)?)
+        }
+        0x1e..=0x4e => {
+            let k = sub - 0x1e;
+            let op = match k / 7 {
+                0 => RmwOp::Add,
+                1 => RmwOp::Sub,
+                2 => RmwOp::And,
+                3 => RmwOp::Or,
+                4 => RmwOp::Xor,
+                5 => RmwOp::Xchg,
+                _ => RmwOp::Cmpxchg,
+            };
+            let (width, bits) = widths(k % 7);
+            Instr::AtomicRmw { op, width, bits, arg: mem_arg(r)? }
+        }
+        other => return Err(Refusal::at(at, format!("an atomic opcode this compiler does not know: 0xfe {other}"))),
     })
 }
 
@@ -1163,4 +1244,23 @@ fn simd(r: &mut Reader<'_>, m: &mut Module, at: usize, sub: u32) -> WResult<Inst
         }
     };
     Ok(Instr::Simd(op))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn a_component_is_refused_by_name() {
+        let component = b"\0asm\x0d\x00\x01\x00";
+        let e = parse(component).expect_err("a component is not a core module");
+        assert_eq!(e.offset, 4);
+        assert!(e.what.contains("a component rather than a core module"), "{}", e.what);
+    }
+
+    #[test]
+    fn a_version_this_reader_does_not_know_is_named() {
+        let e = parse(b"\0asm\x02\x00\x00\x00").expect_err("version 2 is not read");
+        assert!(e.what.contains("version this compiler does not know: 2"), "{}", e.what);
+    }
 }

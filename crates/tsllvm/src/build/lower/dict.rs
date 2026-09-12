@@ -6,6 +6,7 @@
 //! object is, and has no `get` for a key called `get` to collide with.
 
 use super::super::*;
+use super::collection::MapKey;
 
 impl<'a> Builder<'a> {
     /// A fresh empty record. Its keys are always strings, so the table is
@@ -32,8 +33,7 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> RValue {
-        let (kn, ks) = (Operand::Const(Const::F64(0)), key);
-        self.map_read(recv, kn, ks, vty, ty, repr)
+        self.map_read(recv, MapKey::Str(key), vty, ty, repr)
     }
 
     /// `d[k] = v`.
@@ -43,8 +43,7 @@ impl<'a> Builder<'a> {
         key: Operand,
         value: Operand,
     ) {
-        let (kn, ks) = (Operand::Const(Const::F64(0)), key);
-        self.map_store(recv, kn, ks, Some(value));
+        self.map_store(recv, MapKey::Str(key), Some(value));
     }
 
     /// `{ a: 1, b: 2 }` where a record is what is wanted.

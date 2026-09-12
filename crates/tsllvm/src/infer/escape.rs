@@ -20,14 +20,15 @@ struct Escapes {
     /// `...rest` packs what it is given into an array, and a body this pass
     /// declined to read says nothing at all.
     keeps: Vec<bool>,
-    /// The class every `return` in this body builds on the spot.
+    /// The layout every `return` in this body builds on the spot: a class
+    /// through `new`, or a shape through an object literal.
     ///
     /// Such a body has nothing to say about where the object lives: it cannot
     /// put one in its own frame, that frame being gone before the caller reads
     /// it, and nothing else in the body ever sees it. So the storage is the
     /// caller's, and `a.add(b)` costs an allocation only where the caller
     /// needed one anyway.
-    fresh: Option<String>,
+    fresh: Option<Ty>,
     /// The bodies this one's answers come from, where a `return` hands on what
     /// another call built. Each needs its own storage-taking variant, or this
     /// one has nothing to write into what it was given.
@@ -41,6 +42,12 @@ struct Escapes {
     /// out of. Where there are no fields to release the question does not
     /// arise, and a geometry answer that may be absent is exactly that shape.
     fresh_opt: bool,
+    /// The body's `...rest` array outlives the call or changes size: it is
+    /// kept the way any argument is, written through a member, which is what
+    /// grows it, or read through `arguments`. A body with no rest parameter
+    /// answers `true` too, there being no array to place. What is false here
+    /// is what lets a caller pack the array in its own frame.
+    rest_escapes: bool,
 }
 
 impl Escapes {
@@ -53,6 +60,7 @@ impl Escapes {
             fresh: None,
             delegates: Vec::new(),
             fresh_opt: false,
+            rest_escapes: true,
         }
     }
 
@@ -73,6 +81,11 @@ struct Scan<'s> {
     cands: &'s HashMap<SymbolId, Site>,
     sums: &'s Summaries,
     escaped: HashSet<SymbolId>,
+    /// The candidates that are arrays, which is the rest parameter under the
+    /// summary pass. A write through a member of one is an escape: `push`
+    /// and a store past the end grow the payload, and a payload in a frame
+    /// cannot grow.
+    arrays: HashSet<SymbolId>,
     /// `this` reached somewhere that outlives the frame. Only the summary pass
     /// asks, the receiver being one of the references in question there.
     this: bool,
@@ -117,7 +130,7 @@ impl<'a> Visit<'a> for Mentions<'_, 'a> {
 struct FreshCheck<'x, 'a> {
     inf: &'x Infer<'a>,
     sums: &'x Summaries,
-    want: &'x str,
+    want: &'x Ty,
     /// The declared answer admits `undefined`, so a `return undefined` is one
     /// of the shapes rather than the end of the question.
     optional: bool,
@@ -133,12 +146,25 @@ impl<'a> FreshCheck<'_, 'a> {
     fn answers_fresh(&mut self, e: &Expression<'a>) -> bool {
         match e {
             Expression::NewExpression(n) => {
-                self.inf.new_class_name(n).as_deref() == Some(self.want)
+                matches!(self.want, Ty::Class(d) if self.inf.new_class_name(n).as_deref() == Some(d))
+            }
+            // A literal written out in full, each property a name and a
+            // value: a spread, a computed key or an accessor is a literal the
+            // caller's storage cannot be built into one field at a time.
+            Expression::ObjectExpression(o) => {
+                matches!(self.want, Ty::Shape(_))
+                    && self.inf.ty_at(o.node_id()).inner() == self.want
+                    && o.properties.iter().all(|p| match p {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            !p.computed && !p.method && p.kind == PropertyKind::Init
+                        }
+                        ObjectPropertyKind::SpreadProperty(_) => false,
+                    })
             }
             Expression::CallExpression(c) => {
                 let Some(key) = self.inf.callee_key(c) else { return false };
                 let Some(sum) = self.sums.get(&key) else { return false };
-                if sum.fresh.as_deref() != Some(self.want) {
+                if sum.fresh.as_ref() != Some(self.want) {
                     return false;
                 }
                 // A body that may answer with nothing cannot stand in for one
@@ -198,6 +224,10 @@ struct Callable<'a> {
     file: FileId,
     func: &'a Function<'a>,
     ret: Ty,
+    /// The type scope the body is read under: an instantiation of a generic
+    /// function is the declaration's body under the scope the checker typed
+    /// that instantiation in, and is a callable of its own under its own key.
+    scope: u32,
 }
 
 /// What reading one body's `return`s found: the class its answers are built
@@ -205,7 +235,7 @@ struct Callable<'a> {
 /// with nothing at all.
 #[derive(Default)]
 struct Fresh {
-    class: Option<String>,
+    storage: Option<Ty>,
     delegates: Vec<String>,
     optional: bool,
 }
@@ -223,9 +253,11 @@ enum Scope<'a> {
 enum Site {
     /// The `new` that built it.
     New(NodeId),
-    /// The call that built one and handed it back, the body that did, and
-    /// whether that body may answer with nothing.
-    Call(NodeId, String, String, bool),
+    /// The call that built one and handed it back, the body that did, the
+    /// layout of the storage, and whether that body may answer with nothing.
+    Call(NodeId, String, Ty, bool),
+    /// The call whose rest array the callee neither keeps nor resizes.
+    Rest(NodeId),
 }
 
 impl<'a> Infer<'a> {
@@ -301,6 +333,15 @@ impl<'a> Infer<'a> {
                 _ => None,
             })
             .collect();
+        // Under a browser the top level is a coroutine, `main.body` in
+        // `build_top_level`, and a body that suspends keeps nothing in its
+        // frame, the rule `suspends` applies to every other one: it is
+        // re-entered on a stack that is not the one it left. A `Holder`
+        // built at the top level and read after an `await` was whatever the
+        // new stack held, which printed as fifty-two million.
+        if self.a.target.browser {
+            return;
+        }
         self.escape_slice(&top, sums);
     }
 
@@ -319,6 +360,7 @@ impl<'a> Infer<'a> {
             cands: &cands,
             sums,
             escaped: HashSet::default(),
+            arrays: HashSet::default(),
             this: false,
             unnamed: Some(Vec::new()),
         };
@@ -337,6 +379,7 @@ impl<'a> Infer<'a> {
             cands: &cands,
             sums,
             escaped: HashSet::default(),
+            arrays: HashSet::default(),
             this: false,
             unnamed: Some(Vec::new()),
         };
@@ -365,11 +408,14 @@ impl<'a> Infer<'a> {
             Site::New(node) => {
                 self.a.stack_new.insert(node);
             }
-            Site::Call(node, func, class, optional) => {
+            Site::Call(node, func, storage, optional) => {
                 self.a
                     .stack_call
-                    .insert(node, StackCall { func: func.clone(), class, optional });
+                    .insert(node, StackCall { func: func.clone(), storage, optional });
                 self.need_out_body(func, sums);
+            }
+            Site::Rest(node) => {
+                self.a.stack_rest.insert(node);
             }
         }
     }
@@ -412,7 +458,17 @@ impl<'a> Infer<'a> {
             .collect();
         let mut sums: Summaries = Summaries::default();
         for c in &bodies {
-            sums.entry(c.key.clone()).or_default();
+            let e = sums.entry(c.key.clone()).or_default();
+            // Sized to the parameters from the start, because an entry past
+            // the end reads as kept. With every summary empty in the first
+            // round, an argument handed on to another body was kept by that
+            // round's reading and, `keeps` only ever growing, never let go:
+            // `t.draw(new V())` whose body is `f(this.raw, at)` heap-allocated
+            // what a direct `f(r, new V())` kept in the frame.
+            let params = c.func.params.items.len();
+            if e.keeps.len() < params {
+                e.keeps.resize(params, false);
+            }
         }
         for k in &ambiguous {
             sums.insert(k.clone(), Escapes::unknown());
@@ -429,8 +485,11 @@ impl<'a> Infer<'a> {
                     continue;
                 }
                 self.file = c.file;
+                let saved_scope = std::mem::replace(&mut self.scope, c.scope);
                 let e = self.body_escapes(c.func, &sums);
-                round.push((i, e, self.body_fresh(c.func, &c.ret, &sums)));
+                let fresh = self.body_fresh(c.func, &c.ret, &sums);
+                self.scope = saved_scope;
+                round.push((i, e, fresh));
             }
             let mut changed = false;
             for (i, e, fresh) in round {
@@ -448,11 +507,15 @@ impl<'a> Infer<'a> {
                         changed = true;
                     }
                 }
-                if fresh.class.is_some() {
+                if fresh.storage.is_some() {
                     changed |= cur.fresh.is_none();
-                    cur.fresh = fresh.class;
+                    cur.fresh = fresh.storage;
                     cur.delegates = fresh.delegates;
                     cur.fresh_opt = fresh.optional;
+                }
+                if e.rest_escapes && !cur.rest_escapes {
+                    cur.rest_escapes = true;
+                    changed = true;
                 }
             }
             if !changed {
@@ -471,7 +534,30 @@ impl<'a> Infer<'a> {
     /// their own under a name this does not have, so a summary filed under the
     /// declaration's name would be read by a call that runs different code.
     fn collect_callables(&self, program: &'a Program<'a>, out: &mut Vec<Callable<'a>>) {
-        for stmt in crate::loader::top_level(&program.body) {
+        let top = crate::loader::top_level(&program.body);
+        // An instantiation is the declaration's body under the scope it was
+        // typed in, filed under the key the call sites resolve to, so a call
+        // to `pair<number>` reads what that body does with numbers.
+        for inst in &self.a.instances {
+            if inst.file != self.file {
+                continue;
+            }
+            let Some(f) = top.iter().filter_map(|t| t.as_fn()).find(|f| f.node_id() == inst.node) else {
+                continue;
+            };
+            if f.body.is_none() {
+                continue;
+            }
+            let Some(sig) = self.a.fns.get(&inst.key) else { continue };
+            out.push(Callable {
+                key: sig.ll_name.clone(),
+                file: self.file,
+                func: f,
+                ret: sig.ret.clone(),
+                scope: inst.scope,
+            });
+        }
+        for stmt in top {
             match stmt {
                 crate::loader::Top::Fn(f) => {
                     if f.type_parameters.is_some() || f.body.is_none() {
@@ -484,6 +570,7 @@ impl<'a> Infer<'a> {
                         file: self.file,
                         func: f,
                         ret: sig.ret.clone(),
+                        scope: self.scope,
                     });
                 }
                 // A generic arrow is a generic function, and the sentence
@@ -522,6 +609,7 @@ impl<'a> Infer<'a> {
                                 file: self.file,
                                 func: &m.value,
                                 ret: sig.ret.clone(),
+                                scope: self.scope,
                             });
                             continue;
                         }
@@ -542,6 +630,7 @@ impl<'a> Infer<'a> {
                             file: self.file,
                             func: &m.value,
                             ret: sig.ret.clone(),
+                            scope: self.scope,
                         });
                     }
                 }
@@ -568,47 +657,59 @@ impl<'a> Infer<'a> {
         if suspends(f) {
             return none;
         }
-        let (d, optional) = match ret {
-            Ty::Class(d) => (d, false),
+        let (storage, optional) = match ret {
+            Ty::Class(_) | Ty::Shape(_) => (ret.clone(), false),
             // `T | undefined` and nothing else: `| null` would need the caller
             // to know which absence it was handed, and one absent answer is
             // what the shape is for.
             Ty::Opt(inner, n) if n.undef && !n.null => match &**inner {
-                Ty::Class(d) => (d, true),
+                Ty::Class(_) | Ty::Shape(_) => ((**inner).clone(), true),
                 _ => return none,
             },
             _ => return none,
         };
-        let Some(info) = self.a.classes.get(d) else { return none };
-        // A class in a hierarchy is released through its vtable, and that path
-        // ends in `ts_free` on the block. Handing a caller's frame slot to it
-        // is a double free, which is what lifting this line produced: the TUI
-        // golden scenes died in `free(): double free detected in tcache 2`
-        // before any of them drew a frame. The receiver of such a call may
-        // still stay in the frame; it is the storage for the *answer* that
-        // cannot, because only the answer is released as an object.
-        if info.polymorphic || info.is_abstract || !info.has_ctor {
-            return none;
-        }
+        let counted_fields: Vec<Ty> = match &storage {
+            Ty::Class(d) => {
+                let Some(info) = self.a.classes.get(d) else { return none };
+                // A class in a hierarchy is released through its vtable, and
+                // that path ends in `ts_free` on the block. Handing a caller's
+                // frame slot to it is a double free, which is what lifting
+                // this line produced: the TUI golden scenes died in `free():
+                // double free detected in tcache 2` before any of them drew a
+                // frame. The receiver of such a call may still stay in the
+                // frame; it is the storage for the *answer* that cannot,
+                // because only the answer is released as an object.
+                if info.polymorphic || info.is_abstract || !info.has_ctor {
+                    return none;
+                }
+                info.fields.iter().map(|f| f.ty.clone()).collect()
+            }
+            Ty::Shape(i) => {
+                let Some(shape) = self.a.shapes.get(*i as usize) else { return none };
+                shape.fields.iter().map(|f| f.ty.clone()).collect()
+            }
+            _ => return none,
+        };
         // See `Escapes::fresh_opt`: an answer that may be absent is a local
         // that is sometimes an object, and the release walk reads fields out
         // of a frame object without asking whether it is there.
-        if optional && info.fields.iter().any(|f| crate::mir::rc_managed(&f.ty)) {
+        if optional && counted_fields.iter().any(crate::mir::rc_managed) {
             return none;
         }
         let Some(body) = f.body.as_ref() else { return none };
         let mut v = FreshCheck {
             inf: self,
             sums,
-            want: d,
+            want: &storage,
             optional,
             ok: true,
             seen: 0,
             delegates: Vec::new(),
         };
         v.visit_function_body(body);
-        if v.ok && v.seen > 0 {
-            Fresh { class: Some(d.clone()), delegates: v.delegates, optional }
+        let (ok, seen, delegates) = (v.ok, v.seen, v.delegates);
+        if ok && seen > 0 {
+            Fresh { storage: Some(storage), delegates, optional }
         } else {
             none
         }
@@ -637,10 +738,23 @@ impl<'a> Infer<'a> {
             }
             slots.push(sym);
         }
+        // The rest array is a candidate of its own: what the caller wants to
+        // know is whether the body keeps or resizes the array, which is the
+        // same walk with member writes counted as escapes.
+        let rest_sym = f.params.rest.as_ref().and_then(|r| match &r.rest.argument {
+            BindingPattern::BindingIdentifier(id) => self.binding_sym(id),
+            _ => None,
+        });
+        let mut arrays: HashSet<SymbolId> = HashSet::default();
+        if let Some(s) = rest_sym {
+            cands.insert(s, Site::New(NodeId::DUMMY));
+            arrays.insert(s);
+        }
         let mut sc = Scan {
             cands: &cands,
             sums,
             escaped: HashSet::default(),
+            arrays,
             this: false,
             unnamed: None,
         };
@@ -650,6 +764,12 @@ impl<'a> Infer<'a> {
         // A rest parameter is an array built out of what it was handed, so
         // everything from there on is kept whatever the body then does.
         let rest = f.params.rest.is_some();
+        // `arguments` reads the rest array back through a route this walk
+        // does not model.
+        let rest_escapes = match rest_sym {
+            Some(s) => sc.escaped.contains(&s) || uses_arguments(body),
+            None => true,
+        };
         Escapes {
             keeps_this: sc.this,
             keeps: slots
@@ -662,6 +782,7 @@ impl<'a> Infer<'a> {
             fresh: None,
             delegates: Vec::new(),
             fresh_opt: false,
+            rest_escapes,
         }
     }
 
@@ -832,8 +953,11 @@ impl<'a> Infer<'a> {
                 }
                 self.scan_escapes(&f.body, sc);
             }
+            // A walk over an array is an index loop that keeps nothing;
+            // anything else is an iterator handed the value.
             Statement::ForOfStatement(f) => {
-                self.esc_expr(&f.right, sc, true);
+                let array = matches!(self.ty_at(f.right.node_id()).inner(), Ty::Array(_));
+                self.esc_expr(&f.right, sc, !array);
                 self.esc_left(&f.left, sc);
                 self.scan_escapes(&f.body, sc);
             }
@@ -879,9 +1003,11 @@ impl<'a> Infer<'a> {
             Expression::AssignmentExpression(a) => {
                 match &a.left {
                     AssignmentTarget::StaticMemberExpression(m) => {
+                        self.esc_array_write(&m.object, sc);
                         self.esc_static_member(m, sc, true)
                     }
                     AssignmentTarget::ComputedMemberExpression(m) => {
+                        self.esc_array_write(&m.object, sc);
                         self.esc_computed_member(m, sc)
                     }
                     AssignmentTarget::AssignmentTargetIdentifier(_) => {}
@@ -919,7 +1045,11 @@ impl<'a> Infer<'a> {
             // `typeof p`, `!p` and `void p` each read the reference and answer
             // with something that is not it.
             Expression::UnaryExpression(u) => self.esc_expr(&u.argument, sc, false),
-            Expression::UpdateExpression(_) => {}
+            Expression::UpdateExpression(u) => match &u.argument {
+                SimpleAssignmentTarget::StaticMemberExpression(m) => self.esc_array_write(&m.object, sc),
+                SimpleAssignmentTarget::ComputedMemberExpression(m) => self.esc_array_write(&m.object, sc),
+                _ => {}
+            },
             Expression::SequenceExpression(s) => {
                 let last = s.expressions.len().saturating_sub(1);
                 for (i, x) in s.expressions.iter().enumerate() {
@@ -985,6 +1115,21 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// A write through a member of an array candidate: an index past the end
+    /// or `length` grows or shrinks the payload, which a payload in a frame
+    /// cannot do, so the array has left.
+    fn esc_array_write(&self, object: &'a Expression<'a>, sc: &mut Scan) {
+        if sc.arrays.is_empty() {
+            return;
+        }
+        if let Expression::Identifier(id) = object.without_parentheses()
+            && let Some(s) = self.sym_of(id)
+            && sc.arrays.contains(&s)
+        {
+            sc.escaped.insert(s);
+        }
+    }
+
     /// `p.x` consumes `p` safely: the value that flows on is the field, not the
     /// object. A getter is not that, being a call that is handed the receiver,
     /// and the field a setter stands for does not exist.
@@ -1018,6 +1163,15 @@ impl<'a> Infer<'a> {
     /// one is answered the way a call to nothing in particular is.
     fn esc_call_parts(&self, c: &'a CallExpression<'a>, sc: &mut Scan) {
         let sum = self.call_summary(c, sc.sums);
+        // The rest array this call packs is the callee's to read and nothing
+        // more, so it can be the caller's frame. A spread makes the count a
+        // runtime value, which is not an array a frame can hold.
+        if !sum.rest_escapes
+            && c.arguments.iter().all(|a| a.as_expression().is_some())
+            && let Some(u) = &mut sc.unnamed
+        {
+            u.push(Site::Rest(c.node_id()));
+        }
         match &c.callee {
             Expression::StaticMemberExpression(m) => {
                 self.esc_expr(&m.object, sc, sum.keeps_this)
@@ -1043,7 +1197,6 @@ impl<'a> Infer<'a> {
             .cloned()
             .unwrap_or_else(Escapes::unknown)
     }
-
     /// Where an expression builds an object this frame is the only holder of.
     fn allocation_site(&self, e: &'a Expression<'a>, sums: &Summaries) -> Option<Site> {
         match e {
@@ -1058,8 +1211,8 @@ impl<'a> Infer<'a> {
     fn fresh_call_site(&self, c: &'a CallExpression<'a>, sums: &Summaries) -> Option<Site> {
         let key = self.callee_key(c)?;
         let sum = sums.get(&key)?;
-        let class = sum.fresh.clone()?;
-        Some(Site::Call(c.node_id(), key, class, sum.fresh_opt))
+        let storage = sum.fresh.clone()?;
+        Some(Site::Call(c.node_id(), key, storage, sum.fresh_opt))
     }
 
     /// The body a call names, where one name reaches one body.
@@ -1067,6 +1220,11 @@ impl<'a> Infer<'a> {
     /// A polymorphic receiver is not that: which override runs is the object's
     /// answer and not the type's, so a class in a hierarchy is left alone.
     fn callee_key(&self, c: &CallExpression<'a>) -> Option<String> {
+        // A call to a generic function reaches the instantiation the checker
+        // picked, which is a body under a key of its own.
+        if let Some(key) = self.a.call_target.get(&(self.scope, c.node_id())) {
+            return self.a.fns.get(key).map(|sig| sig.ll_name.clone());
+        }
         match &c.callee {
             Expression::Identifier(id) => {
                 let shadowed =
@@ -1077,6 +1235,20 @@ impl<'a> Infer<'a> {
                 self.fn_sig(id.name.as_str()).map(|s| s.ll_name.clone())
             }
             Expression::StaticMemberExpression(m) => {
+                // `ns.f(...)` through `import * as ns` is the same body an
+                // `import { f }` reaches, under the export's own key. Left
+                // unresolved it read as a call to nothing in particular, so
+                // every argument escaped: `tex.drawTextureV(this.raw, at, WHITE)`
+                // in the shaped layer put the caller's `Vector2` on the heap
+                // where the raw layer's `drawTextureV(tex, at, WHITE)` kept it
+                // in the frame, which was 40 instructions a sprite.
+                if let Some(crate::loader::Dep::File(file)) = self.module_of(&m.object) {
+                    return self.exports[file as usize]
+                        .get(m.property.name.as_str())
+                        .and_then(|e| e.func.as_ref())
+                        .and_then(|k| self.a.fns.get(k))
+                        .map(|sig| sig.ll_name.clone());
+                }
                 // A static is a function the class gives a name to, and has no
                 // receiver at all, so it resolves before the instance path
                 // rather than through a type.
@@ -1168,6 +1340,22 @@ impl<'a> Infer<'a> {
         }
         sums.get(&sig.ll_name).is_none_or(|e| e.keeps_this)
     }
+}
+
+/// Whether a body reads `arguments`, anywhere in it: an arrow inside reads the
+/// enclosing function's, so nesting is not a boundary here.
+fn uses_arguments(body: &FunctionBody<'_>) -> bool {
+    struct Finder(bool);
+    impl<'a> Visit<'a> for Finder {
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            if it.name == "arguments" {
+                self.0 = true;
+            }
+        }
+    }
+    let mut f = Finder(false);
+    f.visit_function_body(body);
+    f.0
 }
 
 /// Whether a body is re-entered after suspending, in which case its locals are

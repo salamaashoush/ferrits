@@ -9,18 +9,81 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **2829** built
-- **239** declared and refused by name
-- **1457** refused, and not in the API table at all
-- **503** on a type that does not exist here
+- **4647** built
+- **1128** declared and refused by name
+- **1446** refused, and not in the API table at all
+- **420** on a type that does not exist here
 - **164** on a module this compiler does not implement
-- **629** known to the checker, no probe could call them
-- 5821 members in all
+- **705** known to the checker, no probe could call them
+- 8510 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
 What no probe can see is a member this compiler accepts and gets wrong,
 which is the `conformance` group's question.
+
+## Under the WebAssembly targets
+
+Every probed member the native build has is checked again under each
+target, with the same probe: `tsllvm check --target <triple>`, which reads
+off the module what the target's runtime leaves out and refuses it by the
+surface's name. The `tsllvm:` realm is the table's word and is not on this
+axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
+`tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
+
+### `wasm32-wasip1`: 1558 of 1655 built members compile, 97 refused by name
+
+- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
+- `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:http`, 9: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
+- `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `node:https`, 2: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
+- `node:net`, 15: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:tls`, 3: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
+- `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `globals`, 3: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+
+### `wasm32-wasip2`: 1622 of 1655 built members compile, 33 refused by name
+
+- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
+- `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
+- `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+
+### `wasm32-wasip3`: 1622 of 1655 built members compile, 33 refused by name
+
+- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
+- `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
+- `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+
+### `wasm32-wasip1-threads`: 1578 of 1655 built members compile, 77 refused by name
+
+- `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
+- `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:http`, 9: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
+- `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `node:https`, 2: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
+- `node:net`, 15: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:tls`, 3: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
+- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `globals`, 1: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 
 ## ECMAScript
 
@@ -230,13 +293,13 @@ which is the `conformance` group's question.
 - `WeakMap.prototype.getOrInsertComputed` built
 
 
-### ES2027: 234 of 261 built
+### ES2027: 236 of 261 built
 
 **Atomics.pause**, 1 of 1.
 - `pause` built
 
-**Explicit Resource Management**, 1 of 15.
-1 built, 12 no-type, 2 declared.
+**Explicit Resource Management**, 3 of 15.
+10 no-type, 2 declared, 3 built.
 - `await using` declared: `await using` is declared and not built: its disposal is awaited, so a scope holding one suspends where it exits and every path out of it becomes a state the coroutine has to carry. `using` is built; a resource that closes asynchronously wants an explicit `await` for now
 - `new SuppressedError` declared: `SuppressedError` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.adopt` no-type: `AsyncDisposableStack` is declared but not implemented yet
@@ -249,57 +312,55 @@ which is the `conformance` group's question.
 - `DisposableStack.prototype.dispose` no-type: `DisposableStack` is declared but not implemented yet
 - `DisposableStack.prototype.move` no-type: `DisposableStack` is declared but not implemented yet
 - `DisposableStack.prototype.use` no-type: `DisposableStack` is declared but not implemented yet
-- `asyncDispose` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `dispose` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 
 **Joint Iteration**, 2 of 2.
 - `zip` built
 - `zipKeyed` built
 
 **Temporal**, 230 of 243.
-230 built, 5 unclear, 8 no-type.
+13 unclear, 230 built.
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `Temporal.Duration.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Temporal.Instant.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Temporal.Duration.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Temporal.Instant.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `Temporal.PlainDate.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Temporal.PlainDate.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Temporal.PlainDate.prototype.toZonedDateTime` unclear: `PlainDate.toZonedDateTime` expects 1 argument(s), got 2
-- `Temporal.PlainDateTime.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Temporal.PlainMonthDay.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Temporal.PlainTime.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Temporal.PlainYearMonth.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Temporal.PlainDateTime.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Temporal.PlainMonthDay.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Temporal.PlainTime.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Temporal.PlainYearMonth.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `compare` unclear: expected `ZonedDateTime`, found `string`
-- `Temporal.ZonedDateTime.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Temporal.ZonedDateTime.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1 argument(s), got 2
 
 
-### standard library through ES2025: 399 of 616 built
+### standard library through ES2025: 412 of 616 built
 
-****, 399 of 616.
-100 declared, 3 undeclared, 31 unclear, 399 built, 83 no-type.
+****, 412 of 616.
+2 undeclared, 35 no-type, 412 built, 68 unclear, 99 declared.
 - `AggregateError.prototype.message` no-type: `AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `Array.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Array.prototype.Symbol(Symbol.unscopables)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Array.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `Array.prototype.Symbol(Symbol.unscopables)` unclear: array index must be a number, found `symbol`
 - `Array.prototype.toLocaleString` declared: `Array.prototype.toLocaleString` is declared and not built: it calls `toLocaleString` on each element, and which surface that is depends on the element type; `join` is the same walk without that claim, and `map(x => x.toLocaleString(l))` is the one with it
 - `Array.prototype.toString` declared: `Array.prototype.toString` is declared and not built yet
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `ArrayBuffer.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `ArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `AsyncDisposableStack.prototype.Symbol(Symbol.asyncDispose)` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.Symbol(Symbol.toStringTag)` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.disposed` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `waitAsync` declared: `Atomics.waitAsync` is declared and not built yet
-- `BigInt.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `BigInt.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `BigInt.prototype.toLocaleString` declared: `BigInt.prototype.toLocaleString` is declared and not built: it groups the digits of a value a double cannot hold, and the formatter here takes one; `Number.prototype.toLocaleString` is the built half and is exact below 2^53
 - `BYTES_PER_ELEMENT` no-type: `BigInt64Array` is not defined
 - `BYTES_PER_ELEMENT` no-type: `BigUint64Array` is not defined
 - `Boolean.prototype.toString` no-type: `boolean` has no method `__tsllvm_ledger_probe__`
 - `Boolean.prototype.valueOf` no-type: `boolean` has no method `__tsllvm_ledger_probe__`
-- `BYTES_PER_ELEMENT` undeclared: `DataView.BYTES_PER_ELEMENT` is not supported
-- `DataView.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `BYTES_PER_ELEMENT` no-type: `DataView` is a type here rather than a value: there is no `DataView` to call or read, only values that are one
+- `DataView.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `parse` declared: `Date.parse` is declared and not built yet
-- `Date.prototype.Symbol(Symbol.toPrimitive)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Date.prototype.Symbol(Symbol.toPrimitive)` unclear: array index must be a number, found `symbol`
 - `Date.prototype.getYear` declared: `Date.prototype.getYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
 - `Date.prototype.setDate` declared: `Date.prototype.setDate` is declared and not built yet
 - `Date.prototype.setFullYear` declared: `Date.prototype.setFullYear` is declared and not built yet
@@ -332,21 +393,21 @@ which is the `conformance` group's question.
 - `FinalizationRegistry.prototype.Symbol(Symbol.toStringTag)` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `FinalizationRegistry.prototype.register` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `FinalizationRegistry.prototype.unregister` no-type: `FinalizationRegistry` is declared but not implemented yet
-- `Function.prototype.Symbol(Symbol.hasInstance)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Function.prototype.Symbol(Symbol.hasInstance)` unclear: array index must be a number, found `symbol`
 - `Function.prototype.bind` declared: `Function.prototype.bind` is declared and not built yet
 - `Function.prototype.toString` declared: `Function.prototype.toString` is declared and not built: it answers the function's own source text, which this compiler does not keep: a body is compiled and the text it came from is not carried into the binary
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `Intl.Collator.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.Collator.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.Collator.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.DateTimeFormat.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.DateTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.DateTimeFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.DisplayNames.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.DisplayNames.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.DisplayNames.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.DurationFormat.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.DurationFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.DurationFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.ListFormat.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.ListFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.ListFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.Locale.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.Locale.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.Locale.prototype.getCalendars` declared: `Intl.Locale.prototype.getCalendars` is declared and not built yet
 - `Intl.Locale.prototype.getCollations` declared: `Intl.Locale.prototype.getCollations` is declared and not built yet
 - `Intl.Locale.prototype.getHourCycles` declared: `Intl.Locale.prototype.getHourCycles` is declared and not built yet
@@ -355,17 +416,17 @@ which is the `conformance` group's question.
 - `Intl.Locale.prototype.getTimeZones` declared: `Intl.Locale.prototype.getTimeZones` is declared and not built yet
 - `Intl.Locale.prototype.getWeekInfo` declared: `Intl.Locale.prototype.getWeekInfo` is declared and not built yet
 - `Intl.Locale.prototype.variants` undeclared: `Intl.Locale` has no property `variants`
-- `Intl.NumberFormat.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.NumberFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.NumberFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.PluralRules.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.PluralRules.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.PluralRules.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.RelativeTimeFormat.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.RelativeTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.RelativeTimeFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Intl.Segmenter.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Intl.Segmenter.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Intl.Segmenter.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
-- `Iterator.prototype.Symbol(Symbol.dispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Iterator.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Iterator.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Iterator.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
+- `Iterator.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `Iterator.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Iterator.prototype.chunks` declared: `Iterator.prototype.chunks` is declared and not built yet
 - `Iterator.prototype.includes` declared: `Iterator.prototype.includes` is declared and not built yet
 - `Iterator.prototype.join` declared: `Iterator.prototype.join` is declared and not built yet
@@ -373,8 +434,8 @@ which is the `conformance` group's question.
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `groupBy` declared: `Map.groupBy` is declared and not built yet
-- `Map.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Map.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Map.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `Map.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `create` declared: `Object.create` is declared and not built: an object here has no prototype to read, to set, or to leave off
 - `defineProperties` declared: `Object.defineProperties` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
@@ -391,7 +452,7 @@ which is the `conformance` group's question.
 - `isSealed` declared: `Object.isSealed` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
 - `preventExtensions` declared: `Object.preventExtensions` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
 - `seal` declared: `Object.seal` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
-- `setPrototypeOf` declared: `Object.setPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off
+- `setPrototypeOf` unclear: setting this object's prototype needs dynamic object storage
 - `Object.prototype.__defineGetter__` declared: `Object.prototype.__defineGetter__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
 - `Object.prototype.__defineSetter__` declared: `Object.prototype.__defineSetter__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
 - `Object.prototype.__lookupGetter__` declared: `Object.prototype.__lookupGetter__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
@@ -405,7 +466,7 @@ which is the `conformance` group's question.
 - `Object.prototype.valueOf` declared: `Object.prototype.valueOf` is declared and not built yet
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `withResolvers` unclear: `Promise.withResolvers` needs its value type written out, as in `Promise.withResolvers<number>()`: there is no argument to infer it from
-- `Promise.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Promise.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Promise.prototype.finally` unclear: `finally`'s callback takes no arguments
 - `revocable` declared: `Proxy.revocable` is declared and not built yet
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
@@ -440,21 +501,21 @@ which is the `conformance` group's question.
 - `leftContext` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
 - `multiline` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
 - `rightContext` no-type: `RegExp` is a type here rather than a value: there is no `RegExp` to call or read, only values that are one
-- `RegExp.prototype.Symbol(Symbol.match)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `RegExp.prototype.Symbol(Symbol.matchAll)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `RegExp.prototype.Symbol(Symbol.replace)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `RegExp.prototype.Symbol(Symbol.search)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `RegExp.prototype.Symbol(Symbol.split)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `RegExp.prototype.Symbol(Symbol.match)` unclear: array index must be a number, found `symbol`
+- `RegExp.prototype.Symbol(Symbol.matchAll)` unclear: array index must be a number, found `symbol`
+- `RegExp.prototype.Symbol(Symbol.replace)` unclear: array index must be a number, found `symbol`
+- `RegExp.prototype.Symbol(Symbol.search)` unclear: array index must be a number, found `symbol`
+- `RegExp.prototype.Symbol(Symbol.split)` unclear: array index must be a number, found `symbol`
 - `RegExp.prototype.compile` declared: `RegExp.prototype.compile` is declared and not built: it replaces a regexp's pattern in place, and a pattern here is a matcher this compiler emitted at the call site rather than something the value carries; write a second literal where a second pattern is meant
 - `RegExp.prototype.unicodeSets` declared: `RegExp.prototype.unicodeSets` is declared and not built yet
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `Set.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Set.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Set.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `Set.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `SharedArrayBuffer.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `SharedArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `SharedArrayBuffer.prototype.grow` declared: `SharedArrayBuffer.prototype.grow` is declared and not built yet
 - `raw` declared: `String.raw` is declared and not built yet
-- `String.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `String.prototype.Symbol(Symbol.iterator)` unclear: a string index is a number, found `symbol`
 - `String.prototype.anchor` declared: `String.prototype.anchor` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `String.prototype.big` declared: `String.prototype.big` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `String.prototype.blink` declared: `String.prototype.blink` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
@@ -472,27 +533,14 @@ which is the `conformance` group's question.
 - `String.prototype.sub` declared: `String.prototype.sub` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `String.prototype.sup` declared: `String.prototype.sup` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `SuppressedError.prototype.message` no-type: `SuppressedError` is declared but not implemented yet
-- `asyncIterator` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `hasInstance` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `isConcatSpreadable` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `iterator` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
 - `keyFor` unclear: expected `symbol`, found `string`
-- `match` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `matchAll` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `replace` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `search` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `species` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `split` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toPrimitive` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `toStringTag` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `unscopables` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Symbol.prototype.Symbol(Symbol.toPrimitive)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Symbol.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Symbol.prototype.Symbol(Symbol.toPrimitive)` unclear: array index must be a number, found `symbol`
+- `Symbol.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol.prototype.valueOf` undeclared: `symbol` has no method `valueOf`
-- `WeakMap.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `WeakMap.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `WeakRef.prototype.Symbol(Symbol.toStringTag)` no-type: `WeakRef` is declared but not implemented yet
 - `WeakRef.prototype.deref` no-type: `WeakRef` is declared but not implemented yet
-- `WeakSet.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `WeakSet.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `eval` no-type: `eval` is not defined. Did you mean `equal`?
 
 
@@ -500,18 +548,18 @@ which is the `conformance` group's question.
 
 ### `AbortController`: 1 of 3 built
 
-- `AbortController.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `AbortController.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `AbortController.prototype.abort` unclear: expected `Error`, found `number`
 
 ### `AbortSignal`: 5 of 8 built
 
 - `timeout` declared: `AbortSignal.timeout` is declared and not built: its reason is a `TimeoutError` whose message node and bun disagree about, and nothing a caller writes can settle it; arm a timer of your own and call `abort(reason)` from it
-- `AbortSignal.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `AbortSignal.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `AbortSignal.prototype.onabort` declared: `AbortSignal.prototype.onabort` is declared and not built yet
 
 ### `Blob`: 7 of 9 built
 
-- `Blob.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Blob.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Blob.prototype.textStream` undeclared: `Blob` has no method `textStream`
 
 ### `BroadcastChannel`: 0 of 6 built
@@ -528,7 +576,7 @@ which is the `conformance` group's question.
 
 ### `CompressionStream`: 2 of 3 built
 
-- `CompressionStream.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `CompressionStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `CountQueuingStrategy`: 0 of 3 built
 
@@ -544,7 +592,7 @@ which is the `conformance` group's question.
 
 ### `CustomEvent`: 1 of 2 built
 
-- `CustomEvent.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `CustomEvent.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `DOMException`: 0 of 53 built
 
@@ -604,7 +652,7 @@ which is the `conformance` group's question.
 
 ### `DecompressionStream`: 2 of 3 built
 
-- `DecompressionStream.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `DecompressionStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `ErrorEvent`: 0 of 6 built
 
@@ -612,11 +660,11 @@ which is the `conformance` group's question.
 
 ### `Event`: 11 of 23 built
 
-- `AT_TARGET` undeclared: `Event.AT_TARGET` is not supported
-- `BUBBLING_PHASE` undeclared: `Event.BUBBLING_PHASE` is not supported
-- `CAPTURING_PHASE` undeclared: `Event.CAPTURING_PHASE` is not supported
-- `NONE` undeclared: `Event.NONE` is not supported
-- `Event.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `AT_TARGET` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
+- `BUBBLING_PHASE` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
+- `CAPTURING_PHASE` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
+- `NONE` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
+- `Event.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Event.prototype.cancelBubble` undeclared: `Event` has no property `cancelBubble`
 - `Event.prototype.composedPath` declared: `Event.prototype.composedPath` is declared and not built yet
 - `Event.prototype.currentTarget` declared: `Event.prototype.currentTarget` is declared and not built yet
@@ -627,22 +675,22 @@ which is the `conformance` group's question.
 
 ### `EventTarget`: 2 of 4 built
 
-- `EventTarget.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `EventTarget.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `EventTarget.prototype.dispatchEvent` unclear: expected `Event`, found `(number) => number`
 
 ### `File`: 1 of 2 built
 
-- `File.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `File.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `FormData`: 10 of 12 built
 
-- `FormData.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `FormData.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `FormData.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `FormData.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `Headers`: 10 of 12 built
 
-- `Headers.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `Headers.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Headers.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `Headers.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `MessageEvent`: 0 of 7 built
 
@@ -701,8 +749,8 @@ which is the `conformance` group's question.
 ### `ReadableStream`: 4 of 10 built
 
 - `from` unclear: `ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence
-- `ReadableStream.prototype.Symbol(Symbol.asyncIterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `ReadableStream.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `ReadableStream.prototype.Symbol(Symbol.asyncIterator)` unclear: array index must be a number, found `symbol`
+- `ReadableStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `ReadableStream.prototype.pipeThrough` unclear: `pipeThrough` takes a `TransformStream`, a `TextDecoderStream` or a `TextEncoderStream`; this is a number
 - `ReadableStream.prototype.pipeTo` unclear: expected `WritableStream<Uint8Array>`, found `(number) => number`
 - `ReadableStream.prototype.values` declared: `ReadableStream.prototype.values` is declared and not built yet
@@ -721,11 +769,11 @@ which is the `conformance` group's question.
 
 ### `ReadableStreamDefaultReader`: 4 of 5 built
 
-- `ReadableStreamDefaultReader.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `ReadableStreamDefaultReader.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `Request`: 11 of 28 built
 
-- `Request.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Request.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Request.prototype.attribute` undeclared: `Request` has no property `attribute`
 - `Request.prototype.cache` undeclared: `Request` has no property `cache`
 - `Request.prototype.credentials` undeclared: `Request` has no property `credentials`
@@ -745,7 +793,7 @@ which is the `conformance` group's question.
 
 ### `Response`: 18 of 21 built
 
-- `Response.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `Response.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Response.prototype.formData` declared: `Response.prototype.formData` is declared and not built: `FormData` is a multi-map whose values are a string or a `Blob`, which is a union this compiler does not have, over a multipart parser that has to be written. `text()` and `bytes()` are the body this build hands over
 - `Response.prototype.textStream` undeclared: `Response` has no method `textStream`
 
@@ -777,14 +825,14 @@ which is the `conformance` group's question.
 
 ### `TextDecoder`: 4 of 5 built
 
-- `TextDecoder.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `TextDecoder.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `TextDecoderStream`: 5 of 5 built
 
 
 ### `TextEncoder`: 2 of 4 built
 
-- `TextEncoder.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `TextEncoder.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `TextEncoder.prototype.encodeInto` unclear: `TextEncoder.prototype.encodeInto` needs 2 arguments
 
 ### `TextEncoderStream`: 3 of 3 built
@@ -792,7 +840,7 @@ which is the `conformance` group's question.
 
 ### `TransformStream`: 2 of 3 built
 
-- `TransformStream.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `TransformStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `TransformStreamDefaultController`: 0 of 5 built
 
@@ -802,7 +850,7 @@ which is the `conformance` group's question.
 
 - `createObjectURL` undeclared: `URL.createObjectURL` is not supported
 - `revokeObjectURL` undeclared: `URL.revokeObjectURL` is not supported
-- `URL.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `URL.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `URLPattern`: 0 of 11 built
 
@@ -810,18 +858,17 @@ which is the `conformance` group's question.
 
 ### `URLSearchParams`: 13 of 15 built
 
-- `URLSearchParams.prototype.Symbol(Symbol.iterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `URLSearchParams.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `URLSearchParams.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
+- `URLSearchParams.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `WebAssembly`: 0 of 48 built
+### `WebAssembly`: 3 of 48 built
 
 - `CompileError` no-type: unknown class `WebAssembly.CompileError`
 - `Exception` no-type: unknown class `WebAssembly.Exception`
 - `Global` no-type: unknown class `WebAssembly.Global`
 - `Instance` no-type: unknown class `WebAssembly.Instance`
-- `JSTag` undeclared: `WebAssembly.JSTag` is not supported
+- `JSTag` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `LinkError` no-type: unknown class `WebAssembly.LinkError`
-- `Memory` declared: `WebAssembly.Memory` is declared but not implemented yet
 - `Module` no-type: unknown class `WebAssembly.Module`
 - `RuntimeError` no-type: unknown class `WebAssembly.RuntimeError`
 - `SuspendError` no-type: unknown class `WebAssembly.SuspendError`
@@ -846,14 +893,12 @@ which is the `conformance` group's question.
 - `WebAssembly.Instance.prototype.Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `WebAssembly.Instance.prototype.exports` unclear: no receiver could be written for this surface
 - `WebAssembly.LinkError.prototype.message` unclear: no receiver could be written for this surface
-- `WebAssembly.Memory.prototype.Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `WebAssembly.Memory.prototype.buffer` unclear: no receiver could be written for this surface
-- `WebAssembly.Memory.prototype.grow` unclear: no receiver could be written for this surface
-- `WebAssembly.Memory.prototype.toFixedLengthBuffer` unclear: no receiver could be written for this surface
-- `WebAssembly.Memory.prototype.toResizableBuffer` unclear: no receiver could be written for this surface
-- `WebAssembly.Module.customSections` undeclared: `WebAssembly.Module` is not supported
-- `WebAssembly.Module.exports` undeclared: `WebAssembly.Module` is not supported
-- `WebAssembly.Module.imports` undeclared: `WebAssembly.Module` is not supported
+- `WebAssembly.Memory.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `WebAssembly.Memory.prototype.toFixedLengthBuffer` undeclared: `WebAssembly.Memory` has no method `toFixedLengthBuffer`
+- `WebAssembly.Memory.prototype.toResizableBuffer` undeclared: `WebAssembly.Memory` has no method `toResizableBuffer`
+- `WebAssembly.Module.customSections` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
+- `WebAssembly.Module.exports` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
+- `WebAssembly.Module.imports` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `WebAssembly.Module.prototype.Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `WebAssembly.RuntimeError.prototype.message` unclear: no receiver could be written for this surface
 - `WebAssembly.SuspendError.prototype.message` unclear: no receiver could be written for this surface
@@ -866,15 +911,15 @@ which is the `conformance` group's question.
 
 ### `WebSocket`: 8 of 21 built
 
-- `CLOSED` undeclared: `WebSocket.CLOSED` is not supported
-- `CLOSING` undeclared: `WebSocket.CLOSING` is not supported
-- `CONNECTING` undeclared: `WebSocket.CONNECTING` is not supported
-- `OPEN` undeclared: `WebSocket.OPEN` is not supported
+- `CLOSED` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
+- `CLOSING` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
+- `CONNECTING` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
+- `OPEN` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
 - `WebSocket.prototype.CLOSED` undeclared: `WebSocket` has no property `CLOSED`
 - `WebSocket.prototype.CLOSING` undeclared: `WebSocket` has no property `CLOSING`
 - `WebSocket.prototype.CONNECTING` undeclared: `WebSocket` has no property `CONNECTING`
 - `WebSocket.prototype.OPEN` undeclared: `WebSocket` has no property `OPEN`
-- `WebSocket.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `WebSocket.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `WebSocket.prototype.onclose` declared: `WebSocket.prototype.onclose` is declared and not built yet
 - `WebSocket.prototype.onerror` declared: `WebSocket.prototype.onerror` is declared and not built yet
 - `WebSocket.prototype.onmessage` declared: `WebSocket.prototype.onmessage` is declared and not built yet
@@ -882,7 +927,7 @@ which is the `conformance` group's question.
 
 ### `WritableStream`: 4 of 5 built
 
-- `WritableStream.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `WritableStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `WritableStreamDefaultController`: 0 of 3 built
 
@@ -890,7 +935,7 @@ which is the `conformance` group's question.
 
 ### `WritableStreamDefaultWriter`: 7 of 8 built
 
-- `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `globals`: 31 of 66 built
 
@@ -1367,7 +1412,7 @@ which is the `conformance` group's question.
 
 ### `node:dgram`: 11 of 30 built
 
-- `node:dgram.Socket.prototype.Symbol(Symbol.asyncDispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:dgram.Socket.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:dgram.Socket.prototype.addSourceSpecificMembership` undeclared: `dgram.Socket` has no method `addSourceSpecificMembership`
 - `node:dgram.Socket.prototype.bindSync` undeclared: `dgram.Socket` has no method `bindSync`
 - `node:dgram.Socket.prototype.connect` undeclared: `dgram.Socket` has no method `connect`
@@ -1670,9 +1715,9 @@ which is the `conformance` group's question.
 - `writeSync` unclear: expected `number`, found `string`
 - `writev` undeclared: `fs.writev` is not supported
 - `writevSync` unclear: expected `Uint8Array[]`, found `number`
-- `node:fs.Dir.prototype.Symbol(Symbol.asyncDispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `node:fs.Dir.prototype.Symbol(Symbol.asyncIterator)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `node:fs.Dir.prototype.Symbol(Symbol.dispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:fs.Dir.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
+- `node:fs.Dir.prototype.Symbol(Symbol.asyncIterator)` unclear: array index must be a number, found `symbol`
+- `node:fs.Dir.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
 - `node:fs.Dir.prototype.entries` undeclared: `Dir` has no method `entries`
 - `node:fs.constants.UV_DIRENT_BLOCK` undeclared: `fs.constants.UV_DIRENT_BLOCK` is not supported
 - `node:fs.constants.UV_DIRENT_CHAR` undeclared: `fs.constants.UV_DIRENT_CHAR` is not supported
@@ -1829,7 +1874,7 @@ which is the `conformance` group's question.
 - `node:http.STATUS_CODES.509` unclear: no probe could be written for this name
 - `node:http.STATUS_CODES.510` unclear: no probe could be written for this name
 - `node:http.STATUS_CODES.511` unclear: no probe could be written for this name
-- `node:http.Server.prototype.Symbol(Symbol.asyncDispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:http.Server.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:http.Server.prototype.closeAllConnections` undeclared: `http.Server` has no method `closeAllConnections`
 - `node:http.Server.prototype.closeIdleConnections` undeclared: `http.Server` has no method `closeIdleConnections`
 - `node:http.Server.prototype.setTimeout` undeclared: `http.Server` has no method `setTimeout`
@@ -2231,7 +2276,7 @@ which is the `conformance` group's question.
 - `node:net.BoundSocket.prototype.close` unclear: no receiver could be written for this surface
 - `node:net.BoundSocket.prototype.fd` unclear: no receiver could be written for this surface
 - `node:net.BoundSocket.prototype.isPipe` unclear: no receiver could be written for this surface
-- `node:net.Server.prototype.Symbol(Symbol.asyncDispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:net.Server.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:net.Server.prototype.getConnections` undeclared: `net.Server` has no method `getConnections`
 - `node:net.Server.prototype.listening` undeclared: `net.Server` has no property `listening`
 - `node:net.Server.prototype.ref` undeclared: `net.Server` has no method `ref`
@@ -2528,11 +2573,11 @@ which is the `conformance` group's question.
 ### `node:sqlite`: 75 of 83 built
 
 - `backup` unclear: expected `DatabaseSync`, found `string`
-- `node:sqlite.DatabaseSync.prototype.Symbol(Symbol.dispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:sqlite.DatabaseSync.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
 - `node:sqlite.DatabaseSync.prototype.aggregate` unclear: `aggregate` takes its options written out at the call, as `{ start: 0, step: (acc, v) => acc + v }`
 - `node:sqlite.DatabaseSync.prototype.createTagStore` declared: `DatabaseSync.prototype.createTagStore` is declared and not built yet
-- `node:sqlite.Session.prototype.Symbol(Symbol.dispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
-- `node:sqlite.StatementSync.prototype.Symbol(Symbol.dispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:sqlite.Session.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
+- `node:sqlite.StatementSync.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
 - `node:sqlite.StatementSync.prototype.setReturnArrays` declared: `StatementSync.prototype.setReturnArrays` is declared and not built: what a statement answers is its type here, settled where it was prepared, and a call cannot change one a program is already compiled against; `Object.values` of a row reads it positionally
 - `node:sqlite.StatementSync.prototype.stat` unclear: expected `"autoindex" | "memused" | "reprepare" | "run" | "sort"`, found `"a"`
 
@@ -2896,12 +2941,10 @@ which is the `conformance` group's question.
 
 14 members, one reason: `node:vm` is not one of the node modules this compiler implements
 
-### `node:wasi`: 1 of 5 built
+### `node:wasi`: 3 of 5 built
 
 - `node:wasi.WASI.prototype.finalizeBindings` undeclared: `WASI` has no method `finalizeBindings`
 - `node:wasi.WASI.prototype.getImportObject` declared: `WASI.prototype.getImportObject` is declared and not built yet
-- `node:wasi.WASI.prototype.initialize` unclear: `initialize` takes a `.wasm` module imported as a namespace
-- `node:wasi.WASI.prototype.start` unclear: `start` takes a `.wasm` module imported as a namespace
 
 ### `node:worker_threads`: 14 of 37 built
 
@@ -2918,7 +2961,7 @@ which is the `conformance` group's question.
 - `postMessageToThread` declared: `worker_threads.postMessageToThread` is declared and not built yet
 - `receiveMessageOnPort` unclear: `receiveMessageOnPort` takes a `MessagePort`, and this is a `string`
 - `resourceLimits` unclear: cannot declare a variable of type void
-- `node:worker_threads.Worker.prototype.Symbol(Symbol.asyncDispose)` no-type: `Symbol` is a type here rather than a value: there is no `Symbol` to call or read, only values that are one
+- `node:worker_threads.Worker.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:worker_threads.Worker.prototype.cpuUsage` declared: `Worker.prototype.cpuUsage` is declared and not built yet
 - `node:worker_threads.Worker.prototype.getHeapSnapshot` declared: `Worker.prototype.getHeapSnapshot` is declared and not built yet
 - `node:worker_threads.Worker.prototype.getHeapStatistics` declared: `Worker.prototype.getHeapStatistics` is declared and not built yet
@@ -3264,6 +3307,906 @@ which is the `conformance` group's question.
 
 ## tsllvm:
 
+### `tsllvm:build`: 2 of 2 built
+
+
+### `tsllvm:dom`: 131 of 131 built
+
+
+### `tsllvm:dom/raw`: 1660 of 2551 built
+
+- `blobArrayBuffer` declared: `dom/raw.blobArrayBuffer` is declared and not built yet
+- `blobBytes` declared: `dom/raw.blobBytes` is declared and not built yet
+- `blobStream` declared: `dom/raw.blobStream` is declared and not built yet
+- `clipboardRead` declared: `dom/raw.clipboardRead` is declared and not built yet
+- `clipboardWrite` declared: `dom/raw.clipboardWrite` is declared and not built yet
+- `cssStyleDeclarationGetCSSImageURLs` declared: `dom/raw.cssStyleDeclarationGetCSSImageURLs` is declared and not built yet
+- `cssStyleSheetParsingModeGet` declared: `dom/raw.cssStyleSheetParsingModeGet` is declared and not built yet
+- `customEventDetailGet` declared: `dom/raw.customEventDetailGet` is declared and not built yet
+- `customEventInitCustomEventCanBubbleCancelableDetail` declared: `dom/raw.customEventInitCustomEventCanBubbleCancelableDetail` is declared and not built yet
+- `dataTransferGetFiles` declared: `dom/raw.dataTransferGetFiles` is declared and not built yet
+- `dataTransferGetFilesAndDirectories` declared: `dom/raw.dataTransferGetFilesAndDirectories` is declared and not built yet
+- `dataTransferItemGetAsString` declared: `dom/raw.dataTransferItemGetAsString` is declared and not built yet
+- `dataTransferItemWebkitGetAsEntry` declared: `dom/raw.dataTransferItemWebkitGetAsEntry` is declared and not built yet
+- `documentAdoptedStyleSheetsGet` declared: `dom/raw.documentAdoptedStyleSheetsGet` is declared and not built yet
+- `documentAdoptedStyleSheetsSet` declared: `dom/raw.documentAdoptedStyleSheetsSet` is declared and not built yet
+- `documentCaretPositionFromPoint` declared: `dom/raw.documentCaretPositionFromPoint` is declared and not built yet
+- `documentConvertPointFromNode` declared: `dom/raw.documentConvertPointFromNode` is declared and not built yet
+- `documentConvertQuadFromNode` declared: `dom/raw.documentConvertQuadFromNode` is declared and not built yet
+- `documentConvertRectFromNode` declared: `dom/raw.documentConvertRectFromNode` is declared and not built yet
+- `documentCreateCDATASection` declared: `dom/raw.documentCreateCDATASection` is declared and not built yet
+- `documentCreateElementNSOptions` declared: `dom/raw.documentCreateElementNSOptions` is declared and not built yet
+- `documentCreateElementOptions` declared: `dom/raw.documentCreateElementOptions` is declared and not built yet
+- `documentCreateNodeIterator` declared: `dom/raw.documentCreateNodeIterator` is declared and not built yet
+- `documentCreateProcessingInstruction` declared: `dom/raw.documentCreateProcessingInstruction` is declared and not built yet
+- `documentCreateTreeWalker` declared: `dom/raw.documentCreateTreeWalker` is declared and not built yet
+- `documentDefaultViewGet` declared: `dom/raw.documentDefaultViewGet` is declared and not built yet
+- `documentDocumentFlashClassificationGet` declared: `dom/raw.documentDocumentFlashClassificationGet` is declared and not built yet
+- `documentDocumentURIObjectGet` declared: `dom/raw.documentDocumentURIObjectGet` is declared and not built yet
+- `documentGetAnimations` declared: `dom/raw.documentGetAnimations` is declared and not built yet
+- `documentGetBoxQuads` declared: `dom/raw.documentGetBoxQuads` is declared and not built yet
+- `documentImplementationGet` declared: `dom/raw.documentImplementationGet` is declared and not built yet
+- `documentInsertAnonymousContent` declared: `dom/raw.documentInsertAnonymousContent` is declared and not built yet
+- `documentIsSrcdocDocumentGet` declared: `dom/raw.documentIsSrcdocDocumentGet` is declared and not built yet
+- `documentNotifyUserGestureActivation` declared: `dom/raw.documentNotifyUserGestureActivation` is declared and not built yet
+- `documentOnabortGet` declared: `dom/raw.documentOnabortGet` is declared and not built yet
+- `documentOnabortSet` declared: `dom/raw.documentOnabortSet` is declared and not built yet
+- `documentOnafterscriptexecuteGet` declared: `dom/raw.documentOnafterscriptexecuteGet` is declared and not built yet
+- `documentOnafterscriptexecuteSet` declared: `dom/raw.documentOnafterscriptexecuteSet` is declared and not built yet
+- `documentOnanimationcancelGet` declared: `dom/raw.documentOnanimationcancelGet` is declared and not built yet
+- `documentOnanimationcancelSet` declared: `dom/raw.documentOnanimationcancelSet` is declared and not built yet
+- `documentOnanimationendGet` declared: `dom/raw.documentOnanimationendGet` is declared and not built yet
+- `documentOnanimationendSet` declared: `dom/raw.documentOnanimationendSet` is declared and not built yet
+- `documentOnanimationiterationGet` declared: `dom/raw.documentOnanimationiterationGet` is declared and not built yet
+- `documentOnanimationiterationSet` declared: `dom/raw.documentOnanimationiterationSet` is declared and not built yet
+- `documentOnanimationstartGet` declared: `dom/raw.documentOnanimationstartGet` is declared and not built yet
+- `documentOnanimationstartSet` declared: `dom/raw.documentOnanimationstartSet` is declared and not built yet
+- `documentOnauxclickGet` declared: `dom/raw.documentOnauxclickGet` is declared and not built yet
+- `documentOnauxclickSet` declared: `dom/raw.documentOnauxclickSet` is declared and not built yet
+- `documentOnbeforeinputGet` declared: `dom/raw.documentOnbeforeinputGet` is declared and not built yet
+- `documentOnbeforeinputSet` declared: `dom/raw.documentOnbeforeinputSet` is declared and not built yet
+- `documentOnbeforescriptexecuteGet` declared: `dom/raw.documentOnbeforescriptexecuteGet` is declared and not built yet
+- `documentOnbeforescriptexecuteSet` declared: `dom/raw.documentOnbeforescriptexecuteSet` is declared and not built yet
+- `documentOnbeforetoggleGet` declared: `dom/raw.documentOnbeforetoggleGet` is declared and not built yet
+- `documentOnbeforetoggleSet` declared: `dom/raw.documentOnbeforetoggleSet` is declared and not built yet
+- `documentOnblurGet` declared: `dom/raw.documentOnblurGet` is declared and not built yet
+- `documentOnblurSet` declared: `dom/raw.documentOnblurSet` is declared and not built yet
+- `documentOncancelGet` declared: `dom/raw.documentOncancelGet` is declared and not built yet
+- `documentOncancelSet` declared: `dom/raw.documentOncancelSet` is declared and not built yet
+- `documentOncanplayGet` declared: `dom/raw.documentOncanplayGet` is declared and not built yet
+- `documentOncanplaySet` declared: `dom/raw.documentOncanplaySet` is declared and not built yet
+- `documentOncanplaythroughGet` declared: `dom/raw.documentOncanplaythroughGet` is declared and not built yet
+- `documentOncanplaythroughSet` declared: `dom/raw.documentOncanplaythroughSet` is declared and not built yet
+- `documentOnchangeGet` declared: `dom/raw.documentOnchangeGet` is declared and not built yet
+- `documentOnchangeSet` declared: `dom/raw.documentOnchangeSet` is declared and not built yet
+- `documentOnclickGet` declared: `dom/raw.documentOnclickGet` is declared and not built yet
+- `documentOnclickSet` declared: `dom/raw.documentOnclickSet` is declared and not built yet
+- `documentOncloseGet` declared: `dom/raw.documentOncloseGet` is declared and not built yet
+- `documentOncloseSet` declared: `dom/raw.documentOncloseSet` is declared and not built yet
+- `documentOncontextmenuGet` declared: `dom/raw.documentOncontextmenuGet` is declared and not built yet
+- `documentOncontextmenuSet` declared: `dom/raw.documentOncontextmenuSet` is declared and not built yet
+- `documentOncopyGet` declared: `dom/raw.documentOncopyGet` is declared and not built yet
+- `documentOncopySet` declared: `dom/raw.documentOncopySet` is declared and not built yet
+- `documentOncutGet` declared: `dom/raw.documentOncutGet` is declared and not built yet
+- `documentOncutSet` declared: `dom/raw.documentOncutSet` is declared and not built yet
+- `documentOndblclickGet` declared: `dom/raw.documentOndblclickGet` is declared and not built yet
+- `documentOndblclickSet` declared: `dom/raw.documentOndblclickSet` is declared and not built yet
+- `documentOndragGet` declared: `dom/raw.documentOndragGet` is declared and not built yet
+- `documentOndragSet` declared: `dom/raw.documentOndragSet` is declared and not built yet
+- `documentOndragendGet` declared: `dom/raw.documentOndragendGet` is declared and not built yet
+- `documentOndragendSet` declared: `dom/raw.documentOndragendSet` is declared and not built yet
+- `documentOndragenterGet` declared: `dom/raw.documentOndragenterGet` is declared and not built yet
+- `documentOndragenterSet` declared: `dom/raw.documentOndragenterSet` is declared and not built yet
+- `documentOndragexitGet` declared: `dom/raw.documentOndragexitGet` is declared and not built yet
+- `documentOndragexitSet` declared: `dom/raw.documentOndragexitSet` is declared and not built yet
+- `documentOndragleaveGet` declared: `dom/raw.documentOndragleaveGet` is declared and not built yet
+- `documentOndragleaveSet` declared: `dom/raw.documentOndragleaveSet` is declared and not built yet
+- `documentOndragoverGet` declared: `dom/raw.documentOndragoverGet` is declared and not built yet
+- `documentOndragoverSet` declared: `dom/raw.documentOndragoverSet` is declared and not built yet
+- `documentOndragstartGet` declared: `dom/raw.documentOndragstartGet` is declared and not built yet
+- `documentOndragstartSet` declared: `dom/raw.documentOndragstartSet` is declared and not built yet
+- `documentOndropGet` declared: `dom/raw.documentOndropGet` is declared and not built yet
+- `documentOndropSet` declared: `dom/raw.documentOndropSet` is declared and not built yet
+- `documentOndurationchangeGet` declared: `dom/raw.documentOndurationchangeGet` is declared and not built yet
+- `documentOndurationchangeSet` declared: `dom/raw.documentOndurationchangeSet` is declared and not built yet
+- `documentOnemptiedGet` declared: `dom/raw.documentOnemptiedGet` is declared and not built yet
+- `documentOnemptiedSet` declared: `dom/raw.documentOnemptiedSet` is declared and not built yet
+- `documentOnendedGet` declared: `dom/raw.documentOnendedGet` is declared and not built yet
+- `documentOnendedSet` declared: `dom/raw.documentOnendedSet` is declared and not built yet
+- `documentOnerrorGet` declared: `dom/raw.documentOnerrorGet` is declared and not built yet
+- `documentOnerrorSet` declared: `dom/raw.documentOnerrorSet` is declared and not built yet
+- `documentOnfocusGet` declared: `dom/raw.documentOnfocusGet` is declared and not built yet
+- `documentOnfocusSet` declared: `dom/raw.documentOnfocusSet` is declared and not built yet
+- `documentOnfullscreenchangeGet` declared: `dom/raw.documentOnfullscreenchangeGet` is declared and not built yet
+- `documentOnfullscreenchangeSet` declared: `dom/raw.documentOnfullscreenchangeSet` is declared and not built yet
+- `documentOnfullscreenerrorGet` declared: `dom/raw.documentOnfullscreenerrorGet` is declared and not built yet
+- `documentOnfullscreenerrorSet` declared: `dom/raw.documentOnfullscreenerrorSet` is declared and not built yet
+- `documentOngotpointercaptureGet` declared: `dom/raw.documentOngotpointercaptureGet` is declared and not built yet
+- `documentOngotpointercaptureSet` declared: `dom/raw.documentOngotpointercaptureSet` is declared and not built yet
+- `documentOninputGet` declared: `dom/raw.documentOninputGet` is declared and not built yet
+- `documentOninputSet` declared: `dom/raw.documentOninputSet` is declared and not built yet
+- `documentOninvalidGet` declared: `dom/raw.documentOninvalidGet` is declared and not built yet
+- `documentOninvalidSet` declared: `dom/raw.documentOninvalidSet` is declared and not built yet
+- `documentOnkeydownGet` declared: `dom/raw.documentOnkeydownGet` is declared and not built yet
+- `documentOnkeydownSet` declared: `dom/raw.documentOnkeydownSet` is declared and not built yet
+- `documentOnkeypressGet` declared: `dom/raw.documentOnkeypressGet` is declared and not built yet
+- `documentOnkeypressSet` declared: `dom/raw.documentOnkeypressSet` is declared and not built yet
+- `documentOnkeyupGet` declared: `dom/raw.documentOnkeyupGet` is declared and not built yet
+- `documentOnkeyupSet` declared: `dom/raw.documentOnkeyupSet` is declared and not built yet
+- `documentOnloadGet` declared: `dom/raw.documentOnloadGet` is declared and not built yet
+- `documentOnloadSet` declared: `dom/raw.documentOnloadSet` is declared and not built yet
+- `documentOnloadeddataGet` declared: `dom/raw.documentOnloadeddataGet` is declared and not built yet
+- `documentOnloadeddataSet` declared: `dom/raw.documentOnloadeddataSet` is declared and not built yet
+- `documentOnloadedmetadataGet` declared: `dom/raw.documentOnloadedmetadataGet` is declared and not built yet
+- `documentOnloadedmetadataSet` declared: `dom/raw.documentOnloadedmetadataSet` is declared and not built yet
+- `documentOnloadendGet` declared: `dom/raw.documentOnloadendGet` is declared and not built yet
+- `documentOnloadendSet` declared: `dom/raw.documentOnloadendSet` is declared and not built yet
+- `documentOnloadstartGet` declared: `dom/raw.documentOnloadstartGet` is declared and not built yet
+- `documentOnloadstartSet` declared: `dom/raw.documentOnloadstartSet` is declared and not built yet
+- `documentOnlostpointercaptureGet` declared: `dom/raw.documentOnlostpointercaptureGet` is declared and not built yet
+- `documentOnlostpointercaptureSet` declared: `dom/raw.documentOnlostpointercaptureSet` is declared and not built yet
+- `documentOnmousedownGet` declared: `dom/raw.documentOnmousedownGet` is declared and not built yet
+- `documentOnmousedownSet` declared: `dom/raw.documentOnmousedownSet` is declared and not built yet
+- `documentOnmouseenterGet` declared: `dom/raw.documentOnmouseenterGet` is declared and not built yet
+- `documentOnmouseenterSet` declared: `dom/raw.documentOnmouseenterSet` is declared and not built yet
+- `documentOnmouseleaveGet` declared: `dom/raw.documentOnmouseleaveGet` is declared and not built yet
+- `documentOnmouseleaveSet` declared: `dom/raw.documentOnmouseleaveSet` is declared and not built yet
+- `documentOnmousemoveGet` declared: `dom/raw.documentOnmousemoveGet` is declared and not built yet
+- `documentOnmousemoveSet` declared: `dom/raw.documentOnmousemoveSet` is declared and not built yet
+- `documentOnmouseoutGet` declared: `dom/raw.documentOnmouseoutGet` is declared and not built yet
+- `documentOnmouseoutSet` declared: `dom/raw.documentOnmouseoutSet` is declared and not built yet
+- `documentOnmouseoverGet` declared: `dom/raw.documentOnmouseoverGet` is declared and not built yet
+- `documentOnmouseoverSet` declared: `dom/raw.documentOnmouseoverSet` is declared and not built yet
+- `documentOnmouseupGet` declared: `dom/raw.documentOnmouseupGet` is declared and not built yet
+- `documentOnmouseupSet` declared: `dom/raw.documentOnmouseupSet` is declared and not built yet
+- `documentOnpasteGet` declared: `dom/raw.documentOnpasteGet` is declared and not built yet
+- `documentOnpasteSet` declared: `dom/raw.documentOnpasteSet` is declared and not built yet
+- `documentOnpauseGet` declared: `dom/raw.documentOnpauseGet` is declared and not built yet
+- `documentOnpauseSet` declared: `dom/raw.documentOnpauseSet` is declared and not built yet
+- `documentOnplayGet` declared: `dom/raw.documentOnplayGet` is declared and not built yet
+- `documentOnplaySet` declared: `dom/raw.documentOnplaySet` is declared and not built yet
+- `documentOnplayingGet` declared: `dom/raw.documentOnplayingGet` is declared and not built yet
+- `documentOnplayingSet` declared: `dom/raw.documentOnplayingSet` is declared and not built yet
+- `documentOnpointercancelGet` declared: `dom/raw.documentOnpointercancelGet` is declared and not built yet
+- `documentOnpointercancelSet` declared: `dom/raw.documentOnpointercancelSet` is declared and not built yet
+- `documentOnpointerdownGet` declared: `dom/raw.documentOnpointerdownGet` is declared and not built yet
+- `documentOnpointerdownSet` declared: `dom/raw.documentOnpointerdownSet` is declared and not built yet
+- `documentOnpointerenterGet` declared: `dom/raw.documentOnpointerenterGet` is declared and not built yet
+- `documentOnpointerenterSet` declared: `dom/raw.documentOnpointerenterSet` is declared and not built yet
+- `documentOnpointerleaveGet` declared: `dom/raw.documentOnpointerleaveGet` is declared and not built yet
+- `documentOnpointerleaveSet` declared: `dom/raw.documentOnpointerleaveSet` is declared and not built yet
+- `documentOnpointerlockchangeGet` declared: `dom/raw.documentOnpointerlockchangeGet` is declared and not built yet
+- `documentOnpointerlockchangeSet` declared: `dom/raw.documentOnpointerlockchangeSet` is declared and not built yet
+- `documentOnpointerlockerrorGet` declared: `dom/raw.documentOnpointerlockerrorGet` is declared and not built yet
+- `documentOnpointerlockerrorSet` declared: `dom/raw.documentOnpointerlockerrorSet` is declared and not built yet
+- `documentOnpointermoveGet` declared: `dom/raw.documentOnpointermoveGet` is declared and not built yet
+- `documentOnpointermoveSet` declared: `dom/raw.documentOnpointermoveSet` is declared and not built yet
+- `documentOnpointeroutGet` declared: `dom/raw.documentOnpointeroutGet` is declared and not built yet
+- `documentOnpointeroutSet` declared: `dom/raw.documentOnpointeroutSet` is declared and not built yet
+- `documentOnpointeroverGet` declared: `dom/raw.documentOnpointeroverGet` is declared and not built yet
+- `documentOnpointeroverSet` declared: `dom/raw.documentOnpointeroverSet` is declared and not built yet
+- `documentOnpointerupGet` declared: `dom/raw.documentOnpointerupGet` is declared and not built yet
+- `documentOnpointerupSet` declared: `dom/raw.documentOnpointerupSet` is declared and not built yet
+- `documentOnprogressGet` declared: `dom/raw.documentOnprogressGet` is declared and not built yet
+- `documentOnprogressSet` declared: `dom/raw.documentOnprogressSet` is declared and not built yet
+- `documentOnratechangeGet` declared: `dom/raw.documentOnratechangeGet` is declared and not built yet
+- `documentOnratechangeSet` declared: `dom/raw.documentOnratechangeSet` is declared and not built yet
+- `documentOnreadystatechangeGet` declared: `dom/raw.documentOnreadystatechangeGet` is declared and not built yet
+- `documentOnreadystatechangeSet` declared: `dom/raw.documentOnreadystatechangeSet` is declared and not built yet
+- `documentOnresetGet` declared: `dom/raw.documentOnresetGet` is declared and not built yet
+- `documentOnresetSet` declared: `dom/raw.documentOnresetSet` is declared and not built yet
+- `documentOnresizeGet` declared: `dom/raw.documentOnresizeGet` is declared and not built yet
+- `documentOnresizeSet` declared: `dom/raw.documentOnresizeSet` is declared and not built yet
+- `documentOnscrollGet` declared: `dom/raw.documentOnscrollGet` is declared and not built yet
+- `documentOnscrollSet` declared: `dom/raw.documentOnscrollSet` is declared and not built yet
+- `documentOnseekedGet` declared: `dom/raw.documentOnseekedGet` is declared and not built yet
+- `documentOnseekedSet` declared: `dom/raw.documentOnseekedSet` is declared and not built yet
+- `documentOnseekingGet` declared: `dom/raw.documentOnseekingGet` is declared and not built yet
+- `documentOnseekingSet` declared: `dom/raw.documentOnseekingSet` is declared and not built yet
+- `documentOnselectGet` declared: `dom/raw.documentOnselectGet` is declared and not built yet
+- `documentOnselectSet` declared: `dom/raw.documentOnselectSet` is declared and not built yet
+- `documentOnselectionchangeGet` declared: `dom/raw.documentOnselectionchangeGet` is declared and not built yet
+- `documentOnselectionchangeSet` declared: `dom/raw.documentOnselectionchangeSet` is declared and not built yet
+- `documentOnselectstartGet` declared: `dom/raw.documentOnselectstartGet` is declared and not built yet
+- `documentOnselectstartSet` declared: `dom/raw.documentOnselectstartSet` is declared and not built yet
+- `documentOnshowGet` declared: `dom/raw.documentOnshowGet` is declared and not built yet
+- `documentOnshowSet` declared: `dom/raw.documentOnshowSet` is declared and not built yet
+- `documentOnstalledGet` declared: `dom/raw.documentOnstalledGet` is declared and not built yet
+- `documentOnstalledSet` declared: `dom/raw.documentOnstalledSet` is declared and not built yet
+- `documentOnsubmitGet` declared: `dom/raw.documentOnsubmitGet` is declared and not built yet
+- `documentOnsubmitSet` declared: `dom/raw.documentOnsubmitSet` is declared and not built yet
+- `documentOnsuspendGet` declared: `dom/raw.documentOnsuspendGet` is declared and not built yet
+- `documentOnsuspendSet` declared: `dom/raw.documentOnsuspendSet` is declared and not built yet
+- `documentOntimeupdateGet` declared: `dom/raw.documentOntimeupdateGet` is declared and not built yet
+- `documentOntimeupdateSet` declared: `dom/raw.documentOntimeupdateSet` is declared and not built yet
+- `documentOntoggleGet` declared: `dom/raw.documentOntoggleGet` is declared and not built yet
+- `documentOntoggleSet` declared: `dom/raw.documentOntoggleSet` is declared and not built yet
+- `documentOntouchcancelGet` declared: `dom/raw.documentOntouchcancelGet` is declared and not built yet
+- `documentOntouchcancelSet` declared: `dom/raw.documentOntouchcancelSet` is declared and not built yet
+- `documentOntouchendGet` declared: `dom/raw.documentOntouchendGet` is declared and not built yet
+- `documentOntouchendSet` declared: `dom/raw.documentOntouchendSet` is declared and not built yet
+- `documentOntouchmoveGet` declared: `dom/raw.documentOntouchmoveGet` is declared and not built yet
+- `documentOntouchmoveSet` declared: `dom/raw.documentOntouchmoveSet` is declared and not built yet
+- `documentOntouchstartGet` declared: `dom/raw.documentOntouchstartGet` is declared and not built yet
+- `documentOntouchstartSet` declared: `dom/raw.documentOntouchstartSet` is declared and not built yet
+- `documentOntransitioncancelGet` declared: `dom/raw.documentOntransitioncancelGet` is declared and not built yet
+- `documentOntransitioncancelSet` declared: `dom/raw.documentOntransitioncancelSet` is declared and not built yet
+- `documentOntransitionendGet` declared: `dom/raw.documentOntransitionendGet` is declared and not built yet
+- `documentOntransitionendSet` declared: `dom/raw.documentOntransitionendSet` is declared and not built yet
+- `documentOntransitionrunGet` declared: `dom/raw.documentOntransitionrunGet` is declared and not built yet
+- `documentOntransitionrunSet` declared: `dom/raw.documentOntransitionrunSet` is declared and not built yet
+- `documentOntransitionstartGet` declared: `dom/raw.documentOntransitionstartGet` is declared and not built yet
+- `documentOntransitionstartSet` declared: `dom/raw.documentOntransitionstartSet` is declared and not built yet
+- `documentOnvisibilitychangeGet` declared: `dom/raw.documentOnvisibilitychangeGet` is declared and not built yet
+- `documentOnvisibilitychangeSet` declared: `dom/raw.documentOnvisibilitychangeSet` is declared and not built yet
+- `documentOnvolumechangeGet` declared: `dom/raw.documentOnvolumechangeGet` is declared and not built yet
+- `documentOnvolumechangeSet` declared: `dom/raw.documentOnvolumechangeSet` is declared and not built yet
+- `documentOnwaitingGet` declared: `dom/raw.documentOnwaitingGet` is declared and not built yet
+- `documentOnwaitingSet` declared: `dom/raw.documentOnwaitingSet` is declared and not built yet
+- `documentOnwebkitanimationendGet` declared: `dom/raw.documentOnwebkitanimationendGet` is declared and not built yet
+- `documentOnwebkitanimationendSet` declared: `dom/raw.documentOnwebkitanimationendSet` is declared and not built yet
+- `documentOnwebkitanimationiterationGet` declared: `dom/raw.documentOnwebkitanimationiterationGet` is declared and not built yet
+- `documentOnwebkitanimationiterationSet` declared: `dom/raw.documentOnwebkitanimationiterationSet` is declared and not built yet
+- `documentOnwebkitanimationstartGet` declared: `dom/raw.documentOnwebkitanimationstartGet` is declared and not built yet
+- `documentOnwebkitanimationstartSet` declared: `dom/raw.documentOnwebkitanimationstartSet` is declared and not built yet
+- `documentOnwebkittransitionendGet` declared: `dom/raw.documentOnwebkittransitionendGet` is declared and not built yet
+- `documentOnwebkittransitionendSet` declared: `dom/raw.documentOnwebkittransitionendSet` is declared and not built yet
+- `documentOnwheelGet` declared: `dom/raw.documentOnwheelGet` is declared and not built yet
+- `documentOnwheelSet` declared: `dom/raw.documentOnwheelSet` is declared and not built yet
+- `documentReferrerPolicyGet` declared: `dom/raw.documentReferrerPolicyGet` is declared and not built yet
+- `documentRemoveAnonymousContent` declared: `dom/raw.documentRemoveAnonymousContent` is declared and not built yet
+- `documentRootElementGet` declared: `dom/raw.documentRootElementGet` is declared and not built yet
+- `documentSandboxFlagsAsStringGet` declared: `dom/raw.documentSandboxFlagsAsStringGet` is declared and not built yet
+- `documentStyleSheetSetsGet` declared: `dom/raw.documentStyleSheetSetsGet` is declared and not built yet
+- `documentTimelineGet` declared: `dom/raw.documentTimelineGet` is declared and not built yet
+- `documentUserHasInteractedGet` declared: `dom/raw.documentUserHasInteractedGet` is declared and not built yet
+- `domRectReadOnlyToJSON` declared: `dom/raw.domRectReadOnlyToJSON` is declared and not built yet
+- `elementConvertPointFromNode` declared: `dom/raw.elementConvertPointFromNode` is declared and not built yet
+- `elementConvertQuadFromNode` declared: `dom/raw.elementConvertQuadFromNode` is declared and not built yet
+- `elementConvertRectFromNode` declared: `dom/raw.elementConvertRectFromNode` is declared and not built yet
+- `elementFontSizeInflationGet` declared: `dom/raw.elementFontSizeInflationGet` is declared and not built yet
+- `elementGetAsFlexContainer` declared: `dom/raw.elementGetAsFlexContainer` is declared and not built yet
+- `elementGetBoxQuads` declared: `dom/raw.elementGetBoxQuads` is declared and not built yet
+- `elementGetClientRects` declared: `dom/raw.elementGetClientRects` is declared and not built yet
+- `elementGetElementsWithGrid` declared: `dom/raw.elementGetElementsWithGrid` is declared and not built yet
+- `elementGetGridFragments` declared: `dom/raw.elementGetGridFragments` is declared and not built yet
+- `elementGetTransformToAncestor` declared: `dom/raw.elementGetTransformToAncestor` is declared and not built yet
+- `elementGetTransformToParent` declared: `dom/raw.elementGetTransformToParent` is declared and not built yet
+- `elementGetTransformToViewport` declared: `dom/raw.elementGetTransformToViewport` is declared and not built yet
+- `elementInnerHTMLGet` declared: `dom/raw.elementInnerHTMLGet` is declared and not built yet
+- `elementInnerHTMLSet` declared: `dom/raw.elementInnerHTMLSet` is declared and not built yet
+- `elementInsertAdjacentHTML` declared: `dom/raw.elementInsertAdjacentHTML` is declared and not built yet
+- `elementOpenOrClosedShadowRootGet` declared: `dom/raw.elementOpenOrClosedShadowRootGet` is declared and not built yet
+- `elementOuterHTMLGet` declared: `dom/raw.elementOuterHTMLGet` is declared and not built yet
+- `elementOuterHTMLSet` declared: `dom/raw.elementOuterHTMLSet` is declared and not built yet
+- `elementScrollByNoFlush` declared: `dom/raw.elementScrollByNoFlush` is declared and not built yet
+- `elementScrollIntoViewArg` declared: `dom/raw.elementScrollIntoViewArg` is declared and not built yet
+- `elementSetCaptureAlways` declared: `dom/raw.elementSetCaptureAlways` is declared and not built yet
+- `errorEventErrorGet` declared: `dom/raw.errorEventErrorGet` is declared and not built yet
+- `eventDefaultPreventedByChromeGet` declared: `dom/raw.eventDefaultPreventedByChromeGet` is declared and not built yet
+- `eventDefaultPreventedByContentGet` declared: `dom/raw.eventDefaultPreventedByContentGet` is declared and not built yet
+- `historyPushState` declared: `dom/raw.historyPushState` is declared and not built yet
+- `historyReplaceState` declared: `dom/raw.historyReplaceState` is declared and not built yet
+- `historyStateGet` declared: `dom/raw.historyStateGet` is declared and not built yet
+- `htmlBodyElementOnafterprintGet` declared: `dom/raw.htmlBodyElementOnafterprintGet` is declared and not built yet
+- `htmlBodyElementOnafterprintSet` declared: `dom/raw.htmlBodyElementOnafterprintSet` is declared and not built yet
+- `htmlBodyElementOnbeforeprintGet` declared: `dom/raw.htmlBodyElementOnbeforeprintGet` is declared and not built yet
+- `htmlBodyElementOnbeforeprintSet` declared: `dom/raw.htmlBodyElementOnbeforeprintSet` is declared and not built yet
+- `htmlBodyElementOnbeforeunloadGet` declared: `dom/raw.htmlBodyElementOnbeforeunloadGet` is declared and not built yet
+- `htmlBodyElementOnbeforeunloadSet` declared: `dom/raw.htmlBodyElementOnbeforeunloadSet` is declared and not built yet
+- `htmlBodyElementOnhashchangeGet` declared: `dom/raw.htmlBodyElementOnhashchangeGet` is declared and not built yet
+- `htmlBodyElementOnhashchangeSet` declared: `dom/raw.htmlBodyElementOnhashchangeSet` is declared and not built yet
+- `htmlBodyElementOnlanguagechangeGet` declared: `dom/raw.htmlBodyElementOnlanguagechangeGet` is declared and not built yet
+- `htmlBodyElementOnlanguagechangeSet` declared: `dom/raw.htmlBodyElementOnlanguagechangeSet` is declared and not built yet
+- `htmlBodyElementOnmessageGet` declared: `dom/raw.htmlBodyElementOnmessageGet` is declared and not built yet
+- `htmlBodyElementOnmessageSet` declared: `dom/raw.htmlBodyElementOnmessageSet` is declared and not built yet
+- `htmlBodyElementOnmessageerrorGet` declared: `dom/raw.htmlBodyElementOnmessageerrorGet` is declared and not built yet
+- `htmlBodyElementOnmessageerrorSet` declared: `dom/raw.htmlBodyElementOnmessageerrorSet` is declared and not built yet
+- `htmlBodyElementOnofflineGet` declared: `dom/raw.htmlBodyElementOnofflineGet` is declared and not built yet
+- `htmlBodyElementOnofflineSet` declared: `dom/raw.htmlBodyElementOnofflineSet` is declared and not built yet
+- `htmlBodyElementOnonlineGet` declared: `dom/raw.htmlBodyElementOnonlineGet` is declared and not built yet
+- `htmlBodyElementOnonlineSet` declared: `dom/raw.htmlBodyElementOnonlineSet` is declared and not built yet
+- `htmlBodyElementOnpagehideGet` declared: `dom/raw.htmlBodyElementOnpagehideGet` is declared and not built yet
+- `htmlBodyElementOnpagehideSet` declared: `dom/raw.htmlBodyElementOnpagehideSet` is declared and not built yet
+- `htmlBodyElementOnpageshowGet` declared: `dom/raw.htmlBodyElementOnpageshowGet` is declared and not built yet
+- `htmlBodyElementOnpageshowSet` declared: `dom/raw.htmlBodyElementOnpageshowSet` is declared and not built yet
+- `htmlBodyElementOnpopstateGet` declared: `dom/raw.htmlBodyElementOnpopstateGet` is declared and not built yet
+- `htmlBodyElementOnpopstateSet` declared: `dom/raw.htmlBodyElementOnpopstateSet` is declared and not built yet
+- `htmlBodyElementOnstorageGet` declared: `dom/raw.htmlBodyElementOnstorageGet` is declared and not built yet
+- `htmlBodyElementOnstorageSet` declared: `dom/raw.htmlBodyElementOnstorageSet` is declared and not built yet
+- `htmlBodyElementOnunloadGet` declared: `dom/raw.htmlBodyElementOnunloadGet` is declared and not built yet
+- `htmlBodyElementOnunloadSet` declared: `dom/raw.htmlBodyElementOnunloadSet` is declared and not built yet
+- `htmlButtonElementValidityGet` declared: `dom/raw.htmlButtonElementValidityGet` is declared and not built yet
+- `htmlCanvasElementCaptureStream` declared: `dom/raw.htmlCanvasElementCaptureStream` is declared and not built yet
+- `htmlCanvasElementGetContext` declared: `dom/raw.htmlCanvasElementGetContext` is declared and not built yet
+- `htmlCanvasElementToBlob` declared: `dom/raw.htmlCanvasElementToBlob` is declared and not built yet
+- `htmlCanvasElementToDataURLTypeEncoderOptions` declared: `dom/raw.htmlCanvasElementToDataURLTypeEncoderOptions` is declared and not built yet
+- `htmlCanvasElementTransferControlToOffscreen` declared: `dom/raw.htmlCanvasElementTransferControlToOffscreen` is declared and not built yet
+- `htmlElementDatasetGet` declared: `dom/raw.htmlElementDatasetGet` is declared and not built yet
+- `htmlElementFocusOptions` declared: `dom/raw.htmlElementFocusOptions` is declared and not built yet
+- `htmlElementOnabortGet` declared: `dom/raw.htmlElementOnabortGet` is declared and not built yet
+- `htmlElementOnabortSet` declared: `dom/raw.htmlElementOnabortSet` is declared and not built yet
+- `htmlElementOnanimationcancelGet` declared: `dom/raw.htmlElementOnanimationcancelGet` is declared and not built yet
+- `htmlElementOnanimationcancelSet` declared: `dom/raw.htmlElementOnanimationcancelSet` is declared and not built yet
+- `htmlElementOnanimationendGet` declared: `dom/raw.htmlElementOnanimationendGet` is declared and not built yet
+- `htmlElementOnanimationendSet` declared: `dom/raw.htmlElementOnanimationendSet` is declared and not built yet
+- `htmlElementOnanimationiterationGet` declared: `dom/raw.htmlElementOnanimationiterationGet` is declared and not built yet
+- `htmlElementOnanimationiterationSet` declared: `dom/raw.htmlElementOnanimationiterationSet` is declared and not built yet
+- `htmlElementOnanimationstartGet` declared: `dom/raw.htmlElementOnanimationstartGet` is declared and not built yet
+- `htmlElementOnanimationstartSet` declared: `dom/raw.htmlElementOnanimationstartSet` is declared and not built yet
+- `htmlElementOnauxclickGet` declared: `dom/raw.htmlElementOnauxclickGet` is declared and not built yet
+- `htmlElementOnauxclickSet` declared: `dom/raw.htmlElementOnauxclickSet` is declared and not built yet
+- `htmlElementOnbeforeinputGet` declared: `dom/raw.htmlElementOnbeforeinputGet` is declared and not built yet
+- `htmlElementOnbeforeinputSet` declared: `dom/raw.htmlElementOnbeforeinputSet` is declared and not built yet
+- `htmlElementOnbeforetoggleGet` declared: `dom/raw.htmlElementOnbeforetoggleGet` is declared and not built yet
+- `htmlElementOnbeforetoggleSet` declared: `dom/raw.htmlElementOnbeforetoggleSet` is declared and not built yet
+- `htmlElementOnblurGet` declared: `dom/raw.htmlElementOnblurGet` is declared and not built yet
+- `htmlElementOnblurSet` declared: `dom/raw.htmlElementOnblurSet` is declared and not built yet
+- `htmlElementOncancelGet` declared: `dom/raw.htmlElementOncancelGet` is declared and not built yet
+- `htmlElementOncancelSet` declared: `dom/raw.htmlElementOncancelSet` is declared and not built yet
+- `htmlElementOncanplayGet` declared: `dom/raw.htmlElementOncanplayGet` is declared and not built yet
+- `htmlElementOncanplaySet` declared: `dom/raw.htmlElementOncanplaySet` is declared and not built yet
+- `htmlElementOncanplaythroughGet` declared: `dom/raw.htmlElementOncanplaythroughGet` is declared and not built yet
+- `htmlElementOncanplaythroughSet` declared: `dom/raw.htmlElementOncanplaythroughSet` is declared and not built yet
+- `htmlElementOnchangeGet` declared: `dom/raw.htmlElementOnchangeGet` is declared and not built yet
+- `htmlElementOnchangeSet` declared: `dom/raw.htmlElementOnchangeSet` is declared and not built yet
+- `htmlElementOnclickGet` declared: `dom/raw.htmlElementOnclickGet` is declared and not built yet
+- `htmlElementOnclickSet` declared: `dom/raw.htmlElementOnclickSet` is declared and not built yet
+- `htmlElementOncloseGet` declared: `dom/raw.htmlElementOncloseGet` is declared and not built yet
+- `htmlElementOncloseSet` declared: `dom/raw.htmlElementOncloseSet` is declared and not built yet
+- `htmlElementOncontextmenuGet` declared: `dom/raw.htmlElementOncontextmenuGet` is declared and not built yet
+- `htmlElementOncontextmenuSet` declared: `dom/raw.htmlElementOncontextmenuSet` is declared and not built yet
+- `htmlElementOncopyGet` declared: `dom/raw.htmlElementOncopyGet` is declared and not built yet
+- `htmlElementOncopySet` declared: `dom/raw.htmlElementOncopySet` is declared and not built yet
+- `htmlElementOncutGet` declared: `dom/raw.htmlElementOncutGet` is declared and not built yet
+- `htmlElementOncutSet` declared: `dom/raw.htmlElementOncutSet` is declared and not built yet
+- `htmlElementOndblclickGet` declared: `dom/raw.htmlElementOndblclickGet` is declared and not built yet
+- `htmlElementOndblclickSet` declared: `dom/raw.htmlElementOndblclickSet` is declared and not built yet
+- `htmlElementOndragGet` declared: `dom/raw.htmlElementOndragGet` is declared and not built yet
+- `htmlElementOndragSet` declared: `dom/raw.htmlElementOndragSet` is declared and not built yet
+- `htmlElementOndragendGet` declared: `dom/raw.htmlElementOndragendGet` is declared and not built yet
+- `htmlElementOndragendSet` declared: `dom/raw.htmlElementOndragendSet` is declared and not built yet
+- `htmlElementOndragenterGet` declared: `dom/raw.htmlElementOndragenterGet` is declared and not built yet
+- `htmlElementOndragenterSet` declared: `dom/raw.htmlElementOndragenterSet` is declared and not built yet
+- `htmlElementOndragexitGet` declared: `dom/raw.htmlElementOndragexitGet` is declared and not built yet
+- `htmlElementOndragexitSet` declared: `dom/raw.htmlElementOndragexitSet` is declared and not built yet
+- `htmlElementOndragleaveGet` declared: `dom/raw.htmlElementOndragleaveGet` is declared and not built yet
+- `htmlElementOndragleaveSet` declared: `dom/raw.htmlElementOndragleaveSet` is declared and not built yet
+- `htmlElementOndragoverGet` declared: `dom/raw.htmlElementOndragoverGet` is declared and not built yet
+- `htmlElementOndragoverSet` declared: `dom/raw.htmlElementOndragoverSet` is declared and not built yet
+- `htmlElementOndragstartGet` declared: `dom/raw.htmlElementOndragstartGet` is declared and not built yet
+- `htmlElementOndragstartSet` declared: `dom/raw.htmlElementOndragstartSet` is declared and not built yet
+- `htmlElementOndropGet` declared: `dom/raw.htmlElementOndropGet` is declared and not built yet
+- `htmlElementOndropSet` declared: `dom/raw.htmlElementOndropSet` is declared and not built yet
+- `htmlElementOndurationchangeGet` declared: `dom/raw.htmlElementOndurationchangeGet` is declared and not built yet
+- `htmlElementOndurationchangeSet` declared: `dom/raw.htmlElementOndurationchangeSet` is declared and not built yet
+- `htmlElementOnemptiedGet` declared: `dom/raw.htmlElementOnemptiedGet` is declared and not built yet
+- `htmlElementOnemptiedSet` declared: `dom/raw.htmlElementOnemptiedSet` is declared and not built yet
+- `htmlElementOnendedGet` declared: `dom/raw.htmlElementOnendedGet` is declared and not built yet
+- `htmlElementOnendedSet` declared: `dom/raw.htmlElementOnendedSet` is declared and not built yet
+- `htmlElementOnerrorGet` declared: `dom/raw.htmlElementOnerrorGet` is declared and not built yet
+- `htmlElementOnerrorSet` declared: `dom/raw.htmlElementOnerrorSet` is declared and not built yet
+- `htmlElementOnfocusGet` declared: `dom/raw.htmlElementOnfocusGet` is declared and not built yet
+- `htmlElementOnfocusSet` declared: `dom/raw.htmlElementOnfocusSet` is declared and not built yet
+- `htmlElementOngotpointercaptureGet` declared: `dom/raw.htmlElementOngotpointercaptureGet` is declared and not built yet
+- `htmlElementOngotpointercaptureSet` declared: `dom/raw.htmlElementOngotpointercaptureSet` is declared and not built yet
+- `htmlElementOninputGet` declared: `dom/raw.htmlElementOninputGet` is declared and not built yet
+- `htmlElementOninputSet` declared: `dom/raw.htmlElementOninputSet` is declared and not built yet
+- `htmlElementOninvalidGet` declared: `dom/raw.htmlElementOninvalidGet` is declared and not built yet
+- `htmlElementOninvalidSet` declared: `dom/raw.htmlElementOninvalidSet` is declared and not built yet
+- `htmlElementOnkeydownGet` declared: `dom/raw.htmlElementOnkeydownGet` is declared and not built yet
+- `htmlElementOnkeydownSet` declared: `dom/raw.htmlElementOnkeydownSet` is declared and not built yet
+- `htmlElementOnkeypressGet` declared: `dom/raw.htmlElementOnkeypressGet` is declared and not built yet
+- `htmlElementOnkeypressSet` declared: `dom/raw.htmlElementOnkeypressSet` is declared and not built yet
+- `htmlElementOnkeyupGet` declared: `dom/raw.htmlElementOnkeyupGet` is declared and not built yet
+- `htmlElementOnkeyupSet` declared: `dom/raw.htmlElementOnkeyupSet` is declared and not built yet
+- `htmlElementOnloadGet` declared: `dom/raw.htmlElementOnloadGet` is declared and not built yet
+- `htmlElementOnloadSet` declared: `dom/raw.htmlElementOnloadSet` is declared and not built yet
+- `htmlElementOnloadeddataGet` declared: `dom/raw.htmlElementOnloadeddataGet` is declared and not built yet
+- `htmlElementOnloadeddataSet` declared: `dom/raw.htmlElementOnloadeddataSet` is declared and not built yet
+- `htmlElementOnloadedmetadataGet` declared: `dom/raw.htmlElementOnloadedmetadataGet` is declared and not built yet
+- `htmlElementOnloadedmetadataSet` declared: `dom/raw.htmlElementOnloadedmetadataSet` is declared and not built yet
+- `htmlElementOnloadendGet` declared: `dom/raw.htmlElementOnloadendGet` is declared and not built yet
+- `htmlElementOnloadendSet` declared: `dom/raw.htmlElementOnloadendSet` is declared and not built yet
+- `htmlElementOnloadstartGet` declared: `dom/raw.htmlElementOnloadstartGet` is declared and not built yet
+- `htmlElementOnloadstartSet` declared: `dom/raw.htmlElementOnloadstartSet` is declared and not built yet
+- `htmlElementOnlostpointercaptureGet` declared: `dom/raw.htmlElementOnlostpointercaptureGet` is declared and not built yet
+- `htmlElementOnlostpointercaptureSet` declared: `dom/raw.htmlElementOnlostpointercaptureSet` is declared and not built yet
+- `htmlElementOnmousedownGet` declared: `dom/raw.htmlElementOnmousedownGet` is declared and not built yet
+- `htmlElementOnmousedownSet` declared: `dom/raw.htmlElementOnmousedownSet` is declared and not built yet
+- `htmlElementOnmouseenterGet` declared: `dom/raw.htmlElementOnmouseenterGet` is declared and not built yet
+- `htmlElementOnmouseenterSet` declared: `dom/raw.htmlElementOnmouseenterSet` is declared and not built yet
+- `htmlElementOnmouseleaveGet` declared: `dom/raw.htmlElementOnmouseleaveGet` is declared and not built yet
+- `htmlElementOnmouseleaveSet` declared: `dom/raw.htmlElementOnmouseleaveSet` is declared and not built yet
+- `htmlElementOnmousemoveGet` declared: `dom/raw.htmlElementOnmousemoveGet` is declared and not built yet
+- `htmlElementOnmousemoveSet` declared: `dom/raw.htmlElementOnmousemoveSet` is declared and not built yet
+- `htmlElementOnmouseoutGet` declared: `dom/raw.htmlElementOnmouseoutGet` is declared and not built yet
+- `htmlElementOnmouseoutSet` declared: `dom/raw.htmlElementOnmouseoutSet` is declared and not built yet
+- `htmlElementOnmouseoverGet` declared: `dom/raw.htmlElementOnmouseoverGet` is declared and not built yet
+- `htmlElementOnmouseoverSet` declared: `dom/raw.htmlElementOnmouseoverSet` is declared and not built yet
+- `htmlElementOnmouseupGet` declared: `dom/raw.htmlElementOnmouseupGet` is declared and not built yet
+- `htmlElementOnmouseupSet` declared: `dom/raw.htmlElementOnmouseupSet` is declared and not built yet
+- `htmlElementOnpasteGet` declared: `dom/raw.htmlElementOnpasteGet` is declared and not built yet
+- `htmlElementOnpasteSet` declared: `dom/raw.htmlElementOnpasteSet` is declared and not built yet
+- `htmlElementOnpauseGet` declared: `dom/raw.htmlElementOnpauseGet` is declared and not built yet
+- `htmlElementOnpauseSet` declared: `dom/raw.htmlElementOnpauseSet` is declared and not built yet
+- `htmlElementOnplayGet` declared: `dom/raw.htmlElementOnplayGet` is declared and not built yet
+- `htmlElementOnplaySet` declared: `dom/raw.htmlElementOnplaySet` is declared and not built yet
+- `htmlElementOnplayingGet` declared: `dom/raw.htmlElementOnplayingGet` is declared and not built yet
+- `htmlElementOnplayingSet` declared: `dom/raw.htmlElementOnplayingSet` is declared and not built yet
+- `htmlElementOnpointercancelGet` declared: `dom/raw.htmlElementOnpointercancelGet` is declared and not built yet
+- `htmlElementOnpointercancelSet` declared: `dom/raw.htmlElementOnpointercancelSet` is declared and not built yet
+- `htmlElementOnpointerdownGet` declared: `dom/raw.htmlElementOnpointerdownGet` is declared and not built yet
+- `htmlElementOnpointerdownSet` declared: `dom/raw.htmlElementOnpointerdownSet` is declared and not built yet
+- `htmlElementOnpointerenterGet` declared: `dom/raw.htmlElementOnpointerenterGet` is declared and not built yet
+- `htmlElementOnpointerenterSet` declared: `dom/raw.htmlElementOnpointerenterSet` is declared and not built yet
+- `htmlElementOnpointerleaveGet` declared: `dom/raw.htmlElementOnpointerleaveGet` is declared and not built yet
+- `htmlElementOnpointerleaveSet` declared: `dom/raw.htmlElementOnpointerleaveSet` is declared and not built yet
+- `htmlElementOnpointermoveGet` declared: `dom/raw.htmlElementOnpointermoveGet` is declared and not built yet
+- `htmlElementOnpointermoveSet` declared: `dom/raw.htmlElementOnpointermoveSet` is declared and not built yet
+- `htmlElementOnpointeroutGet` declared: `dom/raw.htmlElementOnpointeroutGet` is declared and not built yet
+- `htmlElementOnpointeroutSet` declared: `dom/raw.htmlElementOnpointeroutSet` is declared and not built yet
+- `htmlElementOnpointeroverGet` declared: `dom/raw.htmlElementOnpointeroverGet` is declared and not built yet
+- `htmlElementOnpointeroverSet` declared: `dom/raw.htmlElementOnpointeroverSet` is declared and not built yet
+- `htmlElementOnpointerupGet` declared: `dom/raw.htmlElementOnpointerupGet` is declared and not built yet
+- `htmlElementOnpointerupSet` declared: `dom/raw.htmlElementOnpointerupSet` is declared and not built yet
+- `htmlElementOnprogressGet` declared: `dom/raw.htmlElementOnprogressGet` is declared and not built yet
+- `htmlElementOnprogressSet` declared: `dom/raw.htmlElementOnprogressSet` is declared and not built yet
+- `htmlElementOnratechangeGet` declared: `dom/raw.htmlElementOnratechangeGet` is declared and not built yet
+- `htmlElementOnratechangeSet` declared: `dom/raw.htmlElementOnratechangeSet` is declared and not built yet
+- `htmlElementOnresetGet` declared: `dom/raw.htmlElementOnresetGet` is declared and not built yet
+- `htmlElementOnresetSet` declared: `dom/raw.htmlElementOnresetSet` is declared and not built yet
+- `htmlElementOnresizeGet` declared: `dom/raw.htmlElementOnresizeGet` is declared and not built yet
+- `htmlElementOnresizeSet` declared: `dom/raw.htmlElementOnresizeSet` is declared and not built yet
+- `htmlElementOnscrollGet` declared: `dom/raw.htmlElementOnscrollGet` is declared and not built yet
+- `htmlElementOnscrollSet` declared: `dom/raw.htmlElementOnscrollSet` is declared and not built yet
+- `htmlElementOnseekedGet` declared: `dom/raw.htmlElementOnseekedGet` is declared and not built yet
+- `htmlElementOnseekedSet` declared: `dom/raw.htmlElementOnseekedSet` is declared and not built yet
+- `htmlElementOnseekingGet` declared: `dom/raw.htmlElementOnseekingGet` is declared and not built yet
+- `htmlElementOnseekingSet` declared: `dom/raw.htmlElementOnseekingSet` is declared and not built yet
+- `htmlElementOnselectGet` declared: `dom/raw.htmlElementOnselectGet` is declared and not built yet
+- `htmlElementOnselectSet` declared: `dom/raw.htmlElementOnselectSet` is declared and not built yet
+- `htmlElementOnselectstartGet` declared: `dom/raw.htmlElementOnselectstartGet` is declared and not built yet
+- `htmlElementOnselectstartSet` declared: `dom/raw.htmlElementOnselectstartSet` is declared and not built yet
+- `htmlElementOnshowGet` declared: `dom/raw.htmlElementOnshowGet` is declared and not built yet
+- `htmlElementOnshowSet` declared: `dom/raw.htmlElementOnshowSet` is declared and not built yet
+- `htmlElementOnstalledGet` declared: `dom/raw.htmlElementOnstalledGet` is declared and not built yet
+- `htmlElementOnstalledSet` declared: `dom/raw.htmlElementOnstalledSet` is declared and not built yet
+- `htmlElementOnsubmitGet` declared: `dom/raw.htmlElementOnsubmitGet` is declared and not built yet
+- `htmlElementOnsubmitSet` declared: `dom/raw.htmlElementOnsubmitSet` is declared and not built yet
+- `htmlElementOnsuspendGet` declared: `dom/raw.htmlElementOnsuspendGet` is declared and not built yet
+- `htmlElementOnsuspendSet` declared: `dom/raw.htmlElementOnsuspendSet` is declared and not built yet
+- `htmlElementOntimeupdateGet` declared: `dom/raw.htmlElementOntimeupdateGet` is declared and not built yet
+- `htmlElementOntimeupdateSet` declared: `dom/raw.htmlElementOntimeupdateSet` is declared and not built yet
+- `htmlElementOntoggleGet` declared: `dom/raw.htmlElementOntoggleGet` is declared and not built yet
+- `htmlElementOntoggleSet` declared: `dom/raw.htmlElementOntoggleSet` is declared and not built yet
+- `htmlElementOntouchcancelGet` declared: `dom/raw.htmlElementOntouchcancelGet` is declared and not built yet
+- `htmlElementOntouchcancelSet` declared: `dom/raw.htmlElementOntouchcancelSet` is declared and not built yet
+- `htmlElementOntouchendGet` declared: `dom/raw.htmlElementOntouchendGet` is declared and not built yet
+- `htmlElementOntouchendSet` declared: `dom/raw.htmlElementOntouchendSet` is declared and not built yet
+- `htmlElementOntouchmoveGet` declared: `dom/raw.htmlElementOntouchmoveGet` is declared and not built yet
+- `htmlElementOntouchmoveSet` declared: `dom/raw.htmlElementOntouchmoveSet` is declared and not built yet
+- `htmlElementOntouchstartGet` declared: `dom/raw.htmlElementOntouchstartGet` is declared and not built yet
+- `htmlElementOntouchstartSet` declared: `dom/raw.htmlElementOntouchstartSet` is declared and not built yet
+- `htmlElementOntransitioncancelGet` declared: `dom/raw.htmlElementOntransitioncancelGet` is declared and not built yet
+- `htmlElementOntransitioncancelSet` declared: `dom/raw.htmlElementOntransitioncancelSet` is declared and not built yet
+- `htmlElementOntransitionendGet` declared: `dom/raw.htmlElementOntransitionendGet` is declared and not built yet
+- `htmlElementOntransitionendSet` declared: `dom/raw.htmlElementOntransitionendSet` is declared and not built yet
+- `htmlElementOntransitionrunGet` declared: `dom/raw.htmlElementOntransitionrunGet` is declared and not built yet
+- `htmlElementOntransitionrunSet` declared: `dom/raw.htmlElementOntransitionrunSet` is declared and not built yet
+- `htmlElementOntransitionstartGet` declared: `dom/raw.htmlElementOntransitionstartGet` is declared and not built yet
+- `htmlElementOntransitionstartSet` declared: `dom/raw.htmlElementOntransitionstartSet` is declared and not built yet
+- `htmlElementOnvolumechangeGet` declared: `dom/raw.htmlElementOnvolumechangeGet` is declared and not built yet
+- `htmlElementOnvolumechangeSet` declared: `dom/raw.htmlElementOnvolumechangeSet` is declared and not built yet
+- `htmlElementOnwaitingGet` declared: `dom/raw.htmlElementOnwaitingGet` is declared and not built yet
+- `htmlElementOnwaitingSet` declared: `dom/raw.htmlElementOnwaitingSet` is declared and not built yet
+- `htmlElementOnwebkitanimationendGet` declared: `dom/raw.htmlElementOnwebkitanimationendGet` is declared and not built yet
+- `htmlElementOnwebkitanimationendSet` declared: `dom/raw.htmlElementOnwebkitanimationendSet` is declared and not built yet
+- `htmlElementOnwebkitanimationiterationGet` declared: `dom/raw.htmlElementOnwebkitanimationiterationGet` is declared and not built yet
+- `htmlElementOnwebkitanimationiterationSet` declared: `dom/raw.htmlElementOnwebkitanimationiterationSet` is declared and not built yet
+- `htmlElementOnwebkitanimationstartGet` declared: `dom/raw.htmlElementOnwebkitanimationstartGet` is declared and not built yet
+- `htmlElementOnwebkitanimationstartSet` declared: `dom/raw.htmlElementOnwebkitanimationstartSet` is declared and not built yet
+- `htmlElementOnwebkittransitionendGet` declared: `dom/raw.htmlElementOnwebkittransitionendGet` is declared and not built yet
+- `htmlElementOnwebkittransitionendSet` declared: `dom/raw.htmlElementOnwebkittransitionendSet` is declared and not built yet
+- `htmlElementOnwheelGet` declared: `dom/raw.htmlElementOnwheelGet` is declared and not built yet
+- `htmlElementOnwheelSet` declared: `dom/raw.htmlElementOnwheelSet` is declared and not built yet
+- `htmlElementShowPopoverOptions` declared: `dom/raw.htmlElementShowPopoverOptions` is declared and not built yet
+- `htmlFieldSetElementValidityGet` declared: `dom/raw.htmlFieldSetElementValidityGet` is declared and not built yet
+- `htmlInputElementGetDateTimeInputBoxValue` declared: `dom/raw.htmlInputElementGetDateTimeInputBoxValue` is declared and not built yet
+- `htmlInputElementGetMaximum` declared: `dom/raw.htmlInputElementGetMaximum` is declared and not built yet
+- `htmlInputElementGetMinimum` declared: `dom/raw.htmlInputElementGetMinimum` is declared and not built yet
+- `htmlInputElementPreviewValueGet` declared: `dom/raw.htmlInputElementPreviewValueGet` is declared and not built yet
+- `htmlInputElementPreviewValueSet` declared: `dom/raw.htmlInputElementPreviewValueSet` is declared and not built yet
+- `htmlInputElementSetDateTimePickerState` declared: `dom/raw.htmlInputElementSetDateTimePickerState` is declared and not built yet
+- `htmlInputElementUpdateDateTimeInputBox` declared: `dom/raw.htmlInputElementUpdateDateTimeInputBox` is declared and not built yet
+- `htmlInputElementValidityGet` declared: `dom/raw.htmlInputElementValidityGet` is declared and not built yet
+- `htmlInputElementValueAsDateGet` declared: `dom/raw.htmlInputElementValueAsDateGet` is declared and not built yet
+- `htmlInputElementValueAsDateSet` declared: `dom/raw.htmlInputElementValueAsDateSet` is declared and not built yet
+- `htmlInputElementWebkitEntriesGet` declared: `dom/raw.htmlInputElementWebkitEntriesGet` is declared and not built yet
+- `htmlInputElementWebkitdirectoryGet` declared: `dom/raw.htmlInputElementWebkitdirectoryGet` is declared and not built yet
+- `htmlInputElementWebkitdirectorySet` declared: `dom/raw.htmlInputElementWebkitdirectorySet` is declared and not built yet
+- `htmlMediaElementAddTextTrack` declared: `dom/raw.htmlMediaElementAddTextTrack` is declared and not built yet
+- `htmlMediaElementAudioTracksGet` declared: `dom/raw.htmlMediaElementAudioTracksGet` is declared and not built yet
+- `htmlMediaElementBufferedGet` declared: `dom/raw.htmlMediaElementBufferedGet` is declared and not built yet
+- `htmlMediaElementErrorGet` declared: `dom/raw.htmlMediaElementErrorGet` is declared and not built yet
+- `htmlMediaElementHasSuspendTaint` declared: `dom/raw.htmlMediaElementHasSuspendTaint` is declared and not built yet
+- `htmlMediaElementIsEncryptedGet` declared: `dom/raw.htmlMediaElementIsEncryptedGet` is declared and not built yet
+- `htmlMediaElementMediaKeysGet` declared: `dom/raw.htmlMediaElementMediaKeysGet` is declared and not built yet
+- `htmlMediaElementOnencryptedGet` declared: `dom/raw.htmlMediaElementOnencryptedGet` is declared and not built yet
+- `htmlMediaElementOnencryptedSet` declared: `dom/raw.htmlMediaElementOnencryptedSet` is declared and not built yet
+- `htmlMediaElementOnwaitingforkeyGet` declared: `dom/raw.htmlMediaElementOnwaitingforkeyGet` is declared and not built yet
+- `htmlMediaElementOnwaitingforkeySet` declared: `dom/raw.htmlMediaElementOnwaitingforkeySet` is declared and not built yet
+- `htmlMediaElementPlayedGet` declared: `dom/raw.htmlMediaElementPlayedGet` is declared and not built yet
+- `htmlMediaElementSeekToNextFrame` declared: `dom/raw.htmlMediaElementSeekToNextFrame` is declared and not built yet
+- `htmlMediaElementSeekableGet` declared: `dom/raw.htmlMediaElementSeekableGet` is declared and not built yet
+- `htmlMediaElementSetMediaKeys` declared: `dom/raw.htmlMediaElementSetMediaKeys` is declared and not built yet
+- `htmlMediaElementSetVisible` declared: `dom/raw.htmlMediaElementSetVisible` is declared and not built yet
+- `htmlMediaElementSrcObjectGet` declared: `dom/raw.htmlMediaElementSrcObjectGet` is declared and not built yet
+- `htmlMediaElementSrcObjectSet` declared: `dom/raw.htmlMediaElementSrcObjectSet` is declared and not built yet
+- `htmlMediaElementTextTracksGet` declared: `dom/raw.htmlMediaElementTextTracksGet` is declared and not built yet
+- `htmlMediaElementVideoTracksGet` declared: `dom/raw.htmlMediaElementVideoTracksGet` is declared and not built yet
+- `htmlOptionsCollectionAddBefore` declared: `dom/raw.htmlOptionsCollectionAddBefore` is declared and not built yet
+- `htmlOutputElementValidityGet` declared: `dom/raw.htmlOutputElementValidityGet` is declared and not built yet
+- `htmlSelectElementAddBefore` declared: `dom/raw.htmlSelectElementAddBefore` is declared and not built yet
+- `htmlSelectElementGetAutocompleteInfo` declared: `dom/raw.htmlSelectElementGetAutocompleteInfo` is declared and not built yet
+- `htmlSelectElementOpenInParentProcessGet` declared: `dom/raw.htmlSelectElementOpenInParentProcessGet` is declared and not built yet
+- `htmlSelectElementOpenInParentProcessSet` declared: `dom/raw.htmlSelectElementOpenInParentProcessSet` is declared and not built yet
+- `htmlSelectElementPreviewValueGet` declared: `dom/raw.htmlSelectElementPreviewValueGet` is declared and not built yet
+- `htmlSelectElementPreviewValueSet` declared: `dom/raw.htmlSelectElementPreviewValueSet` is declared and not built yet
+- `htmlSelectElementValidityGet` declared: `dom/raw.htmlSelectElementValidityGet` is declared and not built yet
+- `htmlTextAreaElementValidityGet` declared: `dom/raw.htmlTextAreaElementValidityGet` is declared and not built yet
+- `htmlTrackElementTrackGet` declared: `dom/raw.htmlTrackElementTrackGet` is declared and not built yet
+- `htmlVideoElementGetVideoPlaybackQuality` declared: `dom/raw.htmlVideoElementGetVideoPlaybackQuality` is declared and not built yet
+- `htmliFrameElementContentWindowGet` declared: `dom/raw.htmliFrameElementContentWindowGet` is declared and not built yet
+- `htmliFrameElementSrcdocGet` declared: `dom/raw.htmliFrameElementSrcdocGet` is declared and not built yet
+- `htmliFrameElementSrcdocSet` declared: `dom/raw.htmliFrameElementSrcdocSet` is declared and not built yet
+- `inputEventGetTargetRanges` declared: `dom/raw.inputEventGetTargetRanges` is declared and not built yet
+- `intersectionObserverIntersectionCallbackGet` declared: `dom/raw.intersectionObserverIntersectionCallbackGet` is declared and not built yet
+- `intersectionObserverThresholdsGet` declared: `dom/raw.intersectionObserverThresholdsGet` is declared and not built yet
+- `keyboardEventInitDictGet` declared: `dom/raw.keyboardEventInitDictGet` is declared and not built yet
+- `mediaQueryListAddListener` declared: `dom/raw.mediaQueryListAddListener` is declared and not built yet
+- `mediaQueryListOnchangeGet` declared: `dom/raw.mediaQueryListOnchangeGet` is declared and not built yet
+- `mediaQueryListOnchangeSet` declared: `dom/raw.mediaQueryListOnchangeSet` is declared and not built yet
+- `mediaQueryListRemoveListener` declared: `dom/raw.mediaQueryListRemoveListener` is declared and not built yet
+- `messageEventDataGet` declared: `dom/raw.messageEventDataGet` is declared and not built yet
+- `messageEventInitMessageEvent` declared: `dom/raw.messageEventInitMessageEvent` is declared and not built yet
+- `messageEventInitMessageEventBubbles` declared: `dom/raw.messageEventInitMessageEventBubbles` is declared and not built yet
+- `messageEventInitMessageEventBubblesCancelable` declared: `dom/raw.messageEventInitMessageEventBubblesCancelable` is declared and not built yet
+- `messageEventInitMessageEventBubblesCancelableData` declared: `dom/raw.messageEventInitMessageEventBubblesCancelableData` is declared and not built yet
+- `messageEventInitMessageEventBubblesCancelableDataOrigin` declared: `dom/raw.messageEventInitMessageEventBubblesCancelableDataOrigin` is declared and not built yet
+- `messageEventInitMessageEventBubblesCancelableDataOriginLastEventId` declared: `dom/raw.messageEventInitMessageEventBubblesCancelableDataOriginLastEventId` is declared and not built yet
+- `messageEventInitMessageEventBubblesCancelableDataOriginLastEventIdSource` declared: `dom/raw.messageEventInitMessageEventBubblesCancelableDataOriginLastEventIdSource` is declared and not built yet
+- `messageEventPortsGet` declared: `dom/raw.messageEventPortsGet` is declared and not built yet
+- `messageEventSourceGet` declared: `dom/raw.messageEventSourceGet` is declared and not built yet
+- `mutationObserverGetObservingInfo` declared: `dom/raw.mutationObserverGetObservingInfo` is declared and not built yet
+- `mutationObserverMergeAttributeRecordsGet` declared: `dom/raw.mutationObserverMergeAttributeRecordsGet` is declared and not built yet
+- `mutationObserverMergeAttributeRecordsSet` declared: `dom/raw.mutationObserverMergeAttributeRecordsSet` is declared and not built yet
+- `mutationObserverMutationCallbackGet` declared: `dom/raw.mutationObserverMutationCallbackGet` is declared and not built yet
+- `mutationRecordAddedAnimationsGet` declared: `dom/raw.mutationRecordAddedAnimationsGet` is declared and not built yet
+- `mutationRecordChangedAnimationsGet` declared: `dom/raw.mutationRecordChangedAnimationsGet` is declared and not built yet
+- `mutationRecordRemovedAnimationsGet` declared: `dom/raw.mutationRecordRemovedAnimationsGet` is declared and not built yet
+- `navigatorActiveVRDisplaysGet` declared: `dom/raw.navigatorActiveVRDisplaysGet` is declared and not built yet
+- `navigatorConnectionGet` declared: `dom/raw.navigatorConnectionGet` is declared and not built yet
+- `navigatorCredentialsGet` declared: `dom/raw.navigatorCredentialsGet` is declared and not built yet
+- `navigatorGeolocationGet` declared: `dom/raw.navigatorGeolocationGet` is declared and not built yet
+- `navigatorGetBattery` declared: `dom/raw.navigatorGetBattery` is declared and not built yet
+- `navigatorGetVRDisplays` declared: `dom/raw.navigatorGetVRDisplays` is declared and not built yet
+- `navigatorIsWebVRContentDetectedGet` declared: `dom/raw.navigatorIsWebVRContentDetectedGet` is declared and not built yet
+- `navigatorIsWebVRContentPresentingGet` declared: `dom/raw.navigatorIsWebVRContentPresentingGet` is declared and not built yet
+- `navigatorMediaCapabilitiesGet` declared: `dom/raw.navigatorMediaCapabilitiesGet` is declared and not built yet
+- `navigatorMediaDevicesGet` declared: `dom/raw.navigatorMediaDevicesGet` is declared and not built yet
+- `navigatorMimeTypesGet` declared: `dom/raw.navigatorMimeTypesGet` is declared and not built yet
+- `navigatorPermissionsGet` declared: `dom/raw.navigatorPermissionsGet` is declared and not built yet
+- `navigatorPluginsGet` declared: `dom/raw.navigatorPluginsGet` is declared and not built yet
+- `navigatorPresentationGet` declared: `dom/raw.navigatorPresentationGet` is declared and not built yet
+- `navigatorRegisterContentHandler` declared: `dom/raw.navigatorRegisterContentHandler` is declared and not built yet
+- `navigatorRegisterProtocolHandler` declared: `dom/raw.navigatorRegisterProtocolHandler` is declared and not built yet
+- `navigatorRequestMIDIAccess` declared: `dom/raw.navigatorRequestMIDIAccess` is declared and not built yet
+- `navigatorRequestMediaKeySystemAccess` declared: `dom/raw.navigatorRequestMediaKeySystemAccess` is declared and not built yet
+- `navigatorRequestVRPresentation` declared: `dom/raw.navigatorRequestVRPresentation` is declared and not built yet
+- `navigatorRequestVRServiceTest` declared: `dom/raw.navigatorRequestVRServiceTest` is declared and not built yet
+- `navigatorSendBeaconData` declared: `dom/raw.navigatorSendBeaconData` is declared and not built yet
+- `navigatorServiceWorkerGet` declared: `dom/raw.navigatorServiceWorkerGet` is declared and not built yet
+- `navigatorStorageGet` declared: `dom/raw.navigatorStorageGet` is declared and not built yet
+- `navigatorWebdriverGet` declared: `dom/raw.navigatorWebdriverGet` is declared and not built yet
+- `newPromiseRejectionEvent` declared: `dom/raw.newPromiseRejectionEvent` is declared and not built yet
+- `performanceGetEntries` declared: `dom/raw.performanceGetEntries` is declared and not built yet
+- `performanceGetEntriesByName` declared: `dom/raw.performanceGetEntriesByName` is declared and not built yet
+- `performanceGetEntriesByType` declared: `dom/raw.performanceGetEntriesByType` is declared and not built yet
+- `performanceNavigationGet` declared: `dom/raw.performanceNavigationGet` is declared and not built yet
+- `performanceOnresourcetimingbufferfullGet` declared: `dom/raw.performanceOnresourcetimingbufferfullGet` is declared and not built yet
+- `performanceOnresourcetimingbufferfullSet` declared: `dom/raw.performanceOnresourcetimingbufferfullSet` is declared and not built yet
+- `performanceTimingGet` declared: `dom/raw.performanceTimingGet` is declared and not built yet
+- `performanceToJSON` declared: `dom/raw.performanceToJSON` is declared and not built yet
+- `promiseRejectionEventPromiseGet` declared: `dom/raw.promiseRejectionEventPromiseGet` is declared and not built yet
+- `promiseRejectionEventReasonGet` declared: `dom/raw.promiseRejectionEventReasonGet` is declared and not built yet
+- `rangeGetClientRects` declared: `dom/raw.rangeGetClientRects` is declared and not built yet
+- `rangeGetClientRectsAndTexts` declared: `dom/raw.rangeGetClientRectsAndTexts` is declared and not built yet
+- `screenColorGamutGet` declared: `dom/raw.screenColorGamutGet` is declared and not built yet
+- `screenLuminanceGet` declared: `dom/raw.screenLuminanceGet` is declared and not built yet
+- `screenOnchangeGet` declared: `dom/raw.screenOnchangeGet` is declared and not built yet
+- `screenOnchangeSet` declared: `dom/raw.screenOnchangeSet` is declared and not built yet
+- `screenOrientationGet` declared: `dom/raw.screenOrientationGet` is declared and not built yet
+- `selectionAddSelectionListener` declared: `dom/raw.selectionAddSelectionListener` is declared and not built yet
+- `selectionGetRangesForInterval` declared: `dom/raw.selectionGetRangesForInterval` is declared and not built yet
+- `selectionInterlinePositionGet` declared: `dom/raw.selectionInterlinePositionGet` is declared and not built yet
+- `selectionInterlinePositionSet` declared: `dom/raw.selectionInterlinePositionSet` is declared and not built yet
+- `selectionRemoveSelectionListener` declared: `dom/raw.selectionRemoveSelectionListener` is declared and not built yet
+- `selectionResetColors` declared: `dom/raw.selectionResetColors` is declared and not built yet
+- `selectionScrollIntoView` declared: `dom/raw.selectionScrollIntoView` is declared and not built yet
+- `selectionSelectionTypeGet` declared: `dom/raw.selectionSelectionTypeGet` is declared and not built yet
+- `selectionSetColors` declared: `dom/raw.selectionSetColors` is declared and not built yet
+- `selectionToStringWithFormat` declared: `dom/raw.selectionToStringWithFormat` is declared and not built yet
+- `shadowRootAdoptedStyleSheetsGet` declared: `dom/raw.shadowRootAdoptedStyleSheetsGet` is declared and not built yet
+- `shadowRootAdoptedStyleSheetsSet` declared: `dom/raw.shadowRootAdoptedStyleSheetsSet` is declared and not built yet
+- `shadowRootInnerHTMLGet` declared: `dom/raw.shadowRootInnerHTMLGet` is declared and not built yet
+- `shadowRootInnerHTMLSet` declared: `dom/raw.shadowRootInnerHTMLSet` is declared and not built yet
+- `storageIsSessionOnlyGet` declared: `dom/raw.storageIsSessionOnlyGet` is declared and not built yet
+- `styleSheetSourceMapURLGet` declared: `dom/raw.styleSheetSourceMapURLGet` is declared and not built yet
+- `styleSheetSourceURLGet` declared: `dom/raw.styleSheetSourceURLGet` is declared and not built yet
+- `textConvertPointFromNode` declared: `dom/raw.textConvertPointFromNode` is declared and not built yet
+- `textConvertQuadFromNode` declared: `dom/raw.textConvertQuadFromNode` is declared and not built yet
+- `textConvertRectFromNode` declared: `dom/raw.textConvertRectFromNode` is declared and not built yet
+- `textGetBoxQuads` declared: `dom/raw.textGetBoxQuads` is declared and not built yet
+- `uiEventViewGet` declared: `dom/raw.uiEventViewGet` is declared and not built yet
+- `windowApplicationCacheGet` declared: `dom/raw.windowApplicationCacheGet` is declared and not built yet
+- `windowCancelIdleCallback` declared: `dom/raw.windowCancelIdleCallback` is declared and not built yet
+- `windowCustomElementsGet` declared: `dom/raw.windowCustomElementsGet` is declared and not built yet
+- `windowEventGet` declared: `dom/raw.windowEventGet` is declared and not built yet
+- `windowExternalGet` declared: `dom/raw.windowExternalGet` is declared and not built yet
+- `windowFramesGet` declared: `dom/raw.windowFramesGet` is declared and not built yet
+- `windowInnerHeightGet` declared: `dom/raw.windowInnerHeightGet` is declared and not built yet
+- `windowInnerHeightSet` declared: `dom/raw.windowInnerHeightSet` is declared and not built yet
+- `windowInnerWidthGet` declared: `dom/raw.windowInnerWidthGet` is declared and not built yet
+- `windowInnerWidthSet` declared: `dom/raw.windowInnerWidthSet` is declared and not built yet
+- `windowLocationbarGet` declared: `dom/raw.windowLocationbarGet` is declared and not built yet
+- `windowMenubarGet` declared: `dom/raw.windowMenubarGet` is declared and not built yet
+- `windowNavigationGet` declared: `dom/raw.windowNavigationGet` is declared and not built yet
+- `windowOnabortGet` declared: `dom/raw.windowOnabortGet` is declared and not built yet
+- `windowOnabortSet` declared: `dom/raw.windowOnabortSet` is declared and not built yet
+- `windowOnafterprintGet` declared: `dom/raw.windowOnafterprintGet` is declared and not built yet
+- `windowOnafterprintSet` declared: `dom/raw.windowOnafterprintSet` is declared and not built yet
+- `windowOnanimationcancelGet` declared: `dom/raw.windowOnanimationcancelGet` is declared and not built yet
+- `windowOnanimationcancelSet` declared: `dom/raw.windowOnanimationcancelSet` is declared and not built yet
+- `windowOnanimationendGet` declared: `dom/raw.windowOnanimationendGet` is declared and not built yet
+- `windowOnanimationendSet` declared: `dom/raw.windowOnanimationendSet` is declared and not built yet
+- `windowOnanimationiterationGet` declared: `dom/raw.windowOnanimationiterationGet` is declared and not built yet
+- `windowOnanimationiterationSet` declared: `dom/raw.windowOnanimationiterationSet` is declared and not built yet
+- `windowOnanimationstartGet` declared: `dom/raw.windowOnanimationstartGet` is declared and not built yet
+- `windowOnanimationstartSet` declared: `dom/raw.windowOnanimationstartSet` is declared and not built yet
+- `windowOnappinstalledGet` declared: `dom/raw.windowOnappinstalledGet` is declared and not built yet
+- `windowOnappinstalledSet` declared: `dom/raw.windowOnappinstalledSet` is declared and not built yet
+- `windowOnauxclickGet` declared: `dom/raw.windowOnauxclickGet` is declared and not built yet
+- `windowOnauxclickSet` declared: `dom/raw.windowOnauxclickSet` is declared and not built yet
+- `windowOnbeforeinputGet` declared: `dom/raw.windowOnbeforeinputGet` is declared and not built yet
+- `windowOnbeforeinputSet` declared: `dom/raw.windowOnbeforeinputSet` is declared and not built yet
+- `windowOnbeforeprintGet` declared: `dom/raw.windowOnbeforeprintGet` is declared and not built yet
+- `windowOnbeforeprintSet` declared: `dom/raw.windowOnbeforeprintSet` is declared and not built yet
+- `windowOnbeforetoggleGet` declared: `dom/raw.windowOnbeforetoggleGet` is declared and not built yet
+- `windowOnbeforetoggleSet` declared: `dom/raw.windowOnbeforetoggleSet` is declared and not built yet
+- `windowOnbeforeunloadGet` declared: `dom/raw.windowOnbeforeunloadGet` is declared and not built yet
+- `windowOnbeforeunloadSet` declared: `dom/raw.windowOnbeforeunloadSet` is declared and not built yet
+- `windowOnblurGet` declared: `dom/raw.windowOnblurGet` is declared and not built yet
+- `windowOnblurSet` declared: `dom/raw.windowOnblurSet` is declared and not built yet
+- `windowOncancelGet` declared: `dom/raw.windowOncancelGet` is declared and not built yet
+- `windowOncancelSet` declared: `dom/raw.windowOncancelSet` is declared and not built yet
+- `windowOncanplayGet` declared: `dom/raw.windowOncanplayGet` is declared and not built yet
+- `windowOncanplaySet` declared: `dom/raw.windowOncanplaySet` is declared and not built yet
+- `windowOncanplaythroughGet` declared: `dom/raw.windowOncanplaythroughGet` is declared and not built yet
+- `windowOncanplaythroughSet` declared: `dom/raw.windowOncanplaythroughSet` is declared and not built yet
+- `windowOnchangeGet` declared: `dom/raw.windowOnchangeGet` is declared and not built yet
+- `windowOnchangeSet` declared: `dom/raw.windowOnchangeSet` is declared and not built yet
+- `windowOnclickGet` declared: `dom/raw.windowOnclickGet` is declared and not built yet
+- `windowOnclickSet` declared: `dom/raw.windowOnclickSet` is declared and not built yet
+- `windowOncloseGet` declared: `dom/raw.windowOncloseGet` is declared and not built yet
+- `windowOncloseSet` declared: `dom/raw.windowOncloseSet` is declared and not built yet
+- `windowOncontextmenuGet` declared: `dom/raw.windowOncontextmenuGet` is declared and not built yet
+- `windowOncontextmenuSet` declared: `dom/raw.windowOncontextmenuSet` is declared and not built yet
+- `windowOndblclickGet` declared: `dom/raw.windowOndblclickGet` is declared and not built yet
+- `windowOndblclickSet` declared: `dom/raw.windowOndblclickSet` is declared and not built yet
+- `windowOndragGet` declared: `dom/raw.windowOndragGet` is declared and not built yet
+- `windowOndragSet` declared: `dom/raw.windowOndragSet` is declared and not built yet
+- `windowOndragendGet` declared: `dom/raw.windowOndragendGet` is declared and not built yet
+- `windowOndragendSet` declared: `dom/raw.windowOndragendSet` is declared and not built yet
+- `windowOndragenterGet` declared: `dom/raw.windowOndragenterGet` is declared and not built yet
+- `windowOndragenterSet` declared: `dom/raw.windowOndragenterSet` is declared and not built yet
+- `windowOndragexitGet` declared: `dom/raw.windowOndragexitGet` is declared and not built yet
+- `windowOndragexitSet` declared: `dom/raw.windowOndragexitSet` is declared and not built yet
+- `windowOndragleaveGet` declared: `dom/raw.windowOndragleaveGet` is declared and not built yet
+- `windowOndragleaveSet` declared: `dom/raw.windowOndragleaveSet` is declared and not built yet
+- `windowOndragoverGet` declared: `dom/raw.windowOndragoverGet` is declared and not built yet
+- `windowOndragoverSet` declared: `dom/raw.windowOndragoverSet` is declared and not built yet
+- `windowOndragstartGet` declared: `dom/raw.windowOndragstartGet` is declared and not built yet
+- `windowOndragstartSet` declared: `dom/raw.windowOndragstartSet` is declared and not built yet
+- `windowOndropGet` declared: `dom/raw.windowOndropGet` is declared and not built yet
+- `windowOndropSet` declared: `dom/raw.windowOndropSet` is declared and not built yet
+- `windowOndurationchangeGet` declared: `dom/raw.windowOndurationchangeGet` is declared and not built yet
+- `windowOndurationchangeSet` declared: `dom/raw.windowOndurationchangeSet` is declared and not built yet
+- `windowOnemptiedGet` declared: `dom/raw.windowOnemptiedGet` is declared and not built yet
+- `windowOnemptiedSet` declared: `dom/raw.windowOnemptiedSet` is declared and not built yet
+- `windowOnendedGet` declared: `dom/raw.windowOnendedGet` is declared and not built yet
+- `windowOnendedSet` declared: `dom/raw.windowOnendedSet` is declared and not built yet
+- `windowOnerrorGet` declared: `dom/raw.windowOnerrorGet` is declared and not built yet
+- `windowOnerrorSet` declared: `dom/raw.windowOnerrorSet` is declared and not built yet
+- `windowOnfocusGet` declared: `dom/raw.windowOnfocusGet` is declared and not built yet
+- `windowOnfocusSet` declared: `dom/raw.windowOnfocusSet` is declared and not built yet
+- `windowOngotpointercaptureGet` declared: `dom/raw.windowOngotpointercaptureGet` is declared and not built yet
+- `windowOngotpointercaptureSet` declared: `dom/raw.windowOngotpointercaptureSet` is declared and not built yet
+- `windowOnhashchangeGet` declared: `dom/raw.windowOnhashchangeGet` is declared and not built yet
+- `windowOnhashchangeSet` declared: `dom/raw.windowOnhashchangeSet` is declared and not built yet
+- `windowOninputGet` declared: `dom/raw.windowOninputGet` is declared and not built yet
+- `windowOninputSet` declared: `dom/raw.windowOninputSet` is declared and not built yet
+- `windowOninvalidGet` declared: `dom/raw.windowOninvalidGet` is declared and not built yet
+- `windowOninvalidSet` declared: `dom/raw.windowOninvalidSet` is declared and not built yet
+- `windowOnkeydownGet` declared: `dom/raw.windowOnkeydownGet` is declared and not built yet
+- `windowOnkeydownSet` declared: `dom/raw.windowOnkeydownSet` is declared and not built yet
+- `windowOnkeypressGet` declared: `dom/raw.windowOnkeypressGet` is declared and not built yet
+- `windowOnkeypressSet` declared: `dom/raw.windowOnkeypressSet` is declared and not built yet
+- `windowOnkeyupGet` declared: `dom/raw.windowOnkeyupGet` is declared and not built yet
+- `windowOnkeyupSet` declared: `dom/raw.windowOnkeyupSet` is declared and not built yet
+- `windowOnlanguagechangeGet` declared: `dom/raw.windowOnlanguagechangeGet` is declared and not built yet
+- `windowOnlanguagechangeSet` declared: `dom/raw.windowOnlanguagechangeSet` is declared and not built yet
+- `windowOnloadGet` declared: `dom/raw.windowOnloadGet` is declared and not built yet
+- `windowOnloadSet` declared: `dom/raw.windowOnloadSet` is declared and not built yet
+- `windowOnloadeddataGet` declared: `dom/raw.windowOnloadeddataGet` is declared and not built yet
+- `windowOnloadeddataSet` declared: `dom/raw.windowOnloadeddataSet` is declared and not built yet
+- `windowOnloadedmetadataGet` declared: `dom/raw.windowOnloadedmetadataGet` is declared and not built yet
+- `windowOnloadedmetadataSet` declared: `dom/raw.windowOnloadedmetadataSet` is declared and not built yet
+- `windowOnloadendGet` declared: `dom/raw.windowOnloadendGet` is declared and not built yet
+- `windowOnloadendSet` declared: `dom/raw.windowOnloadendSet` is declared and not built yet
+- `windowOnloadstartGet` declared: `dom/raw.windowOnloadstartGet` is declared and not built yet
+- `windowOnloadstartSet` declared: `dom/raw.windowOnloadstartSet` is declared and not built yet
+- `windowOnlostpointercaptureGet` declared: `dom/raw.windowOnlostpointercaptureGet` is declared and not built yet
+- `windowOnlostpointercaptureSet` declared: `dom/raw.windowOnlostpointercaptureSet` is declared and not built yet
+- `windowOnmessageGet` declared: `dom/raw.windowOnmessageGet` is declared and not built yet
+- `windowOnmessageSet` declared: `dom/raw.windowOnmessageSet` is declared and not built yet
+- `windowOnmessageerrorGet` declared: `dom/raw.windowOnmessageerrorGet` is declared and not built yet
+- `windowOnmessageerrorSet` declared: `dom/raw.windowOnmessageerrorSet` is declared and not built yet
+- `windowOnmousedownGet` declared: `dom/raw.windowOnmousedownGet` is declared and not built yet
+- `windowOnmousedownSet` declared: `dom/raw.windowOnmousedownSet` is declared and not built yet
+- `windowOnmouseenterGet` declared: `dom/raw.windowOnmouseenterGet` is declared and not built yet
+- `windowOnmouseenterSet` declared: `dom/raw.windowOnmouseenterSet` is declared and not built yet
+- `windowOnmouseleaveGet` declared: `dom/raw.windowOnmouseleaveGet` is declared and not built yet
+- `windowOnmouseleaveSet` declared: `dom/raw.windowOnmouseleaveSet` is declared and not built yet
+- `windowOnmousemoveGet` declared: `dom/raw.windowOnmousemoveGet` is declared and not built yet
+- `windowOnmousemoveSet` declared: `dom/raw.windowOnmousemoveSet` is declared and not built yet
+- `windowOnmouseoutGet` declared: `dom/raw.windowOnmouseoutGet` is declared and not built yet
+- `windowOnmouseoutSet` declared: `dom/raw.windowOnmouseoutSet` is declared and not built yet
+- `windowOnmouseoverGet` declared: `dom/raw.windowOnmouseoverGet` is declared and not built yet
+- `windowOnmouseoverSet` declared: `dom/raw.windowOnmouseoverSet` is declared and not built yet
+- `windowOnmouseupGet` declared: `dom/raw.windowOnmouseupGet` is declared and not built yet
+- `windowOnmouseupSet` declared: `dom/raw.windowOnmouseupSet` is declared and not built yet
+- `windowOnofflineGet` declared: `dom/raw.windowOnofflineGet` is declared and not built yet
+- `windowOnofflineSet` declared: `dom/raw.windowOnofflineSet` is declared and not built yet
+- `windowOnonlineGet` declared: `dom/raw.windowOnonlineGet` is declared and not built yet
+- `windowOnonlineSet` declared: `dom/raw.windowOnonlineSet` is declared and not built yet
+- `windowOnorientationchangeGet` declared: `dom/raw.windowOnorientationchangeGet` is declared and not built yet
+- `windowOnorientationchangeSet` declared: `dom/raw.windowOnorientationchangeSet` is declared and not built yet
+- `windowOnpagehideGet` declared: `dom/raw.windowOnpagehideGet` is declared and not built yet
+- `windowOnpagehideSet` declared: `dom/raw.windowOnpagehideSet` is declared and not built yet
+- `windowOnpageshowGet` declared: `dom/raw.windowOnpageshowGet` is declared and not built yet
+- `windowOnpageshowSet` declared: `dom/raw.windowOnpageshowSet` is declared and not built yet
+- `windowOnpauseGet` declared: `dom/raw.windowOnpauseGet` is declared and not built yet
+- `windowOnpauseSet` declared: `dom/raw.windowOnpauseSet` is declared and not built yet
+- `windowOnplayGet` declared: `dom/raw.windowOnplayGet` is declared and not built yet
+- `windowOnplaySet` declared: `dom/raw.windowOnplaySet` is declared and not built yet
+- `windowOnplayingGet` declared: `dom/raw.windowOnplayingGet` is declared and not built yet
+- `windowOnplayingSet` declared: `dom/raw.windowOnplayingSet` is declared and not built yet
+- `windowOnpointercancelGet` declared: `dom/raw.windowOnpointercancelGet` is declared and not built yet
+- `windowOnpointercancelSet` declared: `dom/raw.windowOnpointercancelSet` is declared and not built yet
+- `windowOnpointerdownGet` declared: `dom/raw.windowOnpointerdownGet` is declared and not built yet
+- `windowOnpointerdownSet` declared: `dom/raw.windowOnpointerdownSet` is declared and not built yet
+- `windowOnpointerenterGet` declared: `dom/raw.windowOnpointerenterGet` is declared and not built yet
+- `windowOnpointerenterSet` declared: `dom/raw.windowOnpointerenterSet` is declared and not built yet
+- `windowOnpointerleaveGet` declared: `dom/raw.windowOnpointerleaveGet` is declared and not built yet
+- `windowOnpointerleaveSet` declared: `dom/raw.windowOnpointerleaveSet` is declared and not built yet
+- `windowOnpointermoveGet` declared: `dom/raw.windowOnpointermoveGet` is declared and not built yet
+- `windowOnpointermoveSet` declared: `dom/raw.windowOnpointermoveSet` is declared and not built yet
+- `windowOnpointeroutGet` declared: `dom/raw.windowOnpointeroutGet` is declared and not built yet
+- `windowOnpointeroutSet` declared: `dom/raw.windowOnpointeroutSet` is declared and not built yet
+- `windowOnpointeroverGet` declared: `dom/raw.windowOnpointeroverGet` is declared and not built yet
+- `windowOnpointeroverSet` declared: `dom/raw.windowOnpointeroverSet` is declared and not built yet
+- `windowOnpointerupGet` declared: `dom/raw.windowOnpointerupGet` is declared and not built yet
+- `windowOnpointerupSet` declared: `dom/raw.windowOnpointerupSet` is declared and not built yet
+- `windowOnpopstateGet` declared: `dom/raw.windowOnpopstateGet` is declared and not built yet
+- `windowOnpopstateSet` declared: `dom/raw.windowOnpopstateSet` is declared and not built yet
+- `windowOnprogressGet` declared: `dom/raw.windowOnprogressGet` is declared and not built yet
+- `windowOnprogressSet` declared: `dom/raw.windowOnprogressSet` is declared and not built yet
+- `windowOnratechangeGet` declared: `dom/raw.windowOnratechangeGet` is declared and not built yet
+- `windowOnratechangeSet` declared: `dom/raw.windowOnratechangeSet` is declared and not built yet
+- `windowOnresetGet` declared: `dom/raw.windowOnresetGet` is declared and not built yet
+- `windowOnresetSet` declared: `dom/raw.windowOnresetSet` is declared and not built yet
+- `windowOnresizeGet` declared: `dom/raw.windowOnresizeGet` is declared and not built yet
+- `windowOnresizeSet` declared: `dom/raw.windowOnresizeSet` is declared and not built yet
+- `windowOnscrollGet` declared: `dom/raw.windowOnscrollGet` is declared and not built yet
+- `windowOnscrollSet` declared: `dom/raw.windowOnscrollSet` is declared and not built yet
+- `windowOnseekedGet` declared: `dom/raw.windowOnseekedGet` is declared and not built yet
+- `windowOnseekedSet` declared: `dom/raw.windowOnseekedSet` is declared and not built yet
+- `windowOnseekingGet` declared: `dom/raw.windowOnseekingGet` is declared and not built yet
+- `windowOnseekingSet` declared: `dom/raw.windowOnseekingSet` is declared and not built yet
+- `windowOnselectGet` declared: `dom/raw.windowOnselectGet` is declared and not built yet
+- `windowOnselectSet` declared: `dom/raw.windowOnselectSet` is declared and not built yet
+- `windowOnselectstartGet` declared: `dom/raw.windowOnselectstartGet` is declared and not built yet
+- `windowOnselectstartSet` declared: `dom/raw.windowOnselectstartSet` is declared and not built yet
+- `windowOnshowGet` declared: `dom/raw.windowOnshowGet` is declared and not built yet
+- `windowOnshowSet` declared: `dom/raw.windowOnshowSet` is declared and not built yet
+- `windowOnstalledGet` declared: `dom/raw.windowOnstalledGet` is declared and not built yet
+- `windowOnstalledSet` declared: `dom/raw.windowOnstalledSet` is declared and not built yet
+- `windowOnstorageGet` declared: `dom/raw.windowOnstorageGet` is declared and not built yet
+- `windowOnstorageSet` declared: `dom/raw.windowOnstorageSet` is declared and not built yet
+- `windowOnsubmitGet` declared: `dom/raw.windowOnsubmitGet` is declared and not built yet
+- `windowOnsubmitSet` declared: `dom/raw.windowOnsubmitSet` is declared and not built yet
+- `windowOnsuspendGet` declared: `dom/raw.windowOnsuspendGet` is declared and not built yet
+- `windowOnsuspendSet` declared: `dom/raw.windowOnsuspendSet` is declared and not built yet
+- `windowOntimeupdateGet` declared: `dom/raw.windowOntimeupdateGet` is declared and not built yet
+- `windowOntimeupdateSet` declared: `dom/raw.windowOntimeupdateSet` is declared and not built yet
+- `windowOntoggleGet` declared: `dom/raw.windowOntoggleGet` is declared and not built yet
+- `windowOntoggleSet` declared: `dom/raw.windowOntoggleSet` is declared and not built yet
+- `windowOntouchcancelGet` declared: `dom/raw.windowOntouchcancelGet` is declared and not built yet
+- `windowOntouchcancelSet` declared: `dom/raw.windowOntouchcancelSet` is declared and not built yet
+- `windowOntouchendGet` declared: `dom/raw.windowOntouchendGet` is declared and not built yet
+- `windowOntouchendSet` declared: `dom/raw.windowOntouchendSet` is declared and not built yet
+- `windowOntouchmoveGet` declared: `dom/raw.windowOntouchmoveGet` is declared and not built yet
+- `windowOntouchmoveSet` declared: `dom/raw.windowOntouchmoveSet` is declared and not built yet
+- `windowOntouchstartGet` declared: `dom/raw.windowOntouchstartGet` is declared and not built yet
+- `windowOntouchstartSet` declared: `dom/raw.windowOntouchstartSet` is declared and not built yet
+- `windowOntransitioncancelGet` declared: `dom/raw.windowOntransitioncancelGet` is declared and not built yet
+- `windowOntransitioncancelSet` declared: `dom/raw.windowOntransitioncancelSet` is declared and not built yet
+- `windowOntransitionendGet` declared: `dom/raw.windowOntransitionendGet` is declared and not built yet
+- `windowOntransitionendSet` declared: `dom/raw.windowOntransitionendSet` is declared and not built yet
+- `windowOntransitionrunGet` declared: `dom/raw.windowOntransitionrunGet` is declared and not built yet
+- `windowOntransitionrunSet` declared: `dom/raw.windowOntransitionrunSet` is declared and not built yet
+- `windowOntransitionstartGet` declared: `dom/raw.windowOntransitionstartGet` is declared and not built yet
+- `windowOntransitionstartSet` declared: `dom/raw.windowOntransitionstartSet` is declared and not built yet
+- `windowOnunloadGet` declared: `dom/raw.windowOnunloadGet` is declared and not built yet
+- `windowOnunloadSet` declared: `dom/raw.windowOnunloadSet` is declared and not built yet
+- `windowOnvolumechangeGet` declared: `dom/raw.windowOnvolumechangeGet` is declared and not built yet
+- `windowOnvolumechangeSet` declared: `dom/raw.windowOnvolumechangeSet` is declared and not built yet
+- `windowOnvrdisplayactivateGet` declared: `dom/raw.windowOnvrdisplayactivateGet` is declared and not built yet
+- `windowOnvrdisplayactivateSet` declared: `dom/raw.windowOnvrdisplayactivateSet` is declared and not built yet
+- `windowOnvrdisplayconnectGet` declared: `dom/raw.windowOnvrdisplayconnectGet` is declared and not built yet
+- `windowOnvrdisplayconnectSet` declared: `dom/raw.windowOnvrdisplayconnectSet` is declared and not built yet
+- `windowOnvrdisplaydeactivateGet` declared: `dom/raw.windowOnvrdisplaydeactivateGet` is declared and not built yet
+- `windowOnvrdisplaydeactivateSet` declared: `dom/raw.windowOnvrdisplaydeactivateSet` is declared and not built yet
+- `windowOnvrdisplaydisconnectGet` declared: `dom/raw.windowOnvrdisplaydisconnectGet` is declared and not built yet
+- `windowOnvrdisplaydisconnectSet` declared: `dom/raw.windowOnvrdisplaydisconnectSet` is declared and not built yet
+- `windowOnvrdisplaypresentchangeGet` declared: `dom/raw.windowOnvrdisplaypresentchangeGet` is declared and not built yet
+- `windowOnvrdisplaypresentchangeSet` declared: `dom/raw.windowOnvrdisplaypresentchangeSet` is declared and not built yet
+- `windowOnwaitingGet` declared: `dom/raw.windowOnwaitingGet` is declared and not built yet
+- `windowOnwaitingSet` declared: `dom/raw.windowOnwaitingSet` is declared and not built yet
+- `windowOnwebkitanimationendGet` declared: `dom/raw.windowOnwebkitanimationendGet` is declared and not built yet
+- `windowOnwebkitanimationendSet` declared: `dom/raw.windowOnwebkitanimationendSet` is declared and not built yet
+- `windowOnwebkitanimationiterationGet` declared: `dom/raw.windowOnwebkitanimationiterationGet` is declared and not built yet
+- `windowOnwebkitanimationiterationSet` declared: `dom/raw.windowOnwebkitanimationiterationSet` is declared and not built yet
+- `windowOnwebkitanimationstartGet` declared: `dom/raw.windowOnwebkitanimationstartGet` is declared and not built yet
+- `windowOnwebkitanimationstartSet` declared: `dom/raw.windowOnwebkitanimationstartSet` is declared and not built yet
+- `windowOnwebkittransitionendGet` declared: `dom/raw.windowOnwebkittransitionendGet` is declared and not built yet
+- `windowOnwebkittransitionendSet` declared: `dom/raw.windowOnwebkittransitionendSet` is declared and not built yet
+- `windowOnwheelGet` declared: `dom/raw.windowOnwheelGet` is declared and not built yet
+- `windowOnwheelSet` declared: `dom/raw.windowOnwheelSet` is declared and not built yet
+- `windowOpen` declared: `dom/raw.windowOpen` is declared and not built yet
+- `windowOpenerGet` declared: `dom/raw.windowOpenerGet` is declared and not built yet
+- `windowOpenerSet` declared: `dom/raw.windowOpenerSet` is declared and not built yet
+- `windowOuterHeightGet` declared: `dom/raw.windowOuterHeightGet` is declared and not built yet
+- `windowOuterHeightSet` declared: `dom/raw.windowOuterHeightSet` is declared and not built yet
+- `windowOuterWidthGet` declared: `dom/raw.windowOuterWidthGet` is declared and not built yet
+- `windowOuterWidthSet` declared: `dom/raw.windowOuterWidthSet` is declared and not built yet
+- `windowPaintWorkletGet` declared: `dom/raw.windowPaintWorkletGet` is declared and not built yet
+- `windowParentGet` declared: `dom/raw.windowParentGet` is declared and not built yet
+- `windowPersonalbarGet` declared: `dom/raw.windowPersonalbarGet` is declared and not built yet
+- `windowPostMessage` declared: `dom/raw.windowPostMessage` is declared and not built yet
+- `windowRequestIdleCallback` declared: `dom/raw.windowRequestIdleCallback` is declared and not built yet
+- `windowScreenXGet` declared: `dom/raw.windowScreenXGet` is declared and not built yet
+- `windowScreenXSet` declared: `dom/raw.windowScreenXSet` is declared and not built yet
+- `windowScreenYGet` declared: `dom/raw.windowScreenYGet` is declared and not built yet
+- `windowScreenYSet` declared: `dom/raw.windowScreenYSet` is declared and not built yet
+- `windowScrollbarsGet` declared: `dom/raw.windowScrollbarsGet` is declared and not built yet
+- `windowSpeechSynthesisGet` declared: `dom/raw.windowSpeechSynthesisGet` is declared and not built yet
+- `windowStatusbarGet` declared: `dom/raw.windowStatusbarGet` is declared and not built yet
+- `windowToolbarGet` declared: `dom/raw.windowToolbarGet` is declared and not built yet
+- `windowTopGet` declared: `dom/raw.windowTopGet` is declared and not built yet
+- `windowVisualViewportGet` declared: `dom/raw.windowVisualViewportGet` is declared and not built yet
+
 ### `tsllvm:gfx`: 32 of 32 built
 
 
@@ -3285,7 +4228,7 @@ which is the `conformance` group's question.
 - `setAudioStreamCallback` declared: `gfx/raw/audio.setAudioStreamCallback` is declared and not built yet
 - `unloadWaveSamples` declared: `gfx/raw/audio.unloadWaveSamples` is declared and not built yet
 
-### `tsllvm:gfx/raw/core`: 217 of 230 built
+### `tsllvm:gfx/raw/core`: 219 of 232 built
 
 - `getWindowHandle` declared: `gfx/raw/core.getWindowHandle` is declared and not built yet
 - `memAlloc` declared: `gfx/raw/core.memAlloc` is declared and not built yet
@@ -3315,14 +4258,14 @@ which is the `conformance` group's question.
 ### `tsllvm:gfx/raw/shapes`: 75 of 75 built
 
 
-### `tsllvm:gfx/raw/text`: 75 of 79 built
+### `tsllvm:gfx/raw/text`: 77 of 81 built
 
 - `textFormat` declared: `gfx/raw/text.textFormat` is declared and not built yet
 - `unloadCodepoints` declared: `gfx/raw/text.unloadCodepoints` is declared and not built yet
 - `unloadTextLines` declared: `gfx/raw/text.unloadTextLines` is declared and not built yet
 - `unloadUTF8` declared: `gfx/raw/text.unloadUTF8` is declared and not built yet
 
-### `tsllvm:gfx/raw/textures`: 130 of 132 built
+### `tsllvm:gfx/raw/textures`: 131 of 133 built
 
 - `unloadImageColors` declared: `gfx/raw/textures.unloadImageColors` is declared and not built yet
 - `unloadImagePalette` declared: `gfx/raw/textures.unloadImagePalette` is declared and not built yet

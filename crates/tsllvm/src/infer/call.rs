@@ -2060,6 +2060,54 @@ impl<'a> Infer<'a> {
             }
             return Ty::Controller;
         }
+        // `new WebAssembly.Memory({ initial, maximum, shared })`, the
+        // descriptor written out here so the pages are numbers the builder
+        // reads: a memory a program makes is what a module imports through
+        // a source file's export.
+        if cname == "WebAssembly.Memory" {
+            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
+                self.err(n.span, "`new WebAssembly.Memory` takes a descriptor: `{ initial, maximum }`");
+                return Ty::WasmMemory;
+            };
+            let Expression::ObjectExpression(o) = unparen(e) else {
+                self.err(e.span(), "a `WebAssembly.Memory` descriptor has to be written out here, as `{ initial: 1 }`");
+                return Ty::WasmMemory;
+            };
+            let mut initial = false;
+            let mut maximum = false;
+            let mut shared = false;
+            for p in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    self.err(e.span(), "a `WebAssembly.Memory` descriptor with a spread in it cannot be read here");
+                    continue;
+                };
+                let name = p.key.static_name().map(|n| n.to_string()).unwrap_or_default();
+                match name.as_str() {
+                    "initial" | "maximum" => {
+                        let got = self.tc_expr(&p.value, Some(&Ty::Num));
+                        if !got.inner().is_num() {
+                            self.err(p.value.span(), format!("`{name}` is a number of pages; this is a {}", self.a.show(&got)));
+                        }
+                        if name == "initial" { initial = true } else { maximum = true }
+                    }
+                    "shared" => {
+                        let got = self.tc_expr(&p.value, Some(&Ty::Bool));
+                        if got.inner() != &Ty::Bool {
+                            self.err(p.value.span(), "`shared` is a boolean");
+                        }
+                        shared = matches!(&p.value, Expression::BooleanLiteral(b) if b.value);
+                    }
+                    other => self.err(p.span, format!("`{other}` is not a `WebAssembly.Memory` descriptor field")),
+                }
+            }
+            if !initial {
+                self.err(e.span(), "a `WebAssembly.Memory` descriptor needs `initial`");
+            }
+            if shared && !maximum {
+                self.err(e.span(), "a shared `WebAssembly.Memory` needs a `maximum`, as node requires");
+            }
+            return Ty::WasmMemory;
+        }
         // `new TextDecoder(label, { fatal, ignoreBOM })`. The label is checked
         // at run time against the Encoding Standard's own table, because a
         // program may compute one; what is checked here is that it is a string
@@ -3480,7 +3528,15 @@ impl<'a> Infer<'a> {
         let Some(flat) = self.flat_arguments(&n.arguments, n.span) else {
             return Ty::Class(cname);
         };
-        if flat.len() < min || flat.len() > params.len() {
+        // The signatures declared beside the constructor say which argument
+        // lists `new X` accepts, exactly as a method's overloads do. The
+        // implementation still governs what runs and the object's layout: its
+        // parameter list is the union of theirs, so a call one of these
+        // accepts is one it accepts too, and the arity below is the
+        // implementation's own, which a matched signature has already
+        // answered.
+        let matched = self.ctor_overloads(&cname, &flat, n.span);
+        if matched != Some(true) && (flat.len() < min || flat.len() > params.len()) {
             self.err(
                 n.span,
                 format!(
@@ -5352,8 +5408,14 @@ impl<'a> Infer<'a> {
                     Some(e) => match self.module_of(e) {
                         Some(Dep::Wasm(w)) => {
                             let inst = &self.a.wasm[w as usize];
-                            if inst.module.export(want).is_none() {
-                                let path = inst.path.clone();
+                            let path = inst.path.clone();
+                            // A component exports `wasi:cli/run`, which is
+                            // what `start` calls; it has no reactor half.
+                            if inst.entry.is_some() {
+                                if want != "_start" {
+                                    self.err(m.span, format!("{path} is a command component, which has a `run` and no `_initialize`"));
+                                }
+                            } else if inst.module.export(want).is_none() {
                                 self.err(m.span, format!("{path} exports no `{want}`"));
                             }
                         }
@@ -5365,6 +5427,32 @@ impl<'a> Infer<'a> {
                     None => self.err(c.span, format!("`{prop}` needs the module to run")),
                 }
                 return Ty::Void;
+            }
+            // `wasi.handle(m, request)` names a component the same way, and
+            // takes one ordinary argument after it.
+            if recv.inner() == &Ty::Wasi && prop == "handle" {
+                match c.arguments.first().and_then(|a| a.as_expression()) {
+                    Some(e) => match self.module_of(e) {
+                        Some(Dep::Wasm(w)) => {
+                            let inst = &self.a.wasm[w as usize];
+                            if !matches!(&inst.entry, Some(en) if en.kind == crate::wasm::EntryKind::Handle) {
+                                self.err(m.span, format!("{} exports no `wasi:http/handler`", inst.path));
+                            }
+                        }
+                        _ => self.err(e.span(), "`handle` takes a `.wasm` component imported as a namespace"),
+                    },
+                    None => self.err(c.span, "`handle` needs the component and the request"),
+                }
+                match c.arguments.get(1).and_then(|a| a.as_expression()) {
+                    Some(e) => {
+                        let got = self.tc_expr(e, Some(&Ty::Request));
+                        if got.inner() != &Ty::Request && got != Ty::Error {
+                            self.err(e.span(), format!("`handle` takes a `Request`; this is a {}", self.a.show(&got)));
+                        }
+                    }
+                    None => self.err(c.span, "`handle` needs the request to hand the component"),
+                }
+                return Ty::Promise(Box::new(Ty::Response));
             }
             // Every receiver surface is in the table now, so this is the only
             // place a method's signature comes from. A type the table does not
@@ -5572,14 +5660,32 @@ impl<'a> Infer<'a> {
             if let Some(t) = self.tc_generic_method_call(c, &cname, &prop, hint) {
                 return t;
             }
-            self.check_overload_set(c, &prop, &format!("{cname}.{prop}"));
             let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
             else {
+                self.check_overload_set(c, &prop, &format!("{cname}.{prop}"));
                 self.err(m.span, format!("`{cname}` has no method `{prop}`"));
                 return Ty::Error;
             };
             let what = format!("`{cname}.{prop}`");
-            return self.tc_sig_call(c, &sig, &what);
+            // The overload the call matched answers, as a function's does:
+            // `createElement("button")` is an `HTMLButtonElement` by its own
+            // declaration and an `HTMLElement` by the implementation's, and
+            // the implementation's is the one with a body to call. The
+            // arguments are still checked against the implementation, which
+            // is what compiles a callback among them: checking them against
+            // the overload instead gave `node:test`'s sync callback the
+            // async overload's shape and ran its hooks a tick late.
+            let picked = self.matching_overload_set(c, &prop, &format!("{cname}.{prop}"));
+            let answered = self.tc_sig_call(c, &sig, &what);
+            if let Some(picked) = picked {
+                let ret = self.inferred_call_result(&sig);
+                let narrow = overload_result(&sig, &picked);
+                if narrow != ret {
+                    self.record_narrow_result(c.node_id(), c.span, &ret, &narrow);
+                    return if make_opt { narrow.opt() } else { narrow };
+                }
+            }
+            return answered;
         }
 
         if let Expression::Identifier(id) = &c.callee {
@@ -5755,10 +5861,11 @@ impl<'a> Infer<'a> {
                         ArgumentTypes { params: &picked.params, min_args: picked.min_args, rest: picked.rest },
                         Some(ArgumentTypes { params: &sig.params, min_args: sig.min_args, rest: sig.rest }), &what);
                     let ret = self.inferred_call_result(&sig);
-                    if picked.ret != ret {
-                        self.record_narrow_result(c.node_id(), c.span, &ret, &picked.ret);
+                    let narrow = overload_result(&sig, &picked);
+                    if narrow != ret {
+                        self.record_narrow_result(c.node_id(), c.span, &ret, &narrow);
                     }
-                    return picked.ret;
+                    return narrow;
                 }
                 return self.tc_sig_call(c, &sig, &what);
             }
@@ -6285,6 +6392,51 @@ impl<'a> Infer<'a> {
         inst
     }
 
+    /// A construction against the signatures a class declares beside its
+    /// constructor: `Some(true)` where one took these arguments, `Some(false)`
+    /// where the class declares some and none did, which it has said, and
+    /// `None` where the class declares none and the implementation is the
+    /// whole of what it accepts.
+    fn ctor_overloads(
+        &mut self, cname: &str, flat: &[Flat<'a>], span: Span,
+    ) -> Option<bool> {
+        let overloads = self.a.overloads.get(&format!("{cname}.constructor"))?.clone();
+        // A spread stands for however many arguments it holds, so there is no
+        // count here to match a signature against.
+        let args: Vec<&'a Expression<'a>> = flat
+            .iter()
+            .filter_map(|f| match f {
+                Flat::Expr(e) => Some(*e),
+                _ => None,
+            })
+            .collect();
+        if args.len() != flat.len() {
+            return None;
+        }
+        let (fits, got) = self.overload_fit(&args, &overloads, None);
+        if fits.is_some() {
+            return Some(true);
+        }
+        let shapes: Vec<String> = overloads
+            .iter()
+            .map(|o| {
+                let ps: Vec<String> =
+                    o.params.iter().map(|p| self.a.show(p).to_string()).collect();
+                format!("({})", ps.join(", "))
+            })
+            .collect();
+        let shown: Vec<String> = got.iter().map(|g| self.a.show(g).to_string()).collect();
+        self.err(
+            span,
+            format!(
+                "no overload of `new {cname}` takes ({}); it is declared as {}",
+                shown.join(", "),
+                shapes.join(" and ")
+            ),
+        );
+        Some(false)
+    }
+
     /// A call against the signatures an overload set declares.
     ///
     /// The implementation still governs what runs and its storage layout:
@@ -6790,4 +6942,17 @@ fn unparen<'a>(mut e: &'a Expression<'a>) -> &'a Expression<'a> {
         e = &p.expression;
     }
     e
+}
+
+/// What a call answers under the overload it matched. An overload's return
+/// is recorded as written and unwrapped where the declaration is `async`,
+/// the way a signature's own is, so it is wrapped here as `call_result`
+/// wraps the signature's: `async test(): Promise<void>;` matched answers
+/// the promise, and an `await` on it waits.
+fn overload_result(sig: &FnSig, picked: &Overload) -> Ty {
+    if sig.is_async && !sig.is_generator && !matches!(picked.ret, Ty::Promise(_)) {
+        Ty::Promise(Box::new(picked.ret.clone()))
+    } else {
+        picked.ret.clone()
+    }
 }

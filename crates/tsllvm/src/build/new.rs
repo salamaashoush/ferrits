@@ -247,6 +247,15 @@ impl<'a> Builder<'a> {
         Ok(Operand::Const(Const::Undef))
     }
 
+    /// A page count off a descriptor written out at the call, as the integer
+    /// the runtime takes, or nothing where it was not written.
+    fn pages_option(&mut self, opts: Option<&'a Expression<'a>>, key: &str) -> R<Option<Operand>> {
+        let Some(v) = opts.and_then(|e| self.named_option(e, key)) else { return Ok(None) };
+        let (rv, ty, repr) = self.expr(v)?;
+        let (rv, ty, repr) = self.convert(rv, ty, repr, &Ty::Num, Repr::Int);
+        Ok(Some(self.materialise(rv, ty, repr)))
+    }
+
     /// One named property off an options object written out at the call, or
     /// nothing where it was not written.
     ///
@@ -421,7 +430,7 @@ impl<'a> Builder<'a> {
             let impure = self.rest_impure(n.arguments.iter().map(|a| a.as_expression()));
             let ctor = self.snapshot(ctor, &ty, repr, impure);
             let reprs = vec![Repr::F64; sig.params.len()];
-            let packed = self.lower_arguments(&n.arguments, n.span, &sig.params, &reprs, sig.rest)?;
+            let packed = self.lower_arguments(&n.arguments, n.span, &sig.params, &reprs, sig.rest, false)?;
             let mut args = packed.values;
             self.pad_closure_args(&mut args, &sig.params);
             let count = packed.count;
@@ -552,6 +561,18 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call_pure("ts_signal_new");
             self.used_rt.insert("ts_signal_new");
             return Ok((rv, Ty::Controller, Repr::F64));
+        }
+        // `new WebAssembly.Memory({ initial, maximum, shared })`: the pages
+        // as integers, a maximum left off being the whole 32-bit space,
+        // which is what the reader gives a module's own memory too.
+        if cname == "WebAssembly.Memory" {
+            let opts = n.arguments.first().and_then(|a| a.as_expression());
+            let initial = self.pages_option(opts, "initial")?.unwrap_or(Operand::Const(Const::Int(0)));
+            let maximum = self.pages_option(opts, "maximum")?.unwrap_or(Operand::Const(Const::Int(65536)));
+            let shared = self.literal_flag(opts, "shared", n.span)?;
+            let helper = if shared { "ts_wasm_mem_new_shared" } else { "ts_wasm_mem_new" };
+            let rv = self.rt_call(helper, vec![initial, maximum], Ty::WasmMemory, Repr::F64);
+            return Ok((rv, Ty::WasmMemory, Repr::F64));
         }
         // `new TextDecoder(label, { fatal, ignoreBOM })`. The options are read
         // off the literal here and passed as the two flags they are, so the
@@ -1497,7 +1518,7 @@ impl<'a> Builder<'a> {
             // here is allocate `len` zeroed slots, and zero is the same eight
             // bytes whether the program holds its numbers as doubles or as
             // integers.
-            let (size, _) = elem.layout(elem_repr);
+            let (size, _) = elem.layout(elem_repr, self.a.target);
             let len = match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let (lrv, lty, lrepr) = self.expr(e)?;
@@ -1593,20 +1614,12 @@ impl<'a> Builder<'a> {
         if cname == "Map" || cname == "Set" {
             let node = n.node_id();
             let ty = self.node_ty(node);
-            // The runtime keeps the three kinds of key apart, because hashing
-            // and comparing them are different operations: a number by value,
-            // a string by its bytes, and anything else by identity, which is
-            // what the specification says two objects are equal by.
             let kty = match ty.inner() {
                 Ty::Map(k, _) => (**k).clone(),
                 Ty::Set(t) => (**t).clone(),
                 _ => Ty::Void,
             };
-            let kind: i64 = match &kty {
-                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 1,
-                Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) => 0,
-                _ => 2,
-            };
+            let kind = crate::build::lower::collection::key_kind(&kty);
             // An object key is counted like any other thing the map holds, so
             // it needs its operations; a number or a string needs none.
             let kops = if kind == 2 {
@@ -1688,7 +1701,7 @@ impl<'a> Builder<'a> {
         n: &'a NewExpression<'a>,
     ) -> R<Vec<Operand>> {
         let params = info.ctor.clone().unwrap_or_default();
-        let packed = self.lower_arguments(&n.arguments, n.span, &params, &info.ctor_repr, false)?;
+        let packed = self.lower_arguments(&n.arguments, n.span, &params, &info.ctor_repr, false, false)?;
         let mut args = packed.values;
         // A caller that left optional arguments off still has to pass slots for
         // them, plus the count, so the constructor can apply its defaults.
@@ -1744,26 +1757,42 @@ impl<'a> Builder<'a> {
         ty: &Ty,
         span: Span,
     ) -> R<()> {
-        let Ty::Class(cname) = ty.inner().clone() else {
-            return err(self.file, span, "a result slot has to be a class");
-        };
-        let Some(info) = self.a.classes.get(&cname).cloned() else {
-            return err(self.file, span, format!("`{cname}` has no layout"));
+        let (owner, fields): (FieldOwner, Vec<(Ty, Repr)>) = match ty.inner().clone() {
+            Ty::Class(cname) => {
+                let Some(info) = self.a.classes.get(&cname).cloned() else {
+                    return err(self.file, span, format!("`{cname}` has no layout"));
+                };
+                (FieldOwner::Class(cname), info.fields.iter().map(|f| (f.ty.clone(), f.repr)).collect())
+            }
+            Ty::Shape(idx) => {
+                let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+                    return err(self.file, span, "unknown object layout");
+                };
+                (FieldOwner::Shape(idx), shape.fields.iter().map(|f| (f.ty.clone(), f.repr)).collect())
+            }
+            _ => return err(self.file, span, "a result slot has to be a class or a layout"),
         };
         let Some(base) = src.local() else {
             return err(self.file, span, "this answer is not supported yet in the MIR builder");
         };
-        let owner = FieldOwner::Class(cname);
-        for (i, f) in info.fields.iter().enumerate() {
+        for (i, (fty, frepr)) in fields.iter().enumerate() {
             let load = self.into_temp(
                 RValue::Load(Place::Field { base, index: i as u32, owner: owner.clone() }),
-                f.ty.clone(),
-                f.repr,
+                fty.clone(),
+                *frepr,
             );
             self.emit(StmtKind::Assign(
                 Place::Field { base: slot, index: i as u32, owner: owner.clone() },
                 RValue::Use(load),
             ));
+        }
+        if let Some(at) = self.presence_of(&owner) {
+            let bits = self.into_temp(
+                RValue::Load(Place::Field { base, index: at, owner: owner.clone() }),
+                Ty::Num,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Assign(Place::Field { base: slot, index: at, owner }, RValue::Use(bits)));
         }
         Ok(())
     }

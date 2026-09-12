@@ -35,11 +35,23 @@ struct TsQueue {
 // race that `--rc-check` cannot see. Carry plain bytes across and build the
 // counted value in `done`.
 struct TsWork {
-  void (*run)(TsWork *w);
+  // Eight-aligned whatever a pointer is, because every piece of work is the
+  // first member of a struct holding an `int64_t` or a `double`, and the cast
+  // from the work back to its struct has to be to something at least as
+  // aligned; on wasm32 four pointers alone would not be.
+  _Alignas(8) void (*run)(TsWork *w);
   void (*done)(TsWork *w);
   TsQueue *home;
   TsWork *next;
 };
+
+// The record a piece of work is the head of, which is where `run` and `done`
+// start. Every record puts its `TsWork` first and is allocated as the record,
+// so the head has the record's alignment whatever the work's own is. Said
+// through `void *` because the direct cast is one `-Wcast-align` reads as
+// narrowing to wider, which it does on wasm32 for a record holding a socket
+// address: wasi-libc aligns every `sockaddr` to sixteen.
+#define tsi_work_record(T, w) ((T *)(void *)(w))
 
 // Answers zero when the work could not be started, in which case the caller
 // still owns `w` and has to settle whatever was waiting on it. `home` is set

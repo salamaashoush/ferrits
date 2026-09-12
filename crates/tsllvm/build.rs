@@ -60,7 +60,9 @@ fn main() {
         // `U_MISSING_RESOURCE_ERROR`. One little-endian package serves every
         // LE target, so unlike an object it is packed once rather than per
         // target.
-        matches!(ext, "c" | "h" | "cc" | "cpp" | "S" | "inc" | "dat")
+        // `js` and `html` are the browser target's host, written beside a
+        // module rather than compiled: the page is the runtime there.
+        matches!(ext, "c" | "h" | "cc" | "cpp" | "S" | "inc" | "dat" | "js" | "html")
             || name.starts_with("LICENSE")
             || name == "NOTICE"
     });

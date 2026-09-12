@@ -74,7 +74,12 @@ typedef struct {
 typedef struct {
   double index;
   TsString *input;
-  int64_t isWordLike;
+  // A byte, which is what the shape's `i1` takes in a struct, so the field
+  // after it lands where the emitter puts it on every pointer width: at
+  // twenty-four with eight-byte pointers and at sixteen with four. A word
+  // here matched on x86-64 by padding and put `segment` eight bytes past
+  // where a wasm32 program read it.
+  bool isWordLike;
   TsString *segment;
 } TsRecWordSegment;
 
@@ -1030,7 +1035,7 @@ static int tsi_str_before(const void *a, const void *b) {
 /// standard's lists have each value once.
 static void tsi_push_name(TsArray *out, const char *name) {
   TsString *s = ts_str_new_lit(name);
-  memcpy(ts_array_push_slot(out), &s, 8);
+  ts_store_ptr(ts_array_push_slot(out), s);
 }
 
 /// `Intl.supportedValuesOf(key)`, which is the one member here that answers
@@ -1042,7 +1047,7 @@ static void tsi_push_name(TsArray *out, const char *name) {
 /// it, which is what node answers.
 TsArray *ts_intl_supported_values(TsString *key) {
   const char *want = tsi_cstr(key);
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   UErrorCode err = U_ZERO_ERROR;
   UEnumeration *values = NULL;
   const char *legacy_key = NULL;
@@ -1101,7 +1106,7 @@ TsArray *ts_intl_supported_values(TsString *key) {
   }
   if (values) uenum_close(values);
   if (out->len > 1) {
-    qsort(out->data, (size_t)out->len, 8, tsi_str_before);
+    qsort(out->data, (size_t)out->len, sizeof(void *), tsi_str_before);
   }
   // The enumerations may name a value twice, and the standard's lists hold
   // each once.
@@ -1120,18 +1125,18 @@ TsArray *ts_intl_supported_values(TsString *key) {
 
 TsArray *ts_intl_canonical_one(TsString *tag) {
   tsi_check_tag(tag);
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   TsString *one = tsi_canonical_str(tag);
-  memcpy(ts_array_push_slot(out), &one, 8);
+  ts_store_ptr(ts_array_push_slot(out), one);
   return out;
 }
 
 TsArray *ts_intl_canonical_many(TsArray *tags) {
   tsi_check_tags(tags);
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   for (int64_t i = 0; tags && i < tags->len; i++) {
     TsString *one = tsi_canonical_str(((TsString **)(void *)tags->data)[i]);
-    memcpy(ts_array_push_slot(out), &one, 8);
+    ts_store_ptr(ts_array_push_slot(out), one);
   }
   return out;
 }
@@ -1164,22 +1169,22 @@ static int tsi_has_data(TsString *tag, int surface) {
 
 static TsArray *tsi_supported_one(TsString *tag, int surface) {
   tsi_check_tag(tag);
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   if (tsi_has_data(tag, surface)) {
     TsString *one = tsi_canonical_str(tag);
-    memcpy(ts_array_push_slot(out), &one, 8);
+    ts_store_ptr(ts_array_push_slot(out), one);
   }
   return out;
 }
 
 static TsArray *tsi_supported_many(TsArray *tags, int surface) {
   tsi_check_tags(tags);
-  TsArray *out = ts_array_new(8, 0, &ts_elem_str);
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
   for (int64_t i = 0; tags && i < tags->len; i++) {
     TsString *tag = ((TsString **)(void *)tags->data)[i];
     if (tsi_has_data(tag, surface)) {
       TsString *one = tsi_canonical_str(tag);
-      memcpy(ts_array_push_slot(out), &one, 8);
+      ts_store_ptr(ts_array_push_slot(out), one);
     }
   }
   return out;
@@ -1245,7 +1250,7 @@ static void tsi_push_part(TsArray *out, const char *type, const UChar *text, int
   r->type = ts_str_new_lit(type);
   r->value = tsi_from_utf16(text, n);
   void *p = r;
-  memcpy(ts_array_push_slot(out), &p, 8);
+  ts_store_ptr(ts_array_push_slot(out), p);
 }
 
 /// One field ICU reported, as where it sits and what node calls it.
@@ -1320,7 +1325,7 @@ static int32_t tsi_owner(const TsiSpans *s, int32_t at) {
 /// what an Arabic negative's leading U+061C is in every engine.
 static TsArray *tsi_flatten_parts(const UChar *text, int32_t len, const TsiSpans *s,
                                   const TsElemOps *ops) {
-  TsArray *out = ts_array_new(8, 0, ops);
+  TsArray *out = ts_array_new(tsi_elem_width(ops), 0, ops);
   int32_t at = 0;
   while (at < len) {
     int32_t owner = tsi_owner(s, at);
@@ -1956,7 +1961,7 @@ TsArray *ts_intl_number_range_parts(TsNumberFormat *f, double from, double to,
   ucfpos_close(pos);
   TsiRangeSides sides;
   tsi_range_sides(v, &spans, &sides);
-  TsArray *out = ts_array_new(8, 0, ops);
+  TsArray *out = ts_array_new(tsi_elem_width(ops), 0, ops);
   int32_t at = 0;
   while (at < len) {
     int32_t owner = tsi_owner(&spans, at);
@@ -1971,7 +1976,7 @@ TsArray *ts_intl_number_range_parts(TsNumberFormat *f, double from, double to,
     r->value = tsi_from_utf16(text + at, stop - at);
     r->source = ts_str_new_lit(side);
     void *p = r;
-    memcpy(ts_array_push_slot(out), &p, 8);
+    ts_store_ptr(ts_array_push_slot(out), p);
     at = stop;
   }
   tsi_spans_close(&spans);
@@ -2145,7 +2150,7 @@ static const char *tsi_list_field(int32_t field, double unused) {
 
 TsArray *ts_intl_list_parts(TsListFormat *f, TsArray *items, const TsElemOps *ops) {
   const UFormattedValue *v = tsi_list_value(f, items);
-  if (!v) return ts_array_new(8, 0, ops);
+  if (!v) return ts_array_new(tsi_elem_width(ops), 0, ops);
   return tsi_value_parts(v, UFIELD_CATEGORY_LIST, tsi_list_field, 0, ops);
 }
 
@@ -2257,11 +2262,11 @@ TsArray *ts_intl_plural_categories(TsPluralRules *p, const TsElemOps *ops) {
     }
   }
   if (keywords) uenum_close(keywords);
-  TsArray *out = ts_array_new(8, 0, ops);
+  TsArray *out = ts_array_new(tsi_elem_width(ops), 0, ops);
   for (int i = 0; i < 6; i++) {
     if (!have[i]) continue;
     TsString *name = ts_str_new_lit(ORDER[i]);
-    memcpy(ts_array_push_slot(out), &name, 8);
+    ts_store_ptr(ts_array_push_slot(out), name);
   }
   return out;
 }
@@ -2709,7 +2714,7 @@ TsArray *ts_intl_reltime_parts(TsRelativeFormat *f, double value, TsString *unit
     tsi_span(&spans, from, to, tsi_number_field(ucfpos_getField(pos, &err), value));
   }
   if (pos) ucfpos_close(pos);
-  TsArray *out = ts_array_new(8, 0, ops);
+  TsArray *out = ts_array_new(tsi_elem_width(ops), 0, ops);
   int32_t at = 0;
   while (at < len) {
     int32_t owner = tsi_owner(&spans, at);
@@ -2729,7 +2734,7 @@ TsArray *ts_intl_reltime_parts(TsRelativeFormat *f, double value, TsString *unit
       r->present |= TSI_REL_HAS_UNIT;
     }
     void *p = r;
-    memcpy(ts_array_push_slot(out), &p, 8);
+    ts_store_ptr(ts_array_push_slot(out), p);
     at = stop;
   }
   tsi_spans_close(&spans);
@@ -3873,7 +3878,7 @@ TsArray *ts_intl_datetime_range_parts(TsDateTimeFormat *f, double from, double t
     }
     if (pos) ucfpos_close(pos);
   }
-  TsArray *out = ts_array_new(8, 0, ops);
+  TsArray *out = ts_array_new(tsi_elem_width(ops), 0, ops);
   int32_t at = 0;
   while (at < take) {
     int32_t owner = tsi_owner(&fields, at);
@@ -3888,7 +3893,7 @@ TsArray *ts_intl_datetime_range_parts(TsDateTimeFormat *f, double from, double t
     r->value = tsi_from_utf16(text + at, stop - at);
     r->source = ts_str_new_lit(side < 0 ? "shared" : sides.at[side].type);
     void *p = r;
-    memcpy(ts_array_push_slot(out), &p, 8);
+    ts_store_ptr(ts_array_push_slot(out), p);
     at = stop;
   }
   tsi_spans_close(&fields);
@@ -4068,13 +4073,13 @@ static void *tsi_segment_record(const TsSegments *s, int32_t from, int32_t to,
 
 /// Every segment, which is what `for...of` and a spread both walk.
 TsArray *ts_intl_segments_all(TsSegments *s, const TsElemOps *ops) {
-  TsArray *out = ts_array_new(8, 0, ops);
+  TsArray *out = ts_array_new(tsi_elem_width(ops), 0, ops);
   UBreakIterator *b = tsi_break_open(s);
   int32_t from = ubrk_first(b);
   for (int32_t to = ubrk_next(b); to != UBRK_DONE; from = to, to = ubrk_next(b)) {
     int32_t status = ubrk_getRuleStatus(b);
     void *rec = tsi_segment_record(s, from, to, status != UBRK_WORD_NONE);
-    memcpy(ts_array_push_slot(out), &rec, 8);
+    ts_store_ptr(ts_array_push_slot(out), rec);
   }
   ubrk_close(b);
   return out;
@@ -4650,7 +4655,7 @@ TsArray *ts_intl_duration_parts(TsDurationFormat *f, double v0, double v1, doubl
     }
   }
   (void)joined;
-  TsArray *out = ts_array_new(8, 0, ops);
+  TsArray *out = ts_array_new(tsi_elem_width(ops), 0, ops);
   if (n == 0) return out;
   // One item is its own text, the list having nothing to put between.
   UChar result[1152];
@@ -4749,7 +4754,7 @@ TsArray *ts_intl_duration_parts(TsDurationFormat *f, double v0, double v1, doubl
       r->unit = NULL;
     }
     void *p = r;
-    memcpy(ts_array_push_slot(out), &p, 8);
+    ts_store_ptr(ts_array_push_slot(out), p);
     at = stop;
   }
   tsi_spans_close(&spans);

@@ -29,15 +29,19 @@ struct ArgumentPack<'s> {
     dynamic: Option<(LocalId, Vec<LocalId>)>,
     // Inclusive bounds on reachable positions; MAX represents an unbounded array.
     positions: (usize, usize),
+    /// Escape analysis proved the callee neither keeps nor resizes the rest
+    /// array, so it may be the frame's rather than the heap's.
+    frame: bool,
 }
 
 impl<'s> ArgumentPack<'s> {
-    fn new(params: &'s [Ty], reprs: &'s [Repr], rest: bool) -> Self {
+    fn new(params: &'s [Ty], reprs: &'s [Repr], rest: bool, frame: bool) -> Self {
         Self {
             params, reprs, rest: rest.then(|| params.last()).flatten().map(Ty::inner),
             fixed: params.len() - usize::from(rest), index: 0,
             count: Operand::Const(Const::Int(0)),
             out: Vec::new(), items: Vec::new(), array: None, dynamic: None, positions: (0, 0),
+            frame,
         }
     }
 
@@ -134,7 +138,7 @@ impl<'s> ArgumentPack<'s> {
         let array = b.into_temp(
             RValue::Array {
                 elem: elem.clone(), elem_repr: b.elem_r(elem),
-                items: std::mem::take(&mut self.items),
+                items: std::mem::take(&mut self.items), on_stack: false
             },
             Ty::Array(Box::new(elem.clone())), Repr::F64,
         );
@@ -207,7 +211,23 @@ impl<'s> ArgumentPack<'s> {
                 b.into_temp(RValue::Tuple { shape, items: self.items, length }, rest.clone(), Repr::F64)
             }
             Ty::Array(elem) => {
-                let array = self.array(b, elem);
+                // The array is the frame's only where it is built here from
+                // the written arguments, whole: a spread has already made it
+                // on the heap and pushed into it. Its elements have to be
+                // uncounted, since nothing releases what a frame array holds.
+                let array = if self.frame && self.array.is_none() && self.dynamic.is_none()
+                    && !crate::rc::runtime_counts(elem)
+                {
+                    b.into_temp(
+                        RValue::Array {
+                            elem: (**elem).clone(), elem_repr: b.elem_r(elem),
+                            items: std::mem::take(&mut self.items), on_stack: true,
+                        },
+                        Ty::Array(elem.clone()), Repr::F64,
+                    )
+                } else {
+                    self.array(b, elem)
+                };
                 let length = b.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
                 if self.dynamic.is_none() {
                     self.count = b.into_temp(RValue::Binary(BinOp::Add, length,
@@ -427,7 +447,8 @@ impl<'a> Builder<'a> {
     /// packed into the rest array, which is the same array JavaScript builds
     /// for a rest parameter.
     fn args_for(&mut self, c: &'a CallExpression<'a>, sig: &FnSig) -> R<Vec<Operand>> {
-        let packed = self.lower_arguments(&c.arguments, c.span, &sig.params, &sig.param_repr, sig.rest)?;
+        let frame = self.a.stack_rest.contains(&c.node_id());
+        let packed = self.lower_arguments(&c.arguments, c.span, &sig.params, &sig.param_repr, sig.rest, frame)?;
         Ok(self.named_arguments(packed, sig))
     }
 
@@ -447,8 +468,9 @@ impl<'a> Builder<'a> {
         params: &[Ty],
         reprs: &[Repr],
         rest: bool,
+        frame: bool,
     ) -> R<PackedArguments> {
-        let mut pack = ArgumentPack::new(params, reprs, rest);
+        let mut pack = ArgumentPack::new(params, reprs, rest, frame);
         for (i, arg) in arguments.iter().enumerate() {
             let later = self.rest_impure(arguments[i + 1..].iter().map(|a| a.as_expression()));
             if let Argument::SpreadElement(sp) = arg {
@@ -537,7 +559,7 @@ impl<'a> Builder<'a> {
         self.start(bad);
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
-        self.terminate(Term::Goto(good));
+        self.terminate(Term::Unreachable);
         self.start(good);
         let read = self.tagged_member_read(&of, member, held, Repr::F64);
         Some((read, member.clone()))
@@ -1010,7 +1032,7 @@ impl<'a> Builder<'a> {
                             items.push(self.snapshot(o, &t, r, later));
                         }
                         return Ok((
-                            RValue::Array { elem, elem_repr, items },
+                            RValue::Array { elem, elem_repr, items, on_stack: false },
                             ty,
                             Repr::F64,
                         ));
@@ -1083,7 +1105,7 @@ impl<'a> Builder<'a> {
                                 let rv = self.rt_call(
                                     "ts_array_new",
                                     vec![
-                                        Operand::Const(Const::Int(8)),
+                                        Operand::Const(Const::Int(elem.layout(Repr::F64, self.a.target).0 as i64)),
                                         len,
                                         Operand::Const(Const::AnyOps((*elem).clone())),
                                     ],
@@ -1131,7 +1153,7 @@ impl<'a> Builder<'a> {
                                 let elem = p.elem_ty();
                                 self.runtime_array(&elem, "Array.from", m.span)?;
                                 let er = self.elem_r(&elem);
-                                let (size, _) = elem.layout(er);
+                                let (size, _) = elem.layout(er, self.a.target);
                                 let seed = self.rt_call(
                                     "ts_array_new",
                                     vec![
@@ -1470,7 +1492,9 @@ impl<'a> Builder<'a> {
         let rv = self.closure_call_n(Callee::Closure(callee), args,
             Operand::Copy(Place::Local(count)), Ty::Unknown, Repr::F64);
         let (rv, ty, repr) = self.checked_narrow(rv, Ty::Unknown, Repr::F64, &input.ret)?;
-        Ok(self.finish_adapter_body(rv, ty, repr, &input.ret))
+        let mut body = self.finish_adapter_body(rv, ty, repr, &input.ret);
+        body.cold = true;
+        Ok(body)
     }
 
     /// `console.log(a, b)` becomes a begin, one call per argument typed by what
@@ -1532,7 +1556,7 @@ impl<'a> Builder<'a> {
         };
         let out_elem = *out_elem;
         let out_repr = self.elem_r(&out_elem);
-        let (size, _) = out_elem.layout(out_repr);
+        let (size, _) = out_elem.layout(out_repr, self.a.target);
         let (crv, ct, cr) = self.expr(cb)?;
         let cb_ret = match ct.inner() {
             Ty::Fn(f) => f.ret.clone(),
@@ -1747,7 +1771,12 @@ impl<'a> Builder<'a> {
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                     return err(self.file, c.span, format!("`{name}` needs a callback"));
                 };
-                let (crv, ct, cr) = self.expr(e)?;
+                // Converted to the signature the table declares, `() => void`,
+                // so a callback of another shape goes behind an adapter: the
+                // loop calls it as `(env, count)` and a `resolve` handed
+                // straight in is `(env, value, count)`.
+                let want = sig.params.first().cloned().unwrap_or(Ty::Unknown);
+                let (crv, ct, cr) = self.expr_as(e, &want, Repr::F64)?;
                 let cb = self.materialise(crv, ct, cr);
                 // A microtask is not a timer of zero milliseconds. It goes on
                 // the queue a promise reaction goes on, which node drains
@@ -1835,7 +1864,7 @@ impl<'a> Builder<'a> {
         }
         let arr_ty = Ty::Array(Box::new(Ty::Str));
         let strings = self.into_temp(
-            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items },
+            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
             arr_ty,
             Repr::F64,
         );
@@ -1867,7 +1896,7 @@ impl<'a> Builder<'a> {
             let elem_repr = self.elem_r(&elem);
             let arr_ty = Ty::Array(Box::new(elem.clone()));
             let rest = self.into_temp(
-                RValue::Array { elem, elem_repr, items: packed },
+                RValue::Array { elem, elem_repr, items: packed, on_stack: false },
                 arr_ty,
                 Repr::F64,
             );
@@ -1888,7 +1917,7 @@ impl<'a> Builder<'a> {
         f: &crate::ty::FnTy,
     ) -> R<(Vec<Operand>, Operand)> {
         let reprs = vec![Repr::F64; f.params.len()];
-        let packed = self.lower_arguments(&c.arguments, c.span, &f.params, &reprs, f.rest)?;
+        let packed = self.lower_arguments(&c.arguments, c.span, &f.params, &reprs, f.rest, false)?;
         let mut args = packed.values;
         self.pad_closure_args(&mut args, &f.params);
         // An entry taking a receiver takes it first. A call that has none,
@@ -1988,13 +2017,13 @@ impl<'a> Builder<'a> {
         let (rrv, rty, rr) = self.expr(first)?;
         let recv = self.materialise(rrv, rty, rr);
         let packed = if how == "call" {
-            self.lower_arguments(&c.arguments[1..], c.span, &sig.params, &sig.param_repr, sig.rest)?
+            self.lower_arguments(&c.arguments[1..], c.span, &sig.params, &sig.param_repr, sig.rest, false)?
         } else {
             let Some(list) = c.arguments.get(1).and_then(|a| a.as_expression()) else { return Ok(None) };
             let (rv, ty, repr) = self.expr(list)?;
             let tuple = self.materialise(rv, ty.clone(), repr);
             let Ty::Tuple(items) = ty.inner() else { return Ok(None) };
-            let mut pack = ArgumentPack::new(&sig.params, &sig.param_repr, sig.rest);
+            let mut pack = ArgumentPack::new(&sig.params, &sig.param_repr, sig.rest, false);
             pack.spread_tuple(self, tuple, items, c.span)?;
             pack.finish(self, c.span)?
         };
@@ -2223,6 +2252,10 @@ impl<'a> Builder<'a> {
         };
 
         match m.lower {
+            crate::api::Lower::Query(kind) => {
+                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+                Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
+            }
             crate::api::Lower::Rt(name, spec) => {
                 let Some(rt) = crate::rt::find(name) else {
                     return err(self.file, c.span, format!("the runtime has no `{name}`"));
@@ -2265,7 +2298,7 @@ impl<'a> Builder<'a> {
             // A constant is a property and never a call, so reaching here
             // means the table declared one of the two and the source wrote
             // the other.
-            crate::api::Lower::Const(_) | crate::api::Lower::CustomProp(_) => err(
+            crate::api::Lower::Config(_) | crate::api::Lower::Const(_) | crate::api::Lower::CustomProp(_) => err(
                 self.file,
                 c.span,
                 format!("`{module}.{member}` is a value rather than a function"),
@@ -2319,7 +2352,7 @@ impl<'a> Builder<'a> {
                 crate::api::Arg::RestFrom(i) => {
                     let items: Vec<Operand> = supplied.iter().skip(*i).cloned().collect();
                     self.into_temp(
-                        RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items },
+                        RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items, on_stack: false },
                         Ty::Array(Box::new(Ty::Num)),
                         Repr::F64,
                     )
@@ -2421,6 +2454,10 @@ impl<'a> Builder<'a> {
         let supplied = self.args_as(c, &sig.params, &argr)?;
         let what = (m.surface, m.name);
         match m.lower {
+            crate::api::Lower::Query(kind) => {
+                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+                Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
+            }
             crate::api::Lower::Rt(name, spec) => {
                 let Some(rt) = crate::rt::find(name) else {
                     return err(self.file, span, format!("the runtime has no `{name}`"));
@@ -2481,7 +2518,7 @@ impl<'a> Builder<'a> {
                     RValue::Array {
                         elem: Ty::Str,
                         elem_repr: Repr::F64,
-                        items: args,
+                        items: args, on_stack: false
                     },
                     Ty::Array(Box::new(Ty::Str)),
                     Repr::F64,
@@ -2761,7 +2798,7 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<Option<bool>> {
         let Some(e) = arg else { return Ok(None) };
-        let Expression::ObjectExpression(o) = e else {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
             return err(
                 self.file,
                 span,
@@ -2875,6 +2912,7 @@ impl<'a> Builder<'a> {
         let ret = crate::infer::port_property(self.a, self.file, module, name)
             .unwrap_or_else(|| (m.ret)(&Ty::Void));
         match m.lower {
+            crate::api::Lower::Query(kind) => err(self.file, span, format!("{} requires a call", kind.name())),
             crate::api::Lower::Value(helper) => {
                 let rv = self.rt_call(helper, vec![], ret.clone(), Repr::F64);
                 Ok((rv, ret, Repr::F64))
@@ -2893,6 +2931,12 @@ impl<'a> Builder<'a> {
             // read is the value. An integer literal keeps the integer
             // representation it was written with; everything else is what a
             // property read of that type already is.
+            crate::api::Lower::Config(field) => {
+                let l = self.graph.compilation.value(field);
+                let repr = if matches!(l, crate::api::Lit::Int(_)) { Repr::Int } else { Repr::F64 };
+                let c = self.lit(l);
+                Ok((RValue::Use(Operand::Const(c)), ret, repr))
+            }
             crate::api::Lower::Const(l) => {
                 let repr =
                     if matches!(l, crate::api::Lit::Int(_)) { Repr::Int } else { Repr::F64 };
@@ -2954,6 +2998,12 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn namespace_of(&self, e: &'a Expression<'a>) -> Option<&'static str> {
+        if let Some(path) = self.graph.evaluator(self.file).path(e) {
+            if path == "Tsllvm" { return Some("Tsllvm"); }
+            if path.starts_with("tsllvm:build") {
+                return crate::api::surface_name(&path);
+            }
+        }
         if let Some(surface) = Analysis::global_surface(e, |root| self.sym_of_ref(root).is_none()) { return Some(surface); }
         if let Some(Dep::Builtin(m)) = self.module_of(e) {
             return Some(m);
@@ -3052,6 +3102,10 @@ impl<'a> Builder<'a> {
         let reprs = vec![Repr::F64; params.len()];
         let args = self.args_as(c, &params, &reprs)?;
         match m.lower {
+            crate::api::Lower::Query(kind) => {
+                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+                Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
+            }
             crate::api::Lower::Intrinsic(name) => Ok(self.convert(
                 RValue::Call {
                     func: Callee::Intrinsic(format!("llvm.{name}.f64"), "double"),
@@ -3075,6 +3129,7 @@ impl<'a> Builder<'a> {
             }
             crate::api::Lower::Custom(_)
             | crate::api::Lower::Value(_)
+            | crate::api::Lower::Config(_)
             | crate::api::Lower::Const(_)
             | crate::api::Lower::CustomProp(_)
             | crate::api::Lower::Todo
@@ -3555,12 +3610,9 @@ impl<'a> Builder<'a> {
         if resolved.trim_start_matches('@') != sc.func.trim_start_matches('@') {
             return Ok(None);
         }
-        let ty = Ty::Class(sc.class.clone());
-        let slot = self.into_temp(
-            RValue::New { class: sc.class, args: Vec::new(), on_stack: true, ctor: false },
-            ty.clone(),
-            Repr::F64,
-        );
+        let ty = sc.storage.clone();
+        let Some(storage) = self.frame_storage(&ty) else { return Ok(None) };
+        let slot = self.into_temp(storage, ty.clone(), Repr::F64);
         let wrote = self.call_out(resolved, &slot, args, sc.optional);
         let Some(wrote) = wrote else { return Ok(Some(RValue::Use(slot))) };
         // The callee may have written nothing, and what the caller holds then
@@ -3583,6 +3635,25 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok(Some(RValue::Use(Operand::Copy(Place::Local(answer)))))
+    }
+
+    /// Frame storage for an answer of this layout, zeroed, for the callee to
+    /// build into: a class through `new` with no constructor run, a shape as
+    /// a literal with every field its zero and nothing present yet.
+    fn frame_storage(&self, ty: &Ty) -> Option<RValue> {
+        match ty {
+            Ty::Class(class) => Some(RValue::New {
+                class: class.clone(), args: Vec::new(), on_stack: true, ctor: false,
+            }),
+            Ty::Shape(idx) => {
+                let shape = self.a.shapes.get(*idx as usize)?;
+                let fields = shape.fields.iter().map(|f| zero_of(&f.ty, f.repr)).collect();
+                Some(RValue::Object {
+                    shape: *idx, fields, present: 0, spread: Vec::new(), on_stack: true,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The call that hands a body storage for its answer. Where that body may

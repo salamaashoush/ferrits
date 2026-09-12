@@ -25,6 +25,12 @@
 # which nothing in these programs calls: every call site here takes the `.out`
 # variant instead. Nothing reaches them, which is what the runtime count says.
 #
+# `handed` is the shaped layer's own shape, a method that hands its argument
+# on and reads a field of its own across the call, and it is held to one more
+# thing than the others: the method's code carries no count on that field.
+# `tsllvm:gfx` drew a sprite through it and paid nineteen instructions there
+# for an increment and a release the raw call beneath never asked for.
+#
 # Every number here is a `--release` build; `benchmarks/run.sh` says why.
 #
 #   RUNS=5 ./benchmarks/values/run.sh
@@ -56,7 +62,12 @@ objects() { # <exe> -> count
 
 printf "%-10s %8s %8s %8s %10s   %s\n" case tsllvm bun node allocs checks
 fail=0
-for b in chained written fields scalars; do
+counted() { # <file> <function> -> dup and release calls inside it
+  $T --emit llvm-ir "$1" 2>/dev/null | awk -v fn="$2" '$0 ~ "^define .*@"fn"\\(" {on=1} on {print} on && /^}/ {exit}' \
+    | grep -c "@ts_obj_dup\|@ts_obj_release" || true
+}
+
+for b in chained written fields scalars handed; do
   f=benchmarks/values/$b.ts
   $T "$f" -o "$work/e" >/dev/null 2>&1 || { printf "%-10s %8s\n" "$b" "COMPILE"; fail=1; continue; }
   $T --stats "$f" -o "$work/s" >/dev/null 2>&1 || { printf "%-10s %8s\n" "$b" "COMPILE"; fail=1; continue; }
@@ -68,7 +79,15 @@ for b in chained written fields scalars; do
   ref=$("$NODE" "$f" 2>/dev/null | tail -1)
   ok=ok
   [ "$mine" = "$ref" ] || { fail=1; ok="DIFFERS $mine vs $ref"; }
-  [ "$got" = 0 ] || { fail=1; ok="$ok, ALLOCATED $got"; }
+  # `handed` builds its texture once at the top level, which is one or two
+  # objects depending on where the analysis puts the outer one; what it may
+  # not do is build one per sprite.
+  want=0; [ "$b" = handed ] && want=2
+  [ "$got" -le "$want" ] || { fail=1; ok="$ok, ALLOCATED $got"; }
+  if [ "$b" = handed ]; then
+    dups=$(counted "$f" "ts.Texture.draw")
+    [ "$dups" = 0 ] || { fail=1; ok="$ok, COUNTED $dups in draw"; }
+  fi
   printf "%-10s %8s %8s %8s %10s   %s\n" "$b" "$(runN "$work/e")" "$u" "$n" "$got" "$ok"
 done
 [ $fail -eq 0 ] && echo "value-style code allocates nothing"

@@ -700,8 +700,7 @@ void ts_json_arr_str(void *w, TsArray *a) {
   int64_t n = a ? a->len : 0;
   size_t bytes = 0;
   for (int64_t i = 0; i < n; i++) {
-    TsString *s;
-    memcpy(&s, a->data + i * 8, sizeof s);
+    TsString *s = ts_load_ptr(a->data + i * TS_PTR);
     if (s) bytes += (size_t)s->len;
   }
   // What one element can owe: its separator at the depth inside this array,
@@ -716,8 +715,7 @@ void ts_json_arr_str(void *w, TsArray *a) {
   // here rather than once per element.
   int32_t wide = j->indent_n;
   for (int64_t i = 0; i < n; i++) {
-    TsString *s;
-    memcpy(&s, a->data + i * 8, sizeof s);
+    TsString *s = ts_load_ptr(a->data + i * TS_PTR);
     if (i) *o++ = ',';
     if (wide) {
       *o++ = '\n';
@@ -1536,7 +1534,7 @@ static void *json_parse_with(TsString *text, jmp_buf *bail, char *err,
       } else if (c == '[') {
         p++;
         JSON_ENTER();
-        json_push(&r, ts_array_new(8, 0, tsi_unknown_ops), 0);
+        json_push(&r, ts_array_new(TS_PTR, 0, tsi_unknown_ops), 0);
         JSON_SKIP();
         if (p < end && *p == ']') {
           p++;
@@ -1759,7 +1757,7 @@ void ts_json_unknown(void *w, void *v) {
         n--;
         continue;
       }
-      memcpy(&v, a->data + f->i * 8, sizeof v);
+      v = ts_load_ptr(a->data + f->i * TS_PTR);
       f->i++;
       break;
     }

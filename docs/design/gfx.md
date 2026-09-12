@@ -30,11 +30,11 @@ lib/@tsllvm/gfx/raw/<module>.ts        the TypeScript over the table
 lib/@tsllvm/gfx/all.ts                 every generated name, re-exported
 ```
 
-It prints its tally on every run, and the tally at this writing is 841 entry
-points: 778 generated, 37 written by hand, 6 with no entry point behind them,
+It prints its tally on every run, and the tally at this writing is 843 entry
+points: 779 generated, 38 written by hand, 8 with no entry point behind them,
 92 struct field accessors, and 27 declared and refused by name with a reason
-each. `just abi` proves the halves agree about arity, 2,567 members against
-2,139 helpers, and with a table that size it is the only thing standing between
+each. `just abi` proves the halves agree about arity, 3,158 members against
+3,161 helpers, and with a table that size it is the only thing standing between
 an edit and IR that verifies and then miscompiles. Regenerating is
 `python3 runtime/vendor/raylib/genshim.py` followed by `cargo build`, because
 `lib/` is packed into the compiler binary by `crates/tsllvm/build.rs` and a
@@ -232,27 +232,87 @@ the display server and cannot be vendored, and a program with no `ts_gfx_` call
 links neither, so compiling a command-line program needs no display. The
 vendored tree is 11 MB of raylib's 15 (no Android, DRM, RGFW, SDL, web or win32
 `rcore`, no Wayland or Win32 half of GLFW, no GLES loader, no software
-rasteriser) and 1.9 MB of it compressed into the compiler binary. Every
+rasteriser) and 1.9 MB of it compressed into the compiler binary. It is one
+upstream commit of raylib and one of raygui, both written in
+`runtime/vendor/NOTICE` with the one edited file, so a refresh is a copy and
+a regeneration rather than an archaeology. Every
 `SUPPORT_FILEFORMAT_*` is on, deliberately: those formats are code already
 vendored, and a game whose textures happen to be JPEG should not meet a
 refusal that exists only because raylib's default build is sized for a demo.
-`tsllvm:gfx` is refused under `--target`, its units reaching the window
-system's own headers ([cli.md](cli.md)).
+`tsllvm:gfx` is refused under every `--target` but one, its units reaching
+the window system's own headers ([cli.md](cli.md)). The one is
+`wasm32-browser`, where the page is the window system, WebGL 2 the driver
+and Web Audio the sound card. [wasm.md](wasm.md) under *The browser* is how
+the same binding runs there: rlgl's 94 GL calls as imports, raylib's
+platform over the canvas, the frame from `requestAnimationFrame`, raudio's
+device as a worklet that asks the page for samples, and the shaped layer
+rewriting a GLSL 330 header to ES 3.00 so a program writes its shaders
+once. `pace.ts` in a page is 214,814 bytes of module and 50,030 of host
+against 913,288 native.
 
 Not bound, and to stay that way: raymath, which the TypeScript port beats; and
 rpng, rini and rres, whose jobs `node:fs`, `node:zlib` and `JSON` already do.
 
+**The shaped layer costs nothing over the table**, and that is measured
+rather than promised. `benchmarks/gfx/overhead_shaped.ts` draws a frame of
+2,000 sprites, 500 circles, 300 rectangles and 100 labels through
+`tsllvm:gfx`, `overhead_raw.ts` draws the same frame through raylib's own
+names in raylib's own loop, and a third twin draws it through raylib's names
+inside `frame()`, which is what separates the loop from the calls.
+Instructions retired over 100 frames, `perf stat -e instructions:u` pinned
+on one core, interleaved, the minimum of three, on a 60 Hz X11 session with
+the same binary against itself spreading by 0.3 million:
+
+```
+                          shaped      raw in frame()    raw, own loop
+before                  1,180.1 M               -          1,158.5 M
+after                   1,165.1 M       1,165.0 M          1,159.4 M
+```
+
+The 21.6 million before were three things, and each was a finding in the
+compiler or the runtime rather than a rewrite of the TypeScript. A call
+through a namespace import, `tex.drawTextureV(this.raw, at, WHITE)` in
+`Texture.draw`, resolved to no body in the escape analysis, so every
+argument was kept and the caller's `Vector2` went on the heap. The
+analysis also started every summary empty, which read as "keeps
+everything" in the first round; `keeps` only ever grows, so that stuck, and
+an argument handed on through any method was heap-allocated where the same
+argument to the function beneath was not. Both are fixed in
+`infer/escape.rs`, and `benchmarks/values/handed.ts` holds them. A `readonly` field read off `this`
+and handed to a call was counted, an increment and a release around a value
+nothing could replace, nineteen instructions a sprite; `rc.rs` now borrows a
+field no body writes outside a constructor, off a parameter the body never
+assigns, and the same fixture holds the method's code to no count. And
+`GetFontDefault` was boxed on every `draw.text`, a malloc, a registry insert
+and a leak per label, 370 instructions each: it is boxed once now, and
+`drawTextDefault` and `measureTextDefault` are the two members with no entry
+point behind them that make a label with no font the one call the raw
+layer makes. What is left is `frame()` against raylib's own `while`, two to
+four million a run that the symbol histogram places in the driver and the
+kernel rather than in the loop's own code and that does not scale with the
+frame count; the same-binary spread is a tenth of it, so it is real and not
+yet explained.
+
 ## How it is checked
 
 `benchmarks/gfx/golden.sh`, which `just gfx` runs and `just ready` runs the
-display-free half of, is five things in order. The allocation count, where
-chaining `Vector2` and `Color` adds nothing to a baseline. 103 maths
-identities. 193 pixel checks in `golden.ts` over 2D, 3D, collision, shaders,
-rlgl and audio. The frame loop in `coexist.ts`. And 33 interaction checks in
+display-free half of, is six things in order. The allocation count, where
+chaining `Vector2` and `Color` adds nothing to a baseline. The shaped frame,
+whose every vector and rectangle handed to a draw call is in the frame and
+not on the heap, which is what the instruction counts above came down to.
+103 maths identities. 193 pixel checks in `golden.ts` over 2D, 3D, collision, shaders,
+rlgl and audio. The audio checks in `golden_audio.ts`, apart from the pixels
+because a device is not a screen, the last of them being the device taking
+samples, which natively is miniaudio's thread and in a page a worklet asking
+the page for them. The frame loop in `coexist.ts`, and the same loop without the server in
+`pace.ts`, which is what a page runs. And 33 interaction checks in
 `interact.ts`, where raygui is clicked by automation events. Then every example
 type-checks.
-The first two need no display; the rest skip rather than fail on a machine
-with none, and the audio block skips where no device opens. Every pixel check
+The first three need no display; the rest skip rather than fail on a machine
+with none, and the device half of the audio skips where no device opens.
+`just browser` runs `golden.ts`, `golden_audio.ts`, `interact.ts` and the
+frame benchmark again in headless Chrome, held to the same verdicts, and
+`just gfx` runs `pace.ts` in a page. Every pixel check
 is on flat colour with no filtering, because a value the GPU decides differs
 between two machines. `examples/gfx/bestiary.ts` draws every part of the
 binding in one frame, and none of the examples' assets is a file in the

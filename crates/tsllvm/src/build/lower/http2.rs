@@ -41,7 +41,7 @@ pub fn default_settings<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
         shape,
         fields: fields.into_iter().map(|(_, o)| o).collect(),
         present: u32::MAX,
-        spread: Vec::new(),
+        spread: Vec::new(), on_stack: false
     };
     Ok((rv, cx.ty.clone(), cx.repr))
 }

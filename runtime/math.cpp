@@ -59,22 +59,26 @@ double ts_math_fround(double x) { return (double)(float)x; }
 // C23 type and arm64 has the instruction; where the compiler has neither, the
 // scaling below rounds through a float, which is exact for every finite half.
 double ts_math_f16round(double x) {
-#if defined(__FLT16_MAX__) && !defined(__STDC_NO_FLOAT16__)
+  // The same rule `rt.h` keeps for `TS_HAS_FLOAT16`, which this C++ unit
+  // does not include: the wasm32 backend rounds the conversion to a float
+  // on the way, so it takes the arithmetic below.
+#if defined(__FLT16_MAX__) && !defined(__STDC_NO_FLOAT16__) && !defined(__wasm__)
   return (double)(_Float16)x;
 #else
   if (!std::isfinite(x) || x == 0) return x;
-  float f = (float)x;
-  uint32_t bits;
-  std::memcpy(&bits, &f, sizeof bits);
-  int exp = (int)((bits >> 23) & 0xFF) - 127;
-  if (exp > 15) return f > 0 ? INFINITY : -INFINITY;
-  if (exp < -24) return std::signbit(f) ? -0.0 : 0.0;
-  // Round to eleven significant bits, ties to even, by adding and subtracting
-  // the magic constant that forces the discarded bits out.
-  float scale = std::ldexp(1.0f, exp - 10);
-  float magic = std::ldexp(1.5f, 24 + exp - 10);
-  float r = (f / scale + magic) - magic;
-  return (double)(r * scale);
+  double a = std::fabs(x);
+  // 65520 is halfway between the largest half, 65504, and the power of two
+  // past it, and ties go to even, which is the infinity.
+  if (a >= 65520.0) return std::copysign(INFINITY, x);
+  // The grid a half sits on: 2^(e-10) above the smallest normal, and the
+  // smallest subnormal's own 2^-24 below it. Dividing by a power of two is
+  // exact and the quotient is under 2^11, so `nearbyint` under the default
+  // rounding is the round-to-nearest-even the standard asks for.
+  int e = 0;
+  std::frexp(a, &e);
+  int exp = e - 1;
+  double q = exp >= -14 ? std::ldexp(1.0, exp - 10) : std::ldexp(1.0, -24);
+  return std::copysign(std::nearbyint(a / q) * q, x);
 #endif
 }
 

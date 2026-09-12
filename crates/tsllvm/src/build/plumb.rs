@@ -36,6 +36,7 @@ impl<'a> Builder<'a> {
             property_getters: HashMap::default(),
             described_inspectors: HashMap::default(),
             boxed_iterators: HashMap::default(),
+            view_callbacks: HashMap::default(),
             collection_queries: HashMap::default(),
             prototype_setter: None,
             constructor_thunks: std::collections::BTreeSet::new(),

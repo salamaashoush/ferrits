@@ -274,25 +274,18 @@ static size_t bucket_of(const void *p) {
 // Blocking is the whole point and it blocks whatever thread asks, the main one
 // included, which is what node does: the restriction it used to have is gone
 // and `Atomics.wait` on node 26's main thread waits.
-TsString *ts_atomics_wait(TsArray *a, double index, double value, double timeout,
-                          int32_t given) {
+//
+// The parking lot itself is `tsi_atomic_wait_at`, over a host address and a
+// width, because a wasm module's `memory.atomic.wait32` is the same wait on
+// an address in its linear memory; this is the typed-array face of it.
+int32_t tsi_atomic_wait_at(void *p, int64_t expected, int32_t bits, int64_t timeout_ns) {
   pthread_once(&wait_once, wait_init);
-  int32_t *p = at_addr(a, index);
   size_t b = bucket_of(p);
-
-  // A timeout that is NaN is an infinity, which is what
-  // `ToNumber` followed by the specification's clamp answers; a negative one
-  // is zero.
-  double ms = given ? timeout : HUGE_VAL;
-  if (!(ms == ms)) ms = HUGE_VAL;
-  if (ms < 0) ms = 0;
-
   struct timespec deadline;
-  if (isfinite(ms)) {
+  if (timeout_ns >= 0) {
     clock_gettime(CLOCK_REALTIME, &deadline);
-    double whole = trunc(ms / 1000.0);
-    deadline.tv_sec += (time_t)whole;
-    deadline.tv_nsec += (long)((ms - whole * 1000.0) * 1e6);
+    deadline.tv_sec += (time_t)(timeout_ns / 1000000000);
+    deadline.tv_nsec += (long)(timeout_ns % 1000000000);
     if (deadline.tv_nsec >= 1000000000L) {
       deadline.tv_sec += 1;
       deadline.tv_nsec -= 1000000000L;
@@ -300,15 +293,31 @@ TsString *ts_atomics_wait(TsArray *a, double index, double value, double timeout
   }
 
   pthread_mutex_lock(&wait_buckets[b].lock);
-  if (__atomic_load_n(p, __ATOMIC_SEQ_CST) != (int32_t)at_narrow(value, TS_AT_I32)) {
+  int64_t have = bits == 64 ? __atomic_load_n((int64_t *)p, __ATOMIC_SEQ_CST)
+                            : (int64_t)__atomic_load_n((int32_t *)p, __ATOMIC_SEQ_CST);
+  if (have != expected) {
     pthread_mutex_unlock(&wait_buckets[b].lock);
-    return ts_str_new_lit("not-equal");
+    return 1;
   }
+#if defined(__wasi__) && !defined(__wasm_atomics__)
+  // One thread, so nothing can notify: a wait with a deadline sleeps it out
+  // and answers what a waiter nobody woke answers, and one without is the
+  // hang it would be under node with no other thread to wake it. The
+  // threaded triple has a second thread and takes the parking lot below.
+  pthread_mutex_unlock(&wait_buckets[b].lock);
+  if (timeout_ns < 0) {
+    struct timespec forever = {3600, 0};
+    for (;;) nanosleep(&forever, NULL);
+  }
+  struct timespec rest = {(time_t)(timeout_ns / 1000000000), (long)(timeout_ns % 1000000000)};
+  nanosleep(&rest, NULL);
+  return 2;
+#endif
   TsWaiter self = {p, 0, wait_buckets[b].head};
   wait_buckets[b].head = &self;
   int timed_out = 0;
   while (!self.woken) {
-    if (isfinite(ms)) {
+    if (timeout_ns >= 0) {
       if (pthread_cond_timedwait(&wait_buckets[b].cv, &wait_buckets[b].lock, &deadline)
           == ETIMEDOUT) {
         timed_out = 1;
@@ -328,28 +337,50 @@ TsString *ts_atomics_wait(TsArray *a, double index, double value, double timeout
   // Woken wins over the timeout: a notify that landed in the same instant the
   // deadline passed did happen, and the specification says such a waiter is
   // `"ok"`.
-  if (self.woken) return ts_str_new_lit("ok");
-  return ts_str_new_lit(timed_out ? "timed-out" : "ok");
+  if (self.woken) return 0;
+  return timed_out ? 2 : 0;
+}
+
+TsString *ts_atomics_wait(TsArray *a, double index, double value, double timeout,
+                          int32_t given) {
+  int32_t *p = at_addr(a, index);
+  // A timeout that is NaN is an infinity, which is what
+  // `ToNumber` followed by the specification's clamp answers; a negative one
+  // is zero.
+  double ms = given ? timeout : HUGE_VAL;
+  if (!(ms == ms)) ms = HUGE_VAL;
+  if (ms < 0) ms = 0;
+  int64_t ns = isfinite(ms) ? (int64_t)(ms * 1e6) : -1;
+  switch (tsi_atomic_wait_at(p, at_narrow(value, TS_AT_I32), 32, ns)) {
+    case 1: return ts_str_new_lit("not-equal");
+    case 2: return ts_str_new_lit("timed-out");
+    default: return ts_str_new_lit("ok");
+  }
 }
 
 // How many waiters on this address were woken, which is a count of the ones
-// actually on it rather than of the ones the broadcast reached.
-double ts_atomics_notify(TsArray *a, double index, double count, int32_t given) {
+// actually on it rather than of the ones the broadcast reached. A count
+// below zero is none.
+int64_t tsi_atomic_notify_at(void *p, int64_t count) {
   pthread_once(&wait_once, wait_init);
-  int32_t *p = at_addr(a, index);
   size_t b = bucket_of(p);
-  // A count left off is every waiter, and a negative one is none.
-  double want = given ? count : HUGE_VAL;
-  if (!(want == want) || want < 0) want = 0;
-
   int64_t woke = 0;
   pthread_mutex_lock(&wait_buckets[b].lock);
-  for (TsWaiter *w = wait_buckets[b].head; w && (double)woke < want; w = w->next) {
+  for (TsWaiter *w = wait_buckets[b].head; w && woke < count; w = w->next) {
     if (w->addr != p || w->woken) continue;
     w->woken = 1;
     woke++;
   }
   if (woke) pthread_cond_broadcast(&wait_buckets[b].cv);
   pthread_mutex_unlock(&wait_buckets[b].lock);
-  return (double)woke;
+  return woke;
+}
+
+double ts_atomics_notify(TsArray *a, double index, double count, int32_t given) {
+  int32_t *p = at_addr(a, index);
+  // A count left off is every waiter, and a negative one is none.
+  double want = given ? count : HUGE_VAL;
+  if (!(want == want) || want < 0) want = 0;
+  int64_t n = want >= 9.2e18 ? INT64_MAX : (int64_t)want;
+  return (double)tsi_atomic_notify_at(p, n);
 }

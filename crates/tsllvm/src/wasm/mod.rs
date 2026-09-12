@@ -22,13 +22,15 @@
 
 #![allow(dead_code)]
 
+mod component;
 mod emit;
 mod parse;
 mod simd;
 mod text;
-mod wasi;
+pub mod host;
 
-pub use emit::{module_ir, preamble, Emitted, Instance, Surface};
+pub use component::import_position;
+pub use emit::{module_ir, preamble, Emitted, Instance, Surface, TypeIds};
 pub use text::text;
 pub use parse::parse;
 
@@ -200,6 +202,10 @@ pub struct Elem {
     /// `None` for a passive or declarative segment, which nothing copies until
     /// `table.init` asks.
     pub offset: Option<ConstExpr>,
+    /// Whether `table.init` may still read it once the module is running: a
+    /// passive segment until `elem.drop`, and never an active or declarative
+    /// one, which the specification drops at instantiation.
+    pub passive: bool,
     pub funcs: Vec<u32>,
 }
 
@@ -324,6 +330,28 @@ pub enum Instr {
     /// The vector proposal, whose two hundred and thirty-six opcodes are one
     /// variant here because every one of them is a shape and an operation.
     Simd(SimdOp),
+
+    /// The threads proposal: a load or a store with sequential ordering, a
+    /// read-modify-write, a wait on an address and the notify that wakes
+    /// it. The narrow forms are always zero-extending.
+    AtomicLoad(LoadKind, MemArg),
+    AtomicStore(StoreKind, MemArg),
+    AtomicRmw { op: RmwOp, width: Width, bits: u32, arg: MemArg },
+    /// `memory.atomic.wait32` and `wait64`, by the width of what is compared.
+    AtomicWait(Width, MemArg),
+    AtomicNotify(MemArg),
+    AtomicFence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RmwOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Xchg,
+    Cmpxchg,
 }
 
 /// How a `v128` is read: which lane width, and whether the lanes are integers
@@ -723,15 +751,19 @@ pub struct Module {
 impl Module {
     /// The type of a function by its index in the whole space, imports first.
     pub fn func_ty(&self, index: u32) -> Option<&FuncTy> {
-        let t = if index < self.imported_funcs {
-            match self.imports.iter().filter(|i| matches!(i.ty, ExternTy::Func(_))).nth(index as usize) {
-                Some(Import { ty: ExternTy::Func(t), .. }) => *t,
-                _ => return None,
-            }
-        } else {
-            *self.funcs.get((index - self.imported_funcs) as usize)?
-        };
-        self.types.get(t as usize)
+        self.types.get(self.func_type_index(index)? as usize)
+    }
+
+    /// The type section entry a function has, by its index in the whole
+    /// space, imports first.
+    pub fn func_type_index(&self, index: u32) -> Option<u32> {
+        if index < self.imported_funcs {
+            return match self.imports.iter().filter(|i| matches!(i.ty, ExternTy::Func(_))).nth(index as usize) {
+                Some(Import { ty: ExternTy::Func(t), .. }) => Some(*t),
+                _ => None,
+            };
+        }
+        self.funcs.get((index - self.imported_funcs) as usize).copied()
     }
 
     pub fn total_funcs(&self) -> u32 {
@@ -764,8 +796,18 @@ impl Module {
         self.exports.iter().find(|e| e.name == name)
     }
 
-    /// The type of a table by its index in the whole space.
-    pub fn table(&self, index: u32) -> Option<(ValTy, Limits)> {
+    /// The type of a table by its index in the whole space, imports first.
+    pub fn table_at(&self, index: u32) -> Option<(ValTy, Limits)> {
+        if index < self.imported_tables {
+            return self
+                .imports
+                .iter()
+                .filter_map(|i| match i.ty {
+                    ExternTy::Table(t, l) => Some((t, l)),
+                    _ => None,
+                })
+                .nth(index as usize);
+        }
         self.tables.get((index - self.imported_tables) as usize).copied()
     }
 
@@ -792,6 +834,151 @@ impl Module {
     pub fn total_memories(&self) -> u32 {
         self.imported_memories + self.memories.len() as u32
     }
+}
+
+/// What one import of a module is bound to, settled where the module is
+/// compiled.
+///
+/// A preview 1 call is handed the module's memory in front of its arguments,
+/// because a WASI argument is an offset into it; every other function is
+/// called as its type says. A memory, a table or a global is the storage
+/// symbol of whichever instance defines it, so an instruction naming an
+/// imported one reads the owner's storage directly.
+#[derive(Clone, Debug)]
+pub enum Bind {
+    Host(&'static host::Host),
+    Func(String),
+    Memory(String),
+    Table(String),
+    Global(String),
+    /// An import of a core module whose module name is a specifier: what
+    /// `link_module` leaves for the loader to resolve.
+    Unbound { module: String, name: String },
+    /// An import bound to a source module's export, resolved the way node's
+    /// ESM integration resolves it: the module name is a specifier relative
+    /// to the `.wasm`, the exported function is called through its value
+    /// thunk, and the exported memory is bound where the module is
+    /// instantiated, which is the head of the first file that imports it.
+    Module { file: u32, name: String },
+}
+
+/// An element segment another instance writes into one of this instance's
+/// tables, with every entry resolved to a symbol and its type, so the table
+/// can still be laid out before the program runs.
+#[derive(Clone, Debug)]
+pub struct ForeignElem {
+    pub table: u32,
+    pub offset: i64,
+    pub entries: Vec<Option<(String, FuncTy)>>,
+}
+
+/// A host function or a canonical built-in lowered into a core function.
+///
+/// The thunk the module calls, with the core signature it calls it by, and
+/// the runtime helper it hands the memory, the realloc and the arguments
+/// to, in one of a few shapes.
+#[derive(Clone, Debug)]
+pub struct Lowering {
+    pub sym: String,
+    pub params: Vec<ValTy>,
+    pub results: Vec<ValTy>,
+    pub helper: &'static str,
+    pub mem: Option<String>,
+    pub realloc: Option<String>,
+    pub body: Thunk,
+}
+
+/// How a thunk reaches its helper.
+#[derive(Clone, Debug)]
+pub enum Thunk {
+    /// The helper takes the memory, the realloc, these constants and then
+    /// the thunk's own arguments, and answers what the thunk answers.
+    Direct { immediates: Vec<i32> },
+    /// A synchronous lowering of an `async func`: the helper answers a
+    /// subtask status, which is waited out before the thunk returns.
+    Blocking,
+    /// A lowering under the `async` option: the arguments arrive as the
+    /// async ABI packs them and the status goes back as the one result.
+    Async(AsyncThunk),
+    /// `task.return`: the flat results are gathered into one array for the
+    /// helper.
+    TaskReturn,
+}
+
+#[derive(Clone, Debug)]
+pub struct AsyncThunk {
+    /// The component-level parameter types where they arrive in memory
+    /// behind the thunk's first argument, laid out as a record, rather than
+    /// as the thunk's own arguments.
+    pub spilled: Option<Vec<component::CTy>>,
+    /// The parameters as the helper takes them: the synchronous flat form.
+    pub helper_params: Vec<ValTy>,
+    /// Whether the helper takes the result pointer the thunk was handed.
+    pub helper_retptr: bool,
+    /// Whether the helper answers a subtask status.
+    pub status: bool,
+    /// A value the helper answers, and how wide it is stored at the result
+    /// pointer.
+    pub store: Option<(ValTy, u32)>,
+}
+
+/// A component's entry, lifted: its `wasi:cli/run`, which `WASI.start`
+/// calls, or its `wasi:http/handler`, which `WASI.handle` calls with a
+/// request.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub kind: EntryKind,
+    pub run: String,
+    pub post_return: Option<String>,
+    pub lift: Lift,
+    /// The memory and the `cabi_realloc` the lift was declared with, which
+    /// the host needs to read a result the export wrote to memory and to
+    /// allocate what it hands the export.
+    pub mem: Option<String>,
+    pub realloc: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryKind {
+    Run,
+    Handle,
+}
+
+/// How an export was lifted, which is how the host has to call it.
+#[derive(Clone, Debug)]
+pub enum Lift {
+    /// The core function answers its result.
+    Sync,
+    /// The core function answers through `task.return`, waiting inside its
+    /// own calls to the built-ins.
+    Stackful,
+    /// The core function answers codes, and this callback is called with
+    /// each event until it exits.
+    Callback(String),
+}
+
+/// What a file a program imports turned out to hold: one core module, or a
+/// component's instances in the order they are instantiated.
+pub struct Loaded {
+    pub instances: Vec<component::LinkedInstance>,
+    /// Which of them the `import` sees.
+    pub primary: usize,
+}
+
+/// Reads a `.wasm` of either layer and settles what every import is bound
+/// to, with `base` the id the first instance will carry.
+pub fn load(bytes: &[u8], base: u32) -> WResult<Loaded> {
+    if bytes.len() >= 8 && &bytes[0..4] == b"\0asm" && bytes[6] == 1 {
+        let c = component::parse_component(bytes)?;
+        let linked = component::link(&c, base)?;
+        return Ok(Loaded { instances: linked.instances, primary: linked.primary });
+    }
+    let module = parse(bytes)?;
+    let binds = component::link_module(&module, base)?;
+    Ok(Loaded {
+        instances: vec![component::LinkedInstance { module, binds, elems_from: Vec::new(), lowers: Vec::new(), entry: None, hidden: false }],
+        primary: 0,
+    })
 }
 
 /// What this compiler will not build, and where it found it.
@@ -840,6 +1027,25 @@ pub fn ts_ty(v: ValTy) -> Option<(Ty, Repr)> {
     }
 }
 
+/// Where a tuple lives in the program's own layouts.
+///
+/// The shape its `%T.{shape}` type is declared under, the bytes an
+/// allocation of it takes and the kind word its header carries, where the
+/// program tags one. A multi-value export answers one, and the wasm emitter writes the
+/// allocation itself rather than going through the MIR, which never sees a
+/// wasm body. The layout is the main emitter's answer, so the two cannot
+/// disagree about where a position is.
+#[derive(Clone, Copy, Debug)]
+pub struct TupleLayout {
+    pub shape: u32,
+    pub size: u64,
+    pub kind: Option<u32>,
+}
+
+/// The program's tuple layouts, by element types; `None` for a tuple the
+/// program never laid out.
+pub type Tuples<'a> = &'a dyn Fn(&[Ty]) -> Option<TupleLayout>;
+
 /// What a call to an exported function takes and answers.
 pub struct ExportSig {
     pub params: Vec<Ty>,
@@ -864,20 +1070,19 @@ impl Instance {
             params.push(t);
             param_repr.push(r);
         }
-        if ty.results.len() > 1 {
-            return Err(format!(
-                "`{name}` answers {} values, and this compiler builds an export answering at most one",
-                ty.results.len()
-            ));
+        // More than one result is the array node's integration answers,
+        // typed as the tuple it is.
+        let mut results = Vec::with_capacity(ty.results.len());
+        for r in &ty.results {
+            let Some(x) = ts_ty(*r) else {
+                return Err(format!("`{name}` answers a `{}`, which has no TypeScript type here", r.name()));
+            };
+            results.push(x);
         }
-        let (ret, ret_repr) = match ty.results.first() {
-            None => (Ty::Void, Repr::F64),
-            Some(r) => match ts_ty(*r) {
-                Some(x) => x,
-                None => {
-                    return Err(format!("`{name}` answers a `{}`, which has no TypeScript type here", r.name()))
-                }
-            },
+        let (ret, ret_repr) = match results.len() {
+            0 => (Ty::Void, Repr::F64),
+            1 => results.remove(0),
+            _ => (Ty::tuple(results.into_iter().map(|(t, _)| t).collect()), Repr::F64),
         };
         Ok(ExportSig {
             params,

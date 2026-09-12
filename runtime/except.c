@@ -159,7 +159,41 @@ void *ts_suppress(void *newer, void *older) {
 // keeps the accounting ours and costs one call.
 // `runtime/probes/nested_foreign_catch.sh` is the measurement.
 void ts_exc_release(void *hdr) {
+#ifdef __wasm__
+  // libunwind's `_Unwind_DeleteException` is the same call, but the object
+  // was never handed to an unwinder here: `ts_throw` below raised it with
+  // the `throw` instruction, so it is freed the way it was made.
+  exc_cleanup(_URC_FOREIGN_EXCEPTION_CAUGHT, (struct _Unwind_Exception *)hdr);
+#else
   _Unwind_DeleteException((struct _Unwind_Exception *)hdr);
+#endif
+}
+
+// A pad that only released what its frame held, raising the same object
+// again. On a native target a pad does not need this: it resumes the unwind
+// already in progress. A WebAssembly pad catches outright, `try_table` having
+// no cleanup clause, so what it caught is thrown again from here and the
+// search for a handler starts over one frame further out.
+[[noreturn]] void ts_exc_rethrow(void *hdr) {
+#ifdef __wasm__
+  __builtin_wasm_throw(0, hdr);
+#else
+  _Unwind_RaiseException((struct _Unwind_Exception *)hdr);
+  tsi_print_error("Uncaught Error", tsi_exc);
+  exit(1);
+#endif
+}
+
+// What a throw nothing caught comes to, reported the way node reports one.
+//
+// A native `ts_throw` reports it itself, `_Unwind_RaiseException` having
+// returned to say there was no handler. A WebAssembly `throw` with no handler
+// is a trap the engine describes in its own words, so the program's entry
+// carries one catch-all and hands what it caught here.
+[[noreturn]] void ts_exc_uncaught(void *hdr) {
+  (void)hdr;
+  tsi_print_error("Uncaught Error", tsi_exc);
+  exit(1);
 }
 
 // Where `message` sits inside an Error, in bytes. Subclassing `Error` makes it
@@ -278,12 +312,16 @@ void tsi_print_error(const char *what, void *exc) {
   fputc('\n', stderr);
 }
 
+void *tsi_error_named(const char *name, const char *message);
+
+// An `Error` the runtime made, which is what every rejection a helper writes
+// carries. It is `tsi_error_named` with the base name because the name is a
+// field a program reads: an object with the message filled in and the name
+// left null answered `.name` as a string that is not there, and printing one
+// walked whatever the null pointed at. The two were separate for as long as
+// nothing asked.
 void *tsi_error_new(const char *message) {
-  if (!tsi_error_size) return NULL;
-  TsString *msg = ts_str_new_lit(message);
-  void *e = tsi_error_alloc();
-  memcpy((char *)e + tsi_error_msg_off, &msg, sizeof msg);
-  return e;
+  return tsi_error_named("Error", message);
 }
 
 // Shared by immediate throws and asynchronous rejections. The name chooses
@@ -320,12 +358,20 @@ void *tsi_error_named(const char *name, const char *message) {
   tsi_stat_reserve(TS_EXC_BLOCK);
   e->hdr.exception_class = TS_EXC_CLASS;
   e->hdr.exception_cleanup = exc_cleanup;
+#ifdef __wasm__
+  // The exception-handling proposal's `throw`, under the tag C++ throws
+  // under, which libunwind defines once for the module. There is no second
+  // phase and no personality: every pad the emitter writes takes everything,
+  // and one with no handler is the entry's, which reports it.
+  __builtin_wasm_throw(0, &e->hdr);
+#else
   _Unwind_RaiseException(&e->hdr);
   // Phase one found no catch-all anywhere on the stack, so nothing has been
   // unwound yet and this is still the throwing frame. That makes it the one
   // place an uncaught throw can be reported from.
   tsi_print_error("Uncaught Error", exc);
   exit(1);
+#endif
 }
 
 [[noreturn]] void tsi_throw_named(const char *name, const char *message) {

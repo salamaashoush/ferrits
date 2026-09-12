@@ -1,0 +1,1631 @@
+// `Headers`, `Request` and `Response`: the Fetch Standard's objects, with no
+// wire under them.
+//
+// They are here rather than in `http.c` because who builds one is not only a
+// server. A client fetches one, an HTTP/2 stream carries one, a WASI host
+// hands one over, and a program writes `new Response(body)` with nothing
+// listening anywhere; under `--target wasm32-browser` the page's own `fetch`
+// answers one and there is no server at all. So the objects are a unit every
+// build carries and the server is a unit a build may leave out.
+//
+// **One layout for both halves.** A request carries a method and a target and
+// a response carries a status, and nothing else about them differs enough to
+// be worth two objects and two counting pairs; the type checker is what keeps
+// `res.method` from compiling.
+//
+// **A message borrows until something keeps it.** A request's method, target
+// and header rows are slices into the loop's read buffer, and `req.method` is
+// what turns one into a string, so a handler that answers a constant
+// allocates nothing at all. The slices point into a buffer the next read
+// overwrites, so a message whose count is above one when its turn ends is
+// detached: every slice is copied and the object stops borrowing. That is a
+// real copy, and it happens exactly when a program asked for it.
+//
+// **Who fills a body is a table.** A server connection, a client request, an
+// HTTP/2 stream and a page's `fetch` all fill a message a program already
+// has, and what the message asks any of them is the same two questions:
+// `TsBodyOps` in `http.h` is that table, and it is why nothing here names a
+// socket.
+#include "blob.h"
+#include "message.h"
+
+#include "async.h"
+#include "arraybuffer.h"
+#include "collections.h"
+#include "json.h"
+#include "encoding.h"
+#include "emitter.h"
+#include "except.h"
+#include "rt.h"
+#include "stream.h"
+#include "text.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+// ----------------------------------------------------------------- headers
+
+
+TsHeaders *tsi_headers_new(int32_t owned) {
+  TsHeaders *h = ts_alloc((int64_t)sizeof(TsHeaders));
+  h->rc = 1;
+  h->kind = TS_OBJ_HEADERS;
+  h->owned = owned;
+  return h;
+}
+
+void tsi_headers_clear(TsHeaders *h) {
+  if (h->owned) {
+    for (int32_t i = 0; i < h->n; i++) {
+      free((void *)(uintptr_t)h->rows[i].name);
+      free((void *)(uintptr_t)h->rows[i].value);
+    }
+  }
+  h->n = 0;
+}
+
+void ts_headers_dup(void *p) {
+  TsHeaders *h = p;
+  if (!h || h->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (h->rc < 0) rc_fail("dup of Headers whose count is already negative", h);
+  if (h->kind != TS_OBJ_HEADERS)
+    rc_fail("dup of Headers with a corrupt kind, probably already freed", h);
+#endif
+  h->rc++;
+}
+
+void ts_headers_drop(void *p) {
+  TsHeaders *h = p;
+  if (!h || h->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (h->rc < 0) rc_fail("drop of Headers whose count is already negative", h);
+  if (h->kind != TS_OBJ_HEADERS)
+    rc_fail("drop of Headers with a corrupt kind, probably already freed", h);
+#endif
+  if (--h->rc > 0) return;
+  tsi_headers_clear(h);
+  free(h->rows);
+  ts_free(h, (int64_t)sizeof(TsHeaders));
+}
+
+TS_ELEM_OPS(ts_elem_headers, void, ts_headers_dup, ts_headers_drop);
+
+static int headers_room(TsHeaders *h) {
+  if (h->n < h->cap) return 1;
+  int32_t cap = h->cap ? h->cap * 2 : 8;
+  HeaderRow *rows = realloc(h->rows, sizeof(HeaderRow) * (size_t)cap);
+  if (!rows) return 0;
+  h->rows = rows;
+  h->cap = cap;
+  return 1;
+}
+
+void tsi_headers_borrow(TsHeaders *h, const char *n, size_t nn, const char *v,
+                           size_t vn) {
+  if (!headers_room(h)) return;
+  h->rows[h->n].name = n;
+  h->rows[h->n].name_len = (int32_t)nn;
+  h->rows[h->n].value = v;
+  h->rows[h->n].value_len = (int32_t)vn;
+  h->n++;
+}
+
+static char *dup_slice(const char *p, size_t n) {
+  char *out = malloc(n + 1);
+  if (!out) return NULL;
+  memcpy(out, p, n);
+  out[n] = '\0';
+  return out;
+}
+
+// Copies every row's bytes out of whatever they were pointing at. Called when
+// a request outlives the turn it arrived in, and when a response header is set
+// on a `Headers` that was still borrowing.
+static void headers_detach(TsHeaders *h) {
+  if (h->owned) return;
+  for (int32_t i = 0; i < h->n; i++) {
+    char *n = dup_slice(h->rows[i].name, (size_t)h->rows[i].name_len);
+    char *v = dup_slice(h->rows[i].value, (size_t)h->rows[i].value_len);
+    if (!n || !v) {
+      free(n);
+      free(v);
+      h->n = i;
+      break;
+    }
+    h->rows[i].name = n;
+    h->rows[i].value = v;
+  }
+  h->owned = 1;
+}
+
+// HTTP field names are case-insensitive, and so are the tokens the framing
+// fields carry: `Chunked` and `100-Continue` are what they say they are. The
+// parser hands both over as they were sent rather than folded, so the
+// comparison is what folds.
+//
+// Both sides, not one. This used to fold the stored name against a `want` the
+// comment promised was lower case, which was true of every caller inside this
+// file and not of `Headers.get`, whose `want` is whatever the program wrote:
+// `h.set("Content-Type", ...)` then `h.get("CONTENT-TYPE")` answered null.
+int tsi_header_fold_eq(const char *p, int32_t n, const char *want, size_t wn) {
+  if ((size_t)n != wn) return 0;
+  for (size_t i = 0; i < wn; i++) {
+    char a = p[i];
+    char b = want[i];
+    if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+    if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+    if (a != b) return 0;
+  }
+  return 1;
+}
+
+// Two names in the order iteration puts them, folded, which is what makes the
+// sort stable against the case the wire happened to use.
+static int name_cmp(const HeaderRow *a, const HeaderRow *b) {
+  int32_t n = a->name_len < b->name_len ? a->name_len : b->name_len;
+  for (int32_t i = 0; i < n; i++) {
+    char x = a->name[i];
+    char y = b->name[i];
+    if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+    if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+    if (x != y) return x < y ? -1 : 1;
+  }
+  return a->name_len - b->name_len;
+}
+
+int tsi_header_name_is(const HeaderRow *r, const char *want, size_t n) {
+  return tsi_header_fold_eq(r->name, r->name_len, want, n);
+}
+
+int32_t tsi_headers_find(TsHeaders *h, const char *name, size_t n) {
+  for (int32_t i = 0; i < h->n; i++) {
+    if (tsi_header_name_is(&h->rows[i], name, n)) return i;
+  }
+  return -1;
+}
+
+TsString *tsi_msg_str_of(const char *p, size_t n) {
+  char *b = tsi_bump_k(n + 1, TS_K_STR_DATA);
+  memcpy(b, p, n);
+  b[n] = '\0';
+  return tsi_str_alloc(b, (int64_t)n);
+}
+
+// The same, for bytes that arrived as a body rather than as a header and so
+// have not been past a validator. Reading one as text is a decode, and node
+// replaces each maximal invalid subpart with one U+FFFD; the measure is the
+// pass that finds out, so a body that is valid, which is almost all of them,
+// pays nothing for the check.
+static TsString *str_utf8(const char *p, size_t n) {
+  if (tsi_utf8_measure(p, n) >= 0) return tsi_msg_str_of(p, n);
+  size_t fixed_n = 0;
+  int64_t u16 = 0;
+  char *fixed = tsi_utf8_repair(p, n, &fixed_n, &u16);
+  if (!fixed) return ts_str_new_lit("");
+  return tsi_str_own(fixed, (int64_t)fixed_n, u16);
+}
+
+// The one field the Fetch standard never combines.
+//
+// Every other name appended twice becomes one row holding both values joined
+// by a comma, because that is what the field grammar says a repeated field
+// means. `Set-Cookie` is not that grammar: its value may contain a comma in a
+// date, so two of them joined cannot be taken apart again. The standard
+// therefore keeps them as separate rows and gives `getSetCookie` to read them,
+// which is why this file's row list may hold a duplicate name at all.
+static int is_set_cookie(const char *n, size_t len) {
+  return tsi_header_fold_eq(n, (int32_t)len, "set-cookie", 10);
+}
+
+// `Headers.get`, which answers `null` rather than `undefined` when there is no
+// such field. That is the whole reason the runtime is handed the program's null
+// singleton at startup: a null pointer already means `undefined`.
+//
+// Every row with the name, joined by a comma and a space, which is what the
+// standard says `get` answers whether the values arrived as one field or
+// several. Only `Set-Cookie` can be more than one row here, so this is the
+// single-row read for every other name.
+void *ts_headers_get(TsHeaders *h, TsString *name) {
+  const char *n = tsi_cstr(name);
+  size_t nn = strlen(n);
+  int32_t at = tsi_headers_find(h, n, nn);
+  if (at < 0) return tsi_null;
+  size_t total = 0;
+  int32_t rows = 0;
+  for (int32_t i = at; i < h->n; i++) {
+    if (!tsi_header_name_is(&h->rows[i], n, nn)) continue;
+    total += (size_t)h->rows[i].value_len;
+    rows++;
+  }
+  if (rows == 1) return tsi_msg_str_of(h->rows[at].value, (size_t)h->rows[at].value_len);
+  total += (size_t)(rows - 1) * 2;
+  char *b = tsi_bump_k(total + 1, TS_K_STR_DATA);
+  size_t off = 0;
+  for (int32_t i = at; i < h->n; i++) {
+    if (!tsi_header_name_is(&h->rows[i], n, nn)) continue;
+    if (off) {
+      b[off++] = ',';
+      b[off++] = ' ';
+    }
+    memcpy(b + off, h->rows[i].value, (size_t)h->rows[i].value_len);
+    off += (size_t)h->rows[i].value_len;
+  }
+  b[off] = '\0';
+  return tsi_str_alloc(b, (int64_t)off);
+}
+
+// One row added, whatever is already there.
+static void headers_push(TsHeaders *h, const char *n, size_t nn, const char *v,
+                         size_t vn) {
+  char *nc = dup_slice(n, nn);
+  char *vc = dup_slice(v, vn);
+  if (!nc || !vc || !headers_room(h)) {
+    free(nc);
+    free(vc);
+    return;
+  }
+  h->rows[h->n].name = nc;
+  h->rows[h->n].name_len = (int32_t)nn;
+  h->rows[h->n].value = vc;
+  h->rows[h->n].value_len = (int32_t)vn;
+  h->n++;
+}
+
+// `Headers.append`, which adds a value rather than replacing one.
+static void headers_append_slice(TsHeaders *h, const char *n, size_t nn,
+                                 const char *v, size_t vn) {
+  headers_detach(h);
+  int32_t at = tsi_headers_find(h, n, nn);
+  if (at < 0 || is_set_cookie(n, nn)) {
+    headers_push(h, n, nn, v, vn);
+    return;
+  }
+  // Joined into the row that is there, so `get` reads one value and the
+  // rendering writes one field, which is what the grammar means.
+  size_t old = (size_t)h->rows[at].value_len;
+  char *both = malloc(old + 2 + vn + 1);
+  if (!both) return;
+  memcpy(both, h->rows[at].value, old);
+  both[old] = ',';
+  both[old + 1] = ' ';
+  memcpy(both + old + 2, v, vn);
+  both[old + 2 + vn] = '\0';
+  free((void *)(uintptr_t)h->rows[at].value);
+  h->rows[at].value = both;
+  h->rows[at].value_len = (int32_t)(old + 2 + vn);
+}
+
+void ts_headers_append(TsHeaders *h, TsString *name, TsString *value) {
+  const char *n = tsi_cstr(name);
+  const char *v = tsi_cstr(value);
+  headers_append_slice(h, n, strlen(n), v, strlen(v));
+}
+
+// The rows in the order the standard iterates them, which is sorted by name.
+//
+// It is a sort rather than a stored order because `append` joins into whatever
+// row is already there: the list is in insertion order and iteration is not,
+// and node, bun and every browser agree on the second. `set-cookie` is the one
+// name that keeps several rows, and those stay in the order they arrived.
+//
+// Answers a freshly allocated index rather than reordering in place, because
+// `getSetCookie` and the rendering both read the insertion order and a sort
+// under them would change the wire.
+static int32_t *headers_order(TsHeaders *h) {
+  if (h->n <= 0) return NULL;
+  int32_t *idx = malloc(sizeof(int32_t) * (size_t)h->n);
+  if (!idx) return NULL;
+  for (int32_t i = 0; i < h->n; i++) idx[i] = i;
+  // Insertion sort: a header set is a handful of rows and this keeps equal
+  // names in the order they arrived, which is what `set-cookie` needs.
+  for (int32_t i = 1; i < h->n; i++) {
+    int32_t v = idx[i];
+    int32_t j = i - 1;
+    while (j >= 0 && name_cmp(&h->rows[idx[j]], &h->rows[v]) > 0) {
+      idx[j + 1] = idx[j];
+      j--;
+    }
+    idx[j + 1] = v;
+  }
+  return idx;
+}
+
+// The name in lower case, which is what a program reads back: node's
+// `Headers` hold what they were given folded, and a client already folds what
+// it takes off the wire.
+TsString *tsi_header_name_of(const HeaderRow *r) {
+  char small[80];
+  size_t n = (size_t)r->name_len;
+  if (n >= sizeof small) return tsi_msg_str_of(r->name, n);
+  for (size_t i = 0; i < n; i++) {
+    char c = r->name[i];
+    small[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+  }
+  return tsi_msg_str_of(small, n);
+}
+
+// `new Headers(other)`, which is a copy and not a second name for one set.
+//
+// The standard fills a fresh header list from the init, so mutating either
+// afterwards leaves the other alone; a program that aliased them would see a
+// request change after it was made.
+TsHeaders *ts_headers_copy(TsHeaders *from) {
+  TsHeaders *h = tsi_headers_new(1);
+  if (!from) return h;
+  for (int32_t i = 0; i < from->n; i++) {
+    const HeaderRow *r = &from->rows[i];
+    headers_push(h, r->name, (size_t)r->name_len, r->value,
+                 (size_t)r->value_len);
+  }
+  return h;
+}
+
+TsArray *ts_headers_keys(TsHeaders *h) {
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  int32_t *idx = headers_order(h);
+  for (int32_t i = 0; i < h->n; i++) {
+    ts_store_ptr(ts_array_push_slot(out), tsi_header_name_of(&h->rows[idx ? idx[i] : i]));
+  }
+  free(idx);
+  return out;
+}
+
+TsArray *ts_headers_values(TsHeaders *h) {
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  int32_t *idx = headers_order(h);
+  for (int32_t i = 0; i < h->n; i++) {
+    const HeaderRow *r = &h->rows[idx ? idx[i] : i];
+    ts_store_ptr(ts_array_push_slot(out), tsi_msg_str_of(r->value, (size_t)r->value_len));
+  }
+  free(idx);
+  return out;
+}
+
+// `[...headers]`, as an array of two-element arrays. A tuple is a layout the
+// compiler owns and the runtime has never seen one, so what crosses is the
+// shape both ends already have.
+TsArray *ts_headers_entries(TsHeaders *h) {
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_array);
+  int32_t *idx = headers_order(h);
+  for (int32_t i = 0; i < h->n; i++) {
+    const HeaderRow *r = &h->rows[idx ? idx[i] : i];
+    TsArray *pair = ts_array_new(TS_PTR, 2, &ts_elem_str);
+    ts_store_ptr(pair->data, tsi_header_name_of(r));
+    ts_store_ptr(pair->data + TS_PTR, tsi_msg_str_of(r->value, (size_t)r->value_len));
+    ts_store_ptr(ts_array_push_slot(out), pair);
+  }
+  free(idx);
+  return out;
+}
+
+// `forEach`, which is `entries()` with the pair the other way round and a call
+// per row instead of an array of them.
+//
+// The snapshot is taken first, because a listener may add or remove a field
+// while it runs and node's own walk is over the set as it was: the entries are
+// built and then walked, which is the same order `entries()` produces and the
+// same rule `runtime/emitter.c` follows for a listener list.
+void ts_headers_for_each(TsHeaders *h, void *closure) {
+  TsArray *rows = ts_headers_entries(h);
+  TsClosureRef *c = closure;
+  void (*f)(void *, void *, void *, int64_t) = (void (*)(void *, void *, void *, int64_t))c->code;
+  for (int64_t i = 0; i < rows->len; i++) {
+    TsArray *pair = ts_load_ptr(rows->data + i * TS_PTR);
+    void *name = ts_load_ptr(pair->data);
+    void *value = ts_load_ptr(pair->data + TS_PTR);
+    // Node hands the value first and the name second, which reads backwards
+    // and is what the standard says.
+    f(c->env, value, name, 2);
+  }
+  ts_array_drop(rows);
+}
+
+// `getSetCookie`, which is the one field a program has to read row by row.
+TsArray *ts_headers_set_cookie(TsHeaders *h) {
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  for (int32_t i = 0; i < h->n; i++) {
+    if (!tsi_header_name_is(&h->rows[i], "set-cookie", 10)) continue;
+    ts_store_ptr(ts_array_push_slot(out), tsi_msg_str_of(h->rows[i].value, (size_t)h->rows[i].value_len));
+  }
+  return out;
+}
+
+int32_t ts_headers_has(TsHeaders *h, TsString *name) {
+  const char *n = tsi_cstr(name);
+  return tsi_headers_find(h, n, strlen(n)) >= 0;
+}
+
+void ts_headers_set(TsHeaders *h, TsString *name, TsString *value) {
+  headers_detach(h);
+  const char *n = tsi_cstr(name);
+  const char *v = tsi_cstr(value);
+  size_t nn = strlen(n);
+  int32_t at = tsi_headers_find(h, n, nn);
+  char *vc = dup_slice(v, strlen(v));
+  if (!vc) return;
+  if (at >= 0) {
+    free((void *)(uintptr_t)h->rows[at].value);
+    h->rows[at].value = vc;
+    h->rows[at].value_len = (int32_t)strlen(vc);
+    // Any further row with the same name goes: `set` replaces the field, and
+    // only `Set-Cookie` can have been more than one to begin with.
+    int32_t out = at + 1;
+    for (int32_t i = at + 1; i < h->n; i++) {
+      if (tsi_header_name_is(&h->rows[i], n, nn)) {
+        free((void *)(uintptr_t)h->rows[i].name);
+        free((void *)(uintptr_t)h->rows[i].value);
+        continue;
+      }
+      h->rows[out++] = h->rows[i];
+    }
+    h->n = out;
+    return;
+  }
+  char *nc = dup_slice(n, nn);
+  if (!nc || !headers_room(h)) {
+    free(nc);
+    free(vc);
+    return;
+  }
+  h->rows[h->n].name = nc;
+  h->rows[h->n].name_len = (int32_t)nn;
+  h->rows[h->n].value = vc;
+  h->rows[h->n].value_len = (int32_t)strlen(vc);
+  h->n++;
+}
+
+// Every row with the name, not the first: `Set-Cookie` may be several and
+// deleting one of them would leave a field the program asked to be rid of.
+void ts_headers_delete(TsHeaders *h, TsString *name) {
+  const char *n = tsi_cstr(name);
+  size_t nn = strlen(n);
+  int32_t out = 0;
+  for (int32_t i = 0; i < h->n; i++) {
+    if (tsi_header_name_is(&h->rows[i], n, nn)) {
+      if (h->owned) {
+        free((void *)(uintptr_t)h->rows[i].name);
+        free((void *)(uintptr_t)h->rows[i].value);
+      }
+      continue;
+    }
+    h->rows[out++] = h->rows[i];
+  }
+  h->n = out;
+}
+
+
+// A body still arriving belongs to the connection reading it, and these are
+// the two things a message needs from one. They are defined with the
+// connection rather than here because that is where the state they touch is;
+// what a message knows is only that it has one.
+
+TsMessage *tsi_msg_new(void) {
+  // `ts_alloc` hands back a block that is already zero, which is what every
+  // field but the three below wants. Clearing it again here was a second
+  // memset of the whole message, twice a request: one for what was asked and
+  // one for what is being answered.
+  TsMessage *m = ts_alloc((int64_t)sizeof(TsMessage));
+  m->rc = 1;
+  m->kind = TS_OBJ_MSG;
+  m->status = 200;
+  return m;
+}
+
+void ts_msg_dup(void *p) {
+  TsMessage *m = p;
+  if (!m || m->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (m->rc < 0) rc_fail("dup of a Request or Response whose count is negative", m);
+  if (m->kind != TS_OBJ_MSG)
+    rc_fail("dup of a Request or Response with a corrupt kind", m);
+#endif
+  m->rc++;
+}
+
+void ts_msg_drop(void *p) {
+  TsMessage *m = p;
+  if (!m || m->rc == TS_RC_PERSISTENT) return;
+#ifdef TS_RC_CHECK
+  if (m->rc < 0) rc_fail("drop of a Request or Response whose count is negative", m);
+  if (m->kind != TS_OBJ_MSG)
+    rc_fail("drop of a Request or Response with a corrupt kind", m);
+#endif
+  if (--m->rc > 0) return;
+  if (m->owned) {
+    free((void *)(uintptr_t)m->method);
+    free((void *)(uintptr_t)m->url);
+  }
+  if (m->raw_owned) free((void *)(uintptr_t)m->raw);
+  free(m->status_text);
+  if (m->srv) {
+    free(m->srv->out);
+    if (m->srv->done) ts_promise_drop(m->srv->done);
+    free(m->srv);
+    m->srv = NULL;
+  }
+  if (m->stream) {
+    // The connection is what fills it and the connection is going, so the
+    // stream is told before it is dropped: a stream still expecting bytes
+    // would otherwise cancel a source that no longer exists.
+    tsi_stream_detach(m->stream);
+    ts_stream_drop(m->stream);
+  }
+  if (m->body) ts_str_drop(m->body);
+  if (m->headers) ts_headers_drop(m->headers);
+  // A message that was never handed its body still holds what registered for
+  // it, and one of those listeners may have captured the message: the count
+  // would then never reach here at all if this were the only place they were
+  // let go of, which is why `tsi_msg_deliver_body` clears them the moment the body
+  // is over. This is the message nothing listened to.
+  tsi_listeners_free(&m->on_data);
+  tsi_listeners_free(&m->on_end);
+  ts_free(m, (int64_t)sizeof(TsMessage));
+}
+
+TS_ELEM_OPS(ts_elem_msg, void, ts_msg_dup, ts_msg_drop);
+
+// A request that outlived the turn it arrived in. Its slices point into the
+// loop's read buffer, which the next read overwrites, so keeping one means
+// copying it. This is the only allocation a handler can cause by accident, and
+// it happens exactly where the program asked for it.
+void tsi_msg_detach(TsMessage *m) {
+  if (!m->owned) {
+    m->method = dup_slice(m->method, (size_t)m->method_len);
+    m->url = dup_slice(m->url, (size_t)m->url_len);
+    m->owned = 1;
+    if (m->headers) headers_detach(m->headers);
+  }
+  // The body is borrowed from the read buffer when it arrived whole and from
+  // the connection's own when it did not, and both are about to be used for
+  // something else.
+  if (m->raw && !m->raw_owned) {
+    char *b = dup_slice(m->raw, (size_t)m->raw_len);
+    if (!b) {
+      m->raw = NULL;
+      m->raw_len = 0;
+      return;
+    }
+    m->raw = b;
+    m->raw_owned = 1;
+  }
+}
+
+TsString *ts_msg_method(TsMessage *m) {
+  return tsi_msg_str_of(m->method ? m->method : "", (size_t)m->method_len);
+}
+
+TsString *ts_msg_url(TsMessage *m) {
+  return tsi_msg_str_of(m->url ? m->url : "", (size_t)m->url_len);
+}
+
+double ts_msg_status(TsMessage *m) { return (double)m->status; }
+
+// `text()` and `bytes()`, which answer promises because that is what the
+// specification says they answer. Both are settled before they are handed
+// over: a body is buffered by the time a handler runs, so the promise is the
+// shape rather than something left to wait for.
+//
+// Which of the two forms the body is in decides which way it converts. A
+// response built from a string is UTF-8 already, so `bytes()` is the copy and
+// nothing else; a request's body came off the wire, so `text()` is a decode
+// and produces the U+FFFD node produces.
+// What the standard calls a disturbed body, and the message both engines
+// reject with. Their words differ, so what a program can tell is that it was
+// rejected and what `bodyUsed` says, which is what the conformance example
+// prints.
+// Whether the body has been read, which is this flag plus what the stream
+// says: holding a stream is not reading one, so taking `body` disturbs nothing
+// and both engines agree that `bodyUsed` stays false until something has been
+// taken out of it.
+static int body_disturbed(TsMessage *m) {
+  return m->body_used || (m->stream && tsi_stream_disturbed(m->stream));
+}
+
+// A body that has already arrived, as bytes.
+//
+// The two ways one is held are the two ways it can arrive: `raw` where it came
+// in with its headers and is borrowed where it lies, and `body` where it was
+// built from a string. Both `bytes()` on the Web `Request` and `data` on
+// node's `IncomingMessage` want the same answer, and this is the one place
+// that knows how to give it: the two surfaces are two types over one message,
+// and a second copy of this is how they would start to disagree about what a
+// body is.
+static TsArray *tsi_msg_buffered_bytes(TsMessage *m) {
+  if (m->body) return ts_encode_utf8(m->body);
+  int64_t n = m->raw ? m->raw_len : 0;
+  TsArray *a = ts_array_new(1, n, NULL);
+  if (n) memcpy(a->data, m->raw, (size_t)n);
+  return a;
+}
+
+static int body_taken(TsMessage *m) {
+  if (!m->body && !m->raw && !m->stream) return 0;
+  if (body_disturbed(m)) return 1;
+  m->body_used = 1;
+  return 0;
+}
+
+int32_t ts_msg_body_used(TsMessage *m) { return body_disturbed(m); }
+
+// The body as it stands, for a message whose bytes are all here.
+//
+// NULL where a stream held them and has already been drained, which is the one
+// case the four readers report rather than answer. They were four copies of
+// this walk before `json()` and `arrayBuffer()` joined `text()` and `bytes()`,
+// and a fifth is how they would start to disagree about what a body is.
+static TsString *msg_whole_text(TsMessage *m) {
+  if (!m->body && !m->raw && m->stream) {
+    int64_t n = 0;
+    char *all = tsi_stream_take_all(m->stream, &n);
+    if (!all) return NULL;
+    TsString *got = str_utf8(all, (size_t)n);
+    free(all);
+    return got;
+  }
+  if (m->body) {
+    ts_str_dup(m->body);
+    return m->body;
+  }
+  if (m->raw) return str_utf8(m->raw, (size_t)m->raw_len);
+  return ts_str_new_lit("");
+}
+
+static TsArray *msg_whole_bytes(TsMessage *m) {
+  if (!m->body && !m->raw && m->stream) {
+    int64_t n = 0;
+    char *all = tsi_stream_take_all(m->stream, &n);
+    if (!all) return NULL;
+    TsArray *a = ts_array_new(1, n, NULL);
+    if (n) memcpy(a->data, all, (size_t)n);
+    free(all);
+    return a;
+  }
+  return tsi_msg_buffered_bytes(m);
+}
+
+// Whether a body may be read at all, and the message when it may not. The
+// three tests are the standard's in the order it puts them, and every reader
+// asks the same three.
+// A body that cannot be read is a `TypeError` wherever it is asked, which is
+// the brand node gives and the one a program tests for. The message is the
+// standard's own wording either way.
+static void reject_unreadable(TsPromise *p, const char *why) {
+  void *e = tsi_error_named("TypeError", why);
+  if (e) {
+    tsi_promise_reject_owned(p, e);
+  } else {
+    tsi_promise_settle_error(p, why);
+  }
+}
+
+static const char *msg_unreadable(TsMessage *m) {
+  if (body_taken(m)) return "Body is unusable: Body has already been read";
+  // The bytes are going to a stream somebody else is holding, so there is
+  // nothing left here to answer with. The standard would drain that stream
+  // instead; refusing is the honest half of that until something does.
+  if (m->stream && m->filler) return "Body is unusable: Body has already been read";
+  return NULL;
+}
+
+TsPromise *ts_msg_text(TsMessage *m) {
+  TsPromise *p = tsi_promise_for_str();
+  const char *no = msg_unreadable(m);
+  if (no) {
+    reject_unreadable(p, no);
+    return p;
+  }
+  // Still arriving, so this settles when it has. That is what a promise is for
+  // and it is why the handler was allowed to run before the body was here.
+  if (m->filler) {
+    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_TEXT);
+    return p;
+  }
+  TsString *s = msg_whole_text(m);
+  if (!s) {
+    reject_unreadable(p, "Body is unusable: Body has already been read");
+    return p;
+  }
+  tsi_promise_settle_str(p, s);
+  return p;
+}
+
+// The document, parsed, or the rejection node's `SyntaxError` would have been.
+//
+// `tsi_json_try` rather than `ts_json_parse` because this answers rather than
+// raises: a `json()` whose body is not a document is a rejected promise under
+// every engine, and a throw here would leave the loop rather than the caller.
+// The reference to `text` is this function's and goes either way.
+static void msg_settle_json(TsPromise *p, TsString *text) {
+  char err[224];
+  void *v = tsi_json_try(text, err, sizeof err);
+  ts_str_drop(text);
+  if (!v) {
+    void *e = tsi_error_named("SyntaxError", err);
+    if (e) {
+      tsi_promise_reject_owned(p, e);
+    } else {
+      tsi_promise_settle_error(p, err);
+    }
+    return;
+  }
+  tsi_promise_settle_ptr(p, v);
+}
+
+// `res.json()`, which is `text()` and then the parse. It is one member rather
+// than something a program writes out because the standard says the decode is
+// always UTF-8 and always the whole body, whatever the `content-type` said.
+TsPromise *ts_msg_json(TsMessage *m) {
+  TsPromise *p = tsi_promise_for(tsi_unknown_ops);
+  const char *no = msg_unreadable(m);
+  if (no) {
+    reject_unreadable(p, no);
+    return p;
+  }
+  if (m->filler) {
+    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_JSON);
+    return p;
+  }
+  TsString *text = msg_whole_text(m);
+  if (!text) {
+    reject_unreadable(p, "Body is unusable: Body has already been read");
+    return p;
+  }
+  msg_settle_json(p, text);
+  return p;
+}
+
+// `res.arrayBuffer()`, which is the same bytes under the object that owns them
+// rather than under a view of them.
+TsPromise *ts_msg_array_buffer(TsMessage *m) {
+  TsPromise *p = tsi_promise_for(&ts_elem_buffer);
+  const char *no = msg_unreadable(m);
+  if (no) {
+    reject_unreadable(p, no);
+    return p;
+  }
+  if (m->filler) {
+    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_BUFFER);
+    return p;
+  }
+  TsArray *a = msg_whole_bytes(m);
+  if (!a) {
+    reject_unreadable(p, "Body is unusable: Body has already been read");
+    return p;
+  }
+  void *b = tsi_buffer_of(a->data, a->len);
+  ts_array_drop(a);
+  tsi_promise_settle_ptr(p, b);
+  return p;
+}
+
+// `res.clone()`, which is two responses over one body so that both may be
+// read. The standard tees the stream; here the bytes are already whole by the
+// time anything can ask, so the copy is the honest form of the same thing.
+//
+// A body that has been read cannot be cloned, which is what the standard says
+// and what stops a program cloning its way around `bodyUsed`.
+TsMessage *ts_msg_clone(TsMessage *m) {
+  if (body_disturbed(m)) {
+    tsi_throw_named("TypeError",
+                    "Response.clone: Body has already been consumed");
+  }
+  if (m->filler || m->stream) {
+    tsi_throw_named("TypeError",
+                    "Response.clone: a body that is still arriving cannot be "
+                    "cloned; read it first");
+  }
+  TsMessage *c = tsi_msg_new();
+  c->status = m->status;
+  c->redirected = m->redirected;
+  if (m->status_text) c->status_text = dup_slice(m->status_text, strlen(m->status_text));
+  if (m->method) {
+    c->method = dup_slice(m->method, (size_t)m->method_len);
+    c->method_len = m->method_len;
+  }
+  if (m->url) {
+    c->url = dup_slice(m->url, (size_t)m->url_len);
+    c->url_len = m->url_len;
+  }
+  c->owned = 1;
+  if (m->body) {
+    ts_str_dup(m->body);
+    c->body = m->body;
+  } else if (m->raw && m->raw_len > 0) {
+    c->raw = dup_slice(m->raw, (size_t)m->raw_len);
+    c->raw_len = m->raw_len;
+    c->raw_owned = 1;
+  }
+  if (m->headers) {
+    c->headers = tsi_headers_new(1);
+    for (int32_t i = 0; i < m->headers->n; i++) {
+      const HeaderRow *r = &m->headers->rows[i];
+      headers_push(c->headers, r->name, (size_t)r->name_len, r->value,
+                   (size_t)r->value_len);
+    }
+  }
+  return c;
+}
+
+// `Response.redirect(url, status)`, which is a response with a `location` and
+// nothing else. The status has to be one of the five the standard names, and
+// anything else is a `RangeError` rather than a redirect nobody follows.
+TsMessage *ts_response_redirect(TsString *url, double status) {
+  int32_t code = (int32_t)status;
+  if (code != 301 && code != 302 && code != 303 && code != 307 && code != 308) {
+    tsi_throw_named("RangeError", "Failed to execute 'redirect' on 'Response': "
+                                  "Invalid status code");
+  }
+  TsMessage *m = tsi_msg_new();
+  m->status = code;
+  m->headers = tsi_headers_new(1);
+  const char *u = tsi_cstr(url);
+  headers_push(m->headers, "location", 8, u, strlen(u));
+  return m;
+}
+
+// `Response.error()`, which is the network error a program can tell from a
+// server's own answer: status zero, and `ok` false because zero is not in the
+// range.
+TsMessage *ts_response_error(void) {
+  TsMessage *m = tsi_msg_new();
+  m->status = 0;
+  m->msg_type = 2;
+  m->headers = tsi_headers_new(1);
+  return m;
+}
+
+// `new Request(url, init)`, which is the same object a `Response` is under the
+// other type: a method, a target, a header set and a body.
+//
+// The media type a string body carries is set here for the reason
+// `ts_response_new` sets one: `req.headers.get("content-type")` can see it, and
+// the standard puts extracting the body before anything reads the headers.
+TsMessage *ts_request_new(TsString *url, TsString *method, TsHeaders *headers,
+                          TsString *body_str, TsArray *body_bytes,
+                          int32_t form) {
+  const char *m = method ? tsi_cstr(method) : "GET";
+  const char *u = url ? tsi_cstr(url) : "";
+  TsMessage *r = tsi_msg_new_request(m, strlen(m), u, strlen(u));
+  if (headers) {
+    for (int32_t i = 0; i < headers->n; i++) {
+      const HeaderRow *row = &headers->rows[i];
+      headers_push(r->headers, row->name, (size_t)row->name_len, row->value,
+                   (size_t)row->value_len);
+    }
+  }
+  if (body_str) {
+    ts_str_dup(body_str);
+    r->body = body_str;
+    if (tsi_headers_find(r->headers, "content-type", 12) < 0) {
+      if (form) {
+        headers_push(r->headers, "content-type", 12,
+                     "application/x-www-form-urlencoded;charset=UTF-8", 46);
+      } else {
+        headers_push(r->headers, "content-type", 12,
+                     "text/plain;charset=UTF-8", 24);
+      }
+    }
+  } else if (body_bytes && body_bytes->len > 0) {
+    char *b = dup_slice(body_bytes->data, (size_t)body_bytes->len);
+    if (b) {
+      r->raw = b;
+      r->raw_len = body_bytes->len;
+      r->raw_owned = 1;
+    }
+  }
+  return r;
+}
+
+// `req.body`, which is `null` for a message with none and the same stream
+// every time for one that has. That is what the specification says and it is
+// the difference a program can act on: `bodyUsed` is false either way.
+//
+// Making one marks the body used, because from that moment `text()` cannot
+// answer: the bytes belong to whoever is reading the stream.
+void *ts_msg_body_stream(TsMessage *m) {
+  // Still arriving, which is the case the stream is for. The source is the
+  // connection, so from here the consumer's appetite is what decides whether
+  // it reads: `body_want` is the whole of the backpressure and `http_arm` is
+  // where it lands.
+  if (m->filler) {
+    TsStream *live = m->fill_ops->body_stream(m->filler, m);
+    ts_stream_dup(live);
+    return live;
+  }
+  // A response built from a stream holds that stream and nothing else, so it
+  // is the answer rather than the cache of one.
+  if (m->stream) {
+    ts_stream_dup(m->stream);
+    return m->stream;
+  }
+  if (!m->body && !m->raw) return tsi_null;
+  if (!m->stream) {
+    m->stream = tsi_stream_new(NULL, NULL, 1);
+    if (m->raw && m->raw_len > 0) {
+      tsi_stream_push(m->stream, m->raw, m->raw_len);
+    } else if (m->body && m->body->len > 0) {
+      tsi_stream_push(m->stream, ts_str_flatten(m->body), m->body->len);
+    }
+    tsi_stream_close(m->stream);
+  }
+  ts_stream_dup(m->stream);
+  return m->stream;
+}
+
+// `Response.ok`, which is the status alone and is a member rather than
+// something a program writes out because the range is the standard's.
+int32_t ts_msg_ok(TsMessage *m) {
+  return m->status >= 200 && m->status <= 299;
+}
+
+int32_t ts_msg_redirected(TsMessage *m) { return m->redirected; }
+
+// `req.httpVersion`, which is what the peer spoke rather than what this
+// serves: a client that sent `HTTP/1.0` is `"1.0"` here and node says the same.
+TsString *ts_msg_http_version(TsMessage *m) {
+  return ts_str_new_lit(m->http_minor == 0 ? "1.0" : "1.1");
+}
+
+// `req.complete`, which is whether the whole message has arrived. It is false
+// inside a handler and true from the `end` event on, which is node's: the flag
+// is set where that event fires.
+int32_t ts_msg_complete(TsMessage *m) { return m->complete; }
+
+// `req.rawHeaders`, which is the wire's own: the case it used, the order it
+// sent them in, repeats kept apart, and a flat array of name and value rather
+// than pairs. `req.headers` is the folded and joined view of the same rows.
+TsArray *ts_msg_raw_headers(TsMessage *m) {
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  if (!m->headers) return out;
+  for (int32_t i = 0; i < m->headers->n; i++) {
+    const HeaderRow *r = &m->headers->rows[i];
+    ts_store_ptr(ts_array_push_slot(out), tsi_msg_str_of(r->name, (size_t)r->name_len));
+    ts_store_ptr(ts_array_push_slot(out), tsi_msg_str_of(r->value, (size_t)r->value_len));
+  }
+  return out;
+}
+
+TsString *ts_msg_type(TsMessage *m) {
+  switch (m->msg_type) {
+    case 1: return ts_str_new_lit("basic");
+    case 2: return ts_str_new_lit("error");
+    default: return ts_str_new_lit("default");
+  }
+}
+
+void tsi_msg_set_type(TsMessage *m, int32_t which) { m->msg_type = which; }
+
+// What the peer spoke, for a message this file did not parse. A client reads
+// it off the status line and the server off the request line, and `httpVersion`
+// answers the same field either way.
+void tsi_msg_set_version(TsMessage *m, int32_t minor) { m->http_minor = minor; }
+
+// The reason phrase, which is the one the wire carried where there was one and
+// the status's own otherwise. Node answers the empty string for a code it has
+// no phrase for rather than inventing one, so the table below is the set it
+// knows and nothing else.
+// The reason phrase, which is the one that arrived and not the one the status
+// usually has: `new Response("x").statusText` is the empty string under node,
+// and a client's is whatever the wire said. `tsi_status_text` is what a server
+// writes on the status line and is a different question.
+TsString *ts_msg_status_text(TsMessage *m) {
+  return ts_str_new_lit(m->status_text ? m->status_text : "");
+}
+
+void tsi_msg_set_status_text(TsMessage *m, const char *text, size_t len) {
+  free(m->status_text);
+  m->status_text = dup_slice(text, len);
+}
+
+void tsi_msg_set_redirected(TsMessage *m) { m->redirected = 1; }
+
+// The `content-type` a body carries, which is what a blob made out of it takes
+// as its own type. Null where the message has none, which is what the standard
+// says a blob with no type is.
+//
+// The caller owns what comes back and lets go of it: the blob normalises the
+// text into a string of its own rather than keeping this one, so handing it
+// over would leak one per read.
+static TsString *msg_content_type(TsMessage *m) {
+  if (!m->headers) return NULL;
+  int32_t i = tsi_headers_find(m->headers, "content-type", 12);
+  if (i < 0) return NULL;
+  return tsi_msg_str_of(m->headers->rows[i].value, (size_t)m->headers->rows[i].value_len);
+}
+
+// `blob()`, which is `bytes()` with the message's own `content-type` on it.
+// The standard says exactly that: the blob's type is the body's, lower-cased,
+// and empty where there is none.
+TsPromise *ts_msg_blob(TsMessage *m) {
+  TsPromise *p = tsi_promise_for(&ts_elem_blob);
+  const char *no = msg_unreadable(m);
+  if (no) {
+    reject_unreadable(p, no);
+    return p;
+  }
+  if (m->filler) {
+    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_BLOB);
+    return p;
+  }
+  TsArray *a = msg_whole_bytes(m);
+  if (!a) {
+    reject_unreadable(p, "Body is unusable: Body has already been read");
+    return p;
+  }
+  TsString *type = msg_content_type(m);
+  TsBlob *b = tsi_blob_of(a->data, a->len, type);
+  if (type) ts_str_drop(type);
+  ts_array_drop(a);
+  tsi_promise_settle_ptr(p, b);
+  return p;
+}
+
+TsPromise *ts_msg_bytes(TsMessage *m) {
+  TsPromise *p = tsi_promise_for_array();
+  const char *no = msg_unreadable(m);
+  if (no) {
+    reject_unreadable(p, no);
+    return p;
+  }
+  if (m->filler) {
+    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_BYTES);
+    return p;
+  }
+  TsArray *a = msg_whole_bytes(m);
+  if (!a) {
+    reject_unreadable(p, "Body is unusable: Body has already been read");
+    return p;
+  }
+  tsi_promise_settle_array(p, a);
+  return p;
+}
+
+// A message's headers, made on the first read rather than on every request.
+TsHeaders *ts_msg_headers(TsMessage *m) {
+  if (!m->headers) m->headers = tsi_headers_new(1);
+  ts_headers_dup(m->headers);
+  return m->headers;
+}
+
+// `new Response(body)`. Status 200 and a `content-type` the serialiser
+// supplies, which is what the specification says a string body gets.
+TsMessage *ts_response_new(TsString *body) {
+  TsMessage *m = tsi_msg_new();
+  if (body) {
+    ts_str_dup(body);
+    m->body = body;
+    // Extracting a body from a string sets `text/plain;charset=UTF-8`, and it
+    // is set here rather than when the response is rendered because
+    // `res.headers.get("content-type")` can see it: node answers the type on a
+    // `Response` nothing has sent. An init that names its own replaces this,
+    // which is the order the standard puts them in too.
+    tsi_msg_set_header(m, "content-type", 12, "text/plain;charset=UTF-8", 24);
+  }
+  return m;
+}
+
+// `new Response(bytes)`. The bytes are copied rather than referenced, which is
+// what the standard says: extracting a body from a `BufferSource` takes the
+// bytes as they are at construction, so an array the program goes on to write
+// to does not change what was sent. A byte body carries no media type where a
+// string body carries `text/plain;charset=UTF-8`, which is the same rule read
+// the other way.
+TsMessage *ts_response_new_bytes(TsArray *body) {
+  TsMessage *m = tsi_msg_new();
+  int64_t n = body ? body->len : 0;
+  if (n > 0) {
+    char *b = dup_slice(body->data, (size_t)n);
+    if (b) {
+      m->raw = b;
+      m->raw_len = n;
+      m->raw_owned = 1;
+    }
+  }
+  return m;
+}
+
+// `new Response(stream)`. A stream has no length to declare, so this is the
+// one body that goes out chunked, a chunk at a time as the stream produces
+// them. That is what makes a large answer not a large allocation: nothing here
+// ever holds more of it than one chunk.
+// `new Response(blob)`. The bytes are copied, exactly as a `BufferSource`
+// body is, and the `content-type` is the blob's own where it has one: the
+// standard says a blob body sets the type from the blob and leaves it unset
+// where the blob has none.
+TsMessage *ts_response_new_blob(TsBlob *body) {
+  TsMessage *m = tsi_msg_new();
+  if (!body) return m;
+  int64_t n = tsi_blob_size(body);
+  char *bytes = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+  int64_t at = 0;
+  for (int64_t i = 0; i < tsi_blob_parts(body); i++) {
+    int64_t plen = 0;
+    const char *p = tsi_blob_part(body, i, &plen);
+    memcpy(bytes + at, p, (size_t)plen);
+    at += plen;
+  }
+  bytes[at] = '\0';
+  m->body = tsi_str_known(bytes, at, at);
+  TsString *type = tsi_blob_type(body);
+  if (type && type->len) {
+    tsi_msg_set_header(m, "content-type", 12, tsi_bytes(type), (size_t)type->len);
+  }
+  return m;
+}
+
+TsMessage *ts_response_new_stream(TsStream *body) {
+  TsMessage *m = tsi_msg_new();
+  if (body) {
+    ts_stream_dup(body);
+    m->stream = body;
+  }
+  return m;
+}
+
+// The status a `Response` init asked for. A separate call rather than an
+// argument to each of the three constructors, so a response built without an
+// init costs nothing it did not ask for, which is what the plaintext benchmark
+// measures.
+void ts_msg_set_status(TsMessage *m, double status) {
+  if (!m) return;
+  int32_t code = (int32_t)status;
+  if (code < 200 || code > 599) {
+    tsi_throw_message("a Response status has to be between 200 and 599");
+  }
+  m->status = code;
+}
+
+TsHeaders *ts_headers_new(void) { return tsi_headers_new(1); }
+
+void tsi_msg_park_body(TsMessage *m, TsPromise *p, int32_t as) {
+  // The read has happened whether or not the bytes have: `bodyUsed` is true
+  // from the call and the second read is refused, which is what a body being
+  // a stream means. `body_taken` cannot see that, a message still filling
+  // having nothing in it yet; a body that arrived whole is marked there.
+  m->body_used = 1;
+  m->body_promise = p;
+  m->body_promise_as = as;
+  ts_promise_dup(p);
+}
+
+// The body is whole: whatever was parked settles as the reader that parked it
+// asked for. The filler calls this, whichever filler it is.
+void tsi_msg_body_settled(TsMessage *m) {
+  if (!m->body_promise) return;
+  TsPromise *p = m->body_promise;
+  m->body_promise = NULL;
+  const char *raw = m->raw;
+  int64_t n = raw ? m->raw_len : 0;
+  switch (m->body_promise_as) {
+    case TS_BODY_AS_BYTES: {
+      TsArray *a = ts_array_new(1, n, NULL);
+      if (n) memcpy(a->data, raw, (size_t)n);
+      tsi_promise_settle_array(p, a);
+      break;
+    }
+    case TS_BODY_AS_BUFFER:
+      tsi_promise_settle_ptr(p, tsi_buffer_of(raw, n));
+      break;
+    case TS_BODY_AS_BLOB: {
+      TsString *type = msg_content_type(m);
+      tsi_promise_settle_ptr(p, tsi_blob_of(raw, n, type));
+      if (type) ts_str_drop(type);
+      break;
+    }
+    case TS_BODY_AS_JSON:
+      msg_settle_json(p, raw ? str_utf8(raw, (size_t)n) : ts_str_new_lit(""));
+      break;
+    default:
+      tsi_promise_settle_str(p, raw ? str_utf8(raw, (size_t)n)
+                                    : ts_str_new_lit(""));
+      break;
+  }
+  ts_promise_drop(p);
+}
+
+// The body will not arrive. Whatever was parked rejects rather than waiting
+// for the life of the process.
+void tsi_msg_body_failed(TsMessage *m, const char *why) {
+  if (!m->body_promise) return;
+  TsPromise *p = m->body_promise;
+  m->body_promise = NULL;
+  tsi_promise_settle_error(p, why);
+  ts_promise_drop(p);
+}
+
+// The same, with an error the caller already holds: a body cancelled by an
+// `AbortSignal` rejects with the reason the program gave `abort`, and building
+// a second `Error` from its message would lose the class it was.
+void tsi_msg_body_rejected(TsMessage *m, void *err) {
+  if (!m->body_promise) {
+    if (err && tsi_error_ops) tsi_error_ops->drop(err);
+    return;
+  }
+  TsPromise *p = m->body_promise;
+  m->body_promise = NULL;
+  tsi_promise_reject_owned(p, err);
+  ts_promise_drop(p);
+}
+
+// Bytes of a body that is still arriving, from a filler with no buffer of its
+// own.
+//
+// They go to the stream where the program took one and into the message
+// otherwise, which is the same two places the server's accumulation ends up.
+// Answers whether the consumer wants more, so a filler that can stop reading
+// knows when to: a stream that has filled its queue says no, and that is the
+// whole of the backpressure from this side.
+int32_t tsi_msg_body_push(TsMessage *m, const char *p, int64_t n) {
+  if (n <= 0) return 1;
+  if (m->stream) return tsi_stream_push(m->stream, p, n);
+  if (m->raw_len + n > m->raw_cap) {
+    int64_t want = m->raw_cap ? m->raw_cap : 4096;
+    while (want < m->raw_len + n) want *= 2;
+    char *grown = realloc((void *)(uintptr_t)m->raw, (size_t)want);
+    if (!grown) trap("out of memory reading a body");
+    m->raw = grown;
+    m->raw_cap = want;
+    m->raw_owned = 1;
+  }
+  memcpy((char *)(uintptr_t)m->raw + m->raw_len, p, (size_t)n);
+  m->raw_len += n;
+  return 1;
+}
+
+// No more of it. A stream closes and a parked reader settles, which is the
+// same pair the server's `body_finished` does.
+// A body longer than its `content-length` said, cut to what was declared.
+// Only a client reaches this: a server frames what it reads.
+void tsi_msg_trim_body(TsMessage *m, int64_t len) {
+  if (m->raw && m->raw_len > len) m->raw_len = len;
+}
+
+// The bytes a message had accumulated, given up because they have gone
+// somewhere else: a filler that hands them to a stream owns them from there.
+// `take_body(m, NULL, 0)` would leave them with nobody to free them.
+void tsi_msg_drop_body(TsMessage *m) {
+  if (m->raw_owned) free((void *)(uintptr_t)m->raw);
+  m->raw = NULL;
+  m->raw_len = 0;
+  m->raw_cap = 0;
+  m->raw_owned = 0;
+}
+
+void tsi_msg_body_done(TsMessage *m) {
+  if (m->stream) {
+    TsStream *st = m->stream;
+    // The message keeps its reference; closing is what tells the consumer.
+    tsi_stream_close(st);
+  }
+  tsi_msg_body_settled(m);
+}
+
+void tsi_msg_set_filler(TsMessage *m, void *owner, const TsBodyOps *ops) {
+  m->filler = owner;
+  m->fill_ops = ops;
+}
+
+TsStream *tsi_msg_stream(const TsMessage *m) { return m->stream; }
+
+void tsi_msg_set_stream(TsMessage *m, TsStream *s) { m->stream = s; }
+
+// The server's half of the body table. The promise is parked on the message
+// rather than on the connection because it is the message's body it is waiting
+// for, and a client parks its own the same way.
+// The reason phrase for a status, which is node's own `http.STATUS_CODES`.
+//
+// Written out rather than guessed at: a server sends this on the status line
+// and a client reads it back as `Response.statusText`, so a phrase that is not
+// node's is observable from either end. `""` for a code node has no phrase
+// for, which is what node answers rather than inventing one.
+//
+// One table for both directions. There were two for a commit and they already
+// disagreed about 418.
+const char *tsi_status_text(int32_t code) {
+  switch (code) {
+    case 100: return "Continue";
+    case 101: return "Switching Protocols";
+    case 102: return "Processing";
+    case 103: return "Early Hints";
+    case 200: return "OK";
+    case 201: return "Created";
+    case 202: return "Accepted";
+    case 203: return "Non-Authoritative Information";
+    case 204: return "No Content";
+    case 205: return "Reset Content";
+    case 206: return "Partial Content";
+    case 207: return "Multi-Status";
+    case 208: return "Already Reported";
+    case 226: return "IM Used";
+    case 300: return "Multiple Choices";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 303: return "See Other";
+    case 304: return "Not Modified";
+    case 305: return "Use Proxy";
+    case 307: return "Temporary Redirect";
+    case 308: return "Permanent Redirect";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 402: return "Payment Required";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 406: return "Not Acceptable";
+    case 407: return "Proxy Authentication Required";
+    case 408: return "Request Timeout";
+    case 409: return "Conflict";
+    case 410: return "Gone";
+    case 411: return "Length Required";
+    case 412: return "Precondition Failed";
+    case 413: return "Payload Too Large";
+    case 414: return "URI Too Long";
+    case 415: return "Unsupported Media Type";
+    case 416: return "Range Not Satisfiable";
+    case 417: return "Expectation Failed";
+    case 418: return "I'm a Teapot";
+    case 421: return "Misdirected Request";
+    case 422: return "Unprocessable Entity";
+    case 423: return "Locked";
+    case 424: return "Failed Dependency";
+    case 425: return "Too Early";
+    case 426: return "Upgrade Required";
+    case 428: return "Precondition Required";
+    case 429: return "Too Many Requests";
+    case 431: return "Request Header Fields Too Large";
+    case 451: return "Unavailable For Legal Reasons";
+    case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
+    case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
+    case 504: return "Gateway Timeout";
+    case 505: return "HTTP Version Not Supported";
+    case 506: return "Variant Also Negotiates";
+    case 507: return "Insufficient Storage";
+    case 508: return "Loop Detected";
+    case 509: return "Bandwidth Limit Exceeded";
+    case 510: return "Not Extended";
+    case 511: return "Network Authentication Required";
+    default: return "";
+  }
+}
+
+TsMessage *tsi_msg_new_response(int32_t status) {
+  TsMessage *m = tsi_msg_new();
+  m->status = status;
+  m->headers = tsi_headers_new(1);
+  return m;
+}
+
+void tsi_msg_set_header(TsMessage *m, const char *name, size_t nlen,
+                        const char *value, size_t vlen) {
+  if (!m->headers) m->headers = tsi_headers_new(1);
+  char *n = dup_slice(name, nlen);
+  char *v = dup_slice(value, vlen);
+  if (!n || !v || !headers_room(m->headers)) {
+    free(n);
+    free(v);
+    return;
+  }
+  TsHeaders *h = m->headers;
+  h->rows[h->n].name = n;
+  h->rows[h->n].name_len = (int32_t)nlen;
+  h->rows[h->n].value = v;
+  h->rows[h->n].value_len = (int32_t)vlen;
+  h->n++;
+}
+
+int32_t tsi_headers_count(const TsHeaders *h) { return h ? h->n : 0; }
+
+void tsi_headers_at(const TsHeaders *h, int32_t i, const char **name,
+                    size_t *nlen, const char **value, size_t *vlen) {
+  *name = h->rows[i].name;
+  *nlen = (size_t)h->rows[i].name_len;
+  *value = h->rows[i].value;
+  *vlen = (size_t)h->rows[i].value_len;
+}
+
+// The same for a name and a value that arrived as bytes rather than as
+// strings, which is every header an HTTP client reads off a wire. Appending
+// rather than pushing is what makes a repeated field one row joined by a
+// comma, which is the difference `Headers.get` can see.
+void tsi_msg_append_header(TsMessage *m, const char *name, size_t nlen,
+                           const char *value, size_t vlen) {
+  if (!m->headers) m->headers = tsi_headers_new(1);
+  headers_append_slice(m->headers, name, nlen, value, vlen);
+}
+
+void tsi_msg_take_body(TsMessage *m, char *bytes, int64_t len) {
+  m->raw = bytes;
+  m->raw_len = len;
+  m->raw_owned = bytes != NULL;
+}
+
+TsMessage *tsi_msg_new_request(const char *method, size_t mlen, const char *url,
+                               size_t ulen) {
+  TsMessage *m = tsi_msg_new();
+  m->method = dup_slice(method, mlen);
+  m->method_len = (int32_t)mlen;
+  m->url = dup_slice(url, ulen);
+  m->url_len = (int32_t)ulen;
+  m->owned = 1;
+  m->headers = tsi_headers_new(1);
+  return m;
+}
+
+void tsi_msg_set_line(TsMessage *m, const char *method, const char *url) {
+  if (m->owned) {
+    free((void *)(uintptr_t)m->method);
+    free((void *)(uintptr_t)m->url);
+  }
+  size_t ml = strlen(method), ul = strlen(url);
+  m->method = dup_slice(method, ml);
+  m->method_len = (int32_t)ml;
+  m->url = dup_slice(url, ul);
+  m->url_len = (int32_t)ul;
+  m->owned = 1;
+}
+
+int32_t tsi_msg_status(const TsMessage *m) { return m->status; }
+
+int32_t tsi_msg_header_count(const TsMessage *m) {
+  return m->headers ? m->headers->n : 0;
+}
+
+void tsi_msg_header_at(const TsMessage *m, int32_t i, const char **name,
+                       size_t *nlen, const char **value, size_t *vlen) {
+  const HeaderRow *r = &m->headers->rows[i];
+  *name = r->name;
+  *nlen = (size_t)r->name_len;
+  *value = r->value;
+  *vlen = (size_t)r->value_len;
+}
+
+const char *tsi_msg_body(const TsMessage *m, size_t *len) {
+  if (m->body) {
+    *len = (size_t)m->body->len;
+    return ts_str_flatten(m->body);
+  }
+  if (m->raw) {
+    *len = (size_t)m->raw_len;
+    return m->raw;
+  }
+  *len = 0;
+  return NULL;
+}
+
+int32_t tsi_msg_streamed(const TsMessage *m) {
+  return !m->body && !m->raw && m->stream ? 1 : 0;
+}
+
+
+// `req.on("data")` and `req.on("end")`, which is how node's own surface reads
+// a body.
+//
+// The bytes are already here: `serve` buffers a request before it calls
+// anything, so there is nothing left to wait for and what these are for is the
+// shape rather than the plumbing. The whole body goes over as one chunk, which
+// is a chunking node's own is not required to match: node's depends on how the
+// bytes arrived off the wire, and a program that only works for one split is
+// already broken there.
+//
+// The listeners are released the moment the body is over. A listener that
+// captured the message it is on is a cycle, and this is the terminal state
+// that breaks it, exactly as a socket's is `end`.
+// The same, for a filler outside this file. A client's `response` listener
+// registers for the body and returns exactly as a server's `request` listener
+// does, so the body is handed over after that and through the same path.
+void tsi_msg_deliver_body(TsMessage *m) {
+  if (tsi_listening(m->on_data)) {
+    // The same bytes `request.bytes()` answers, through the same helper: this
+    // is node's surface over the message `serve` already built and not a
+    // second body.
+    TsArray *a = tsi_msg_buffered_bytes(m);
+    // A body of nothing at all is no `data` event, which is node: a request
+    // with no body ends without ever having had one.
+    if (a->len > 0) {
+      // Reading it here disturbs it exactly as reading it there does, so a
+      // message cannot be read once through each surface.
+      m->body_used = 1;
+      tsi_emit1(&m->on_data, a);
+    }
+    ts_array_drop(a);
+  }
+  // Before the `end` listeners run, because node's `complete` is true inside
+  // one: the flag and the event are the same moment.
+  m->complete = 1;
+  tsi_emit0(&m->on_end);
+  tsi_listeners_free(&m->on_data);
+  tsi_listeners_free(&m->on_end);
+}
+
+#define TS_MSG_ON(fn, slot)                                                 \
+  void fn(TsMessage *m, void *cb, double mode, const TsElemOps *ops) {       \
+    (void)ops;                                                              \
+    tsi_listen(&m->slot, cb, (int32_t)mode);                                \
+  }
+
+TS_MSG_ON(ts_msg_on_data, on_data)
+TS_MSG_ON(ts_msg_on_end, on_end)
+
+
+// `req.headers`, which node answers as a plain object rather than as a
+// `Headers`. That is node's own difference between `IncomingMessage` and the
+// Web `Request`, and the names are lower-cased there because HTTP's are
+// case-insensitive and an object's keys are not.
+// What a repeated field name does to `req.headers`, which is three rules and
+// not one.
+//
+// Node keeps the first for a list of names whose second copy is meaningless,
+// joins `cookie` with `"; "` because that is the field's own separator, and
+// joins everything else with `", "`. Read off node 26 rather than out of its
+// documentation, which describes the third and not the other two.
+//
+// `set-cookie` is node's fourth, an array, and is the one this cannot hold: a
+// `Record<Str>` holds strings. It joins like any other repeat here, which
+// `ROADMAP.md` names, and it is a response field that a request has no
+// business carrying anyway.
+static const char *header_join(const char *name, size_t n) {
+  static const char *const first_wins[] = {
+      "age", "authorization", "content-length", "content-type", "etag",
+      "expires", "from", "host", "if-modified-since", "if-unmodified-since",
+      "last-modified", "location", "max-forwards", "proxy-authorization",
+      "referer", "retry-after", "server", "user-agent"};
+  for (size_t i = 0; i < sizeof first_wins / sizeof *first_wins; i++) {
+    if (tsi_header_fold_eq(name, (int32_t)n, first_wins[i], strlen(first_wins[i]))) {
+      return NULL;
+    }
+  }
+  if (tsi_header_fold_eq(name, (int32_t)n, "cookie", 6)) return "; ";
+  return ", ";
+}
+
+TsMap *ts_msg_header_record(TsMessage *m) {
+  TsMap *out = ts_map_new(1 /* keyed by string */, &ts_elem_str, &ts_elem_str);
+  if (!m->headers) return out;
+  for (int32_t i = 0; i < m->headers->n; i++) {
+    const HeaderRow *row = &m->headers->rows[i];
+    char lower[128];
+    size_t n = (size_t)row->name_len;
+    if (n >= sizeof lower) n = sizeof lower - 1;
+    for (size_t j = 0; j < n; j++) {
+      char c = row->name[j];
+      lower[j] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    lower[n] = '\0';
+    TsString *key = ts_str_new_lit(lower);
+    // A name already there is one of the three rules above rather than an
+    // overwrite, which is what this used to be: the last copy won and node
+    // answers the first or the join.
+    uint64_t *found = ts_map_slot(out, 0, key);
+    if (found) {
+      const char *sep = header_join(lower, n);
+      if (!sep) {
+        ts_str_drop(key);
+        continue;
+      }
+      TsString *had = tsi_word_ptr(*found);
+      size_t sn = strlen(sep);
+      size_t total = (size_t)had->len + sn + (size_t)row->value_len;
+      char *both = tsi_bump_k(total + 1, TS_K_STR_DATA);
+      memcpy(both, tsi_bytes(had), (size_t)had->len);
+      memcpy(both + had->len, sep, sn);
+      memcpy(both + had->len + sn, row->value, (size_t)row->value_len);
+      both[total] = '\0';
+      TsString *joined = tsi_str_alloc(both, (int64_t)total);
+      ts_str_drop(had);
+      *found = tsi_ptr_word(joined);
+      ts_str_drop(key);
+      continue;
+    }
+    char *vbuf = tsi_bump_k((size_t)row->value_len + 1, TS_K_STR_DATA);
+    memcpy(vbuf, row->value, (size_t)row->value_len);
+    vbuf[row->value_len] = '\0';
+    TsString *val = tsi_str_alloc(vbuf, row->value_len);
+    uint64_t *slot = ts_map_insert(out, 0, key);
+    *slot = tsi_ptr_word(val);
+    ts_str_drop(key);
+  }
+  return out;
+}

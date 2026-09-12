@@ -152,31 +152,23 @@ static void qs_add(TsMap *m, TsString *key, TsString *value) {
     // `ts_map_insert` takes its own reference to the key, so the caller's is
     // still the caller's and is dropped where it was made.
     slot = ts_map_insert(m, 0, key);
-    void *tagged = tsi_unknown(value, TSI_UNK_STR);
-    memcpy(slot, &tagged, 8);
+    *slot = tsi_ptr_word(tsi_unknown(value, TSI_UNK_STR));
     return;
   }
-  void *held;
-  memcpy(&held, slot, 8);
+  void *held = tsi_word_ptr(*slot);
   void *bare = qs_bare(held);
   if (qs_slot(held) == TSI_UNK_ARR) {
     TsArray *a = bare;
-    void **cell = ts_array_push_slot(a);
-    void *tagged = tsi_unknown(value, TSI_UNK_STR);
-    memcpy(cell, &tagged, 8);
+    ts_store_ptr(ts_array_push_slot(a), tsi_unknown(value, TSI_UNK_STR));
     return;
   }
   // The second sighting, which turns the string already there into the first
   // element of an array. The reference the table held moves into the array
   // rather than being taken again and given back.
-  TsArray *a = ts_array_new(8, 0, tsi_unknown_ops);
-  void **first = ts_array_push_slot(a);
-  memcpy(first, &held, 8);
-  void **second = ts_array_push_slot(a);
-  void *tagged = tsi_unknown(value, TSI_UNK_STR);
-  memcpy(second, &tagged, 8);
-  void *arr = tsi_unknown(a, TSI_UNK_ARR);
-  memcpy(slot, &arr, 8);
+  TsArray *a = ts_array_new(TS_PTR, 0, tsi_unknown_ops);
+  ts_store_ptr(ts_array_push_slot(a), held);
+  ts_store_ptr(ts_array_push_slot(a), tsi_unknown(value, TSI_UNK_STR));
+  *slot = tsi_ptr_word(tsi_unknown(a, TSI_UNK_ARR));
 }
 
 TsMap *ts_qs_parse(TsString *s, TsString *sep, TsString *eq) {
@@ -310,9 +302,7 @@ void ts_qs_bool(TsQsW *w, TsString *k, int32_t v) {
 // place node leaves a key out of the answer.
 void ts_qs_arr_str(TsQsW *w, TsString *k, TsArray *a) {
   for (int64_t i = 0; i < a->len; i++) {
-    TsString *v;
-    memcpy(&v, a->data + i * 8, 8);
-    ts_qs_str(w, k, v);
+    ts_qs_str(w, k, ts_load_ptr(a->data + i * TS_PTR));
   }
 }
 
@@ -379,8 +369,7 @@ static void qs_unknown(TsQsW *w, TsString *k, void *held) {
       tsi_unknown_array_check(bare);
       TsArray *a = bare;
       for (int64_t i = 0; i < a->len; i++) {
-        void *e;
-        memcpy(&e, a->data + i * 8, 8);
+        void *e = ts_load_ptr(a->data + i * TS_PTR);
         // Node flattens one level and no more: an array inside an array is a
         // value it has no spelling for, so it writes the name and stops.
         int is = qs_slot(e);

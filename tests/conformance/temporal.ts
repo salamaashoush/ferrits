@@ -1,3 +1,4 @@
+// engine-lacks: browser a zone database, every zone reading UTC in a page
 // `Temporal`, which is a `lib/` module and not nine builtin types.
 //
 // Every class here is an ordinary TypeScript class compiled with the program

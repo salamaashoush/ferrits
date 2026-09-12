@@ -813,6 +813,11 @@ impl<'a> Infer<'a> {
                 t
             }
             Expression::UnaryExpression(u) => {
+                if u.operator == UnaryOperator::Typeof
+                    && self.graph.evaluator(self.file).configuration_type(&u.argument).is_some()
+                {
+                    return Ty::Str;
+                }
                 // `delete (proto as any).name` on a local holding a layout:
                 // the property is taken off what the local is read as from
                 // here, which is what a later `Object.assign` from it
@@ -908,7 +913,7 @@ impl<'a> Infer<'a> {
                 // test names are this compiler's own constants rather than the
                 // program's values, `globalThis` not being a value here at
                 // all, and the side it kills is code for another runtime.
-                if let Some(decided) = crate::loader::fold_bool(&l.left) {
+                if let Some(decided) = self.graph.fold_bool(self.file, &l.left) {
                     let live = match l.operator {
                         LogicalOperator::And => Some(decided),
                         LogicalOperator::Or => Some(!decided),
@@ -1016,7 +1021,7 @@ impl<'a> Infer<'a> {
                 // reason the `if` and the `&&` are not: the loader did not
                 // read what it imports. This is the third spelling of one
                 // test, and a minifier writes all three from the same source.
-                if let Some(live) = crate::loader::fold_bool(&c.test) {
+                if let Some(live) = self.graph.fold_bool(self.file, &c.test) {
                     let taken = if live { &c.consequent } else { &c.alternate };
                     return self.tc_expr(taken, hint);
                 }
@@ -3308,18 +3313,29 @@ impl<'a> Infer<'a> {
             );
         }
         let base = match obj.inner() {
-            // A tuple index is a compile-time constant, so the element type is
-            // exact and the read cannot be missing.
+            // A tuple index written as a literal is a compile-time constant,
+            // so the element type is exact and the read cannot be missing.
+            // One the source computes, `t[i]`, is what `tsc` answers as the
+            // union of every position, and missing where the index may be
+            // past the end, which is the rule an array is under.
             Ty::Tuple(ts) => {
                 let ts = ts.clone();
                 match &m.expression {
                     Expression::NumericLiteral(n) if (n.value as usize) < ts.len() => {
                         ts[n.value as usize].clone()
                     }
-                    _ => {
+                    Expression::NumericLiteral(_) => {
                         self.err(m.span, "a tuple index must be a literal in range");
                         Ty::Error
                     }
+                    _ => match self.join_types(ts.iter().cloned().collect()) {
+                        Some(t) if self.unchecked_index || self.a.unchecked.contains(&node) => t,
+                        Some(t) => t.opt(),
+                        None => {
+                            self.err(m.span, "the positions of this tuple have no one type a computed index can read");
+                            Ty::Error
+                        }
+                    },
                 }
             }
             // A match result is an array of the groups, and a group that did
@@ -4712,14 +4728,26 @@ impl<'a> Infer<'a> {
         }
         // `this is T` proves something about the object the call was made on
         // rather than about an argument, so what it narrows is the receiver.
-        if p.on_this {
+        let arg = if p.on_this {
             let Expression::StaticMemberExpression(m) = &c.callee else { return None };
-            return self.narrow_to(&m.object, &p.ty, keep);
-        }
-        let arg = c.arguments.get(p.param)?.as_expression()?;
+            &m.object
+        } else {
+            c.arguments.get(p.param)?.as_expression()?
+        };
+        self.note_predicate_target(arg);
         // Typed before it is narrowed, because the call is an ordinary one and
         // its arguments are checked wherever this test appears.
         self.narrow_to(arg, &p.ty, keep)
+    }
+
+    /// The binding a program's guard is about, for the builder to keep the
+    /// tag test on: `Analysis::predicate_narrowed`.
+    fn note_predicate_target(&mut self, arg: &'a Expression<'a>) {
+        if let Expression::Identifier(id) = arg.without_parentheses()
+            && let Some(sym) = self.sym_of(id)
+        {
+            self.a.predicate_narrowed.insert(sym);
+        }
     }
 
     /// The guard a callee declares, wherever it is written.
@@ -4821,6 +4849,7 @@ impl<'a> Infer<'a> {
                 a
             }
         };
+        self.note_predicate_target(arg);
         if p.bare {
             return self.narrow_present(arg);
         }

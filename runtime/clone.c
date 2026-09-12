@@ -352,7 +352,11 @@ void *ts_clone_map(void *p, void *memo, TsCloneFn key, TsCloneFn val) {
       void *ks;
       void *v;
       if (!tsi_map_entry(d, i, &kn, &ks, &v)) continue;
-      tsi_map_put_entry(d, i, key ? key(ks, memo) : ks, val ? val(v, memo) : v);
+      // A value with no clone is a number or a boolean, and the dense copy
+      // already carries its word: rewriting it through a pointer would
+      // keep half of it where a pointer is narrower.
+      if (val) tsi_map_put_entry(d, i, key ? key(ks, memo) : ks, val(v, memo));
+      else tsi_map_put_key(d, i, key ? key(ks, memo) : ks);
     }
     return d;
   }
@@ -368,8 +372,7 @@ void *ts_clone_map(void *p, void *memo, TsCloneFn key, TsCloneFn val) {
     void *nk = key ? key(ks, memo) : ks;
     uint64_t *slot = ts_map_insert(d, kn, nk);
     if (key) tsi_map_key_drop(d, nk);
-    void *nv = val ? val(v, memo) : v;
-    memcpy(slot, &nv, 8);
+    *slot = val ? tsi_ptr_word(val(v, memo)) : tsi_map_word(m, i);
   }
   return d;
 }
@@ -433,7 +436,7 @@ void *ts_clone_date(void *p, void *memo) {
 // either, identity of one being its value.
 void *ts_clone_bigint(void *p, void *memo) {
   if (!p) return p;
-  if (((const TsCloneMemo *)memo)->share) ts_share_head(p);
+  if (((const TsCloneMemo *)memo)->share) ts_share_bigint(p);
   ts_bigint_dup(p);
   return p;
 }

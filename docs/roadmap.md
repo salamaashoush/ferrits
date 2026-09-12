@@ -21,10 +21,15 @@ compiler answers today as follows.
 compiler tsllvm 0.1.0, surface from node 26.8.1 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    695       102          11      104          0       39    951
-Web APIs                      189        21          48      203          0      117    578
-node modules and globals      798        88        1398      196        164      473   3117
-tsllvm: modules              1147        28           0        0          0        0   1175
+ECMAScript                    710       101          10       46          0       84    951
+Web APIs                      192        20          38      188          0      140    578
+node modules and globals      800        88        1398      186        164      481   3117
+tsllvm: modules              2945       919           0        0          0        0   3864
+
+wasm32-wasip1               1558 of 1655 built members compile, 97 refused by name, 0 failed
+wasm32-wasip2               1622 of 1655 built members compile, 33 refused by name, 0 failed
+wasm32-wasip3               1622 of 1655 built members compile, 33 refused by name, 0 failed
+wasm32-wasip1-threads       1578 of 1655 built members compile, 77 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -38,8 +43,8 @@ ES2023                     2 of 2 built
 ES2024                     0 of 1 built
 ES2025                     1 of 3 built
 ES2026                    16 of 16 built
-ES2027                   234 of 261 built
-standard library through ES2025   399 of 616 built
+ES2027                   236 of 261 built
+standard library through ES2025   412 of 616 built
 
 globals                        2 of 3 built
 node:assert                   14 of 41 built
@@ -92,22 +97,25 @@ node:url                       2 of 19 built
 node:util                     52 of 90 built
 node:v8                        0 of 50 built
 node:vm                        0 of 14 built
-node:wasi                      1 of 5 built
+node:wasi                      3 of 5 built
 node:worker_threads           14 of 37 built
 node:zlib                     29 of 358 built
 
+tsllvm:build                   2 of 2 built
+tsllvm:dom                   131 of 131 built
+tsllvm:dom/raw              1660 of 2551 built
 tsllvm:gfx                    32 of 32 built
 tsllvm:gfx/gui                 3 of 3 built
 tsllvm:gfx/loop                6 of 6 built
 tsllvm:gfx/math               40 of 40 built
 tsllvm:gfx/raw/audio          84 of 90 built
-tsllvm:gfx/raw/core          217 of 230 built
+tsllvm:gfx/raw/core          219 of 232 built
 tsllvm:gfx/raw/gl            162 of 163 built
 tsllvm:gfx/raw/gui            61 of 61 built
 tsllvm:gfx/raw/models        110 of 111 built
 tsllvm:gfx/raw/shapes         75 of 75 built
-tsllvm:gfx/raw/text           75 of 79 built
-tsllvm:gfx/raw/textures      130 of 132 built
+tsllvm:gfx/raw/text           77 of 81 built
+tsllvm:gfx/raw/textures      131 of 133 built
 tsllvm:parallel               16 of 16 built
 tsllvm:pty                     7 of 7 built
 tsllvm:sql                    20 of 21 built
@@ -138,6 +146,32 @@ that exist. And a node module's count includes every constant and every
 internal-looking export node lists, so `node:zlib`'s 358 are mostly the
 `constants` namespace and `node:http2`'s 316 mostly its settings and error
 codes.
+
+The counts are the native build's, and the block above ends with what each
+WebAssembly target carries of the members the native build has, measured
+by the same probes. `--target wasm32-wasip1` carries the language and the
+standard library whole, `node:fs`, `node:path`, `node:os`,
+streams, timers, `node:zlib`, `Intl`, `node:crypto` and `node:sqlite`, and
+refuses by name what WASI preview 1 has no syscall for: sockets and
+everything over them, processes, threads, signals and a terminal.
+`--target wasm32-wasip2` and `wasm32-wasip3` are components with
+`wasi:sockets`, so `node:net`, `node:http`, `fetch`, `WebSocket` and
+`tsllvm:sql` come back and what is refused is processes, threads and the
+terminal; `wasm32-wasip1-threads` is preview 1 with a shared memory, so
+`node:worker_threads` and `tsllvm:parallel` come back there.
+`wasm32-browser` is preview 1 hosted by a page, where `tsllvm:gfx` comes
+back over WebGL 2 with its audio over a worklet, `fetch` is the page's
+own, `tsllvm:dom` is the page's document over one handle type, and what
+is refused is the sockets, processes and the terminal
+([design/wasm.md](design/wasm.md)). In the other direction a module's
+own imports are bound to the files its import names resolve to, which is
+node's ESM integration, and a module whose bytes arrive at run time is
+refused with the measurement beside it. `just wasm` holds every example and
+conformance fixture to node's output six times: under wasmtime as a
+preview 1 module, imported back into a native program by the compiler's own
+WebAssembly reader, under wasmtime as a preview 2 and a preview 3
+component, and imported back once more as each. Every program that starts
+a thread is held once more on the threaded triple.
 
 ## ECMAScript
 
@@ -239,7 +273,7 @@ six modules they wanted were built ([design/http.md](design/http.md)).
 Node has none of these, so each carries the prefix and nothing resolves the
 bare name. `tsllvm:parallel` is seventeen members whose callbacks are lifted
 into thread entry points while compiling ([design/threads.md](design/threads.md)).
-`tsllvm:gfx` is raylib, rlgl and raygui bound whole, 841 entry points generated
+`tsllvm:gfx` is raylib, rlgl and raygui bound whole, 843 entry points generated
 from the headers, in three layers ([design/gfx.md](design/gfx.md)).
 `tsllvm:tui` is a terminal user interface with ratatui's widgets in TypeScript
 over a vendored cell buffer, and `tsllvm:pty` the pseudoterminal a terminal
@@ -266,11 +300,12 @@ Each is a compile error naming itself today.
    ([design/network.md](design/network.md)). Express and Fastify are one error
    each away and both errors are structural: a computed `require` and a genuine
    import cycle.
-3. **WebAssembly validation** beyond operand types: stack height, branch arity,
-   the polymorphic stack after unreachable code
-   ([design/wasm.md](design/wasm.md)). The sharpest edge in the compiler,
-   because an invalid module may today translate to something undefined
-   rather than refuse.
+3. **The rest of WebAssembly under the target and the reader**: preview
+   3's cooperative threads once wasi-sdk builds them, a `v128` or a
+   reference crossing the boundary, `WebAssembly.Table` and
+   `WebAssembly.Global` to supply an imported table or global, and a
+   request body streaming into a component rather than crossing whole
+   ([design/wasm.md](design/wasm.md)).
 4. **Reference counting's third transformation**, reuse, and owned parameters
    at the remaining sites, so a tail call whose argument is counted stops
    blowing the stack ([design/refcount.md](design/refcount.md),

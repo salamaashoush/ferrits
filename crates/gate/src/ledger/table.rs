@@ -53,6 +53,7 @@ fn push_surface(out: &mut Vec<Row>, group: &str, surface: &str) {
             realm: "tsllvm",
             group: group.to_string(),
             surface: surface.to_string(),
+            targets: std::collections::BTreeMap::new(),
             name: m.name.to_string(),
             kind: if m.is_property { "value" } else { "method" }.to_string(),
             verdict,
@@ -110,6 +111,7 @@ fn packages(root: &Path) -> Vec<Row> {
                     proposal: None,
                     engines: Vec::new(),
                     source: "package",
+                    targets: std::collections::BTreeMap::new(),
                 });
             }
         }

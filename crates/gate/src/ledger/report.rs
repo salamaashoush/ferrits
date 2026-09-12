@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use super::editions::edition_label;
 use super::verdicts::Verdict;
-use super::{Ledger, Row};
+use super::{Ledger, Row, TargetVerdict, WASM_TARGETS};
 
 /// The rows as JSON, sorted and stable, with the provenance the page prints:
 /// the compiler's version and the engines the surface was enumerated from.
@@ -43,6 +43,18 @@ pub fn json(l: &Ledger) -> String {
                 o.insert("engines".into(), r.engines.iter().map(|e| serde_json::Value::from(e.as_str())).collect());
             }
             o.insert("source".into(), r.source.into());
+            if !r.targets.is_empty() {
+                let mut t = serde_json::Map::new();
+                for (triple, v) in &r.targets {
+                    let text = match v {
+                        TargetVerdict::Built => "built".to_string(),
+                        TargetVerdict::Refused(why) => format!("refused: {why}"),
+                        TargetVerdict::Failed(why) => format!("failed: {why}"),
+                    };
+                    t.insert((*triple).to_string(), text.into());
+                }
+                o.insert("targets".into(), serde_json::Value::Object(t));
+            }
             serde_json::Value::Object(o)
         })
         .collect();
@@ -51,13 +63,21 @@ pub fn json(l: &Ledger) -> String {
     for (label, (built, total)) in edition_totals(l) {
         editions.insert(label, serde_json::json!({ "built": built, "total": total }));
     }
+    let mut targets = serde_json::Map::new();
+    for triple in WASM_TARGETS {
+        let (built, refused, failed) = l.target_counts(triple);
+        targets.insert(
+            triple.to_string(),
+            serde_json::json!({ "built": built, "refused": refused, "failed": failed, "probed": built + refused + failed }),
+        );
+    }
 
     let doc = serde_json::json!({
-        "schema": 1,
+        "schema": 2,
         "compiler": { "version": l.compiler_version },
         "engines": l.engines,
         "verdicts": Verdict::ALL.iter().map(|v| serde_json::json!({ "word": v.word(), "label": v.label() })).collect::<Vec<_>>(),
-        "counts": { "all": counts_json(&l.counts(None)), "realms": realms, "editions": editions },
+        "counts": { "all": counts_json(&l.counts(None)), "realms": realms, "editions": editions, "targets": targets },
         "rows": rows,
     });
     let mut s = serde_json::to_string_pretty(&doc).unwrap_or_default();
@@ -137,6 +157,7 @@ pub fn markdown(l: &Ledger) -> String {
     w(&mut s, "What no probe can see is a member this compiler accepts and gets wrong,");
     w(&mut s, "which is the `conformance` group's question.");
     w(&mut s, "");
+    targets_section(&mut s, l);
 
     // ECMAScript, by edition and proposal.
     w(&mut s, "## ECMAScript");
@@ -197,6 +218,54 @@ pub fn markdown(l: &Ledger) -> String {
         w(&mut s, "");
     }
     s
+}
+
+/// The WebAssembly axis: every probed member the native build has, checked
+/// again under each target, with what each target refuses tallied by the
+/// group it refuses and any member it neither builds nor refuses by name
+/// listed, since that is a bug.
+fn targets_section(s: &mut String, l: &Ledger) {
+    let _ = writeln!(s, "## Under the WebAssembly targets");
+    s.push('\n');
+    s.push_str("Every probed member the native build has is checked again under each\n");
+    s.push_str("target, with the same probe: `tsllvm check --target <triple>`, which reads\n");
+    s.push_str("off the module what the target's runtime leaves out and refuses it by the\n");
+    s.push_str("surface's name. The `tsllvm:` realm is the table's word and is not on this\n");
+    s.push_str("axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,\n");
+    s.push_str("`tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.\n");
+    s.push('\n');
+    for triple in WASM_TARGETS {
+        let (built, refused, failed) = l.target_counts(triple);
+        let probed = built + refused + failed;
+        if probed == 0 {
+            continue;
+        }
+        let _ = writeln!(s, "### `{triple}`: {built} of {probed} built members compile, {refused} refused by name");
+        s.push('\n');
+        // Refusals by group, one reason each: a unit's absence refuses a
+        // whole surface with one sentence.
+        let mut groups: BTreeMap<(&str, &str), (usize, &str)> = BTreeMap::new();
+        for r in &l.rows {
+            if let Some(TargetVerdict::Refused(why)) = r.targets.get(triple) {
+                let e = groups.entry((r.realm, r.group.as_str())).or_insert((0, why.as_str()));
+                e.0 += 1;
+            }
+        }
+        for ((_, group), (n, why)) in &groups {
+            let _ = writeln!(s, "- `{group}`, {n}: {why}");
+        }
+        let failures: Vec<&Row> = l.rows.iter().filter(|r| matches!(r.targets.get(triple), Some(TargetVerdict::Failed(_)))).collect();
+        if !failures.is_empty() {
+            s.push('\n');
+            let _ = writeln!(s, "{failed} neither built nor refused by name, which is a bug each:");
+            for r in failures {
+                if let Some(TargetVerdict::Failed(why)) = r.targets.get(triple) {
+                    let _ = writeln!(s, "- `{}.{}`: {why}", r.surface, r.name);
+                }
+            }
+        }
+        s.push('\n');
+    }
 }
 
 fn line_for_group(s: &mut String, group: &str, rows: &[&Row]) {

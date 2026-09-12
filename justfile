@@ -134,6 +134,16 @@ verify:
     cargo gate run verify
 
 [group("checks")]
+[doc("Every program as a WebAssembly build under wasmtime and hosted by its own runtime, against node")]
+wasm:
+    cargo gate run wasm
+
+[group("checks")]
+[doc("Every program as a `wasm32-browser` build in headless Chrome, against node; the pixel gate in a page")]
+browser:
+    cargo gate run browser
+
+[group("checks")]
 [doc("Value-style code allocates nothing")]
 values:
     cargo gate run values

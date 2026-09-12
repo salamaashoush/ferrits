@@ -1283,6 +1283,20 @@ rejection cases cover projection, modifiers, inferred tails, normalized spreads,
 and required-versus-optional assignment. Effect's four schema tuple-map refusals
 are gone: 130 remaining checker sites at this checkpoint.
 
+A tuple is an array wherever node treats it as one. Where an array is
+wanted, `Promise.all` into a `Promise<number[]>` being the shape that asked,
+the relation admits a tuple whose positions each go into the element, and
+the builder copies the positions into a fresh array through `tuple_array`,
+so no view aliases the two. Into an `unknown` a tuple is an array of
+unknowns rather than a described box, which is what makes `Array.isArray`
+answer what node does; the way back, `u as [number, string]`, reads the
+array position by position with each element narrowed and the program
+stopped where the array is too short for a required position, through
+`array_tuple`. A computed index, `t[i]`, is the union of every position,
+absent past the tuple's own length under a checked read and a trap under
+an unchecked one; the builder tests each position in turn in `tuple_at`.
+`tests/conformance/tuple_as_array.ts` holds all three against node.
+
 Tuples store actual length in an i64 after their positional fields. Allocation
 and release include this slot; it is not a traced child. Full construction uses
 `RValue::tuple`, while partial literals, rest packing/adaptation, and destructuring

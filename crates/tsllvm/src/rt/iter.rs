@@ -31,6 +31,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_array_unknown_next", "i64", &["ptr", "i64", "ptr"], Flag::UNKNOWN),
     rt("ts_not_iterable", "void", &[], Flag::NONE),
     rt("ts_map_iter", "ptr", &["ptr", "ptr", "ptr"], Flag::UNKNOWN),
+    // The typed cursors `keys()`, `values()` and `entries()` answer, whose
+    // callback builds the element the type names rather than an `unknown`.
+    rt("ts_map_iter_values", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_map_iter_keys", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_iter_rest", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_iter_next_slot", "ptr", &["ptr"], Flag::NOUNWIND),
     // Where a chain leaves the iterator it walked, which is as far as it read

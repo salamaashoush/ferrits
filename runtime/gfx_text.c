@@ -12,11 +12,6 @@
 // holding a pointer of its own is malloc'd once and travels as an `i64`.
 #include "gfx.h"
 
-int64_t ts_gfx_get_font_default(void) {
-    Font r = GetFontDefault();
-    return tsi_gfx_box(&r, sizeof r);
-}
-
 int64_t ts_gfx_load_font(TsString *fileName) {
     Font r = LoadFont(tsi_cstr(fileName));
     if (r.glyphCount == 0) tsi_gfx_fail("LoadFont");

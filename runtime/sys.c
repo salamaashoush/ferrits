@@ -20,8 +20,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef __wasi__
 #include <grp.h>
 #include <pwd.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -639,20 +641,20 @@ void ts_init_argv(int argc, char **argv) {
   // runtime prints still does, and a program that mixes them wants them in
   // order.
   setvbuf(stdout, NULL, _IOLBF, 0);
-  argv_cache = ts_array_new(8, 0, &ts_elem_str);
+  argv_cache = ts_array_new(TS_PTR, 0, &ts_elem_str);
   argv_cache->rc = TS_RC_PERSISTENT;
   // process.argv[0] is the executable and [1] is the script; a compiled
   // binary has no script, so the executable is repeated to keep the familiar
   // "user arguments start at index 2" shape.
   for (int i = 0; i < argc + 1; i++) {
     TsString *s = ts_str_new_lit(i == 0 ? argv[0] : argv[i - 1]);
-    memcpy(ts_array_push_slot(argv_cache), &s, 8);
+    ts_store_ptr(ts_array_push_slot(argv_cache), s);
   }
 }
 
 TsArray *ts_argv(void) {
   if (!argv_cache) {
-    argv_cache = ts_array_new(8, 0, &ts_elem_str);
+    argv_cache = ts_array_new(TS_PTR, 0, &ts_elem_str);
     argv_cache->rc = TS_RC_PERSISTENT;
   }
   return argv_cache;
@@ -672,7 +674,7 @@ TsMap *ts_env(void) {
     TsString *k = tsi_str_alloc(kb, kn);
     TsString *v = ts_str_new_lit(eq + 1);
     uint64_t *slot = ts_map_insert(env_cache, 0, k);
-    memcpy(slot, &v, 8);
+    *slot = tsi_ptr_word(v);
   }
   return env_cache;
 }
@@ -696,6 +698,10 @@ TsString *ts_platform(void) {
     slot = ts_str_new_lit("darwin");
 #elif defined(_WIN32)
     slot = ts_str_new_lit("win32");
+#elif defined(__wasi__)
+    // Not one of node's, node never running as a module; a program that
+    // branches on the platform gets the name of the one it is on.
+    slot = ts_str_new_lit("wasi");
 #else
     slot = ts_str_new_lit("linux");
 #endif
@@ -755,7 +761,7 @@ TsString *ts_argv0(void) {
 // program has none: everything on the command line is the program's own and is
 // already in `argv`.
 TsArray *ts_exec_argv(void) {
-  return ts_array_new(8, 0, &ts_elem_str);
+  return ts_array_new(TS_PTR, 0, &ts_elem_str);
 }
 
 // `process.title`, which node initialises to the executable's base name and
@@ -796,9 +802,42 @@ double ts_pid(void) {
 
 double ts_ppid(void) {
   static double cached = 0;
+#ifdef __wasi__
+  // A module has no parent it can name; the emulated `getpid` answers 42
+  // and this answers the process nothing is above.
+  cached = 1;
+#else
   if (cached == 0) cached = (double)getppid();
+#endif
   return cached;
 }
+#ifdef __wasi__
+// WASI has no users and no groups: a module runs as whoever instantiated it
+// and cannot ask. The getters answer as a process with no identity would,
+// and the setters refuse the way node's do on a platform without them.
+double ts_getuid(void) { return 0; }
+double ts_geteuid(void) { return 0; }
+double ts_getgid(void) { return 0; }
+double ts_getegid(void) { return 0; }
+TsArray *ts_getgroups(void) { return ts_array_new(8, 0, NULL); }
+[[noreturn]] void ts_proc_setid(int64_t which, double id, TsString *name) {
+  (void)which;
+  (void)id;
+  (void)name;
+  tsi_throw_named("Error", "ENOSYS, WASI has no user identity to set");
+}
+[[noreturn]] void ts_proc_setgroups(TsArray *ids) {
+  (void)ids;
+  tsi_throw_named("Error", "ENOSYS, WASI has no user identity to set");
+}
+[[noreturn]] void ts_proc_initgroups(double uid, TsString *user, double gid, TsString *group) {
+  (void)uid;
+  (void)user;
+  (void)gid;
+  (void)group;
+  tsi_throw_named("Error", "ENOSYS, WASI has no user identity to set");
+}
+#else
 double ts_getuid(void) { return (double)getuid(); }
 double ts_geteuid(void) { return (double)geteuid(); }
 double ts_getgid(void) { return (double)getgid(); }
@@ -911,6 +950,7 @@ void ts_proc_initgroups(double uid, TsString *user, double gid,
   gid_t g = group ? gid_of_name(group) : (gid_t)gid;
   if (initgroups(name, g) != 0) cred_fail(errno);
 }
+#endif
 
 void ts_chdir(TsString *dir) {
   const char *p = tsi_cstr(dir);
@@ -928,10 +968,19 @@ void ts_chdir(TsString *dir) {
 // `umask()` reads and `umask(m)` sets, and reading is a set of what was already
 // there: there is no syscall that only reads.
 double ts_umask(double m, int64_t given) {
+#ifdef __wasi__
+  // WASI has no process mask: a `path_open` takes the mode it is given.
+  // The default every Unix starts from is what is answered and remembered.
+  static double mask = 022;
+  double was = mask;
+  if (given > 0) mask = m;
+  return was;
+#else
   if (given > 0) return (double)umask((mode_t)m);
   mode_t was = umask(0);
   umask(was);
   return (double)was;
+#endif
 }
 
 // Seconds this process has been running, fractional, which is what node
@@ -1190,20 +1239,19 @@ static TsArray *perf_collect(TsString *name, int what) {
   for (TsPerfEntry *e = perf_head; e; e = e->next) {
     if (perf_wanted(e, name, what)) n++;
   }
-  TsArray *out = ts_array_new(8, n, &ts_elem_perf_entry);
+  TsArray *out = ts_array_new(TS_PTR, n, &ts_elem_perf_entry);
   int64_t at = 0;
   for (TsPerfEntry *e = perf_head; e; e = e->next) {
     if (!perf_wanted(e, name, what)) continue;
     int64_t i = at;
     while (i > 0) {
-      TsPerfEntry *before = NULL;
-      memcpy(&before, out->data + (i - 1) * 8, sizeof before);
+      TsPerfEntry *before = ts_load_ptr(out->data + (i - 1) * TS_PTR);
       if (before->start <= e->start) break;
-      memcpy(out->data + i * 8, &before, sizeof before);
+      ts_store_ptr(out->data + i * TS_PTR, before);
       i--;
     }
     ts_perf_entry_dup(e);
-    memcpy(out->data + i * 8, &e, sizeof e);
+    ts_store_ptr(out->data + i * TS_PTR, e);
     at++;
   }
   return out;
@@ -1394,6 +1442,9 @@ static int signal_number(const char *name) {
   return -1;
 }
 
+#ifdef __wasi__
+[[noreturn]]
+#endif
 void ts_kill(double pid, TsString *sig) {
   const char *name = tsi_cstr(sig);
   int n = signal_number(name);
@@ -1402,7 +1453,14 @@ void ts_kill(double pid, TsString *sig) {
     snprintf(buf, sizeof buf, "Unknown signal: %s", name);
     tsi_throw_named("TypeError", buf);
   }
+#ifdef __wasi__
+  // WASI has no signals and no other process to send one to. node under a
+  // WASI host cannot either, so what is refused is refused by name.
+  (void)pid;
+  tsi_throw_named("Error", "ESRCH, WASI has no process to signal");
+#else
   if (kill((pid_t)pid, n)) tsi_throw_named("Error", strerror(errno));
+#endif
 }
 
 // node's own warning line, which is `(name:pid) Warning: text` on stderr.
@@ -1527,9 +1585,28 @@ TsRecResourceUsage *ts_resource_usage(const TsElemOps *ops) {
   // `ru_maxrss` is already kilobytes and Darwin's is bytes.
 #if defined(__APPLE__)
   r->maxRSS = (double)u.ru_maxrss / 1024.0;
+#elif defined(__wasi__)
+  r->maxRSS = 0;
 #else
   r->maxRSS = (double)u.ru_maxrss;
 #endif
+#ifdef __wasi__
+  // wasi-libc's `rusage` is the two times and nothing else: there is no
+  // memory accounting, no paging and no scheduler behind a module.
+  r->sharedMemorySize = 0;
+  r->unsharedDataSize = 0;
+  r->unsharedStackSize = 0;
+  r->minorPageFault = 0;
+  r->majorPageFault = 0;
+  r->swappedOut = 0;
+  r->fsRead = 0;
+  r->fsWrite = 0;
+  r->ipcSent = 0;
+  r->ipcReceived = 0;
+  r->signalsCount = 0;
+  r->voluntaryContextSwitches = 0;
+  r->involuntaryContextSwitches = 0;
+#else
   r->sharedMemorySize = (double)u.ru_ixrss;
   r->unsharedDataSize = (double)u.ru_idrss;
   r->unsharedStackSize = (double)u.ru_isrss;
@@ -1543,6 +1620,7 @@ TsRecResourceUsage *ts_resource_usage(const TsElemOps *ops) {
   r->signalsCount = (double)u.ru_nsignals;
   r->voluntaryContextSwitches = (double)u.ru_nvcsw;
   r->involuntaryContextSwitches = (double)u.ru_nivcsw;
+#endif
   return r;
 }
 
@@ -1608,7 +1686,7 @@ TsMap *ts_versions(void) {
     TsString *k = ts_str_new_lit(pairs[i][0]);
     TsString *v = ts_str_new_lit(pairs[i][1]);
     uint64_t *slot = ts_map_insert(cache, 0, k);
-    memcpy(slot, &v, 8);
+    *slot = tsi_ptr_word(v);
   }
   return cache;
 }

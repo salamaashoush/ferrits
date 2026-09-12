@@ -2,11 +2,53 @@
 //!
 //! Every lowering here is `Custom`. `set` and `add` take an interior pointer
 //! out of the runtime and store through it with the counting either side, and
-//! `entries` zips two snapshots into tuples the runtime knows nothing about.
-//! What the table holds is the signature, which is where an arity that
-//! disagrees with the lowering used to hide.
+//! the three views are cursors over the entries in place whose element is
+//! built by a callback written per type, a tuple being a layout the runtime
+//! knows nothing about. What the table holds is the signature, which is where
+//! an arity that disagrees with the lowering used to hide.
 
 use super::*;
+use oxc_ast::ast::{CallExpression, Expression};
+
+/// What a walk over a table hands to each turn of the loop.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Walk {
+    Keys,
+    Values,
+    Entries,
+}
+
+/// The table a `for...of` written over `m.keys()`, `m.values()` or
+/// `m.entries()` walks in place, and which of the three.
+///
+/// The receiver's type is the caller's to check, because the representation
+/// pass and the builder read it from different scopes; both must agree, and
+/// this one predicate is what makes them.
+pub fn walked<'a>(e: &'a Expression<'a>) -> Option<(&'a Expression<'a>, Walk)> {
+    let mut e = e;
+    while let Expression::ParenthesizedExpression(p) = e {
+        e = &p.expression;
+    }
+    let Expression::CallExpression(c) = e else { return None };
+    walked_call(c)
+}
+
+pub fn walked_call<'a>(c: &'a CallExpression<'a>) -> Option<(&'a Expression<'a>, Walk)> {
+    if c.optional || !c.arguments.is_empty() {
+        return None;
+    }
+    let Expression::StaticMemberExpression(m) = &c.callee else { return None };
+    if m.optional {
+        return None;
+    }
+    let walk = match m.property.name.as_str() {
+        "keys" => Walk::Keys,
+        "values" => Walk::Values,
+        "entries" => Walk::Entries,
+        _ => return None,
+    };
+    Some((&m.object, walk))
+}
 
 members! {
     // The static half, which is one member. `Object.groupBy` is the same walk

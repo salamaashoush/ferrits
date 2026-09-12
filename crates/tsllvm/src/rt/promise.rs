@@ -113,6 +113,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // Defined in `async.c`, which owns the loop, so it is `LOOP` for the same
     // reason `ts_run_loop` is. `lib/@tsllvm/gfx/loop.ts` is what calls it.
     rt("ts_loop_pump", "void", &["double"], Flag::LOOP),
+    rt("ts_loop_frame_gap", "ptr", &["double"], Flag::LOOP),
     rt("ts_timer", "ptr", &["double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_set_timeout", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_set_interval", "ptr", &["ptr", "double"], f(Flag::NOUNWIND, Flag::LOOP)),
@@ -146,7 +147,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_resolve_bool", "void", &["ptr", "i32", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_resolve_ptr", "void", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_reject_error", "void", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_resolve_void", "void", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_resolve_void", "void", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `AsyncLocalStorage` and `AsyncResource`, which are the async context.
     // `enter` and `leave` are a pair the compiler emits twice, once on each
     // edge out of the body, so a store is put back whether the body returned

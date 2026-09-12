@@ -97,6 +97,17 @@ reason.
 
 ## `fetch`, and the client under it
 
+**The objects are not the client, and not the server either.** `Headers`,
+`Request` and `Response` are `runtime/message.c`, which names no socket:
+one layout for a request and a response, the body in whichever of its forms,
+and the four readers over it. Every build carries it, so a preview 1 module
+with no `listen` and a page with no socket at all can still write
+`new Response(body)`; what a build may leave out is `http.c`, the server, and
+`httpc.c`, the client. The two halves of the old file share `message.h`, the
+structs and the eleven helpers, because the server reads what picohttpparser
+parsed straight into those fields and a call per field would be the parse
+again.
+
 `runtime/httpc.c` is a request writer, a response parser over the same
 picohttpparser the server reads requests with, and a pool keyed on scheme,
 host and port, so a burst is one connection rather than one each. It drives a
@@ -123,7 +134,10 @@ The promise settles on the head and not the body, which is node's behaviour
 and the whole reason `res.body` is a stream: a message holds a filler rather
 than a connection, a table of two functions, `await_body` and `body_stream`, so
 the server and the client answer the same two questions and neither file names
-the other. `tests/extensions/fetch_stream.ts` reads a body past the watermark
+the other. There are three fillers now rather than two: the third is a page's
+own `fetch` under `--target wasm32-browser`, `runtime/fetch_web.c`, which has
+no wire of its own at all and pushes what the browser reads through the same
+table ([wasm.md](wasm.md)). `tests/extensions/fetch_stream.ts` reads a body past the watermark
 and is what says the chunks arrive as they land. A compressed body is the
 exception: `content-encoding` has to be inflated whole before any of it means
 anything, so the response is held until complete and `res.body` yields once,

@@ -129,6 +129,8 @@ pub enum Lower {
     /// these is a property rather than a call, so there is nothing else the
     /// lowering could be reading.
     Const(Lit),
+    Config(crate::compilation::Field),
+    Query(crate::compilation::Query),
     /// Declared here so the surface is one list, and not implemented.
     ///
     /// A program reaching one gets an error naming it, which is the contract:
@@ -572,6 +574,7 @@ macro_rules! t {
     ($r:expr, WsServer) => { Ty::WsServer };
     ($r:expr, ServerSentEvents) => { Ty::ServerSentEvents };
     ($r:expr, EventSource) => { Ty::EventSource };
+    ($r:expr, JsValue) => { Ty::JsValue };
     ($r:expr, Blob) => { Ty::Blob };
     ($r:expr, File) => { Ty::File };
     ($r:expr, Timeout) => { Ty::Timeout };
@@ -865,6 +868,7 @@ include!(concat!(env!("OUT_DIR"), "/api_registry.rs"));
 /// The surfaces that can be imported. A type's methods and a global object's
 /// statics live in the same table and are not among them.
 pub static MODULES: &[&str] = &[
+    "tsllvm:build",
     "assert",
     // `node:assert/strict` is `assert.strict`, a surface this table already
     // holds. `MODULE_ALIASES` is what maps the one to the other; the
@@ -978,6 +982,13 @@ pub static MODULES: &[&str] = &[
     // rlgl, raylib's own OpenGL abstraction, and raygui, its immediate-mode UI.
     "tsllvm:gfx/raw/gl",
     "tsllvm:gfx/raw/gui",
+    // The Web platform's own interfaces, as calls over a handle the page
+    // holds, generated from the standard's WebIDL by
+    // `runtime/browser/genidl.py`. What a program imports is `tsllvm:dom`,
+    // the classes in `lib/@tsllvm/dom/`, where an `Element` is a class
+    // holding one of those handles; this is the table underneath, reachable
+    // for the reason the eight above it are.
+    "tsllvm:dom/raw",
     // A map, a loop and a fold that run on every core. Not `node:` because
     // node has nothing like it: what it replaces there is `worker_threads`
     // plus a second file plus a message protocol per call site.
@@ -1670,6 +1681,7 @@ pub fn global_typeof(name: &str) -> Option<&'static str> {
     // detects. This compiler is none of them but node.
     const TABLE: &[(&str, &str)] = &[
         ("globalThis", "object"),
+        ("Tsllvm", "object"),
         ("process", "object"),
         ("global", "object"),
         ("Bun", "undefined"),

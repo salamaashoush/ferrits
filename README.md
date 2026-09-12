@@ -124,6 +124,27 @@ because clang carries one platform's headers and libc. So a target selects
 x86_64 machine, C++ and all. Pin the glibc where the machine it will run on is
 older than this one.
 
+`--target wasm32-wasip1` builds a WebAssembly module instead, a WASI preview 1
+command that runs under wasmtime, node's `node:wasi`, a browser shim, or a
+program this compiler built by importing it. A component with `wasi:sockets`
+is what `--target wasm32-wasip2` builds, which is `node:net`, `node:http`,
+`fetch`, `WebSocket` and `tsllvm:sql` under wasmtime, and `wasm32-wasip3` is the
+same over the preview 3 libc; `wasm32-wasip1-threads` is a module with a shared
+memory, which is `node:worker_threads` and `tsllvm:parallel` under the wasmtime
+releases that still run wasi-threads. `wasm32-browser` is the same module
+hosted by a page, with `tsllvm:gfx` drawing through WebGL 2 and the loop
+driven from the browser's timers and animation frames, run in Chrome by
+`tsllvm run`. All five select wasi-sdk rather than zig,
+found through `WASI_SDK_PATH`; `docs/design/wasm.md` has why, what the runtime
+carries there, and what it costs, which is within fifteen percent of native on
+compute and under half of node on every core benchmark. `tsllvm run` under any
+of them runs the module with wasmtime. `just wasm` is the gate that holds every
+example and every conformance fixture to node's output six times: under
+wasmtime as a preview 1 module, hosted by the compiler's own WebAssembly
+reader, under wasmtime as a preview 2 and a preview 3 component, and hosted
+by the reader again as each. Every threaded program is held twice more on
+the threaded triple, under wasmtime and hosted by the reader.
+
 `<arch>-linux-gnu` and `<arch>-linux-musl` are built; a musl binary is static
 and runs wherever the architecture does. macOS is refused by name because the
 raylib units want that SDK's frameworks, which no compiler bundles, and Windows
@@ -691,7 +712,7 @@ await frame(() => {
 });
 ```
 
-**841 entry points, 778 of them generated.** raylib passes structs by value and
+**843 entry points, 779 of them generated.** raylib passes structs by value and
 more than half its surface takes or returns one, over 35 struct types, while
 the runtime table's whole vocabulary is `ptr`, `double`, `i64` and `void`. So
 `runtime/vendor/raylib/genshim.py` reads the three headers once and writes the
@@ -802,7 +823,8 @@ without saying so. A memory export answers a `WebAssembly.Memory`, and a global
 export the value it held when the module finished instantiating.
 
 The whole of wasm 2.0 is built, and tail calls, extended constant expressions,
-multiple memories, a 64-bit address space and exception handling on top of it.
+multiple memories, a 64-bit address space, exception handling and threads on
+top of it, a threaded module's `wasi.thread-spawn` being a thread of the host.
 The vector proposal is LLVM's own vectors: one bitcast and one instruction per
 opcode, so a target with the instruction gets the instruction. A `try_table` is
 a landing pad and a switch on the tag, through the same unwinder a TypeScript
@@ -817,12 +839,45 @@ was already decided about each.
 `node:wasi` is complete for `wasi_snapshot_preview1`. The preopens table is the
 sandbox: a module reaches nothing it cannot name from a descriptor it was
 given, an absolute path is refused, and a `..` that would climb past the root
-is refused rather than followed.
+is refused rather than followed. A WASI 0.2 or 0.3 component is read the
+same way: its instances are linked where the program is compiled, its
+`wasi:*` imports are lowered onto the same host, `start` calls its
+`wasi:cli/run`, and `handle` hands one exporting `wasi:http/handler` a
+`Request` and answers its `Response`, a component's own `wasi:http/client`
+going out through `fetch`. There is one host and three ABIs over it:
+preview 1's flat calls, 0.2's resources and pollables, and 0.3's subtasks,
+streams, futures and waitable sets, the last of which the reader drives
+while the guest is inside a call. Every program this compiler builds for
+`wasm32-wasip2` and `wasm32-wasip3` is fed back through it.
+
+A module's own imports are bound where the program is compiled.
+`(import "./env.ts" "log")` names a file, node's ESM integration resolving
+a module's import names as specifiers relative to the `.wasm`. The reader
+binds the import to that file's export: a function through the thunk
+every named function has, under the number boundary an export has, and a
+memory to the `WebAssembly.Memory` the file made with
+`new WebAssembly.Memory({ initial: 1 })`. The instance is made at the head
+of the file that imports it, after the file it imports from has run. An
+export answering more than one value answers the tuple its results spell,
+which is the array node answers. An imported table or global is refused by
+name.
 
 Against node, the call boundary is eleven times faster and a one-shot run
 twice; a hot loop is a tie, which is the honest answer, since an optimiser and
 a warm JIT reach the same code. `benchmarks/micro/wasm.ts` is the measurement
-and `benchmarks/micro/wasm.mjs` beside it is the engines' half.
+and `benchmarks/micro/wasm.mjs` beside it is the engines' half. A module
+whose bytes arrive at run time is refused, and `docs/design/wasm.md` has
+the measurement behind that: wasmtime's C API reaches the reader's loop,
+is eight hundred times slower across the boundary, and puts 35 MB into a
+binary that starts it; wasm3 is 272 KB and thirteen times slower on the
+loop. What decides it is that the exports of bytes the compiler never saw
+have no types.
+
+The other direction is `--target wasm32-wasip1`, above, and the reader is
+what tests it: the gate imports every module the target builds into a native
+program and holds that to node too. Running the compiler's own output through
+its own reader found three faults the hand-written fixtures had not, all
+fixed; `docs/design/wasm.md` names them.
 
 ## instanceof
 
@@ -1259,7 +1314,7 @@ crates/tsllvm/src/api/       the API surface, one file per service; infer and bu
 crates/tsllvm/src/wasm/      WebAssembly: the binary decoded, and the LLVM functions a
                module becomes. mod.rs the shapes, parse.rs the format,
                emit.rs the translation, simd.rs the vector proposal,
-               wasi.rs what preview 1 declares and which of it is built
+               host.rs every WASI call and the runtime helper it is
 crates/tsllvm/src/rt/        the runtime's C surface, one file per service, beside its api/
 runtime/       strings (ropes), arrays, bump allocator, printing,
                the loop and its poller, the threadpool, files, sockets, HTTP,

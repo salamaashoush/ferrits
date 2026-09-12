@@ -26,9 +26,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     // which is node's own, so these two can throw.
     rt("ts_ws_send_text", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_ws_send_bytes", "void", &["ptr", "ptr"], Flag::LOOP),
-    rt("ts_ws_ping", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_ws_pong", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_ws_close", "void", &["ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    // Under a page (`runtime/ws_web.c`) the three can throw: a page sends
+    // no control frame, and a browser refuses a close code outside 1000
+    // and 3000 to 4999 by name.
+    rt("ts_ws_ping", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_ws_pong", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_ws_close", "void", &["ptr", "double", "ptr"], Flag::LOOP),
     // The hang-up, which is the other half of `close`: no handshake, and the
     // peer sees the connection go rather than a close frame.
     rt("ts_ws_terminate", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

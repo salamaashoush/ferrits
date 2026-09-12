@@ -56,6 +56,12 @@ takes the same build flags as the others and a `Running` group of its own:
 `--test-update-snapshots`, spelled the same and handed to every shard.
 [The test runner](test-runner.md) is the whole of it.
 
+**`config`** prints the resolved target, CPU instruction features and package
+feature graph as JSON. It accepts the common build options and an entry file.
+[Conditional compilation](conditional-compilation.md) defines `--features`,
+`--all-features`, `--no-default-features`, `--target-cpu`, `--target-features`,
+and their project configuration.
+
 **`clean`** removes everything the cache holds and says what that was, by
 directory, with entries and bytes; `--dry-run` says what would go and removes
 nothing. Every build after it starts cold, which is about fifteen seconds to
@@ -203,6 +209,16 @@ then the file, then what `--release` implies, so a flag on the command line
 wins over the file and the file over the default. `cflags` and `ldflags` from
 the file come before the command line's on the same line, and both come after
 every flag this compiler chooses.
+
+One of the flags it chooses is the instruction set. An x86-64 build is for
+`x86-64-v2`, every x86 since 2009 and what bun's own binary is built for as
+`-march=nehalem`, because the first x86-64 has no `roundsd` and every
+`Math.floor` there is a call into libm with the live doubles spilled around
+it; the numbers are in [optimisations.md](optimisations.md). A `-march` or
+`-mcpu` in `cflags` replaces it, so `-march=native` is one line here. Every
+build also carries `-ffp-contract=off`: with FMA on the target clang would
+fuse `a * b + c` inside a statement, and the runtime's answers have to be
+node's to the last bit.
 
 **`[sql]`** is the schema a program is checked against for a database it opens
 rather than creates, and [SQL checked while compiling](sqlite.md) and
@@ -455,11 +471,26 @@ target keeps clang; `crates/tsllvm/src/toolchain.rs` is the selection. It is
 not the default and is not faster: measured on the same module at `-O1`,
 clang 22 assembles it in 249 ms and zig's clang 21 in 330, so without
 `--target` nothing changes and the gates measure the faster of the two.
+The `wasm32-*` triples are the ones that do not go through zig, and
+[wasm.md](wasm.md) is why.
 
 Two drivers, because `zig cc` has no C++ standard library headers: `ada.cpp`
 fails on `#include <memory>` under it, `zig c++` is the one that has them, and
 a unit's suffix picks the driver. Under a target the C++ library is libc++,
 which zig carries for every platform, rather than the machine's libstdc++.
+
+And `wasm32-wasip1`, `wasm32-wasip2`, `wasm32-wasip3`,
+`wasm32-wasip1-threads` and `wasm32-browser`, which select neither:
+wasi-sdk's clang, for the two reasons about exceptions [wasm.md](wasm.md)
+gives under *The target*. The first writes a `.wasm` that runs under
+wasmtime, node's `node:wasi`, a browser shim, or this compiler's own
+reader; the next two write a component with the network in it, which
+wasmtime runs. The fourth writes a module with a shared memory and threads,
+which wasmtime 37 to 46 run. The last writes the module a page hosts, with
+`tsllvm.js` and a page beside it, and is the one that carries `tsllvm:gfx`.
+`tsllvm run` under the first four runs it with wasmtime, and under the
+last serves it to Chrome. Everything below this paragraph is about the
+Linux triples.
 
 What is built is `<arch>-linux-gnu` and `<arch>-linux-musl`. A musl binary is
 static and runs wherever the architecture does. Pin the glibc in a GNU triple
@@ -539,7 +570,13 @@ against node running the same files. `tui` is the terminal's golden escape
 streams, and `tui-update` rewrites them. `types` is each type-system construct
 against `tsc`. `unit` is every `#[test]` in the workspace. `values` checks that
 value-style code allocates nothing, and `verify` that every benchmark is
-byte-identical to node.
+byte-identical to node. `wasm` is every example and conformance fixture
+built for `wasm32-wasip1`, run under wasmtime and again hosted by the
+compiler's own WebAssembly reader, then built for `wasm32-wasip2` and
+`wasm32-wasip3` and run under wasmtime with the network, held to node each
+time. Every threaded program is also built for `wasm32-wasip1-threads` and
+held to node under the wasmtime `TSLLVM_WASMTIME_THREADS` names. The group
+skips with a sentence where wasmtime or wasi-sdk is missing.
 
 `check` is the inner loop, every check with programs built `-O1`, and `ready`
 is what a commit needs, the same with programs built `--release`. Both are
@@ -554,7 +591,7 @@ exit against bun and node; `soak`, the API under sustained load; and
 
 ## What is left
 
-`--target` builds Linux and nothing else. A macOS target waits on the raylib
+`--target` builds Linux and WebAssembly and nothing else. A macOS target waits on the raylib
 units, which want that SDK's frameworks, and a Windows target on a win32 arm
 behind the poller and behind `statx` and `arc4random_buf`; neither is planned
 against this area alone. `tsllvm:gfx` under any target is refused for the same

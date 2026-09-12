@@ -7,6 +7,7 @@ use super::pack::{
     locate_boringssl, locate_boringssl_asm, locate_icu, locate_runtime, locate_vendor,
     locate_vendor_cxx,
 };
+use crate::target::Wasm;
 use crate::toolchain::Toolchain;
 
 /// One translation unit of the runtime: where it is, what it is compiled with,
@@ -154,6 +155,18 @@ pub fn runtime_units(
         "-fno-asynchronous-unwind-tables".into(),
         "-Wa,--noexecstack".into(),
     ];
+    // A WebAssembly build takes the generic C paths, said outright rather
+    // than left to the arch detection finding nothing, and draws its entropy
+    // through `getentropy`, which is BoringSSL's default for a platform it
+    // does not name and which wasi-libc has over `random_get`. Where the
+    // WASI has no `connect` the socket BIO is left out as well, since
+    // wasi-libc declares neither the call nor `SO_KEEPALIVE` there.
+    if let Some(w) = &tc.wasm {
+        bssl_flags.push("-DOPENSSL_NO_ASM".into());
+        if !w.sockets() {
+            bssl_flags.push("-DOPENSSL_NO_SOCK".into());
+        }
+    }
     // Not instrumented, even under `--sanitize`.
     //
     // What that gate is for is this project's own memory operations, and
@@ -216,6 +229,21 @@ pub fn runtime_units(
         // under ours.
         "-w".into(),
     ];
+    // ICU knows Linux, Darwin, Windows and Emscripten and reaches for what
+    // each has; WASI is none of them, so it is told what wasi-libc has not.
+    // No `mmap`, which is how the data package would be opened from a file
+    // and never is here, the package being linked in; no `tzset`,
+    // `timezone` or `tzname`, `localtime` answering UTC whatever `TZ` says,
+    // so `putil.cpp` computes the offset itself and reads the zone from
+    // `TZ`; and `signal.h` behind the emulation macro, the same one every
+    // unit of the runtime takes.
+    if tc.wasm.is_some() {
+        icu_flags.extend(
+            ["-D_WASI_EMULATED_SIGNAL", "-DU_HAVE_MMAP=0", "-DU_HAVE_TZSET=0", "-DU_HAVE_TIMEZONE=0", "-DU_HAVE_TZNAME=0"]
+                .into_iter()
+                .map(String::from),
+        );
+    }
 
     // Per-function sections are what make a hashing program 30,944 bytes
     // rather than 1,551,120, and they are also what a FIPS build cannot have:
@@ -265,13 +293,32 @@ pub fn runtime_units(
     // build time, which is a code generator this project would have to carry
     // and run; X11 through XWayland is what a Wayland session gives a program
     // that asks for X11, and that is what this does today.
+    // Under the browser the platform is `PLATFORM_WEB`, whose file the
+    // vendored tree does not carry: `rcore.c` includes it by a relative
+    // name, finds nothing beside itself, and takes `runtime/browser/`'s,
+    // which is this project's platform over the page. The GL profile is ES
+    // 3.0, which is WebGL 2, and its headers are the import declarations
+    // under the same directory. miniaudio is built with its custom backend
+    // alone, which is the page's device in `raudio_web.c`: every other one
+    // is a sound server's or Emscripten's, and its null backend would want
+    // a thread.
+    let browser = tc.wasm.as_ref().is_some_and(|w| w.browser);
+    let platform: Vec<String> = if browser {
+        vec![
+            "-DPLATFORM_WEB".to_string(),
+            "-DGRAPHICS_API_OPENGL_ES3".to_string(),
+            format!("-I{}", super::pack::runtime_dir().join("browser").display()),
+            "-DMA_ENABLE_ONLY_SPECIFIC_BACKENDS".to_string(),
+            "-DMA_ENABLE_CUSTOM".to_string(),
+        ]
+    } else {
+        vec!["-DPLATFORM_DESKTOP_GLFW".to_string(), "-DGRAPHICS_API_OPENGL_33".to_string(), "-D_GLFW_X11".to_string()]
+    };
     let raylib_flags: Vec<String> = vendor_flags
         .iter()
         .cloned()
+        .chain(platform)
         .chain([
-            "-DPLATFORM_DESKTOP_GLFW".to_string(),
-            "-DGRAPHICS_API_OPENGL_33".to_string(),
-            "-D_GLFW_X11".to_string(),
             "-D_GNU_SOURCE".to_string(),
             "-fno-strict-aliasing".to_string(),
             // Somebody else's code, and clang warns about it by default even
@@ -357,11 +404,33 @@ pub fn runtime_units(
     // X11. So a cross build leaves them out, and `gl_libraries` refuses a
     // program that reaches one by name rather than letting the link say it
     // eight hundred symbols later.
+    // The browser is the one target away from this machine that raylib is
+    // built for: WebGL is the driver, the page is the window system and Web
+    // Audio the sound card, so the units come back, minus GLFW, which is the
+    // desktop's window system.
     if tc.cross() {
+        let browser = tc.wasm.as_ref().is_some_and(|w| w.browser);
         units.retain(|u| {
-            let n = u.obj.as_str();
-            !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
+            if browser {
+                u.name != "vendor/raylib/rglfw.c"
+            } else {
+                let n = u.obj.as_str();
+                !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
+            }
         });
+    }
+    // The page's own units, which every build that is not a page leaves out.
+    if !browser {
+        units.retain(|u| !BROWSER_ONLY.contains(&u.name.as_str()));
+    }
+    // And a WebAssembly build leaves out every unit that needs what its
+    // WASI has not got, which `WASM_ABSENT` and `WASIP1_ABSENT` list by
+    // unit with the reason; `driver::link` refuses a program that reaches
+    // one by the name of the surface, before anything is compiled.
+    // BoringSSL's assembly is every one of its files guarding itself on an
+    // architecture that is not this one, so it would be 123 empty objects.
+    if let Some(w) = &tc.wasm {
+        units.retain(|u| !wasm_absent(&u.name, w) && u.kind() != "boringssl-asm");
     }
 
     // Source-location macros and debug paths must agree when an unchanged
@@ -373,6 +442,142 @@ pub fn runtime_units(
     units
 }
 
+/// Whether a unit is left out of a WebAssembly build for `w`.
+pub fn wasm_absent(name: &str, w: &Wasm) -> bool {
+    wasm_absent_units(w).any(|(u, _)| u == name)
+        || wasm_absent_vendor(w).any(|dir| name.starts_with(dir))
+}
+
+/// The runtime units a WebAssembly build for `w` leaves out, each with why.
+///
+/// What no WASI has, and what preview 1 has not.
+pub fn wasm_absent_units(w: &Wasm) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let gfx: &[(&str, &str)] = if w.browser { &[] } else { WASI_ABSENT_GFX };
+    let sockets: &[(&str, &str)] = if w.sockets() {
+        &[]
+    } else if w.browser {
+        BROWSER_ABSENT
+    } else {
+        WASIP1_ABSENT
+    };
+    let threads: &[(&str, &str)] = if w.threads { &[] } else { WASM_ABSENT_UNTHREADED };
+    WASM_ABSENT.iter().chain(gfx).chain(sockets).chain(threads).copied()
+}
+
+/// The vendored directories that go with them.
+pub fn wasm_absent_vendor(w: &Wasm) -> impl Iterator<Item = &'static str> {
+    let terminal: &[&str] = if w.browser { BROWSER_ABSENT_VENDOR } else { WASM_ABSENT_VENDOR };
+    let sockets: &[&str] = if w.sockets() { &[] } else { WASIP1_ABSENT_VENDOR };
+    terminal.iter().chain(sockets).copied()
+}
+
+/// The runtime units every WebAssembly build leaves out, each with why.
+///
+/// `driver::link` reads the reason back to a program: an `import` of one
+/// of these under `--target wasm32-wasip1` is refused by name rather than
+/// left to the linker, which would say it as a page of undefined symbols.
+///
+/// WASI has files, clocks, random bytes, arguments, the environment and
+/// standard streams, and from preview 2 sockets. It has no `fork`, no
+/// signals, no terminal, and no threads outside the threaded triple. So
+/// everything below is one of those, or a library that is.
+pub const WASM_ABSENT: &[(&str, &str)] = &[
+    ("child.c", "`node:child_process`: WASI has no `fork` and no `posix_spawn`"),
+    ("pty.c", "a pseudo-terminal: WASI has no terminal"),
+    ("tui.c", "`tsllvm:tui`: WASI has no terminal to put in raw mode"),
+    ("ffi.c", "`node:ffi`: a WebAssembly module opens no shared library"),
+    ("napi.c", "a Node-API addon: it is native code, and this build is not"),
+    ("napi_todo.c", "a Node-API addon: it is native code, and this build is not"),
+    ("napi_async.c", "a Node-API addon: it is native code, and this build is not"),
+    ("wasm.c", "a WebAssembly module inside a WebAssembly build: not built yet"),
+    ("wasi.c", "`node:wasi` inside a WebAssembly build: not built yet"),
+    ("wasi1.c", "`node:wasi` inside a WebAssembly build: not built yet"),
+    ("wasi2.c", "`node:wasi` inside a WebAssembly build: not built yet"),
+    ("wasi3.c", "`node:wasi` inside a WebAssembly build: not built yet"),
+    ("wasi3_http.c", "`node:wasi` inside a WebAssembly build: not built yet"),
+    ("wasi3_send.c", "`node:wasi` inside a WebAssembly build: not built yet"),
+];
+
+/// The units a WASI build leaves out and a browser build carries: raylib
+/// wants a driver and a window system, which a WASI runtime has neither of
+/// and a page has both of, WebGL and the canvas.
+pub const WASI_ABSENT_GFX: &[(&str, &str)] = &[
+    ("gfx.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_core.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_shapes.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_textures.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_text.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_models.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_audio.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_gl.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_gui.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+];
+
+/// The units a preview 1 build leaves out on top of those: everything over
+/// a socket.
+///
+/// Preview 1 has a socket only where the host handed one in already
+/// accepted, and no `connect`, no `listen` and no resolver; preview 2 has
+/// `wasi:sockets` with all three, so `wasm32-wasip2` carries every one of
+/// these.
+pub const WASIP1_ABSENT: &[(&str, &str)] = &[
+    ("net.c", "`node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both"),
+    ("dgram.c", "`node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one"),
+    ("dns.c", "`node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both"),
+    ("tls.c", "`node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one"),
+    ("http.c", "`node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it"),
+    ("httpc.c", "`fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it"),
+    ("http2.c", "`node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
+    ("ws.c", "`WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
+    ("sse.c", "server-sent events: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
+    ("eventsource.c", "`EventSource`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
+    ("pg.c", "`tsllvm:sql`: WASI preview 1 has no socket; `wasm32-wasip2` has one"),
+];
+
+/// The same units a page leaves out, with what a page has instead.
+///
+/// A page opens no socket at all, so the sentence a WASI build gets would be
+/// the wrong reason there; and two of these a page answers another way, which
+/// is what the second half of each line says. `fetch` is built
+/// (`BROWSER_ONLY`), so its unit's name is here for `http.request` alone.
+pub const BROWSER_ABSENT: &[(&str, &str)] = &[
+    ("net.c", "`node:net`: a page opens no socket, and nothing in a browser lets it"),
+    ("dgram.c", "`node:dgram`: a page opens no socket, and there is no UDP in a browser at all"),
+    ("dns.c", "`node:dns`: a page resolves no names; a URL handed to `fetch` is the browser's to resolve"),
+    ("tls.c", "`node:tls`: a page opens no socket for it to be a transform on; `https` in a URL is the browser's own"),
+    ("http.c", "`node:http`'s server: a page listens for nothing"),
+    ("httpc.c", "`node:http`'s client: a page opens no socket, and `fetch` there is the page's own"),
+    ("http2.c", "`node:http2`: a page opens no socket; the browser speaks HTTP/2 for `fetch` itself"),
+    ("ws.c", "`WebSocketServer`: a page listens for nothing; `WebSocket` there is the page's own"),
+    ("pg.c", "`tsllvm:sql`: a page opens no socket, so there is no server to reach"),
+];
+
+/// The units only a page carries.
+///
+/// `fetch` in a page is the page's own, which is a different implementation
+/// and not a missing one: `httpc.c` is absent under the target and this
+/// answers the two entry points it would have. `driver::wasm_refusal` reads
+/// what a unit here defines and takes those names back off the absent list,
+/// so a program that fetches is refused under preview 1 and built here.
+pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "ws_web.c", "dom.c", "dom_api.c"];
+
+/// The vendored directories no WASI build carries.
+pub const WASM_ABSENT_VENDOR: &[&str] = &["vendor/raylib/", "vendor/raygui/", "vendor/termbox2/"];
+
+/// The one a browser build leaves out too: a page has no terminal.
+pub const BROWSER_ABSENT_VENDOR: &[&str] = &["vendor/termbox2/"];
+
+/// The two that only the socket units read.
+pub const WASIP1_ABSENT_VENDOR: &[&str] = &["vendor/nghttp2/", "vendor/picohttpparser/"];
+
+/// The units a build without threads leaves out: the two that start one.
+/// `wasm32-wasip1-threads` has `pthread_create` over `wasi:thread-spawn`
+/// and a shared memory, and carries both.
+pub const WASM_ABSENT_UNTHREADED: &[(&str, &str)] = &[
+    ("worker.c", "`node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does"),
+    ("parallel.c", "`tsllvm:parallel`: this build carries no threads; `wasm32-wasip1-threads` does"),
+];
+
 pub(super) fn source_prefix_map(root: &Path) -> String {
     format!("-ffile-prefix-map={}=/tsllvm/runtime", root.display())
 }
@@ -383,12 +588,12 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 78] = [
+pub const RUNTIME_UNITS: [&str; 88] = [
     "core.c", "cycle.c", "atomics.c", "text.c", "symbol.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "formdata.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
-    "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "http.c", "httpc.c", "ws.c", "sse.c", "eventsource.c",
+    "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "message.c", "http.c", "httpc.c", "fetch_web.c", "dom.c", "dom_api.c", "ws.c", "ws_web.c", "sse.c", "eventsource.c",
     "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
-    "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "tui.c", "pty.c", "assert.c",
+    "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "wasi1.c", "wasi2.c", "wasi3.c", "wasi3_http.c", "wasi3_send.c", "tui.c", "pty.c", "assert.c",
     // The structured clone's runtime half: the memo, and the three array
     // shapes. Its own unit because `structuredClone` is a global a program
     // with no threads in it calls, so it cannot live beside `postMessage`,

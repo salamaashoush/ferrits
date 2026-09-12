@@ -108,6 +108,11 @@ impl<'a> Builder<'a> {
                 {
                     return Ok(result);
                 }
+                if let (Some(want), Expression::CallExpression(call)) = (&want, &t.expression)
+                    && let Some(result) = self.dynamic_map_narrow(call, want)?
+                {
+                    return Ok(result);
+                }
                 let (rv, got, r) = self.expr(&t.expression)?;
                 match want {
                     Some(w)
@@ -576,7 +581,7 @@ impl<'a> Builder<'a> {
         // the function it is given with the one `add` was, and a second
         // adapter over one listener is not the first.
         if let (Ty::Fn(src), Ty::Fn(dst)) = (&ty, want)
-            && !crate::ty::fn_abi_same(src, dst)
+            && !crate::ty::fn_abi_same(src, dst, self.a.target)
         {
             let (src, dst) = ((**src).clone(), (**dst).clone());
             return self.fn_adapter(rv, src, dst, want, wr);
@@ -586,6 +591,56 @@ impl<'a> Builder<'a> {
         {
             self.refuse("tuple views with different element storage need read and write adapters");
             return (rv, ty, repr);
+        }
+        // A tuple where an array is wanted is a copy of its positions into
+        // one, converted to the element, and where an `unknown` is wanted it
+        // is that array of unknowns: a tuple is an array to node and to
+        // `Array.isArray`, so it is not boxed the way a class is.
+        if let Ty::Tuple(items) = ty.inner()
+            && !ty.is_opt()
+            && !want.is_opt()
+            && let Some(elem) = match want.inner() {
+                Ty::Array(e) => Some((**e).clone()),
+                Ty::ArrayMin(b, _) => match b.inner() {
+                    Ty::Array(e) => Some((**e).clone()),
+                    _ => None,
+                },
+                Ty::Unknown => Some(Ty::Unknown),
+                _ => None,
+            }
+        {
+            let items = items.clone();
+            let value = self.materialise(rv, ty.clone(), repr);
+            return match self.tuple_array(&value, &items, &elem) {
+                Ok(array) => {
+                    let array_ty = Ty::Array(Box::new(elem));
+                    self.convert(RValue::Use(array), array_ty, Repr::F64, want, wr)
+                }
+                Err(e) => {
+                    self.refusals.push(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                }
+            };
+        }
+        // The way back, `u as [number, string]`: the array the `unknown`
+        // holds, read position by position with each element narrowed to
+        // what the tuple says is there, and the program stopped where the
+        // array is too short for a required position, which is the same
+        // refusal a narrowing to any other member makes.
+        if let Ty::Tuple(items) = want.inner()
+            && !want.is_opt()
+            && !ty.is_opt()
+            && matches!(ty.inner(), Ty::Array(e) if **e == Ty::Unknown)
+        {
+            let items = items.clone();
+            let value = self.materialise(rv, ty.clone(), repr);
+            return match self.array_tuple(&value, &items) {
+                Ok(tuple) => (RValue::Use(tuple), want.clone(), wr),
+                Err(e) => {
+                    self.refusals.push(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                }
+            };
         }
         // A discriminated union into something that is not one: which
         // member is there is the layout number in the header, so this is a
@@ -1085,8 +1140,7 @@ impl<'a> Builder<'a> {
         }
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
-        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
-        self.terminate(Term::Goto(join));
+        self.terminate(Term::Unreachable);
         self.start(join);
         (RValue::Use(Operand::Copy(Place::Local(out))), want, repr)
     }
@@ -1100,7 +1154,7 @@ impl<'a> Builder<'a> {
             let viewed = std::cell::RefCell::default();
             let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false };
             self.a.described.iter().filter(|source| {
-                matches!(source, Ty::Fn(signature) if !crate::ty::fn_abi_same(signature, target))
+                matches!(source, Ty::Fn(signature) if !crate::ty::fn_abi_same(signature, target, self.a.target))
                     && relation.compatible(source, &want)
             }).cloned().collect()
         };
@@ -1168,7 +1222,7 @@ impl<'a> Builder<'a> {
         self.a.slot_of(of, &Ty::Described).map_or(0, |(_, t)| t)
     }
 
-    fn tagged_member_for(&self, of: &Ty, ty: &Ty) -> Option<Ty> {
+    pub(in crate::build) fn tagged_member_for(&self, of: &Ty, ty: &Ty) -> Option<Ty> {
         let members = self.a.tagged_members(of)?;
         members
             .iter()
@@ -1281,7 +1335,7 @@ impl<'a> Builder<'a> {
         self.start(bad);
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
-        self.terminate(Term::Goto(good));
+        self.terminate(Term::Unreachable);
         self.start(good);
         true
     }
@@ -1329,7 +1383,7 @@ impl<'a> Builder<'a> {
     }
 
     /// `convert` with the guard already made.
-    fn convert_unguarded(&mut self, rv: RValue, ty: Ty, repr: Repr, want: &Ty, wr: Repr) -> (RValue, Ty, Repr) {
+    pub(in crate::build) fn convert_unguarded(&mut self, rv: RValue, ty: Ty, repr: Repr, want: &Ty, wr: Repr) -> (RValue, Ty, Repr) {
         let was = std::mem::replace(&mut self.guarded, true);
         let out = self.convert(rv, ty, repr, want, wr);
         self.guarded = was;
@@ -1961,10 +2015,31 @@ impl<'a> Builder<'a> {
         // declaration has. Reading `number | undefined` as `number` after the
         // undefined case is excluded has to read the box, so the narrowed type
         // is what the read produces.
+        //
+        // A binding nothing ever writes holds what its initialiser or its
+        // argument made it, so what the test that narrowed it proved still
+        // holds at this read, and the read takes the value without asking
+        // the tag again. Two things keep the test. A binding written
+        // anywhere: an assignment inside a callback between the test and the
+        // read is what the checker does not see, and the test is what stops
+        // that being a wrong load. And a binding a program's own `v is T`
+        // guard narrowed, because that guard's answer is a claim and not a
+        // test, and a claim that is wrong has to stop the program rather than
+        // read a box as whatever it said. Inside a loop over a `Map<any,
+        // any>` narrowed from an `unknown` the test was six instructions and
+        // a branch per turn, and the reason the table's shape could not be
+        // lifted out.
         let node = id.node_id();
         match self.node_ty_opt(node) {
             Some(narrowed) if narrowed != ty && !self.no_narrow => {
                 let wr = self.node_repr_opt(node).unwrap_or(repr);
+                let scoping = self.sem().scoping();
+                let settled = scoping.get_reference(id.reference_id()).symbol_id()
+                    .is_some_and(|s| !scoping.symbol_is_mutated(s))
+                    && !self.a.predicate_narrowed.contains(&sym);
+                if settled {
+                    return Ok(self.convert_unguarded(rv, ty, repr, &narrowed, wr));
+                }
                 Ok(self.convert(rv, ty, repr, &narrowed, wr))
             }
             _ => Ok((rv, ty, repr)),
@@ -2050,7 +2125,7 @@ impl<'a> Builder<'a> {
 
         // `"m" in X.prototype`, which the checker answered from the surface:
         // there is no prototype object to walk and `X` is not a value, so
-        // neither side can be lowered. `loader::fold_bool` kills this where it
+        // neither side can be lowered. `Graph::fold_bool` kills this where it
         // guards something; here is what is left when a program reads it.
         if b.operator == BinaryOperator::In
             && let Ty::BoolLit(v) = ty.inner()
@@ -2738,6 +2813,12 @@ impl<'a> Builder<'a> {
     }
 
     fn unary(&mut self, u: &'a UnaryExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        if u.operator == UnaryOperator::Typeof
+            && let Some(word) = self.graph.evaluator(self.file).configuration_type(&u.argument)
+        {
+            let value = self.intern(word);
+            return Ok((RValue::Use(Operand::Const(Const::Str(value))), Ty::Str, Repr::F64));
+        }
         let node = node_id_of_unary(u);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
@@ -3344,9 +3425,9 @@ impl<'a> Builder<'a> {
     fn logical(&mut self, l: &'a LogicalExpression<'a>) -> R<(RValue, Ty, Repr)> {
         // The side a runtime check cannot reach is not built, because the
         // loader never read what it imports and the checker never typed it.
-        // All three ask `loader::fold_bool`, so a side cannot be alive for one
+        // All three ask `Graph::fold_bool`, so a side cannot be alive for one
         // of them and dead for another.
-        if let Some(decided) = crate::loader::fold_bool(&l.left) {
+        if let Some(decided) = self.graph.fold_bool(self.file, &l.left) {
             match l.operator {
                 LogicalOperator::And if decided => return self.expr(&l.right),
                 LogicalOperator::Or if !decided => return self.expr(&l.right),
@@ -3363,6 +3444,11 @@ impl<'a> Builder<'a> {
         let node = node_id_of_logical(l);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+        if l.operator == LogicalOperator::Coalesce
+            && let Some(result) = self.lookup_or(&l.left, &l.right, &ty, repr)?
+        {
+            return Ok(result);
+        }
         let out = self.temp(ty.clone(), repr);
 
         let rhs = self.fresh();
@@ -3630,9 +3716,9 @@ impl<'a> Builder<'a> {
 
     fn conditional(&mut self, c: &'a ConditionalExpression<'a>) -> R<(RValue, Ty, Repr)> {
         // The arm a runtime check cannot reach is not built. All three of the
-        // loader, the checker and this ask `loader::fold_bool`, so an arm
+        // loader, the checker and this ask `Graph::fold_bool`, so an arm
         // cannot be alive for one of them and dead for another.
-        if let Some(live) = crate::loader::fold_bool(&c.test) {
+        if let Some(live) = self.graph.fold_bool(self.file, &c.test) {
             return self.expr(if live { &c.consequent } else { &c.alternate });
         }
         let node = node_id_of_cond(c);
