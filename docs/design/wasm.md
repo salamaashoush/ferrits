@@ -1205,6 +1205,36 @@ the browser's rule. `tests/browser/ws.ts` and `events.ts` connect to
 `ServerSentEvents` built natively by the gate and started before the page,
 which prints the two ports it took.
 
+**The platform answers high DPI, gamepads and dropped files.** A canvas is
+sized twice over: its CSS size is the screen raylib draws in, and its
+backing store is that times the scale, which is the device's pixel ratio
+where the program asked for `highDpi` and 1 otherwise, so `GetRenderWidth`
+answers 640 for a 320-wide window at 200% and `screenScale` puts a program
+drawing in screen coordinates on every backing pixel, as GLFW's platform
+does on a high-DPI desktop. Input arrives in CSS pixels and is scaled to the
+screen, so a canvas the page has stretched still reports where in the
+screen it was hit. The gamepads are `navigator.getGamepads()` read once a
+frame from `PollInputEvents` in the standard mapping, written where
+raylib's Emscripten platform writes them and with its numbering of the
+buttons, and `SetGamepadVibration` is the pad's `vibrationActuator`. A file
+dropped on the canvas is written into the page's volume under `/drop/` and
+its path handed to the platform, so `LoadDroppedFiles` answers it and
+`readFileSync` reads it, which is what a program written for the desktop
+already does with a dropped file.
+
+Two things that found were not the platform's. `tests/browser/input.ts`
+dispatches a `mousedown` on the canvas through `tsllvm:dom` and reads it
+back through `tsllvm:gfx`, and it exists because the host had two methods
+named `listen`, the input wiring and the DOM's registration, and the DOM's
+won: no key or click reached a program in a page from the DOM commit to
+this one, and `interact.ts` drives raylib through automation events and
+could not see it. And the compiled runtime is cached in two partitions,
+vendored and this project's, keyed by their sources; raylib's `rcore.c`
+takes its platform from `runtime/browser/platforms/` by `#include`, which
+the vendored key did not cover, so an edit to the platform rebuilt nothing
+and the archive answered the old code. `browser/` is part of the vendored
+key now, and `content_key.rs` has the test.
+
 **What the target refuses by name** is what a page has not got: the socket
 units and everything over them, which is `node:net`, `node:http`,
 `node:http2`, `node:dgram`, `node:dns`, `node:tls`, `WebSocketServer` and
@@ -1281,10 +1311,11 @@ whose constructors take a callback, which is the listener mechanism under
 another name; then the interfaces not vendored yet, `CSSStyleSheet`,
 `FileList` and `Animation` among them; the indexers, `list[i]` and `for
 (const n of list)`, which want an indexer and an iterator on the class.
-JSPI for the three nested pumps. High-DPI canvases, gamepads and dropped
-files, which the platform answers with nothing yet. And a run in Firefox
-and Safari, which nothing here has tried: the page uses no API either
-lacks, and that is a claim rather than a measurement.
+JSPI for the three nested pumps. A gamepad in the gate, which wants a pad
+the page can be handed and no headless browser has one. And Safari, which
+has no headless mode and no build for this machine: Firefox runs every
+page fixture and the graphics and audio gates under `TSLLVM_BROWSER=firefox`,
+measured on 155.0.1, and Safari is a browser a person opens the page in.
 
 Under the reader, in the order a program meets them. A `v128` or a
 reference crossing the boundary. An imported table or global once

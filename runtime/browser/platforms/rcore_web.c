@@ -20,6 +20,27 @@
 
 #include <time.h>
 
+// The device's pixel ratio where raylib asked for high DPI, and 1 otherwise,
+// which is what GLFW's platform answers for `GetWindowScaleDPI`.
+static float web_scale(void) {
+  return FLAG_IS_SET(CORE.Window.flags, FLAG_WINDOW_HIGHDPI) ? tsi_web_device_pixel_ratio() : 1.0f;
+}
+
+// The screen is the canvas's CSS size and the render size is its backing
+// store, which is the screen times the scale; `screenScale` is what
+// `BeginDrawing` multiplies by so a program draws in screen coordinates and
+// lands on every backing pixel, as it does on a high-DPI desktop.
+static void web_sized(int width, int height) {
+  float s = web_scale();
+  CORE.Window.screen.width = width;
+  CORE.Window.screen.height = height;
+  CORE.Window.render.width = (int)((float)width * s);
+  CORE.Window.render.height = (int)((float)height * s);
+  CORE.Window.currentFbo.width = CORE.Window.render.width;
+  CORE.Window.currentFbo.height = CORE.Window.render.height;
+  CORE.Window.screenScale = MatrixScale(s, s, 1.0f);
+}
+
 typedef struct {
   int unused;
 } PlatformData;
@@ -72,14 +93,9 @@ void SetWindowMaxSize(int width, int height) {
 }
 
 void SetWindowSize(int width, int height) {
-  tsi_web_canvas_resize(width, height);
-  CORE.Window.screen.width = width;
-  CORE.Window.screen.height = height;
-  CORE.Window.render.width = width;
-  CORE.Window.render.height = height;
-  CORE.Window.currentFbo.width = width;
-  CORE.Window.currentFbo.height = height;
-  SetupViewport(width, height);
+  tsi_web_canvas_resize(width, height, web_scale());
+  web_sized(width, height);
+  SetupViewport(CORE.Window.render.width, CORE.Window.render.height);
 }
 
 void SetWindowOpacity(float opacity) { (void)opacity; }
@@ -110,7 +126,7 @@ int GetMonitorRefreshRate(int monitor) { (void)monitor; return 60; }
 const char *GetMonitorName(int monitor) { (void)monitor; return "canvas"; }
 Vector2 GetWindowPosition(void) { return (Vector2){0, 0}; }
 Vector2 GetWindowScaleDPI(void) {
-  float s = tsi_web_device_pixel_ratio();
+  float s = web_scale();
   return (Vector2){s, s};
 }
 
@@ -167,7 +183,58 @@ void OpenURL(const char *url) {
 
 int SetGamepadMappings(const char *mappings) { (void)mappings; return 0; }
 void SetGamepadVibration(int gamepad, float leftMotor, float rightMotor, float duration) {
-  (void)gamepad; (void)leftMotor; (void)rightMotor; (void)duration;
+  if (gamepad < 0 || gamepad >= MAX_GAMEPADS || !CORE.Input.Gamepad.ready[gamepad] || duration <= 0.0f) return;
+  tsi_web_gamepad_vibrate(gamepad, leftMotor, rightMotor, duration * 1000.0f);
+}
+
+// The gamepads, in the standard mapping the Gamepad API gives every pad
+// the browser recognises, written where raylib's Emscripten platform
+// writes them and with its numbering of the buttons.
+static void web_poll_gamepads(void) {
+  static float state[MAX_GAMEPADS * TS_WEB_GAMEPAD_WORDS];
+  int pads = tsi_web_gamepads(state, MAX_GAMEPADS);
+  if (pads > MAX_GAMEPADS) pads = MAX_GAMEPADS;
+  for (int i = 0; i < MAX_GAMEPADS; i++) {
+    for (int k = 0; k < MAX_GAMEPAD_BUTTONS; k++) {
+      CORE.Input.Gamepad.previousButtonState[i][k] = CORE.Input.Gamepad.currentButtonState[i][k];
+    }
+    const float *pad = state + i * TS_WEB_GAMEPAD_WORDS;
+    bool connected = i < pads && pad[0] != 0.0f;
+    if (connected && !CORE.Input.Gamepad.ready[i]) {
+      int32_t n = tsi_web_gamepad_name(i, CORE.Input.Gamepad.name[i], MAX_GAMEPAD_NAME_LENGTH);
+      if (n < 0 || n >= MAX_GAMEPAD_NAME_LENGTH) n = 0;
+      CORE.Input.Gamepad.name[i][n] = 0;
+    }
+    CORE.Input.Gamepad.ready[i] = connected;
+    if (!connected) {
+      CORE.Input.Gamepad.axisCount[i] = 0;
+      for (int k = 0; k < MAX_GAMEPAD_BUTTONS; k++) CORE.Input.Gamepad.currentButtonState[i][k] = 0;
+      continue;
+    }
+    int buttons = (int)pad[1];
+    for (int j = 0; j < buttons && j < 16; j++) {
+      // The standard mapping's numbering, https://www.w3.org/TR/gamepad/#gamepad-interface
+      static const int map[16] = {
+          GAMEPAD_BUTTON_RIGHT_FACE_DOWN, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, GAMEPAD_BUTTON_RIGHT_FACE_LEFT,
+          GAMEPAD_BUTTON_RIGHT_FACE_UP, GAMEPAD_BUTTON_LEFT_TRIGGER_1, GAMEPAD_BUTTON_RIGHT_TRIGGER_1,
+          GAMEPAD_BUTTON_LEFT_TRIGGER_2, GAMEPAD_BUTTON_RIGHT_TRIGGER_2, GAMEPAD_BUTTON_MIDDLE_LEFT,
+          GAMEPAD_BUTTON_MIDDLE_RIGHT, GAMEPAD_BUTTON_LEFT_THUMB, GAMEPAD_BUTTON_RIGHT_THUMB,
+          GAMEPAD_BUTTON_LEFT_FACE_UP, GAMEPAD_BUTTON_LEFT_FACE_DOWN, GAMEPAD_BUTTON_LEFT_FACE_LEFT,
+          GAMEPAD_BUTTON_LEFT_FACE_RIGHT,
+      };
+      int button = map[j];
+      if (pad[3 + j] != 0.0f) {
+        CORE.Input.Gamepad.currentButtonState[i][button] = 1;
+        CORE.Input.Gamepad.lastButtonPressed = button;
+      } else {
+        CORE.Input.Gamepad.currentButtonState[i][button] = 0;
+      }
+    }
+    int axes = (int)pad[2];
+    if (axes > MAX_GAMEPAD_AXES) axes = MAX_GAMEPAD_AXES;
+    for (int j = 0; j < axes && j < 8; j++) CORE.Input.Gamepad.axisState[i][j] = pad[19 + j];
+    CORE.Input.Gamepad.axisCount[i] = axes;
+  }
 }
 
 void SetMousePosition(int x, int y) {
@@ -200,6 +267,7 @@ void PollInputEvents(void) {
   for (int i = 0; i < MAX_TOUCH_POINTS; i++) {
     CORE.Input.Touch.previousTouchState[i] = CORE.Input.Touch.currentTouchState[i];
   }
+  web_poll_gamepads();
 }
 
 // ------------------------------------------------------------ the page's
@@ -312,14 +380,52 @@ TS_WEB_EXPORT("tsllvm_touch_count") void tsi_web_touch_count(int32_t count, int3
 
 TS_WEB_EXPORT("tsllvm_resize") void tsi_web_resize(int32_t width, int32_t height) {
   if (!CORE.Window.ready) return;
-  CORE.Window.screen.width = width;
-  CORE.Window.screen.height = height;
-  CORE.Window.render.width = width;
-  CORE.Window.render.height = height;
-  CORE.Window.currentFbo.width = width;
-  CORE.Window.currentFbo.height = height;
+  web_sized(width, height);
   CORE.Window.resizedLastFrame = true;
-  SetupViewport(width, height);
+  SetupViewport(CORE.Window.render.width, CORE.Window.render.height);
+}
+
+// Files dropped on the canvas. The page has written each into its volume
+// under `/drop/` and hands over the paths, NUL-separated in the room, which
+// become what `LoadDroppedFiles` answers, exactly as GLFW's drop callback
+// fills them.
+static char *drop_room;
+static int32_t drop_room_cap;
+
+TS_WEB_EXPORT("tsllvm_drop_room") char *tsi_web_drop_room(int32_t len) {
+  if (len < 0) return NULL;
+  if (len > drop_room_cap || !drop_room) {
+    int32_t want = len > 0 ? len : 1;
+    char *grown = RL_REALLOC(drop_room, (size_t)want);
+    if (!grown) return NULL;
+    drop_room = grown;
+    drop_room_cap = want;
+  }
+  return drop_room;
+}
+
+TS_WEB_EXPORT("tsllvm_drop") void tsi_web_drop(int32_t count, int32_t len) {
+  if (CORE.Window.dropFileCount > 0) {
+    for (unsigned int i = 0; i < CORE.Window.dropFileCount; i++) RL_FREE(CORE.Window.dropFilepaths[i]);
+    RL_FREE(CORE.Window.dropFilepaths);
+    CORE.Window.dropFileCount = 0;
+    CORE.Window.dropFilepaths = NULL;
+  }
+  if (count <= 0 || len <= 0) return;
+  CORE.Window.dropFilepaths = (char **)RL_CALLOC((size_t)count, sizeof(char *));
+  const char *p = drop_room;
+  const char *end = drop_room + len;
+  int taken = 0;
+  for (int i = 0; i < count && p < end; i++) {
+    size_t n = 0;
+    while (p + n < end && p[n] != '\0') n++;
+    if (n >= MAX_FILEPATH_LENGTH) n = MAX_FILEPATH_LENGTH - 1;
+    CORE.Window.dropFilepaths[i] = (char *)RL_CALLOC(MAX_FILEPATH_LENGTH, sizeof(char));
+    memcpy(CORE.Window.dropFilepaths[i], p, n);
+    taken++;
+    p += n + 1;
+  }
+  CORE.Window.dropFileCount = (unsigned int)taken;
 }
 
 TS_WEB_EXPORT("tsllvm_focus") void tsi_web_focus(int32_t focused) {
@@ -333,7 +439,7 @@ TS_WEB_EXPORT("tsllvm_fullscreen_change") void tsi_web_fullscreen_change(int32_t
 }
 
 int InitPlatform(void) {
-  if (!tsi_web_canvas_init(CORE.Window.screen.width, CORE.Window.screen.height)) {
+  if (!tsi_web_canvas_init(CORE.Window.screen.width, CORE.Window.screen.height, web_scale())) {
     TRACELOG(LOG_FATAL, "PLATFORM: the page has no canvas or no WebGL 2 context");
     return -1;
   }
@@ -343,10 +449,7 @@ int InitPlatform(void) {
   CORE.Window.display.width = dw;
   CORE.Window.display.height = dh;
   CORE.Window.ready = true;
-  CORE.Window.render.width = CORE.Window.screen.width;
-  CORE.Window.render.height = CORE.Window.screen.height;
-  CORE.Window.currentFbo.width = CORE.Window.render.width;
-  CORE.Window.currentFbo.height = CORE.Window.render.height;
+  web_sized(CORE.Window.screen.width, CORE.Window.screen.height);
   TRACELOG(LOG_INFO, "DISPLAY: Device initialized successfully");
   TRACELOG(LOG_INFO, "    > Display size: %i x %i", CORE.Window.display.width, CORE.Window.display.height);
   TRACELOG(LOG_INFO, "    > Screen size:  %i x %i", CORE.Window.screen.width, CORE.Window.screen.height);

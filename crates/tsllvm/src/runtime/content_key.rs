@@ -12,11 +12,16 @@ pub struct ContentKeys {
 
 impl ContentKeys {
     // Project sources can include vendor headers, so the native partition
-    // depends on all runtime input. Vendor sources do not include ours.
+    // depends on all runtime input. Vendor sources include nothing of ours
+    // but the browser platform: raylib's `rcore.c` and `raudio.c` take
+    // their platform files from `runtime/browser/platforms/` under that
+    // target, and those reach `browser/host.h`, so the vendor partition
+    // depends on `browser/` as well. It did not, and an edit to the platform
+    // rebuilt nothing while the archive answered with the old code.
     pub fn add_runtime_source(&mut self, path: &Path, bytes: &[u8]) {
         path.hash(&mut self.native);
         bytes.hash(&mut self.native);
-        if path.starts_with("vendor") {
+        if path.starts_with("vendor") || path.starts_with("browser") {
             path.hash(&mut self.vendor);
             bytes.hash(&mut self.vendor);
         }
@@ -44,6 +49,17 @@ mod tests {
         let after = keys(b"new project", b"vendor");
         assert_ne!(before.0, after.0);
         assert_eq!(before.1, after.1);
+    }
+
+    #[test]
+    fn browser_platform_edits_invalidate_both_partitions() {
+        let mut before = ContentKeys::default();
+        before.add_runtime_source(Path::new("browser/platforms/rcore_web.c"), b"old");
+        let mut after = ContentKeys::default();
+        after.add_runtime_source(Path::new("browser/platforms/rcore_web.c"), b"new");
+        let (before, after) = (before.finish(), after.finish());
+        assert_ne!(before.0, after.0);
+        assert_ne!(before.1, after.1);
     }
 
     #[test]

@@ -655,13 +655,13 @@ class Host {
           });
         });
       },
-      canvas_init: (width, height) => self.canvasInit(width, height) ? 1 : 0,
+      canvas_init: (width, height, scale) => self.canvasInit(width, height, scale) ? 1 : 0,
       canvas_size: (wp, hp) => {
         const v = self.view();
         v.setInt32(wp, self.canvas ? self.canvas.width : 0, true);
         v.setInt32(hp, self.canvas ? self.canvas.height : 0, true);
       },
-      canvas_resize: (width, height) => self.canvasResize(width, height),
+      canvas_resize: (width, height, scale) => self.canvasResize(width, height, scale),
       screen_size: (wp, hp) => {
         const v = self.view();
         v.setInt32(wp, screen.width, true);
@@ -689,6 +689,12 @@ class Host {
       open_url: (ptr) => { window.open(self.cstr(ptr), "_blank"); },
       clipboard_set: (ptr) => { navigator.clipboard?.writeText(self.cstr(ptr)).catch(() => {}); },
       clipboard_get: (buf, cap) => self.writeCstr(buf, cap, self.clipboard ?? ""),
+      gamepads: (state, pads) => self.gamepads(state, pads),
+      gamepad_name: (pad, buf, cap) => self.writeCstr(buf, cap, self.gamepad(pad)?.id ?? ""),
+      gamepad_vibrate: (pad, left, right, ms) => {
+        const actuator = self.gamepad(pad)?.vibrationActuator;
+        actuator?.playEffect?.("dual-rumble", { startDelay: 0, duration: ms, weakMagnitude: left, strongMagnitude: right })?.catch?.(() => {});
+      },
       fetch_begin: (id, url, url_len, method, method_len, follow) =>
         self.fetchBegin(id, self.text(url, url_len), self.text(method, method_len), follow),
       fetch_header: (id, name, name_len, value, value_len) =>
@@ -716,15 +722,18 @@ class Host {
 
   // --------------------------------------------------------------- window
 
-  canvasInit(width, height) {
+  // The canvas is sized twice over: its CSS size is the screen raylib
+  // draws in, and its backing store is that times the scale, which is the
+  // device's pixel ratio where the program asked for high DPI. Input
+  // arrives in CSS pixels and is scaled to the screen, so a canvas the page
+  // has stretched or shrunk still reports where in the screen it was hit.
+  canvasInit(width, height, scale) {
     if (!this.canvas) {
       this.canvas = document.getElementById("tsllvm") ?? document.createElement("canvas");
       if (!this.canvas.isConnected) document.body.append(this.canvas);
     }
-    this.canvas.width = width;
-    this.canvas.height = height;
-    this.canvas.style.width = `${width}px`;
-    this.canvas.style.height = `${height}px`;
+    this.scale = scale || 1;
+    this.canvasSize(width, height);
     this.canvas.tabIndex = 0;
     this.cursorName = "default";
     this.gl = this.canvas.getContext("webgl2", {
@@ -737,26 +746,80 @@ class Host {
       powerPreference: "high-performance",
     });
     if (!this.gl) return false;
-    this.listen();
+    this.listenInput();
     this.canvas.focus();
     return true;
   }
 
-  canvasResize(width, height) {
+  canvasResize(width, height, scale) {
     if (!this.canvas) return;
-    this.canvas.width = width;
-    this.canvas.height = height;
+    this.scale = scale || 1;
+    this.canvasSize(width, height);
+  }
+
+  canvasSize(width, height) {
+    this.logical = { w: width, h: height };
+    this.canvas.width = Math.round(width * this.scale);
+    this.canvas.height = Math.round(height * this.scale);
     this.canvas.style.width = `${width}px`;
     this.canvas.style.height = `${height}px`;
   }
 
-  listen() {
+  gamepad(pad) {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    return pads[pad] ?? null;
+  }
+
+  // The pads in the standard mapping, as floats the platform reads: per pad
+  // connected, the button count, the axis count, sixteen buttons pressed or
+  // not and eight axes. A pad the browser knows in another mapping is left
+  // disconnected rather than misread.
+  gamepads(state, slots) {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    const v = this.view();
+    const words = 27;
+    for (let i = 0; i < slots; i++) {
+      const at = state + i * words * 4;
+      const pad = pads[i];
+      const ok = pad && pad.connected && pad.mapping === "standard";
+      v.setFloat32(at, ok ? 1 : 0, true);
+      v.setFloat32(at + 4, ok ? pad.buttons.length : 0, true);
+      v.setFloat32(at + 8, ok ? pad.axes.length : 0, true);
+      for (let j = 0; j < 16; j++) v.setFloat32(at + 12 + 4 * j, ok && pad.buttons[j]?.pressed ? 1 : 0, true);
+      for (let j = 0; j < 8; j++) v.setFloat32(at + 76 + 4 * j, ok && j < pad.axes.length ? pad.axes[j] : 0, true);
+    }
+    return Math.min(slots, pads.length);
+  }
+
+  // A file the page puts into the volume, directories made on the way.
+  putFile(path, bytes) {
+    const parts = path.split("/").filter((p) => p.length && p !== ".");
+    const name = parts.pop();
+    let dir = this.root;
+    for (const p of parts) {
+      let next = dir.entries.get(p);
+      if (!next || next.kind !== "dir") {
+        next = this.mkdir();
+        dir.entries.set(p, next);
+      }
+      dir = next;
+    }
+    const node = this.mkfile();
+    node.write(0, bytes);
+    dir.entries.set(name, node);
+  }
+
+  // The page's input events, written into raylib through the exports. Not
+  // `listen`: that name is the DOM's registration below, and a class has one
+  // method per name, so this was silently the other one for a while and no
+  // key or click reached the program in a page.
+  listenInput() {
     const c = this.canvas;
     const x = this.exports;
     const at = (e) => {
       const r = c.getBoundingClientRect();
-      const sx = c.width / r.width;
-      const sy = c.height / r.height;
+      const sx = this.logical.w / r.width;
+      const sy = this.logical.h / r.height;
       return [(e.clientX - r.left) * sx, (e.clientY - r.top) * sy];
     };
     const on = (target, name, f, opts) => target.addEventListener(name, (e) => this.guard(() => f(e)), opts);
@@ -807,12 +870,34 @@ class Host {
       const on = document.fullscreenElement === c;
       x.tsllvm_fullscreen_change(on ? 1 : 0);
       if (on) {
-        c.width = screen.width;
-        c.height = screen.height;
-        x.tsllvm_resize(c.width, c.height);
+        this.canvasSize(screen.width, screen.height);
+        x.tsllvm_resize(screen.width, screen.height);
       }
     });
     on(window, "paste", (e) => { this.clipboard = e.clipboardData?.getData("text") ?? ""; });
+    // Files dropped on the canvas go into the volume under `/drop/` and the
+    // paths to the platform, which is what `LoadDroppedFiles` answers.
+    on(c, "dragover", (e) => e.preventDefault());
+    c.addEventListener("drop", (e) => {
+      e.preventDefault();
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (!files.length) return;
+      this.pending++;
+      Promise.all(files.map(async (f) => {
+        this.putFile(`/drop/${f.name}`, new Uint8Array(await f.arrayBuffer()));
+        return `/drop/${f.name}`;
+      })).then((paths) => {
+        this.pending--;
+        this.guard(() => {
+          const bytes = new TextEncoder().encode(paths.join("\0") + "\0");
+          const ptr = this.exports.tsllvm_drop_room(bytes.length);
+          if (ptr === 0) throw new Error("tsllvm: no room for the dropped paths");
+          new Uint8Array(this.memory.buffer, ptr, bytes.length).set(bytes);
+          this.exports.tsllvm_drop(paths.length, bytes.length);
+          this.schedule(this.exports.tsllvm_turn());
+        });
+      });
+    });
   }
 
   // ---------------------------------------------------------------- fetch

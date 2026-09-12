@@ -76,7 +76,8 @@ const GFX: &[(&str, &str)] = &[
 /// The programs only a page can run, each held to its own verdict. What
 /// they reach for is the page: a relative URL is the page's own, and node
 /// has no page to resolve one against, nor a document to mutate.
-const PAGE: &[(&str, &str)] = &[("tests/browser/fetch.ts", "fetch: ok"), ("tests/browser/dom.ts", "dom: ok")];
+const PAGE: &[(&str, &str)] =
+    &[("tests/browser/fetch.ts", "fetch: ok"), ("tests/browser/dom.ts", "dom: ok"), ("tests/browser/input.ts", "input: ok")];
 
 /// The programs only a page can run against a server, which is this
 /// project's own: `net_server.ts` is built natively and started first, and
