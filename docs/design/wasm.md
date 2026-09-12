@@ -991,8 +991,9 @@ exports wrapped `promising`, so it answers a promise, and a delivery into
 the module can land before that promise settles. The `-1` it then carries
 means "nothing left" as of when the turn ran, and the delivery has queued
 work since. Every entry into the module counts, a turn remembers the count
-it was issued at, and an answer from an older one is left to the turn that
-delivery runs after itself. `?trace=loop` writes the turns and their
+it was issued at, and an answer from an older one requests a fresh turn.
+Input and audio deliveries can invalidate an answer without running a turn
+of their own; discarding the answer without replacing it loses the next timer. `?trace=loop` writes the turns and their
 answers where the program's standard error goes, which is what that was
 found with.
 What the page calls is kept by `used` on each definition, since the release
@@ -1249,13 +1250,43 @@ function, which is not a value a page's table can hold, so it crosses as
 the number `runtime/dom.c` keeps the closure under, exactly as
 `addEventListener`'s does, and the page fires it through
 `tsllvm_dom_notify` with the entries as a list in the room and the observer
-as a handle. What that adds to the loop is a registration: an observer with
-an observation outstanding holds the program open as an outstanding frame
-does, because each of the three guarantees a callback with nothing further
-from the program or from a person, at the page's next rendering step or its
-next microtask checkpoint. `observe` arms it and the delivery, `disconnect`
-or `unobserve` releases it. A listener does not hold, which is what lets
-`dom.ts` end while its listeners are still registered.
+as a handle. An active listener or observation keeps the page callable after
+its initial work returns. Delivery does not end an observation, and each
+observer tracks its targets so `unobserve(a)` leaves `b` observed.
+`disconnect()` stops observations but permits observing again. `using` an
+observer calls its `[Symbol.dispose]()` when the scope ends, disconnecting
+it and releasing the Wasm callback permanently. Disposing through two
+handles is safe; observing a disposed object is refused. A page object
+collected without explicit disposal also releases its callback through a
+`FinalizationRegistry`, as wasm-bindgen does. Cycles through captured Wasm
+values still need explicit disposal.
+
+Callbacks hold a reference throughout invocation, including when they
+remove or dispose themselves. Their temporary handles and references are
+released by the host's `finally` on return or rejection, including JSPI
+suspension. The invocation owns them independently of its registration.
+A one-shot listener
+releases its registration before invoking the callback, so recursive
+dispatch cannot call it again. Synchronously dispatched listeners use the
+unwrapped export: a promising wrapper would turn a throw into an ignored
+rejection instead of returning it to the browser's `dispatchEvent`.
+`tests/browser/dom_lifetime.ts` holds these lifetimes in an actual page;
+`tests/browser/host.mjs` holds idle scheduling, cancellation and registration
+cleanup without depending on rendering timing.
+
+Registration storage follows peak active callbacks. IDs increase without
+repeating, and each new ID must name a free slot under the table's mask.
+Lookup checks the entire ID, so reusing storage cannot redirect a delayed
+event. Growth doubles the mask and preserves distinct occupied slots. The
+32-bit ID space is checked before exhaustion rather than wrapping.
+
+The GL object table also reuses storage. Deleting an already-deleted object
+does not return its slot twice. Uniform locations are cached per program,
+invalidated by relinking, and released when the program is deleted. A
+deleted current program retains its locations until unbound, matching
+[GL's deferred deletion](https://registry.khronos.org/OpenGL/specs/gl/glspec30.pdf).
+The host regressions exercise 10,000 shader lifetimes and repeated deletion;
+the relink and buffer cases were also checked against Chrome's WebGL 2.
 
 **An interface the standard indexes is iterated over `item(i)`.**
 `list[i]` has no spelling on a class here, an index signature not being a
@@ -1397,6 +1428,53 @@ rate, which eight SwiftShader pages beside a parallel gate cannot hold,
 so `just gfx` runs it in a page on a quiet machine, as it runs
 `coexist.ts` natively.
 
+**Review against Rust's browser bindings.** The WebIDL generator and the
+counted handle boundary follow the same broad design as
+[web-sys](https://wasm-bindgen.github.io/wasm-bindgen/web-sys/index.html).
+The ownership comparison uses wasm-bindgen's `makeClosure` and
+`makeMutClosure` in `crates/cli-support/src/js/mod.rs`: both retain a
+closure during invocation and release it in `finally`. The browser host
+now applies that lifetime rule to listeners, frame callbacks and observers.
+Fetch cancellation also wakes a reader parked on backpressure, so closing
+a response cannot retain a pending operation forever.
+
+This is not full parity with Rust's browser ecosystem. A general JavaScript
+value, catchable synchronous DOM exceptions, class indexing, worker hosting
+and the remaining WebIDL interfaces need separate coverage. The current
+canvas backend is WebGL 2; the canvas/input separation is useful preparation
+for WebGPU, but there is no WebGPU implementation. The graphics measurements
+above establish the shaped layer's native cost on the measured workloads;
+they do not establish zero overhead for every browser call. Safari and real
+gamepad input remain outside this machine's automated checks.
+
+**Browser callback cost.** `benchmarks/browser/callbacks.ts` warms the
+dispatch path, then measures a million deliveries and a million registration
+pairs through the actual DOM. Three alternating runs in headless Chrome 152
+on Linux, built with `--release`, gave median dispatch times of 362 ms before
+slot reuse and 352 ms after. Registration pairs took 1,440 ms and 1,403 ms.
+Those small timing differences overlap the run-to-run variation; the clear
+gain is memory. Final Wasm linear memory fell from 33.1 MiB to 12.1 MiB,
+from the same 8.1 MiB initial memory. Five million pairs still ended at
+12.1 MiB. These are memory capacities, not JavaScript heap measurements.
+The graphics pacing fixture separately delivered 181 frames at 58.7 fps
+under SwiftShader while its 16 ms interval fired 179 times.
+
+To repeat the callback and memory measurements, build a bundle and serve
+the measurement page beside it:
+
+```sh
+out=$(mktemp -d)
+target/release/tsllvm build --release --target wasm32-browser \
+  benchmarks/browser/callbacks.ts -o "$out/callbacks.wasm"
+cp benchmarks/browser/measure.html "$out/measure.html"
+python3 -m http.server 8000 --bind 127.0.0.1 --directory "$out"
+```
+
+Open `http://127.0.0.1:8000/measure.html`; `?count=5000000` increases the
+workload. Frame pacing is `tsllvm run --release --target wasm32-browser
+benchmarks/gfx/pace.ts`. Keep other graphics workloads idle when measuring
+it. Neither benchmark establishes performance parity with Rust across apps.
+
 ## What is left
 
 Under the target, in the order they are worth doing. Preview 3's async
@@ -1415,7 +1493,12 @@ would be is a second spelling and has to be decided rather than
 generated), and `AbortController` beside the one `fetch` already takes;
 then `list[i]` itself, which wants an index signature on a class and is a
 checker change rather than a generator one, the iterator being what stands
-in for it. A gamepad in the gate, which wants a pad a page can be handed and has
+in for it. Upstream keeps `Animatable.webidl` under `unstable/`; it is
+available to vendor. The wire still needs a general JavaScript value for
+keyframes and event data, same-arity overload selection for `FormData`, and
+nullable numbers that preserve `null` rather than coercing it to zero.
+Those are prerequisites for widening the generated surface reliably.
+A gamepad in the gate, which wants a pad a page can be handed and has
 nowhere to get one: no headless browser carries a synthetic pad, Gecko's
 own `GamepadServiceTest` is `[ChromeOnly]` and so out of a page's reach,
 and a virtual pad through `/dev/uinput` wants a privilege the user running

@@ -3712,6 +3712,7 @@ export class ResizeObserver {
     if (typeof callback === "function") this.raw = makeResizeObserver(callback);
     else this.raw = callback;
   }
+  [Symbol.dispose](): void { raw.disposeObserver(this.raw); }
   observe(target: Element, options?: ResizeObserverOptions): void {
     if (options === undefined) { raw.resizeObserverObserve(this.raw, target.raw); return; }
     raw.resizeObserverObserveOptions(this.raw, target.raw, options.box ?? null);
@@ -3749,6 +3750,7 @@ export class MutationObserver {
     if (typeof mutationCallback === "function") this.raw = makeMutationObserver(mutationCallback);
     else this.raw = mutationCallback;
   }
+  [Symbol.dispose](): void { raw.disposeObserver(this.raw); }
   observe(target: Node, options?: MutationObserverInit): void {
     if (options === undefined) { raw.mutationObserverObserve(this.raw, target.raw); return; }
     raw.mutationObserverObserveOptions(this.raw, target.raw, options.childList === undefined ? -1 : options.childList ? 1 : 0, options.attributes === undefined ? -1 : options.attributes ? 1 : 0, options.characterData === undefined ? -1 : options.characterData ? 1 : 0, options.subtree === undefined ? -1 : options.subtree ? 1 : 0, options.attributeOldValue === undefined ? -1 : options.attributeOldValue ? 1 : 0, options.characterDataOldValue === undefined ? -1 : options.characterDataOldValue ? 1 : 0, options.nativeAnonymousChildList === undefined ? -1 : options.nativeAnonymousChildList ? 1 : 0, options.animations === undefined ? -1 : options.animations ? 1 : 0);
@@ -3783,6 +3785,7 @@ export class IntersectionObserver {
     if (typeof intersectionCallback === "function") this.raw = makeIntersectionObserver(intersectionCallback, options);
     else this.raw = intersectionCallback;
   }
+  [Symbol.dispose](): void { raw.disposeObserver(this.raw); }
   get root(): Element | null { return wrapElement(raw.intersectionObserverRootGet(this.raw)); }
   get rootMargin(): string { return raw.intersectionObserverRootMarginGet(this.raw); }
   observe(target: Element): void {

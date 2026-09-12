@@ -24,6 +24,7 @@ TS_DOM_IMPORT("dom_raf") void tsi_web_dom_raf(int32_t id);
 TS_DOM_IMPORT("dom_raf_cancel") void tsi_web_dom_raf_cancel(int32_t id);
 TS_DOM_IMPORT("dom_stage_text") void tsi_web_dom_stage_text(const char *text, int32_t len);
 TS_DOM_IMPORT("dom_stage_node") void tsi_web_dom_stage_node(int32_t idx);
+TS_DOM_IMPORT("dom_dispose_observer") void tsi_web_dom_dispose_observer(int32_t idx);
 
 // An observer's callback, kept as a listener is: `runtime/dom.c` holds
 // the closure and answers the number the page fires it by.

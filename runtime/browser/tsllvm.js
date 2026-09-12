@@ -55,6 +55,7 @@ class Host {
     this.outputElement = options.output ?? null;
     this.memory = null;
     this.exports = null;
+    this.syncExports = null;
     this.decoders = [null, new TextDecoder(), new TextDecoder()];
     this.lines = ["", "", ""];
     this.transport = Promise.resolve();
@@ -67,7 +68,9 @@ class Host {
     this.objects = [null];
     this.free = [];
     this.locations = [null];
+    this.freeLocations = [];
     this.uniformsOf = new Map();
+    this.deletedProgram = 0;
     this.frameRequested = false;
     this.audio = null;
     this.fetches = new Map();
@@ -75,7 +78,10 @@ class Host {
     this.spare = [];
     this.listeners = new Map();
     this.staged = [];
-    this.armed = new Set();
+    this.armed = new Map();
+    this.observers = new WeakMap();
+    this.disposedObservers = new WeakSet();
+    this.observerFinalizers = new FinalizationRegistry((id) => this.exports.tsllvm_dom_forget(id));
     // How many times the module has been entered, which is what tells a turn's
     // answer from a stale one: see `turn`.
     this.entries = 0;
@@ -150,6 +156,7 @@ class Host {
       imports.dom = this.observing((await import("./tsllvm-dom.js")).imports(this));
     }
     const instance = await WebAssembly.instantiate(module, imports);
+    this.syncExports = instance.exports;
     this.sp = instance.exports.__stack_pointer ?? null;
     this.exports = this.promising(instance.exports);
     this.memory = instance.exports.memory;
@@ -281,19 +288,9 @@ class Host {
     this.stacks.push((base + STACK_BYTES) & ~15);
   }
 
-  // An observer with an observation outstanding, which is the one page-side
-  // registration that guarantees a callback: a `ResizeObserver`'s and an
-  // `IntersectionObserver`'s arrive at the page's next rendering step and a
-  // `MutationObserver`'s at its next microtask checkpoint, none of them
-  // needing anything further from the program or from a person. So one holds
-  // the program open exactly as an outstanding frame does, where a listener
-  // does not, and the delivery releases it. `unobserve` releases it too: a
-  // target dropped before its first callback would otherwise hold a program
-  // open for a callback the page has stopped promising.
-  //
-  // Written here over the generated table's own names rather than in the
-  // generator, since what these three share is the guarantee and not a shape
-  // a parse can see.
+  // Observations remain active across deliveries. Track targets separately:
+  // unobserving one must not stop callbacks for the others, and a mutation
+  // observer may wait for user input before there is anything to deliver.
   observing(table) {
     const out = {};
     for (const [key, f] of Object.entries(table)) {
@@ -304,9 +301,18 @@ class Host {
         continue;
       }
       out[key] = (self, ...rest) => {
+        if (arm && this.disposedObservers.has(this.value(self))) throw new Error("tsllvm: the observer has been disposed");
         const r = f(self, ...rest);
-        if (arm) this.armed.add(this.value(self));
-        else this.armed.delete(this.value(self));
+        const observer = this.value(self);
+        if (arm) {
+          let targets = this.armed.get(observer);
+          if (!targets) this.armed.set(observer, targets = new Set());
+          targets.add(this.value(rest[0]));
+        } else if (key.endsWith("_unobserve")) {
+          const targets = this.armed.get(observer);
+          targets?.delete(this.value(rest[0]));
+          if (targets?.size === 0) this.armed.delete(observer);
+        } else this.armed.delete(observer);
         return r;
       };
     }
@@ -332,7 +338,7 @@ class Host {
     if (this.trace === "loop") this.say(`[loop] turn ${at} depth=${this.depth} pending=${this.pending} armed=${this.armed.size} live=${this.live}`);
     return this.after(this.exports.tsllvm_turn(), (ms) => {
       if (this.trace === "loop") this.say(`[loop] turn ${at} answered ${ms}, now at ${this.entries}`);
-      if (at !== this.entries) return;
+      if (at !== this.entries) return this.turn();
       this.schedule(ms);
     });
   }
@@ -340,8 +346,7 @@ class Host {
   // A nested pump asking to be suspended until the page has delivered
   // something, or for `ms` at most where a timer is that far away. Refused,
   // with the reason written where the program's own output goes, where the
-  // browser has no JSPI, where another wait is already suspended (two
-  // suspended activations would share one shadow stack), where the pump is
+  // browser has no JSPI, where no separate shadow stack is available, where the pump is
   // inside a call the program made from a listener it dispatched itself (a
   // page's frame sits between the two and cannot be suspended across), and
   // where nothing the page holds could ever wake it, which is node's exit 13.
@@ -370,6 +375,8 @@ class Host {
         if (done) return;
         done = true;
         this.suspended--;
+        const at = this.waiters.indexOf(wake);
+        if (at !== -1) this.waiters.splice(at, 1);
         if (handle !== null) clearTimeout(handle);
         if (this.sp) this.sp.value = sp;
         resolve(1);
@@ -387,10 +394,13 @@ class Host {
   // takes over: the resumption is a microtask of the promise being
   // resolved, so the next wake is queued behind it.
   wake() {
-    if (!this.waiters.length) return;
-    const first = this.waiters.shift();
-    first();
-    if (this.waiters.length) queueMicrotask(() => this.wake());
+    const ready = this.waiters.splice(0);
+    const next = (i) => {
+      if (i === ready.length) return;
+      ready[i]();
+      if (i + 1 < ready.length) queueMicrotask(() => next(i + 1));
+    };
+    next(0);
   }
 
   // Every entry into the module goes through this: an exit unwinds to
@@ -441,10 +451,9 @@ class Host {
       this.timer = null;
     }
     if (ms < 0) {
-      // Nothing of the loop's own is left. A frame, a fetch or an observer
-      // the page holds will call back into a turn; with none, the program is
-      // over, which is the point node exits at.
-      if (this.pending === 0 && this.armed.size === 0) this.finish(0);
+      // Event listeners and observations keep an interactive page callable
+      // after its initial work has returned.
+      if (this.pending === 0 && this.armed.size === 0 && this.listeners.size === 0) this.finish(0);
       return;
     }
     this.timer = setTimeout(() => this.tick(), ms);
@@ -460,8 +469,20 @@ class Host {
     this.finished = true;
     this.exitCode = code;
     if (this.timer !== null) clearTimeout(this.timer);
-    for (const f of this.fetches.values()) f.controller.abort();
-    this.fetches.clear();
+    for (const id of this.listeners.keys()) {
+      this.unlisten(0, "", id);
+      this.exports.tsllvm_dom_forget(id);
+    }
+    for (const id of this.frames.keys()) {
+      this.cancelFrame(id);
+      this.exports.tsllvm_dom_forget(id);
+    }
+    for (const obj of this.armed.keys()) {
+      const idx = this.hold(obj);
+      this.disposeObserver(idx);
+      this.release(idx);
+    }
+    for (const id of this.fetches.keys()) this.fetchClose(id);
     for (const ws of this.sockets.values()) ws.close();
     this.sockets.clear();
     this.audioClose();
@@ -984,8 +1005,8 @@ class Host {
       },
       fetch_send: (id) => self.fetchSend(id),
       fetch_pull: (id, on) => self.fetchPull(id, on !== 0),
-      fetch_abort: (id) => self.fetchOf(id)?.controller.abort(),
-      fetch_close: (id) => self.fetches.delete(id),
+      fetch_abort: (id) => self.fetchAbort(id),
+      fetch_close: (id) => self.fetchClose(id),
       ws_open: (id, url, url_len, protocols, protocols_len) =>
         self.wsOpen(id, self.text(url, url_len), protocols_len < 0 ? null : self.text(protocols, protocols_len)),
       ws_send: (id, ptr, len, binary) => self.wsSend(id, ptr, len, binary !== 0),
@@ -1212,6 +1233,19 @@ class Host {
       f.resume = null;
       resume();
     }
+  }
+
+  fetchAbort(id) {
+    const f = this.fetchOf(id);
+    if (!f) return;
+    f.controller.abort();
+    // Aborting the reader cannot wake a task parked on consumer demand.
+    this.fetchPull(id, true);
+  }
+
+  fetchClose(id) {
+    this.fetchAbort(id);
+    this.fetches.delete(id);
   }
 
   // Bytes into the room the module hands out, since a page may not allocate
@@ -1522,15 +1556,17 @@ class Host {
     const node = this.value(target);
     if (!node) return;
     const f = (event) => {
+      if (once) this.listeners.delete(id);
+      if (this.finished) return;
       // Dispatched by the program itself, `button.click()` inside one of
       // its own calls: the module is running, so the listener runs inside
       // that call and no turn is due until it returns. Scheduling one here
       // ran the loop empty and ended the program mid-call.
       if (this.depth > 0) {
-        this.exports.tsllvm_dom_fire(id, this.hold(event));
+        this.domCall("tsllvm_dom_fire", id, this.hold(event), -1, 0, false, true);
         return;
       }
-      this.guard(() => this.after(this.exports.tsllvm_dom_fire(id, this.hold(event)), () => this.turn()));
+      this.guard(() => this.after(this.domCall("tsllvm_dom_fire", id, this.hold(event)), () => this.turn()));
     };
     this.listeners.set(id, { node, type, f });
     node.addEventListener(type, f, { once: once !== 0 });
@@ -1542,14 +1578,43 @@ class Host {
   // callback is a microtask of the page's, so it never arrives while the
   // module is running; a `ResizeObserver`'s is the rendering step's.
   notify(id, list, obj) {
-    this.armed.delete(obj);
     if (this.finished) return;
-    const deliver = () => this.exports.tsllvm_dom_notify(id, this.giveValues(list), this.hold(obj));
+    const deliver = (nested = false) => {
+      const len = this.giveValues(list);
+      return this.domCall("tsllvm_dom_notify", id, this.hold(obj), len, 0, false, nested);
+    };
     if (this.depth > 0) {
-      deliver();
+      deliver(true);
       return;
     }
     this.guard(() => this.after(deliver(), () => this.turn()));
+  }
+
+  domCall(name, id, value = 0, len = -1, time = 0, consume = false, nested = false) {
+    const call = this.exports.tsllvm_dom_prepare(id, value, len, consume ? 1 : 0);
+    if (!call) return;
+    const release = () => this.exports.tsllvm_dom_release(call);
+    if (nested) {
+      const sp = this.sp?.value;
+      this.depth++;
+      try {
+        return this.syncExports[name](call, time);
+      } finally {
+        this.depth--;
+        if (this.sp) this.sp.value = sp;
+        release();
+      }
+    }
+    let answer;
+    try {
+      answer = this.exports[name](call, time);
+    } catch (e) {
+      release();
+      throw e;
+    }
+    if (answer && typeof answer.then === "function") return answer.finally(release);
+    release();
+    return answer;
   }
 
   unlisten(target, type, id) {
@@ -1557,6 +1622,31 @@ class Host {
     if (!had) return;
     this.listeners.delete(id);
     had.node.removeEventListener(had.type, had.f);
+  }
+
+  observer(make, id) {
+    let obj;
+    try {
+      obj = make();
+    } catch (e) {
+      this.exports.tsllvm_dom_forget(id);
+      throw e;
+    }
+    this.observers.set(obj, id);
+    this.observerFinalizers.register(obj, id, obj);
+    return obj;
+  }
+
+  disposeObserver(idx) {
+    const obj = this.value(idx);
+    const id = this.observers.get(obj);
+    if (id === undefined) return;
+    obj.disconnect();
+    this.armed.delete(obj);
+    this.observers.delete(obj);
+    this.disposedObservers.add(obj);
+    this.observerFinalizers.unregister(obj);
+    this.exports.tsllvm_dom_forget(id);
   }
 
   // A sequence answered, through the same room: a count, then each item as
@@ -1635,7 +1725,7 @@ class Host {
     const handle = requestAnimationFrame((t) => {
       this.frames.delete(id);
       this.pending--;
-      this.guard(() => this.after(this.exports.tsllvm_dom_frame(id, t), () => this.turn()));
+      this.guard(() => this.after(this.domCall("tsllvm_dom_frame", id, 0, -1, t, true), () => this.turn()));
     });
     this.frames.set(id, handle);
   }
@@ -1667,13 +1757,24 @@ class Host {
   }
   take(id) {
     const obj = this.objects[id] ?? null;
-    if (id !== 0) {
+    if (obj !== null) {
       this.objects[id] = null;
       this.free.push(id);
     }
     return obj;
   }
   obj(id) { return id === 0 ? null : this.objects[id] ?? null; }
+
+  forgetUniforms(program) {
+    const table = this.uniformsOf.get(program);
+    if (!table) return;
+    for (const id of table.values()) {
+      if (id < 0) continue;
+      this.locations[id] = null;
+      this.freeLocations.push(id);
+    }
+    this.uniformsOf.delete(program);
+  }
 
   glImports() {
     const self = this;
@@ -1741,9 +1842,16 @@ class Host {
       glDeleteBuffers: (n, p) => del(n, p, (o) => g().deleteBuffer(o)),
       glDeleteFramebuffers: (n, p) => del(n, p, (o) => g().deleteFramebuffer(o)),
       glDeleteProgram: (p) => {
-        const o = self.take(p);
-        self.uniformsOf.delete(o);
-        if (o) g().deleteProgram(o);
+        const o = self.obj(p);
+        if (!o || self.deletedProgram === p) return;
+        g().deleteProgram(o);
+        // Deleting the current program defers destruction until it is
+        // unbound; its uniform locations must remain usable meanwhile.
+        if (g().getParameter(g().CURRENT_PROGRAM) === o) self.deletedProgram = p;
+        else {
+          self.take(p);
+          self.forgetUniforms(o);
+        }
       },
       glDeleteRenderbuffers: (n, p) => del(n, p, (o) => g().deleteRenderbuffer(o)),
       glDeleteShader: (s) => { const o = self.take(s); if (o) g().deleteShader(o); },
@@ -1828,12 +1936,17 @@ class Host {
         }
         if (table.has(key)) return table.get(key);
         const loc = g().getUniformLocation(o, key);
-        const id = loc === null ? -1 : self.locations.push(loc) - 1;
+        const id = loc === null ? -1 : self.freeLocations.pop() ?? self.locations.length;
+        if (id >= 0) self.locations[id] = loc;
         table.set(key, id);
         return id;
       },
       glLineWidth: (w) => g().lineWidth(w),
-      glLinkProgram: (p) => g().linkProgram(self.obj(p)),
+      glLinkProgram: (p) => {
+        const o = self.obj(p);
+        g().linkProgram(o);
+        self.forgetUniforms(o);
+      },
       glPixelStorei: (pname, v) => g().pixelStorei(pname, v),
       glReadPixels: (x, y, w, h, fmt, type, ptr) => {
         const [view, offset] = pixels(type, ptr);
@@ -1875,7 +1988,13 @@ class Host {
       glUniform4fv: (l, n, p) => g().uniform4fv(self.locations[l], f32(p, 4 * n)),
       glUniform4iv: (l, n, p) => g().uniform4iv(self.locations[l], i32(p, 4 * n)),
       glUniformMatrix4fv: (l, n, transpose, p) => g().uniformMatrix4fv(self.locations[l], !!transpose, f32(p, 16 * n)),
-      glUseProgram: (p) => g().useProgram(self.obj(p)),
+      glUseProgram: (p) => {
+        g().useProgram(self.obj(p));
+        if (self.deletedProgram && g().getParameter(g().CURRENT_PROGRAM) !== self.obj(self.deletedProgram)) {
+          self.forgetUniforms(self.take(self.deletedProgram));
+          self.deletedProgram = 0;
+        }
+      },
       glVertexAttrib1fv: (i, p) => g().vertexAttrib1fv(i, f32(p, 1)),
       glVertexAttrib2fv: (i, p) => g().vertexAttrib2fv(i, f32(p, 2)),
       glVertexAttrib3fv: (i, p) => g().vertexAttrib3fv(i, f32(p, 3)),

@@ -22,6 +22,7 @@ use super::*;
 
 members! {
     "tsllvm:dom/raw" {
+        fn disposeObserver(JsValue) -> Void = Lower::Rt("ts_dom_dispose_observer", &[At(0)]);
         fn addEventListener(JsValue, Str, (Fn(JsValue) -> Void), Bool) -> Num =
             Lower::Rt("ts_dom_add_listener", &[At(0), At(1), At(2), At(3)]);
         fn removeEventListener(JsValue, Str, Num) -> Void =

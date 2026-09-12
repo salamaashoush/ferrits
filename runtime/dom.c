@@ -100,48 +100,99 @@ TsString *tsi_js_string(int32_t len) {
 // ---------------------------------------------------------- the listeners
 
 // A listener is a closure this side keeps and a number the page holds, and
-// the number is what comes back when the event fires. The table is grown
-// rather than reused, because a page that removes a listener and adds
-// another must not be handed the same number for both: an event already in
-// flight would land on the new one.
+// the number is what comes back when the event fires. IDs never repeat, so
+// a delayed event cannot reach a replacement. An ID is chosen only when its
+// low bits name a free slot; doubling the table preserves that uniqueness.
 typedef struct {
   void *closure;
-  int32_t live;
+  int32_t id;
+  int32_t once;
 } DomListener;
 
 static DomListener *dom_listeners;
 static int32_t dom_listener_count;
 static int32_t dom_listener_cap;
+static uint32_t dom_listener_next = 1;
+
+static DomListener *dom_listener(int32_t id) {
+  if (id <= 0 || !dom_listener_cap) return NULL;
+  DomListener *l = &dom_listeners[id & (dom_listener_cap - 1)];
+  return l->id == id ? l : NULL;
+}
 
 int32_t tsi_dom_listener_new(void *closure) {
-  if (dom_listener_count == dom_listener_cap) {
+  if (dom_listener_count >= dom_listener_cap / 2) {
+    if (dom_listener_cap >= INT32_MAX / 2)
+      tsi_throw_message("too many active DOM callbacks");
     int32_t cap = dom_listener_cap ? dom_listener_cap * 2 : 16;
-    DomListener *grown = realloc(dom_listeners, (size_t)cap * sizeof(DomListener));
+    DomListener *grown = calloc((size_t)cap, sizeof(DomListener));
     if (!grown) tsi_throw_message("out of memory adding an event listener");
+    for (int32_t i = 0; i < dom_listener_cap; i++) {
+      DomListener l = dom_listeners[i];
+      if (l.id) grown[l.id & (cap - 1)] = l;
+    }
+    free(dom_listeners);
     dom_listeners = grown;
     dom_listener_cap = cap;
   }
-  int32_t at = dom_listener_count++;
-  dom_listeners[at].closure = closure;
-  dom_listeners[at].live = 1;
+  int32_t id;
+  DomListener *l;
+  do {
+    if (dom_listener_next > INT32_MAX) tsi_throw_message("DOM callback IDs exhausted");
+    id = (int32_t)dom_listener_next++;
+    l = &dom_listeners[id & (dom_listener_cap - 1)];
+  } while (l->id);
+  *l = (DomListener){.closure = closure, .id = id};
+  dom_listener_count++;
   ts_obj_dup(closure);
-  return at + 1;
+  return id;
 }
 
-// The page fired one. The event is a handle this side wraps, hands to the
-// closure and then releases, so a listener that keeps the event keeps the
-// page's entry alive with it.
-TS_WEB_EXPORT("tsllvm_dom_fire") void tsi_web_dom_fire(int32_t id, int32_t event) {
-  if (id <= 0 || id > dom_listener_count) return;
-  DomListener *l = &dom_listeners[id - 1];
-  if (!l->live) {
-    tsi_web_js_drop(event);
-    return;
+TS_WEB_EXPORT("tsllvm_dom_forget") void tsi_web_dom_forget(int32_t id) {
+  DomListener *l = dom_listener(id);
+  if (!l) return;
+  void *closure = l->closure;
+  *l = (DomListener){0};
+  dom_listener_count--;
+  ts_closure_drop(closure);
+}
+
+typedef struct {
+  TsClosureRef *closure;
+  TsJsValue *value;
+  TsArray *entries;
+} DomCall;
+
+TS_WEB_EXPORT("tsllvm_dom_release") void tsi_web_dom_release(DomCall *call) {
+  if (!call) return;
+  ts_closure_drop(call->closure);
+  ts_js_drop(call->value);
+  ts_array_drop(call->entries);
+  ts_free(call, sizeof(*call));
+}
+
+// JavaScript owns this invocation until its export returns or rejects. C's
+// cleanup attribute emits the Itanium landingpad form even under wasm EH;
+// the browser's try/finally also covers foreign throws and JSPI suspension.
+TS_WEB_EXPORT("tsllvm_dom_prepare") DomCall *tsi_web_dom_prepare(int32_t id, int32_t value,
+                                                               int32_t len, int32_t consume) {
+  DomCall *call = ts_alloc(sizeof(*call));
+  call->value = tsi_js_wrap(value);
+  call->entries = len >= 0 ? tsi_js_value_array(len) : NULL;
+  DomListener *l = dom_listener(id);
+  if (!l) {
+    tsi_web_dom_release(call);
+    return NULL;
   }
-  TsJsValue *v = tsi_js_wrap(event);
-  TsClosureRef *c = l->closure;
-  ((void (*)(void *, void *, int64_t))c->code)(c->env, v, 1);
-  ts_js_drop(v);
+  call->closure = l->closure;
+  ts_obj_dup(call->closure);
+  if (consume || l->once) tsi_web_dom_forget(id);
+  return call;
+}
+
+TS_WEB_EXPORT("tsllvm_dom_fire") void tsi_web_dom_fire(DomCall *call) {
+  TsClosureRef *c = call->closure;
+  ((void (*)(void *, void *, int64_t))c->code)(c->env, call->value, 1);
 }
 
 // `addEventListener`, which is the one member of the surface that takes a
@@ -149,21 +200,18 @@ TS_WEB_EXPORT("tsllvm_dom_fire") void tsi_web_dom_fire(int32_t id, int32_t event
 // not a value the page can hold: what crosses is the number above.
 double ts_dom_add_listener(TsJsValue *target, TsString *type, void *closure, int32_t once) {
   int32_t id = tsi_dom_listener_new(closure);
+  dom_listener(id)->once = once;
   tsi_web_dom_listen(tsi_js_idx(target), tsi_bytes(type), (int32_t)type->len, id, once);
   return (double)id;
 }
 
 // `removeEventListener`, by the number `addEventListener` answered. The
-// closure is released here and the slot stays taken, for the reason above.
+// closure is released here; the slot is reusable but its ID is not.
 void ts_dom_remove_listener(TsJsValue *target, TsString *type, double id) {
   int32_t at = (int32_t)id;
-  if (at <= 0 || at > dom_listener_count) return;
-  DomListener *l = &dom_listeners[at - 1];
-  if (!l->live) return;
-  l->live = 0;
+  if (!dom_listener(at)) return;
   tsi_web_dom_unlisten(tsi_js_idx(target), tsi_bytes(type), (int32_t)type->len, at);
-  ts_closure_drop(l->closure);
-  l->closure = NULL;
+  tsi_web_dom_forget(at);
 }
 
 // --------------------------------------------------------- the sequences
@@ -308,47 +356,25 @@ double ts_dom_request_frame(TsJsValue *target, void *closure) {
 void ts_dom_cancel_frame(TsJsValue *target, double id) {
   (void)target;
   int32_t at = (int32_t)id;
-  if (at <= 0 || at > dom_listener_count) return;
-  DomListener *l = &dom_listeners[at - 1];
-  if (!l->live) return;
-  l->live = 0;
+  if (!dom_listener(at)) return;
   tsi_web_dom_raf_cancel(at);
-  ts_closure_drop(l->closure);
-  l->closure = NULL;
+  tsi_web_dom_forget(at);
 }
 
-TS_WEB_EXPORT("tsllvm_dom_frame") void tsi_web_dom_frame(int32_t id, double time) {
-  if (id <= 0 || id > dom_listener_count) return;
-  DomListener *l = &dom_listeners[id - 1];
-  if (!l->live) return;
-  l->live = 0;
-  TsClosureRef *c = l->closure;
-  l->closure = NULL;
+TS_WEB_EXPORT("tsllvm_dom_frame") void tsi_web_dom_frame(DomCall *call, double time) {
+  TsClosureRef *c = call->closure;
   ((void (*)(void *, double, int64_t))c->code)(c->env, time, 1);
-  ts_closure_drop(c);
 }
 
 // ----------------------------------------------------------- the observers
 
-// An observer's callback is a listener under another name: the closure is
-// kept in the same table, and the page fires it with the entries as a list
-// in the room and the observer as a handle, so a `ResizeObserver`'s
-// callback reads `(entries, observer)` as the standard has it. The entries
-// and the observer are wrapped for the call and released after it, as an
-// event is.
-TS_WEB_EXPORT("tsllvm_dom_notify") void tsi_web_dom_notify(int32_t id, int32_t len, int32_t observer) {
-  // Read out of the room and wrapped however this ends: the entries and the
-  // observer are entries the page has already taken, and dropping them here
-  // is what gives them back, including for a callback that has gone.
-  TsArray *entries = tsi_js_value_array(len);
-  TsJsValue *o = tsi_js_wrap(observer);
-  DomListener *l = id > 0 && id <= dom_listener_count ? &dom_listeners[id - 1] : NULL;
-  if (l && l->live) {
-    TsClosureRef *c = l->closure;
-    ((void (*)(void *, void *, void *, int64_t))c->code)(c->env, entries, o, 2);
-  }
-  ts_js_drop(o);
-  ts_array_drop(entries);
+void ts_dom_dispose_observer(TsJsValue *observer) {
+  tsi_web_dom_dispose_observer(tsi_js_idx(observer));
+}
+
+TS_WEB_EXPORT("tsllvm_dom_notify") void tsi_web_dom_notify(DomCall *call) {
+  TsClosureRef *c = call->closure;
+  ((void (*)(void *, void *, void *, int64_t))c->code)(c->env, call->entries, call->value, 2);
 }
 
 // ------------------------------------------------------------ the staging

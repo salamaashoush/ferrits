@@ -32,7 +32,7 @@ const body = document.body!;
   const target = document.createElement("div");
   body.appendChild(target);
   const seen: string[] = [];
-  target.addEventListener("ping", (e) => {
+  const listener = target.addEventListener("ping", (e) => {
     seen.push(`${e.type} bubbles=${e.bubbles} cancelable=${e.cancelable} custom=${e.type === "ping"}`);
   });
   const ping = new Event("ping", { bubbles: true });
@@ -45,6 +45,7 @@ const body = document.body!;
   check("a listener fired twice", `${seen.length}`, "2");
   const wrapped = CustomEvent.from(custom);
   check("from() keeps the handle", `${wrapped.type}`, "ping");
+  target.removeEventListener("ping", listener);
   body.removeChild(target);
 }
 
@@ -70,7 +71,7 @@ const body = document.body!;
 {
   const bus = new EventTarget();
   let heard = "";
-  bus.addEventListener("note", (e) => { heard = e.type; });
+  bus.addEventListener("note", (e) => { heard = e.type; }, true);
   bus.dispatchEvent(new Event("note"));
   check("an EventTarget made here dispatches", heard, "note");
 }

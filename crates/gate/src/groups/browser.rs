@@ -19,8 +19,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use tsllvm::target::Wasm;
-
 use super::wasm::programs;
 use crate::ctx::Ctx;
 use crate::oracle;
@@ -77,9 +75,12 @@ const GFX: &[(&str, &str)] = &[
 /// they reach for is the page: a relative URL is the page's own, and node
 /// has no page to resolve one against, nor a document to mutate.
 const PAGE: &[(&str, &str)] = &[
+    ("benchmarks/browser/callbacks.ts", "callbacks: ok"),
     ("tests/browser/fetch.ts", "fetch: ok"),
     ("tests/browser/dom.ts", "dom: ok"),
     ("tests/browser/dom_make.ts", "dom make: ok"),
+    ("tests/browser/dom_lifetime.ts", "dom lifetime: ok"),
+    ("tests/browser/gfx_data.ts", "gfx data: ok"),
     ("tests/browser/input.ts", "input: ok"),
     ("tests/browser/jspi.ts", "jspi: ok"),
 ];
@@ -93,7 +94,16 @@ const SERVED: &[(&str, &str, usize)] =
     &[("tests/browser/events.ts", "events: ok", 0), ("tests/browser/ws.ts", "ws: ok", 1)];
 
 pub fn checks(ctx: &Ctx) -> Vec<Check> {
-    let mut out = Vec::new();
+    let mut out = vec![Check::new(GROUP, "host lifecycle", |ctx| {
+        let mut cmd = Command::new(&ctx.node.tool.path);
+        cmd.arg("--test").arg(ctx.root.join("tests/browser/host.mjs"));
+        let result = ctx.run(&mut cmd, Stdin::Null, Capture::Merged);
+        if result.status == Some(0) && !result.timed_out {
+            Outcome::Pass(String::new())
+        } else {
+            Outcome::Fail(String::from_utf8_lossy(&result.stdout).into_owned())
+        }
+    })];
     for p in programs(ctx) {
         let name = p.name.clone();
         out.push(Check::new(GROUP, name, move |ctx| against_node(ctx, &p)));
@@ -165,6 +175,10 @@ fn tools(ctx: &Ctx) -> Result<(), Outcome> {
 /// The program's output under the target, or the outcome that stands in
 /// for a run: a refusal by name is the target working as designed.
 fn run_in_page(ctx: &Ctx, p: &Program, args: &[String]) -> Result<crate::proc::Output, Outcome> {
+    let mut flags = vec!["--target", "wasm32-browser"];
+    if p.name.ends_with("dom_lifetime.ts") {
+        flags.push("--rc-check");
+    }
     // Built first, untimed and under the build lock like every other
     // group's programs, so that what the timeout below measures is the
     // page. `tsllvm run` builds again, which is the driver's own cache
@@ -173,7 +187,7 @@ fn run_in_page(ctx: &Ctx, p: &Program, args: &[String]) -> Result<crate::proc::O
     // check's ninety seconds, with seven other checks queued behind the
     // archive it makes. Four checks timed out that way with the program
     // never reached, each passing alone in a second.
-    if let Err(e) = crate::build::build(ctx, p, &["--target", "wasm32-browser"]) {
+    if let Err(e) = crate::build::build(ctx, p, &flags) {
         if e.contains("--target wasm32-browser:") {
             // The refusal is read off the run below, whose wording is the
             // note the check passes with.
@@ -182,7 +196,7 @@ fn run_in_page(ctx: &Ctx, p: &Program, args: &[String]) -> Result<crate::proc::O
         }
     }
     let mut cmd = Command::new(&ctx.tsllvm);
-    cmd.arg("run").arg("--target").arg(Wasm::of("wasm32-browser").map_or("wasm32-browser", |w| w.name()));
+    cmd.arg("run").args(&flags);
     cmd.args(ctx.opt_flags());
     cmd.arg(&p.path);
     if !args.is_empty() {
@@ -195,6 +209,11 @@ fn run_in_page(ctx: &Ctx, p: &Program, args: &[String]) -> Result<crate::proc::O
     // what a page's posts keep: the two streams share one queue.
     let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, timeout);
     let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(line) = text.lines().find(|line| {
+        line.contains("tsllvm: allocation bug:") || line.contains("tsllvm: reference counting bug:")
+    }) {
+        return Err(Outcome::Fail(line.to_string()));
+    }
     if out.timed_out {
         let said: Vec<&str> = text.lines().filter(|l| !l.starts_with("INFO:") && !l.trim().is_empty()).collect();
         let tail = said.iter().rev().take(4).rev().copied().collect::<Vec<_>>().join("\n");

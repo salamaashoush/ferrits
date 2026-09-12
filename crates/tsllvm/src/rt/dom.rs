@@ -6,6 +6,7 @@
 use super::{Flag, Rt, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
+    rt("ts_dom_dispose_observer", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_dom_add_listener", "double", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND),
     rt("ts_dom_remove_listener", "void", &["ptr", "ptr", "double"], Flag::NOUNWIND),
     rt("ts_dom_request_frame", "double", &["ptr", "ptr"], Flag::NOUNWIND),

@@ -271,7 +271,7 @@ at the wrong width: `U+26A0 U+FE0F` at 1, a ZWJ family at 6 and a skin tone at
 gets the same three wrong, so there was nothing to copy. `TB_LIB_OPTS` is forced
 in the header for a third reason, which is written where it is forced.
 
-raylib/ is raylib at 2f768eb67052ca7aaa5849282342a1685bf35b20 (11 September 2026), a master
+raylib/ is raylib at 9f59089de1d606bb698cdcc93c90e37daca5f780 (12 September 2026), a master
 snapshot after the 6.0 release, zlib licensed; the text is beside the sources.
 It is `tsllvm:gfx`: `raylib.h`, `rlgl.h`, `raymath.h`, `rcamera.h`,
 `rgestures.h`, the seven units, the desktop GLFW platform under

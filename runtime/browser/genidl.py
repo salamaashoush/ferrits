@@ -1209,6 +1209,7 @@ def api_ret(kind, ty):
 # The members `runtime/dom.c` writes by hand, in every half: what they take
 # is a closure or a staged list, neither of which the generated wire carries.
 HAND_RT = [
+    ('rt("ts_dom_dispose_observer", "void", &["ptr"], Flag::NOUNWIND)'),
     ('rt("ts_dom_add_listener", "double", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND)'),
     ('rt("ts_dom_remove_listener", "void", &["ptr", "ptr", "double"], Flag::NOUNWIND)'),
     ('rt("ts_dom_request_frame", "double", &["ptr", "ptr"], Flag::NOUNWIND)'),
@@ -1222,6 +1223,7 @@ HAND_RT = [
 ]
 
 HAND_API = """\
+        fn disposeObserver(JsValue) -> Void = Lower::Rt("ts_dom_dispose_observer", &[At(0)]);
         fn addEventListener(JsValue, Str, (Fn(JsValue) -> Void), Bool) -> Num =
             Lower::Rt("ts_dom_add_listener", &[At(0), At(1), At(2), At(3)]);
         fn removeEventListener(JsValue, Str, Num) -> Void =
@@ -1322,6 +1324,7 @@ def write_imports(idl, built):
         'TS_DOM_IMPORT("dom_raf_cancel") void tsi_web_dom_raf_cancel(int32_t id);',
         'TS_DOM_IMPORT("dom_stage_text") void tsi_web_dom_stage_text(const char *text, int32_t len);',
         'TS_DOM_IMPORT("dom_stage_node") void tsi_web_dom_stage_node(int32_t idx);',
+        'TS_DOM_IMPORT("dom_dispose_observer") void tsi_web_dom_dispose_observer(int32_t idx);',
         "",
         "// An observer's callback, kept as a listener is: `runtime/dom.c` holds",
         "// the closure and answers the number the page fires it by.",
@@ -1498,6 +1501,7 @@ def write_js(idl, built):
         "    dom_raf_cancel: (id) => host.cancelFrame(id),",
         "    dom_stage_text: (ptr, len) => host.staged.push(host.text(ptr, len)),",
         "    dom_stage_node: (idx) => host.staged.push(h(idx)),",
+        "    dom_dispose_observer: (idx) => host.disposeObserver(idx),",
         "    window: () => put(globalThis.window),",
         "    document: () => put(globalThis.document),",
     ]
@@ -1532,6 +1536,9 @@ def write_js(idl, built):
             body = f"h(self).{m.name} = {call}"
         elif m.kind == "ctor":
             body = f"new {m.iface}({call})"
+            callback = next((s for s in slots if s.kind == "cb"), None)
+            if callback is not None:
+                body = f"host.observer(() => {body}, {callback.name})"
         elif m.indexed:
             body = f"h(self)[{call}]"
         elif m.name == "toString" and not v.params:
@@ -1858,6 +1865,8 @@ def write_ts(idl, built, variants, consts):
         if extends:
             body.append(f"  static from(v: {root}): {iface} {{ return new {iface}(v.raw); }}")
         body.extend(ctor_lines(idl, iface, bool(extends), ctors, used_enums))
+        if any(p.ty.kind_in(idl) == "cb" for v in ctors for p in v.params):
+            body.append("  [Symbol.dispose](): void { raw.disposeObserver(this.raw); }")
         if iface in idl.indexed:
             body.extend(iterator_lines(idl, iface, vs))
         if iface == "EventTarget":
