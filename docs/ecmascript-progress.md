@@ -1,0 +1,166 @@
+# Cumulative ECMAScript implementation progress
+
+The target is cumulative support through ES2027, including historical
+exclusions. ES2026 is published; ES2027 is tracked against the pinned draft.
+[The design](design/ecmascript.md) records provenance and architectural
+requirements. This is an open work inventory, not a conformance claim.
+
+## Executable evidence
+
+The initial sample ran eleven separate TypeScript programs with Node 26.8.1
+and the release compiler from `4ef64e19dd7b6f413288228aa3ed61e2dbe407ff`.
+All eleven executed under Node. Eight were refused by the compiler, two
+executed with incorrect output, and one agreed. Sources and full output were
+recorded under `/tmp/tsllvm-es2026-inventory-8_5mqzya/`.
+
+- `Symbol("k")` with `typeof` agrees. `runtime/symbol.c` and the canonical
+  Symbol API implement values, identity, descriptions and the registry.
+  `tests/types/y_symbol.ts` and `tests/conformance/well_known_symbols.ts`
+  are existing coverage. Claims that Symbol has no representation are stale;
+  property-key behavior still requires a separate assessment.
+- `new Proxy({x:1}, {get(t,k){return 2;}}).x` is refused. The owner is the
+  Proxy API and constructor inference; traps need shared internal property
+  operations and descriptor invariants.
+- `eval("1 + 2")` is undefined to inference. General eval needs runtime code
+  execution and lexical environments, including direct and indirect forms.
+- `class A { constructor() { console.log(new.target === A); } } new A();`
+  is refused in `infer/expr.rs`. Constructor identity must propagate through
+  inheritance, super calls and lexical arrow captures.
+- A generator resuming `const n = yield 1` through `next(7)` is refused.
+  `infer`, `ty.rs`, `coro.rs`, lowering and `runtime/async.c` need the resume
+  type and value through the existing suspension mechanism.
+- A generator's `return 7` is refused even with `Generator<number, number,
+  void>`. The same owners need completion values distinct from yielded values,
+  including delegation and abrupt completion.
+- `JSON.parse("1", (key: string, value: unknown) => 2)` is refused by
+  `build/lower/json.rs`. `runtime/json.c` owns parsing; holder mutations,
+  deletion, postorder traversal and source context remain unimplemented.
+- `new WeakRef({x:1}).deref()` is refused by constructor inference. Collection
+  and job-lifetime retention belong to `runtime/core.c`, `runtime/cycle.c`
+  and the loop.
+- `new FinalizationRegistry((v: number) => {}).register({}, 1)` is refused.
+  Registry ownership, unregister tokens and scheduled cleanup share those
+  collector and loop requirements.
+- A record populated in order `z`, `10`, `2` prints those keys in insertion
+  order, including JSON output. Node prints `2`, `10`, `z`. The shared record
+  enumeration change passes `tests/conformance/property_order.ts` on native,
+  browser and Wasm targets.
+- A fixed object with keys `4294967295`, `z`, `4294967294`,
+  `9007199254740991`, `2` incorrectly sorts the large numeric strings ahead
+  of `z`. The compiler's index predicate now excludes values at or above
+  4294967295; `property_order.ts` exercises the boundary.
+
+The property-order regression also covers the deletion/reinsertion scenario
+in Test262's `test/built-ins/Object/keys/return-order.js`, expressed as typed
+records with independent assertions. This is adapted coverage, not execution
+of the complete Test262 harness or its test count.
+
+## Accounting still required
+
+An additional ES2027 execution probe found that `using` swallowed a body
+throwing undefined. The corrected disposal control flow distinguishes a throw
+from normal completion without inspecting its value. The regression also
+found that disposal during return, break or continue could enter its own
+handler and dispose twice; cleanup now uses the enclosing unwind depth.
+`tests/conformance/using_undefined.ts` covers both failures. SuppressedError's
+distinct class and observable `error` and `suppressed` fields remain missing.
+
+The ledger enumerates engine-visible members and compile probes. It does not
+prove algorithms, early errors or complete syntax. The ES2026 reviver-context
+probe now asks about a requirement absent from its sixteen added member names.
+The numeric-separator probe used invalid `0x_ff`; it now uses `0xff_ff`.
+No implementation was needed for that classification correction.
+
+Regeneration reports 711 built of 952 ECMAScript availability probes,
+including 16/17 assigned to ES2026 and 237/269 assigned to ES2027.
+These are not normative conformance denominators. Seven resource-management
+properties and `Date.prototype.toTemporalInstant` were incorrectly assigned
+to the older library group; the corrected assignments change edition counts
+without implementing those members. Temporal is included from its separate
+stage-4 specification, pending integration into the pinned ES2027 draft.
+
+Unresolved inventory work includes lexical and early-error coverage, module
+instantiation and evaluation, property descriptors and prototypes, coercion
+and equality, sparse arrays and string surrogates, iterator closing and lazy
+helpers, promise resolution and scheduling, and standard-library algorithms.
+The named contract divergences remain acceptance gaps unless outside ECMA-262.
+Web and Node host APIs are regression scope rather than edition requirements;
+Intl belongs to ECMA-402. ES2027 draft additions need algorithm-level coverage
+as well as member availability. None of these categories has a complete
+Test262 denominator yet.
+
+## Verification
+
+`TSLLVM_HEADLESS=1 just ready` exited zero: 5,934 passed, 69 skipped,
+6,003 checks across 26 groups, in 2m25s. The compiler fingerprint is
+`d84a7dcc30914ffd`. The full log and per-check JSON are
+`/tmp/tsllvm-es2027-ready-final.log` and
+`/tmp/tsllvm-es2027-ready-final.json`.
+
+All 32 checks selecting the three new regression files passed. The full run
+includes native and real browser execution, Wasm, ownership, leaks,
+sanitizers, thread sanitizer, runtime, IR, ABI and core performance. Direct
+`-O0` execution of both semantic fixtures also matched Node on native and
+Chromium, as did browser release execution with ownership checks.
+
+The skips are explicit: 20 engines-only fixtures in each of RC and sanitize;
+24 wasi-threads checks without a compatible Wasmtime 37 through 44;
+two reproducibility fixtures refused under unchecked indexing; one Bun
+unsettled-await case; one browser standard-input case; and the duplicate
+Linux container check on a Linux/glibc host. No new regression was skipped.
+
+The first full run exposed four gate failures. Three PTY golden checks
+inherited `NO_COLOR=1` despite requiring truecolor. Node reproduced the same
+failure; the shared PTY setup now removes color overrides. An OS comparison
+reused a native result from before this boot. Native and engine execution
+keys now include host context. Both reproductions pass without changing
+assertions, and the final full run covers the fixes.
+
+Leak and commit-message lint passed. Prose lint retained findings already
+present in the previous documents and generated lists, plus a cadence
+advisory on the new design document, reviewed as reference prose.
+
+No Test262 harness test was executed. One Object.keys ordering scenario was
+adapted into the typed regression. The pinned checkout contains 23,726
+JavaScript files under `language`, 23,814 under `built-ins` and 1,086 under
+`annexB`, excluding files ending in `_FIXTURE.js`. These raw file counts do
+not account for flags, editions or harness requirements. The 3,357 `intl402`
+and 1,483 `staging` files are separate inventory scope.
+
+## Performance
+
+The existing five JSON workloads ran for five interleaved rounds against
+the preserved starting compiler, Node and Bun. The result is
+`/tmp/tsllvm-es2027-json-final-bench.json`; the comparison compiler is
+`/tmp/tsllvm-es2026-baseline-qg6s31mg/tsllvm`.
+
+Parser instruction counts are unchanged at the reported precision. Correct
+property ordering increases round-trip instructions from 10,401,079,173 to
+10,850,266,164 (4.32%), and repeated unknown-value serialization from
+3,826,381,696 to 3,941,234,910 (3.00%). The ordered-slot cache reduced the
+initial serialization overhead without adding a word to Map or changing
+insertion. Native timings were noisy and do not establish a speed improvement.
+The final core performance gate passed its instruction and timing-ratio
+limits against the repository baseline.
+
+The same five workloads ran in real Chromium through `wasm32-browser` release
+builds, alternating the starting and current compilers for five rounds on two
+CPUs. The corpus was generated by the existing `benchmarks/json/dump.ts`;
+embedding those bytes replaced file loading, leaving the timed loops intact.
+Every run's checksum matched Node. Median milliseconds were:
+
+```
+workload          starting  current
+parse_api              340      346
+parse_num              869      871
+parse_text             274      262
+roundtrip              518      530
+write_unknown          219      204
+```
+
+Round trips were 2.32% slower at the median. Serialization samples ranged
+from 201 to 321 ms before and 198 to 215 ms after, so the lower median does
+not establish a speed improvement. Sources, measurements and checksums are
+under `/tmp/tsllvm-es2027-browser-bench-lk2kc52v/`; the run log is
+`/tmp/tsllvm-es2027-browser-bench.log`. These measurements cover these JSON
+workloads on this machine, not every browser workload.

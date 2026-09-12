@@ -15,13 +15,19 @@ ECMAScript through the 2027 edition, and the Web platform's APIs, with this
 project's own additions under the `tsllvm:` prefix. Against that plan, the
 compiler answers today as follows.
 
+Cumulative ECMAScript support reopens historical language exclusions, including
+Proxy, eval, property descriptors and weak references. A refusal is an unmet
+requirement, not completion. [ecmascript-progress.md](ecmascript-progress.md)
+tracks executable evidence and unresolved scope. ES2026 is published;
+ES2027 is tracked against a pinned draft until publication.
+
 <!-- ledger:counts -->
 
 ```
 compiler tsllvm 0.1.0, surface from node 26.8.1 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    710       101          10       46          0       84    951
+ECMAScript                    711       101          10       46          0       84    952
 Web APIs                      192        20          38      188          0      140    578
 node modules and globals      800        88        1398      186        164      481   3117
 tsllvm: modules              2945       919           0        0          0        0   3864
@@ -37,14 +43,14 @@ ES2017                     3 of 3 built
 ES2018                     3 of 6 built
 ES2019                     2 of 2 built
 ES2020                     6 of 7 built
-ES2021                     1 of 2 built
+ES2021                     2 of 2 built
 ES2022                     4 of 6 built
 ES2023                     2 of 2 built
 ES2024                     0 of 1 built
 ES2025                     1 of 3 built
-ES2026                    16 of 16 built
-ES2027                   236 of 261 built
-standard library through ES2025   412 of 616 built
+ES2026                    16 of 17 built
+ES2027                   237 of 269 built
+standard library through ES2025   411 of 608 built
 
 globals                        2 of 3 built
 node:assert                   14 of 41 built
@@ -338,9 +344,13 @@ Each is a compile error naming itself today.
     colour quantisation and bracketed paste in the terminal, the compute
     shaders and a Wayland backend in `tsllvm:gfx`.
 
-Refused by decision, and not on the list. An open object model, meaning
+Currently refused in the language. An open object model, meaning
 prototype writes to builtins, `Object.setPrototypeOf` and `Proxy`, costed at
-7.6x on every method call. `symbol`, and `Symbol()` with it. `mock` in
+7.6x on every method call under the earlier design. Cumulative support needs
+dynamic operations where required while retaining static fast paths. Symbol
+values are built; complete Symbol-key behavior is not.
+
+Refused by decision outside that language scope. `mock` in
 `node:test`. Brotli and zstd. Relaxed SIMD, and a wasm module whose bytes
 arrive at run time. `AbortSignal.timeout`. The `iso8601` calendar under `Intl`.
 And a bundled trust store or time zone database. Each is a sentence in the compiler naming what to

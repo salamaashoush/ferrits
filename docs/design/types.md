@@ -569,16 +569,13 @@ the checker and no representation of its own, so the spelling is the whole of
 it: `key_literal` reads it off the binding's type and the layout has a slot at
 that name.
 
-Answering the type as well as the name is what the earlier reading of this
-declined, on the ground that `typeof TypeId` is a type with one value and no
-bytes. **The divergence is named and unreachable.** Reading the name as a value
-answers the spelling rather than a symbol, and `typeof` it answers `"string"`,
-so a branded key would enumerate and serialise where node's does not. Nothing
-reachable has both halves: a `unique symbol` is either `declare`d, which
-defines no value at run time for either compiler to read, or it comes from
-`Symbol()`, which is refused where it is written. Effect writes 27 of them, all
-in `Unify.ts`, and every one is an optional property nothing assigns, so no key
-exists at run time to enumerate.
+Symbol values have a counted identity in `runtime/symbol.c`, including
+`Symbol()`, `Symbol.for`, descriptions and the well-known symbols. `typeof`
+answers `"symbol"`; `tests/types/y_symbol.ts` covers values and narrowing,
+and `tests/conformance/well_known_symbols.ts` covers the shared identities.
+The reserved spellings above are compiler property metadata, not the runtime
+value. Separate string and Symbol property enumeration remains incomplete;
+value support does not establish property-key compatibility.
 
 A template literal is the fourth. `const identifier = ${TypeId}/identifier as
 const` is how a library builds a brand out of the one it already has, and every
@@ -1221,8 +1218,8 @@ this project counts with a shell loop.
 
 ## What is refused, and what is left
 
-Refused by name, each a decision. `symbol`, and `Symbol()` with it. An index
-signature beside named properties. A structural type with a data member
+Currently refused by name: an index signature beside named properties.
+A structural type with a data member
 satisfied by another layout. A stored property added to a builtin. A write
 through an index into a union of records, where a `string[]` into the map of
 strings is a wrong store rather than a wrong type. A method as a value (`c.m`,

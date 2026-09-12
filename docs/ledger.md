@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **4647** built
+- **4648** built
 - **1128** declared and refused by name
 - **1446** refused, and not in the API table at all
 - **420** on a type that does not exist here
 - **164** on a module this compiler does not implement
 - **705** known to the checker, no probe could call them
-- 8510 members in all
+- 8511 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -209,13 +209,13 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `?. on a nullable` built
 
 
-### ES2021: 1 of 2 built
+### ES2021: 2 of 2 built
 
 **logical assignment**, 1 of 1.
 - `&&=, ||= and ??=` built
 
-**numeric separators**, 0 of 1.
-- `1_000_000` unclear: Invalid Character `_`
+**numeric separators**, 1 of 1.
+- `1_000_000` built
 
 
 ### ES2022: 4 of 6 built
@@ -260,7 +260,7 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `pattern modifiers (?i:)` undeclared: this pattern is not supported: this group form is not supported
 
 
-### ES2026: 16 of 16 built
+### ES2026: 16 of 17 built
 
 **Array.fromAsync**, 1 of 1.
 - `fromAsync` built
@@ -271,7 +271,8 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 **Iterator Sequencing**, 1 of 1.
 - `concat` built
 
-**JSON.parse source text access**, 2 of 2.
+**JSON.parse source text access**, 2 of 3.
+- `JSON.parse reviver source context` unclear: expected `(string, unknown) => unknown`, found `(string, unknown, { source: string | undefined }) => unknown`
 - `isRawJSON` built
 - `rawJSON` built
 
@@ -293,32 +294,39 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `WeakMap.prototype.getOrInsertComputed` built
 
 
-### ES2027: 236 of 261 built
+### ES2027: 237 of 269 built
 
 **Atomics.pause**, 1 of 1.
 - `pause` built
 
-**Explicit Resource Management**, 3 of 15.
-10 no-type, 2 declared, 3 built.
+**Explicit Resource Management**, 3 of 22.
+17 no-type, 2 declared, 3 built.
 - `await using` declared: `await using` is declared and not built: its disposal is awaited, so a scope holding one suspends where it exits and every path out of it becomes a state the coroutine has to carry. `using` is built; a resource that closes asynchronously wants an explicit `await` for now
 - `new SuppressedError` declared: `SuppressedError` is declared but not implemented yet
+- `AsyncDisposableStack.prototype.Symbol(Symbol.asyncDispose)` no-type: `AsyncDisposableStack` is declared but not implemented yet
+- `AsyncDisposableStack.prototype.Symbol(Symbol.toStringTag)` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.adopt` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.defer` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.disposeAsync` no-type: `AsyncDisposableStack` is declared but not implemented yet
+- `AsyncDisposableStack.prototype.disposed` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.move` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.use` no-type: `AsyncDisposableStack` is declared but not implemented yet
+- `DisposableStack.prototype.Symbol(Symbol.dispose)` no-type: `DisposableStack` is declared but not implemented yet
+- `DisposableStack.prototype.Symbol(Symbol.toStringTag)` no-type: `DisposableStack` is declared but not implemented yet
 - `DisposableStack.prototype.adopt` no-type: `DisposableStack` is declared but not implemented yet
 - `DisposableStack.prototype.defer` no-type: `DisposableStack` is declared but not implemented yet
 - `DisposableStack.prototype.dispose` no-type: `DisposableStack` is declared but not implemented yet
+- `DisposableStack.prototype.disposed` no-type: `DisposableStack` is declared but not implemented yet
 - `DisposableStack.prototype.move` no-type: `DisposableStack` is declared but not implemented yet
 - `DisposableStack.prototype.use` no-type: `DisposableStack` is declared but not implemented yet
+- `SuppressedError.prototype.message` no-type: `SuppressedError` is declared but not implemented yet
 
 **Joint Iteration**, 2 of 2.
 - `zip` built
 - `zipKeyed` built
 
-**Temporal**, 230 of 243.
-13 unclear, 230 built.
+**Temporal**, 231 of 244.
+13 unclear, 231 built.
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `Temporal.Duration.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Temporal.Instant.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
@@ -334,10 +342,10 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1 argument(s), got 2
 
 
-### standard library through ES2025: 412 of 616 built
+### standard library through ES2025: 411 of 608 built
 
-****, 412 of 616.
-2 undeclared, 35 no-type, 412 built, 68 unclear, 99 declared.
+****, 411 of 608.
+2 undeclared, 28 no-type, 411 built, 68 unclear, 99 declared.
 - `AggregateError.prototype.message` no-type: `AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
@@ -346,9 +354,6 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `Array.prototype.toString` declared: `Array.prototype.toString` is declared and not built yet
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `ArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `AsyncDisposableStack.prototype.Symbol(Symbol.asyncDispose)` no-type: `AsyncDisposableStack` is declared but not implemented yet
-- `AsyncDisposableStack.prototype.Symbol(Symbol.toStringTag)` no-type: `AsyncDisposableStack` is declared but not implemented yet
-- `AsyncDisposableStack.prototype.disposed` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `waitAsync` declared: `Atomics.waitAsync` is declared and not built yet
 - `BigInt.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
@@ -383,9 +388,6 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `Date.prototype.toString` declared: `Date.prototype.toString` is declared and not built yet
 - `Date.prototype.toTimeString` declared: `Date.prototype.toTimeString` is declared and not built yet
 - `Date.prototype.toUTCString` declared: `Date.prototype.toUTCString` is declared and not built yet
-- `DisposableStack.prototype.Symbol(Symbol.dispose)` no-type: `DisposableStack` is declared but not implemented yet
-- `DisposableStack.prototype.Symbol(Symbol.toStringTag)` no-type: `DisposableStack` is declared but not implemented yet
-- `DisposableStack.prototype.disposed` no-type: `DisposableStack` is declared but not implemented yet
 - `appendStackTrace` declared: `Error.appendStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
 - `captureStackTrace` declared: `Error.captureStackTrace` is declared and not built yet
 - `prepareStackTrace` declared: `Error.prepareStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
@@ -532,7 +534,6 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `String.prototype.strike` declared: `String.prototype.strike` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `String.prototype.sub` declared: `String.prototype.sub` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
 - `String.prototype.sup` declared: `String.prototype.sup` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `SuppressedError.prototype.message` no-type: `SuppressedError` is declared but not implemented yet
 - `keyFor` unclear: expected `symbol`, found `string`
 - `Symbol.prototype.Symbol(Symbol.toPrimitive)` unclear: array index must be a number, found `symbol`
 - `Symbol.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`

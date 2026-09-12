@@ -35,23 +35,23 @@
   ],
   "counts": {
     "all": {
-      "built": 4647,
+      "built": 4648,
       "declared": 1128,
       "undeclared": 1446,
       "no-type": 420,
       "no-module": 164,
       "unclear": 705,
-      "total": 8510
+      "total": 8511
     },
     "realms": {
       "ecmascript": {
-        "built": 710,
+        "built": 711,
         "declared": 101,
         "undeclared": 10,
         "no-type": 46,
         "no-module": 0,
         "unclear": 84,
-        "total": 951
+        "total": 952
       },
       "web": {
         "built": 192,
@@ -107,7 +107,7 @@
         "total": 7
       },
       "ES2021": {
-        "built": 1,
+        "built": 2,
         "total": 2
       },
       "ES2022": {
@@ -128,15 +128,15 @@
       },
       "ES2026": {
         "built": 16,
-        "total": 16
+        "total": 17
       },
       "ES2027": {
-        "built": 236,
-        "total": 261
+        "built": 237,
+        "total": 269
       },
       "standard library through ES2025": {
-        "built": 412,
-        "total": 616
+        "built": 411,
+        "total": 608
       }
     },
     "targets": {
@@ -218,8 +218,7 @@
       "surface": "(syntax)",
       "name": "1_000_000",
       "kind": "syntax",
-      "verdict": "unclear",
-      "reason": "Invalid Character `_`",
+      "verdict": "built",
       "edition": 2021,
       "proposal": "numeric separators",
       "source": "probe"
@@ -244,6 +243,18 @@
       "verdict": "built",
       "edition": 2020,
       "proposal": "nullish coalescing",
+      "source": "probe"
+    },
+    {
+      "realm": "ecmascript",
+      "group": "(syntax)",
+      "surface": "(syntax)",
+      "name": "JSON.parse reviver source context",
+      "kind": "syntax",
+      "verdict": "unclear",
+      "reason": "expected `(string, unknown) => unknown`, found `(string, unknown, { source: string | undefined }) => unknown`",
+      "edition": 2026,
+      "proposal": "JSON.parse source text access",
       "source": "probe"
     },
     {
@@ -1905,6 +1916,8 @@
       "kind": "method",
       "verdict": "no-type",
       "reason": "`AsyncDisposableStack` is declared but not implemented yet",
+      "edition": 2027,
+      "proposal": "Explicit Resource Management",
       "engines": [
         "node",
         "bun"
@@ -1919,6 +1932,8 @@
       "kind": "value",
       "verdict": "no-type",
       "reason": "`AsyncDisposableStack` is declared but not implemented yet",
+      "edition": 2027,
+      "proposal": "Explicit Resource Management",
       "engines": [
         "node",
         "bun"
@@ -1981,6 +1996,8 @@
       "kind": "accessor",
       "verdict": "no-type",
       "reason": "`AsyncDisposableStack` is declared but not implemented yet",
+      "edition": 2027,
+      "proposal": "Explicit Resource Management",
       "engines": [
         "node",
         "bun"
@@ -3786,6 +3803,8 @@
       "name": "toTemporalInstant",
       "kind": "method",
       "verdict": "built",
+      "edition": 2027,
+      "proposal": "Temporal",
       "engines": [
         "node",
         "bun"
@@ -3853,6 +3872,8 @@
       "kind": "method",
       "verdict": "no-type",
       "reason": "`DisposableStack` is declared but not implemented yet",
+      "edition": 2027,
+      "proposal": "Explicit Resource Management",
       "engines": [
         "node",
         "bun"
@@ -3867,6 +3888,8 @@
       "kind": "value",
       "verdict": "no-type",
       "reason": "`DisposableStack` is declared but not implemented yet",
+      "edition": 2027,
+      "proposal": "Explicit Resource Management",
       "engines": [
         "node",
         "bun"
@@ -3929,6 +3952,8 @@
       "kind": "accessor",
       "verdict": "no-type",
       "reason": "`DisposableStack` is declared but not implemented yet",
+      "edition": 2027,
+      "proposal": "Explicit Resource Management",
       "engines": [
         "node",
         "bun"
@@ -10947,6 +10972,8 @@
       "kind": "value",
       "verdict": "no-type",
       "reason": "`SuppressedError` is declared but not implemented yet",
+      "edition": 2027,
+      "proposal": "Explicit Resource Management",
       "engines": [
         "node",
         "bun"

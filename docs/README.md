@@ -12,12 +12,16 @@ measurements that decided them.
 - [ledger.md](ledger.md): every member of the ECMAScript, Web and node surfaces
   and the compiler's answer for each, generated; the site's compatibility page
   is the same data.
+- [ecmascript-progress.md](ecmascript-progress.md): cumulative edition gaps,
+  executable evidence and verification still required.
 
 ## Design
 
 - [design/contract.md](design/contract.md): the compatibility contract, how the
   gate holds it, every divergence from node named with its reason, and the
   invariants a contributor keeps.
+- [design/ecmascript.md](design/ecmascript.md): edition provenance and shared
+  semantics needed for cumulative ECMAScript compatibility.
 - [design/types.md](design/types.md): the type system, measured against
   clap-ts, Hono and zod.
 - [design/classes.md](design/classes.md): classes, vtables, devirtualisation,

@@ -146,16 +146,12 @@ the answer.
   the set with the tag checked, so a value that is not the member the call
   matched stops. node has no set to match against and no tag to check: the
   value is whatever the body returned. `tests/conformance/overload_return.ts`.
-- A `unique symbol` is a reserved string spelling rather than a symbol, so
-  reading its name as a value answers that spelling and `typeof` it answers
-  `"string"`. It has no reachable witness: such a name is either `declare`d,
-  which defines no value at run time for either compiler to read, or it comes
-  from `Symbol()`, which is refused where it is written.
-  `tests/types/t_unique_symbol_key.ts` is the key half, which is what a program
-  writes one for.
-- A record's names come out in the order they were written, where node puts
-  integer-like keys first and ascending. A layout enumerates in its declared
-  order, so `{ x?: number; y: number }` built as `{ y: 2 }` and then written to
+- Symbol values have runtime identity and `typeof` answers `"symbol"`.
+  Symbol-key metadata still uses reserved names; separate string and Symbol
+  enumeration is incomplete. `tests/types/y_symbol.ts` covers values,
+  not complete property-key behavior.
+- A layout enumerates in its declared order, so `{ x?: number; y: number }`
+  built as `{ y: 2 }` and then written to
   answers `["x", "y"]` where node answers `["y", "x"]`; the set of names is
   exact either way.
 - `delete` removes nothing but an optional property's presence bit, every

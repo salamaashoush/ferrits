@@ -1,9 +1,10 @@
 //! Which proposal each ECMAScript member came from, and which edition shipped
 //! it.
 //!
-//! From `finished-proposals.md` in the tc39/proposals repository, whose last
-//! column is the expected publication year, fetched 2026-09-03. Re-fetch it
-//! before trusting the split: the file moves as proposals reach stage 4.
+//! ES2026 follows the published edition's introduction, not the expected
+//! publication years in `finished-proposals.md`. Source provenance and the
+//! distinction between member availability and semantics are in
+//! `docs/design/ecmascript.md`.
 //!
 //! ES2027 is cumulative, so both years are kept countable here rather than
 //! merged. "The ES2026 seven" is a claim someone will want to check, and this
@@ -11,11 +12,10 @@
 //! `ES2025 and earlier`, because the ledger's question about it is the same
 //! for every member: is it built.
 
-/// A proposal, the edition year it shipped in, and the members it adds.
+/// A proposal, its published or expected edition year, and the members it adds.
 ///
-/// `Temporal` is deliberately empty: it is 200-odd members and its list comes
-/// from the engine dump at run time, so there is one copy of it rather than
-/// two.
+/// Temporal's own surfaces come from the engine dump. Its row names only
+/// additions to existing surfaces.
 pub const PROPOSALS: &[(&str, u16, &[&str])] = &[
     (
         "Upsert",
@@ -50,6 +50,10 @@ pub const PROPOSALS: &[(&str, u16, &[&str])] = &[
         &[
             "Symbol.dispose",
             "Symbol.asyncDispose",
+            "SuppressedError.prototype.message",
+            "DisposableStack.prototype.disposed",
+            "DisposableStack.prototype.Symbol(Symbol.dispose)",
+            "DisposableStack.prototype.Symbol(Symbol.toStringTag)",
             "DisposableStack.prototype.use",
             "DisposableStack.prototype.adopt",
             "DisposableStack.prototype.defer",
@@ -60,11 +64,14 @@ pub const PROPOSALS: &[(&str, u16, &[&str])] = &[
             "AsyncDisposableStack.prototype.defer",
             "AsyncDisposableStack.prototype.move",
             "AsyncDisposableStack.prototype.disposeAsync",
+            "AsyncDisposableStack.prototype.disposed",
+            "AsyncDisposableStack.prototype.Symbol(Symbol.asyncDispose)",
+            "AsyncDisposableStack.prototype.Symbol(Symbol.toStringTag)",
         ],
     ),
     ("Atomics.pause", 2027, &["Atomics.pause"]),
     ("Joint Iteration", 2027, &["Iterator.zip", "Iterator.zipKeyed"]),
-    ("Temporal", 2027, &[]),
+    ("Temporal", 2027, &["Date.prototype.toTemporalInstant"]),
 ];
 
 /// What no probe over the intrinsics can see: the language itself.
@@ -128,7 +135,7 @@ pub const SYNTAX: &[(u16, &str, &str, &str)] = &[
     (2020, "export * as ns", "namespace re-export", "export * as m from \"./m.ts\";\nimport { m as n } from \"./m.ts\";\nconsole.log(n);\n"),
     // ES2021
     (2021, "logical assignment", "&&=, ||= and ??=", "let a: number | null = null;\na ??= 1;\nlet b = 0;\nb ||= 2;\nlet c = 3;\nc &&= 4;\nconsole.log(a, b, c);\n"),
-    (2021, "numeric separators", "1_000_000", "console.log(1_000_000 + 0x_ff);\n"),
+    (2021, "numeric separators", "1_000_000", "console.log(1_000_000 + 0xff_ff);\n"),
     // ES2022
     (2022, "class fields", "public and private fields", "class C { a = 1; #b = 2; sum(): number { return this.a + this.#b; } }\nconsole.log(new C().sum());\n"),
     (2022, "class fields", "private methods and static blocks", "class C { static n: number; static { C.n = 5; } #m(): number { return C.n; } get(): number { return this.#m(); } }\nconsole.log(new C().get());\n"),
@@ -145,6 +152,7 @@ pub const SYNTAX: &[(u16, &str, &str, &str)] = &[
     (2025, "regexp", "pattern modifiers (?i:)", "console.log(/(?i:a)b/.test(\"Ab\"), /(?i:a)b/.test(\"AB\"));\n"),
     (2025, "regexp", "duplicate named groups", "console.log(/(?<n>a)|(?<n>b)/.exec(\"b\")?.groups?.n);\n"),
     (2025, "import attributes", "import of a JSON module", "import data from \"./data.json\" with { type: \"json\" };\nconsole.log(typeof data);\n"),
+    (2026, "JSON.parse source text access", "JSON.parse reviver source context", "JSON.parse(\"9007199254740993\", (key: string, value: unknown, context: { source?: string }): unknown => { console.log(key, context.source); return value; });\n"),
     // ES2027
     (2027, "Explicit Resource Management", "using", "class R { [Symbol.dispose]() {} }\nfunction f() { using r = new R(); void r; }\nf();\n"),
     (2027, "Explicit Resource Management", "await using", "class A { async [Symbol.asyncDispose]() {} }\nasync function f() { await using a = new A(); void a; }\nvoid f();\n"),
