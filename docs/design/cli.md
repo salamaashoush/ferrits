@@ -56,6 +56,12 @@ takes the same build flags as the others and a `Running` group of its own:
 `--test-update-snapshots`, spelled the same and handed to every shard.
 [The test runner](test-runner.md) is the whole of it.
 
+**`config`** prints the resolved target, CPU instruction features and package
+feature graph as JSON. It accepts the common build options and an entry file.
+[Conditional compilation](conditional-compilation.md) defines `--features`,
+`--all-features`, `--no-default-features`, `--target-cpu`, `--target-features`,
+and their project configuration.
+
 **`clean`** removes everything the cache holds and says what that was, by
 directory, with entries and bytes; `--dry-run` says what would go and removes
 nothing. Every build after it starts cold, which is about fifteen seconds to

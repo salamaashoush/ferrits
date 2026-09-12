@@ -272,3 +272,369 @@ console.log("selected");
     );
     assert!(!p.run(&["check"]).status.success());
 }
+
+impl Project {
+    fn package(&self, name: &str, config: &str, source: &str) {
+        self.write(
+            &format!("node_modules/{name}/package.json"),
+            &format!(r#"{{"name":"{name}","exports":"./main.ts"}}"#),
+        );
+        self.write(&format!("node_modules/{name}/tsllvm.toml"), config);
+        self.write(&format!("node_modules/{name}/main.ts"), source);
+    }
+}
+
+#[test]
+fn dependency_features_unify_before_source_selection() {
+    let p = Project::new("import 'acme-left'; import 'acme-right';");
+    p.write(
+        "tsllvm.toml",
+        "[dependencies]\nacme-left = {}\nacme-right = {}\n",
+    );
+    p.package(
+        "acme-left",
+        "[dependencies]\nacme-shared = { features = ['left'], default-features = false }\n",
+        "import 'acme-shared';",
+    );
+    p.package(
+        "acme-right",
+        "[dependencies]\nacme-shared = { features = ['right'] }\n",
+        "import 'acme-shared';",
+    );
+    p.package("acme-shared", "[features]\ndefault = ['base']\nbase = []\nleft = []\nright = []\n", r#"
+if (Tsllvm.build.feature('left') && Tsllvm.build.feature('right') && Tsllvm.build.feature('base')) console.log('unified');
+else { await import('./unavailable.ts'); }
+"#);
+    assert_eq!(
+        success(p.run(&["run", "-O0", "--no-default-features"])),
+        "unified\n"
+    );
+    let report: serde_json::Value = serde_json::from_str(&success(p.run(&["config"]))).unwrap();
+    let shared: Vec<_> = report["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"].as_str().unwrap().ends_with("acme-shared"))
+        .collect();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(
+        shared[0]["features"],
+        serde_json::json!(["base", "default", "left", "right"])
+    );
+}
+
+#[test]
+fn optional_dependencies_and_weak_forwarding() {
+    let p = Project::new(
+        "if (Tsllvm.build.feature('renderer')) { await import('acme-renderer'); } else console.log('off');",
+    );
+    p.write("tsllvm.toml", "[features]\nrenderer = ['dep:acme-renderer']\nquality = ['acme-renderer?/high']\n[dependencies]\nacme-renderer = { optional = true, default-features = false }\n");
+    assert_eq!(success(p.run(&["run", "--features=quality"])), "off\n");
+    p.package(
+        "acme-renderer",
+        "[features]\ndefault = ['base']\nbase = []\nhigh = []\n",
+        "console.log(Tsllvm.build.feature('high'), Tsllvm.build.feature('base'));",
+    );
+    assert_eq!(
+        success(p.run(&["run", "--features=quality,renderer"])),
+        "true false\n"
+    );
+    assert_eq!(
+        success(p.run(&["run", "--all-features", "--no-default-features"])),
+        "true false\n"
+    );
+    refused(
+        p.run(&["check", "--features=acme-renderer"]),
+        "undeclared feature `acme-renderer`",
+    );
+    p.write("main.ts", "import 'acme-renderer';");
+    refused(p.run(&["check"]), "dependency `acme-renderer` is inactive");
+    assert_eq!(
+        success(p.run(&["run", "--features=acme-renderer/high"])),
+        "true false\n"
+    );
+}
+
+#[test]
+fn package_features_are_scoped_and_versions_are_independent() {
+    let p = Project::new("import 'acme-left'; import 'acme-right';");
+    p.write(
+        "tsllvm.toml",
+        "[features]\nroot = []\n[dependencies]\nacme-left = {}\nacme-right = {}\n",
+    );
+    p.package(
+        "acme-left",
+        "[dependencies]\nacme-shared = { features = ['extra'] }\n",
+        "import 'acme-shared';",
+    );
+    p.package(
+        "acme-right",
+        "[dependencies]\nacme-shared = {}\n",
+        "import 'acme-shared';",
+    );
+    p.package(
+        "acme-shared",
+        "[features]\nextra = []\n",
+        "console.log(Tsllvm.build.feature('extra'));",
+    );
+    p.package(
+        "acme-right/node_modules/acme-shared",
+        "[features]\nextra = []\n",
+        "console.log(Tsllvm.build.feature('extra'));",
+    );
+    assert_eq!(success(p.run(&["run", "--features=root"])), "true\nfalse\n");
+    p.write(
+        "node_modules/acme-left/main.ts",
+        "console.log(Tsllvm.build.feature('root'));",
+    );
+    refused(
+        p.run(&["check", "--features=root"]),
+        "undeclared feature `root`",
+    );
+}
+
+#[test]
+fn target_dependencies_do_not_contribute_features_on_other_targets() {
+    let p = Project::new(
+        "if (Tsllvm.build.target.environment === 'browser') { await import('acme-browser'); } else console.log('native');",
+    );
+    p.write(
+        "tsllvm.toml",
+        "[dependencies]\nacme-browser = { environments = ['browser'], features = ['web'] }\n",
+    );
+    assert_eq!(success(p.run(&["run"])), "native\n");
+    p.package(
+        "acme-browser",
+        "[features]\nweb = []\n",
+        "if (!Tsllvm.build.feature('web')) { await import('./missing.ts'); }",
+    );
+    success(p.run(&["check", "--target=wasm32-browser"]));
+}
+
+#[test]
+fn cyclic_dependency_requests_and_scoped_cli_names() {
+    let p = Project::new("import '@acme/left';");
+    p.write("tsllvm.toml", "[dependencies]\n'@acme/left' = {}\n");
+    p.package(
+        "@acme/left",
+        "[features]\nextra = []\n[dependencies]\nacme-right = { features = ['extra'] }\n",
+        "console.log(Tsllvm.build.feature('extra'));",
+    );
+    p.package(
+        "acme-right",
+        "[features]\nextra = ['@acme/left/extra']\n[dependencies]\n'@acme/left' = {}\n",
+        "export {};",
+    );
+    assert_eq!(
+        success(p.run(&["run", "--features=@acme/left/extra"])),
+        "true\n"
+    );
+    refused(
+        p.run(&["check", "--features=@acme/left/typo"]),
+        "undeclared feature `typo`",
+    );
+}
+
+#[test]
+fn cpu_queries_follow_effective_backend_options() {
+    let feature = if std::env::consts::ARCH == "x86_64" {
+        "avx2"
+    } else {
+        "aes"
+    };
+    let p = Project::new(&format!(
+        "import {{ target }} from 'tsllvm:build'; console.log(target.hasFeature('{feature}'), Tsllvm.build.target.hasFeature('{feature}'));"
+    ));
+    assert_eq!(
+        success(p.run(&["run", &format!("--target-features=+{feature}")])),
+        "true true\n"
+    );
+    assert_eq!(
+        success(p.run(&["run", &format!("--target-features=-{feature}")])),
+        "false false\n"
+    );
+    p.write(
+        "tsllvm.toml",
+        &format!("[build]\ntarget-features = ['+{feature}']\n"),
+    );
+    assert_eq!(
+        success(p.run(&["run", &format!("--target-features=-{feature}")])),
+        "false false\n"
+    );
+    let report: serde_json::Value = serde_json::from_str(&success(p.run(&["config"]))).unwrap();
+    assert!(
+        report["target"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == feature)
+    );
+    refused(
+        p.run(&["check", "--target-features=+sashoush-unknown"]),
+        "unknown or unsupported target feature",
+    );
+    refused(
+        p.run(&["check", "--target-features=avx2"]),
+        "requires a + or - prefix",
+    );
+    p.write(
+        "main.ts",
+        "if (Tsllvm.build.target.hasFeature('sashoush-unknown')) console.log(1);",
+    );
+    refused(p.run(&["check"]), "unknown or unsupported target feature");
+    p.write(
+        "main.ts",
+        "let name = 'avx2'; console.log(Tsllvm.build.target.hasFeature(name));",
+    );
+    refused(p.run(&["check"]), "requires exactly one string literal");
+}
+
+#[test]
+fn cpu_guards_exclude_imports_without_runtime_queries() {
+    let feature = if std::env::consts::ARCH == "x86_64" {
+        "avx2"
+    } else {
+        "aes"
+    };
+    let p = Project::new(&format!(
+        "if (Tsllvm.build.target.hasFeature('{feature}')) console.log('enabled'); else {{ await import('./unavailable.ts'); }}"
+    ));
+    let flag = format!("--target-features=+{feature}");
+    let ir = success(p.run(&["build", "--emit=llvm-ir", "-O0", &flag]));
+    assert!(!ir.contains("unavailable"));
+    assert!(!ir.contains("hasFeature"));
+    assert_eq!(success(p.run(&["run", "-O0", &flag])), "enabled\n");
+}
+
+#[test]
+fn package_metadata_does_not_require_an_exported_root() {
+    let p = Project::new("import 'acme-parts/part';");
+    p.write(
+        "tsllvm.toml",
+        "[dependencies]\nacme-parts = { features = ['extra'] }\n",
+    );
+    p.package(
+        "acme-parts",
+        "[features]\nextra = []\n",
+        "console.log(Tsllvm.build.feature('extra'));",
+    );
+    p.write(
+        "node_modules/acme-parts/package.json",
+        r#"{"name":"acme-parts","exports":{"./part":"./main.ts"}}"#,
+    );
+    assert_eq!(success(p.run(&["run"])), "true\n");
+}
+
+#[test]
+fn dev_features_only_unify_for_the_tested_package() {
+    let p = Project::new(
+        "import { test } from 'node:test'; import { enabled } from 'acme-shared'; test('features', () => console.log(enabled));",
+    );
+    p.write("tsllvm.toml", "[dependencies]\nacme-shared = {}\n[dev-dependencies]\nacme-shared = { features = ['testing'] }\n");
+    p.package(
+        "acme-shared",
+        "[features]\ntesting = []\n[dev-dependencies]\nacme-uninstalled = {}\n",
+        "export const enabled = Tsllvm.build.feature('testing');",
+    );
+    assert!(success(p.run(&["test"])).contains("true"));
+    let report: serde_json::Value = serde_json::from_str(&success(p.run(&["config"]))).unwrap();
+    let shared = report["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["path"].as_str().unwrap().ends_with("acme-shared"))
+        .unwrap();
+    assert_eq!(shared["features"], serde_json::json!([]));
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn native_cpu_and_raw_backend_flags_use_the_same_query() {
+    let p = Project::new("console.log(Tsllvm.build.target.hasFeature('sse4.2'));");
+    assert_eq!(success(p.run(&["run", "--target-cpu=x86-64"])), "false\n");
+    assert_eq!(success(p.run(&["run", "--target-cpu=x86-64-v2"])), "true\n");
+    assert_eq!(
+        success(p.run(&["run", "--target-cpu=x86-64-v2", "--cflag=-mno-sse4.2"])),
+        "false\n"
+    );
+    refused(
+        p.run(&["check", "--target-cpu=sashoush-unknown"]),
+        "target feature query failed",
+    );
+}
+
+#[test]
+fn scoped_optional_dependencies_have_implicit_features() {
+    let p = Project::new(
+        "if (Tsllvm.build.feature('@acme/renderer')) { await import('@acme/renderer'); } else console.log('off');",
+    );
+    p.write(
+        "tsllvm.toml",
+        "[dependencies]\n'@acme/renderer' = { optional = true }\n",
+    );
+    assert_eq!(success(p.run(&["run"])), "off\n");
+    p.package(
+        "@acme/renderer",
+        "[features]\nextra = []\n",
+        "console.log('on');",
+    );
+    assert_eq!(
+        success(p.run(&["run", "--features=@acme/renderer"])),
+        "on\n"
+    );
+}
+
+#[test]
+fn dependency_configuration_changes_invalidate_test_binaries() {
+    let p = Project::new(
+        "import { test } from 'node:test'; import { enabled } from 'acme-shared'; test('features', () => console.log(enabled));",
+    );
+    p.write("tsllvm.toml", "[dependencies]\nacme-shared = {}\n");
+    p.package(
+        "acme-shared",
+        "[features]\ndefault = ['extra']\nextra = []\n",
+        "export const enabled = Tsllvm.build.feature('extra');",
+    );
+    assert!(success(p.run(&["test"])).contains("true"));
+    p.write(
+        "node_modules/acme-shared/tsllvm.toml",
+        "[features]\ndefault = []\nextra = []\n",
+    );
+    assert!(success(p.run(&["test"])).contains("false"));
+    p.write(
+        "node_modules/acme-shared/tsllvm.toml",
+        "[features]\ndefault = ['extra']\nextra = []\n",
+    );
+    assert!(success(p.run(&["test"])).contains("true"));
+}
+
+#[test]
+#[cfg(unix)]
+fn package_aliases_unify_by_canonical_directory() {
+    let p = Project::new("import 'acme-shared'; import 'acme-alias';");
+    p.write("tsllvm.toml", "[dependencies]\nacme-shared = { features = ['left'] }\nacme-alias = { features = ['right'] }\n");
+    p.package(
+        "acme-shared",
+        "[features]\nleft = []\nright = []\n",
+        "console.log(Tsllvm.build.feature('left'), Tsllvm.build.feature('right'));",
+    );
+    std::os::unix::fs::symlink("acme-shared", p.0.join("node_modules/acme-alias")).unwrap();
+    assert_eq!(success(p.run(&["run"])), "true true\n");
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn cpu_probe_reads_its_own_function_attributes() {
+    let p = Project::new("console.log(Tsllvm.build.target.hasFeature('avx2'));");
+    p.write("specialized.h", "__attribute__((target(\"avx2\"))) static inline __attribute__((used)) int specialized(void) { return 0; }\n");
+    let flag = format!("--cflag=-include{}", p.0.join("specialized.h").display());
+    let report: serde_json::Value =
+        serde_json::from_str(&success(p.run(&["config", &flag]))).unwrap();
+    assert!(
+        !report["target"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "avx2")
+    );
+}

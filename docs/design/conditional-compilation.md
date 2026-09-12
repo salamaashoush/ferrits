@@ -115,14 +115,132 @@ not its generated cache entry; a test invocation belongs to one project.
 The configuration file participates in dependency watching, and effective
 configuration and backend settings separate cached test executables.
 
- This is source configuration; it does not introduce another dependency resolver or package manager.
+## CPU instruction features
 
-CPU instruction features are a separate concept from application features.
-They must come from the backend configuration that actually compiles the
-program, including user overrides. A future query must not answer from a
-guessed architecture baseline or the CPU running the compiler. Likewise,
-atomic widths and panic strategy require authoritative compiler settings.
-The surface must refuse a query until that information is available.
+`target.hasFeature("avx2")` and `Tsllvm.build.target.hasFeature("avx2")`
+query the instruction features enabled for the output. The argument must be
+one string literal. Unknown backend feature names are errors. These queries
+select source at `-O0` and emit constants, with no runtime CPU detection.
+
+```sh
+tsllvm build --target-cpu=x86-64-v3 game.ts
+tsllvm build --target-features=+avx2,-fma game.ts
+tsllvm build --target=wasm32-browser --target-features=-simd128 game.ts
+tsllvm config --target=wasm32-browser game.ts
+```
+
+The corresponding project settings are:
+
+```toml
+[build]
+target-cpu = "x86-64-v2"
+target-features = ["+avx2", "-fma"]
+```
+
+The CPU option replaces the project's CPU selection. Feature switches are
+ordered: project switches precede CLI switches, and the backend resolves
+implications and conflicts. Project `cflags` precede these settings; CLI
+`--cflag` overrides follow them. Use backend feature names such as `avx2`,
+`sse4.2`, `neon`, or `simd128`, rather than application feature names.
+`native` deliberately specializes for the machine running the selected backend.
+Its effective CPU and feature switches become explicit backend flags so object
+caches cannot reuse another machine's native instruction requirements. CPU
+names use LLVM spellings; the cross-compilation driver receives Zig's equivalent
+identifier spelling.
+
+The compiler asks its selected Clang driver to emit a small LLVM module with
+the same architecture flags used for the runtime and program. Its function's
+`target-cpu` and `target-features` attributes supply the effective values,
+including implied features. Unknown query names are validated using that
+backend's target attribute diagnostics. Results are cached within the
+compilation. The flags and target participate in cache identity; the backend
+already keys compiled objects by its executable and flags. CPU queries and
+`config` need the target toolchain installed. A check with no CPU queries or
+CPU settings retains its existing ability to run without a Wasm SDK.
+
+The final Wasm optimizer receives the same enabled proposals. Disabling SIMD
+therefore affects source selection, Clang code generation, and Binaryen.
+Instruction flags cannot supply runtime services: enabling Wasm atomics does
+not provide browser worker support, and disabling a proposal required by the
+runtime can make the backend refuse the build.
+
+These values describe the binary's requirements, not the capabilities of the
+machine or browser that eventually runs it. See the
+[Clang target options](https://clang.llvm.org/docs/CommandGuide/clang.html).
+
+## Package features
+
+`[dependencies]` annotates installed packages with compiler feature requests.
+Keys are the package specifiers used by imports, including npm aliases and
+scoped names. Versions, paths, installation and workspace links remain in
+`package.json` and the package manager's lockfile. Every edge participating in
+compiler feature resolution is declared here; ordinary packages without these
+annotations retain their existing import behavior.
+
+```toml
+[features]
+default = ["renderer"]
+renderer = ["dep:@acme/renderer"]
+high-quality = ["@acme/renderer?/high-quality"]
+networking = ["acme-network/tls"]
+
+[dependencies]
+"@acme/renderer" = { optional = true, default-features = false }
+acme-network = { features = ["json"] }
+acme-browser = { environments = ["browser"] }
+
+[dev-dependencies]
+acme-network = { features = ["test-support"] }
+```
+
+Each package declares its own features and dependency annotations in its own
+`tsllvm.toml`. A query reads the source file's package, never the application's
+feature set. Packages using feature queries must be reachable through these
+annotations, including intervening feature-aware packages. A missing package
+configuration produces a diagnostic rather than inheriting application features.
+
+Resolution follows Cargo's additive feature rules:
+
+- Normal dependencies are active; optional ones require activation.
+- `dep:name` activates an optional dependency. Without any explicit `dep:name`
+  reference, an optional dependency supplies an implicit feature of its name,
+  including a scoped npm name.
+- `name/feature` activates the dependency and forwards a feature request.
+  `name?/feature` forwards only if another request activates the dependency.
+- Requests from all active edges to the same canonical package directory are
+  united. Distinct installed versions remain independent; aliases and workspace
+  links resolving to the same directory share one set.
+- An edge enables its dependency's `default` feature unless it specifies
+  `default-features = false`. Another edge can still enable those defaults.
+  `--no-default-features` controls only the root package's default request.
+- `environments` restricts an edge to `native`, `browser`, or `wasi`. Inactive
+  edges neither resolve packages nor contribute features.
+- Root `dev-dependencies` contribute during `tsllvm test`. Dependencies' own
+  development dependencies do not contribute to the application's graph.
+
+`--features` accepts comma-separated or whitespace-separated names and direct
+dependency forwarding, such as `--features=@acme/renderer/high-quality`.
+`--all-features` enables every root feature, including `default`, even alongside
+`--no-default-features`. Unknown selections are errors. Importing an inactive
+annotated dependency is an error; put that import inside its feature guard.
+
+The resolver finishes the feature graph to a fixed point before scanning
+source dependencies. A late diamond edge can therefore enable a feature
+without leaving an earlier package checked under a different configuration.
+Cycles terminate because requests only add to finite sets. Package metadata
+uses the existing resolver and install-on-miss path; reading metadata does not
+require a package to export its root or its `package.json`. Source imports
+still obey package exports and the target's conditions.
+
+`tsllvm config [build options] entry.ts` prints JSON containing the effective
+target, CPU and instruction features, build mode, package feature sets, and
+resolved dependency edges. Package manifests and compiler configuration files
+participate in test caching and watching, including creation of a previously
+absent compiler configuration file.
+
+These rules follow the [Cargo feature model](https://doc.rust-lang.org/cargo/reference/features.html).
+This compiler has no procedural macro or build-script compilation context;
+those Cargo contexts do not create a second feature graph here.
 
 ## One configuration, one evaluator
 
@@ -243,5 +361,4 @@ Compiler-level fixtures must also cover:
 - No target-query calls, allocations or inactive imports in emitted code at `-O0`.
 
 The compiler should provide the source-selection foundation Rust provides,
-without claiming Cargo dependency-feature unification or Rust target support
-that this compiler has not implemented.
+while reporting unsupported targets and backend settings by name.

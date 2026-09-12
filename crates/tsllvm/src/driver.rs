@@ -56,8 +56,12 @@ impl std::str::FromStr for Lto {
 /// file and the file over what `--release` implies.
 pub struct Options {
     pub project_entry: Option<std::path::PathBuf>,
+    pub testing: bool,
     pub features: Vec<String>,
     pub no_default_features: bool,
+    pub all_features: bool,
+    pub target_cpu: Option<String>,
+    pub target_features: Vec<String>,
     /// Build for shipping, which is `-O3` and fat LTO unless one of the two
     /// below says otherwise.
     pub release: bool,
@@ -95,6 +99,7 @@ pub struct Options {
 /// The module the emitter wrote for a program, and what the link needs to
 /// know about the program beyond it.
 pub struct Module {
+    pub cpu: crate::cpu::Config,
     pub ir: String,
     /// What `tsllvm.toml`'s `[build]` said, for `link` to resolve the
     /// command line against.
@@ -239,7 +244,7 @@ pub fn module(
     if std::env::var_os("TSLLVM_PHASES").is_some() {
         eprintln!("total mir and ir: {} ms", t1.elapsed().as_millis());
     }
-    Module { ir, icu, napi: napi_link(graph), config: graph.config.build.clone() }
+    Module { cpu: graph.compilation.cpu.clone(), ir, icu, napi: napi_link(graph), config: graph.config.build.clone() }
 }
 
 /// Where a build goes. `run` builds into a cache directory so repeated runs do
@@ -290,7 +295,8 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         .unwrap_or_else(|| if opts.release { "-O3" } else { "-O1" }.to_string());
     let lto = opts.lto.or(build.lto).unwrap_or(if opts.release { Lto::Fat } else { Lto::Off });
     let linker = opts.linker.clone().or_else(|| build.linker.clone());
-    let cflags_user: Vec<String> = build.cflags.iter().chain(&opts.cflags).cloned().collect();
+    let cpu = &module.cpu;
+    let cflags_user = &cpu.flags;
     let debug_symbols = cflags_user.iter().rev().find_map(|flag| match flag.as_str() {
         "-g0" | "-ggdb0" => Some(false),
         "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-ggdb1" | "-ggdb2" | "-ggdb3"
@@ -307,7 +313,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // command, so a flag added here and not passed to `runtime_objects` would
     // hand back objects built for a different program.
     let mut cflags = base_cflags(opt);
-    cflags.extend(tc.arch_flags(&cflags_user));
+    cflags.extend(tc.arch_flags(cflags_user));
     if opts.stats {
         cflags.push("-DTS_STATS".into());
     }
@@ -377,7 +383,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // Everything that reaches the program's own module, which is the key of
     // the object cache as well as the command that fills it.
     let mut asm_flags: Vec<String> = vec![opt.clone(), "-Wno-override-module".into()];
-    asm_flags.extend(tc.arch_flags(&cflags_user));
+    asm_flags.extend(tc.arch_flags(cflags_user));
     // A section per function and per constant, which is what lets
     // `--gc-sections` take the program's own object apart the way it already
     // takes the runtime archive apart.
@@ -413,6 +419,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         let strip = !(sanitize || opts.rc_check || debug_symbols);
         link_wasm(
             &WasmLink {
+                features: &crate::toolchain::wasm_opt_features(cpu.info().unwrap_or_else(|e| fail(&e))),
                 objects: &objects,
                 runtime: &runtime,
                 asm_flags: &asm_flags,
@@ -638,6 +645,7 @@ pub fn wasmtime_args(w: &crate::target::Wasm) -> Vec<String> {
 /// because wasm-ld's default is sixty-four kilobytes and a recursion a few
 /// hundred deep is a trap rather than an answer.
 struct WasmLink<'a> {
+    features: &'a [String],
     objects: &'a [PathBuf],
     runtime: &'a [PathBuf],
     asm_flags: &'a [String],
@@ -651,7 +659,7 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
     let mut cc = tc.command(false);
     if link.release
         && w.component()
-        && let Some(script) = wasm_ld_then_opt(link.scratch, tc)
+        && let Some(script) = wasm_ld_then_opt(link.scratch, tc, link.features)
     {
         cc.arg(format!("-Wl,--wasm-ld-path={}", script.display()));
     }
@@ -722,7 +730,7 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
         Err(e) => fail(&format!("could not run clang: {e}")),
     }
     if link.release && !w.component() {
-        wasm_opt(w, exe);
+        wasm_opt(w, exe, link.features);
     }
     if w.browser {
         write_browser_host(exe);
@@ -770,11 +778,11 @@ fn write_browser_host(exe: &Path) {
 /// returns, and `wasm-opt` reads no component, so that target's pass is
 /// `wasm_ld_then_opt`, inside the link. Written beside the module and
 /// moved over it, so a failure leaves what wasm-ld wrote.
-fn wasm_opt(w: &crate::target::Wasm, exe: &Path) {
+fn wasm_opt(w: &crate::target::Wasm, exe: &Path, features: &[String]) {
     let Some(tool) = crate::toolchain::wasm_opt() else { return };
     let staged = exe.with_extension("opt.wasm");
     let mut cmd = Command::new(&tool);
-    cmd.arg("-O3").args(crate::toolchain::WASM_OPT_FEATURES);
+    cmd.arg("-O3").args(features);
     if w.threads {
         cmd.arg("--enable-threads");
     }
@@ -798,12 +806,12 @@ fn wasm_opt(w: &crate::target::Wasm, exe: &Path) {
 /// scratch directory, which goes with the objects. The core module keeps
 /// the custom sections the wrapping reads, `wasm-opt` copying what it does
 /// not understand. None where the machine has no `wasm-opt`.
-fn wasm_ld_then_opt(scratch: &Path, tc: &Toolchain) -> Option<PathBuf> {
+fn wasm_ld_then_opt(scratch: &Path, tc: &Toolchain, features: &[String]) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
     let tool = crate::toolchain::wasm_opt()?;
     let ld = Path::new(&tc.cc[0]).with_file_name("wasm-ld");
     let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
-    let features = crate::toolchain::WASM_OPT_FEATURES.join(" ");
+    let features = features.join(" ");
     let script = format!(
         "#!/bin/sh\nset -e\nout=\nprev=\nfor a in \"$@\"; do\n  [ \"$prev\" = -o ] && out=$a\n  prev=$a\ndone\n\
          {ld} \"$@\"\n{opt} -O3 {features} \"$out\" -o \"$out.opt\"\nmv \"$out.opt\" \"$out\"\n",

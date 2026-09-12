@@ -911,7 +911,7 @@ pub fn graph_stamp(graph: &crate::loader::Graph<'_>) -> Vec<(PathBuf, u64)> {
         u.source.hash(&mut h);
         seen.insert(u.path.clone(), h.finish());
     }
-    if let Some((path, source)) = &graph.config.source {
+    for (path, source) in &graph.compilation.features.sources {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         source.hash(&mut hash);

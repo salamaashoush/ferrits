@@ -276,7 +276,7 @@ pub struct Graph<'a> {
 impl<'a> Graph<'a> {
     pub fn evaluator(&self, f: FileId) -> crate::compilation::Eval<'_, 'a> {
         let unit = self.unit(f);
-        crate::compilation::Eval { compilation: &self.compilation, semantic: &unit.semantic, bindings: &unit.bindings }
+        crate::compilation::Eval { compilation: &self.compilation, file: &unit.path, semantic: &unit.semantic, bindings: &unit.bindings }
     }
 
     pub fn fold_bool(&self, f: FileId, e: &Expression<'_>) -> Option<bool> {
@@ -984,8 +984,8 @@ fn dts_resolver(code: &oxc_resolver::Resolver) -> oxc_resolver::Resolver {
 pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Options) -> (Graph<'a>, Vec<Error>) {
     let entry = absolute(entry);
     let (config, said) = crate::config::Config::find(&absolute(opts.project_entry.as_deref().unwrap_or(&entry)));
-    let compilation = crate::compilation::Compilation::resolve(opts, &config).unwrap_or_else(|e| crate::fail(&e));
-    let code = resolver(compilation.target.layout.browser);
+    let target = crate::target::Description::resolve(opts.target.as_deref()).unwrap_or_else(|e| crate::fail(&e));
+    let code = resolver(target.layout.browser);
     let dts = dts_resolver(&code);
     let mut l = Loader {
         alloc,
@@ -1010,6 +1010,21 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
         ambient_units: HashMap::default(),
         pending_references: Vec::new(),
     };
+
+    let metadata = l.resolver.clone_with_options(oxc_resolver::ResolveOptions {
+        exports_fields: Vec::new(),
+        ..l.resolver.options().clone()
+    });
+    let compilation = crate::compilation::Compilation::resolve(target, opts, &config, &absolute(opts.project_entry.as_deref().unwrap_or(&entry)), |file, spec| {
+        let manifest = format!("{spec}/package.json");
+        let mut resolved = metadata.resolve_file(file, &manifest);
+        if resolved.is_err() && l.install_once(file) {
+            metadata.clear_cache();
+            resolved = metadata.resolve_file(file, &manifest);
+        }
+        let resolution = resolved.map_err(|e| format!("cannot resolve dependency `{spec}` from {}: {e}", file.display()))?;
+        resolution.path().parent().map(Path::to_path_buf).ok_or_else(|| format!("dependency `{spec}` has no package directory"))
+    }).unwrap_or_else(|e| crate::fail(&e));
 
     // What this compiler was told about the program, which is a file of this
     // project's own rather than a key in `tsconfig.json`; `src/config.rs` says
@@ -1126,6 +1141,10 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
             let worker = is_worker_key(&l.units[id as usize], &spec);
             let before = l.errors.len();
             let usage = if type_only { DependencyUse::Type } else { DependencyUse::Value };
+            if let Err(msg) = compilation.features.check_import(&file, &spec) {
+                l.errors.push(Error { file: id, span, msg });
+                continue;
+            }
             let dep = l.dep(&file, &spec, id, span, usage);
             // A bare `new Worker("./w.ts")` is relative to the working
             // directory, which is node's rule, so compiling from a directory
@@ -2277,6 +2296,12 @@ pub fn module_specifier<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
     }
 }
 
+pub fn side_effect_import(e: &Expression<'_>) -> bool {
+    matches!(e.without_parentheses(), Expression::AwaitExpression(a)
+        if matches!(a.argument.without_parentheses(), Expression::ImportExpression(i)
+            if matches!(i.source, Expression::StringLiteral(_)) && i.options.is_none()))
+}
+
 /// A declaration whose one binding is a class expression, as the class it is.
 fn class_binding<'a>(v: &'a VariableDeclaration<'a>) -> Option<Top<'a>> {
     if v.declarations.len() != 1 {
@@ -2479,7 +2504,7 @@ fn specifiers<'a>(
     let ambient_declarations = unit.global_script;
     let mut v = Specs {
         globals: HashSet::default(),
-        eval: crate::compilation::Eval { compilation, semantic: sem, bindings: &unit.bindings },
+        eval: crate::compilation::Eval { compilation, file: &unit.path, semantic: sem, bindings: &unit.bindings },
         out: Vec::new(),
         type_imports: Vec::new(),
         declaration,
@@ -2816,8 +2841,8 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if self.eval.member(&it.callee).is_some_and(|m| matches!(m.lower, crate::api::Lower::Feature))
-            && let Err(msg) = self.eval.compilation.feature(it)
+        if self.eval.member(&it.callee).is_some_and(|m| matches!(m.lower, crate::api::Lower::Query(_)))
+            && let Err(msg) = self.eval.query(it)
         {
             self.errors.push(Error { file: self.file, span: it.span, msg });
         }

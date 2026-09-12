@@ -68,6 +68,7 @@ impl<'a> Builder<'a> {
                 Ok(())
             }
             Statement::ExpressionStatement(e) => {
+                if crate::loader::side_effect_import(&e.expression) { return Ok(()); }
                 // `X.prototype.m = function () { ... }` is the definition site
                 // of an extension and emits nothing: the body is a function of
                 // its own, built once per receiver by `build_extensions`, and

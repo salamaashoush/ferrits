@@ -39,6 +39,8 @@ enum Command {
     Test(Test),
     /// Remove everything the cache holds
     Clean(Clean),
+    /// Print the resolved target and package features as JSON
+    Config(Configuration),
 }
 
 /// The flags every command that compiles takes.
@@ -50,6 +52,15 @@ struct BuildOptions {
     /// Disable the project's default features
     #[usage(long, help_heading = "Semantics")]
     no_default_features: bool,
+    /// Enable every declared root package feature
+    #[usage(long, help_heading = "Semantics")]
+    all_features: bool,
+    /// Select the backend CPU, including native for this machine
+    #[usage(long, help_heading = "Optimisation")]
+    target_cpu: Option<String>,
+    /// Enable or disable backend instruction features, such as +avx2,-fma
+    #[usage(long, delimiter = ',', allow_hyphen_values, help_heading = "Optimisation")]
+    target_features: Vec<String>,
     /// Build for shipping: -O3, with the runtime inlined across the link
     ///
     /// The default is -O1 without either, which builds 7.8x faster and runs
@@ -182,8 +193,12 @@ impl BuildOptions {
         };
         Options {
             project_entry: None,
+            testing: false,
             features: self.features.clone(),
             no_default_features: self.no_default_features,
+            all_features: self.all_features,
+            target_cpu: self.target_cpu.clone(),
+            target_features: self.target_features.clone(),
             release: self.release,
             opt: self.opt.as_ref().map(|level| format!("-O{level}")),
             lto: self.lto,
@@ -424,6 +439,9 @@ impl Test {
             out.push(format!("--shards={n}"));
         }
         let o = &self.options;
+        if o.all_features { out.push("--all-features".into()); }
+        if let Some(cpu) = &o.target_cpu { out.push(format!("--target-cpu={cpu}")); }
+        if !o.target_features.is_empty() { out.push(format!("--target-features={}", o.target_features.join(","))); }
         if o.no_default_features { out.push("--no-default-features".into()); }
         let mut features = o.features.clone();
         features.sort();
@@ -496,6 +514,7 @@ impl Run for Test {
         };
         let mut opts = self.options.resolve();
         opts.project_entry = files.first().cloned();
+        opts.testing = true;
         let allocator = Allocator::default();
         let graph = driver::load(&entry, &allocator, &opts);
         let tc = Toolchain::select(graph.compilation.target.triple.clone());
@@ -592,7 +611,7 @@ fn human(bytes: u64) -> String {
 /// a request for help or the version, or usage's own endpoints.
 fn is_command(word: &OsStr) -> bool {
     let Some(w) = word.to_str() else { return false };
-    matches!(w, "build" | "run" | "check" | "test" | "clean" | "help" | "-h" | "--help" | "-V" | "--version")
+    matches!(w, "build" | "run" | "check" | "test" | "clean" | "config" | "help" | "-h" | "--help" | "-V" | "--version")
         || w.starts_with("__usage_")
 }
 
@@ -643,6 +662,35 @@ fn main() {
     };
     cli.command.run();
 }
+
+#[derive(Args)]
+struct Configuration {
+    #[usage(flatten)]
+    options: BuildOptions,
+    file: PathBuf,
+}
+
+impl Run for Configuration {
+    type Output = ();
+    fn run(self) {
+        let opts = self.options.resolve();
+        let allocator = Allocator::default();
+        let graph = driver::load(&self.file, &allocator, &opts);
+        let build = &graph.compilation;
+        let cpu = build.cpu.info().unwrap_or_else(|e| fail(&e));
+        let packages: Vec<_> = build.features.packages.iter().map(|(root, package)| serde_json::json!({
+            "path": root, "features": package.enabled, "dependencies": package.edges
+        })).collect();
+        let value = serde_json::json!({
+            "target": { "arch": build.target.arch, "os": build.target.os, "environment": build.target.environment,
+                "abi": build.target.abi, "vendor": build.target.vendor, "pointerWidth": build.target.layout.ptr_bytes * 8,
+                "threads": build.target.threads, "cpu": cpu.cpu, "features": cpu.enabled },
+            "debug": build.debug, "packages": packages
+        });
+        println!("{}", serde_json::to_string_pretty(&value).unwrap());
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -708,6 +756,20 @@ mod tests {
         assert_eq!(t.forwarded(), ["--test-reporter=tap", "--test-timeout=200"]);
         assert_eq!(t.shards, Some(3));
         assert_eq!(t.paths, ["x"]);
+    }
+
+    #[test]
+    fn watched_tests_preserve_configuration_flags() {
+        let Command::Test(test) = parse(&["test", "--all-features", "--no-default-features", "--features=physics,acme-renderer/high", "--target-cpu=x86-64-v3", "--target-features=+avx2,-fma,+fma", "main.ts"]).command else { panic!() };
+        let mut words = vec!["test".to_string()];
+        words.extend(test.rerun_args());
+        words.extend(test.paths.iter().cloned());
+        let refs: Vec<_> = words.iter().map(String::as_str).collect();
+        let Command::Test(rerun) = parse(&refs).command else { panic!() };
+        assert!(rerun.options.all_features && rerun.options.no_default_features);
+        assert_eq!(rerun.options.features, ["acme-renderer/high", "physics"]);
+        assert_eq!(rerun.options.target_cpu.as_deref(), Some("x86-64-v3"));
+        assert_eq!(rerun.options.target_features, ["+avx2", "-fma", "+fma"]);
     }
 
     #[test]

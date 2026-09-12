@@ -10,6 +10,17 @@ pub fn clang() -> String {
     std::env::var("TSLLVM_CLANG").unwrap_or_else(|_| "clang".into())
 }
 
+pub fn cpu_flag(target: Option<&str>, arch: &str, cpu: &str) -> String {
+    if target.is_some_and(|t| !crate::target::is_wasm(t)) {
+        // Zig spells LLVM CPU names as identifiers and parses '-' as a feature switch.
+        format!("-mcpu={}", cpu.replace('-', "_"))
+    } else if arch == "x86_64" {
+        format!("-march={cpu}")
+    } else {
+        format!("-mcpu={cpu}")
+    }
+}
+
 /// Which compiler drives a build, and what it is building for.
 ///
 /// Everything without `--target` is the machine's own clang building for the
@@ -172,7 +183,7 @@ impl Toolchain {
         };
         let chosen = user.iter().any(|f| f.starts_with("-march=") || f.starts_with("-mcpu="));
         if x86_64 && !chosen {
-            out.push("-march=x86-64-v2".to_string());
+            out.push(cpu_flag(self.target.as_deref(), "x86_64", "x86-64-v2"));
         }
         out
     }
@@ -324,21 +335,21 @@ pub fn wasm_opt() -> Option<PathBuf> {
     which(Path::new("wasm-opt"))
 }
 
-/// The proposals `WASM_FEATURES` turns on, in the spelling `wasm-opt` takes.
-///
-/// binaryen refuses a module using one it was not told about, and the
-/// backend's own baseline is five of them.
-pub const WASM_OPT_FEATURES: &[&str] = &[
-    "--enable-simd",
-    "--enable-tail-call",
-    "--enable-exception-handling",
-    "--enable-bulk-memory",
-    "--enable-sign-ext",
-    "--enable-nontrapping-float-to-int",
-    "--enable-mutable-globals",
-    "--enable-multivalue",
-    "--enable-reference-types",
-];
+// Binaryen must not reintroduce proposals disabled for Clang.
+pub fn wasm_opt_features(info: &crate::cpu::Info) -> Vec<String> {
+    [
+        ("simd128", "simd"), ("relaxed-simd", "relaxed-simd"),
+        ("tail-call", "tail-call"), ("exception-handling", "exception-handling"),
+        ("bulk-memory", "bulk-memory"), ("sign-ext", "sign-ext"),
+        ("nontrapping-fptoint", "nontrapping-float-to-int"),
+        ("mutable-globals", "mutable-globals"), ("multivalue", "multivalue"),
+        ("reference-types", "reference-types"), ("atomics", "threads"),
+        ("extended-const", "extended-const"), ("wide-arithmetic", "wide-arithmetic"),
+    ].into_iter().map(|(backend, binaryen)| {
+        let mode = if info.enabled.contains(backend) { "enable" } else { "disable" };
+        format!("--{mode}-{binaryen}")
+    }).collect()
+}
 
 /// The WebAssembly build a triple names, or a refusal by name.
 ///

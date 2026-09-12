@@ -5,7 +5,8 @@ use oxc_syntax::{
     operator::{BinaryOperator, LogicalOperator, UnaryOperator},
     symbol::SymbolId,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Field {
@@ -26,8 +27,8 @@ pub enum Field {
 pub struct Compilation {
     pub target: crate::target::Description,
     pub debug: bool,
-    pub features: BTreeSet<String>,
-    pub declared: BTreeSet<String>,
+    pub features: crate::features::Graph,
+    pub cpu: crate::cpu::Config,
 }
 
 impl Compilation {
@@ -49,54 +50,31 @@ impl Compilation {
             opts.fips_module,
         );
         let instrumentation = (opts.rc_check, opts.sanitize, opts.tsan, opts.stats);
-        format!("{self:?};{build:?};{backend:?};{instrumentation:?}")
+        format!(
+            "{:?};{};{:?};{};{build:?};{backend:?};{instrumentation:?}",
+            self.target,
+            self.debug,
+            self.features,
+            self.cpu.identity()
+        )
     }
 
     pub fn resolve(
+        target: crate::target::Description,
         opts: &crate::driver::Options,
         config: &crate::config::Config,
+        entry: &Path,
+        resolve: impl FnMut(&Path, &str) -> Result<std::path::PathBuf, String>,
     ) -> Result<Self, String> {
-        let target = crate::target::Description::resolve(opts.target.as_deref())?;
-        let declared: BTreeSet<_> = config
-            .features
-            .keys()
-            .filter(|k| *k != "default")
-            .cloned()
-            .collect();
-        for (name, deps) in &config.features {
-            for dep in deps {
-                if !declared.contains(dep) {
-                    return Err(format!(
-                        "feature `{name}` enables undeclared feature `{dep}`"
-                    ));
-                }
-            }
-        }
-        let mut pending = opts.features.clone();
-        if !opts.no_default_features {
-            pending.extend(
-                config
-                    .features
-                    .get("default")
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
-        }
-        let mut features = BTreeSet::new();
-        while let Some(name) = pending.pop() {
-            if !declared.contains(&name) {
-                return Err(format!("undeclared feature `{name}`"));
-            }
-            if features.insert(name.clone()) {
-                pending.extend(config.features[&name].iter().cloned());
-            }
-        }
+        let cpu = crate::cpu::Config::resolve(opts, &config.build, &target)?;
+        cpu.validate_options()?;
+        let features =
+            crate::features::Graph::resolve(config, entry, opts, target.environment, resolve)?;
         Ok(Self {
             target,
             debug: !opts.release,
             features,
-            declared,
+            cpu,
         })
     }
 
@@ -126,15 +104,37 @@ impl Compilation {
         }
     }
 
-    pub fn feature(&self, call: &CallExpression<'_>) -> Result<bool, String> {
+    pub fn query(
+        &self,
+        kind: Query,
+        file: &Path,
+        call: &CallExpression<'_>,
+    ) -> Result<bool, String> {
         let [Argument::StringLiteral(name)] = call.arguments.as_slice() else {
-            return Err("build.feature requires exactly one string literal".into());
+            return Err(format!(
+                "{} requires exactly one string literal",
+                kind.name()
+            ));
         };
-        let name = name.value.as_str();
-        if !self.declared.contains(name) {
-            return Err(format!("undeclared feature `{name}`"));
+        match kind {
+            Query::Feature => self.features.feature(file, name.value.as_str()),
+            Query::Cpu => self.cpu.has_feature(name.value.as_str()),
         }
-        Ok(self.features.contains(name))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Query {
+    Feature,
+    Cpu,
+}
+
+impl Query {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Feature => "build.feature",
+            Self::Cpu => "build.target.hasFeature",
+        }
     }
 }
 
@@ -178,11 +178,22 @@ impl Bindings {
 
 pub struct Eval<'s, 'a> {
     pub compilation: &'s Compilation,
+    pub file: &'s Path,
     pub semantic: &'s Semantic<'a>,
     pub bindings: &'s Bindings,
 }
 
 impl Eval<'_, '_> {
+    pub fn query(&self, call: &CallExpression<'_>) -> Result<bool, String> {
+        let Some(member) = self.member(&call.callee) else {
+            return Err("not a configuration query".into());
+        };
+        let Lower::Query(kind) = member.lower else {
+            return Err("not a configuration query".into());
+        };
+        self.compilation.query(kind, self.file, call)
+    }
+
     pub fn configuration_type(&self, expression: &Expression<'_>) -> Option<&'static str> {
         let path = self.path(expression)?;
         if path == "Tsllvm"
@@ -191,7 +202,7 @@ impl Eval<'_, '_> {
             return Some("object");
         }
         match self.member(expression)?.lower {
-            Lower::Feature => Some("function"),
+            Lower::Query(_) => Some("function"),
             Lower::Config(field) => Some(match self.compilation.value(field) {
                 Lit::Str(_) => "string",
                 Lit::Bool(_) => "boolean",
@@ -279,9 +290,9 @@ impl Eval<'_, '_> {
             Expression::CallExpression(c)
                 if self
                     .member(&c.callee)
-                    .is_some_and(|m| matches!(m.lower, Lower::Feature)) =>
+                    .is_some_and(|m| matches!(m.lower, Lower::Query(_))) =>
             {
-                self.compilation.feature(c).ok().map(Lit::Bool)
+                self.query(c).ok().map(Lit::Bool)
             }
             _ => match self.member(e)?.lower {
                 Lower::Config(f) => Some(self.compilation.value(f)),

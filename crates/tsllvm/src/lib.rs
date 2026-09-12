@@ -12,6 +12,8 @@ pub mod build;
 pub mod cache;
 pub mod config;
 pub mod compilation;
+pub mod cpu;
+pub mod features;
 pub mod coro;
 pub mod cycle;
 pub mod devirt;

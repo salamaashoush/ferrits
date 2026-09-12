@@ -2252,8 +2252,8 @@ impl<'a> Builder<'a> {
         };
 
         match m.lower {
-            crate::api::Lower::Feature => {
-                let value = self.graph.compilation.feature(c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+            crate::api::Lower::Query(kind) => {
+                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
                 Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
             }
             crate::api::Lower::Rt(name, spec) => {
@@ -2454,8 +2454,8 @@ impl<'a> Builder<'a> {
         let supplied = self.args_as(c, &sig.params, &argr)?;
         let what = (m.surface, m.name);
         match m.lower {
-            crate::api::Lower::Feature => {
-                let value = self.graph.compilation.feature(c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+            crate::api::Lower::Query(kind) => {
+                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
                 Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
             }
             crate::api::Lower::Rt(name, spec) => {
@@ -2912,7 +2912,7 @@ impl<'a> Builder<'a> {
         let ret = crate::infer::port_property(self.a, self.file, module, name)
             .unwrap_or_else(|| (m.ret)(&Ty::Void));
         match m.lower {
-            crate::api::Lower::Feature => err(self.file, span, "build.feature requires a call"),
+            crate::api::Lower::Query(kind) => err(self.file, span, format!("{} requires a call", kind.name())),
             crate::api::Lower::Value(helper) => {
                 let rv = self.rt_call(helper, vec![], ret.clone(), Repr::F64);
                 Ok((rv, ret, Repr::F64))
@@ -3102,8 +3102,8 @@ impl<'a> Builder<'a> {
         let reprs = vec![Repr::F64; params.len()];
         let args = self.args_as(c, &params, &reprs)?;
         match m.lower {
-            crate::api::Lower::Feature => {
-                let value = self.graph.compilation.feature(c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+            crate::api::Lower::Query(kind) => {
+                let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
                 Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
             }
             crate::api::Lower::Intrinsic(name) => Ok(self.convert(

@@ -8,6 +8,7 @@ declare module "tsllvm:build" {
     const pointerWidth: 32 | 64;
     const endian: "little";
     const threads: boolean;
+    function hasFeature(name: string): boolean;
   }
   export const debug: boolean;
   export function feature(name: string): boolean;

@@ -1288,6 +1288,7 @@ impl<'a> Infer<'a> {
         match stmt {
             Statement::VariableDeclaration(decl) => self.tc_var_decl(decl),
             Statement::ExpressionStatement(e) => {
+                if crate::loader::side_effect_import(&e.expression) { return; }
                 self.tc_expr(&e.expression, None);
                 // `assertIsString(v)`, whose annotation says what holds if it
                 // returns at all. It narrows from here to the end of the

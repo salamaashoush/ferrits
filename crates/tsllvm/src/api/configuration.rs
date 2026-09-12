@@ -3,10 +3,11 @@ use crate::compilation::Field;
 
 members! {
     "tsllvm:build" {
-        fn feature(Str) -> Bool = Lower::Feature;
+        fn feature(Str) -> Bool = Lower::Query(crate::compilation::Query::Feature);
         prop debug() -> Bool = Lower::Config(Field::Debug);
     }
     "tsllvm:build.target" {
+        fn hasFeature(Str) -> Bool = Lower::Query(crate::compilation::Query::Cpu);
         prop arch() -> Str = Lower::Config(Field::Arch);
         prop os() -> Str = Lower::Config(Field::Os);
         prop environment() -> Str = Lower::Config(Field::Environment);

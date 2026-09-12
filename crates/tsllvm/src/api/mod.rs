@@ -130,7 +130,7 @@ pub enum Lower {
     /// lowering could be reading.
     Const(Lit),
     Config(crate::compilation::Field),
-    Feature,
+    Query(crate::compilation::Query),
     /// Declared here so the surface is one list, and not implemented.
     ///
     /// A program reaching one gets an error naming it, which is the contract:

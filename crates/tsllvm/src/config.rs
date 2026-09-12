@@ -37,6 +37,8 @@ use std::path::{Path, PathBuf};
 /// A flag on the command line wins over each of these.
 #[derive(Default, Clone, Debug)]
 pub struct Build {
+    pub target_cpu: Option<String>,
+    pub target_features: Vec<String>,
     /// `-O0` to `-O3` or `-Os`, written without the `-O`.
     pub opt: Option<String>,
     /// `off`, `thin` or `fat`.
@@ -55,6 +57,8 @@ pub struct Build {
 pub struct Config {
     pub source: Option<(PathBuf, String)>,
     pub features: std::collections::BTreeMap<String, Vec<String>>,
+    pub dependencies: std::collections::BTreeMap<String, Dependency>,
+    pub dev_dependencies: std::collections::BTreeMap<String, Dependency>,
     pub build: Build,
     /// The schema to check `node:sqlite` statements against, in the order it
     /// is applied, resolved against the file that named it.
@@ -73,7 +77,7 @@ pub struct Config {
 /// nothing. A config that decides whether a program's SQL is checked at all is
 /// the last place to accept a key and ignore it.
 const KEYS: &[(&str, &[&str])] =
-    &[("build", &["opt", "lto", "linker", "cflags", "ldflags"]), ("sql", &["sqlite", "postgres"]), ("features", &[])];
+    &[("build", &["opt", "lto", "linker", "cflags", "ldflags", "target-cpu", "target-features"]), ("sql", &["sqlite", "postgres"]), ("features", &[]), ("dependencies", &[]), ("dev-dependencies", &[])];
 
 impl Config {
     /// The first `tsllvm.toml` at or above the entry, and what it says.
@@ -92,7 +96,7 @@ impl Config {
         (Config::default(), Vec::new())
     }
 
-    fn read(path: &Path) -> (Config, Vec<String>) {
+    pub fn read(path: &Path) -> (Config, Vec<String>) {
         let name = path.display();
         let Ok(text) = std::fs::read_to_string(path) else {
             return (Config::default(), vec![format!("{name} could not be read")]);
@@ -105,6 +109,23 @@ impl Config {
         let mut errs = Vec::new();
         let base = path.parent().unwrap_or(Path::new("."));
         for (section, value) in &table {
+            if section == "dependencies" || section == "dev-dependencies" {
+                match value.as_table() {
+                    Some(fields) => for (key, value) in fields {
+                        match Dependency::read(value) {
+                            Ok(dep) => {
+                                if section == "dev-dependencies" {
+                                    if dep.optional { errs.push(format!("{name}: dev-dependency `{key}` cannot be optional")); }
+                                    out.dev_dependencies.insert(key.clone(), dep);
+                                } else { out.dependencies.insert(key.clone(), dep); }
+                            }
+                            Err(e) => errs.push(format!("{name}: dependency `{key}` {e}")),
+                        }
+                    },
+                    None => errs.push(format!("{name}: dependencies must be a section")),
+                }
+                continue;
+            }
             if section == "features" {
                 if let Some(fields) = value.as_table() {
                     for (key, value) in fields {
@@ -220,6 +241,8 @@ impl Build {
                 .collect()
         };
         match key {
+            "target-cpu" => self.target_cpu = Some(one()?.to_string()),
+            "target-features" => self.target_features = many()?,
             "opt" => {
                 let level = one()?;
                 if !matches!(level, "0" | "1" | "2" | "3" | "s") {
@@ -272,5 +295,38 @@ fn list(names: &[&str]) -> String {
         Some((last, [])) => last.clone(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
         None => "nothing".to_string(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Dependency {
+    pub features: Vec<String>,
+    pub default_features: bool,
+    pub optional: bool,
+    pub environments: Vec<String>,
+}
+
+impl Dependency {
+    fn read(value: &toml::Value) -> Result<Self, String> {
+        let fields = value.as_table().ok_or("must be a table")?;
+        let mut out = Self { features: Vec::new(), default_features: true, optional: false, environments: Vec::new() };
+        for (key, value) in fields {
+            match key.as_str() {
+                "features" | "environments" => {
+                    let values = value.as_array().and_then(|a| a.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()).ok_or_else(|| format!("`{key}` must be an array of strings"))?;
+                    if key == "features" { out.features = values; }
+                    else {
+                        for name in &values {
+                            if !matches!(name.as_str(), "native" | "browser" | "wasi") { return Err(format!("unknown environment `{name}`")); }
+                        }
+                        out.environments = values;
+                    }
+                }
+                "optional" => out.optional = value.as_bool().ok_or("`optional` must be a boolean")?,
+                "default-features" => out.default_features = value.as_bool().ok_or("`default-features` must be a boolean")?,
+                _ => return Err(format!("has no key `{key}`; versions and aliases belong in package.json")),
+            }
+        }
+        Ok(out)
     }
 }
