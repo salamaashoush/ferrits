@@ -650,7 +650,7 @@ pub fn entry_dir(files: &[PathBuf]) -> String {
 /// stamp goes in beside them, because the runtime it carries is part of what
 /// the binary is. That is what makes a watch loop cheap: the load is a few
 /// milliseconds and the rest of the build is skipped entirely.
-pub fn cached(sources: &[(PathBuf, u64)], root: &Path) -> PathBuf {
+pub fn cached(sources: &[(PathBuf, u64)], root: &Path, configuration: &str) -> PathBuf {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     use std::hash::{Hash, Hasher};
     for (p, stamp) in sources {
@@ -659,6 +659,7 @@ pub fn cached(sources: &[(PathBuf, u64)], root: &Path) -> PathBuf {
     }
     // The compiler's own identity, because the runtime it carries is part of
     // what the binary is: a change under `runtime/` moves this key.
+    configuration.hash(&mut h);
     env!("TSLLVM_PACK_KEY").hash(&mut h);
     root.join(format!("t-{:016x}", h.finish()))
 }
@@ -909,6 +910,12 @@ pub fn graph_stamp(graph: &crate::loader::Graph<'_>) -> Vec<(PathBuf, u64)> {
         use std::hash::{Hash, Hasher};
         u.source.hash(&mut h);
         seen.insert(u.path.clone(), h.finish());
+    }
+    if let Some((path, source)) = &graph.config.source {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        source.hash(&mut hash);
+        seen.insert(path.clone(), hash.finish());
     }
     let mut out: Vec<(PathBuf, u64)> = seen.into_iter().collect();
     out.sort();

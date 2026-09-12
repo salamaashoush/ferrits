@@ -44,6 +44,12 @@ enum Command {
 /// The flags every command that compiles takes.
 #[derive(Args)]
 struct BuildOptions {
+    /// Enable declared application features
+    #[usage(long, delimiter = ',', help_heading = "Semantics")]
+    features: Vec<String>,
+    /// Disable the project's default features
+    #[usage(long, help_heading = "Semantics")]
+    no_default_features: bool,
     /// Build for shipping: -O3, with the runtime inlined across the link
     ///
     /// The default is -O1 without either, which builds 7.8x faster and runs
@@ -175,6 +181,9 @@ impl BuildOptions {
             IcuSlice::Named(self.icu.clone())
         };
         Options {
+            project_entry: None,
+            features: self.features.clone(),
+            no_default_features: self.no_default_features,
             release: self.release,
             opt: self.opt.as_ref().map(|level| format!("-O{level}")),
             lto: self.lto,
@@ -191,7 +200,7 @@ impl BuildOptions {
             sanitize: self.sanitize,
             tsan: self.tsan,
             fips_module: self.fips_module,
-            target: self.target.clone(),
+            target: self.target.as_ref().map(|t| tsllvm::target::Wasm::of(t).map_or_else(|| t.clone(), |w| w.name().to_string())),
         }
     }
 }
@@ -223,9 +232,9 @@ impl Run for Build {
     type Output = ();
     fn run(self) {
         let opts = self.options.resolve();
-        let tc = Toolchain::select(opts.target.clone());
         let allocator = Allocator::default();
-        let graph = driver::load(&self.file, &allocator);
+        let graph = driver::load(&self.file, &allocator, &opts);
+        let tc = Toolchain::select(graph.compilation.target.triple.clone());
         let analysis = driver::analyze(&graph, &opts);
         if let Some(kind) = self.emit.as_deref() {
             let text = match kind {
@@ -278,9 +287,9 @@ impl Run for RunProgram {
     type Output = ();
     fn run(self) {
         let opts = self.options.resolve();
-        let tc = Toolchain::select(opts.target.clone());
         let allocator = Allocator::default();
-        let graph = driver::load(&self.file, &allocator);
+        let graph = driver::load(&self.file, &allocator, &opts);
+        let tc = Toolchain::select(graph.compilation.target.triple.clone());
         let analysis = driver::analyze(&graph, &opts);
         let module = driver::module(&graph, &analysis, &self.file, &opts);
         let exe = driver::exe_path(&self.file, None, true, tc.wasm.is_some());
@@ -318,7 +327,7 @@ impl Run for Check {
             }
         }
         let allocator = Allocator::default();
-        let graph = driver::load(&self.file, &allocator);
+        let graph = driver::load(&self.file, &allocator, &opts);
         let analysis = driver::analyze(&graph, &opts);
         let module = driver::module(&graph, &analysis, &self.file, &opts);
         driver::refusals(&module.ir, opts.target.as_deref());
@@ -415,6 +424,11 @@ impl Test {
             out.push(format!("--shards={n}"));
         }
         let o = &self.options;
+        if o.no_default_features { out.push("--no-default-features".into()); }
+        let mut features = o.features.clone();
+        features.sort();
+        features.dedup();
+        if !features.is_empty() { out.push(format!("--features={}", features.join(","))); }
         for (on, flag) in [
             (o.release, "--release"),
             (o.fast_math, "--fast-math"),
@@ -480,10 +494,11 @@ impl Run for Test {
             Ok(e) => e,
             Err(e) => fail(&e),
         };
-        let opts = self.options.resolve();
-        let tc = Toolchain::select(opts.target.clone());
+        let mut opts = self.options.resolve();
+        opts.project_entry = files.first().cloned();
         let allocator = Allocator::default();
-        let graph = driver::load(&entry, &allocator);
+        let graph = driver::load(&entry, &allocator, &opts);
+        let tc = Toolchain::select(graph.compilation.target.triple.clone());
 
         // A build of this exact graph may already be on disk. The key is
         // every source the loader reached plus the compiler's own runtime
@@ -492,7 +507,7 @@ impl Run for Test {
         // what makes a watch loop cost the tests and not the compile.
         let _ = std::fs::create_dir_all(&root);
         let stamp = testrun::graph_stamp(&graph);
-        let exe = testrun::cached(&stamp, &root);
+        let exe = testrun::cached(&stamp, &root, &graph.compilation.cache_identity(&opts, &graph.config.build));
         let shards = self.shards.unwrap_or_else(|| {
             let costs = testrun::read_timings(&testrun::timings_path(&exe), &files);
             let measured: f64 = costs.iter().filter(|c| **c >= 0.0).sum();

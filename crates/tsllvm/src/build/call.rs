@@ -2252,6 +2252,10 @@ impl<'a> Builder<'a> {
         };
 
         match m.lower {
+            crate::api::Lower::Feature => {
+                let value = self.graph.compilation.feature(c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+                Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
+            }
             crate::api::Lower::Rt(name, spec) => {
                 let Some(rt) = crate::rt::find(name) else {
                     return err(self.file, c.span, format!("the runtime has no `{name}`"));
@@ -2294,7 +2298,7 @@ impl<'a> Builder<'a> {
             // A constant is a property and never a call, so reaching here
             // means the table declared one of the two and the source wrote
             // the other.
-            crate::api::Lower::Const(_) | crate::api::Lower::CustomProp(_) => err(
+            crate::api::Lower::Config(_) | crate::api::Lower::Const(_) | crate::api::Lower::CustomProp(_) => err(
                 self.file,
                 c.span,
                 format!("`{module}.{member}` is a value rather than a function"),
@@ -2450,6 +2454,10 @@ impl<'a> Builder<'a> {
         let supplied = self.args_as(c, &sig.params, &argr)?;
         let what = (m.surface, m.name);
         match m.lower {
+            crate::api::Lower::Feature => {
+                let value = self.graph.compilation.feature(c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+                Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
+            }
             crate::api::Lower::Rt(name, spec) => {
                 let Some(rt) = crate::rt::find(name) else {
                     return err(self.file, span, format!("the runtime has no `{name}`"));
@@ -2904,6 +2912,7 @@ impl<'a> Builder<'a> {
         let ret = crate::infer::port_property(self.a, self.file, module, name)
             .unwrap_or_else(|| (m.ret)(&Ty::Void));
         match m.lower {
+            crate::api::Lower::Feature => err(self.file, span, "build.feature requires a call"),
             crate::api::Lower::Value(helper) => {
                 let rv = self.rt_call(helper, vec![], ret.clone(), Repr::F64);
                 Ok((rv, ret, Repr::F64))
@@ -2922,6 +2931,12 @@ impl<'a> Builder<'a> {
             // read is the value. An integer literal keeps the integer
             // representation it was written with; everything else is what a
             // property read of that type already is.
+            crate::api::Lower::Config(field) => {
+                let l = self.graph.compilation.value(field);
+                let repr = if matches!(l, crate::api::Lit::Int(_)) { Repr::Int } else { Repr::F64 };
+                let c = self.lit(l);
+                Ok((RValue::Use(Operand::Const(c)), ret, repr))
+            }
             crate::api::Lower::Const(l) => {
                 let repr =
                     if matches!(l, crate::api::Lit::Int(_)) { Repr::Int } else { Repr::F64 };
@@ -2983,6 +2998,12 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn namespace_of(&self, e: &'a Expression<'a>) -> Option<&'static str> {
+        if let Some(path) = self.graph.evaluator(self.file).path(e) {
+            if path == "Tsllvm" { return Some("Tsllvm"); }
+            if path.starts_with("tsllvm:build") {
+                return crate::api::surface_name(&path);
+            }
+        }
         if let Some(surface) = Analysis::global_surface(e, |root| self.sym_of_ref(root).is_none()) { return Some(surface); }
         if let Some(Dep::Builtin(m)) = self.module_of(e) {
             return Some(m);
@@ -3081,6 +3102,10 @@ impl<'a> Builder<'a> {
         let reprs = vec![Repr::F64; params.len()];
         let args = self.args_as(c, &params, &reprs)?;
         match m.lower {
+            crate::api::Lower::Feature => {
+                let value = self.graph.compilation.feature(c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
+                Ok((RValue::Use(Operand::Const(Const::Bool(value))), Ty::Bool, Repr::F64))
+            }
             crate::api::Lower::Intrinsic(name) => Ok(self.convert(
                 RValue::Call {
                     func: Callee::Intrinsic(format!("llvm.{name}.f64"), "double"),
@@ -3104,6 +3129,7 @@ impl<'a> Builder<'a> {
             }
             crate::api::Lower::Custom(_)
             | crate::api::Lower::Value(_)
+            | crate::api::Lower::Config(_)
             | crate::api::Lower::Const(_)
             | crate::api::Lower::CustomProp(_)
             | crate::api::Lower::Todo

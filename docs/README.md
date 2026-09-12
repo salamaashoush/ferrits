@@ -35,6 +35,8 @@ measurements that decided them.
   generators, the loop's ordering rules, cancellation.
 - [design/threads.md](design/threads.md): workers as pthreads, what crosses a
   port and how, shared memory, and `tsllvm:parallel`.
+- [design/conditional-compilation.md](design/conditional-compilation.md): target facts,
+  application features and source selection through `Tsllvm.build`.
 - [design/modules.md](design/modules.md): resolution, declaration files,
   `.json`, cycles, install on a miss, what a module graph costs.
 - [design/io.md](design/io.md): the event loop, files, sockets, the HTTP

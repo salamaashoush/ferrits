@@ -34,19 +34,8 @@ members! {
         // the value: there is no call and no relocation left. `os.platform()`
         // and `os.arch()` answer the same two through the runtime, because a
         // call is a call whatever it returns.
-        #[cfg(target_os = "linux")]
-        prop platform() -> Str = Lower::Const(S("linux"));
-        #[cfg(target_os = "macos")]
-        prop platform() -> Str = Lower::Const(S("darwin"));
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        prop platform() -> Str = Lower::Value("ts_platform");
-
-        #[cfg(target_arch = "x86_64")]
-        prop arch() -> Str = Lower::Const(S("x64"));
-        #[cfg(target_arch = "aarch64")]
-        prop arch() -> Str = Lower::Const(S("arm64"));
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        prop arch() -> Str = Lower::Rt("ts_os_arch", &[]);
+        prop platform() -> Str = Lower::Config(crate::compilation::Field::Platform);
+        prop arch() -> Str = Lower::Config(crate::compilation::Field::NodeArch);
         prop pid() -> Num = Lower::Rt("ts_pid", &[]);
         prop ppid() -> Num = Lower::Rt("ts_ppid", &[]);
         prop title() -> Str = Lower::Rt("ts_title", &[]);

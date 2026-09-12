@@ -753,9 +753,9 @@ impl<'a> Builder<'a> {
     fn if_stmt(&mut self, s: &'a IfStatement<'a>) -> R<()> {
         // The arm a runtime check cannot reach is not built, because the
         // loader never read what it imports and the checker never typed it.
-        // All three ask `loader::fold_bool`, so a branch cannot be alive for
+        // All three ask `Graph::fold_bool`, so a branch cannot be alive for
         // one of them and dead for another.
-        if let Some(live) = crate::loader::fold_bool(&s.test) {
+        if let Some(live) = self.graph.fold_bool(self.file, &s.test) {
             if live {
                 return self.stmt(&s.consequent);
             }

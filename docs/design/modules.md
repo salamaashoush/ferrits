@@ -241,11 +241,16 @@ never a reach for it, or the library would be its own dependency.
 
 ### A branch the target cannot reach
 
+[`Tsllvm.build` and `tsllvm:build`](conditional-compilation.md) expose the
+requested output target and declared application features. Their conditions
+use the same evaluator as compatibility guards, with semantic binding
+identities so local variables cannot be mistaken for compiler constants.
+
 Cross-runtime libraries ship one implementation per runtime and pick between
 them at startup. Every check it picks with is a constant here, because the
 target is known when the program is compiled, so the arms that cannot run are
 not merely dead code: their specifiers are never collected, and the files
-behind them are never read, parsed or compiled. `loader::fold_bool` folds
+behind them are never read, parsed or compiled. `compilation::Eval` folds
 `typeof X`, including through `globalThis.X`; `"X" in globalThis`;
 `globalThis.X` for its truthiness; `process.versions.node` with or without the
 optional chain; `process.platform` and `process.arch` against a literal; and

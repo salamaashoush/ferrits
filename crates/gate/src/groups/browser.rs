@@ -75,6 +75,7 @@ const GFX: &[(&str, &str)] = &[
 /// they reach for is the page: a relative URL is the page's own, and node
 /// has no page to resolve one against, nor a document to mutate.
 const PAGE: &[(&str, &str)] = &[
+    ("tests/browser/configuration/main.ts", "configuration: ok"),
     ("benchmarks/browser/callbacks.ts", "callbacks: ok"),
     ("tests/browser/fetch.ts", "fetch: ok"),
     ("tests/browser/dom.ts", "dom: ok"),

@@ -53,6 +53,8 @@ pub struct Build {
 /// What a `tsllvm.toml` said.
 #[derive(Default, Clone, Debug)]
 pub struct Config {
+    pub source: Option<(PathBuf, String)>,
+    pub features: std::collections::BTreeMap<String, Vec<String>>,
     pub build: Build,
     /// The schema to check `node:sqlite` statements against, in the order it
     /// is applied, resolved against the file that named it.
@@ -71,7 +73,7 @@ pub struct Config {
 /// nothing. A config that decides whether a program's SQL is checked at all is
 /// the last place to accept a key and ignore it.
 const KEYS: &[(&str, &[&str])] =
-    &[("build", &["opt", "lto", "linker", "cflags", "ldflags"]), ("sql", &["sqlite", "postgres"])];
+    &[("build", &["opt", "lto", "linker", "cflags", "ldflags"]), ("sql", &["sqlite", "postgres"]), ("features", &[])];
 
 impl Config {
     /// The first `tsllvm.toml` at or above the entry, and what it says.
@@ -99,10 +101,24 @@ impl Config {
             Ok(t) => t,
             Err(e) => return (Config::default(), vec![format!("{name}: {e}")]),
         };
-        let mut out = Config::default();
+        let mut out = Config { source: Some((path.to_path_buf(), text)), ..Config::default() };
         let mut errs = Vec::new();
         let base = path.parent().unwrap_or(Path::new("."));
         for (section, value) in &table {
+            if section == "features" {
+                if let Some(fields) = value.as_table() {
+                    for (key, value) in fields {
+                        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+                            errs.push(format!("{name}: invalid feature name `{key}`"));
+                        }
+                        match value.as_array().and_then(|a| a.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()) {
+                            Some(deps) => { out.features.insert(key.clone(), deps); }
+                            None => errs.push(format!("{name}: feature `{key}` requires an array of feature names")),
+                        }
+                    }
+                } else { errs.push(format!("{name}: features must be a section")); }
+                continue;
+            }
             let Some((_, keys)) = KEYS.iter().find(|(s, _)| s == section) else {
                 errs.push(format!(
                     "{name}: `{section}` is not a section this compiler reads; {}",

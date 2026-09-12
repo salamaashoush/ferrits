@@ -55,6 +55,9 @@ impl std::str::FromStr for Lto {
 /// config and then the default, so a flag on the command line wins over the
 /// file and the file over what `--release` implies.
 pub struct Options {
+    pub project_entry: Option<std::path::PathBuf>,
+    pub features: Vec<String>,
+    pub no_default_features: bool,
     /// Build for shipping, which is `-O3` and fat LTO unless one of the two
     /// below says otherwise.
     pub release: bool,
@@ -89,14 +92,6 @@ pub struct Options {
     pub target: Option<String>,
 }
 
-impl Options {
-    /// What the compiler's own layouts and the emitter need to know about the
-    /// platform, which is less than the triple says.
-    pub fn target(&self) -> crate::target::Target {
-        crate::target::Target::of(self.target.as_deref())
-    }
-}
-
 /// The module the emitter wrote for a program, and what the link needs to
 /// know about the program beyond it.
 pub struct Module {
@@ -112,8 +107,8 @@ pub struct Module {
 
 /// Loads the program's whole graph, reporting every error and stopping on
 /// the first file that does not load.
-pub fn load<'a>(input: &Path, allocator: &'a Allocator) -> loader::Graph<'a> {
-    let (graph, load_errors) = loader::load(input, allocator);
+pub fn load<'a>(input: &Path, allocator: &'a Allocator, opts: &Options) -> loader::Graph<'a> {
+    let (graph, load_errors) = loader::load(input, allocator, opts);
     if std::env::var_os("TSLLVM_PHASES").is_some() {
         let t = &graph.timing;
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
@@ -166,7 +161,7 @@ pub fn analyze(graph: &loader::Graph<'_>, opts: &Options) -> infer::Analysis {
         infer::Options {
             strict_f64: opts.strict_f64,
             unchecked_index: opts.unchecked_index,
-            target: opts.target(),
+            target: graph.compilation.target.layout,
         },
     ) {
         Ok(a) => a,
@@ -257,11 +252,9 @@ pub fn exe_path(input: &Path, output: Option<&Path>, run: bool, wasm: bool) -> P
         (None, true) => {
             let mut p = cache_root().join("run");
             let _ = std::fs::create_dir_all(&p);
-            // A day, because a binary here is one `tsllvm run` and the next
-            // run of the same file writes over it: nothing answers from one,
-            // and unswept they were 1,282 binaries and 549 MB.
             sweep_paced(&p, std::time::Duration::from_secs(24 * 3600));
-            p.push(input.file_stem().unwrap_or_default());
+            // Concurrent runs may share both the input name and configuration.
+            p.push(format!("{}-{}", input.file_stem().unwrap_or_default().to_string_lossy(), std::process::id()));
             if wasm {
                 p.set_extension(ext);
             }

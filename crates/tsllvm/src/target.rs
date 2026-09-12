@@ -45,13 +45,9 @@ impl Target {
     /// know it; a Linux triple of any width this project builds for is the
     /// host's shape.
     pub fn of(triple: Option<&str>) -> Target {
-        match triple {
-            Some(t) if is_wasm(t) => {
-                Target { browser: Wasm::of(t).is_some_and(|w| w.browser), ..Target::wasm32() }
-            }
-            _ => Target::host(),
-        }
+        Description::resolve(triple).unwrap_or_else(|message| crate::fail(&message)).layout
     }
+
 }
 
 /// Whether a triple is a WebAssembly one, under any of the spellings the
@@ -140,5 +136,128 @@ impl Wasm {
     /// apart from the preview 1 module it is compiled as.
     pub fn name(&self) -> &'static str {
         if self.browser { "wasm32-browser" } else { self.triple() }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Description {
+    pub triple: Option<String>,
+    pub layout: Target,
+    pub arch: &'static str,
+    pub os: &'static str,
+    pub environment: &'static str,
+    pub abi: &'static str,
+    pub vendor: &'static str,
+    pub threads: bool,
+}
+
+impl Description {
+    pub fn resolve(triple: Option<&str>) -> Result<Self, String> {
+        let wasm = triple.and_then(crate::target::Wasm::of);
+        let (arch, os, environment, abi, vendor) = if let Some(w) = wasm {
+            (
+                "wasm32",
+                if w.browser { "none" } else { "wasi" },
+                if w.browser { "browser" } else { "wasi" },
+                match w.wasi {
+                    crate::target::Wasi::P1 => "wasip1",
+                    crate::target::Wasi::P2 => "wasip2",
+                    crate::target::Wasi::P3 => "wasip3",
+                },
+                "unknown",
+            )
+        } else if let Some(t) = triple {
+            let arch = match t.split('-').next() {
+                Some("x86_64") => "x86_64",
+                Some("aarch64") => "aarch64",
+                _ => return Err(format!("unsupported compilation target `{t}`")),
+            };
+            let suffix = t.strip_prefix(arch).unwrap_or_default();
+            let abi = if suffix == "-linux-gnu"
+                || suffix.strip_prefix("-linux-gnu.").is_some_and(|v| {
+                    !v.is_empty()
+                        && v.split('.')
+                            .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+                }) {
+                "gnu"
+            } else if suffix == "-linux-musl" {
+                "musl"
+            } else {
+                return Err(format!("unsupported compilation target `{t}`"));
+            };
+            (arch, "linux", "native", abi, "unknown")
+        } else {
+            let arch = match std::env::consts::ARCH {
+                "x86_64" => "x86_64",
+                "aarch64" => "aarch64",
+                a => return Err(format!("unsupported host architecture `{a}`")),
+            };
+            let os = std::env::consts::OS;
+            (
+                arch,
+                os,
+                "native",
+                if cfg!(target_env = "musl") {
+                    "musl"
+                } else if os == "linux" {
+                    "gnu"
+                } else {
+                    ""
+                },
+                if os == "macos" { "apple" } else { "unknown" },
+            )
+        };
+
+        let layout = match wasm {
+            Some(w) => Target { browser: w.browser, ..Target::wasm32() },
+            None => Target::host(),
+        };
+        Ok(Self {
+            triple: triple.map(|t| wasm.map_or_else(|| t.to_string(), |w| w.name().to_string())),
+            layout, arch, os, environment, abi, vendor,
+            threads: wasm.is_none_or(|w| w.threads),
+        })
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::Description;
+
+    #[test]
+    fn aliases_normalize_without_losing_the_environment() {
+        let p1 = Description::resolve(Some("wasm32-wasip1")).unwrap();
+        for alias in ["wasm32-wasi", "wasm32-unknown-wasi", "wasm32-unknown-wasip1"] {
+            assert_eq!(Description::resolve(Some(alias)).unwrap(), p1);
+        }
+        let browser = Description::resolve(Some("wasm32-browser")).unwrap();
+        assert_eq!((browser.arch, browser.os, browser.environment, browser.layout.ptr_bytes), ("wasm32", "none", "browser", 4));
+        assert_ne!(browser, p1);
+        assert!(!browser.threads);
+        for (triple, abi, threads) in [("wasm32-wasip1", "wasip1", false), ("wasm32-wasip2", "wasip2", false), ("wasm32-wasip3", "wasip3", false), ("wasm32-wasip1-threads", "wasip1", true)] {
+            let target = Description::resolve(Some(triple)).unwrap();
+            assert_eq!((target.os, target.environment, target.abi, target.threads), ("wasi", "wasi", abi, threads));
+        }
+    }
+
+    #[test]
+    fn native_cross_targets_do_not_inherit_host_architecture() {
+        for arch in ["x86_64", "aarch64"] {
+            for abi in ["gnu", "gnu.2.39", "musl"] {
+                let target = Description::resolve(Some(&format!("{arch}-linux-{abi}"))).unwrap();
+                assert_eq!(target.arch, arch);
+                assert_eq!(target.os, "linux");
+                assert_eq!(target.abi, abi.split('.').next().unwrap());
+                assert_eq!(target.layout.ptr_bytes, 8);
+                assert!(target.threads);
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_targets_cannot_inherit_a_host_layout() {
+        for triple in ["i686-linux-gnu", "wasm32-missing", "x86_64-other-linux-gnu", "aarch64-linux-gnu.bad", "aarch64-linux-musl-extra", "aarch64-linux-gnu."] {
+            assert!(Description::resolve(Some(triple)).is_err(), "{triple}");
+        }
     }
 }

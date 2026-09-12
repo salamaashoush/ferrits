@@ -2125,7 +2125,7 @@ impl<'a> Builder<'a> {
 
         // `"m" in X.prototype`, which the checker answered from the surface:
         // there is no prototype object to walk and `X` is not a value, so
-        // neither side can be lowered. `loader::fold_bool` kills this where it
+        // neither side can be lowered. `Graph::fold_bool` kills this where it
         // guards something; here is what is left when a program reads it.
         if b.operator == BinaryOperator::In
             && let Ty::BoolLit(v) = ty.inner()
@@ -2813,6 +2813,12 @@ impl<'a> Builder<'a> {
     }
 
     fn unary(&mut self, u: &'a UnaryExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        if u.operator == UnaryOperator::Typeof
+            && let Some(word) = self.graph.evaluator(self.file).configuration_type(&u.argument)
+        {
+            let value = self.intern(word);
+            return Ok((RValue::Use(Operand::Const(Const::Str(value))), Ty::Str, Repr::F64));
+        }
         let node = node_id_of_unary(u);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
@@ -3419,9 +3425,9 @@ impl<'a> Builder<'a> {
     fn logical(&mut self, l: &'a LogicalExpression<'a>) -> R<(RValue, Ty, Repr)> {
         // The side a runtime check cannot reach is not built, because the
         // loader never read what it imports and the checker never typed it.
-        // All three ask `loader::fold_bool`, so a side cannot be alive for one
+        // All three ask `Graph::fold_bool`, so a side cannot be alive for one
         // of them and dead for another.
-        if let Some(decided) = crate::loader::fold_bool(&l.left) {
+        if let Some(decided) = self.graph.fold_bool(self.file, &l.left) {
             match l.operator {
                 LogicalOperator::And if decided => return self.expr(&l.right),
                 LogicalOperator::Or if !decided => return self.expr(&l.right),
@@ -3710,9 +3716,9 @@ impl<'a> Builder<'a> {
 
     fn conditional(&mut self, c: &'a ConditionalExpression<'a>) -> R<(RValue, Ty, Repr)> {
         // The arm a runtime check cannot reach is not built. All three of the
-        // loader, the checker and this ask `loader::fold_bool`, so an arm
+        // loader, the checker and this ask `Graph::fold_bool`, so an arm
         // cannot be alive for one of them and dead for another.
-        if let Some(live) = crate::loader::fold_bool(&c.test) {
+        if let Some(live) = self.graph.fold_bool(self.file, &c.test) {
             return self.expr(if live { &c.consequent } else { &c.alternate });
         }
         let node = node_id_of_cond(c);

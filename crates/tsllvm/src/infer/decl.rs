@@ -1026,6 +1026,12 @@ impl<'a> Infer<'a> {
     }
 
     pub fn namespace_of(&self, e: &Expression<'_>) -> Option<&'static str> {
+        if let Some(path) = self.graph.evaluator(self.file).path(e) {
+            if path == "Tsllvm" { return Some("Tsllvm"); }
+            if path.starts_with("tsllvm:build") {
+                return crate::api::surface_name(&path);
+            }
+        }
         if let Some(surface) = Analysis::global_surface(e, |root| self.sym_of(root).is_none()) { return Some(surface); }
         if let Some(Dep::Builtin(m)) = self.module_of(e) {
             return Some(m);

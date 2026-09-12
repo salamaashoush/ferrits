@@ -129,6 +129,8 @@ pub enum Lower {
     /// these is a property rather than a call, so there is nothing else the
     /// lowering could be reading.
     Const(Lit),
+    Config(crate::compilation::Field),
+    Feature,
     /// Declared here so the surface is one list, and not implemented.
     ///
     /// A program reaching one gets an error naming it, which is the contract:
@@ -866,6 +868,7 @@ include!(concat!(env!("OUT_DIR"), "/api_registry.rs"));
 /// The surfaces that can be imported. A type's methods and a global object's
 /// statics live in the same table and are not among them.
 pub static MODULES: &[&str] = &[
+    "tsllvm:build",
     "assert",
     // `node:assert/strict` is `assert.strict`, a surface this table already
     // holds. `MODULE_ALIASES` is what maps the one to the other; the
@@ -1678,6 +1681,7 @@ pub fn global_typeof(name: &str) -> Option<&'static str> {
     // detects. This compiler is none of them but node.
     const TABLE: &[(&str, &str)] = &[
         ("globalThis", "object"),
+        ("Tsllvm", "object"),
         ("process", "object"),
         ("global", "object"),
         ("Bun", "undefined"),

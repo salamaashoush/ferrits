@@ -24,7 +24,7 @@ compiler tsllvm 0.1.0, surface from node 26.8.1 and bun 1.4.0
 ECMAScript                    710       101          10       46          0       84    951
 Web APIs                      192        20          38      188          0      140    578
 node modules and globals      800        88        1398      186        164      481   3117
-tsllvm: modules              2943       919           0        0          0        0   3862
+tsllvm: modules              2945       919           0        0          0        0   3864
 
 wasm32-wasip1               1558 of 1655 built members compile, 97 refused by name, 0 failed
 wasm32-wasip2               1622 of 1655 built members compile, 33 refused by name, 0 failed
@@ -101,6 +101,7 @@ node:wasi                      3 of 5 built
 node:worker_threads           14 of 37 built
 node:zlib                     29 of 358 built
 
+tsllvm:build                   2 of 2 built
 tsllvm:dom                   131 of 131 built
 tsllvm:dom/raw              1660 of 2551 built
 tsllvm:gfx                    32 of 32 built

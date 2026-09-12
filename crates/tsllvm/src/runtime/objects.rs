@@ -638,6 +638,7 @@ pub fn icu_data_object(
 }
 
 /// What `--icu` asked for.
+#[derive(Debug)]
 pub enum IcuSlice {
     /// The locales the program writes, which is the default and is what makes
     /// a formatting program small.

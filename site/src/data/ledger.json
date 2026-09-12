@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 4645,
+      "built": 4647,
       "declared": 1128,
       "undeclared": 1446,
       "no-type": 420,
       "no-module": 164,
       "unclear": 705,
-      "total": 8508
+      "total": 8510
     },
     "realms": {
       "ecmascript": {
@@ -72,13 +72,13 @@
         "total": 3117
       },
       "tsllvm": {
-        "built": 2943,
+        "built": 2945,
         "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 3862
+        "total": 3864
       }
     },
     "editions": {
@@ -61683,6 +61683,24 @@
         "node"
       ],
       "source": "probe"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:build",
+      "surface": "tsllvm:build",
+      "name": "debug",
+      "kind": "value",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:build",
+      "surface": "tsllvm:build",
+      "name": "feature",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
     },
     {
       "realm": "tsllvm",

@@ -106,6 +106,13 @@ the answer.
 
 **The language and its values.**
 
+- Target and feature guards select source before semantic checking through
+  `Tsllvm.build` or `tsllvm:build`. An inactive branch still has to parse, but
+  its dependencies are not loaded and its expressions are not type-checked.
+  Ordinary `tsc` checks both branches. [conditional-compilation.md](conditional-compilation.md)
+  describes this extension; `crates/tsllvm/tests/configuration.rs` holds
+  exclusion, shadowing and short-circuit effects.
+
 - Integers beyond 2^53 are exact rather than rounded, being held in `i64`.
   `--strict-f64` disables representation selection and reproduces the double
   answer. `tests/divergent/int_edge.ts`.

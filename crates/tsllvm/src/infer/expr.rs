@@ -813,6 +813,11 @@ impl<'a> Infer<'a> {
                 t
             }
             Expression::UnaryExpression(u) => {
+                if u.operator == UnaryOperator::Typeof
+                    && self.graph.evaluator(self.file).configuration_type(&u.argument).is_some()
+                {
+                    return Ty::Str;
+                }
                 // `delete (proto as any).name` on a local holding a layout:
                 // the property is taken off what the local is read as from
                 // here, which is what a later `Object.assign` from it
@@ -908,7 +913,7 @@ impl<'a> Infer<'a> {
                 // test names are this compiler's own constants rather than the
                 // program's values, `globalThis` not being a value here at
                 // all, and the side it kills is code for another runtime.
-                if let Some(decided) = crate::loader::fold_bool(&l.left) {
+                if let Some(decided) = self.graph.fold_bool(self.file, &l.left) {
                     let live = match l.operator {
                         LogicalOperator::And => Some(decided),
                         LogicalOperator::Or => Some(!decided),
@@ -1016,7 +1021,7 @@ impl<'a> Infer<'a> {
                 // reason the `if` and the `&&` are not: the loader did not
                 // read what it imports. This is the third spelling of one
                 // test, and a minifier writes all three from the same source.
-                if let Some(live) = crate::loader::fold_bool(&c.test) {
+                if let Some(live) = self.graph.fold_bool(self.file, &c.test) {
                     let taken = if live { &c.consequent } else { &c.alternate };
                     return self.tc_expr(taken, hint);
                 }
