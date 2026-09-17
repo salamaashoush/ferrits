@@ -252,6 +252,19 @@ impl<'a> Builder<'a> {
         m: &'a ComputedMemberExpression<'a>,
         node: oxc_syntax::node::NodeId,
     ) -> R<(Place, Ty, Repr)> {
+        self.index_place_growing(m, node, true)
+    }
+
+    /// The same, where growing the array is the caller's to do. A store that
+    /// reads what is there first has to read it before the array is grown:
+    /// past the end there is nothing, which is `undefined`, and once grown
+    /// there is a zero, which is a number.
+    fn index_place_growing(
+        &mut self,
+        m: &'a ComputedMemberExpression<'a>,
+        node: oxc_syntax::node::NodeId,
+        grow: bool,
+    ) -> R<(Place, Ty, Repr)> {
         let (orv, ot, or_) = self.expr(&m.object)?;
         let o = self.materialise(orv, ot.clone(), or_);
         let Some(base_local) = o.local() else {
@@ -316,7 +329,7 @@ impl<'a> Builder<'a> {
                     _ => None,
                 };
                 let guarded = named.is_some_and(|sy| self.no_grow.contains(&sy));
-                if !guarded && !self.a.unchecked.contains(&node) {
+                if grow && !guarded && !self.a.unchecked.contains(&node) {
                     self.ensure_capacity(o, idx.clone());
                 }
                 Ok((Place::Index { base: base_local, index: Box::new(idx) }, e, repr))
@@ -816,7 +829,37 @@ impl<'a> Builder<'a> {
                 return Ok(self.convert(rv, t, r, &want, wr));
             }
         }
-        let (place, ty, repr) = self.target_place(&a.left)?;
+        // An element of an array read before it is written, which every
+        // operator but `=` does: the read comes first and the growing after.
+        //
+        // Through an `xs[i]!` as well, which is how the target is written
+        // wherever an index read may be absent and says nothing at run time.
+        let element = match &a.left {
+            AssignmentTarget::ComputedMemberExpression(m) => Some((&**m, a.left.node_id())),
+            AssignmentTarget::TSNonNullExpression(n) => match &n.expression {
+                Expression::ComputedMemberExpression(m) => Some((&**m, m.node_id())),
+                _ => None,
+            },
+            _ => None,
+        }
+        .filter(|(m, _)| {
+            a.operator != AssignmentOperator::Assign
+                && matches!(self.node_ty(m.object.node_id()).inner(), Ty::Array(_))
+        });
+        let (place, ty, repr) = match element {
+            Some((m, node)) => self.index_place_growing(m, node, false)?,
+            None => self.target_place(&a.left)?,
+        };
+        // Whether the element is there at all, where it may not be.
+        let inside = match (&place, element) {
+            (Place::Index { base, index }, Some(_)) => {
+                let array = Operand::Copy(Place::Local(*base));
+                let len = self.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
+                let cond = self.into_temp(RValue::Binary(BinOp::Lt, (**index).clone(), len), Ty::Bool, Repr::Int);
+                Some((cond, array, (**index).clone()))
+            }
+            _ => None,
+        };
 
         let elem_store = matches!(place, Place::Index { .. });
         let rv = match a.operator {
@@ -837,6 +880,61 @@ impl<'a> Builder<'a> {
             // The target is read once, and the right hand side is evaluated
             // only on the branch that stores, so `a[f()] ??= g()` calls `f`
             // once and `g` only when it stores.
+            AssignmentOperator::LogicalAnd
+            | AssignmentOperator::LogicalOr
+            | AssignmentOperator::LogicalNullish
+                if inside.is_some() =>
+            {
+                let (within, array, index) = inside.expect("tested by the guard");
+                let node = a.node_id();
+                let want = self.node_ty(node);
+                let wr = self.node_repr(node);
+                let out = (!discard).then(|| self.temp(want.clone(), wr));
+                let (read, store, join) = (self.fresh(), self.fresh(), self.fresh());
+                // Past the end is `undefined`: nullish and falsy, so `??=` and
+                // `||=` store there and `&&=` leaves the array as long as it
+                // was.
+                let absent = if a.operator == AssignmentOperator::LogicalAnd { join } else { store };
+                if let Some(out) = out {
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(&want, wr))));
+                }
+                self.terminate(Term::If { cond: within, then: read, else_: absent });
+                self.start(read);
+                // A slot the array was padded with holds no pointer, which is
+                // `undefined` for an element that is one, so the read is of
+                // the element or nothing whatever its type says.
+                let held = if !ty.is_opt() && crate::rc::runtime_counts(&ty) { ty.clone().opt() } else { ty.clone() };
+                let old = self.into_temp(RValue::Load(place.clone()), held.clone(), repr);
+                let cond = if a.operator == AssignmentOperator::LogicalNullish {
+                    self.is_nullish(old.clone(), &held)
+                } else {
+                    self.truthy(old.clone(), &held)
+                };
+                if let Some(out) = out {
+                    let (rv, _, _) = self.convert(RValue::Use(old), held, repr, &want, wr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                }
+                if a.operator == AssignmentOperator::LogicalOr {
+                    self.terminate(Term::If { cond, then: join, else_: store });
+                } else {
+                    self.terminate(Term::If { cond, then: store, else_: join });
+                }
+                self.start(store);
+                let (rrv, rt, rr) = self.expr_as(&a.right, &ty, repr)?;
+                let value = self.materialise(rrv, rt.clone(), rr);
+                self.ensure_capacity(array, index);
+                self.store_into(&place, RValue::Use(value.clone()), &ty, repr);
+                if let Some(out) = out {
+                    let (rv, _, _) = self.convert(RValue::Use(value), rt, rr, &want, wr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                }
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                return match out {
+                    Some(out) => Ok((RValue::Use(Operand::Copy(Place::Local(out))), want, wr)),
+                    None => Ok(discarded()),
+                };
+            }
             AssignmentOperator::LogicalAnd
             | AssignmentOperator::LogicalOr
             | AssignmentOperator::LogicalNullish => {
@@ -880,9 +978,46 @@ impl<'a> Builder<'a> {
                     self.emit(StmtKind::Assign(place.clone(), rv));
                     return Ok((RValue::Use(Operand::Copy(place)), ty, repr));
                 }
-                let old = self.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
+                let old = match &inside {
+                    // `xs[xs.length] += 1` adds to `undefined` and stores the
+                    // NaN that is; read after growing it added to the zero the
+                    // array was padded with. A string is the other element
+                    // `+=` takes, and the word is what it appends to.
+                    //
+                    // An element held as an integer has no NaN to be, so that
+                    // array keeps the padded zero, as its holes do.
+                    Some((within, _, _)) if absent_readable(&ty, repr) => {
+                        let old = self.temp(ty.clone(), repr);
+                        let (read, gone, join) = (self.fresh(), self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: within.clone(), then: read, else_: gone });
+                        self.start(read);
+                        self.emit(StmtKind::Assign(Place::Local(old), RValue::Load(place.clone())));
+                        self.terminate(Term::Goto(join));
+                        self.start(gone);
+                        let absent = if ty == Ty::Str {
+                            Operand::Const(Const::Str(self.intern("undefined")))
+                        } else {
+                            Operand::Const(Const::F64(f64::NAN.to_bits()))
+                        };
+                        let (rv, _, _) = self.convert(RValue::Use(absent), ty.clone(), Repr::F64, &ty, repr);
+                        self.emit(StmtKind::Assign(Place::Local(old), rv));
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                        Operand::Copy(Place::Local(old))
+                    }
+                    Some((_, array, index)) => {
+                        self.ensure_capacity(array.clone(), index.clone());
+                        self.into_temp(RValue::Load(place.clone()), ty.clone(), repr)
+                    }
+                    None => self.into_temp(RValue::Load(place.clone()), ty.clone(), repr),
+                };
                 let (value, vt, vr) = self.compound_value(a, old, &ty, repr, &ty, repr)?;
                 let (stored, _, _) = self.convert(RValue::Use(value.clone()), vt.clone(), vr, &ty, repr);
+                if let Some((_, array, index)) = &inside
+                    && absent_readable(&ty, repr)
+                {
+                    self.ensure_capacity(array.clone(), index.clone());
+                }
                 self.store_into(&place, stored, &ty, repr);
                 return if discard { Ok(discarded()) } else { Ok((RValue::Use(value), vt, vr)) };
             }
@@ -893,6 +1028,12 @@ impl<'a> Builder<'a> {
         }
         Ok((RValue::Use(Operand::Copy(place)), ty, repr))
     }
+}
+
+/// Whether an element that is not there has a value `op=` can read in its
+/// place: NaN for a number held as a double, the word for a string.
+fn absent_readable(ty: &Ty, repr: Repr) -> bool {
+    (ty.is_num() && repr == Repr::F64) || *ty == Ty::Str
 }
 
 impl<'a> Builder<'a> {

@@ -5053,7 +5053,12 @@ impl<'a> Infer<'a> {
                 return self.instantiate(&n, span, &written, home);
             }
             if let Some(k) = self.a.enum_scope[file].get(&n) {
-                return self.a.enums[k].ty();
+                // An enum holding both kinds is a value that is either, which
+                // is the union the two make; a member read is still the one
+                // constant it names.
+                let info = &self.a.enums[k];
+                let mixed = !info.numeric() && info.members.iter().any(|(_, v)| matches!(v, EnumVal::Num(_)));
+                return if mixed { Ty::Sum(self.intern_sum(vec![Ty::Num, Ty::Str])) } else { info.ty() };
             }
             if let Some(f) = self.call_ifaces[file].get(&n).cloned() {
                 return Ty::Fn(Box::new(f));
@@ -7470,7 +7475,13 @@ impl<'a> Infer<'a> {
                         next += 1.0;
                         v
                     }
-                    Some(e) => match enum_literal(e) {
+                    Some(e) => match enum_constant(e, &|of, name| match of {
+                        None => members.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()),
+                        Some(other) => self.a.enum_scope[file]
+                            .get(other)
+                            .and_then(|k| self.a.enums.get(k))
+                            .and_then(|info| info.value(name).cloned()),
+                    }) {
                         Some(EnumVal::Num(x)) => {
                             next = x + 1.0;
                             EnumVal::Num(x)
@@ -7479,7 +7490,7 @@ impl<'a> Infer<'a> {
                         None => {
                             self.err(
                                 m.span,
-                                "an enum member needs a literal value; a computed one is not known at compile time",
+                                "an enum member needs a constant value: a literal, another member, or arithmetic over them. One computed while the program runs would make the enum an object, and an enum here is its constants",
                             );
                             continue;
                         }
@@ -7487,13 +7498,7 @@ impl<'a> Infer<'a> {
                 };
                 members.push((name, val));
             }
-            let info = EnumInfo { members };
-            if !info.members.is_empty() && !info.numeric()
-                && info.members.iter().any(|(_, v)| matches!(v, EnumVal::Num(_)))
-            {
-                self.err(d.span, "an enum here is all numbers or all strings, not both");
-            }
-            self.a.enums.insert(key, info);
+            self.a.enums.insert(key, EnumInfo { members });
         }
     }
 
@@ -10095,16 +10100,57 @@ fn layout_cmp(a: &Field, b: &Field) -> std::cmp::Ordering {
 }
 
 /// The value of an enum member's initialiser, where it is a literal.
-fn enum_literal(e: &Expression<'_>) -> Option<EnumVal> {
+/// What an enum member's initialiser is worth, where it is one of
+/// TypeScript's constant enum expressions: a literal, an earlier member or
+/// another enum's, and the unary and binary operators over those, with the
+/// bitwise ones on thirty-two bits as they are in JavaScript. `member` answers
+/// a bare name out of the enum being read and `E.name` out of another.
+fn enum_constant(
+    e: &Expression<'_>,
+    member: &dyn Fn(Option<&str>, &str) -> Option<EnumVal>,
+) -> Option<EnumVal> {
+    use EnumVal::{Num, Str};
+    let int32 = |x: f64| if x.is_finite() { x.trunc().rem_euclid(4_294_967_296.0) as u32 as i32 } else { 0 };
     match e {
-        Expression::NumericLiteral(n) => Some(EnumVal::Num(n.value)),
-        Expression::StringLiteral(s) => Some(EnumVal::Str(s.value.as_str().to_string())),
-        Expression::ParenthesizedExpression(p) => enum_literal(&p.expression),
-        Expression::UnaryExpression(u) => match (u.operator, enum_literal(&u.argument)) {
-            (UnaryOperator::UnaryNegation, Some(EnumVal::Num(x))) => Some(EnumVal::Num(-x)),
-            (UnaryOperator::UnaryPlus, v) => v,
+        Expression::NumericLiteral(n) => Some(Num(n.value)),
+        Expression::StringLiteral(s) => Some(Str(s.value.as_str().to_string())),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
+            t.quasis.first().and_then(|q| q.value.cooked).map(|text| Str(text.as_str().to_string()))
+        }
+        Expression::ParenthesizedExpression(p) => enum_constant(&p.expression, member),
+        Expression::Identifier(id) => member(None, id.name.as_str()),
+        Expression::StaticMemberExpression(m) => match &m.object {
+            Expression::Identifier(of) => member(Some(of.name.as_str()), m.property.name.as_str()),
             _ => None,
         },
+        Expression::UnaryExpression(u) => match (u.operator, enum_constant(&u.argument, member)?) {
+            (UnaryOperator::UnaryNegation, Num(x)) => Some(Num(-x)),
+            (UnaryOperator::UnaryPlus, Num(x)) => Some(Num(x)),
+            (UnaryOperator::BitwiseNot, Num(x)) => Some(Num(f64::from(!int32(x)))),
+            _ => None,
+        },
+        Expression::BinaryExpression(b) => {
+            use BinaryOperator as B;
+            match (enum_constant(&b.left, member)?, b.operator, enum_constant(&b.right, member)?) {
+                (Str(l), B::Addition, Str(r)) => Some(Str(l + &r)),
+                (Num(l), op, Num(r)) => Some(Num(match op {
+                    B::Addition => l + r,
+                    B::Subtraction => l - r,
+                    B::Multiplication => l * r,
+                    B::Division => l / r,
+                    B::Remainder => l % r,
+                    B::Exponential => l.powf(r),
+                    B::BitwiseAnd => f64::from(int32(l) & int32(r)),
+                    B::BitwiseOR => f64::from(int32(l) | int32(r)),
+                    B::BitwiseXOR => f64::from(int32(l) ^ int32(r)),
+                    B::ShiftLeft => f64::from(int32(l).wrapping_shl(int32(r) as u32 & 31)),
+                    B::ShiftRight => f64::from(int32(l).wrapping_shr(int32(r) as u32 & 31)),
+                    B::ShiftRightZeroFill => f64::from((int32(l) as u32).wrapping_shr(int32(r) as u32 & 31)),
+                    _ => return None,
+                })),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

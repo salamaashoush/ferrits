@@ -933,6 +933,103 @@ impl<'a> Builder<'a> {
         err(self.file, span, format!("reading `{prop}` off {base} is not supported yet in the MIR builder"))
     }
 
+    /// `E[n]` where the values are not `0..n`: the name is a constant where
+    /// the index is one, and otherwise the last member holding the value, found
+    /// by comparing. A value no member holds is `undefined` in JavaScript and a
+    /// `string` to the checker, as it is to `tsc`, so it stops the program the
+    /// way the array form's index out of range does.
+    fn enum_reverse(
+        &mut self,
+        e: &str,
+        info: &crate::infer::EnumInfo,
+        m: &'a ComputedMemberExpression<'a>,
+    ) -> R<(RValue, Ty, Repr)> {
+        use crate::infer::EnumVal;
+        let written = match m.expression.without_parentheses() {
+            Expression::NumericLiteral(n) => Some(n.value),
+            Expression::StaticMemberExpression(at) => self
+                .enum_value(&at.object)
+                .and_then(|of| self.a.enums[&of].value(at.property.name.as_str()).cloned())
+                .and_then(|v| match v {
+                    EnumVal::Num(x) => Some(x),
+                    EnumVal::Str(_) => None,
+                }),
+            _ => None,
+        };
+        if let Some(value) = written {
+            let Some(name) = info.name_of(value) else {
+                return err(self.file, m.span, format!("`{e}` has no member whose value is {value}"));
+            };
+            let i = self.intern(name);
+            return Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::F64));
+        }
+        let (rv, t, r) = self.expr_as(&m.expression, &Ty::Num, Repr::F64)?;
+        let index = self.materialise(rv, t, r);
+        let out = self.temp(Ty::Str, Repr::F64);
+        let join = self.fresh();
+        let mut seen: Vec<f64> = Vec::new();
+        for (name, value) in info.members.iter().rev() {
+            let EnumVal::Num(x) = value else { continue };
+            if seen.contains(x) {
+                continue;
+            }
+            seen.push(*x);
+            let same = self.into_temp(
+                RValue::Binary(BinOp::Eq, index.clone(), Operand::Const(Const::F64(x.to_bits()))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (hit, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: same, then: hit, else_: next });
+            self.start(hit);
+            let i = self.intern(name);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(i)))));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        let stop = self.rt_call("ts_enum_missing", vec![index], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(stop));
+        self.terminate(Term::Unreachable);
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64))
+    }
+
+    /// `Object.keys(E)`, `Object.values(E)` and `Object.entries(E)`, which are
+    /// constants: `EnumInfo::object_entries` is the object they would read.
+    pub(in crate::build) fn enum_object_list(&mut self, of: &str, which: &str, node: NodeId) -> R<(RValue, Ty, Repr)> {
+        let ty = self.node_ty(node);
+        let Ty::Array(elem) = ty.inner().clone() else {
+            return err(self.file, Span::default(), "an enum's keys and values are arrays");
+        };
+        let elem = *elem;
+        let elem_repr = self.elem_r(&elem);
+        let entries = self.a.enums[of].object_entries();
+        let mut items = Vec::new();
+        for (key, value) in &entries {
+            let name = Operand::Const(Const::Str(self.intern(key)));
+            let item = match (which, &elem) {
+                ("keys", _) => name,
+                (_, Ty::Tuple(parts)) => {
+                    let held = parts.get(1).cloned().unwrap_or(Ty::Str);
+                    let (rv, vt, vr) = self.enum_const(value);
+                    let (rv, _, _) = self.convert(rv, vt, vr, &held, Repr::F64);
+                    let value = self.into_temp(rv, held, Repr::F64);
+                    let shape = self.a.tuple_shape[parts.as_slice()];
+                    let pair = RValue::Tuple { shape, items: vec![name, value], length: Operand::Const(Const::Int(2)) };
+                    self.into_temp(pair, elem.clone(), Repr::F64)
+                }
+                _ => {
+                    let (rv, vt, vr) = self.enum_const(value);
+                    let (rv, _, _) = self.convert(rv, vt, vr, &elem, elem_repr);
+                    self.into_temp(rv, elem.clone(), elem_repr)
+                }
+            };
+            items.push(item);
+        }
+        let repr = self.node_repr(node);
+        Ok((RValue::Array { elem, elem_repr, items, on_stack: false }, ty, repr))
+    }
+
     pub(in crate::build) fn computed_member(&mut self, m: &'a ComputedMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
         if let Some(e) = self.enum_value(&m.object) {
             let info = self.a.enums[&e].clone();
@@ -943,9 +1040,10 @@ impl<'a> Builder<'a> {
                 return Ok(self.enum_const(&v));
             }
             // `E[n]` is the reverse lookup, which is a constant array of the
-            // member names indexed by their values.
+            // member names indexed by their values where those run from zero,
+            // and a test a value otherwise.
             let Some(names) = info.dense_names() else {
-                return err(self.file, m.span, format!("`{e}` has no reverse lookup"));
+                return self.enum_reverse(&e, &info, m);
             };
             let items: Vec<Operand> = names
                 .iter()

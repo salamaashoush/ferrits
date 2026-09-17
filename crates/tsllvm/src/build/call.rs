@@ -927,6 +927,14 @@ impl<'a> Builder<'a> {
                     // is one compare. Anything else settles it at compile
                     // time, and the argument is still evaluated because
                     // `Array.isArray(f())` calls `f`.
+                    "Object"
+                        if matches!(prop.as_str(), "keys" | "values" | "entries")
+                            && c.arguments.len() == 1
+                            && c.arguments[0].as_expression().and_then(|e| self.enum_value(e)).is_some() =>
+                    {
+                        let of = c.arguments[0].as_expression().and_then(|e| self.enum_value(e)).expect("tested by the guard");
+                        return self.enum_object_list(&of, prop.as_str(), c.node_id());
+                    }
                     "Array" if prop == "isArray" => {
                         let Some(e) = c.arguments.first().and_then(|a| a.as_expression())
                         else {

@@ -4579,6 +4579,27 @@ impl<'a> Infer<'a> {
                     // writes: TypeScript does not infer a tuple from
                     // `[nums, strs]` either, it gets one because its signature
                     // asks for it, and asking is what this arm does instead.
+                    // An enum is its constants and no object, so what these
+                    // three would read off the object JavaScript makes of one
+                    // is known here: the lists are constants too.
+                    "Object"
+                        if matches!(prop.as_str(), "keys" | "values" | "entries")
+                            && c.arguments.len() == 1
+                            && c.arguments[0].as_expression().and_then(|e| self.enum_value(e)).is_some() =>
+                    {
+                        let of = c.arguments[0].as_expression().and_then(|e| self.enum_value(e)).expect("tested by the guard");
+                        let held = self.enum_object_value(&of);
+                        return match prop.as_str() {
+                            "keys" => Ty::Array(Box::new(Ty::Str)),
+                            "values" => Ty::Array(Box::new(held)),
+                            _ => {
+                                let parts = vec![Ty::Str, held];
+                                let shape = self.tuple_shape(&parts);
+                                self.a.tuple_shape.insert(parts.clone(), shape);
+                                Ty::Array(Box::new(Ty::Tuple(crate::ty::TupleTy::required(parts))))
+                            }
+                        };
+                    }
                     "Iterator" if prop == "zip" || prop == "zipKeyed" => {
                         return self.tc_zip(c, prop.as_str(), m.span);
                     }

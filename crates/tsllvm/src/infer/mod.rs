@@ -2298,6 +2298,38 @@ impl EnumInfo {
         self.members.iter().find(|(n, _)| n == name).map(|(_, v)| v)
     }
 
+    /// The name a numeric value answers to under `E[value]`. The last member
+    /// holding it, as the object JavaScript builds stores each over the one
+    /// before.
+    pub fn name_of(&self, value: f64) -> Option<&str> {
+        self.members.iter().rev().find(|(_, v)| *v == EnumVal::Num(value)).map(|(n, _)| n.as_str())
+    }
+
+    /// The properties of the object an enum is in JavaScript, in the order
+    /// `Object.keys` walks them: each member by name, a numeric one by its
+    /// value as well, with the keys that are array indices first and
+    /// ascending and the rest as they were added.
+    pub fn object_entries(&self) -> Vec<(String, EnumVal)> {
+        let mut added: Vec<(String, EnumVal)> = Vec::new();
+        let mut put = |key: String, value: EnumVal| match added.iter_mut().find(|(k, _)| *k == key) {
+            Some(slot) => slot.1 = value,
+            None => added.push((key, value)),
+        };
+        for (name, value) in &self.members {
+            put(name.clone(), value.clone());
+            if let EnumVal::Num(x) = value {
+                let key = if is_integral(*x) { format!("{}", *x as i64) } else { format!("{x}") };
+                put(key, EnumVal::Str(name.clone()));
+            }
+        }
+        let index = |key: &str| key.parse::<u32>().ok().filter(|n| *n != u32::MAX && n.to_string() == key);
+        let mut indices: Vec<(u32, (String, EnumVal))> =
+            added.iter().filter_map(|e| index(&e.0).map(|n| (n, e.clone()))).collect();
+        indices.sort_by_key(|(n, _)| *n);
+        let rest = added.iter().filter(|e| index(&e.0).is_none()).cloned();
+        indices.into_iter().map(|(_, e)| e).chain(rest).collect()
+    }
+
     /// The names indexed by value, when the values are exactly `0..n`. That is
     /// what makes the reverse lookup an array rather than a table.
     pub fn dense_names(&self) -> Option<Vec<String>> {

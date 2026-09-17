@@ -50,6 +50,17 @@ void tsi_random_bytes(void *p, size_t n) {
   exit(1);
 }
 
+// `E[value]` where no member of the enum holds the value. JavaScript answers
+// `undefined` and the lookup is typed `string`, as `tsc` types it, so there is
+// no value of that type to answer with.
+[[noreturn]] void ts_enum_missing(double value) {
+  fprintf(stderr,
+          "tsllvm: this enum has no member with the value %g. JavaScript answers `undefined` "
+          "there, which the `string` a reverse lookup is typed as cannot hold\n",
+          value);
+  exit(1);
+}
+
 // A store through an index that is not a whole number.
 //
 // `a[1.5] = v` puts a property named "1.5" on the array in JavaScript, leaving

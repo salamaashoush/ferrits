@@ -1276,8 +1276,13 @@ impl<'a> Infer<'a> {
                         // `(groups[k] ??= []).push(x)` is how a grouping is
                         // written, and the read it makes is the `T |
                         // undefined` every other read of one is.
+                        //
+                        // An array's element is absent past its end in the
+                        // same way, and `(rows[i] ??= []).push(x)` is how rows
+                        // are filled: the builder reads before it grows, so
+                        // what is tested is what was there.
                         let keyed = matches!(&a.left, AssignmentTarget::ComputedMemberExpression(m)
-                            if matches!(self.ty_at_opt(m.object.node_id()).as_ref().map(Ty::inner), Some(Ty::Dict(_))));
+                            if matches!(self.ty_at_opt(m.object.node_id()).as_ref().map(Ty::inner), Some(Ty::Dict(_) | Ty::Array(_))));
                         if a.operator == AssignmentOperator::LogicalNullish
                             && !target.is_opt()
                             && !keyed
@@ -3059,7 +3064,20 @@ impl<'a> Infer<'a> {
     }
 
     /// The enum an expression names.
-    fn enum_value(&self, e: &Expression<'a>) -> Option<String> {
+    /// What a property of the object an enum is may hold: a name, a number,
+    /// or either, which a numeric enum's always is.
+    pub(super) fn enum_object_value(&mut self, of: &str) -> Ty {
+        let entries = self.a.enums[of].object_entries();
+        let strings = entries.iter().any(|(_, v)| matches!(v, EnumVal::Str(_)));
+        let numbers = entries.iter().any(|(_, v)| matches!(v, EnumVal::Num(_)));
+        match (strings, numbers) {
+            (true, true) => Ty::Sum(self.intern_sum(vec![Ty::Num, Ty::Str])),
+            (false, true) => Ty::Num,
+            _ => Ty::Str,
+        }
+    }
+
+    pub(super) fn enum_value(&self, e: &Expression<'a>) -> Option<String> {
         let Expression::Identifier(id) = e else { return None };
         if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
             return None;
@@ -3406,12 +3424,11 @@ impl<'a> Infer<'a> {
                     }
                 };
             }
-            // The reverse lookup, which only a numeric enum whose values run
-            // from zero has.
-            if info.dense_names().is_none() {
+            // The reverse lookup, which every numeric member has.
+            if !info.members.iter().any(|(_, v)| matches!(v, EnumVal::Num(_))) {
                 self.err(
                     m.span,
-                    format!("`{e}` has no reverse lookup: its values are not `0..n`"),
+                    format!("`{e}` has no reverse lookup: none of its members is a number"),
                 );
                 return Ty::Str;
             }

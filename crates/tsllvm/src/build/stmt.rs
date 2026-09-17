@@ -2164,12 +2164,16 @@ impl<'a> Builder<'a> {
                 continue;
             };
             let (trv, tt, tr) = self.expr_as(test, &dty, dr)?;
-            let tv = self.materialise(trv, tt, tr);
-            let hit = self.into_temp(
-                RValue::Binary(BinOp::Eq, subject.clone(), tv),
-                Ty::Bool,
-                Repr::Int,
-            );
+            let tv = self.materialise(trv, tt.clone(), tr);
+            // A tagged value is a cell, and two cells holding one number are
+            // two cells: compared as bits, a `case 0` over a `number | string`
+            // never matched. What `===` asks of them is what is asked here.
+            let same = if self.a.tagged_members(dty.inner()).is_some() {
+                self.sum_eq_call(subject.clone(), &dty, tv, &tt, false)
+            } else {
+                RValue::Binary(BinOp::Eq, subject.clone(), tv)
+            };
+            let hit = self.into_temp(same, Ty::Bool, Repr::Int);
             let next = self.fresh();
             self.terminate(Term::If { cond: hit, then: bodies[i], else_: next });
             self.start(next);
