@@ -293,6 +293,7 @@ fn produces_owned(rv: &RValue) -> bool {
         | RValue::NapiNew(_)
         | RValue::NapiExports(_)
         | RValue::Load(_) | RValue::Len(_) | RValue::Unary(..) | RValue::Cast { .. }
+        | RValue::Integer { .. }
         | RValue::IsInstance { .. }
         // The member is still the sum's; reading it takes nothing, exactly as
         // reading a field does, and a re-tag hands back the same object under
@@ -492,6 +493,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::Object { fields: xs, .. }
         | RValue::Closure { env: xs, .. }
         | RValue::ConcatN(xs)
+        | RValue::Integer { args: xs, .. }
         | RValue::AppendN(xs) => {
             for x in xs {
                 op(x);
@@ -503,6 +505,7 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
             }
             if let Callee::Virtual { recv, .. }
             | Callee::Closure(recv)
+            | Callee::Foreign { ptr: recv, .. }
             | Callee::Bound { witness: recv, .. }
             | Callee::Lambda { closure: recv, .. } = func
         {
@@ -539,6 +542,7 @@ pub(crate) fn terminator_reads(t: &Term) -> Vec<LocalId> {
             }
             if let Callee::Virtual { recv, .. }
             | Callee::Closure(recv)
+            | Callee::Foreign { ptr: recv, .. }
             | Callee::Bound { witness: recv, .. }
             | Callee::Lambda { closure: recv, .. } = func
         {
@@ -1020,7 +1024,7 @@ fn fuse_calls(body: &mut Body) {
 /// A block nothing reaches any more still gets emitted, so empty it. Left
 /// alone, a `Resume` stranded by pruning would ask for a landing pad value
 /// this function no longer has.
-fn clear_unreachable(body: &mut Body) {
+pub(crate) fn clear_unreachable(body: &mut Body) {
     let live: HashSet<BlockId> = body.rpo().into_iter().collect();
     for b in 0..body.blocks.len() as BlockId {
         if live.contains(&b) {

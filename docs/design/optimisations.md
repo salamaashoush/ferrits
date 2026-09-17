@@ -19,6 +19,162 @@ The counting half of the story, Perceus over the MIR, is in
 [refcount.md](refcount.md); this document covers the places it meets the
 optimiser.
 
+## BigInt arithmetic
+
+Literal values that fit the target's immediate BigInt representation are lowered
+through `ts_bigint_from_i64` with a constant argument. Release builds can fold
+that conversion into the value itself. Larger literals retain their persistent
+slots, so evaluating one repeatedly does not allocate a new value each time.
+The cutoff follows pointer width, including the narrower WebAssembly target.
+`tests/conformance/bigint_literal_width.ts` checks radices, separators and both
+targets' representation boundaries.
+
+Both 64-bit constructors test the immediate range before allocating. Values
+outside that range go directly into a signed magnitude, without a second
+immediate-range test and release path. This also avoids allocating and discarding
+an object when loading a small value from `BigUint64Array`.
+
+`BigInt.asIntN` and `asUintN` read the low limbs directly for widths up to 64,
+then construct the result in its canonical representation. They need no temporary
+two's-complement buffer at those widths. Division of two immediate values uses
+64-bit division: even the smallest immediate divided by negative one fits a signed
+64-bit result. Division and remainder pack computed machine-word results directly
+with their final sign, avoiding a heap magnitude that would immediately be freed
+when the result fits an immediate. The multi-limb algorithm uses the same result
+packing. `bigint_division_results.ts` covers signs, both target tagging boundaries,
+and quotients and remainders from inputs through 600 bits.
+
+Addition, subtraction and multiplication also pack machine-word magnitudes with
+their final sign before allocating. Exact cancellation returns the immediate zero.
+`bigint_arithmetic_results.ts` compares these operations with Node across both
+target tagging boundaries and inputs through 600 bits, including cancellation,
+carry, borrow and products that need more than 128 bits.
+
+Bitwise operations stream two's-complement limbs directly into the result
+magnitude. Operand conversion carries and result conversion carry advance in the
+same pass, without temporary heap buffers. Results through 128 bits are packed
+from local storage. A nonnegative AND operand bounds the result's limb count.
+Wide truncation uses the same limb conversion directly in its result storage.
+`bigint_bitwise.ts` checks all sign combinations, long carry chains, tagging
+boundaries and truncation widths against Node.
+
+General negative right shifts round the magnitude from the discarded
+bits while producing the result, eliminating the intermediate subtraction and
+addition. When a shifted magnitude has at most two limbs, its digits are computed
+in local storage and passed to the canonical value constructor. An immediate
+result therefore never allocates; a heap result allocates once. This depends on
+the result width, regardless of the input width, sign or shift count.
+Shift validation follows the effective direction: negative counts reverse it.
+Large right shifts saturate to zero or negative one, and zero remains zero for
+every count. Only shifts that grow a nonzero value face the allocation limit.
+The limb-offset check precedes narrowing so large counts cannot wrap that offset.
+Tagged counts are decoded directly; the zero-operand check is needed only when
+a growing shift exceeds the limit.
+`bigint_fixed_width.ts`, `bigint_shift_rounding.ts` and
+`benchmarks/micro/bigintshift.ts` exercise these operations across signs and sizes.
+
+For a constant `asIntN` or `asUintN` width from 1 through 64, the builder propagates
+the required low bits through addition, subtraction, multiplication, negation and
+bitwise operators. Right shifts request additional input bits; left shifts move
+the required bits. MIR retains each operation's proven width, and the emitter
+writes LLVM integer arithmetic with up to 128 bits of intermediate demand.
+Demands above 64 bits use a full 128-bit container so LLVM can recognize signed
+machine-word operands and select a widening multiply without a separate sign
+correction. The enclosing demand discards the extra bits. Leaves supply their two's-complement
+words through `ts_bigint_word`, so inputs may have arbitrary magnitude. Only the
+final result is materialized as a BigInt. Division, dynamic shifts and larger
+demands retain full evaluation because discarding their inputs would change the
+answer. Operand evaluation remains left to right, including side effects and
+exceptions. `bigint_truncate_arithmetic.ts` checks these rules against Node using
+both signs and inputs up to 1,024 bits; `biginttruncate.ts` measures the arithmetic.
+
+Before reference counting, small functions containing scalar operations and
+statically resolved calls are inlined into direct callers. This includes wrappers
+that call another function before constructing a BigInt; the exposed constructor
+can then be eliminated by integer promotion. Branches and throwing calls keep
+their control flow; a callee without its own handler uses the caller's unwind
+edge, where reference counting subsequently releases all live locals. Functions
+with their own handlers retain their calls. Integer promotion follows every
+assignment to a BigInt local, including loop backedges and proven return
+representations of direct calls. Signed width bounds propagate through
+constructors, copies, arithmetic, bitwise operators and shifts. Nonnegative facts
+propagate independently, allowing a nonnegative AND operand to bound the result
+even when the other operand has arbitrary precision. Variable shifts use the
+count's proven range to bound any leftward growth; right shifts with nonnegative
+counts preserve the operand's width. Their native operation handles reversed
+direction and clamps the instruction count before shifting, so LLVM never sees
+an overshift. Range proofs let it remove those guards when unnecessary.
+`bigint_dynamic_shift.ts` checks masked counts, negative counts, wide operands,
+large shrinking shifts, snapshots and allocation-limit exceptions.
+`bigint_dynamic_shift_native.ts` consumes both integer words and full BigInt
+results to exercise native shifts and their materialized outputs.
+Cached literals retain their signed width through 128 bits. The integer pass
+reads the same parsed values as constant propagation, while uses requiring a
+BigInt retain the persistent object. Constant branches and copies keep their
+boxed value beside its integer words, so choosing between literals does not
+allocate a replacement. Multiplication needs one less bit when either operand
+is nonnegative: only two signed minima can produce the extra positive bit.
+`bigint_literal_promotion.ts` checks masks, products, constant merges, escaping
+values and the signed 128-bit boundary; `bigintmask.ts` measures a bounded
+multiply/add/mask recurrence.
+A local
+whose definitions fit 64 bits retains one integer word, deriving its sign or zero
+extension at each use so a separate high-word loop variable cannot hide that
+relationship from LLVM. Wider values through signed 128 bits retain two words.
+Nonnegative signed-word constants fit both signed and unsigned words. That
+overlap survives copies and function returns, so merging them with unsigned
+values does not force a wider representation.
+Conflicting constants prevent value-specific proofs but can share a width
+bound. Uninitialized reads, captured mutable cells and unbounded definitions
+prevent the corresponding representation proof.
+
+Promotion follows demand from integer-word reads and comparisons through the
+operations producing their operands. Bounded comparisons use signed 128-bit
+ordering with each operand's sign or zero extension, so unsigned 64-bit values
+retain their order above the signed maximum. LLVM reduces these comparisons to
+one word when the proven extensions permit it. The ordering result uses a
+machine word independently of operand width, allowing comparisons against zero
+to simplify to the original predicate. `bigint_native_comparison.ts`
+checks all relational operators at signed and unsigned boundaries, wide
+intermediates, and comparisons with unbounded inputs.
+Native division and remainder require a proof that signed overflow cannot
+occur and preserve division-by-zero exceptions through the original unwind edge.
+When both operands fit signed 64 bits, division uses that machine width. A divisor
+of negative one uses the wide expression so negating the minimum integer remains
+exact; all other nonzero divisors cannot overflow the narrow operation.
+Uses requiring an ordinary BigInt materialize its canonical representation at
+that use, including wide results, so escaping copies remain independent of later
+assignments. Values used only as ordinary BigInts retain their storage.
+`bigint_scalar.ts` exercises overflow, loops, escaping copies and exceptions.
+`bigint_wrappers.ts` covers nested calls, method wrappers and exception ordering.
+`bigint_wide_arithmetic.ts` covers wide intermediates, changing shifts, captured
+values, signed division and remainder, and arbitrary-width inputs.
+`bigint_narrow_division.ts` checks machine-width boundaries, escaping quotients,
+reassignment and zero-divisor exceptions against Node.
+`bigint_unsigned_merge.ts` covers the overlapping range, signed and unsigned
+accumulators, and branches that genuinely require both ranges.
+
+At `-O3`, generated modules use a 200-unit budget for LLVM's pre-link loop
+unswitching. This hoists invariant Number boundary checks before early
+vectorization can obscure integer reductions. The pass option belongs to
+program-object compilation; runtime compilation and linking retain their own
+flags. `number_loop_bounds.ts` covers fractional and nonfinite limits, early
+exits, and a limit changed through a captured variable.
+
+`BigInt(number)` uses the integer constructor when representation selection has
+already proved the number integral and representable in an `i64`. Booleans use
+the same conversion after widening to zero or one. Floating-point inputs retain
+the full finite-integer validation and arbitrary-magnitude conversion.
+
+Constant propagation evaluates proven BigInt operands with arbitrary-precision
+arithmetic in the compiler. Conflicting assignments, parameters and reads that
+can precede initialization prevent a constant proof. Division by zero and invalid
+number conversions remain throwing runtime operations. Folded large values use
+the existing persistent literal slots. Evaluation is limited to a million bits
+per value to bound compilation work; larger computations remain runtime work.
+`bigint_constants.ts` checks signed arithmetic, wide values, changing loop state,
+branches and side effects against Node.
+
 ## Representation selection: `number` is not always `double`
 
 TypeScript has one numeric type and it means IEEE-754 double. Most `number`s in
@@ -26,6 +182,71 @@ real code are integers: loop counters, array indices, lengths, sizes, IDs.
 Holding those as `i64` removes a `sitofp`/`fptosi` pair from every array index,
 lets `getelementptr` fold the index arithmetic into the addressing mode, and
 lets LLVM's induction-variable machinery recognise the loop at all.
+
+`Math.imul` keeps integer arguments in their selected representation and shares
+the bitwise operators' wrapping conversion for floating-point inputs. Both
+operands are truncated to 32 bits before multiplication, so large inputs cannot
+overflow the intermediate product. `math_imul.ts` checks large finite values,
+fractions, nonfinite values and argument evaluation order.
+
+Integer locals use 8-, 16- or 32-bit storage when every assignment fits that
+signed or unsigned range. Bounds propagate through copies, arithmetic, masks and
+explicit truncation, including loop backedges and direct function returns. Reads extend to the existing
+logical representation; function signatures and aggregate layouts keep theirs.
+This exposes wrapping reductions to LLVM's vectorizer instead of carrying a
+masked 64-bit accumulator. `number_storage.ts` covers range boundaries, mixed
+signedness, widening assignments, escaping values, captures and suspension.
+
+Ordinary `%` and `%=` retain floating-point results because integer inputs can
+produce NaN or negative zero. A wrapping integer conversion can discard those
+distinctions. Within a basic block, exact integer operands below 2^53 allow that
+conversion of division or remainder to use native integer arithmetic. Copies and
+`Math.trunc` preserve the conversion fact; reassignment invalidates facts that
+depend on the changed value. A zero divisor produces the conversion's zero
+without executing an invalid integer division. `number_integer_conversion.ts`
+checks these cases alongside fractional inputs and separately observed results.
+Operands that fit signed 32 bits use 32-bit instructions. Division by negative
+one uses a safe divisor and corrects the sign after widening, preserving the
+positive result of `-2147483648 / -1`. Remainder branches around the instruction
+for divisors zero and negative one, returning zero in both cases. This exposes
+the exceptional cases to LLVM's loop vectorizer without changing the divisor
+on the ordinary path. The conversion fixture also checks catch and finally
+blocks around these operations.
+
+Exact integer values held as doubles can also feed integer consumers across
+branches. Constant folding runs before range analysis so constant nonzero divisors
+are available to the proof. Bounds below 2^53 follow casts, copies, negation,
+addition, subtraction, multiplication and remainder with a proven nonzero constant
+divisor. A corresponding integer local is updated at each assignment and copied
+with the value. This preserves snapshots across reassignment and leaves ordinary
+floating-point reads, including negative zero, intact. Proven `BigInt(number)`
+conversions then use the integer constructor. `number_exact_conversion.ts` covers
+function returns, branches, snapshots and conversions that must still throw.
+
+Finite intervals follow integer widths, casts, copies, arithmetic, absolute
+values and min/max. Arithmetic endpoints round outward to powers of two,
+giving cyclic definitions a finite domain. Large integer constants enclose
+the bits a double cannot represent. Integer overflow and division by a range
+containing zero prevent refinement. When both min/max operands are finite and
+at least one excludes zero, `minimum`/`maximum` can become `minnum`/`maxnum`:
+neither NaN handling nor a signed-zero tie can distinguish them. Other calls
+retain the full JavaScript semantics. `math_minmax_ranges.ts` checks finite
+inputs, exceptional branches, overflow, underflow, captured mutation and zero
+signs; an integer cancellation test checks precision beyond 53 bits.
+
+The existing dead-code pass removes unused scalar arithmetic and value
+intrinsics after conversion lowering. Argument calls remain separate statements,
+so their effects survive even when their arithmetic results are unused. Throwing
+BigInt operations retain their unwind edges.
+
+Ordering an integer against a double uses an integer boundary for the double,
+including its rounding interval beyond 2^53. This lets LLVM move the boundary
+calculation out of loops with invariant limits and recognize integer induction.
+The runtime declarations record that the boundary and wrapping conversions
+terminate without memory effects, so this motion also works before runtime LTO.
+NaN, infinities and the ends of the signed 64-bit range preserve the comparison
+against the integer converted to double. `number_comparison.ts` compares all four
+orderings, in both operand orders, against that explicit conversion.
 
 `crates/tsllvm/src/infer/repr.rs` decides this with a demotion fixpoint. Every
 `number`-typed variable, parameter, return value and class field starts
@@ -36,8 +257,8 @@ demotes its destination to `Repr::F64`:
 |---|---|
 | integral literal, `&` `\|` `^` `<<` `>>`, `.length`, `Date.now()` | `Int` |
 | `Math.floor/ceil/round/trunc/imul/sign` | `Int` |
-| `+` `-` `*` `%` | `Int` if both operands are, else `F64` |
-| `/`, `**`, non-integral literal, `Math.sqrt` and friends | `F64` |
+| `+` `-` `*` | `Int` if both operands are, else `F64` |
+| `/`, `%`, `**`, non-integral literal, `Math.sqrt` and friends | `F64` |
 
 Demotion propagates through assignments, arguments and returns until nothing
 changes. Because demotion is monotone the fixpoint terminates; 64 rounds is the

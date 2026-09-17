@@ -1,12 +1,32 @@
-// The `Math` members that take a list rather than a fixed number of arguments.
-//
-// The rest are in `math.cpp`, because the source that makes them answer what
-// node answers is C++. These two need a `TsArray`, which is this side of the
-// boundary, and neither of them is a one-liner over the other file.
+// Numeric conversions and array reductions. The fdlibm functions are in math.cpp.
 #include "rt.h"
 
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
+
+static int64_t integer_lower_bound(double value) {
+  if (!(value > -9223372036854775808.0)) return INT64_MIN;
+  // The midpoint that first rounds to 2^63 is 2^63 - 512, still an i64.
+  if (value >= 9223372036854775808.0) return INT64_MAX - 511;
+  if (value > -9007199254740992.0 && value <= 9007199254740992.0) {
+    return (int64_t)ceil(value);
+  }
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof bits);
+  int gap_shift = (int)((bits >> 52) & 2047) - 1075;
+  if (value > 0 && (bits & UINT64_C(0xfffffffffffff)) == 0) gap_shift--;
+  // At a rounding midpoint, the even significand owns the integer tie.
+  int64_t half_gap = INT64_C(1) << (gap_shift - 1);
+  return (int64_t)value - half_gap + (int64_t)(bits & 1);
+}
+
+int64_t ts_f64_integer_bound(double value, int32_t upper) {
+  if (!upper) return integer_lower_bound(value);
+  if (!(value >= -9223372036854775808.0)) return INT64_MIN;
+  if (value >= 9223372036854775808.0) return INT64_MAX;
+  return 1 - integer_lower_bound(-value);
+}
 
 double ts_math_hypot2(double a, double b);
 double ts_math_hypot3(double a, double b, double c);
@@ -189,25 +209,12 @@ double ts_math_sum_precise(TsArray *a) {
   return negative ? -out : out;
 }
 
-// `Math.round`, which is not `llvm.round` and not `floor(x + 0.5)` either.
-//
-// `llvm.round` rounds halves away from zero and JavaScript rounds them towards
-// positive infinity, so -1.5 is -1 rather than -2. `floor(x + 0.5)` gets that
-// right and three other things wrong, all of which node answers differently:
-// a value in [-0.5, 0) rounds to negative zero rather than to zero, the double
-// just below a half rounds up because the addition does, and past 2^52 the
-// addition loses the bit that decided it.
-//
-// So the addition stands and the correction after it is what makes it exact:
-// if stepping back half from the answer is still above the argument, the
-// addition crossed a boundary the exact sum would not have.
+// JavaScript breaks half ties upwards; roundeven differs only when it chose
+// the lower integer. Keeping its result otherwise preserves negative zero
+// and avoids adding a half before rounding away a significant bit.
 double ts_math_round(double x) {
-  if (isnan(x) || x == 0) return x;
-  // The one range where the answer's sign is not the addition's.
-  if (x < 0 && x >= -0.5) return -0.0;
-  double r = floor(x + 0.5);
-  if (r - 0.5 > x) r -= 1.0;
-  return r;
+  double r = __builtin_roundeven(x);
+  return x - r == 0.5 ? r + 1.0 : r;
 }
 
 // `Math.random`.

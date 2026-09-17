@@ -1,0 +1,308 @@
+use num_bigint::{BigInt, Sign};
+use num_traits::{FromPrimitive, ToPrimitive};
+
+use crate::mir::*;
+
+const MAX_BITS: u64 = 1 << 20;
+
+#[derive(Clone, PartialEq)]
+enum Value {
+    Int(i64),
+    Float(u64),
+    Bool(bool),
+    Big(BigInt),
+    Str(String),
+}
+
+#[derive(Clone, PartialEq)]
+enum Fact { Unseen, Known(Value), Unknown }
+
+impl Fact {
+    fn merge(&mut self, other: Fact) -> bool {
+        let next = match (&*self, other) {
+            (_, Fact::Unseen) | (Fact::Unknown, _) => return false,
+            (Fact::Unseen, value) => value,
+            (Fact::Known(a), Fact::Known(b)) if *a == b => return false,
+            _ => Fact::Unknown,
+        };
+        *self = next;
+        true
+    }
+}
+
+type Answer = Result<Value, Fact>;
+
+fn discardable(rv: &RValue) -> bool {
+    let scalar = |o: &Operand| matches!(o, Operand::Const(_) | Operand::Copy(Place::Local(_)) | Operand::Move(Place::Local(_)));
+    match rv {
+        RValue::Use(o) | RValue::Unary(_, o) | RValue::Cast { val: o, .. } => scalar(o),
+        RValue::Binary(op, a, b) => *op != BinOp::Concat && scalar(a) && scalar(b),
+        RValue::Integer { args, .. } | RValue::Call { func: Callee::Intrinsic(..), args } => args.iter().all(scalar),
+        _ => false,
+    }
+}
+
+fn operand(o: &Operand, facts: &[Fact], strings: &[String]) -> Answer {
+    match o {
+        Operand::Copy(Place::Local(l)) => match &facts[*l as usize] {
+            Fact::Known(value) => Ok(value.clone()),
+            fact => Err(fact.clone()),
+        },
+        Operand::Const(Const::Int(v)) => Ok(Value::Int(*v)),
+        Operand::Const(Const::F64(v)) => Ok(Value::Float(*v)),
+        Operand::Const(Const::Bool(v)) => Ok(Value::Bool(*v)),
+        Operand::Const(Const::Str(v)) => Ok(Value::Str(strings[*v as usize].clone())),
+        _ => Err(Fact::Unknown),
+    }
+}
+
+fn int(v: Value) -> Result<i64, Fact> {
+    if let Value::Int(v) = v { Ok(v) } else { Err(Fact::Unknown) }
+}
+
+fn big(v: Value) -> Result<BigInt, Fact> {
+    if let Value::Big(v) = v { Ok(v) } else { Err(Fact::Unknown) }
+}
+
+fn mask(bits: u32) -> u128 { if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 } }
+
+fn integer(expr: &IntegerExpr, args: &[u64]) -> Result<u128, Fact> {
+    let result = match &expr.op {
+        IntegerOp::Words { low, high } => u128::from(args[*low]) | high.map_or(0, |h| u128::from(args[h]) << 64),
+        IntegerOp::Binary(op, a, b) => {
+            let (a, b) = (integer(a, args)?, integer(b, args)?);
+            match op {
+                BinOp::Add => a.wrapping_add(b), BinOp::Sub => a.wrapping_sub(b), BinOp::Mul => a.wrapping_mul(b),
+                BinOp::BitAnd => a & b, BinOp::BitOr => a | b, BinOp::BitXor => a ^ b,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    let shift = 128 - expr.width;
+                    let a = ((a << shift) as i128) >> shift;
+                    let b = ((b << shift) as i128) >> shift;
+                    u128::from(match op {
+                        BinOp::Eq => a == b, BinOp::Ne => a != b,
+                        BinOp::Lt => a < b, BinOp::Le => a <= b,
+                        BinOp::Gt => a > b, BinOp::Ge => a >= b,
+                        _ => unreachable!(),
+                    })
+                }
+                BinOp::Div | BinOp::Rem => {
+                    let shift = 128 - expr.width;
+                    let a = ((a << shift) as i128) >> shift;
+                    let b = ((b << shift) as i128) >> shift;
+                    if a == i128::MIN >> shift && b == -1 { return Err(Fact::Unknown); }
+                    if *op == BinOp::Div { a.checked_div(b) } else { a.checked_rem(b) }
+                        .ok_or(Fact::Unknown)? as u128
+                }
+                _ => unreachable!(),
+            }
+        }
+        IntegerOp::Unary { negate, value } => {
+            let value = integer(value, args)?;
+            if *negate { value.wrapping_neg() } else { !value }
+        }
+        IntegerOp::Shift { right, value } => {
+            let value = integer(value, args)?;
+            let shift = right.unsigned_abs();
+            if shift >= 128 { 0 } else if *right >= 0 { value >> shift } else { value << shift }
+        }
+        IntegerOp::ArithmeticShift { right, value } => {
+            let bits = value.width;
+            let value = integer(value, args)?;
+            let signed = ((value << (128 - bits)) as i128) >> (128 - bits);
+            (signed >> right) as u128
+        }
+        IntegerOp::DynamicShift { right, value, count } => {
+            let value = integer(value, args)?;
+            let count_bits = count.width;
+            let count = integer(count, args)?;
+            let count = ((count << (128 - count_bits)) as i128) >> (128 - count_bits);
+            let magnitude = count.unsigned_abs();
+            if *right != (count < 0) {
+                let signed = ((value << (128 - expr.width)) as i128) >> (128 - expr.width);
+                (signed >> magnitude.min(u128::from(expr.width - 1))) as u128
+            } else if magnitude >= u128::from(expr.width) { 0 }
+            else { value << magnitude }
+        }
+        IntegerOp::Truncate(value) => integer(value, args)?,
+    };
+    Ok(result & mask(expr.width))
+}
+
+pub(crate) fn parse_bigint(text: &str) -> Option<BigInt> {
+    let text = text.replace('_', "");
+    let (negative, digits) = text.strip_prefix('-').map_or((false, text.as_str()), |s| (true, s));
+    let (radix, digits) = match digits.get(..2) {
+        Some("0x" | "0X") => (16, &digits[2..]),
+        Some("0o" | "0O") => (8, &digits[2..]),
+        Some("0b" | "0B") => (2, &digits[2..]),
+        _ => (10, digits),
+    };
+    let value = BigInt::parse_bytes(digits.as_bytes(), radix)?;
+    Some(if negative { -value } else { value })
+}
+
+fn runtime(name: &str, args: &[Operand], facts: &[Fact], strings: &[String]) -> Answer {
+    let arg = |i| operand(&args[i], facts, strings);
+    let value = match name {
+        "ts_bigint_literal" => {
+            let Value::Str(text) = arg(1)? else { return Err(Fact::Unknown) };
+            parse_bigint(&text).ok_or(Fact::Unknown)?
+        }
+        "ts_bigint_from_i64" => BigInt::from(int(arg(0)?)?),
+        "ts_bigint_from_i128_words" => (BigInt::from(int(arg(1)?)?) << 64) | BigInt::from(int(arg(0)?)? as u64),
+        "ts_bigint_from_u64" => BigInt::from(int(arg(0)?)? as u64),
+        "ts_bigint_from_f64" => {
+            let Value::Float(bits) = arg(0)? else { return Err(Fact::Unknown) };
+            let value = f64::from_bits(bits);
+            if !value.is_finite() || value.fract() != 0.0 { return Err(Fact::Unknown); }
+            BigInt::from_f64(value).ok_or(Fact::Unknown)?
+        }
+        "ts_bigint_word" | "ts_bigint_to_i64_wrap" => {
+            let value = big(arg(0)?)?;
+            let index = if name == "ts_bigint_word" { int(arg(1)?)? } else { 0 };
+            if index < 0 || index as u64 > MAX_BITS / 64 { return Err(Fact::Unknown); }
+            let low = (value >> (index as u64 * 64)) & BigInt::from(u64::MAX);
+            return Ok(Value::Int(low.to_u64().ok_or(Fact::Unknown)? as i64));
+        }
+        "ts_bigint_neg" => -big(arg(0)?)?,
+        "ts_bigint_not" => !big(arg(0)?)?,
+        "ts_bigint_add" | "ts_bigint_sub" | "ts_bigint_mul" | "ts_bigint_div" | "ts_bigint_rem"
+        | "ts_bigint_and" | "ts_bigint_or" | "ts_bigint_xor" | "ts_bigint_shl" | "ts_bigint_shr"
+        | "ts_bigint_cmp" => {
+            let (a, b) = (big(arg(0)?)?, big(arg(1)?)?);
+            match name {
+                "ts_bigint_add" => a + b, "ts_bigint_sub" => a - b,
+                "ts_bigint_mul" if a.bits().saturating_add(b.bits()) <= MAX_BITS => a * b,
+                "ts_bigint_div" if b.sign() != Sign::NoSign => a / b,
+                "ts_bigint_rem" if b.sign() != Sign::NoSign => a % b,
+                "ts_bigint_and" => a & b, "ts_bigint_or" => a | b, "ts_bigint_xor" => a ^ b,
+                "ts_bigint_cmp" => return Ok(Value::Int(match a.cmp(&b) {
+                    std::cmp::Ordering::Less => -1, std::cmp::Ordering::Equal => 0, std::cmp::Ordering::Greater => 1,
+                })),
+                "ts_bigint_shl" | "ts_bigint_shr" => {
+                    let count = b.to_i64().ok_or(Fact::Unknown)?;
+                    let left = (name == "ts_bigint_shl") == (count >= 0);
+                    let count = count.unsigned_abs();
+                    if count > MAX_BITS || (left && a.bits().saturating_add(count) > MAX_BITS) { return Err(Fact::Unknown); }
+                    if left { a << count } else { a >> count }
+                }
+                _ => return Err(Fact::Unknown),
+            }
+        }
+        _ => return Err(Fact::Unknown),
+    };
+    if value.bits() > MAX_BITS { Err(Fact::Unknown) } else { Ok(Value::Big(value)) }
+}
+
+fn evaluate(rv: &RValue, facts: &[Fact], strings: &[String]) -> Answer {
+    match rv {
+        RValue::Use(value) => operand(value, facts, strings),
+        RValue::Load(Place::Local(l)) => operand(&Operand::Copy(Place::Local(*l)), facts, strings),
+        RValue::Call { func: Callee::Runtime(name), args } => runtime(name, args, facts, strings),
+        RValue::Integer { expr, args, signed } => {
+            let args: Result<Vec<u64>, Fact> = args.iter().map(|a| int(operand(a, facts, strings)?).map(|n| n as u64)).collect();
+            let value = integer(expr, &args?)? as u64;
+            let value = if *signed && expr.width < 64 { ((value << (64 - expr.width)) as i64) >> (64 - expr.width) } else { value as i64 };
+            Ok(Value::Int(value))
+        }
+        RValue::Cast { op: CastOp::IntToF64, val } => Ok(Value::Float((int(operand(val, facts, strings)?)? as f64).to_bits())),
+        RValue::Binary(op, a, b) => {
+            let (a, b) = (int(operand(a, facts, strings)?)?, int(operand(b, facts, strings)?)?);
+            let value = match op {
+                BinOp::Add => a.checked_add(b), BinOp::Sub => a.checked_sub(b), BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => a.checked_div(b), BinOp::Rem => a.checked_rem(b),
+                BinOp::BitAnd => Some(a & b), BinOp::BitOr => Some(a | b), BinOp::BitXor => Some(a ^ b),
+                BinOp::Shl if (0..64).contains(&b) => Some(a.wrapping_shl(b as u32)),
+                BinOp::Shr if (0..64).contains(&b) => Some(a >> b),
+                BinOp::UShr if (0..64).contains(&b) => Some(((a as u64) >> b) as i64),
+                BinOp::Eq => return Ok(Value::Bool(a == b)), BinOp::Ne => return Ok(Value::Bool(a != b)),
+                BinOp::Lt => return Ok(Value::Bool(a < b)), BinOp::Le => return Ok(Value::Bool(a <= b)),
+                BinOp::Gt => return Ok(Value::Bool(a > b)), BinOp::Ge => return Ok(Value::Bool(a >= b)),
+                _ => None,
+            };
+            value.map(Value::Int).ok_or(Fact::Unknown)
+        }
+        _ => Err(Fact::Unknown),
+    }
+}
+
+fn emit(value: Value, strings: &mut Vec<String>, ptr_bytes: u64) -> RValue {
+    let constant = match value {
+        Value::Int(value) => Const::Int(value),
+        Value::Float(value) => Const::F64(value),
+        Value::Bool(value) => Const::Bool(value),
+        Value::Big(value) => {
+            if let Some(value) = value.to_i64()
+                && (-(1i64 << (ptr_bytes * 8 - 2))..(1i64 << (ptr_bytes * 8 - 2))).contains(&value)
+            {
+                return RValue::Call { func: Callee::Runtime("ts_bigint_from_i64"), args: vec![Operand::Const(Const::Int(value))] };
+            }
+            let digits = value.to_string();
+            let index = strings.iter().position(|s| *s == digits).unwrap_or_else(|| { strings.push(digits); strings.len() - 1 }) as u32;
+            return RValue::Call { func: Callee::Runtime("ts_bigint_literal"), args: vec![Operand::Const(Const::BigIntSlot(index)), Operand::Const(Const::Str(index))] };
+        }
+        Value::Str(value) => {
+            let index = strings.iter().position(|s| *s == value).unwrap_or_else(|| { strings.push(value); strings.len() - 1 });
+            Const::Str(index as u32)
+        }
+    };
+    RValue::Use(Operand::Const(constant))
+}
+
+pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
+    let mut facts = vec![Fact::Unseen; body.locals.len()];
+    for &p in &body.params { facts[p as usize] = Fact::Unknown; }
+    for l in uninitialised_reads(body) { facts[l as usize] = Fact::Unknown; }
+    loop {
+        let mut changed = false;
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                if let StmtKind::Assign(Place::Local(l), rv) = &stmt.kind {
+                    let value = evaluate(rv, &facts, strings).map_or_else(|f| f, Fact::Known);
+                    changed |= facts[*l as usize].merge(value);
+                }
+            }
+            if let Some(l) = crate::rc::terminator_writes(&block.term) {
+                let value = match &block.term {
+                    Term::Call { func: Callee::Runtime(name), args, .. } => runtime(name, args, &facts, strings),
+                    _ => Err(Fact::Unknown),
+                };
+                changed |= facts[l as usize].merge(value.map_or_else(|f| f, Fact::Known));
+            }
+        }
+        if !changed { break; }
+    }
+    for block in &mut body.blocks {
+        for stmt in &mut block.stmts {
+            if let StmtKind::Assign(_, rv) = &mut stmt.kind
+                && let Ok(value) = evaluate(rv, &facts, strings)
+            { *rv = emit(value, strings, ptr_bytes); }
+        }
+        if let Term::Call { func: Callee::Runtime(name), args, dest, ret, .. } = &block.term
+            && let Ok(value) = runtime(name, args, &facts, strings)
+        {
+            if let Some(dest) = dest {
+                block.stmts.push(Stmt::new(StmtKind::Assign(dest.clone(), emit(value, strings, ptr_bytes)), block.span));
+            }
+            block.term = Term::Goto(*ret);
+        }
+    }
+    loop {
+        let mut read = vec![false; facts.len()];
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                for l in crate::rc::statement_effects(&stmt.kind).0 { read[l as usize] = true; }
+            }
+            for l in crate::rc::terminator_reads(&block.term) { read[l as usize] = true; }
+        }
+        let mut changed = false;
+        for block in &mut body.blocks {
+            block.stmts.retain(|stmt| {
+                let dead = matches!(&stmt.kind, StmtKind::Assign(Place::Local(l), rv) if !read[*l as usize] && (discardable(rv) || evaluate(rv, &facts, strings).is_ok()));
+                changed |= dead;
+                !dead
+            });
+        }
+        if !changed { break; }
+    }
+}

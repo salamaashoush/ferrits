@@ -901,6 +901,13 @@ TsArray *ts_bytes_from_array(TsArray *src, int64_t elem_size, int32_t width,
   TsArray *out = ts_array_new(elem_size, n, NULL);
   const char *from = src ? src->data : NULL;
   for (int64_t i = 0; i < n; i++) {
+    if (p == TS_P_I64 || p == TS_P_U64) {
+      TsBigInt *value;
+      memcpy(&value, from + i * src->elem_size, sizeof value);
+      int64_t bits = ts_bigint_to_i64_wrap(value);
+      memcpy(out->data + i * out->elem_size, &bits, sizeof bits);
+      continue;
+    }
     double v;
     if (src_int) {
       int64_t whole;

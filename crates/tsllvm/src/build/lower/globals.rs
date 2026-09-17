@@ -37,9 +37,11 @@ pub fn big_int<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         // then converted: node has no separate rule for it.
         Ty::Bool | Ty::BoolLit(_) | Ty::Num | Ty::NumSet(_) => {
             let v = b.materialise(rv, t, r);
-            let (v, _, _) = b.convert(RValue::Use(v), got, r, &Ty::Num, Repr::F64);
-            let v = b.materialise(v, Ty::Num, Repr::F64);
-            let out = b.rt_call("ts_bigint_from_f64", vec![v], Ty::BigInt, Repr::F64);
+            let repr = if got.is_bool() || r == Repr::Int { Repr::Int } else { Repr::F64 };
+            let (v, _, _) = b.convert(RValue::Use(v), got, r, &Ty::Num, repr);
+            let v = b.materialise(v, Ty::Num, repr);
+            let helper = if repr == Repr::Int { "ts_bigint_from_i64" } else { "ts_bigint_from_f64" };
+            let out = b.rt_call(helper, vec![v], Ty::BigInt, Repr::F64);
             Ok((out, Ty::BigInt, Repr::F64))
         }
         other => err(

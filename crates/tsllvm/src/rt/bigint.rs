@@ -16,6 +16,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_bigint_from_str", "ptr", &["ptr"], Flag::NONE),
     rt("ts_bigint_literal", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_bigint_from_i64", "ptr", &["i64"], Flag::NOUNWIND),
+    rt("ts_bigint_from_i128_words", "ptr", &["i64", "i64"], Flag::NOUNWIND),
     rt("ts_bigint_from_u64", "ptr", &["i64"], Flag::NOUNWIND),
     // `BigInt(x)` refuses a number that is not an integer.
     rt("ts_bigint_from_f64", "ptr", &["double"], Flag::NONE),
@@ -27,6 +28,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_bigint_inspect", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_bigint_to_f64", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_bigint_to_i64_wrap", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_bigint_word", "i64", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_bigint_add", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_bigint_sub", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_bigint_mul", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),

@@ -247,8 +247,38 @@ fn check_operand(body: &Body, o: &Operand, n: LocalId, at: &str, p: &mut Vec<Pro
     }
 }
 
+fn integer_valid(expr: &IntegerExpr, args: usize) -> bool {
+    if !(1..=128).contains(&expr.width) { return false; }
+    match &expr.op {
+        IntegerOp::Words { low, high } => *low < args
+            && (high.is_some() == (expr.width > 64))
+            && high.is_none_or(|high| high < args),
+        IntegerOp::Binary(op, a, b) => (matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+            || (expr.width <= 64 || expr.width == 128) && matches!(op, BinOp::Div | BinOp::Rem
+                | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge))
+            && a.width == expr.width && b.width == expr.width
+            && integer_valid(a, args) && integer_valid(b, args),
+        IntegerOp::Unary { value, .. } => value.width == expr.width && integer_valid(value, args),
+        IntegerOp::Shift { right, value } => right.unsigned_abs() <= 128
+            && i64::from(value.width) == i64::from(expr.width) + (*right).max(0)
+            && integer_valid(value, args),
+        IntegerOp::ArithmeticShift { right, value } => *right < expr.width
+            && value.width == expr.width && integer_valid(value, args),
+        IntegerOp::DynamicShift { value, count, .. } => (expr.width <= 64 || expr.width == 128)
+            && (count.width <= 64 || count.width == 128) && value.width == expr.width
+            && integer_valid(value, args) && integer_valid(count, args),
+        IntegerOp::Truncate(value) => expr.width < value.width && integer_valid(value, args),
+    }
+}
+
 fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Problem>) {
     match rv {
+        RValue::Integer { expr, args, .. } => {
+            if expr.width > 64 || !integer_valid(expr, args.len()) {
+                p.push(problem(body, at, "invalid integer expression width, operation or argument"));
+            }
+            for arg in args { check_operand(body, arg, n, at, p); }
+        }
         // A static address the emitter wrote, which reads no local.
         RValue::FfiPool(_) => {}
         RValue::NapiFrom(x) => {
@@ -496,6 +526,7 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
         | RValue::Object { fields: xs, .. }
         | RValue::Closure { env: xs, .. }
         | RValue::ConcatN(xs)
+        | RValue::Integer { args: xs, .. }
         | RValue::AppendN(xs) => {
             for x in xs {
                 op(x);

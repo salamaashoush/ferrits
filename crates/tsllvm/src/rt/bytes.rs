@@ -1,6 +1,6 @@
 //! Typed arrays, at every width.
 
-use super::{Flag, Rt, rt};
+use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // Typed arrays. Every one is a memset, a memcpy or a memchr, and none of
@@ -54,7 +54,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `ToInt64`, which the hardware conversion is not: a double outside an
     // `i64`'s range is poison under `fptosi` and defined in JavaScript, so
     // every store of one that is not already an integer comes through here.
-    rt("ts_f64_wrap_i64", "i64", &["double"], Flag::NOUNWIND),
+    rt("ts_f64_wrap_i64", "i64", &["double"], f(Flag::NOUNWIND, Flag::PURE)),
     // A typed array holding what a `number[]` holds. The width comes as both
     // the element size, which is what the allocation needs, and the `TsPrim`
     // tag, which is what the store needs: `Int8Array` and `Uint8Array` are one

@@ -951,6 +951,20 @@ either way. The page brings the standard streams and the exit status back
 over the same port, so a terminal sees what the native build would print,
 byte for byte, and the gate compares it to node.
 
+Shared host modules are copied to unique adjacent files and renamed into
+place after the copy completes. Concurrent builds can serve the same output
+directory, so truncating `tsllvm.js` in place let a page import an empty
+module and wait forever without reaching the runtime. Readers now keep a
+complete file through replacement; a compiler test holds an open reader
+across an update and exercises concurrent writers.
+
+Adjacent writes to the same stream share an HTTP post. The host flushes when
+64 KiB has accumulated, when the stream changes, at the next microtask, and
+before posting the exit status. Bytes are copied when written, so reusing a
+WebAssembly buffer cannot change queued output. Posts remain serialized to
+preserve order. `tests/browser/host.mjs` checks burst output, buffer reuse,
+stream switches and exit delivery.
+
 **The toolchain is wasi-sdk's again, and the host is this project's.** Rust
 has two browser targets, and both were read: `wasm32-unknown-unknown`,
 where wasm-bindgen writes JavaScript per module from what the module

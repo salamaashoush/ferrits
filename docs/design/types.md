@@ -208,8 +208,13 @@ branch, `??`, `&&` and `?:` answer both operands, `a === "x" || a === "y"`
 proves the union on the branch that took it, and a `switch` that names every
 value its discriminant can take needs no `default`. What one class member
 proved about `this` is not believed by the next, and an assignment clears
-what it proved before its own right side is typed, so `while (c !== null) {
+what it proved after its own right side is typed, so `while (c !== null) {
 c = c.next }` does not report the null it had just ruled out.
+
+Mutation also invalidates facts about paths beneath the changed value. Deleting
+an optional field clears its earlier assignment narrowing, so the next read
+uses the optional representation and preserves `undefined` when crossing into
+`unknown`. `class_presence_static.ts` and `delete_narrowing.ts` check that boundary.
 
 ## `unknown` is six shapes and a box
 
@@ -234,6 +239,14 @@ the printer is emitted from the type rather than discovered from the value;
 type. The box's tag is per sum rather than the program's: `unknown` numbers it
 6 and the `object` beside it numbers the same box 3, and `DescIs` carries the
 tag so `instanceof` compiles to one function per question with the right one.
+
+Changing a sum's tag is sufficient only when its source and destination slots
+use the same storage. A function or BigInt held directly in a narrow union needs
+a descriptor when widened to `unknown`. The conversion dispatches on the existing
+tag and uses the ordinary member conversion to build that descriptor.
+`object_same_value.ts` and `sum_unknown_identity.ts` verify equality and map keys
+across this boundary. Comparisons of optional values register the descriptors
+their generated `unknown` conversions require during type inference.
 
 `object` is the cell `unknown` is with its four primitive members removed:
 arrays, records and the box and nothing else. It is not a new `Ty`, because
@@ -505,6 +518,12 @@ holds it. A refused operand contributes nothing: a comparison still answers
 `boolean`, arithmetic answers what the side that was written says, and a
 container filled only with refusals keeps the diagnostic it had rather than
 holding one.
+
+For `[[], [1n]]`, the populated row supplies the empty row's element type and
+the result is `bigint[][]`. Inference defers only nested array trees containing
+no expressions; calls and assignments are still checked in source order.
+`array_empty_siblings.ts` exercises nested rows, spreads and evaluation order.
+
 Anything that chooses on a type has to ask whether the type is one the program
 wrote, because a recovery that is assignable in both directions matches the
 first overload every time: a hintless quiet pass over an unannotated lambda

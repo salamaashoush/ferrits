@@ -203,10 +203,15 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     let mut all = named;
     all.push(body);
     all.extend(std::mem::take(&mut b.extra));
+    crate::inline::run(&mut all);
+    for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
+    crate::integer::run(&mut all, &b.strings);
+    for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
     let mut frames = std::mem::take(&mut b.frames);
     for body in &mut all {
         coro::split(body, &mut frames);
         coro::seal(body);
+        rc::clear_unreachable(body);
     }
     let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &all);
     for body in &mut all {
@@ -403,12 +408,19 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         Lto::Thin => asm_flags.push("-flto=thin".into()),
         Lto::Fat => asm_flags.push("-flto".into()),
     }
+    let mut program_flags = asm_flags.clone();
+    if opt == "-O3" {
+        // Hoist invariant Number bounds before early vectorization obscures
+        // the integer reductions. The default budget rejects moderate loops.
+        program_flags.extend(["-mllvm".into(), "-unswitch-threshold=200".into()]);
+    }
+    program_flags.extend(cflags_user.iter().cloned());
     asm_flags.extend(cflags_user.iter().cloned());
     // The module in pieces, assembled at once. Everything before this has had
     // the whole of it, so what is being divided is the backend's work and
     // nothing else; `src/shard.rs` carries why nothing is ever copied.
     let chunks = shard::split(ir, shard_count(ir));
-    let mut objects = program_objects(&dir, &chunks, &asm_flags, tc);
+    let mut objects = program_objects(&dir, &chunks, &program_flags, tc);
     // The locale data this program reaches, sliced to it and compiled beside
     // its own object rather than shared. `NEXT-ICU.md` has the two axes; this
     // is the one worth 31.6 MB.
@@ -753,7 +765,7 @@ fn write_browser_host(exe: &Path) {
     // no `tsllvm:dom` never fetches it and every program has it to hand.
     for (from, to) in [("tsllvm.js", "tsllvm.js"), ("dom.js", "tsllvm-dom.js")] {
         let at = dir.join(to);
-        if let Err(e) = std::fs::copy(host.join(from), &at) {
+        if let Err(e) = copy_host(&host.join(from), &at) {
             fail(&format!("writing {}: {e}", at.display()));
         }
     }
@@ -769,6 +781,29 @@ fn write_browser_host(exe: &Path) {
     if let Err(e) = std::fs::write(&html, page) {
         fail(&format!("writing {}: {e}", html.display()));
     }
+}
+
+fn copy_host(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::fs::{File, OpenOptions};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut source = File::open(from)?;
+    let (staged, mut output) = loop {
+        let staged = to.with_extension(format!("stage-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        match OpenOptions::new().write(true).create_new(true).open(&staged) {
+            Ok(file) => break (staged, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let copied = std::io::copy(&mut source, &mut output);
+    drop(output);
+    // Other builds serve this directory while compiling. Replacing the inode
+    // keeps a reader on a complete module even when several builds update it.
+    let result = copied.and_then(|_| std::fs::rename(&staged, to));
+    if result.is_err() { let _ = std::fs::remove_file(&staged); }
+    result
 }
 
 /// binaryen's second pass over a core module, where the machine has it.
@@ -996,6 +1031,10 @@ fn build_via_mir(
     if let Some(e) = b.check_parallel(&bodies) {
         return Err(e);
     }
+    crate::inline::run(&mut bodies);
+    for body in &mut bodies { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
+    crate::integer::run(&mut bodies, &b.strings);
+    for body in &mut bodies { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
     // Before counting, because the spill of a live local into the frame is an
     // ordinary field store and the release pass has to see it as one. That is
     // what makes a dropped task release what it was holding.
@@ -1008,6 +1047,7 @@ fn build_via_mir(
         coro::split(body, &mut frames);
         // After the split, so the blocks it made are sealed too.
         coro::seal(body);
+        rc::clear_unreachable(body);
     }
     // What each container slot holds, so a store can release what it replaces.
     // Built after the split, because a coroutine frame grows a slot per local
@@ -1299,4 +1339,40 @@ fn line_col(src: &str, offset: usize) -> (usize, usize) {
         }
     }
     (line, col)
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn host_readers_keep_a_complete_module_during_replacement() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tsllvm-host-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("source.js");
+        let target = dir.join("tsllvm.js");
+        let old = vec![b'a'; 131_072];
+        let new = vec![b'b'; 65_536];
+        std::fs::write(&target, &old).unwrap();
+        std::fs::write(&source, &new).unwrap();
+        let mut reader = std::fs::File::open(&target).unwrap();
+        copy_host(&source, &target).unwrap();
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).unwrap();
+        assert_eq!(read, old);
+        assert_eq!(std::fs::read(&target).unwrap(), new);
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..100 { copy_host(&source, &target).unwrap(); }
+                });
+            }
+            for _ in 0..1_000 { assert_eq!(std::fs::read(&target).unwrap(), new); }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        drop_scratch(&dir);
+    }
 }

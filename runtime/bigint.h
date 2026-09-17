@@ -70,6 +70,7 @@ TsBigInt *ts_bigint_from_str(TsString *s);
 // is built once however many times the literal is evaluated.
 TsBigInt *ts_bigint_literal(TsBigInt **slot, TsString *digits);
 TsBigInt *ts_bigint_from_i64(int64_t v);
+TsBigInt *ts_bigint_from_i128_words(int64_t low, int64_t high);
 // The same bits unsigned, which is what a `BigUint64Array` reads.
 TsBigInt *ts_bigint_from_u64(int64_t v);
 // `BigInt(x)`, which refuses a number that is not an integer.
@@ -89,6 +90,7 @@ double ts_bigint_to_f64(TsBigInt *b);
 // The low 64 bits, two's complement, which is what a `BigInt64Array` stores
 // and what `DataView.setBigInt64` writes.
 int64_t ts_bigint_to_i64_wrap(TsBigInt *b);
+int64_t ts_bigint_word(TsBigInt *b, int64_t index);
 
 TsBigInt *ts_bigint_add(TsBigInt *a, TsBigInt *b);
 TsBigInt *ts_bigint_sub(TsBigInt *a, TsBigInt *b);

@@ -1,8 +1,9 @@
 //! `Math`, from the fdlibm V8 ships rather than from the machine's `libm`.
 
-use super::{Flag, Rt, rt};
+use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
+    rt("ts_f64_integer_bound", "i64", &["double", "i32"], f(Flag::NOUNWIND, Flag::PURE)),
     // `Object.is` over numbers. `===` answers differently for NaN and for the
     // two zeroes, and neither difference is a comparison the emitter can write.
     rt("ts_num_same_value", "i32", &["double", "double"], Flag::NOUNWIND),

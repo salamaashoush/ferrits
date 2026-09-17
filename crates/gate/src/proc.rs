@@ -2,6 +2,8 @@
 //!
 //! A hang is a failure rather than a hang: every process the gate starts is
 //! under a limit, and one that reaches it is killed and reported as timed out.
+//! On Unix each check owns a process group, so a timeout also stops its browser
+//! and other descendants that remain in that group.
 //! Output is captured to a file rather than a pipe, for two reasons. A program
 //! that writes more than a pipe holds blocks until somebody reads, and reading
 //! two pipes at once needs a thread each; and a comparison against node is of
@@ -159,6 +161,11 @@ pub fn run(
 
     let started = Instant::now();
     let mut output = Output::default();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -180,6 +187,11 @@ pub fn run(
             Err(e) => crate::fatal(&format!("waiting for a process: {e}")),
         }
         if started.elapsed() >= timeout {
+            #[cfg(unix)]
+            let _ = rustix::process::kill_process_group(
+                rustix::process::Pid::from_child(&child), rustix::process::Signal::KILL,
+            );
+            #[cfg(not(unix))]
             let _ = child.kill();
             let _ = child.wait();
             output.timed_out = true;
@@ -246,5 +258,66 @@ pub fn stream(cmd: &mut Command) -> bool {
             eprintln!("could not start {:?}: {e}", cmd.get_program());
             false
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn helper(role: &str, address: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "proc::tests::timeout_helper", "--nocapture"])
+            .env("TSLLVM_GATE_TIMEOUT_HELPER", role)
+            .env("TSLLVM_GATE_TIMEOUT_ADDRESS", address)
+            .stdout(Stdio::null()).stderr(Stdio::null());
+        cmd
+    }
+
+    #[test]
+    fn timeout_helper() {
+        let Ok(role) = std::env::var("TSLLVM_GATE_TIMEOUT_HELPER") else { return };
+        let address = std::env::var("TSLLVM_GATE_TIMEOUT_ADDRESS").unwrap();
+        if role == "parent" {
+            assert!(helper("child", &address).spawn().unwrap().wait().unwrap().success());
+        } else {
+            let mut connection = TcpStream::connect(address).unwrap();
+            connection.write_all(&[1]).unwrap();
+            let mut byte = [0];
+            assert_eq!(connection.read(&mut byte).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn timeout_stops_descendants_and_preserves_other_processes() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tsllvm-gate-timeout-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let scratch = Scratch { dir };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let mut other = helper("child", &address).spawn().unwrap();
+        let (mut other_connection, _) = listener.accept().unwrap();
+        other_connection.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut byte = [0];
+        other_connection.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [1]);
+
+        let output = run(&scratch, &mut helper("parent", &address), Stdin::Null, Capture::Split, Duration::from_secs(1));
+        listener.set_nonblocking(true).unwrap();
+        let (mut connection, _) = listener.accept().unwrap();
+        connection.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        connection.read_exact(&mut byte).unwrap();
+        let stopped = connection.read(&mut byte);
+        drop(connection);
+        let other_alive = other.try_wait().unwrap().is_none();
+        drop(other_connection);
+        assert!(other.wait().unwrap().success());
+        assert!(output.timed_out);
+        assert_eq!(output.signal, Some(9));
+        assert_eq!(stopped.unwrap(), 0);
+        assert!(other_alive);
     }
 }

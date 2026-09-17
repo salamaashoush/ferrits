@@ -14,6 +14,17 @@
 
 use super::*;
 
+pub(super) fn comparison(r: &mut dyn Ret) -> Result<Ty, String> {
+    if r.args().iter().take(2).any(|ty| ty.is_opt() || matches!(ty.inner(), Ty::Unknown | Ty::Sum(_))) {
+        for ty in r.args().iter().take(2) {
+            if !r.compatible(ty, &Ty::Unknown) {
+                return Err(format!("comparison cannot represent `{ty}` as unknown"));
+            }
+        }
+    }
+    Ok(Ty::Void)
+}
+
 members! {
     "assert" {
         // `ok(value)` is `assert(value)`, and node's message quotes the source
@@ -26,10 +37,10 @@ members! {
         // `==` and `===` are two operators rather than one with a flag, so
         // each pair is its own lowering arm and the loose one refuses a pair
         // of types JavaScript's coercion would decide at run time.
-        opt2 equal(_, _, Str) -> Void = Lower::Custom(crate::build::lower::assert::compare);
-        opt2 notEqual(_, _, Str) -> Void = Lower::Custom(crate::build::lower::assert::compare);
-        opt2 strictEqual(_, _, Str) -> Void = Lower::Custom(crate::build::lower::assert::compare);
-        opt2 notStrictEqual(_, _, Str) -> Void = Lower::Custom(crate::build::lower::assert::compare);
+        opt2 equal(_, _, Str) -> Void from comparison = Lower::Custom(crate::build::lower::assert::compare);
+        opt2 notEqual(_, _, Str) -> Void from comparison = Lower::Custom(crate::build::lower::assert::compare);
+        opt2 strictEqual(_, _, Str) -> Void from comparison = Lower::Custom(crate::build::lower::assert::compare);
+        opt2 notStrictEqual(_, _, Str) -> Void from comparison = Lower::Custom(crate::build::lower::assert::compare);
 
         // One walk with a flag and a sense. `util.isDeepStrictEqual` is the
         // same walk answering a boolean instead of throwing, and it is the
@@ -85,10 +96,10 @@ members! {
         opt1 ok(_, Str) -> Void = Lower::Custom(crate::build::lower::assert::truthy);
         opt0 fail(Str) -> Never = Lower::Custom(crate::build::lower::assert::fail);
         fn ifError(_) -> Void = Lower::Custom(crate::build::lower::assert::if_error);
-        opt2 equal(_, _, Str) -> Void = Lower::Custom(crate::build::lower::assert::compare);
-        opt2 notEqual(_, _, Str) -> Void = Lower::Custom(crate::build::lower::assert::compare);
-        opt2 strictEqual(_, _, Str) -> Void = Lower::Custom(crate::build::lower::assert::compare);
-        opt2 notStrictEqual(_, _, Str) -> Void =
+        opt2 equal(_, _, Str) -> Void from comparison = Lower::Custom(crate::build::lower::assert::compare);
+        opt2 notEqual(_, _, Str) -> Void from comparison = Lower::Custom(crate::build::lower::assert::compare);
+        opt2 strictEqual(_, _, Str) -> Void from comparison = Lower::Custom(crate::build::lower::assert::compare);
+        opt2 notStrictEqual(_, _, Str) -> Void from comparison =
             Lower::Custom(crate::build::lower::assert::compare);
         opt2 deepEqual(_, _, Str) -> Void = Lower::Custom(crate::build::lower::assert::deep);
         opt2 notDeepEqual(_, _, Str) -> Void = Lower::Custom(crate::build::lower::assert::deep);

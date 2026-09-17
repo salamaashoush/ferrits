@@ -168,7 +168,7 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                     ),
                 );
             };
-            let at = at + index as u32 / 32;
+            let at = at + index / 32;
             let (undef, ut, ur) = b.convert(
                 RValue::Use(Operand::Const(Const::Undef)),
                 Ty::Undef,

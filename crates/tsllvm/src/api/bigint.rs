@@ -41,8 +41,8 @@ members! {
         // The bits argument comes first, which is node's order and not the
         // one a reader guesses: `BigInt.asIntN(8, 255n)` is `-1n`.
         fn asIntN(Num, BigInt) -> BigInt =
-            Lower::Rt("ts_bigint_as_int_n", &[At(0), At(1)]);
+            Lower::Custom(crate::build::lower::bigint::truncate);
         fn asUintN(Num, BigInt) -> BigInt =
-            Lower::Rt("ts_bigint_as_uint_n", &[At(0), At(1)]);
+            Lower::Custom(crate::build::lower::bigint::truncate);
     }
 }

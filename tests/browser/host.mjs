@@ -31,6 +31,43 @@ function host() {
   return h;
 }
 
+test("stream output batches a burst without losing bytes before exit", (t) => {
+  t.mock.method(console, "log", () => {});
+  const h = host();
+  const posts = [];
+  h.post = (path, bytes) => posts.push({ path, bytes });
+  const bytes = new Uint8Array(128);
+  const expected = [];
+  for (let i = 0; i < 2000; i++) {
+    bytes.fill(65 + i % 26);
+    expected.push(bytes.slice());
+    h.write(1, bytes);
+  }
+  h.finish(7);
+  assert.equal(posts.at(-1).path, "/tsllvm/exit?code=7");
+  const output = posts.slice(0, -1);
+  assert.ok(output.length < 100, "output must not require a request per write");
+  assert.deepEqual(Buffer.concat(output.map(p => p.bytes)), Buffer.concat(expected));
+});
+
+test("stream switches retain order and an open page flushes each turn", async (t) => {
+  t.mock.method(console, "log", () => {});
+  t.mock.method(console, "error", () => {});
+  const h = host();
+  const posts = [];
+  h.post = (path, bytes) => posts.push([path, Array.from(bytes)]);
+  h.write(1, new Uint8Array([65]));
+  h.write(1, new Uint8Array([66]));
+  h.write(2, new Uint8Array([67]));
+  h.write(1, new Uint8Array([68]));
+  await Promise.resolve();
+  assert.deepEqual(posts, [
+    ["/tsllvm/out?fd=1", [65, 66]],
+    ["/tsllvm/out?fd=2", [67]],
+    ["/tsllvm/out?fd=1", [68]],
+  ]);
+});
+
 test("a once listener unregisters before invoking a synchronous callback", () => {
   const h = host();
   const target = new EventTarget();

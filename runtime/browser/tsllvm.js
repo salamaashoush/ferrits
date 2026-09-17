@@ -59,6 +59,10 @@ class Host {
     this.decoders = [null, new TextDecoder(), new TextDecoder()];
     this.lines = ["", "", ""];
     this.transport = Promise.resolve();
+    this.outputChunks = [];
+    this.outputBytes = 0;
+    this.outputFd = 1;
+    this.outputScheduled = false;
     this.timer = null;
     this.pending = 0;
     this.depth = 0;
@@ -491,6 +495,7 @@ class Host {
       if (tail) this.show(fd, tail);
       if (this.lines[fd]) this.show(fd, "\n");
     }
+    this.flushOutput();
     this.post(`/tsllvm/exit?code=${code}`, new Uint8Array(0));
     if (this.options.onExit) this.options.onExit(code);
   }
@@ -498,9 +503,34 @@ class Host {
   // --------------------------------------------------------------- output
 
   write(fd, bytes) {
-    this.post(`/tsllvm/out?fd=${fd}`, bytes.slice());
+    if (bytes.length === 0) return;
+    if (fd !== this.outputFd) this.flushOutput();
+    this.outputFd = fd;
+    this.outputChunks.push(bytes.slice());
+    this.outputBytes += bytes.length;
+    if (this.outputBytes >= 65536) this.flushOutput();
+    if (!this.outputScheduled) {
+      this.outputScheduled = true;
+      queueMicrotask(() => {
+        this.outputScheduled = false;
+        this.flushOutput();
+      });
+    }
     const text = this.decoders[fd].decode(bytes, { stream: true });
     if (text) this.show(fd, text);
+  }
+
+  flushOutput() {
+    if (this.outputBytes === 0) return;
+    const bytes = new Uint8Array(this.outputBytes);
+    let offset = 0;
+    for (const chunk of this.outputChunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.length;
+    }
+    this.outputChunks.length = 0;
+    this.outputBytes = 0;
+    this.post(`/tsllvm/out?fd=${this.outputFd}`, bytes);
   }
 
   // `?trace=loop`, which writes the loop's own turns and what each answered

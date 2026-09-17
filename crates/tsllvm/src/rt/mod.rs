@@ -56,6 +56,8 @@ impl Flag {
     /// holding it, which is `rc::mark_element_borrows`'s question and what
     /// `m.get(keys[i])` used to pay an increment and a decrement a turn for.
     pub const READONLY: Flag = Flag(1 << 8);
+    /// Terminates and depends only on its arguments, with no memory effects.
+    pub const PURE: Flag = Flag(1 << 9);
 
     pub fn has(self, f: Flag) -> bool {
         self.0 & f.0 != 0
@@ -398,6 +400,9 @@ pub fn declarations(used: &BTreeSet<&'static str>) -> String {
         }
         if r.flags.has(Flag::COLD) {
             attrs.push_str(" cold");
+        }
+        if r.flags.has(Flag::PURE) {
+            attrs.push_str(" memory(none) willreturn");
         }
         let _ = writeln!(
             out,

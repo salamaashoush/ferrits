@@ -14,8 +14,7 @@
 // ------------------------------------------------------------ magnitudes
 //
 // A magnitude is `n` limbs of 32 bits, little-endian, with no leading zero.
-// Everything below works on those and knows nothing about signs; the signed
-// operations are a layer on top, which is what keeps the borrow in one place.
+// Arithmetic works on magnitudes; signs are applied when results are packed.
 
 // The header comes from the bump allocator's size classes, as a string's
 // does: a value made and dropped per operation is a pop and a push there,
@@ -115,6 +114,17 @@ static TsBigInt *unpack(TsBigInt *b, TsBigInt *tmp) {
 }
 
 static TsBigInt *from_u128_mag(unsigned __int128 v);
+static TsBigInt *from_mag(TsBigInt *m, int32_t sign);
+
+static TsBigInt *from_u128(unsigned __int128 mag, int32_t sign) {
+  if (mag <= (unsigned __int128)TS_BIG_INLINE_MAX + (sign < 0)) {
+    int64_t value = (int64_t)mag;
+    return make_inline(sign < 0 ? -value : value);
+  }
+  TsBigInt *r = from_u128_mag(mag);
+  r->sign = sign;
+  return r;
+}
 
 // A 128-bit answer as a value: the word where it fits, the limbs where not.
 static TsBigInt *from_i128(__int128 v) {
@@ -233,10 +243,11 @@ static TsBigInt *from_u128_mag(unsigned __int128 v) {
 // value a program holds: an epoch in nanoseconds is sixty-one bits, and the
 // limb loops below cost `benchmarks/micro/temporal.ts` a fifth of its time
 // adding and multiplying two limbs by one.
-static TsBigInt *mag_add(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn) {
+static TsBigInt *mag_add(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn,
+                        int32_t sign) {
   uint64_t x, y;
   if (mag_u64(a, an, &x) && mag_u64(b, bn, &y)) {
-    return from_u128_mag((unsigned __int128)x + y);
+    return from_u128((unsigned __int128)x + y, sign);
   }
   int32_t n = (an > bn ? an : bn) + 1;
   TsBigInt *r = make(n);
@@ -249,13 +260,14 @@ static TsBigInt *mag_add(const uint32_t *a, int32_t an, const uint32_t *b, int32
     carry = v >> 32;
   }
   trim(r);
-  return r;
+  return from_mag(r, sign);
 }
 
 // `a` must be at least `b`, which every caller checks with `mag_cmp` first.
-static TsBigInt *mag_sub(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn) {
+static TsBigInt *mag_sub(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn,
+                        int32_t sign) {
   uint64_t x, y;
-  if (mag_u64(a, an, &x) && mag_u64(b, bn, &y)) return from_u64_mag(x - y);
+  if (mag_u64(a, an, &x) && mag_u64(b, bn, &y)) return from_u128(x - y, sign);
   TsBigInt *r = make(an);
   int64_t borrow = 0;
   for (int32_t i = 0; i < an; i++) {
@@ -269,15 +281,16 @@ static TsBigInt *mag_sub(const uint32_t *a, int32_t an, const uint32_t *b, int32
     r->limbs[i] = (uint32_t)v;
   }
   trim(r);
-  return r;
+  return from_mag(r, sign);
 }
 
-static TsBigInt *mag_mul(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn) {
+static TsBigInt *mag_mul(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn,
+                        int32_t sign) {
   uint64_t x, y;
   if (mag_u64(a, an, &x) && mag_u64(b, bn, &y)) {
-    return from_u128_mag((unsigned __int128)x * y);
+    return from_u128((unsigned __int128)x * y, sign);
   }
-  if (an == 0 || bn == 0) return make(0);
+  if (an == 0 || bn == 0) return make_inline(0);
   TsBigInt *r = make(an + bn);
   memset(r->limbs, 0, (size_t)(an + bn) * sizeof(uint32_t));
   for (int32_t i = 0; i < an; i++) {
@@ -290,7 +303,7 @@ static TsBigInt *mag_mul(const uint32_t *a, int32_t an, const uint32_t *b, int32
     r->limbs[i + bn] = (uint32_t)carry;
   }
   trim(r);
-  return r;
+  return from_mag(r, sign);
 }
 
 // Division, in three shapes: both sides in a machine word, a divisor of one
@@ -301,15 +314,15 @@ static TsBigInt *mag_mul(const uint32_t *a, int32_t an, const uint32_t *b, int32
 // milliseconds in the general path, dividing two-limb values by a one-limb one
 // three hundred times over per operation.
 static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t bn,
-                       TsBigInt **quot, TsBigInt **rem) {
+                       int32_t qsign, int32_t rsign, TsBigInt **quot, TsBigInt **rem) {
   // Both in a machine word, which the hardware divides in one instruction.
   // Either half may be left out, `/` wanting no remainder and `%` no
   // quotient, and building one to drop it is an allocation and a free per
   // operation.
   uint64_t x, y;
   if (mag_u64(a, an, &x) && mag_u64(b, bn, &y)) {
-    if (quot) *quot = from_u64_mag(x / y);
-    if (rem) *rem = from_u64_mag(x % y);
+    if (quot) *quot = from_u128(x / y, qsign);
+    if (rem) *rem = from_u128(x % y, rsign);
     return;
   }
   // A dividend in two words over a divisor in one, which is what a product
@@ -321,8 +334,8 @@ static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t
   unsigned __int128 wide;
   if (mag_u128(a, an, &wide) && mag_u64(b, bn, &y)) {
     unsigned __int128 q = wide / y;
-    if (quot) *quot = from_u128_mag(q);
-    if (rem) *rem = from_u64_mag((uint64_t)(wide - q * y));
+    if (quot) *quot = from_u128(q, qsign);
+    if (rem) *rem = from_u128(wide - q * y, rsign);
     return;
   }
   // A divisor of one limb, whatever the dividend: the same digit-by-digit
@@ -338,18 +351,18 @@ static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t
     }
     if (q) {
       trim(q);
-      *quot = q;
+      *quot = from_mag(q, qsign);
     }
-    if (rem) *rem = from_u64_mag(r);
+    if (rem) *rem = from_u128(r, rsign);
     return;
   }
   if (mag_cmp(a, an, b, bn) < 0) {
-    if (quot) *quot = make(0);
+    if (quot) *quot = make_inline(0);
     if (rem) {
       TsBigInt *r = make(an);
       memcpy(r->limbs, a, (size_t)an * sizeof(uint32_t));
       trim(r);
-      *rem = r;
+      *rem = from_mag(r, rsign);
     }
     return;
   }
@@ -449,11 +462,11 @@ static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t
   if (v != vframe) tsi_bump_free(v, (size_t)n * sizeof(uint32_t));
   if (q) {
     trim(q);
-    *quot = q;
+    *quot = from_mag(q, qsign);
   }
   if (r) {
     trim(r);
-    *rem = r;
+    *rem = from_mag(r, rsign);
   }
 }
 
@@ -473,7 +486,7 @@ static TsBigInt *from_mag(TsBigInt *m, int32_t sign) {
   if (mag_u64(m->limbs, m->nlimbs, &u) && u <= (uint64_t)TS_BIG_INLINE_MAX + (sign < 0)) {
     int64_t v = sign < 0 ? -(int64_t)(u - 1) - 1 : (int64_t)u;
     ts_bigint_drop(m);
-    return make_inline(m->sign == 0 ? 0 : v);
+    return make_inline(v);
   }
   return m;
 }
@@ -481,11 +494,14 @@ static TsBigInt *from_mag(TsBigInt *m, int32_t sign) {
 TsBigInt *ts_bigint_from_i64(int64_t v) {
   if (v >= TS_BIG_INLINE_MIN && v <= TS_BIG_INLINE_MAX) return make_inline(v);
   uint64_t u = v < 0 ? 0u - (uint64_t)v : (uint64_t)v;
-  TsBigInt *b = make(2);
-  b->limbs[0] = (uint32_t)u;
-  b->limbs[1] = (uint32_t)(u >> 32);
-  trim(b);
-  return from_mag(b, v < 0 ? -1 : 1);
+  TsBigInt *b = from_u64_mag(u);
+  b->sign = v < 0 ? -1 : 1;
+  return b;
+}
+
+TsBigInt *ts_bigint_from_i128_words(int64_t low, int64_t high) {
+  unsigned __int128 bits = (unsigned __int128)(uint64_t)high << 64 | (uint64_t)low;
+  return from_u128(high < 0 ? (unsigned __int128)0 - bits : bits, high < 0 ? -1 : 1);
 }
 
 // The same bits read the other way, which is what `BigUint64Array` loads and
@@ -493,11 +509,10 @@ TsBigInt *ts_bigint_from_i64(int64_t v) {
 // exactly as it is for every narrower width.
 TsBigInt *ts_bigint_from_u64(int64_t v) {
   uint64_t u = (uint64_t)v;
-  TsBigInt *b = make(2);
-  b->limbs[0] = (uint32_t)u;
-  b->limbs[1] = (uint32_t)(u >> 32);
-  trim(b);
-  return from_mag(b, 1);
+  if (u <= TS_BIG_INLINE_MAX) return make_inline((int64_t)u);
+  TsBigInt *b = from_u64_mag(u);
+  b->sign = 1;
+  return b;
 }
 
 // A value from a run of 64-bit words, which is the width Node-API states and
@@ -769,12 +784,12 @@ static TsBigInt *signed_add(TsBigInt *a, int32_t asign, TsBigInt *b, int32_t bsi
   if (asign == 0) return from_mag(copy_of(b), bsign);
   if (bsign == 0) return from_mag(copy_of(a), asign);
   if (asign == bsign) {
-    return from_mag(mag_add(a->limbs, a->nlimbs, b->limbs, b->nlimbs), asign);
+    return mag_add(a->limbs, a->nlimbs, b->limbs, b->nlimbs, asign);
   }
   int c = mag_cmp(a->limbs, a->nlimbs, b->limbs, b->nlimbs);
-  if (c == 0) return make(0);
-  if (c > 0) return from_mag(mag_sub(a->limbs, a->nlimbs, b->limbs, b->nlimbs), asign);
-  return from_mag(mag_sub(b->limbs, b->nlimbs, a->limbs, a->nlimbs), bsign);
+  if (c == 0) return make_inline(0);
+  if (c > 0) return mag_sub(a->limbs, a->nlimbs, b->limbs, b->nlimbs, asign);
+  return mag_sub(b->limbs, b->nlimbs, a->limbs, a->nlimbs, bsign);
 }
 
 // Each operation takes two words in the machine's own arithmetic first,
@@ -808,7 +823,7 @@ TsBigInt *ts_bigint_mul(TsBigInt *a, TsBigInt *b) {
   TsBigInt ta, tb;
   a = unpack(a, &ta);
   b = unpack(b, &tb);
-  return from_mag(mag_mul(a->limbs, a->nlimbs, b->limbs, b->nlimbs), a->sign * b->sign);
+  return mag_mul(a->limbs, a->nlimbs, b->limbs, b->nlimbs, a->sign * b->sign);
 }
 
 TsBigInt *ts_bigint_neg(TsBigInt *a) {
@@ -823,15 +838,15 @@ TsBigInt *ts_bigint_div(TsBigInt *a, TsBigInt *b) {
     int64_t y = inline_value(b);
     if (y == 0) tsi_throw_named("RangeError", "Division by zero");
     // `-2^62 / -1` is the one quotient of two words that is not one.
-    return from_i128((__int128)inline_value(a) / y);
+    return from_i128(inline_value(a) / y);
   }
   TsBigInt ta, tb;
   a = unpack(a, &ta);
   b = unpack(b, &tb);
   if (b->sign == 0) tsi_throw_named("RangeError", "Division by zero");
   TsBigInt *q;
-  mag_divmod(a->limbs, a->nlimbs, b->limbs, b->nlimbs, &q, NULL);
-  return from_mag(q, a->sign * b->sign);
+  mag_divmod(a->limbs, a->nlimbs, b->limbs, b->nlimbs, a->sign * b->sign, a->sign, &q, NULL);
+  return q;
 }
 
 TsBigInt *ts_bigint_rem(TsBigInt *a, TsBigInt *b) {
@@ -845,10 +860,10 @@ TsBigInt *ts_bigint_rem(TsBigInt *a, TsBigInt *b) {
   b = unpack(b, &tb);
   if (b->sign == 0) tsi_throw_named("RangeError", "Division by zero");
   TsBigInt *r;
-  mag_divmod(a->limbs, a->nlimbs, b->limbs, b->nlimbs, NULL, &r);
+  mag_divmod(a->limbs, a->nlimbs, b->limbs, b->nlimbs, a->sign * b->sign, a->sign, NULL, &r);
   // The remainder takes the sign of the dividend, which is what `%` does for
   // numbers here too and is not what a modulus would do.
-  return from_mag(r, a->sign);
+  return r;
 }
 
 TsBigInt *ts_bigint_pow(TsBigInt *a, TsBigInt *b) {
@@ -1004,82 +1019,72 @@ double ts_bigint_to_f64(TsBigInt *b) {
   return b->sign < 0 ? -v : v;
 }
 
-int64_t ts_bigint_to_i64_wrap(TsBigInt *b) {
-  if (is_inline(b)) return inline_value(b);
+static uint64_t low_u64(TsBigInt *b) {
+  if (is_inline(b)) return (uint64_t)inline_value(b);
   uint64_t u = 0;
   if (b->nlimbs > 0) u |= b->limbs[0];
   if (b->nlimbs > 1) u |= (uint64_t)b->limbs[1] << 32;
-  return b->sign < 0 ? -(int64_t)u : (int64_t)u;
+  return b->sign < 0 ? 0u - u : u;
+}
+
+int64_t ts_bigint_to_i64_wrap(TsBigInt *b) {
+  return (int64_t)low_u64(b);
+}
+
+int64_t ts_bigint_word(TsBigInt *b, int64_t index) {
+  if (index == 0) return (int64_t)low_u64(b);
+  if (is_inline(b)) return inline_value(b) < 0 ? -1 : 0;
+  int64_t at = index * 2;
+  uint64_t word = 0;
+  if (at < b->nlimbs) word = b->limbs[at];
+  if (at + 1 < b->nlimbs) word |= (uint64_t)b->limbs[at + 1] << 32;
+  if (b->sign >= 0) return (int64_t)word;
+  uint32_t lower = 0;
+  for (int64_t i = 0; i < at && i < b->nlimbs; i++) lower |= b->limbs[i];
+  return (int64_t)(~word + (lower == 0));
 }
 
 // ------------------------------------------------------------- bitwise
 //
 // Both sides are read as two's complement of unbounded width, so `-1n` is all
-// ones and `-1n & 5n` is `5n`. A negative value's limbs are `~(|v| - 1)`, and
-// that is computed once into a buffer rather than tracked as a borrow through
-// the loop, which is where this is easy to get wrong.
+// ones and `-1n & 5n` is `5n`. For a negative value, complementing the
+// magnitude and adding one carries only through its initial zero limbs.
 
-static uint32_t *twos(TsBigInt *a, int32_t n, uint32_t **owned) {
-  uint32_t *out = tsi_xalloc_k((size_t)n * sizeof(uint32_t), TS_K_MISC);
-  *owned = out;
-  if (a->sign >= 0) {
-    for (int32_t i = 0; i < n; i++) out[i] = i < a->nlimbs ? a->limbs[i] : 0;
-    return out;
-  }
-  int64_t borrow = 1;
-  for (int32_t i = 0; i < n; i++) {
-    int64_t v = (int64_t)(i < a->nlimbs ? a->limbs[i] : 0) - borrow;
-    if (v < 0) {
-      v += (int64_t)1 << 32;
-      borrow = 1;
-    } else {
-      borrow = 0;
-    }
-    out[i] = ~(uint32_t)v;
-  }
-  return out;
-}
-
-// The inverse: limbs in two's complement, and the sign the operation decided.
-static TsBigInt *from_twos(uint32_t *bits, int32_t n, int negative) {
-  TsBigInt *r = make(n);
-  if (!negative) {
-    memcpy(r->limbs, bits, (size_t)n * sizeof(uint32_t));
-    trim(r);
-    return from_mag(r, 1);
-  }
-  uint64_t carry = 1;
-  for (int32_t i = 0; i < n; i++) {
-    uint64_t v = (uint64_t)(~bits[i]) + carry;
-    r->limbs[i] = (uint32_t)v;
-    carry = v >> 32;
-  }
-  trim(r);
-  return from_mag(r, -1);
+static uint32_t twos_limb(const TsBigInt *a, int32_t i, uint64_t *carry) {
+  uint32_t limb = i < a->nlimbs ? a->limbs[i] : 0;
+  uint64_t value = (uint64_t)(limb ^ (a->sign < 0 ? UINT32_MAX : 0)) + *carry;
+  *carry = value >> 32;
+  return (uint32_t)value;
 }
 
 typedef enum { OP_AND, OP_OR, OP_XOR } BitOp;
 
 static TsBigInt *bitwise(TsBigInt *a, TsBigInt *b, BitOp op) {
   int32_t n = (a->nlimbs > b->nlimbs ? a->nlimbs : b->nlimbs) + 1;
-  uint32_t *oa;
-  uint32_t *ob;
-  uint32_t *ta = twos(a, n, &oa);
-  uint32_t *tb = twos(b, n, &ob);
-  uint32_t *out = tsi_xalloc_k((size_t)n * sizeof(uint32_t), TS_K_MISC);
   int an = a->sign < 0, bn = b->sign < 0;
   int negative = op == OP_AND ? (an && bn) : op == OP_OR ? (an || bn) : (an != bn);
-  for (int32_t i = 0; i < n; i++) {
-    out[i] = op == OP_AND   ? (ta[i] & tb[i])
-             : op == OP_OR  ? (ta[i] | tb[i])
-                            : (ta[i] ^ tb[i]);
+  if (op == OP_AND) {
+    if (!an) n = a->nlimbs;
+    if (!bn && b->nlimbs < n) n = b->nlimbs;
   }
-  TsBigInt *r = from_twos(out, n, negative);
-  tsi_stat_release((size_t)n * sizeof(uint32_t) * 3);
-  free(oa);
-  free(ob);
-  free(out);
-  return r;
+  uint32_t small[4];
+  TsBigInt *r = n > 4 ? make(n) : NULL;
+  uint32_t *out = r ? r->limbs : small;
+  uint64_t acarry = (uint64_t)an, bcarry = (uint64_t)bn, carry = (uint64_t)negative;
+  for (int32_t i = 0; i < n; i++) {
+    uint32_t x = twos_limb(a, i, &acarry), y = twos_limb(b, i, &bcarry);
+    uint32_t bits = op == OP_AND ? (x & y) : op == OP_OR ? (x | y) : (x ^ y);
+    uint64_t value = (uint64_t)(bits ^ (negative ? UINT32_MAX : 0)) + carry;
+    out[i] = (uint32_t)value;
+    carry = value >> 32;
+  }
+  if (!r) {
+    unsigned __int128 mag = 0;
+    for (int32_t i = n - 1; i >= 0; i--) mag = (mag << 32) | small[i];
+    return from_u128(mag, negative ? -1 : 1);
+  }
+  trim(r);
+  return from_mag(r, negative ? -1 : 1);
 }
 
 // Two words are two's complement of unbounded width already, their top two
@@ -1110,17 +1115,24 @@ TsBigInt *ts_bigint_not(TsBigInt *a) {
   return r;
 }
 
-// How far a shift may go before it is a request for more memory than a program
-// could want. Node throws for these rather than trying.
+// Bound allocations made by left shifts. Right shifts never grow the value.
 #define TS_SHIFT_MAX 1000000000
 
-static int64_t shift_count(TsBigInt *b) {
-  TsBigInt tmp;
-  b = unpack(b, &tmp);
-  if (b->nlimbs > 1) tsi_throw_named("RangeError", "Maximum BigInt size exceeded");
-  int64_t n = b->nlimbs ? b->limbs[0] : 0;
-  if (n > TS_SHIFT_MAX) tsi_throw_named("RangeError", "Maximum BigInt size exceeded");
-  return b->sign < 0 ? -n : n;
+static int64_t shift_count(TsBigInt *a, TsBigInt *b, bool left) {
+  if (is_inline(b)) {
+    int64_t n = inline_value(b);
+    if (left ? n <= TS_SHIFT_MAX : n >= -TS_SHIFT_MAX) return n;
+  } else {
+    uint64_t magnitude = b->nlimbs ? b->limbs[0] : 0;
+    if (b->nlimbs == 2) magnitude |= (uint64_t)b->limbs[1] << 32;
+    if (b->nlimbs > 2) magnitude = UINT64_MAX;
+    if (left != (b->sign >= 0) || magnitude <= TS_SHIFT_MAX) {
+      int64_t n = magnitude > INT64_MAX ? INT64_MAX : (int64_t)magnitude;
+      return b->sign < 0 ? -n : n;
+    }
+  }
+  if (is_inline(a) ? inline_value(a) == 0 : a->sign == 0) return 0;
+  tsi_throw_named("RangeError", "Maximum BigInt size exceeded");
 }
 
 static TsBigInt *shl_bits(TsBigInt *a, int64_t bits) {
@@ -1138,38 +1150,39 @@ static TsBigInt *shl_bits(TsBigInt *a, int64_t bits) {
   return from_mag(r, a->sign);
 }
 
-// The magnitude shifted right, which is the whole of a non-negative shift and
-// half of a negative one.
-static TsBigInt *shr_mag(TsBigInt *a, int64_t bits) {
+// A negative right shift floors: discarded nonzero bits round its magnitude up.
+static TsBigInt *shr_bits(TsBigInt *a, int64_t bits) {
+  if (bits / 32 >= a->nlimbs) return make_inline(a->sign < 0 ? -1 : 0);
   int32_t limbs = (int32_t)(bits / 32), rest = (int32_t)(bits % 32);
-  if (limbs >= a->nlimbs) return make(0);
   int32_t n = a->nlimbs - limbs;
-  TsBigInt *r = make(n);
+  uint64_t carry = 0;
+  if (a->sign < 0) {
+    uint32_t discarded = rest ? a->limbs[limbs] & ((1u << rest) - 1) : 0;
+    for (int32_t i = 0; i < limbs; i++) discarded |= a->limbs[i];
+    carry = discarded != 0;
+  }
+  int extra = carry && rest == 0;
+  for (int32_t i = limbs; extra && i < a->nlimbs; i++) extra = a->limbs[i] == UINT32_MAX;
+  uint32_t small[3];
+  TsBigInt *r = n <= 2 ? NULL : make(n + extra);
+  uint32_t *out = r ? r->limbs : small;
   for (int32_t i = 0; i < n; i++) {
     uint64_t v = a->limbs[i + limbs] >> rest;
     if (rest && i + limbs + 1 < a->nlimbs) {
       v |= (uint64_t)a->limbs[i + limbs + 1] << (32 - rest);
     }
-    r->limbs[i] = (uint32_t)v;
+    uint64_t rounded = (uint64_t)(uint32_t)v + carry;
+    out[i] = (uint32_t)rounded;
+    carry = rounded >> 32;
+  }
+  if (extra) out[n] = (uint32_t)carry;
+  if (!r) {
+    unsigned __int128 value = 0;
+    for (int32_t i = n + extra - 1; i >= 0; i--) value = (value << 32) | out[i];
+    return from_i128(a->sign < 0 ? -(__int128)value : (__int128)value);
   }
   trim(r);
-  return r;
-}
-
-// Right by a non-negative count, which is the half `<<` reaches with a
-// negative one.
-static TsBigInt *shr_bits(TsBigInt *a, int64_t n) {
-  if (a->sign >= 0) return from_mag(shr_mag(a, n), a->sign);
-  // Arithmetic, so a negative value shifts toward -1 and not toward zero:
-  // `-5n >> 1n` is `-3n`. That is `-(((|a| - 1) >> n) + 1)`.
-  TsBigInt *one = from_u32(1);
-  TsBigInt *less = mag_sub(a->limbs, a->nlimbs, one->limbs, one->nlimbs);
-  TsBigInt *sh = shr_mag(less, n);
-  TsBigInt *more = mag_add(sh->limbs, sh->nlimbs, one->limbs, one->nlimbs);
-  ts_bigint_drop(one);
-  ts_bigint_drop(less);
-  ts_bigint_drop(sh);
-  return from_mag(more, -1);
+  return from_mag(r, a->sign);
 }
 
 // A negative count reverses the direction, which is what the specification
@@ -1188,8 +1201,9 @@ static TsBigInt *shift_word(int64_t v, int64_t n) {
   return from_i128((__int128)bits);
 }
 
-TsBigInt *ts_bigint_shl(TsBigInt *a, TsBigInt *b) {
-  int64_t n = shift_count(b);
+static TsBigInt *shift(TsBigInt *a, TsBigInt *b, bool left) {
+  int64_t n = shift_count(a, b, left);
+  if (!left) n = -n;
   if (is_inline(a)) {
     TsBigInt *r = shift_word(inline_value(a), n);
     if (r) return r;
@@ -1199,16 +1213,9 @@ TsBigInt *ts_bigint_shl(TsBigInt *a, TsBigInt *b) {
   return n >= 0 ? shl_bits(a, n) : shr_bits(a, -n);
 }
 
-TsBigInt *ts_bigint_shr(TsBigInt *a, TsBigInt *b) {
-  int64_t n = shift_count(b);
-  if (is_inline(a)) {
-    TsBigInt *r = shift_word(inline_value(a), -n);
-    if (r) return r;
-  }
-  TsBigInt ta;
-  a = unpack(a, &ta);
-  return n >= 0 ? shr_bits(a, n) : shl_bits(a, -n);
-}
+TsBigInt *ts_bigint_shl(TsBigInt *a, TsBigInt *b) { return shift(a, b, true); }
+
+TsBigInt *ts_bigint_shr(TsBigInt *a, TsBigInt *b) { return shift(a, b, false); }
 
 // ------------------------------------------------------- fixed width
 //
@@ -1219,15 +1226,12 @@ static TsBigInt *low_bits(TsBigInt *a, int64_t bits) {
   TsBigInt tmp;
   a = unpack(a, &tmp);
   int32_t n = (int32_t)((bits + 31) / 32);
-  uint32_t *owned;
-  uint32_t *t = twos(a, n + 1, &owned);
   TsBigInt *r = make(n);
-  for (int32_t i = 0; i < n; i++) r->limbs[i] = t[i];
+  uint64_t carry = a->sign < 0;
+  for (int32_t i = 0; i < n; i++) r->limbs[i] = twos_limb(a, i, &carry);
   int32_t rest = (int32_t)(bits % 32);
   if (rest && n > 0) r->limbs[n - 1] &= (1u << rest) - 1;
   trim(r);
-  tsi_stat_release((size_t)(n + 1) * sizeof(uint32_t));
-  free(owned);
   return from_mag(r, 1);
 }
 
@@ -1240,13 +1244,25 @@ static int64_t bits_arg(double bits) {
 
 TsBigInt *ts_bigint_as_uint_n(double bits, TsBigInt *a) {
   int64_t n = bits_arg(bits);
-  if (n == 0) return make(0);
+  if (n == 0) return make_inline(0);
+  if (n <= 64) {
+    uint64_t u = low_u64(a);
+    if (n < 64) u &= ((uint64_t)1 << n) - 1;
+    return from_i128((__int128)u);
+  }
   return low_bits(a, n);
 }
 
 TsBigInt *ts_bigint_as_int_n(double bits, TsBigInt *a) {
   int64_t n = bits_arg(bits);
-  if (n == 0) return make(0);
+  if (n == 0) return make_inline(0);
+  if (n <= 64) {
+    uint64_t u = low_u64(a);
+    if (n < 64) u &= ((uint64_t)1 << n) - 1;
+    __int128 v = (__int128)u;
+    if (u & ((uint64_t)1 << (n - 1))) v -= (__int128)1 << n;
+    return from_i128(v);
+  }
   TsBigInt *u = low_bits(a, n);
   // Set means negative, and the value is what it is less two to the width.
   int32_t top = (int32_t)((n - 1) / 32);
@@ -1280,11 +1296,8 @@ TsString *ts_bigint_inspect(TsBigInt *b) {
 
 // A literal, parsed once and kept.
 //
-// The digits are a constant the emitter cannot fold, having no
-// arbitrary-precision arithmetic of its own, and the slot is what makes
-// "parsed once" true rather than "parsed once per evaluation": a literal in a
-// loop was a parse, an allocation and a free on every iteration. The value is
-// persistent, so the counting around it is a pair of no-ops as well.
+// The slot makes literal and folded values parse once rather than on every
+// evaluation. The value is persistent, so counting it is a pair of no-ops.
 TsBigInt *ts_bigint_literal(TsBigInt **slot, TsString *digits) {
   TsBigInt *v = *slot;
   if (v) return v;

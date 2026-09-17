@@ -168,6 +168,54 @@ pub struct Body {
 
 pub const ENTRY: BlockId = 0;
 
+pub fn uninitialised_reads(body: &Body) -> HashSet<LocalId> {
+    let words = body.locals.len().div_ceil(64);
+    let mut incoming = vec![vec![0u64; words]; body.blocks.len()];
+    incoming[ENTRY as usize].fill(u64::MAX);
+    let clear = |bits: &mut [u64], l: LocalId| bits[l as usize / 64] &= !(1u64 << (l % 64));
+    for &p in &body.params { clear(&mut incoming[ENTRY as usize], p); }
+    let mut reached = vec![false; body.blocks.len()];
+    reached[ENTRY as usize] = true;
+    let mut work = vec![ENTRY];
+    while let Some(at) = work.pop() {
+        let block = &body.blocks[at as usize];
+        let mut out = incoming[at as usize].clone();
+        for stmt in &block.stmts {
+            if let Some(l) = crate::rc::statement_effects(&stmt.kind).1 { clear(&mut out, l); }
+        }
+        for next in block.term.successors() {
+            let mut edge = out.clone();
+            if let Term::Call { ret, .. } | Term::Await { ret, .. } = &block.term
+                && *ret == next
+                && let Some(l) = crate::rc::terminator_writes(&block.term)
+            { clear(&mut edge, l); }
+            let mut changed = !reached[next as usize];
+            for (to, from) in incoming[next as usize].iter_mut().zip(edge) {
+                changed |= *to | from != *to;
+                *to |= from;
+            }
+            if changed { reached[next as usize] = true; work.push(next); }
+        }
+    }
+    let mut result = HashSet::default();
+    for (index, block) in body.blocks.iter().enumerate() {
+        if !reached[index] { continue; }
+        let mut bits = incoming[index].clone();
+        let note = |bits: &[u64], reads: Vec<LocalId>, result: &mut HashSet<LocalId>| {
+            for l in reads {
+                if bits[l as usize / 64] & (1u64 << (l % 64)) != 0 { result.insert(l); }
+            }
+        };
+        for stmt in &block.stmts {
+            let (reads, writes) = crate::rc::statement_effects(&stmt.kind);
+            note(&bits, reads, &mut result);
+            if let Some(l) = writes { clear(&mut bits, l); }
+        }
+        note(&bits, crate::rc::terminator_reads(&block.term), &mut result);
+    }
+    result
+}
+
 impl Body {
     pub fn new(name: String, ret: (Ty, Repr)) -> Body {
         Body {
@@ -694,7 +742,7 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
                 operand_names(a, out);
             }
         }
-        RValue::ConcatN(parts) | RValue::AppendN(parts) => {
+        RValue::ConcatN(parts) | RValue::AppendN(parts) | RValue::Integer { args: parts, .. } => {
             for p in parts {
                 operand_names(p, out);
             }
@@ -900,7 +948,7 @@ pub struct EnvSlot {
     pub cell: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub term: Term,
@@ -1092,11 +1140,8 @@ pub enum Const {
     /// Where a `bigint` literal's value is kept, by the index of the string
     /// its digits interned to.
     ///
-    /// A literal is a constant the emitter cannot fold, having no
-    /// arbitrary-precision arithmetic of its own, so it is parsed once at run
-    /// time and kept. The slot is what makes "once" true: without it a literal
-    /// in a loop was parsed on every iteration, which is an allocation and a
-    /// free per digit.
+    /// Literal and folded values share this storage. The slot makes parsing
+    /// happen once per program instead of once per evaluation in a loop.
     BigIntSlot(u32),
     /// Where a formatter built from constants is kept, by the index of the
     /// string its locale and skeleton interned to.
@@ -1157,9 +1202,27 @@ pub enum ClosureKind {
 }
 
 #[derive(Debug, Clone)]
+pub struct IntegerExpr {
+    pub width: u32,
+    pub op: IntegerOp,
+}
+
+#[derive(Debug, Clone)]
+pub enum IntegerOp {
+    Words { low: usize, high: Option<usize> },
+    Binary(BinOp, Box<IntegerExpr>, Box<IntegerExpr>),
+    Unary { negate: bool, value: Box<IntegerExpr> },
+    Shift { right: i64, value: Box<IntegerExpr> },
+    ArithmeticShift { right: u32, value: Box<IntegerExpr> },
+    DynamicShift { right: bool, value: Box<IntegerExpr>, count: Box<IntegerExpr> },
+    Truncate(Box<IntegerExpr>),
+}
+
+#[derive(Debug, Clone)]
 pub enum RValue {
     Use(Operand),
     Binary(BinOp, Operand, Operand),
+    Integer { expr: Box<IntegerExpr>, args: Vec<Operand>, signed: bool },
     Unary(UnOp, Operand),
     /// A cast between machine representations of `number`.
     Cast { op: CastOp, val: Operand },
@@ -1427,7 +1490,7 @@ pub enum Callee {
     Foreign { ptr: Operand, sig: Box<crate::ty::ForeignSig> },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Term {
     Goto(BlockId),
     If {
@@ -1837,6 +1900,7 @@ impl std::fmt::Display for RValue {
             RValue::FromBits(o, t) => write!(f, "{t}::from_bits({o})"),
             RValue::Call { func, args } => write!(f, "call {func:?}({})", join(args)),
             RValue::ConcatN(xs) => write!(f, "concat({})", join(xs)),
+            RValue::Integer { expr, args, signed } => write!(f, "integer(signed={signed}, {expr:?}, {})", join(args)),
             RValue::AppendN(xs) => write!(f, "append({})", join(xs)),
         }
     }
