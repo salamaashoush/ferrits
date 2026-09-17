@@ -540,19 +540,20 @@ impl<'a> Emitter<'a> {
         // zero, which is what marks them persistent so a release leaves them
         // alone rather than faulting on a write.
         for (i, s) in self.strings.iter().enumerate() {
-            let bytes = s.as_bytes();
+            // The bytes the runtime holds, which are the text's own but for
+            // half a surrogate pair: `ty::LONE` has how a name carries one.
+            let (bytes, units) = crate::ty::wtf8(s);
             let _ = writeln!(
                 m,
                 "@.sdata.{i} = private unnamed_addr constant [{} x i8] c\"{}\\00\"",
                 bytes.len() + 1,
-                escape(bytes)
+                escape(&bytes)
             );
             let _ = writeln!(
                 m,
-                "@.str.{i} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @.sdata.{i}, ptr null, ptr null, i64 {}, i32 {}, i32 0 }}, align 16",
+                "@.str.{i} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @.sdata.{i}, ptr null, ptr null, i64 {units}, i32 {}, i32 0 }}, align 16",
                 bytes.len(),
-                s.encode_utf16().count(),
-                str_hash(bytes) as i32
+                str_hash(&bytes) as i32
             );
         }
 

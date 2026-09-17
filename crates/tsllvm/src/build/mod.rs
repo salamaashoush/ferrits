@@ -15,7 +15,6 @@
 #![allow(dead_code)]
 
 
-use std::fmt::Write as _;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use oxc_ast::ast::*;
 use oxc_semantic::Semantic;
@@ -645,27 +644,7 @@ fn is_bitwise(op: BinOp) -> bool {
     )
 }
 
-fn json_quoted(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 2);
-    out.push('"');
-    for c in name.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+use crate::ty::json_quoted;
 
 pub(in crate::build) fn json_key_order(sh: &crate::infer::Shape) -> Vec<String> {
     if sh.keys.is_empty() {

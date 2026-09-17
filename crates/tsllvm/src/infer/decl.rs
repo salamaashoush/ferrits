@@ -10159,7 +10159,7 @@ fn enum_constant(
 /// The text of a string literal, where the expression is one.
 pub(super) fn string_literal(e: &Expression<'_>) -> Option<String> {
     match e {
-        Expression::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        Expression::StringLiteral(s) => Some(crate::ty::lone_spelled(s.value.as_str(), s.lone_surrogates)),
         Expression::ParenthesizedExpression(p) => string_literal(&p.expression),
         _ => None,
     }
@@ -10439,7 +10439,7 @@ pub fn field_name(key: &PropertyKey<'_>) -> Option<String> {
 pub fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
-        PropertyKey::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        PropertyKey::StringLiteral(s) => Some(crate::ty::lone_spelled(s.value.as_str(), s.lone_surrogates)),
         PropertyKey::NumericLiteral(number) => Some(number.value.to_js_string()),
         // The two well-known symbols a loop reads, and only those. A symbol is
         // not a value here, so this is not a computed name being evaluated: it

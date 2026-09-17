@@ -3240,8 +3240,123 @@ pub enum FunctionKind {
     NonConstructor,
 }
 
+/// A lone surrogate inside one of the compiler's own strings.
+///
+/// A property name may hold half a surrogate pair, `{ "\uD800": 1 }` being
+/// legal JavaScript, and a Rust `String` cannot: it is UTF-8 and a surrogate
+/// has no encoding there. So a name carries one as `LONE` followed by its four
+/// hex digits, which compares and hashes like any other text while compiling,
+/// and `wtf8` writes the real thing where a constant goes into the program:
+/// the three bytes the runtime's strings hold one as.
+///
+/// `LONE` is U+10FFFF, a noncharacter no decoder produces, where the parser's
+/// own marker is U+FFFD, which every lossy decoder produces. Text holding
+/// U+10FFFF followed by four hex digits naming a surrogate reads as one too;
+/// nothing else does.
+pub const LONE: char = '\u{10FFFF}';
+
+/// A string literal's value in the spelling above. `flagged` is the parser's
+/// word that the value holds its own marker, U+FFFD and four hex digits, with
+/// a real U+FFFD written as `fffd`.
+pub fn lone_spelled(value: &str, flagged: bool) -> String {
+    if !flagged {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find('\u{FFFD}') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + '\u{FFFD}'.len_utf8()..];
+        let Some(digits) = after.get(..4) else {
+            out.push('\u{FFFD}');
+            rest = after;
+            continue;
+        };
+        if digits.eq_ignore_ascii_case("fffd") {
+            out.push('\u{FFFD}');
+        } else {
+            out.push(LONE);
+            out.push_str(digits);
+        }
+        rest = &after[4..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The surrogate `LONE` and the four digits at the head of `text` name.
+fn lone_at(text: &str) -> Option<u32> {
+    let digits = text.strip_prefix(LONE)?.get(..4)?;
+    u32::from_str_radix(digits, 16).ok().filter(|unit| (0xD800..=0xDFFF).contains(unit))
+}
+
+/// The bytes a constant is written as, and how many UTF-16 units it is.
+pub fn wtf8(text: &str) -> (Vec<u8>, usize) {
+    if !text.contains(LONE) {
+        return (text.as_bytes().to_vec(), text.encode_utf16().count());
+    }
+    let (mut bytes, mut units) = (Vec::with_capacity(text.len()), 0);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if let Some(unit) = lone_at(rest) {
+            bytes.extend([0xE0 | (unit >> 12) as u8, 0x80 | ((unit >> 6) & 0x3F) as u8, 0x80 | (unit & 0x3F) as u8]);
+            units += 1;
+            rest = &rest[LONE.len_utf8() + 4..];
+            continue;
+        }
+        let mut buffer = [0u8; 4];
+        bytes.extend(c.encode_utf8(&mut buffer).as_bytes());
+        units += c.len_utf16();
+        rest = &rest[c.len_utf8()..];
+    }
+    (bytes, units)
+}
+
+/// A property name as `JSON.stringify` writes it, quotes included.
+pub fn json_quoted(name: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('"');
+    let mut rest = name;
+    while let Some(c) = rest.chars().next() {
+        // Half a pair is written as the escape it is, the way node writes it.
+        if let Some(unit) = lone_at(rest) {
+            let _ = write!(out, "\\u{unit:04x}");
+            rest = &rest[LONE.len_utf8() + 4..];
+            continue;
+        }
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lone_surrogate_is_three_bytes_and_one_unit() {
+        let name = super::lone_spelled("a\u{FFFD}d800\u{FFFD}fffd", true);
+        assert_eq!(name, format!("a{}d800{}", super::LONE, '\u{FFFD}'));
+        let (bytes, units) = super::wtf8(&name);
+        assert_eq!(bytes, [b'a', 0xED, 0xA0, 0x80, 0xEF, 0xBF, 0xBD]);
+        assert_eq!(units, 3);
+        assert_eq!(super::json_quoted(&name), "\"a\\ud800\u{FFFD}\"");
+        assert_eq!(super::wtf8("\u{FFFD}d800").1, 5);
+    }
+
     use super::{FnTy, Ty};
     use std::collections::{BTreeSet, HashSet};
 

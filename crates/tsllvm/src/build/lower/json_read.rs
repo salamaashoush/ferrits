@@ -635,8 +635,11 @@ impl<'a> Builder<'a> {
         let layout = self.a.shapes[shape as usize].fields.clone();
         let mut table = String::new();
         for field in &layout {
-            table.push(char::from((field.name.len() >> 7) as u8));
-            table.push(char::from((field.name.len() & 127) as u8));
+            // The length of the name as the document spells it, which is its
+            // bytes in the program and not in the compiler: `ty::LONE`.
+            let length = crate::ty::wtf8(&field.name).0.len();
+            table.push(char::from((length >> 7) as u8));
+            table.push(char::from((length & 127) as u8));
             table.push_str(&field.name);
         }
         let names = Operand::Const(Const::Str(self.intern(&table)));
