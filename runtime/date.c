@@ -220,13 +220,22 @@ static int64_t floor_mod(int64_t a, int64_t b) { return a - floor_div(a, b) * b;
 // UTC, which is what node under a host with no zone answers too.
 //
 // The reader is the version 2 block of the file, sixty-four bit transition
-// times, and it keeps the transitions and each one's offset. The footer's
-// POSIX rule for instants past the last transition is not read: a table
-// built this decade carries transitions to 2037, and past that the last
-// offset holds, which is a wrong answer for a summer date in 2040 and the
-// same wrong answer the version 1 readers gave.
+// times, and it keeps the transitions and each one's offset. Past the last of
+// them the answer is the footer's: a table built this decade carries
+// transitions to 2037 and then a POSIX `TZ` rule, `CET-1CEST,M3.5.0,M10.5.0/3`,
+// saying how every later year goes. Holding the last offset instead put a
+// September in 2040, and the last day a date can name, an hour out.
 #include <stdio.h>
 #include <stdlib.h>
+
+// When a rule's change happens: the `d`-th weekday of week `w` of month `m`,
+// or a day of the year counted with or without the leap day, at `time`
+// seconds into it by the clock in force before the change.
+typedef struct {
+  int kind;  // 'M', 'J', or 0 for a plain day number
+  int m, w, d;
+  int32_t time;
+} ZoneChange;
 
 static struct {
   int loaded;
@@ -234,7 +243,79 @@ static struct {
   int64_t *at;
   int32_t *off;
   int32_t first;
+  int ruled, daylight;
+  int32_t std_off, dst_off;
+  ZoneChange start, end;
 } wasi_zone;
+
+// `[+-]hh[:mm[:ss]]`, in seconds.
+static const char *zone_hms(const char *p, int32_t *out) {
+  int sign = 1;
+  if (*p == '+' || *p == '-') sign = *p++ == '-' ? -1 : 1;
+  int32_t part[3] = {0, 0, 0};
+  for (int i = 0; i < 3; i++) {
+    if (*p < '0' || *p > '9') return NULL;
+    while (*p >= '0' && *p <= '9') part[i] = part[i] * 10 + (*p++ - '0');
+    if (*p != ':') break;
+    p++;
+  }
+  *out = sign * (part[0] * 3600 + part[1] * 60 + part[2]);
+  return p;
+}
+
+// An abbreviation, which is letters or anything between angle brackets.
+static const char *zone_name(const char *p) {
+  if (*p == '<') {
+    while (*p && *p != '>') p++;
+    return *p ? p + 1 : NULL;
+  }
+  const char *from = p;
+  while ((*p | 0x20) >= 'a' && (*p | 0x20) <= 'z') p++;
+  return p - from >= 3 ? p : NULL;
+}
+
+static const char *zone_change(const char *p, ZoneChange *out) {
+  *out = (ZoneChange){0, 0, 0, 0, 7200};
+  if (*p == 'M') {
+    out->kind = 'M';
+    int *field[3] = {&out->m, &out->w, &out->d};
+    for (int i = 0; i < 3; i++) {
+      p++;
+      if (*p < '0' || *p > '9') return NULL;
+      while (*p >= '0' && *p <= '9') *field[i] = *field[i] * 10 + (*p++ - '0');
+      if (i < 2 && *p != '.') return NULL;
+    }
+    if (out->m < 1 || out->m > 12 || out->w < 1 || out->w > 5 || out->d > 6) return NULL;
+  } else {
+    if (*p == 'J') {
+      out->kind = 'J';
+      p++;
+    }
+    if (*p < '0' || *p > '9') return NULL;
+    while (*p >= '0' && *p <= '9') out->d = out->d * 10 + (*p++ - '0');
+  }
+  if (*p == '/') p = zone_hms(p + 1, &out->time);
+  return p;
+}
+
+// The footer's rule. The sign is POSIX's, which counts west of Greenwich, so
+// `CET-1` is an hour east; daylight time is an hour on where it names none.
+static void zone_rule(const char *p) {
+  int32_t west;
+  if (!(p = zone_name(p)) || !(p = zone_hms(p, &west))) return;
+  wasi_zone.std_off = -west;
+  wasi_zone.ruled = 1;
+  if (!*p) return;
+  if (!(p = zone_name(p))) return;
+  wasi_zone.dst_off = wasi_zone.std_off + 3600;
+  if (*p && *p != ',') {
+    if (!(p = zone_hms(p, &west))) return;
+    wasi_zone.dst_off = -west;
+  }
+  if (*p != ',' || !(p = zone_change(p + 1, &wasi_zone.start))) return;
+  if (*p != ',' || !zone_change(p + 1, &wasi_zone.end)) return;
+  wasi_zone.daylight = 1;
+}
 
 static uint32_t be32(const unsigned char *p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
@@ -315,13 +396,58 @@ static void wasi_zone_load(void) {
     wasi_zone.n = times;
     wasi_zone.at = at;
     wasi_zone.off = off;
+    // The footer: a newline, the rule, a newline, after everything the header
+    // counted.
+    const unsigned char *foot = body + need;
+    if (foot < end && *foot == '\n') {
+      char rule[128];
+      size_t k = 0;
+      for (foot++; foot < end && *foot != '\n' && k + 1 < sizeof rule; foot++) rule[k++] = (char)*foot;
+      rule[k] = 0;
+      zone_rule(rule);
+    }
     break;
   }
   free(buf);
 }
 
+// The instant of one of a year's two changes, as seconds of local time from
+// the epoch, by the clock in force before it.
+static int64_t zone_change_at(const ZoneChange *c, int64_t year) {
+  int64_t day;
+  if (c->kind == 'M') {
+    int64_t first = days_from_civil(year, c->m, 1);
+    int64_t weekday = (first % 7 + 11) % 7;
+    day = first + (c->d - weekday + 7) % 7 + 7 * (c->w - 1);
+    // Week five is the last of the month, however many it has.
+    int64_t next = c->m == 12 ? days_from_civil(year + 1, 1, 1) : days_from_civil(year, c->m + 1, 1);
+    while (day >= next) day -= 7;
+  } else {
+    int leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    day = days_from_civil(year, 1, 1) + c->d - (c->kind == 'J');
+    // A Julian day never names the twenty-ninth of February.
+    if (c->kind == 'J' && leap && c->d >= 60) day++;
+  }
+  return day * 86400 + c->time;
+}
+
+static int64_t zone_ruled_offset(int64_t epoch_s) {
+  if (!wasi_zone.daylight) return wasi_zone.std_off;
+  int64_t y, m, d;
+  civil_from_days(floor_div(epoch_s + wasi_zone.std_off, 86400), &y, &m, &d);
+  int64_t start = zone_change_at(&wasi_zone.start, y) - wasi_zone.std_off;
+  int64_t end = zone_change_at(&wasi_zone.end, y) - wasi_zone.dst_off;
+  // South of the equator the year starts in daylight time and the two
+  // changes come the other way round.
+  int daylight = start < end ? epoch_s >= start && epoch_s < end : !(epoch_s >= end && epoch_s < start);
+  return daylight ? wasi_zone.dst_off : wasi_zone.std_off;
+}
+
 static int64_t os_offset(int64_t epoch_s) {
   if (!wasi_zone.loaded) wasi_zone_load();
+  if (wasi_zone.ruled && (wasi_zone.n == 0 || epoch_s >= wasi_zone.at[wasi_zone.n - 1])) {
+    return zone_ruled_offset(epoch_s);
+  }
   if (wasi_zone.n == 0) return wasi_zone.loaded ? wasi_zone.first : 0;
   int64_t lo = 0, hi = wasi_zone.n;
   while (lo < hi) {
