@@ -45,9 +45,9 @@ sum() { "$@" 2>/dev/null | grep -oE '^check:.*' | head -1; }
 
 printf "%-14s %9s %9s %9s %9s   %s\n" case tsllvm bun node serde checks
 fail=0
-for f in benchmarks/json/parse_api.ts benchmarks/json/parse_text.ts \
-         benchmarks/json/parse_num.ts benchmarks/json/write_unknown.ts \
-         benchmarks/json/roundtrip.ts; do
+for f in benchmarks/json/parse_api.ts benchmarks/json/parse_typed.ts \
+         benchmarks/json/parse_text.ts benchmarks/json/parse_num.ts \
+         benchmarks/json/write_unknown.ts benchmarks/json/roundtrip.ts; do
   b=$(basename "$f" .ts)
   $T --unchecked-index "$f" -o "$work/$b" >"$work/err" 2>&1 \
     || { printf "%-14s %9s\n" "$b" COMPILE; sed -n 1p "$work/err"; fail=1; continue; }
