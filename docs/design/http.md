@@ -44,9 +44,23 @@ also lists its own names in its own order and drops a name it does not
 declare, which is what serde does and not what node does.
 
 `JSON.parse(text, reviver)` is the generic read and then a walk emitted once a
-program, leaves first, as the standard's `InternalizeJSONProperty` is. A
-`function` reviver that reads `this` is refused, a function value having no
-receiver slot, and the third `context` argument is not built.
+program, leaves first, as the standard's `InternalizeJSONProperty` is. The
+reviver is called on the object or array holding each value, the root's being
+the `{"": value}` the standard makes for it, so a `function` reviver reads its
+holder as `this`; a replacer is called the same way. The receiver is a hint on
+the member in `crates/tsllvm/src/api/json.rs`, the table's `Fn(..)` having no
+way to spell one. The third `context` argument is not built, and the installed
+`tsc` does not declare it: a reviver taking three parameters is an error there.
+
+What a replacer answers is walked as a plain value. A list or an object it
+builds is typed, and widened into an `unknown` it would keep the typed slots
+that walk cannot read, so it is made plain as it leaves the replacer, where its
+type is still in hand: `json_answering` in the builder is the flag, up for the
+answer and for what a literal or a `?:` in it holds, and down inside any call
+or cast. A `Map` and a `Set` reach a replacer as themselves, so `instanceof`
+is true of them, and inside a literal replacer `value instanceof Map` names the
+one kind of `Map` the value being written can hold, read off its type. One the
+replacer hands back untouched is written `{}`.
 
 ## `JSON.parse` answers `unknown` where nothing says more
 
