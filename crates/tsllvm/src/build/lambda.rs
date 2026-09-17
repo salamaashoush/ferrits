@@ -105,7 +105,12 @@ impl<'a> Builder<'a> {
         });
 
         let saved = self.swap_out();
+        // A nested function is not the replacer, whatever it is nested in.
+        let replacer = std::mem::replace(&mut self.json_replacer_body, self.a.json_replacers.contains(&node));
+        let answering = std::mem::replace(&mut self.json_answering, false);
         let built = self.build_lambda_body(&lam, env_shape, params, body, frame);
+        self.json_replacer_body = replacer;
+        self.json_answering = answering;
         self.swap_in(saved);
         let lifted = built?;
         self.extra.push(lifted);
@@ -681,7 +686,10 @@ impl<'a> Builder<'a> {
                     }
                     self.terminate(Term::Return(None));
                 } else {
-                    let (rv, t, r) = self.expr_as(e, &lam.ret.clone(), lam.ret_repr)?;
+                    self.json_answering = self.json_replacer_body;
+                    let answer = self.expr_as(e, &lam.ret.clone(), lam.ret_repr);
+                    self.json_answering = false;
+                    let (rv, t, r) = answer?;
                     let o = self.materialise(rv, t, r);
                     self.terminate(Term::Return(Some(o)));
                 }

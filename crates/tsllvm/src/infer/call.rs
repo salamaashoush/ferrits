@@ -199,6 +199,30 @@ impl<'a> Infer<'a> {
         ]))
     }
 
+    /// Every `Map` and `Set` type a value of this type can hold.
+    fn json_collections(&self, t: &Ty, out: &mut Vec<Ty>, seen: &mut Vec<u32>) {
+        match t.inner() {
+            Ty::Map(..) | Ty::Set(_) => out.push(t.inner().clone()),
+            Ty::Array(e) | Ty::Dict(e) => self.json_collections(e, out, seen),
+            Ty::Tuple(items) => items.iter().for_each(|i| self.json_collections(i, out, seen)),
+            Ty::Sum(i) => self.a.sums[*i as usize].members.clone().iter().for_each(|m| self.json_collections(m, out, seen)),
+            Ty::Shape(i) if !seen.contains(i) => {
+                seen.push(*i);
+                for f in self.a.shapes[*i as usize].fields.clone() {
+                    self.json_collections(&f.ty, out, seen);
+                }
+            }
+            Ty::Class(c) => {
+                for f in self.a.classes.get(c).map(|info| info.fields.clone()).unwrap_or_default() {
+                    if !matches!(f.ty.inner(), Ty::Class(_)) {
+                        self.json_collections(&f.ty, out, seen);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// `JSON.stringify(value, replacer, space)`, checked at the call.
     ///
     /// The value's type is what decides whether this can be written at all, so
@@ -760,9 +784,24 @@ impl<'a> Infer<'a> {
         // object may keep: both are `tsc`'s two overloads, and `null` and
         // `undefined` are neither.
         if let Some(r) = c.arguments.get(1).and_then(|a| a.as_expression()) {
-            let asked = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Str, Ty::Unknown], Ty::Unknown)));
+            let asked = crate::api::json::holder_callback();
             let hint = matches!(r, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)).then_some(&asked);
+            if hint.is_some() {
+                self.a.json_replacers.insert(r.node_id());
+            }
+            // A replacer is handed a `Map` or a `Set` as itself, which is what
+            // lets it answer `[...value]` for one, so each the value can reach
+            // is a type an `unknown` holds in this program.
+            let mut reached = Vec::new();
+            self.json_collections(&got, &mut reached, &mut Vec::new());
+            reached.sort();
+            reached.dedup();
+            for t in &reached {
+                self.compatible(t, &Ty::Unknown);
+            }
+            let outer = std::mem::replace(&mut self.json_kinds, hint.is_some().then_some(reached));
             let t = self.tc_expr(r, hint);
+            self.json_kinds = outer;
             let names = |e: &Ty| matches!(e.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Sum(_));
             let fits = match t.inner() {
                 Ty::Null | Ty::Undef | Ty::Void | Ty::Fn(_) | Ty::Error => true,
@@ -3840,7 +3879,11 @@ impl<'a> Infer<'a> {
                     self.tc_expr(e, None);
                     continue;
                 };
-                let t = self.tc_expr(e, Some(&want));
+                // What the argument is typed against may say more than what
+                // it is checked against: a member's `hint` is where a callback
+                // learns of a receiver, which the table's `Fn(..)` cannot spell.
+                let hint = member.params_from.and_then(|rule| rule(&[]).get(i).cloned()).unwrap_or_else(|| want.clone());
+                let t = self.tc_expr(e, Some(&hint));
                 // The same assignability the rest of the checker uses. This
                 // was `is_num()` when only `Math` and `String` reached here,
                 // which read "expected `string`, found `string`" the first

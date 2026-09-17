@@ -1117,6 +1117,14 @@ impl<'a> Infer<'a> {
                     {
                         return h.clone();
                     }
+                // An arm that may be anything makes the whole anything. It
+                // goes wherever the other arm's type goes, which is what the
+                // tests below ask, but the answer is not that type: taking it
+                // read `cond ? keys : value` as a `string[]`, and the `value`
+                // arm was then checked to be one while the program ran.
+                if matches!(a.inner(), Ty::Unknown | Ty::Any) || matches!(b.inner(), Ty::Unknown | Ty::Any) {
+                    return if a == Ty::Any || b == Ty::Any { Ty::Any } else { Ty::Unknown };
+                }
                 // One arm or the other, so where neither stands in for the
                 // other the answer is both. Before there was a general union
                 // that had to be an error.
@@ -1607,7 +1615,16 @@ impl<'a> Infer<'a> {
                     let t = Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret)));
                     self.a.var_ty.insert(sym, t);
                 }
-                let this_param = self.declared_this(f);
+                // A receiver the function declares, or the one the position
+                // calls it with where its body reads `this`: a reviver is
+                // handed the holder of each value, and says so by nothing but
+                // using it.
+                let this_param = self.declared_this(f).or_else(|| match hint.map(Ty::inner) {
+                    Some(Ty::Fn(h)) if crate::infer::closure::reads_this(&LamBody::Block(b)) => {
+                        h.this_param.as_deref().cloned()
+                    }
+                    _ => None,
+                });
                 self.in_own_type_params(f.type_parameters.as_deref(), |me| {
                     me.tc_lambda(
                         e.node_id(),
@@ -3093,6 +3110,23 @@ impl<'a> Infer<'a> {
         })
     }
 
+    /// What `value instanceof Map` proves inside a replacer, where the value
+    /// being written can hold one kind of `Map`: that kind. A replacer is
+    /// handed what `JSON.stringify` was handed and nothing else, so the kinds
+    /// it can meet are read off that type while compiling, and `[...value]`
+    /// is then the typed walk it would be anywhere else. Outside a replacer,
+    /// and with several kinds in reach, the type stays `Map<any, any>` as
+    /// `tsc` has it.
+    fn one_boxed(&self, named: Ty) -> Ty {
+        let Some(kinds) = &self.json_kinds else { return named };
+        let same = |t: &&Ty| matches!((&named, t.inner()), (Ty::Map(..), Ty::Map(..)) | (Ty::Set(_), Ty::Set(_)));
+        let mut kinds = kinds.iter().filter(same);
+        match (kinds.next(), kinds.next()) {
+            (Some(one), None) => one.clone(),
+            _ => named,
+        }
+    }
+
     /// The builtin type the right of an `instanceof` names, where it names one
     /// rather than a class. A name the program bound to a variable of its own
     /// is that variable and not the builtin, which is the rule `class_value`
@@ -4424,7 +4458,7 @@ impl<'a> Infer<'a> {
                         if !positive {
                             return Vec::new();
                         }
-                        let prev = self.narrowed.insert(key.clone(), named);
+                        let prev = self.narrowed.insert(key.clone(), self.one_boxed(named));
                         return vec![(key, prev)];
                     }
                     // Otherwise the members are the set the sum was declared

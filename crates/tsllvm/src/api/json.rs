@@ -30,13 +30,27 @@
 
 use super::*;
 
+/// What `JSON` calls a reviver or a replacer as: the key and the value, on the
+/// holder they came out of. The table's `Fn(..)` has no way to say a receiver,
+/// so this is where the two callbacks get theirs.
+pub fn holder_callback() -> Ty {
+    let mut f = crate::ty::FnTy::new(vec![Ty::Str, Ty::Unknown], Ty::Unknown);
+    f.this_param = Some(Box::new(Ty::Unknown));
+    Ty::Fn(Box::new(f))
+}
+
+fn reviver_params(_: &[Ty]) -> Vec<Ty> {
+    vec![Ty::Str, holder_callback()]
+}
+
 members! {
     "JSON" {
         opt1 stringify(Str, Str, Num) -> Str = Lower::Custom(crate::build::lower::json::stringify);
         // The reviver is called for every name and value from the leaves up,
-        // by a walk emitted once a program. A `function` reviver reading
-        // `this` is still refused: a function value has no receiver slot.
-        opt1 parse(Str, (Fn(Str, Unknown) -> Unknown)) -> Unknown =
+        // by a walk emitted once a program, with the object or array holding
+        // the value as its receiver: a `function` reviver reads that as
+        // `this`, which is what the hint gives it a type for.
+        opt1 parse(Str, (Fn(Str, Unknown) -> Unknown)) -> Unknown hint reviver_params =
             Lower::Custom(crate::build::lower::json::parse);
         // ES2026's JSON.parse source text access. `rawJSON` answers text
         // `stringify` writes out verbatim, which is how a program round-trips

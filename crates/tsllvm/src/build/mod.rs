@@ -410,6 +410,10 @@ pub struct Builder<'a> {
     json_key: crate::build::lower::json::JsonKey,
     /// Whether the writer being emitted keeps the path of what it has open.
     json_tracking: bool,
+    /// Whether the body being built is a replacer's, and the expression being
+    /// lowered its answer: `Analysis::json_replacers` has why that matters.
+    json_answering: bool,
+    json_replacer_body: bool,
     /// The recursive type whose own writer is being emitted, until its body
     /// has been reached.
     json_defining: Option<Ty>,

@@ -485,7 +485,26 @@ impl<'a> Builder<'a> {
         if let Some(read) = self.json_parse_as(e, want, wr)? {
             return Ok(read);
         }
-        let (rv, ty, repr) = self.expr(e)?;
+        // A replacer's answer, which is what this expression is where the flag
+        // is up. The flag reaches the arms of a `?:` and what a literal holds,
+        // which are answers too, and nothing else inside it: a cast or a call
+        // within the answer converts as it always has.
+        let answering = std::mem::replace(&mut self.json_answering, false) && matches!(want, Ty::Unknown | Ty::Any);
+        let arms = matches!(
+            e.without_parentheses(),
+            Expression::ConditionalExpression(_) | Expression::ObjectExpression(_) | Expression::ArrayExpression(_)
+        );
+        self.json_answering = answering && arms;
+        let lowered = self.expr(e);
+        self.json_answering = false;
+        let (rv, ty, repr) = lowered?;
+        if answering && plain_answer(&ty) {
+            let value = self.materialise(rv, ty.clone(), repr);
+            let writer = self.rt_call("ts_json_active", vec![], Ty::Undef, Repr::F64);
+            let writer = self.into_temp(writer, Ty::Undef, Repr::F64);
+            let plain = self.json_plain(&writer, value, &ty, repr, e.span())?;
+            return Ok(self.convert(RValue::Use(plain), Ty::Unknown, Repr::F64, want, wr));
+        }
         Ok(self.convert(rv, ty, repr, want, wr))
     }
 
@@ -3870,6 +3889,8 @@ impl<'a> Builder<'a> {
         let repr = self.node_repr(node);
         let out = self.temp(ty.clone(), repr);
 
+        // The arms are a replacer's answer where the whole is; the test is not.
+        let answering = std::mem::replace(&mut self.json_answering, false);
         let (trv, tt, tr) = self.expr(&c.test)?;
         let tv = self.materialise(trv, tt.clone(), tr);
         let cond = self.truthy(tv, &tt);
@@ -3879,11 +3900,13 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond, then: a, else_: b });
 
         self.start(a);
+        self.json_answering = answering;
         let (arv, _, _) = self.expr_as(&c.consequent, &ty, repr)?;
         self.emit(StmtKind::Assign(Place::Local(out), arv));
         self.terminate(Term::Goto(join));
 
         self.start(b);
+        self.json_answering = answering;
         let (brv, _, _) = self.expr_as(&c.alternate, &ty, repr)?;
         self.emit(StmtKind::Assign(Place::Local(out), brv));
         self.terminate(Term::Goto(join));
@@ -4122,4 +4145,18 @@ fn update_target<'x, 'a>(t: &'x SimpleAssignmentTarget<'a>) -> Upd<'x, 'a> {
         },
         _ => Upd::Other,
     }
+}
+
+/// Whether a replacer's answer of this type has to be made plain as it leaves.
+///
+/// What a replacer answers is walked as a plain value, and a list or an object
+/// widened into an `unknown` keeps its typed slots, which that walk cannot
+/// read: `[...set]` and `Object.keys(o)` are what replacers answer with. The
+/// type is in hand where the answer is written and gone by the walk, so that
+/// is where the walk its type decides is run.
+fn plain_answer(ty: &Ty) -> bool {
+    matches!(
+        ty.inner(),
+        Ty::Array(_) | Ty::Tuple(_) | Ty::Dict(_) | Ty::Shape(_) | Ty::Class(_) | Ty::Map(..) | Ty::Set(_) | Ty::Date
+    )
 }

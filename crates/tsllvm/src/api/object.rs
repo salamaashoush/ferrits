@@ -375,7 +375,10 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // is the same runtime object under the other type, so the answer is its
     // value type and the copy is the table's own shape.
     if let Ty::Map(k, v) = t.inner() {
-        if !matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+        // A map of anything is one narrowed out of an `unknown`, whose keys
+        // are whatever they turn out to be: the names are their string forms,
+        // as they are for any key JavaScript is handed.
+        if !matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Unknown | Ty::Any) {
             return Err(format!("`Object.fromEntries` needs string keys, got `{k}`"));
         }
         return Ok(Ty::Dict(v.clone()));

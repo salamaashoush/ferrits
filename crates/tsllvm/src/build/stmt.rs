@@ -2216,7 +2216,10 @@ impl<'a> Builder<'a> {
             None => None,
             Some(e) => {
                 let (ty, repr) = self.body.ret.clone();
-                let (rv, t, r) = self.expr_as(e, &ty, repr)?;
+                self.json_answering = self.json_replacer_body;
+                let answer = self.expr_as(e, &ty, repr);
+                self.json_answering = false;
+                let (rv, t, r) = answer?;
                 Some(self.owned(rv, t, r))
             }
         };

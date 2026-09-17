@@ -77,6 +77,8 @@ impl<'a> Builder<'a> {
             json_compact: false,
             json_key: crate::build::lower::json::JsonKey::Root,
             json_tracking: false,
+            json_answering: false,
+            json_replacer_body: false,
             json_defining: None,
             json_writers: HashMap::default(),
             json_plainers: HashMap::default(),

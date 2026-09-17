@@ -24,7 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
+typedef struct Json {
   TsBuf b;
   // The standard's `space`, already clamped: ten characters at most, and
   // empty for the compact form.
@@ -57,7 +57,18 @@ typedef struct {
   // index where it is an element.
   TsString *hop_key;
   int64_t hop_index;
+  // The document that was being written when this one began, which is one a
+  // `toJSON` or a replacer started of its own.
+  struct Json *outer;
 } Json;
+
+// The document being written on this thread, or none. A replacer's body is
+// the program's and is handed no writer, and a list or an object it answers
+// with is made plain on its way out by code that tracks the path it is on the
+// way the writer's own walk does: this is how that code finds the path.
+static _Thread_local Json *json_active;
+
+void *ts_json_active(void) { return json_active; }
 
 typedef struct JsonHop {
   const void *at;
@@ -131,6 +142,8 @@ void *ts_json_begin(double space, TsString *text) {
   if (!j) trap("out of memory building JSON");
   j->fresh = 1;
   j->ascii = 1;
+  j->outer = json_active;
+  json_active = j;
   if (!shared_busy) {
     shared_busy = 1;
     j->shared = 1;
@@ -839,6 +852,7 @@ void ts_json_arr_close(void *w) { close_at(w, ']'); }
 // loop's: what ending a document does, and what stopping half way through one
 // has to do as well.
 static void json_writer_free(Json *j) {
+  if (json_active == j) json_active = j->outer;
   if (j->shared) {
     // Hand the buffer back to the loop with whatever capacity it reached.
     shared_buf = j->b;
@@ -937,8 +951,11 @@ static void json_hop(char **o, char *stop, TsString *key, int64_t index) {
 #define TSI_JSON_WRITE_DEPTH 20000
 #endif
 
+// With no document being written there is no path to be on: a replacer
+// called by the program itself, outside any `stringify`.
 void ts_json_enter(void *w, void *object, TsString *ctor) {
   Json *j = w;
+  if (!j) return;
   for (int32_t i = 0; i < j->path_n; i++) {
     if (j->path[i].at == object) json_circular(j, i);
   }
@@ -958,17 +975,18 @@ void ts_json_enter(void *w, void *object, TsString *ctor) {
 
 void ts_json_leave(void *w) {
   Json *j = w;
-  j->path_n--;
+  if (j) j->path_n--;
 }
 
 void ts_json_at(void *w, int64_t index) {
   Json *j = w;
+  if (!j) return;
   j->hop_key = NULL;
   j->hop_index = index;
 }
 
 [[noreturn]] void ts_json_bigint(void *w) {
-  json_writer_free(w);
+  if (w) json_writer_free(w);
   tsi_throw_named("TypeError", "Do not know how to serialize a BigInt");
 }
 

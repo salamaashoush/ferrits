@@ -1836,6 +1836,10 @@ pub struct Analysis {
     pub intl_opts: Vec<crate::intl::Resolved>,
     pub intl_at: HashMap<NodeId, u32>,
     pub intl_of: HashMap<SymbolId, u32>,
+    /// The functions written as a `JSON.stringify` replacer. What one answers
+    /// is walked as a plain value, so a list or an object it builds is made
+    /// plain as it leaves: the type is in hand there and gone at the walk.
+    pub json_replacers: HashSet<NodeId>,
     /// Which generic declaration and arguments produced each layout.
     ///
     /// It is the reverse of interning, and what reads it is inference: given a
@@ -2798,6 +2802,9 @@ pub struct Infer<'a> {
     /// without mutating anything else, and threading a `&mut` through every
     /// caller of it to record one set would be the wrong trade.
     boxed: std::cell::RefCell<std::collections::BTreeSet<Ty>>,
+    /// The kinds of `Map` and `Set` the value a replacer is being typed for
+    /// can hold, while that replacer is being typed.
+    pub(super) json_kinds: Option<Vec<Ty>>,
     /// Whether a diagnostic is being dropped rather than reported.
     ///
     /// One pass looks at a function body before the pass that checks it, to
@@ -3432,6 +3439,7 @@ fn analyze_once<'a>(
         tuple_context: None,
         exhaustive: HashSet::default(),
         boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+        json_kinds: None,
     };
     inf.a.described = described.to_vec();
     inf.a.fn_scope = vec![HashMap::default(); n];

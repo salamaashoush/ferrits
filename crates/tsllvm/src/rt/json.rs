@@ -7,6 +7,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // value: the layout is the compiler's and what these do is append bytes,
     // which is why there is no `ts_json_stringify(value)` to be found.
     rt("ts_json_begin", "ptr", &["double", "ptr"], Flag::NOUNWIND),
+    rt("ts_json_active", "ptr", &[], Flag::NOUNWIND),
     rt("ts_json_str", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     // A raw value's text, written out as it stands: no quoting and no reading
     // of it as a number, which is the whole of what `JSON.rawJSON` is for.

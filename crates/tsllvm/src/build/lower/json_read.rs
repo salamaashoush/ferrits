@@ -513,14 +513,22 @@ impl<'a> Builder<'a> {
     /// which is the standard's `InternalizeJSONProperty`. What it answers takes
     /// the value's place, and `undefined` takes the property away.
     pub(in crate::build) fn json_parse_revived(&mut self, text: Operand, reviver: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
-        let signature = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Str, Ty::Unknown], Ty::Unknown)));
+        let signature = crate::api::json::holder_callback();
         let (rv, ty, repr) = self.expr_as(reviver, &signature, Repr::F64)?;
         let reviver = self.materialise(rv, ty, repr);
         let root = self.rt_call("ts_json_parse", vec![text], Ty::Unknown, Repr::F64);
         let root = self.into_temp(root, Ty::Unknown, Repr::F64);
         let walk = self.json_reviver_walk(&signature)?;
         let key = Operand::Const(Const::Str(self.intern("")));
-        Ok((self.user_call(walk, vec![root, key, reviver], Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64))
+        // The root has a holder too, which the specification makes for it: an
+        // object whose one property, named by the empty string, is the root.
+        let table = Ty::Dict(Box::new(Ty::Unknown));
+        let wrapper = self.dict_new(&Ty::Unknown, table.clone());
+        let wrapper = self.into_temp(wrapper, table.clone(), Repr::F64);
+        self.dict_set(wrapper.clone(), key.clone(), root.clone());
+        let (holder, _, _) = self.convert(RValue::Use(wrapper), table, Repr::F64, &Ty::Unknown, Repr::F64);
+        let holder = self.into_temp(holder, Ty::Unknown, Repr::F64);
+        Ok((self.user_call(walk, vec![root, key, reviver, holder], Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64))
     }
 
     fn json_reviver_walk(&mut self, signature: &Ty) -> R<String> {
@@ -532,10 +540,11 @@ impl<'a> Builder<'a> {
         let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
         let key = self.body.new_local(Ty::Str, Repr::F64, None);
         let reviver = self.body.new_local(signature.clone(), Repr::F64, None);
-        self.body.params.extend([value, key, reviver]);
+        let holder = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.extend([value, key, reviver, holder]);
         let entry = self.fresh();
         self.start_entry(entry);
-        let built = self.json_reviver_body(&name, value, key, reviver);
+        let built = self.json_reviver_body(&name, value, key, reviver, holder);
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
         built?;
@@ -543,7 +552,7 @@ impl<'a> Builder<'a> {
         Ok(name)
     }
 
-    fn json_reviver_body(&mut self, name: &str, value: LocalId, key: LocalId, reviver: LocalId) -> R<()> {
+    fn json_reviver_body(&mut self, name: &str, value: LocalId, key: LocalId, reviver: LocalId, holder: LocalId) -> R<()> {
         let held = Operand::Copy(Place::Local(value));
         let reviver = Operand::Copy(Place::Local(reviver));
         let slots = Ty::Array(Box::new(Ty::Unknown));
@@ -562,7 +571,7 @@ impl<'a> Builder<'a> {
             let item = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index.clone()) }), Ty::Unknown, Repr::F64);
             let at = b.rt_call("ts_int_to_str", vec![index.clone()], Ty::Str, Repr::F64);
             let at = b.into_temp(at, Ty::Str, Repr::F64);
-            let revived = b.user_call(name.to_string(), vec![item, at, reviver.clone()], Ty::Unknown, Repr::F64);
+            let revived = b.user_call(name.to_string(), vec![item, at, reviver.clone(), held.clone()], Ty::Unknown, Repr::F64);
             let revived = b.into_temp(revived, Ty::Unknown, Repr::F64);
             b.emit(StmtKind::Assign(Place::Index { base, index: Box::new(index) }, RValue::Use(revived)));
             Ok(())
@@ -586,7 +595,7 @@ impl<'a> Builder<'a> {
             let at = b.into_temp(RValue::Load(Place::Index { base: key_base, index: Box::new(index) }), Ty::Str, Repr::F64);
             let item = b.dict_get(members.clone(), at.clone(), &Ty::Unknown, Ty::Unknown, Repr::F64);
             let item = b.into_temp(item, Ty::Unknown, Repr::F64);
-            let revived = b.user_call(name.to_string(), vec![item, at.clone(), reviver.clone()], Ty::Unknown, Repr::F64);
+            let revived = b.user_call(name.to_string(), vec![item, at.clone(), reviver.clone(), held.clone()], Ty::Unknown, Repr::F64);
             let revived = b.into_temp(revived, Ty::Unknown, Repr::F64);
             let gone = b.into_temp(RValue::Binary(BinOp::Eq, revived.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
             let (remove, keep, next) = (b.fresh(), b.fresh(), b.fresh());
@@ -604,7 +613,9 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(call));
 
         self.start(call);
-        let answer = self.closure_call(Callee::Closure(reviver), vec![Operand::Copy(Place::Local(key)), held], 2, Ty::Unknown, Repr::F64);
+        // The holder first, which is where a callee that takes a receiver
+        // reads it from; the count is of the arguments and leaves it out.
+        let answer = self.closure_call(Callee::Closure(reviver), vec![Operand::Copy(Place::Local(holder)), Operand::Copy(Place::Local(key)), held], 2, Ty::Unknown, Repr::F64);
         let answer = self.into_temp(answer, Ty::Unknown, Repr::F64);
         self.terminate(Term::Return(Some(answer)));
         Ok(())

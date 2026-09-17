@@ -69,7 +69,18 @@ impl<'a> Builder<'a> {
                 return Ok(Operand::Const(Const::Undef));
             }
             Ty::Date => self.rt_call("ts_json_date_unknown", vec![v], Ty::Unknown, Repr::F64),
-            Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex => {
+            // A `Map` and a `Set` reach the replacer as themselves: it is
+            // what answers `[...value]` for one, and it asks `instanceof` to
+            // know. One it leaves alone is written `{}` by the walk.
+            //
+            // Into a temporary of its own first. Every other arm builds a new
+            // value out of what it reads and may read it borrowed; this one
+            // keeps the object, so the tree has to hold a reference to it.
+            Ty::Map(..) | Ty::Set(_) => {
+                let kept = self.into_temp(RValue::Use(v), ty.clone(), repr);
+                self.convert(RValue::Use(kept), ty.clone(), repr, &Ty::Unknown, Repr::F64).0
+            }
+            Ty::Promise(_) | Ty::Regex => {
                 let record = self.dict_new(&Ty::Unknown, table.clone());
                 let record = self.into_temp(record, table.clone(), Repr::F64);
                 self.convert(RValue::Use(record), table, Repr::F64, &Ty::Unknown, Repr::F64).0
@@ -272,11 +283,20 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Eval(call));
             return Ok(Operand::Const(Const::Bool(true)));
         }
-        let signature = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Str, Ty::Unknown], Ty::Unknown)));
+        let signature = crate::api::json::holder_callback();
         let (rv, got, r) = self.expr_as(replacer, &signature, Repr::F64)?;
         let replacer = self.materialise(rv, got, r);
         let root = Operand::Const(Const::Str(self.intern("")));
-        let first = self.closure_call(Callee::Closure(replacer.clone()), vec![root, plain], 2, Ty::Unknown, Repr::F64);
+        // The value's holder, which the specification makes for the root: an
+        // object whose one property, named by the empty string, is the value.
+        // It is what a `function` replacer reads as `this` on the first call.
+        let table = Ty::Dict(Box::new(Ty::Unknown));
+        let wrapper = self.dict_new(&Ty::Unknown, table.clone());
+        let wrapper = self.into_temp(wrapper, table.clone(), Repr::F64);
+        self.dict_set(wrapper.clone(), root.clone(), plain.clone());
+        let (holder, _, _) = self.convert(RValue::Use(wrapper), table, Repr::F64, &Ty::Unknown, Repr::F64);
+        let holder = self.into_temp(holder, Ty::Unknown, Repr::F64);
+        let first = self.closure_call(Callee::Closure(replacer.clone()), vec![holder, root, plain], 2, Ty::Unknown, Repr::F64);
         let first = self.into_temp(first, Ty::Unknown, Repr::F64);
         let written = self.temp(Ty::Bool, Repr::Int);
         let here = self.into_temp(RValue::Binary(BinOp::Ne, first.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
@@ -329,7 +349,7 @@ impl<'a> Builder<'a> {
         let name = if listed { "ts.json.listed" } else { "ts.json.replaced" }.to_string();
         if self.json_walks[usize::from(listed)] { return Ok(name); }
         self.json_walks[usize::from(listed)] = true;
-        let signature = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Str, Ty::Unknown], Ty::Unknown)));
+        let signature = crate::api::json::holder_callback();
         let third = if listed { Ty::Array(Box::new(Ty::Str)) } else { signature };
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
@@ -372,7 +392,7 @@ impl<'a> Builder<'a> {
             let item = if listed { item } else {
                 let at = b.rt_call("ts_int_to_str", vec![index], Ty::Str, Repr::F64);
                 let at = b.into_temp(at, Ty::Str, Repr::F64);
-                let answer = b.closure_call(Callee::Closure(with.clone()), vec![at, item], 2, Ty::Unknown, Repr::F64);
+                let answer = b.closure_call(Callee::Closure(with.clone()), vec![held.clone(), at, item], 2, Ty::Unknown, Repr::F64);
                 b.into_temp(answer, Ty::Unknown, Repr::F64)
             };
             let call = b.user_call(name.to_string(), vec![w.clone(), item, with.clone()], Ty::Void, Repr::Int);
@@ -408,7 +428,7 @@ impl<'a> Builder<'a> {
             let item = b.dict_get(members.clone(), key.clone(), &Ty::Unknown, Ty::Unknown, Repr::F64);
             let item = b.into_temp(item, Ty::Unknown, Repr::F64);
             let item = if listed { item } else {
-                let answer = b.closure_call(Callee::Closure(with.clone()), vec![key.clone(), item], 2, Ty::Unknown, Repr::F64);
+                let answer = b.closure_call(Callee::Closure(with.clone()), vec![held.clone(), key.clone(), item], 2, Ty::Unknown, Repr::F64);
                 b.into_temp(answer, Ty::Unknown, Repr::F64)
             };
             let present = b.into_temp(RValue::Binary(BinOp::Ne, item.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
@@ -427,7 +447,21 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(close));
         self.terminate(Term::Goto(done));
 
+        // What is left in a box is a `Map` or a `Set` the replacer handed
+        // back as it found it, and either is an object with no properties of
+        // its own to write.
         self.start(scalar);
+        if let Some(boxed) = self.narrow_test(&held, &Ty::Unknown, &Ty::Described) {
+            let (empty, plain) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: boxed, then: empty, else_: plain });
+            self.start(empty);
+            for helper in ["ts_json_obj_open", "ts_json_obj_close"] {
+                let call = self.rt_call(helper, vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+            }
+            self.terminate(Term::Goto(done));
+            self.start(plain);
+        }
         let call = self.rt_call("ts_json_unknown", vec![w, held], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(call));
         self.terminate(Term::Goto(done));
