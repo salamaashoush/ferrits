@@ -153,13 +153,18 @@ impl<'a> Infer<'a> {
             // not undefined: the table has it and lowers it where it is
             // called. `decodeURI` is `ts_uri_decode(s, false)`, a helper and a
             // constant the source never wrote, so there is no function to
-            // point at and nothing to pass. Suggesting the name back was the
-            // whole of what this used to say.
+            // point at. Where the name stands as a value the loader has
+            // already written the arrow that calls it, so what reaches here
+            // is a place it leaves alone: an operand of a comparison, where
+            // two arrows would answer what one function does not, or a name
+            // the file binds somewhere as well.
             Some((0, _)) => self.err(
                 span,
                 format!(
                     "`{name}` is lowered where it is called rather than being a function \
-                     value: `{name}(...)` works, and passing it needs an arrow that calls it"
+                     value, and is passed as an arrow that calls it everywhere but here: \
+                     write `(...args) => {name}(...args)` to compare it or to use it in a \
+                     file that also binds the name"
                 ),
             ),
             Some((_, c)) => self.err(span, format!("`{name}` is not defined. Did you mean `{c}`?")),

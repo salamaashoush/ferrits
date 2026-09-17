@@ -2459,6 +2459,11 @@ pub struct Lambda {
     /// on the type, and a `this` that is whatever the call handed over
     /// rather than the frame the body was written in.
     pub this_param: Option<Ty>,
+    /// How many parameters a rest the source wrote gathers, where the
+    /// function takes them one by one: `then((...args) => ...)` is called with
+    /// a value and not with an array, so its one parameter is the position's
+    /// and `args` is a tuple built from it as the body starts.
+    pub spread_rest: Option<usize>,
 }
 
 impl Analysis {

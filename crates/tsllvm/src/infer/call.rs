@@ -3812,6 +3812,10 @@ impl<'a> Infer<'a> {
                         sp.span,
                         "a spread argument must either have a tuple type or be passed to a rest parameter",
                     );
+                } else if let Ty::Tuple(parts) = t.inner() {
+                    for part in parts.iter() {
+                        self.check_assign(sp.span, part, &want);
+                    }
                 } else if let Some(e) = t.inner().clone().into_elem() {
                     self.check_assign(sp.span, &e, &want);
                 } else {
@@ -4536,6 +4540,16 @@ impl<'a> Infer<'a> {
                         ) =>
                     {
                         for arg in &c.arguments {
+                            // A spread prints what it holds, one value an
+                            // element, so what it has to be is a list of them.
+                            if let Argument::SpreadElement(sp) = arg {
+                                let t = self.tc_expr(&sp.argument, None);
+                                if !matches!(t.inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::Error) {
+                                    let shown = self.a.show(&t);
+                                    self.err(sp.span, format!("a spread of `{shown}` is not an array or a tuple"));
+                                }
+                                continue;
+                            }
                             if let Some(e) = arg.as_expression() {
                                 let t = self.tc_expr(e, None);
                                 // An array, an object, a tuple and a typed

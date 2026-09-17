@@ -1527,7 +1527,116 @@ impl<'a> Builder<'a> {
                     want,
                 ))
             }
+            Ty::Sum(_) | Ty::Unknown | Ty::Any => {
+                let v = self.tagged_to_number(o, ty, span)?;
+                Ok(self.convert(RValue::Use(v), Ty::Num, Repr::F64, &Ty::Num, want))
+            }
+            Ty::Date => {
+                let rv = self.rt_call("ts_date_time", vec![o], Ty::Num, Repr::F64);
+                let v = self.into_temp(rv, Ty::Num, Repr::F64);
+                Ok(self.convert(RValue::Use(v), Ty::Num, Repr::F64, &Ty::Num, want))
+            }
             other => err(self.file, span, format!("there is no numeric form of a `{other}` yet")),
+        }
+    }
+
+    /// Whether an object of this type converts through a method of its own,
+    /// which is the one numeric form this does not compute: `valueOf` and
+    /// `toString` are the program's, and calling the right one is dispatch on
+    /// a value whose type says nothing.
+    fn converts_itself(&self, t: &Ty) -> bool {
+        const HOOKS: [&str; 2] = ["valueOf", "toString"];
+        match t {
+            Ty::Class(c) => HOOKS.iter().any(|h| self.a.public_class_member(c, h)),
+            Ty::Shape(i) => self.a.shapes.get(*i as usize).is_some_and(|s| {
+                s.fields.iter().any(|f| HOOKS.contains(&f.name.as_str()))
+            }),
+            _ => false,
+        }
+    }
+
+    /// The numeric form of a tagged value, as a switch over what it may hold.
+    ///
+    /// Each member converts as it would on its own, which is `ToNumber` a
+    /// shape at a time. An object is `NaN` there unless it says otherwise: an
+    /// array says so through its string form, which is how `[5]` is five, a
+    /// date through its instant, and one with a `valueOf` of its own stops
+    /// the program by name for the reason `converts_itself` gives.
+    fn tagged_to_number(&mut self, o: Operand, ty: &Ty, span: Span) -> R<Operand> {
+        let of = if *ty == Ty::Any { Ty::Unknown } else { ty.inner().clone() };
+        let out = self.temp(Ty::Num, Repr::F64);
+        let join = self.fresh();
+        let nan = Operand::Const(Const::F64(f64::NAN.to_bits()));
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(nan)));
+        // `undefined` first: it is the one value with no tag to switch on, and
+        // reading one off it answers whichever member is numbered zero.
+        if ty.nullish().is_some_and(|n| n.undef) || of == Ty::Unknown {
+            let absent = self.into_temp(
+                RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let present = self.fresh();
+            self.terminate(Term::If { cond: absent, then: join, else_: present });
+            self.start(present);
+        }
+        let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut blocks: Vec<(BlockId, Ty)> = Vec::new();
+        for m in self.a.tagged_members(&of).unwrap_or_default() {
+            let Some((_, slot)) = self.a.slot_of(&of, &m) else { continue };
+            let b = self.fresh();
+            arms.push((Const::Int(i64::from(slot)), b));
+            blocks.push((b, m));
+        }
+        self.terminate(Term::Switch { scrutinee: tag, arms, default: join });
+        for (b, m) in blocks {
+            self.start(b);
+            if m == Ty::Described {
+                // One tag for every type outside the others, so the box's id
+                // says which and each answers as it would on its own.
+                let id = self.into_temp(RValue::DescId(o.clone()), Ty::Num, Repr::Int);
+                let mut arms: Vec<(Const, BlockId)> = Vec::new();
+                let mut inner: Vec<(BlockId, Ty)> = Vec::new();
+                for (i, t) in self.a.described.clone().into_iter().enumerate() {
+                    let b = self.fresh();
+                    arms.push((Const::Int(i as i64), b));
+                    inner.push((b, t));
+                }
+                self.terminate(Term::Switch { scrutinee: id, arms, default: join });
+                for (b, t) in inner {
+                    self.start(b);
+                    self.member_to_number(&o, &of, &t, out, span);
+                    self.terminate(Term::Goto(join));
+                }
+                continue;
+            }
+            self.member_to_number(&o, &of, &m, out, span);
+            self.terminate(Term::Goto(join));
+        }
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// One arm of `tagged_to_number`: `out` already holds the `NaN` an object
+    /// with no numeric form of its own is.
+    fn member_to_number(&mut self, o: &Operand, of: &Ty, m: &Ty, out: LocalId, span: Span) {
+        if self.converts_itself(m) {
+            let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            return;
+        }
+        let numeric = matches!(
+            m.inner(),
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_)
+                | Ty::BigInt | Ty::Null | Ty::Array(_) | Ty::TypedArray(_) | Ty::Date
+        );
+        if !numeric {
+            return;
+        }
+        let inner = self.tagged_member_read(of, m, o.clone(), Repr::F64);
+        if let Ok((rv, _, _)) = self.to_number_op(inner, m, Repr::F64, Repr::F64, span) {
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
         }
     }
 

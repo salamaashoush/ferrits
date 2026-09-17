@@ -247,6 +247,19 @@ fn spread_fold<'a>(
             continue;
         };
         let (rv, sty, sr) = b.expr(&sp.argument)?;
+        // A tuple's elements are known here, so they fold as if written out.
+        if let Ty::Tuple(items) = sty.inner().clone() {
+            if let Some(other) = items.iter().find(|t| !t.is_num()) {
+                return err(b.file, span, format!("`Math.{name}` spreads numbers, found `{other}`"));
+            }
+            let from = b.materialise(rv, sty, sr);
+            b.walk_tuple(&from, &items, |b, _, ty, load| {
+                let v = b.into_temp(load, ty.clone(), Repr::F64);
+                step(b, v);
+                Ok(())
+            })?;
+            continue;
+        }
         let Some(elem) = sty.inner().clone().into_elem() else {
             return err(b.file, span, format!("`Math.{name}` can spread an array, and this is not one"));
         };

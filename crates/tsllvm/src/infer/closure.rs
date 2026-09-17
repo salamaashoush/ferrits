@@ -49,6 +49,33 @@ pub enum LamBody<'a> {
     Expr(&'a Expression<'a>),
 }
 
+/// What the builtin a forwarding arrow calls declares its parameters as,
+/// where this parameter is one the loader wrote: `normalize::builtin_values`
+/// is the other half, and what it binds is what the builtin takes wherever the
+/// position has nothing to say. A position the table says nothing true about,
+/// which is `_` there, is `unknown`.
+fn forwarded(name: Option<&str>, body: &LamBody<'_>) -> Option<Vec<Ty>> {
+    if !name?.starts_with(crate::loader::FORWARDED) {
+        return None;
+    }
+    let &LamBody::Expr(mut e) = body else { return None };
+    while let Expression::ConditionalExpression(c) = e {
+        e = &c.alternate;
+    }
+    let Expression::CallExpression(call) = e else { return None };
+    let (surface, name) = match &call.callee {
+        Expression::Identifier(id) => ("", id.name.as_str()),
+        Expression::StaticMemberExpression(m) => match &m.object {
+            Expression::Identifier(root) => (root.name.as_str(), m.property.name.as_str()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    crate::loader::forwarded_arity(surface, name)?;
+    let declared = crate::api::find(surface, name).map(|m| (m.params)(&Ty::Void)).unwrap_or_default();
+    Some(declared.into_iter().map(|t| if t == Ty::Void { Ty::Unknown } else { t }).collect())
+}
+
 impl LamBody<'_> {
     pub(super) fn reads_arguments(&self) -> bool {
         struct Reads(bool);
@@ -499,10 +526,13 @@ impl<'a> Infer<'a> {
                 }
                 None => match hint_fn.as_ref().and_then(|f| f.argument_type(i)) {
                     Some(t) => t,
-                    None => {
-                        self.err(p.span, "cannot infer this parameter's type; annotate it");
-                        Ty::Error
-                    }
+                    None => match forwarded(p.pattern.get_identifier_name().as_deref(), &body) {
+                        Some(declared) => declared.get(i).cloned().unwrap_or(Ty::Unknown),
+                        None => {
+                            self.err(p.span, "cannot infer this parameter's type; annotate it");
+                            Ty::Error
+                        }
+                    },
                 },
             };
             let t = match &p.initializer {
@@ -551,20 +581,46 @@ impl<'a> Infer<'a> {
         // reported "`number` has no property `length`" where the same
         // parameters on a `function` had always worked. This is `param_types`'
         // rest arm, said for a lambda.
+        // How many of the position's parameters an unannotated rest gathers,
+        // where the position has no rest of its own to hand it.
+        let mut spread: Option<usize> = None;
         if let Some(rest) = &params.rest {
             let t = match &rest.type_annotation {
                 Some(a) => self.resolve(&a.type_annotation),
-                None => match hint_fn.as_ref().and_then(|f| f.params.get(ptys.len())) {
-                    Some(t) => t.clone(),
-                    None => {
-                        self.err(rest.span, "a rest parameter needs a type annotation");
-                        Ty::Array(Box::new(Ty::Error))
+                // The position says what a rest with no annotation holds, as
+                // it does for any other parameter: its own rest where it has
+                // one at this place, and otherwise every parameter it has left,
+                // which is a tuple. `forEach((...args) => ...)` binds three.
+                //
+                // The function is then the position's own shape and not a rest
+                // at all: it takes those parameters one by one, as whoever
+                // calls it passes them, and the tuple is built on the way in.
+                // A caller here is as often a lowering as a call, and none of
+                // them packs an array for a callback that did not ask.
+                None => match hint_fn.as_ref() {
+                    Some(f) if f.rest && ptys.len() + 1 == f.params.len() => f.params[ptys.len()].clone(),
+                    Some(f) if !f.rest => {
+                        let parts: Vec<Ty> = f.params.iter().skip(ptys.len()).cloned().collect();
+                        let shape = self.tuple_shape(&parts);
+                        self.a.tuple_shape.insert(parts.clone(), shape);
+                        spread = Some(parts.len());
+                        Ty::Tuple(crate::ty::TupleTy::required(parts))
                     }
+                    _ => match forwarded(rest.rest.argument.get_identifier_name().as_deref(), &body) {
+                        Some(declared) => Ty::Array(Box::new(declared.first().cloned().unwrap_or(Ty::Unknown))),
+                        None => {
+                            self.err(rest.span, "a rest parameter needs a type annotation");
+                            Ty::Array(Box::new(Ty::Error))
+                        }
+                    },
                 },
             };
             let t = self.rest_param_ty(rest, t);
             binds.push(t.clone());
-            ptys.push(t);
+            match (&t, spread) {
+                (Ty::Tuple(parts), Some(_)) => ptys.extend(parts.iter().cloned()),
+                _ => ptys.push(t),
+            }
         }
         // JavaScript callbacks routinely ignore trailing parameters. The
         // lifted function keeps the full arity so the indirect call site and
@@ -576,8 +632,12 @@ impl<'a> Infer<'a> {
         // and not the array, which is what node calls it with, and padding to
         // the hint's one parameter made `a` the array. `fn_adapter` is what
         // bridges the two entries.
+        //
+        // Nor where this lambda wrote a rest of its own, which has already
+        // taken every parameter the position had left.
         if let Some(f) = &hint_fn
             && !(f.rest && params.rest.is_none())
+            && params.rest.is_none()
         {
             for extra in f.params.iter().skip(ptys.len()) {
                 ptys.push(extra.clone());
@@ -672,8 +732,11 @@ impl<'a> Infer<'a> {
         self.lambda_n += 1;
         let names = body.reads_arguments();
         let reads_arguments = !is_arrow && names;
-        let min = crate::infer::decl::type_min_args(params, ptys.len());
-        let rest = super::argument_tail(&mut ptys, params.rest.is_some(), reads_arguments);
+        let min = match (spread, &hint_fn) {
+            (Some(_), Some(f)) => f.min_args.max(crate::infer::decl::type_min_args(params, ptys.len())),
+            _ => crate::infer::decl::type_min_args(params, ptys.len()),
+        };
+        let rest = super::argument_tail(&mut ptys, params.rest.is_some() && spread.is_none(), reads_arguments);
         let np = ptys.len();
         let scope = self.scope;
         self.a.lambdas.insert(
@@ -697,6 +760,7 @@ impl<'a> Infer<'a> {
                 reads_arguments: false,
                 captures_arguments: false,
                 this_param: this_param.clone(),
+                spread_rest: spread,
             },
         );
 

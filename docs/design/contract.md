@@ -124,10 +124,18 @@ the answer.
   property named "1.5" on the array in JavaScript and there are no string-keyed
   properties on an array here. Reading through one diverges from nothing.
   `tests/divergent/fractional_store.ts`.
-- A string is UTF-8 and cannot hold an unpaired surrogate. `.length` and
-  indexing are UTF-16 code units, as node's are, and a `StringDecoder` fed half
-  a surrogate pair answers U+FFFD where node hands the half back.
-  `tests/divergent/surrogates.ts`.
+- A string is UTF-8, so a surrogate pair cannot be cut in half: `.length` and
+  indexing are UTF-16 code units, as node's are, but `slice` and `charAt`
+  through the middle of a pair answer nothing where node hands the half back,
+  and a `StringDecoder` fed half a pair answers U+FFFD.
+  `tests/divergent/surrogates.ts`. An unpaired surrogate a program writes,
+  reads out of JSON or builds with `fromCharCode` is kept, as WTF-8, and
+  written back the way node writes it. `tests/conformance/json_surrogates.ts`.
+- A builtin function taken as a value is the arrow that calls it, one for each
+  place it is written, so `const a = Math.floor, b = Math.floor` are two
+  functions and `a === b` is `false` where node says `true`. Comparing the
+  names themselves is refused by name. `Object.is` has a value of its own and
+  is one function. `tests/divergent/builtin_function_identity.ts`.
 - The check behind `x!` is where the assertion is written; node returns
   `undefined` from the read and throws off the next use.
   `tests/divergent/null_assertion_unused.ts`.

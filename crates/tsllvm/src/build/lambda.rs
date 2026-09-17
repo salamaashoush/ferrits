@@ -465,6 +465,21 @@ impl<'a> Builder<'a> {
                     };
                     self.bind_pattern(&p.pattern, v, &ty, repr)?;
                 }
+                if let (Some(rest), Some(count)) = (&params.rest, lam.spread_rest) {
+                    let from = params.items.len();
+                    let mut taken = Vec::new();
+                    for i in from..from + count {
+                        let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
+                        let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                        let read = RValue::Load(Place::Field {
+                            base: fr,
+                            index: (i + 1) as u32,
+                            owner: FieldOwner::Frame(f),
+                        });
+                        taken.push((self.into_temp(read, ty.clone(), repr), ty, repr));
+                    }
+                    self.bind_spread_rest(&rest.rest.argument, taken)?;
+                }
             }
             None => {
                 self.body = Body::new(name, (lam.ret.clone(), lam.ret_repr));
@@ -493,7 +508,13 @@ impl<'a> Builder<'a> {
                 // and so is not one of the items above. Without it the loop
                 // below gave the array the call site packed a slot with no
                 // name, and the body read `rest` against nothing at all.
-                if let Some(rest) = &params.rest {
+                //
+                // Not one the position spread over its own parameters: those
+                // arrive one by one like any others, unnamed below, and the
+                // tuple the body reads is built from them once it starts.
+                if let Some(rest) = &params.rest
+                    && lam.spread_rest.is_none()
+                {
                     let i = params.items.len();
                     let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
                     let repr = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
@@ -508,7 +529,8 @@ impl<'a> Builder<'a> {
                 // `write` is handed a chunk and a controller is the shape that
                 // walks it. The coroutine half was already right, because a
                 // spawner's arity comes from the same list this now reads.
-                let named = params.items.len() + usize::from(params.rest.is_some());
+                let named = params.items.len()
+                    + usize::from(params.rest.is_some() && lam.spread_rest.is_none());
                 self.bind_unnamed_params(named, &lam.params, &lam.param_repr);
 
                 // The count the caller wrote, which every closure entry takes
@@ -530,6 +552,19 @@ impl<'a> Builder<'a> {
                 self.create_param_cells();
                 self.flush_param_cells();
                 self.unpack_params()?;
+                if let (Some(rest), Some(count)) = (&params.rest, lam.spread_rest) {
+                    let shift = 1 + usize::from(lam.this_param.is_some());
+                    let from = shift + params.items.len();
+                    let taken = (0..count)
+                        .map(|i| {
+                            let at = params.items.len() + i;
+                            let ty = lam.params.get(at).cloned().unwrap_or(Ty::Void);
+                            let repr = lam.param_repr.get(at).copied().unwrap_or(Repr::F64);
+                            (Operand::Copy(Place::Local(self.body.params[from + i])), ty, repr)
+                        })
+                        .collect();
+                    self.bind_spread_rest(&rest.rest.argument, taken)?;
+                }
             }
         }
         self.arguments_local = None;
@@ -1129,6 +1164,27 @@ impl<'a> Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
+    /// The tuple a rest reads where the function takes its parameters one by
+    /// one, which is `Lambda::spread_rest`: what arrived is packed once, as
+    /// the body starts, and bound under the name the source gave the rest.
+    fn bind_spread_rest(
+        &mut self,
+        target: &'a BindingPattern<'a>,
+        taken: Vec<(Operand, Ty, Repr)>,
+    ) -> R<()> {
+        let parts: Vec<Ty> = taken.iter().map(|(_, ty, _)| ty.clone()).collect();
+        let shape = self.a.tuple_shape[parts.as_slice()];
+        let length = Operand::Const(Const::Int(taken.len() as i64));
+        let mut items = Vec::new();
+        for (value, ty, repr) in taken {
+            let (rv, _, _) = self.convert(RValue::Use(value), ty.clone(), repr, &ty, Repr::F64);
+            items.push(self.into_temp(rv, ty, Repr::F64));
+        }
+        let whole = Ty::Tuple(crate::ty::TupleTy::required(parts));
+        let tuple = self.into_temp(RValue::Tuple { shape, items, length }, whole.clone(), Repr::F64);
+        self.bind_pattern(target, tuple, &whole, Repr::F64)
+    }
+
     /// A function value written into a slot whose signature is a different
     /// shape.
     ///

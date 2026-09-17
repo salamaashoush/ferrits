@@ -24,24 +24,60 @@ impl<'a> Builder<'a> {
         // Every argument is evaluated before the line is opened. That is the
         // order JavaScript uses, and it is what keeps a console.log inside an
         // argument from printing in the middle of this one.
+        //
+        // A spread is evaluated in its place and written out in its place, one
+        // value an element: a tuple's are known here and an array's are a loop.
+        // What it holds is printed as a value whatever it is, so a format
+        // string arriving through one is text, which is the one way this
+        // differs from node and needs an array whose first element is one.
+        enum Logged {
+            One(Operand, Ty, Repr),
+            Tuple(Operand, crate::ty::TupleTy),
+            Each(Operand, Ty),
+        }
         let mut values = Vec::new();
-        for arg in &c.arguments {
+        for (at, arg) in c.arguments.iter().enumerate() {
+            let later = self.rest_impure(c.arguments[at + 1..].iter().map(|a| a.as_expression()));
+            if let Argument::SpreadElement(spread) = arg {
+                let (rv, t, r) = self.expr(&spread.argument)?;
+                let o = self.materialise(rv, t.clone(), r);
+                values.push(match t.inner().clone() {
+                    Ty::Tuple(items) => Logged::Tuple(o, items),
+                    Ty::Array(elem) => Logged::Each(o, *elem),
+                    other => {
+                        return err(self.file, spread.span, format!("a spread of `{other}` is not an array or a tuple"));
+                    }
+                });
+                continue;
+            }
             let Some(e) = arg.as_expression() else {
-                return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
+                return err(self.file, c.span, "this argument is not supported yet in the MIR builder");
             };
             let (rv, t, r) = self.expr(e)?;
             let o = self.materialise(rv, t.clone(), r);
-            let seen = values.len();
-            let later =
-                self.rest_impure(c.arguments[seen + 1..].iter().map(|a| a.as_expression()));
             let o = self.snapshot(o, &t, r, later);
-            values.push((o, t, r));
+            values.push(Logged::One(o, t, r));
         }
 
         let rv = self.rt_call(begin, vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
-        for (o, t, r) in values {
-            self.log_one(o, &t, r)?;
+        for value in values {
+            match value {
+                Logged::One(o, t, r) => self.log_one(o, &t, r)?,
+                Logged::Tuple(o, items) => self.walk_tuple(&o, &items, |b, _, ty, load| {
+                    let v = b.into_temp(load, ty.clone(), Repr::F64);
+                    b.log_one(v, ty, Repr::F64)
+                })?,
+                Logged::Each(o, elem) => {
+                    let repr = self.elem_r(&elem);
+                    let base = o.local().expect("a spread array is materialised");
+                    self.each_index(&o, |b, index| {
+                        let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                        let v = b.into_temp(load, elem.clone(), repr);
+                        b.log_one(v, &elem, repr)
+                    })?;
+                }
+            }
         }
         let rv = self.rt_call(end, vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
