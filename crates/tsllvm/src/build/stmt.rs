@@ -454,8 +454,15 @@ impl<'a> Builder<'a> {
                     let v = self.materialise(rv, fty.clone(), fr);
                     self.bind_pattern(&prop.value, v, &fty, fr)?;
                 }
-                if o.rest.is_some() {
-                    return err(self.file, o.span, "a rest binding is not supported yet in the MIR builder");
+                if let Some(rest) = &o.rest {
+                    let BindingPattern::BindingIdentifier(id) = &rest.argument else {
+                        return err(self.file, rest.span, "the rest of an object is bound to a name");
+                    };
+                    let Some(sym) = self.sym_of(id) else { return Ok(()) };
+                    let left = self.var_ty(sym);
+                    let named: Vec<String> = o.properties.iter().filter_map(|p| crate::infer::prop_name(&p.key)).collect();
+                    let value = self.object_rest(&src, src_ty, &left, &named, rest.span)?;
+                    self.bind_pattern(&rest.argument, value, &left, Repr::F64)?;
                 }
                 Ok(())
             }
@@ -542,6 +549,10 @@ impl<'a> Builder<'a> {
     }
 
     /// One named field of a value, for a destructuring binding.
+    pub(in crate::build) fn pattern_member(&mut self, src: Operand, src_ty: &Ty, name: &str, span: Span) -> R<(RValue, Ty, Repr)> {
+        self.member_of(src, src_ty, name, span)
+    }
+
     fn member_of(
         &mut self,
         src: Operand,
@@ -588,6 +599,21 @@ impl<'a> Builder<'a> {
                     f.ty,
                     f.repr,
                 ))
+            }
+            // A record's entry, which is the read `r[name]` is: the value or
+            // `undefined`, the name being a key and not a slot.
+            Ty::Dict(value) => {
+                let value = (**value).clone();
+                let held = value.clone().opt();
+                let key = Operand::Const(Const::Str(self.intern(name)));
+                Ok((self.dict_get(src, key, &value, held.clone(), Repr::F64), held, Repr::F64))
+            }
+            Ty::Iface(view) => {
+                let Some(field) = self.a.shapes.get(*view as usize).and_then(|s| s.field(name)).map(|(_, f)| f.clone()) else {
+                    return err(self.file, span, format!("this object has no field `{name}`"));
+                };
+                let inner = src_ty.inner().clone();
+                self.member_value(src, &inner, name, &field.ty)
             }
             other => err(self.file, 
                 span,

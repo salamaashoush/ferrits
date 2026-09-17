@@ -1662,6 +1662,17 @@ TsString *ts_str_at(TsString *s, double i) {
   return char_at_byte(s, byte_at(s, k), byte_at(s, k + 1));
 }
 
+// UTF-8, and an unpaired surrogate in the three bytes the same arithmetic
+// gives it, which is WTF-8: a JavaScript string is code units, and one of them
+// on its own is a value a program can hold and ask about.
+static inline int tsi_wtf8_encode(uint32_t cp, char *o) {
+  if (cp < 0xD800 || cp > 0xDFFF) return tsi_utf8_encode(cp, o);
+  o[0] = (char)0xED;
+  o[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+  o[2] = (char)(0x80 | (cp & 0x3F));
+  return 3;
+}
+
 // `String.fromCharCode`, over the UTF-16 code units an array holds.
 //
 // What was here handled one code unit and wrote it as one byte, so anything
@@ -1694,8 +1705,7 @@ TsString *ts_str_from_char_code(TsArray *a) {
         u16++;
       }
     }
-    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
-    o += tsi_utf8_encode(cp, o);
+    o += tsi_wtf8_encode(cp, o);
     u16++;
   }
   *o = 0;
@@ -1718,11 +1728,44 @@ TsString *ts_str_from_code_point(TsArray *a) {
     }
     uint32_t cp = (uint32_t)d;
     u16 += cp > 0xFFFF ? 2 : 1;
-    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
-    o += tsi_utf8_encode(cp, o);
+    o += tsi_wtf8_encode(cp, o);
   }
   *o = 0;
   return tsi_str_from_buf(buf, (size_t)n * 4 + 1, o - buf, u16);
+}
+
+// A string literal that holds an unpaired surrogate, which the parser cannot
+// hand over as UTF-8 and so spells: U+FFFD and then the code unit's four hex
+// digits, with `fffd` for a U+FFFD the program really wrote. What comes back
+// is the string the literal means, the code unit in the three bytes `split("")`
+// already makes one of.
+TsString *ts_str_lone(TsString *spelled) {
+  const unsigned char *p = (const unsigned char *)tsi_bytes(spelled);
+  const unsigned char *end = p + spelled->len;
+  char *buf = bump((size_t)spelled->len + 1);
+  char *o = buf;
+  int64_t u16 = 0;
+  while (p < end) {
+    if (end - p >= 7 && p[0] == 0xEF && p[1] == 0xBF && p[2] == 0xBD) {
+      uint32_t unit = 0;
+      for (int i = 3; i < 7; i++) {
+        unsigned char c = p[i];
+        unit = unit << 4 | (uint32_t)(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+      }
+      o += tsi_wtf8_encode(unit, o);
+      u16++;
+      p += 7;
+      continue;
+    }
+    int n = utf8_adv(*p);
+    if (n > end - p) n = (int)(end - p);
+    u16 += n == 4 ? 2 : 1;
+    memcpy(o, p, (size_t)n);
+    o += n;
+    p += n;
+  }
+  *o = 0;
+  return tsi_str_from_buf(buf, (size_t)spelled->len + 1, o - buf, u16);
 }
 
 void ts_str_require_implicit(int32_t symbol) {

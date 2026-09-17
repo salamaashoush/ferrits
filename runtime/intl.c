@@ -119,6 +119,7 @@ typedef struct {
 #define TSI_REL_HAS_VALUE 4
 
 #include "collections.h"
+#include "date.h"
 #include "except.h"
 #include "intl.h"
 #include "text.h"
@@ -3508,6 +3509,55 @@ TsString *ts_intl_datetime_zone(TsDateTimeFormat *f) {
   if (U_FAILURE(err) || n <= 0) return ts_str_new_lit("UTC");
   return tsi_from_utf16(id, n);
 }
+
+/// `Date.prototype.toString` and `toTimeString`, which end in the zone's name.
+///
+/// The name is V8's to the letter, and V8's is ICU's English long one: asked
+/// of the zone rather than of the instant, so a date in 1970 is named as the
+/// zone is named today, and asked once for each of daylight and standard time
+/// and kept.
+///
+/// Whether an instant is in daylight time is asked of the instant
+/// `tsi_date_equivalent` answers, and the answer is the offset this runtime
+/// writes set against ICU's standard one for the zone. Asking ICU for the
+/// daylight offset outright is the same answer while its zone table and the
+/// machine's agree and a contradiction when they do not: the offset written
+/// is the machine's, and a table one release behind it named Casablanca
+/// `GMT+0000 (GMT+01:00)` the year Morocco changed its rule. Standard offsets
+/// move far more rarely than daylight rules do, and they are read here in
+/// ICU's terms, where Dublin's summer is the adjusted half as it is in node.
+static _Thread_local UCalendar *tsi_zone_calendar;
+static _Thread_local char tsi_zone_name[2][128];
+static _Thread_local int32_t tsi_zone_name_len[2];
+
+static TsString *tsi_zone_text(TsDate *d, int which) {
+  double ms = ts_date_time(d);
+  if (isnan(ms)) return tsi_date_text(d, which, NULL, 0);
+  UErrorCode err = U_ZERO_ERROR;
+  if (!tsi_zone_calendar) {
+    tsi_zone_calendar = ucal_open(NULL, -1, "en_US", UCAL_GREGORIAN, &err);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
+  }
+  double asked = tsi_date_equivalent(ms);
+  ucal_setMillis(tsi_zone_calendar, asked, &err);
+  int64_t standard = ucal_get(tsi_zone_calendar, UCAL_ZONE_OFFSET, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  int daylight = tsi_date_zone_offset((int64_t)(asked / 1000)) * 1000 != standard;
+  if (!tsi_zone_name_len[daylight]) {
+    UChar wide[128];
+    int32_t n = ucal_getTimeZoneDisplayName(tsi_zone_calendar, daylight ? UCAL_DST : UCAL_STANDARD,
+                                            "en_US", wide, 128, &err);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
+    int32_t bytes = 0;
+    u_strToUTF8(tsi_zone_name[daylight], 128, &bytes, wide, n, &err);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
+    tsi_zone_name_len[daylight] = bytes;
+  }
+  return tsi_date_text(d, which, tsi_zone_name[daylight], tsi_zone_name_len[daylight]);
+}
+
+TsString *ts_intl_zone_date_string(TsDate *d) { return tsi_zone_text(d, TSI_DATE_BOTH); }
+TsString *ts_intl_zone_time_string(TsDate *d) { return tsi_zone_text(d, TSI_DATE_CLOCK); }
 
 /// The hour cycle a format writes, read off its own pattern.
 ///

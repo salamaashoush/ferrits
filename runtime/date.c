@@ -419,43 +419,538 @@ double ts_date_tz_offset(TsDate *d) {
   return (double)(-local_offset_ms(d) / 60000);
 }
 
-// `Date.UTC(year, month, day, hours, minutes, seconds, ms)`, which is the
-// constructor's arithmetic without the object. Every argument overflows into
-// the next: month 12 is January of the following year, and the specification
-// says so rather than clamping.
-double ts_date_utc(double year, double month, double day, double hours,
-                   double minutes, double seconds, double ms) {
-  if (!isfinite(year) || !isfinite(month) || !isfinite(day)
-      || !isfinite(hours) || !isfinite(minutes) || !isfinite(seconds)
-      || !isfinite(ms)) {
+// The specification's `MakeDay`, `MakeTime` and `MakeDate`, which every way
+// of building an instant out of fields goes through. Every argument overflows
+// into the next, month 12 being January of the following year, and the
+// specification says so rather than clamping.
+//
+// The bounds are V8's and are what makes the casts defined: a year past a
+// million either way is not a date whatever the other fields hold, and
+// converting one to an integer first is undefined in C.
+static double make_day(double year, double month, double date) {
+  if (!(year >= -1e6 && year <= 1e6) || !(month >= -1e7 && month <= 1e7) || !isfinite(date)) {
     return (double)NAN;
   }
-  int64_t y = (int64_t)trunc(year);
-  // A two-digit year means 19xx, which is the one piece of 1995 the standard
-  // still requires.
-  if (y >= 0 && y <= 99) y += 1900;
-  int64_t mo = (int64_t)trunc(month);
+  int64_t y = (int64_t)year;
+  int64_t mo = (int64_t)month;
   y += floor_div(mo, 12);
   mo = floor_mod(mo, 12) + 1;
-  int64_t days = days_from_civil(y, mo, 1) + ((int64_t)trunc(day) - 1);
-  double out = (double)days * 86400000.0 + trunc(hours) * 3600000.0
-               + trunc(minutes) * 60000.0 + trunc(seconds) * 1000.0
-               + trunc(ms);
-  return time_clip(out);
+  return (double)days_from_civil(y, mo, 1) + trunc(date) - 1.0;
+}
+
+static double make_time(double hours, double minutes, double seconds, double ms) {
+  if (!isfinite(hours) || !isfinite(minutes) || !isfinite(seconds) || !isfinite(ms)) {
+    return (double)NAN;
+  }
+  return trunc(hours) * 3600000.0 + trunc(minutes) * 60000.0 + trunc(seconds) * 1000.0 + trunc(ms);
+}
+
+static double make_date(double day, double time) {
+  double out = day * 86400000.0 + time;
+  return isfinite(out) ? out : (double)NAN;
+}
+
+// A local civil time as an instant, which is the specification's `UTC`.
+//
+// Most readings name one instant. One inside the hour the clocks repeat names
+// two and one inside the hour they skip names none, and the specification
+// settles both the same way: by the offset in force before the transition.
+// So the offsets a day either side are the two candidates, the earlier is
+// tried first, and a candidate stands where the zone really has that offset
+// at the instant it produces. Where neither does the reading was skipped, and
+// the earlier offset is again the answer.
+//
+// A reading more than a day outside the range of a date is not one in any
+// zone, which is also what keeps the cast defined.
+static double local_to_utc(double local) {
+  if (!(fabs(local) <= TS_DATE_MAX + 86400000.0)) return (double)NAN;
+  int64_t at = floor_div((int64_t)local, 1000);
+  int64_t before = zone_offset(at - 86400);
+  int64_t after = zone_offset(at + 86400);
+  int64_t off = before;
+  if (before != after && zone_offset(at - before) != before && zone_offset(at - after) == after) {
+    off = after;
+  }
+  return local - (double)off * 1000.0;
+}
+
+// A two-digit year means 19xx, which is the one piece of 1995 the standard
+// still requires of the constructor and of `Date.UTC`, and of nothing else.
+static double full_year(double year) {
+  double y = trunc(year);
+  return y >= 0 && y <= 99 ? y + 1900 : year;
+}
+
+// `Date.UTC(year, month, day, hours, minutes, seconds, ms)`, which is the
+// constructor's arithmetic without the object.
+double ts_date_utc(double year, double month, double day, double hours,
+                   double minutes, double seconds, double ms) {
+  return time_clip(make_date(make_day(full_year(year), month, day),
+                             make_time(hours, minutes, seconds, ms)));
 }
 
 // The constructor's local-time form: the same arithmetic, then the zone taken
-// off. The offset depends on the instant, and the instant is what is being
-// computed, so it is looked up at the UTC reading first and then corrected,
-// which is what the specification's `MakeDay`/`UTC` pair does.
+// off.
 double ts_date_local(double year, double month, double day, double hours,
                      double minutes, double seconds, double ms) {
-  double utc = ts_date_utc(year, month, day, hours, minutes, seconds, ms);
-  if (isnan(utc)) return utc;
-  int64_t guess = (int64_t)utc;
-  int64_t off = zone_offset(floor_div(guess, 1000));
-  int64_t again = zone_offset(floor_div(guess - off * 1000, 1000));
-  return time_clip(utc - (double)again * 1000.0);
+  return time_clip(local_to_utc(make_date(make_day(full_year(year), month, day),
+                                          make_time(hours, minutes, seconds, ms))));
+}
+
+// Every setter but `setTime`, as one helper: `first` is the field the member's
+// first argument names, `given` how many it was handed, and they fill the
+// fields from there in the order the getters number them. The rest are read
+// off the date as it stands, in the zone the member asks in.
+//
+// They clamp nothing. `setMonth(13)` is February of the next year, which is
+// what makes this the constructor's arithmetic over again rather than a store.
+double ts_date_set(TsDate *d, int32_t first, int32_t utc, double a, double b,
+                   double c, double e, int64_t given) {
+  if (!d) return (double)NAN;
+  double t = d->ms;
+  if (isnan(t)) {
+    // A year is the one field that can make a date of what is not one, and it
+    // does so from the epoch read as a local time.
+    if (first != F_FULL_YEAR) return (double)NAN;
+    t = 0;
+  } else if (!utc) {
+    t += (double)local_offset_ms(d);
+  }
+  int64_t whole = (int64_t)t;
+  int64_t days = floor_div(whole, 86400000);
+  int64_t rest = floor_mod(whole, 86400000);
+  int64_t y, m, day;
+  civil_from_days(days, &y, &m, &day);
+  double f[7] = {(double)y,
+                 (double)(m - 1),
+                 (double)day,
+                 (double)(rest / 3600000),
+                 (double)(rest / 60000 % 60),
+                 (double)(rest / 1000 % 60),
+                 (double)(rest % 1000)};
+  const double written[4] = {a, b, c, e};
+  for (int64_t i = 0; i < given && i < 4 && first + i < 7; i++) f[first + i] = written[i];
+  double on = first <= F_DATE ? make_day(f[0], f[1], f[2]) : (double)days;
+  double at = first >= F_HOURS ? make_time(f[3], f[4], f[5], f[6]) : (double)rest;
+  double out = make_date(on, at);
+  d->ms = time_clip(utc ? out : local_to_utc(out));
+  d->off_ms = TS_DATE_NO_OFF;
+  d->have[0] = 0;
+  d->have[1] = 0;
+  return d->ms;
+}
+
+double ts_date_set_time(TsDate *d, double ms) {
+  if (!d) return (double)NAN;
+  d->ms = time_clip(ms);
+  d->off_ms = TS_DATE_NO_OFF;
+  d->have[0] = 0;
+  d->have[1] = 0;
+  return d->ms;
+}
+
+// ------------------------------------------------- `Date.parse` and `new Date(s)`
+//
+// The specification fixes one format and leaves every other spelling to the
+// implementation, so matching node means reading what V8 reads. This is its
+// `DateParser` as it is written: the ISO format first, a token at a time, and
+// whatever that stage could not take handed on to the legacy grammar with the
+// parts already read kept. The legacy grammar is the one that knows `Dec 25,
+// 1995`, `12/25/1995 10:30 PM`, `Mon, 25 Dec 1995 13:30:00 GMT+0200 (CEST)` and
+// `2026-01-02 03:04:05`, which is local time where the `T` form with a `Z` is
+// not.
+//
+// A date alone in the ISO format is UTC and everything else with no offset is
+// local, which is the specification's own rule and the reason a leading space
+// moves a date by the zone.
+
+enum { DP_NONE = INT32_MAX };
+enum { DPK_INVALID, DPK_MONTH, DPK_AM_PM, DPK_ZONE, DPK_T };
+enum { DPT_INVALID, DPT_UNKNOWN, DPT_NUMBER, DPT_SYMBOL, DPT_SPACE, DPT_WORD, DPT_END };
+
+typedef struct {
+  int tag;
+  int length;
+  int value;
+  int kind;
+} DpToken;
+
+typedef struct {
+  const unsigned char *p;
+  const unsigned char *end;
+  DpToken next;
+} DpScan;
+
+static const struct {
+  char pre[4];
+  int kind;
+  int value;
+} DP_WORDS[] = {
+    {"jan", DPK_MONTH, 1},  {"feb", DPK_MONTH, 2},  {"mar", DPK_MONTH, 3},
+    {"apr", DPK_MONTH, 4},  {"may", DPK_MONTH, 5},  {"jun", DPK_MONTH, 6},
+    {"jul", DPK_MONTH, 7},  {"aug", DPK_MONTH, 8},  {"sep", DPK_MONTH, 9},
+    {"oct", DPK_MONTH, 10}, {"nov", DPK_MONTH, 11}, {"dec", DPK_MONTH, 12},
+    {"am", DPK_AM_PM, 0},   {"pm", DPK_AM_PM, 12},  {"ut", DPK_ZONE, 0},
+    {"utc", DPK_ZONE, 0},   {"z", DPK_ZONE, 0},     {"gmt", DPK_ZONE, 0},
+    {"cdt", DPK_ZONE, -5},  {"cst", DPK_ZONE, -6},  {"edt", DPK_ZONE, -4},
+    {"est", DPK_ZONE, -5},  {"mdt", DPK_ZONE, -6},  {"mst", DPK_ZONE, -7},
+    {"pdt", DPK_ZONE, -7},  {"pst", DPK_ZONE, -8},  {"t", DPK_T, 0},
+};
+
+// How many bytes of white space start here, which is ECMAScript's list and
+// not C's: a date pasted out of a page carries U+00A0 and U+202F.
+static int dp_space(const unsigned char *p, const unsigned char *end) {
+  unsigned char c = *p;
+  if (c == ' ' || (c >= '\t' && c <= '\r')) return 1;
+  if (c == 0xC2) return end - p >= 2 && p[1] == 0xA0 ? 2 : 0;
+  if (end - p < 3) return 0;
+  if (c == 0xE1) return p[1] == 0x9A && p[2] == 0x80 ? 3 : 0;
+  if (c == 0xE2 && p[1] == 0x80) return p[2] <= 0x8A || p[2] == 0xA8 || p[2] == 0xA9 || p[2] == 0xAF ? 3 : 0;
+  if (c == 0xE2) return p[1] == 0x81 && p[2] == 0x9F ? 3 : 0;
+  if (c == 0xE3) return p[1] == 0x80 && p[2] == 0x80 ? 3 : 0;
+  if (c == 0xEF) return p[1] == 0xBB && p[2] == 0xBF ? 3 : 0;
+  return 0;
+}
+
+static DpToken dp_scan(DpScan *s) {
+  const unsigned char *from = s->p;
+  if (s->p == s->end) return (DpToken){DPT_END, 0, 0, 0};
+  unsigned char c = *s->p;
+  if (c >= '0' && c <= '9') {
+    // Nine digits are all that count, which is V8's bound: a number longer
+    // than that is a length and a prefix rather than an overflow.
+    int n = 0, counted = 0;
+    while (s->p < s->end && *s->p == '0') s->p++;
+    while (s->p < s->end && *s->p >= '0' && *s->p <= '9') {
+      if (counted < 9) n = n * 10 + (*s->p - '0');
+      counted++;
+      s->p++;
+    }
+    return (DpToken){DPT_NUMBER, (int)(s->p - from), n, 0};
+  }
+  if (c == ':' || c == '-' || c == '+' || c == '.' || c == ')') {
+    s->p++;
+    return (DpToken){DPT_SYMBOL, 1, c, 0};
+  }
+  if (c >= 'A' && !dp_space(s->p, s->end)) {
+    // A word is everything from `A` up, brackets and the bytes of a letter
+    // outside ASCII included, which is what makes `Dec_25` one word and a
+    // weekday in another alphabet noise rather than a mistake.
+    char pre[4] = {0, 0, 0, 0};
+    int n = 0;
+    while (s->p < s->end && *s->p >= 'A' && !dp_space(s->p, s->end)) {
+      if (n < 3) pre[n] = (char)(*s->p | 0x20);
+      n++;
+      s->p++;
+    }
+    // The keyword its first three letters spell, where it is no longer than
+    // they are, and a month at any length: `December` is one and `UTCx` is
+    // not a zone.
+    for (size_t i = 0; i < sizeof DP_WORDS / sizeof DP_WORDS[0]; i++) {
+      if (memcmp(pre, DP_WORDS[i].pre, 3) == 0 && (n <= 3 || DP_WORDS[i].kind == DPK_MONTH)) {
+        return (DpToken){DPT_WORD, n, DP_WORDS[i].value, DP_WORDS[i].kind};
+      }
+    }
+    return (DpToken){DPT_WORD, n, 0, DPK_INVALID};
+  }
+  int space = dp_space(s->p, s->end);
+  if (space) {
+    while (space) {
+      s->p += space;
+      space = s->p < s->end ? dp_space(s->p, s->end) : 0;
+    }
+    return (DpToken){DPT_SPACE, (int)(s->p - from), 0, 0};
+  }
+  if (c == '(') {
+    // A comment, nested or not, and an unclosed one runs to the end.
+    int depth = 0;
+    do {
+      if (*s->p == ')') depth--;
+      else if (*s->p == '(') depth++;
+      s->p++;
+    } while (depth > 0 && s->p < s->end && *s->p);
+    return (DpToken){DPT_UNKNOWN, 0, 0, 0};
+  }
+  s->p++;
+  return (DpToken){DPT_UNKNOWN, 1, 0, 0};
+}
+
+static DpToken dp_peek(DpScan *s) { return s->next; }
+
+static DpToken dp_take(DpScan *s) {
+  DpToken t = s->next;
+  s->next = dp_scan(s);
+  return t;
+}
+
+static int dp_symbol(DpToken t, int c) { return t.tag == DPT_SYMBOL && t.value == c; }
+static int dp_sign(DpToken t) { return dp_symbol(t, '+') || dp_symbol(t, '-'); }
+static int dp_fixed(DpToken t, int n) { return t.tag == DPT_NUMBER && t.length == n; }
+static int dp_is_z(DpToken t) { return t.tag == DPT_WORD && t.kind == DPK_ZONE && t.length == 1; }
+
+static int dp_skip(DpScan *s, int c) {
+  if (!dp_symbol(s->next, c)) return 0;
+  dp_take(s);
+  return 1;
+}
+
+typedef struct { int comp[3]; int n; int named; int iso; } DpDay;
+typedef struct { int comp[4]; int n; int offset; } DpTime;
+typedef struct { int sign; int hour; int minute; } DpZone;
+
+static int dp_between(int x, int lo, int hi) { return x >= lo && x <= hi; }
+static int dp_is_month(int x) { return dp_between(x, 1, 12); }
+static int dp_is_day(int x) { return dp_between(x, 1, 31); }
+
+static int dp_day_add(DpDay *d, int n) {
+  if (d->n >= 3) return 0;
+  d->comp[d->n++] = n;
+  return 1;
+}
+
+static int dp_time_add(DpTime *t, int n) {
+  if (t->n >= 4) return 0;
+  t->comp[t->n++] = n;
+  return 1;
+}
+
+static int dp_time_final(DpTime *t, int n) {
+  if (!dp_time_add(t, n)) return 0;
+  while (t->n < 4) t->comp[t->n++] = 0;
+  return 1;
+}
+
+static int dp_time_expects(const DpTime *t, int n) {
+  return (t->n == 1 && dp_between(n, 0, 59)) || (t->n == 2 && dp_between(n, 0, 59))
+         || (t->n == 3 && dp_between(n, 0, 999));
+}
+
+static void dp_zone_set(DpZone *z, int hours) {
+  z->sign = hours < 0 ? -1 : 1;
+  z->hour = hours < 0 ? -hours : hours;
+  z->minute = 0;
+}
+
+static int dp_zone_expects(const DpZone *z) { return z->hour != DP_NONE && z->minute == DP_NONE; }
+static int dp_zone_is_utc(const DpZone *z) { return z->hour == 0 && z->minute == 0; }
+
+// The first three digits of a fraction, however many were written.
+static int dp_millis(DpToken t) {
+  int number = t.value, length = t.length;
+  if (length == 1) return number * 100;
+  if (length == 2) return number * 10;
+  if (length > 3) {
+    if (length > 9) length = 9;
+    int factor = 1;
+    do {
+      factor *= 10;
+      length--;
+    } while (length > 3);
+    number /= factor;
+  }
+  return number;
+}
+
+// The ISO stage. What it answers is the token it could not take, which the
+// legacy stage starts from with the parts read so far kept; `DPT_END` is a
+// whole ISO string and `DPT_INVALID` one that began as ISO and went wrong in a
+// way the legacy grammar is not allowed to rescue.
+static DpToken dp_iso(DpScan *s, DpDay *day, DpTime *time, DpZone *zone) {
+  if (dp_sign(dp_peek(s))) {
+    DpToken sign = dp_take(s);
+    if (!dp_fixed(dp_peek(s), 6)) return sign;
+    int year = dp_take(s).value;
+    if (sign.value == '-' && year == 0) return sign;
+    dp_day_add(day, sign.value == '-' ? -year : year);
+  } else if (dp_fixed(dp_peek(s), 4)) {
+    dp_day_add(day, dp_take(s).value);
+  } else {
+    return dp_take(s);
+  }
+  if (dp_skip(s, '-')) {
+    if (!dp_fixed(dp_peek(s), 2) || !dp_is_month(dp_peek(s).value)) return dp_take(s);
+    dp_day_add(day, dp_take(s).value);
+    if (dp_skip(s, '-')) {
+      if (!dp_fixed(dp_peek(s), 2) || !dp_is_day(dp_peek(s).value)) return dp_take(s);
+      dp_day_add(day, dp_take(s).value);
+    }
+  }
+  DpToken t = dp_peek(s);
+  if (!(t.tag == DPT_WORD && t.kind == DPK_T)) {
+    if (t.tag != DPT_END) return dp_take(s);
+  } else {
+    const DpToken bad = {DPT_INVALID, 0, 0, 0};
+    dp_take(s);
+    if (!dp_fixed(dp_peek(s), 2) || !dp_between(dp_peek(s).value, 0, 24)) return bad;
+    int is_24 = dp_peek(s).value == 24;
+    dp_time_add(time, dp_take(s).value);
+    if (!dp_skip(s, ':')) return bad;
+    if (!dp_fixed(dp_peek(s), 2) || !dp_between(dp_peek(s).value, 0, 59) || (is_24 && dp_peek(s).value > 0)) return bad;
+    dp_time_add(time, dp_take(s).value);
+    if (dp_skip(s, ':')) {
+      if (!dp_fixed(dp_peek(s), 2) || !dp_between(dp_peek(s).value, 0, 59) || (is_24 && dp_peek(s).value > 0)) return bad;
+      dp_time_add(time, dp_take(s).value);
+      if (dp_skip(s, '.')) {
+        if (dp_peek(s).tag != DPT_NUMBER || (is_24 && dp_peek(s).value > 0)) return bad;
+        dp_time_add(time, dp_millis(dp_take(s)));
+      }
+    }
+    if (dp_is_z(dp_peek(s))) {
+      dp_take(s);
+      dp_zone_set(zone, 0);
+    } else if (dp_sign(dp_peek(s))) {
+      zone->sign = dp_take(s).value == '+' ? 1 : -1;
+      if (dp_fixed(dp_peek(s), 4)) {
+        int hhmm = dp_take(s).value;
+        if (!dp_between(hhmm / 100, 0, 23) || !dp_between(hhmm % 100, 0, 59)) return bad;
+        zone->hour = hhmm / 100;
+        zone->minute = hhmm % 100;
+      } else {
+        if (!dp_fixed(dp_peek(s), 2) || !dp_between(dp_peek(s).value, 0, 23)) return bad;
+        zone->hour = dp_take(s).value;
+        if (!dp_skip(s, ':')) return bad;
+        if (!dp_fixed(dp_peek(s), 2) || !dp_between(dp_peek(s).value, 0, 59)) return bad;
+        zone->minute = dp_take(s).value;
+      }
+    }
+    if (dp_peek(s).tag != DPT_END) return bad;
+  }
+  if (zone->hour == DP_NONE && time->n == 0) dp_zone_set(zone, 0);
+  day->iso = 1;
+  return (DpToken){DPT_END, 0, 0, 0};
+}
+
+double ts_date_parse(TsString *text) {
+  if (!text) return (double)NAN;
+  DpScan s = {(const unsigned char *)tsi_bytes(text), NULL, {0, 0, 0, 0}};
+  s.end = s.p + text->len;
+  s.next = dp_scan(&s);
+  DpDay day = {{0, 0, 0}, 0, DP_NONE, 0};
+  DpTime time = {{0, 0, 0, 0}, 0, DP_NONE};
+  DpZone zone = {DP_NONE, DP_NONE, DP_NONE};
+
+  DpToken pending = dp_iso(&s, &day, &time, &zone);
+  if (pending.tag == DPT_INVALID) return (double)NAN;
+  int read_number = day.n > 0;
+  int have = pending.tag != DPT_END;
+  while (have || dp_peek(&s).tag != DPT_END) {
+    DpToken t = have ? pending : dp_take(&s);
+    have = 0;
+    if (t.tag == DPT_NUMBER) {
+      read_number = 1;
+      int n = t.value;
+      if (dp_skip(&s, ':')) {
+        if (dp_skip(&s, ':')) {
+          if (time.n != 0) return (double)NAN;
+          dp_time_add(&time, n);
+          dp_time_add(&time, 0);
+        } else {
+          if (!dp_time_add(&time, n)) return (double)NAN;
+          if (dp_symbol(dp_peek(&s), '.')) dp_take(&s);
+        }
+      } else if (dp_skip(&s, '.') && dp_time_expects(&time, n)) {
+        dp_time_add(&time, n);
+        if (dp_peek(&s).tag != DPT_NUMBER) return (double)NAN;
+        int ms = dp_millis(dp_take(&s));
+        if (!dp_time_final(&time, ms)) return (double)NAN;
+      } else if (dp_zone_expects(&zone)) {
+        zone.minute = n;
+      } else if (dp_time_expects(&time, n)) {
+        dp_time_final(&time, n);
+        DpToken after = dp_peek(&s);
+        if (after.tag != DPT_END && after.tag != DPT_SPACE && !dp_is_z(after) && !dp_sign(after)) return (double)NAN;
+      } else {
+        if (!dp_day_add(&day, n)) return (double)NAN;
+        dp_skip(&s, '-');
+      }
+    } else if (t.tag == DPT_WORD) {
+      if (t.kind == DPK_AM_PM && time.n != 0) {
+        time.offset = t.value;
+      } else if (t.kind == DPK_MONTH) {
+        day.named = t.value;
+        dp_skip(&s, '-');
+      } else if (t.kind == DPK_ZONE && read_number) {
+        dp_zone_set(&zone, t.value);
+      } else {
+        // A word that is none of these is noise ahead of the first number
+        // and a mistake after it, and it may not run straight into a number.
+        if (read_number) return (double)NAN;
+        if (dp_peek(&s).tag == DPT_NUMBER) return (double)NAN;
+      }
+    } else if (dp_sign(t) && (dp_zone_is_utc(&zone) || time.n != 0)) {
+      zone.sign = t.value == '+' ? 1 : -1;
+      int n = 0, length = 0;
+      if (dp_peek(&s).tag == DPT_NUMBER) {
+        DpToken number = dp_take(&s);
+        length = number.length;
+        n = number.value;
+      }
+      read_number = 1;
+      if (dp_symbol(dp_peek(&s), ':')) {
+        zone.hour = n;
+        zone.minute = DP_NONE;
+      } else if (length == 2 || length == 1) {
+        zone.hour = n;
+        zone.minute = 0;
+      } else if (length == 4 || length == 3) {
+        zone.hour = n / 100;
+        zone.minute = n % 100;
+      } else {
+        return (double)NAN;
+      }
+    } else if ((dp_sign(t) || dp_symbol(t, ')')) && read_number) {
+      return (double)NAN;
+    }
+  }
+
+  // The day: a month by name settles which number is which, and without one
+  // the first number decides, a year being anything that is not a day of the
+  // month. Two digits are this century below fifty and the last one above.
+  if (day.n < 1) return (double)NAN;
+  while (day.n < 3) day.comp[day.n++] = 1;
+  int year = 0, month, dom;
+  if (day.named == DP_NONE) {
+    if (day.iso || !dp_is_day(day.comp[0])) {
+      year = day.comp[0];
+      month = day.comp[1];
+      dom = day.comp[2];
+    } else {
+      month = day.comp[0];
+      dom = day.comp[1];
+      year = day.comp[2];
+    }
+  } else {
+    month = day.named;
+    if (!dp_is_day(day.comp[0])) {
+      year = day.comp[0];
+      dom = day.comp[1];
+    } else {
+      dom = day.comp[0];
+      year = day.comp[1];
+    }
+  }
+  if (!day.iso) {
+    if (dp_between(year, 0, 49)) year += 2000;
+    else if (dp_between(year, 50, 99)) year += 1900;
+  }
+  if (!dp_is_month(month) || !dp_is_day(dom)) return (double)NAN;
+
+  while (time.n < 4) time.comp[time.n++] = 0;
+  int hour = time.comp[0], minute = time.comp[1], second = time.comp[2], ms = time.comp[3];
+  if (time.offset != DP_NONE) {
+    if (!dp_between(hour, 0, 12)) return (double)NAN;
+    hour = hour % 12 + time.offset;
+  }
+  if (!dp_between(hour, 0, 23) || !dp_between(minute, 0, 59) || !dp_between(second, 0, 59)
+      || !dp_between(ms, 0, 999)) {
+    if (hour != 24 || minute != 0 || second != 0 || ms != 0) return (double)NAN;
+  }
+
+  double at = make_date(make_day(year, month - 1, dom), make_time(hour, minute, second, ms));
+  if (zone.sign == DP_NONE) return time_clip(local_to_utc(at));
+  int zh = zone.hour == DP_NONE ? 0 : zone.hour;
+  int zm = zone.minute == DP_NONE ? 0 : zone.minute;
+  return time_clip(at - (double)zone.sign * ((double)zh * 3600000.0 + (double)zm * 60000.0));
 }
 
 // ---------------------------------------------------------- the ISO string
@@ -527,3 +1022,130 @@ static TsString *iso_of(TsDate *d) {
   out[n] = 0;
   return tsi_str_known(out, n, n);
 }
+
+// ------------------------------------------------ the four English spellings
+//
+// `toString`, `toDateString`, `toTimeString` and `toUTCString`, which are one
+// arrangement of the fields each and V8's `ToDateString` to the character: a
+// year is four digits at least with its sign in front, and an instant that is
+// not a date is `Invalid Date` in all four rather than the `RangeError`
+// `toISOString` throws.
+//
+// The zone's name is the caller's to bring. It is ICU's English long name in
+// node, so the two spellings that carry one are `intl.c`'s and the two that
+// do not stay here, where a program that writes them links no ICU.
+
+static const char DS_DAYS[] = "SunMonTueWedThuFriSat";
+static const char DS_MONTHS[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+static char *put_year(char *o, int64_t y) {
+  if (y < 0) {
+    *o++ = '-';
+    y = -y;
+  }
+  if (y > 9999) {
+    char digits[24];
+    int64_t n = tsi_int_to_buf(y, digits);
+    memcpy(o, digits, (size_t)n);
+    return o + n;
+  }
+  o = put2(o, y / 100);
+  return put2(o, y % 100);
+}
+
+static char *put_clock(char *o, const TsBreak *b) {
+  o = put2(o, b->hour);
+  *o++ = ':';
+  o = put2(o, b->min);
+  *o++ = ':';
+  return put2(o, b->sec);
+}
+
+TsString *tsi_date_text(TsDate *d, int which, const char *zone, int64_t zone_len) {
+  if (!d || isnan(d->ms)) return ts_str_new_lit("Invalid Date");
+  int idx = which == TSI_DATE_UTC ? 1 : 0;
+  if (!d->have[idx]) decompose(d, idx);
+  const TsBreak *b = &d->part[idx];
+  char buf[96];
+  char *o = buf;
+  if (which == TSI_DATE_UTC) {
+    memcpy(o, DS_DAYS + 3 * b->wday, 3);
+    o += 3;
+    *o++ = ',';
+    *o++ = ' ';
+    o = put2(o, b->day);
+    *o++ = ' ';
+    memcpy(o, DS_MONTHS + 3 * b->mon, 3);
+    o += 3;
+    *o++ = ' ';
+    o = put_year(o, b->year);
+    *o++ = ' ';
+    o = put_clock(o, b);
+    memcpy(o, " GMT", 4);
+    o += 4;
+  }
+  if (which == TSI_DATE_BOTH || which == TSI_DATE_DAY) {
+    memcpy(o, DS_DAYS + 3 * b->wday, 3);
+    o += 3;
+    *o++ = ' ';
+    memcpy(o, DS_MONTHS + 3 * b->mon, 3);
+    o += 3;
+    *o++ = ' ';
+    o = put2(o, b->day);
+    *o++ = ' ';
+    o = put_year(o, b->year);
+  }
+  if (which == TSI_DATE_BOTH) *o++ = ' ';
+  if (which == TSI_DATE_BOTH || which == TSI_DATE_CLOCK) {
+    o = put_clock(o, b);
+    // Whole minutes, which is how a zone whose offset has seconds in it, a
+    // local mean time from before the railways, is written.
+    int64_t minutes = local_offset_ms(d) / 60000;
+    memcpy(o, " GMT", 4);
+    o += 4;
+    *o++ = minutes < 0 ? '-' : '+';
+    if (minutes < 0) minutes = -minutes;
+    o = put2(o, minutes / 60);
+    o = put2(o, minutes % 60);
+    *o++ = ' ';
+    *o++ = '(';
+  }
+  int64_t head = o - buf;
+  int64_t tail = which == TSI_DATE_BOTH || which == TSI_DATE_CLOCK ? zone_len + 1 : 0;
+  int64_t n = head + tail;
+  char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+  memcpy(out, buf, (size_t)head);
+  if (tail) {
+    memcpy(out + head, zone, (size_t)zone_len);
+    out[n - 1] = ')';
+  }
+  out[n] = 0;
+  // English is not ASCII throughout, `Türkiye Time` being one, so the length
+  // in code units is counted rather than assumed.
+  int64_t units = n;
+  for (int64_t i = 0; i < zone_len; i++) units -= ((unsigned char)zone[i] & 0xC0) == 0x80;
+  return tsi_str_known(out, n, units);
+}
+
+int64_t tsi_date_zone_offset(int64_t epoch_s) { return zone_offset(epoch_s); }
+
+// The instant V8 asks the daylight question of when it names a zone. Outside
+// 1970 to 2038 that is the same day and time in a year of this century that
+// starts on the same weekday and is a leap year or not alike, which is why a
+// July in 1969 is `Summer Time` in a zone that kept none that year.
+double tsi_date_equivalent(double ms) {
+  int64_t t = (int64_t)ms;
+  if (t >= 0 && t <= (int64_t)INT32_MAX * 1000) return ms;
+  int64_t days = floor_div(t, 86400000);
+  int64_t rest = floor_mod(t, 86400000);
+  int64_t y, m, day;
+  civil_from_days(days, &y, &m, &day);
+  int64_t weekday = floor_mod(days_from_civil(y, 1, 1) + 4, 7);
+  int leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+  int64_t recent = (leap ? 1956 : 1967) + weekday * 12 % 28;
+  int64_t year = 2008 + (recent + 3 * 28 - 2008) % 28;
+  return (double)((days_from_civil(year, m, 1) + day - 1) * 86400000 + rest);
+}
+
+TsString *ts_date_utc_string(TsDate *d) { return tsi_date_text(d, TSI_DATE_UTC, NULL, 0); }
+TsString *ts_date_day_string(TsDate *d) { return tsi_date_text(d, TSI_DATE_DAY, NULL, 0); }

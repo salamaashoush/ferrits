@@ -29,6 +29,18 @@ pub(super) static MEMBERS: &[Rt] = &[
         &["double", "double", "double", "double", "double", "double", "double"],
         Flag::NOUNWIND,
     ),
+    rt(
+        "ts_date_set",
+        "double",
+        &["ptr", "i32", "i32", "double", "double", "double", "double", "i64"],
+        Flag::NOUNWIND,
+    ),
+    rt("ts_date_set_time", "double", &["ptr", "double"], Flag::NOUNWIND),
+    rt("ts_date_parse", "double", &["ptr"], Flag::NOUNWIND),
+    // The two English spellings that name no zone. The two that do are
+    // `intl.rs`'s, the name being ICU's.
+    rt("ts_date_utc_string", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_date_day_string", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_date_iso", "ptr", &["ptr"], Flag::NONE),
     // The same string for `console.log`, which prints an invalid date as two
     // words where `toISOString` throws. Inspecting a value is not converting

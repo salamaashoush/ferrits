@@ -86,7 +86,7 @@ impl<'a> Builder<'a> {
                 let Some(rep) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
                     return err(self.file, span, format!("`{prop}` needs a replacement"));
                 };
-                let rt = self.a.ty.get(&rep.node_id()).cloned().unwrap_or(Ty::Str);
+                let rt = self.node_ty_opt(rep.node_id()).unwrap_or(Ty::Str);
                 if matches!(rt.inner(), Ty::Fn(_)) {
                     return err(
                         self.file,
@@ -297,7 +297,7 @@ impl<'a> Builder<'a> {
                 let Some(rep) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
                     return err(self.file, span, format!("`{prop}` needs a replacement"));
                 };
-                let rt = self.a.ty.get(&rep.node_id()).cloned().unwrap_or(Ty::Str);
+                let rt = self.node_ty_opt(rep.node_id()).unwrap_or(Ty::Str);
                 if matches!(rt.inner(), Ty::Fn(_)) {
                     if re.groups > 4 {
                         return err(

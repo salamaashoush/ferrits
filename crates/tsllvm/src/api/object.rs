@@ -3,6 +3,11 @@
 
 use super::*;
 
+fn same_value_result(r: &mut dyn Ret) -> Result<Ty, String> {
+    super::assert::comparison(r)?;
+    Ok(Ty::Bool)
+}
+
 /// Why the five Annex B prototype members are not built.
 const PROTO_CHAIN: &str = "it reads or writes a prototype chain, and there is none here: a \
                            layout has fixed offsets and a class has a vtable, and neither is \
@@ -64,7 +69,7 @@ members! {
     }
 
     "Object" {
-        rest is(_, _) -> Bool value crate::build::lower::assert::same_value_call =
+        rest is(_, _) -> Bool from same_value_result value crate::build::lower::assert::same_value_call =
             Lower::Custom(crate::build::lower::assert::same_value);
         // The property order these three agree on is the layout order, which
         // is what `for...in` walks too.
@@ -374,6 +379,13 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let Ty::Array(e) = t.inner() else {
         return Err(format!("`Object.fromEntries` needs an array of pairs, got `{t}`"));
     };
+    // A pair written as an array literal with nothing to say it is a tuple is
+    // an array of what its two elements join to, which is what `tsc` reads
+    // `.map(([k, v]) => [k.toUpperCase(), v + 1])` as: the name is the first
+    // element as a string and the value is the second at that joined type.
+    if let Ty::Array(both) = e.inner() {
+        return Ok(Ty::Dict(both.clone()));
+    }
     let Ty::Tuple(pair) = e.inner() else {
         return Err(format!("`Object.fromEntries` needs an array of pairs, got `{t}`"));
     };

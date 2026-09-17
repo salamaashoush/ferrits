@@ -992,6 +992,28 @@ pub fn from_entries<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
     let Ty::Array(pair) = at.inner().clone() else {
         return err(b.file, cx.span, format!("`Object.fromEntries` needs an array of pairs, got `{at}`"));
     };
+    if let Ty::Array(both) = pair.inner().clone() {
+        let pairs = b.materialise(rv, at, ar);
+        let Some(base) = pairs.local() else {
+            return err(b.file, cx.span, "an `Object.fromEntries` argument has to be in a local");
+        };
+        let rv = b.dict_new(&vty, cx.ty.clone());
+        let d = b.into_temp(rv, cx.ty.clone(), Repr::F64);
+        let held = Ty::Array(both.clone());
+        let er = b.elem_r(&both);
+        b.each_index(&pairs, |b, index| {
+            let item = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), held.clone(), Repr::F64);
+            let Some(pbase) = item.local() else { return err(b.file, cx.span, "a pair has to be in a local") };
+            let name = b.into_temp(RValue::Load(Place::Index { base: pbase, index: Box::new(Operand::Const(Const::Int(0))) }), (*both).clone(), er);
+            let key = b.to_string_op(name, &both, er, cx.span)?;
+            let load = RValue::Load(Place::Index { base: pbase, index: Box::new(Operand::Const(Const::Int(1))) });
+            let (rv, t, r) = b.convert(load, (*both).clone(), er, &vty, Repr::F64);
+            let value = b.materialise(rv, t, r);
+            b.dict_set(d.clone(), key, value);
+            Ok(())
+        })?;
+        return Ok((RValue::Use(d), cx.ty, Repr::F64));
+    }
     let Ty::Tuple(parts) = pair.inner().clone() else {
         return err(b.file, cx.span, format!("`Object.fromEntries` needs an array of pairs, got `{at}`"));
     };

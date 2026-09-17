@@ -186,7 +186,7 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         Ok(Ty::Shape(self.inf.intern_shape(fields)))
     }
 }
-use super::decl::{CONFLICTING_JSON, Flat, RECURSIVE_JSON};
+use super::decl::{CONFLICTING_JSON, Flat};
 
 impl<'a> Infer<'a> {
     /// The current native step layout used by generators, iterators and readers.
@@ -744,7 +744,11 @@ impl<'a> Infer<'a> {
             self.err(span, "`JSON.stringify` needs a value");
             return Ty::Str;
         };
-        let got = self.tc_expr(e, None);
+        // `[]` with nothing to say what it holds is still `[]` as a document:
+        // what an empty list's elements would have been writes nothing.
+        let empty = Ty::Array(Box::new(Ty::Unknown));
+        let hint = matches!(e.without_parentheses(), Expression::ArrayExpression(a) if a.elements.is_empty()).then_some(&empty);
+        let got = self.tc_expr(e, hint);
         // Only undefined suppresses the top-level document. Null has its own
         // runtime sentinel and serializes as the string "null".
         let absent = got.nullish().is_some_and(|n| n.undef);
@@ -752,13 +756,23 @@ impl<'a> Infer<'a> {
         if let Some(why) = self.json_unwritable(&got, &mut seen) {
             self.err(e.span(), why);
         }
-        if let Some(r) = c.arguments.get(1).and_then(|a| a.as_expression())
-            && !matches!(r, Expression::NullLiteral(_))
-        {
-            self.err(
-                r.span(),
-                "a `JSON.stringify` replacer is not built yet; `null` is what goes here",
-            );
+        // A replacer is a function asked about every value, or the names an
+        // object may keep: both are `tsc`'s two overloads, and `null` and
+        // `undefined` are neither.
+        if let Some(r) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+            let asked = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Str, Ty::Unknown], Ty::Unknown)));
+            let hint = matches!(r, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)).then_some(&asked);
+            let t = self.tc_expr(r, hint);
+            let names = |e: &Ty| matches!(e.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Sum(_));
+            let fits = match t.inner() {
+                Ty::Null | Ty::Undef | Ty::Void | Ty::Fn(_) | Ty::Error => true,
+                Ty::Array(e) => names(e),
+                Ty::Tuple(items) => items.iter().all(names),
+                _ => false,
+            };
+            if !fits {
+                self.err(r.span(), format!("a `JSON.stringify` replacer is a function or an array of names; this is a {}", self.a.show(&t)));
+            }
         }
         if let Some(sp) = c.arguments.get(2).and_then(|a| a.as_expression()) {
             let t = self.tc_expr(sp, None);
@@ -793,19 +807,26 @@ impl<'a> Infer<'a> {
 
     /// Why this type cannot be written as JSON, or `None`.
     ///
-    /// Everything the standard defines and nobody means is refused by name: a
-    /// `Map` and a `Set` are `{}` there, a function and `undefined` disappear,
-    /// and a promise is its own empty object. Answering those quietly is the
-    /// kind of divergence that is discovered in production.
+    /// What the standard defines is what is written, `{}` for a `Map` and a
+    /// function left out included, node doing the same. What is left here is
+    /// a type nothing has a writer for yet.
     fn json_unwritable(&self, t: &Ty, seen: &mut Vec<u32>) -> Option<String> {
         match t.inner() {
-            Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)
+            Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)
             | Ty::Null | Ty::Undef | Ty::TypedArray(_) | Ty::RawJson => None,
+            // What the standard answers without a document of their own: a
+            // `BigInt` throws, a function and a symbol are left out of an
+            // object and `null` in an array, and these four are objects with
+            // no property of their own to list.
+            Ty::BigInt | Ty::Fn(_) | Ty::Symbol | Ty::UniqueSym(_) | Ty::Void
+            | Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex => None,
             Ty::Array(e) => self.json_unwritable(e, seen),
             Ty::Tuple(es) => es.iter().find_map(|e| self.json_unwritable(e, seen)),
             Ty::Shape(i) => {
+                // A layout that holds itself is written by a function of its
+                // own, so it is as writable as what else it holds.
                 if seen.contains(i) {
-                    return Some(RECURSIVE_JSON.into());
+                    return None;
                 }
                 let sh = self.a.shapes.get(*i as usize)?;
                 // Key order is observable and a layout is shared between every
@@ -816,18 +837,23 @@ impl<'a> Infer<'a> {
                 }
                 let fields = sh.fields.clone();
                 seen.push(*i);
-                let bad = fields.iter().find_map(|f| self.json_unwritable(&f.ty, seen));
-                seen.pop();
-                bad
+                fields.iter().find_map(|f| self.json_unwritable(&f.ty, seen))
             }
             // A class declares its properties once and in one order, and a
             // base's come first because that is the order the constructors
             // assign them in. A `#private` field is not a property.
             Ty::Class(c) => {
                 let ci = self.a.classes.get(c)?;
+                // A class that holds itself, which is the same question a
+                // layout asks and has no index to ask it with.
+                let mark = u32::MAX - (self.a.classes.keys().position(|k| k == c).unwrap_or(0) as u32);
+                if seen.contains(&mark) {
+                    return None;
+                }
+                seen.push(mark);
                 // What `toJSON` answers is what is written, where the class
                 // has one, which is the standard's own rule.
-                if let Some(sig) = ci.methods.get("toJSON").filter(|s| s.min_args == 0) {
+                if let Some(sig) = ci.methods.get("toJSON").filter(|s| crate::infer::json_to_json(s)) {
                     let ret = sig.ret.clone();
                     return self.json_unwritable(&ret, seen);
                 }
@@ -875,7 +901,7 @@ impl<'a> Infer<'a> {
             // Whatever was refused was refused where it was written, and a
             // second sentence here names a type nobody wrote.
             Ty::Error => None,
-            other => Some(format!("`JSON.stringify` of a {} is not written yet; the standard makes it `{{}}` or drops it, which is never what a program meant", self.a.show(other))),
+            other => Some(format!("`JSON.stringify` of a {} is not written yet", self.a.show(other))),
         }
     }
 
@@ -2659,22 +2685,16 @@ impl<'a> Infer<'a> {
             }
             return Ty::WsServer;
         }
-        // `new Date()` is the clock, `new Date(ms)` an instant, and
-        // `new Date(y, mo, ...)` a local civil time. The string form is absent
-        // for the reason `Date.parse` is: matching node means V8's own parser,
-        // and answering NaN where node answers a number is a divergence.
+        // `new Date()` is the clock, `new Date(ms)` an instant, `new Date(s)`
+        // what `Date.parse` reads, `new Date(d)` a copy, and
+        // `new Date(y, mo, ...)` a local civil time.
         if cname == "Date" {
             let n_args = n.arguments.len();
             if n_args == 1 {
                 if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
                     let got = self.tc_expr(e, Some(&Ty::Num));
-                    if got.inner() == &Ty::Str {
-                        self.err(
-                            e.span(),
-                            "`new Date(string)` is not built: parsing a date outside the ISO form is V8's own grammar, and answering NaN where node answers a number would be a divergence",
-                        );
-                    } else if got.inner() != &Ty::Num {
-                        self.err(e.span(), format!("`new Date` takes a number of milliseconds; this is a {}", self.a.show(&got)));
+                    if !self.a.date_value(&got) {
+                        self.err(e.span(), format!("`new Date` takes a number of milliseconds, a string or a date; this is a {}", self.a.show(&got)));
                     }
                 }
             } else {
@@ -3340,7 +3360,7 @@ impl<'a> Infer<'a> {
                         // The values, converted at this width. node's third
                         // form, and the one a program writes when it has the
                         // numbers in hand.
-                        Ty::Array(elem) if elem.is_num() => {
+                        Ty::Array(elem) if (elem.is_num() && !p.is_big()) || (elem.inner() == &Ty::BigInt && p.is_big()) => {
                             if n.arguments.len() > 1 {
                                 self.err(
                                     n.span,
@@ -3351,8 +3371,8 @@ impl<'a> Infer<'a> {
                         _ => self.err(
                             e.span(),
                             format!(
-                                "`new {}` takes a length, an `ArrayBuffer`, a `SharedArrayBuffer` or a `number[]`; this is a {got}",
-                                p.name()
+                                "`new {}` takes a length, an `ArrayBuffer`, a `SharedArrayBuffer` or a `{}[]`; this is a {got}",
+                                p.name(), p.elem_ty()
                             ),
                         ),
                     }

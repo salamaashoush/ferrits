@@ -525,7 +525,8 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_iter_new", vec![out], ty.clone(), repr);
                 Ok((rv, ty, repr))
             }
-            "join" => {
+            // `toString` is `join` with nothing written, so the comma.
+            "join" | "toString" => {
                 let sep = match c.arguments.first().and_then(|a| a.as_expression()) {
                     Some(e) => {
                         let (rv, t, r) = self.expr_as(e, &Ty::Str, Repr::F64)?;

@@ -34,6 +34,8 @@ impl<'a> Builder<'a> {
             ins_max_array: 100,
             fn_thunks: std::collections::BTreeSet::new(),
             property_getters: HashMap::default(),
+            layout_readers: HashMap::default(),
+            json_reviver: None,
             described_inspectors: HashMap::default(),
             boxed_iterators: HashMap::default(),
             view_callbacks: HashMap::default(),
@@ -73,6 +75,12 @@ impl<'a> Builder<'a> {
             static_globals: std::collections::BTreeMap::new(),
             worker_globals: std::collections::BTreeMap::new(),
             json_compact: false,
+            json_key: crate::build::lower::json::JsonKey::Root,
+            json_tracking: false,
+            json_defining: None,
+            json_writers: HashMap::default(),
+            json_plainers: HashMap::default(),
+            json_walks: [false; 2],
         }
     }
 

@@ -1300,6 +1300,11 @@ impl<'a> Builder<'a> {
                     return Ok(None);
                 }
                 let Ty::Dict(v) = self.node_ty(m.object.node_id()).inner().clone() else { return Ok(None) };
+                // A number names the entry its digits spell, which is a
+                // conversion the ordinary read makes and this probe does not.
+                if !matches!(self.node_ty(m.expression.node_id()), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                    return Ok(None);
+                }
                 (&m.object, &m.expression, Ty::Str, *v)
             }
             _ => return Ok(None),

@@ -22,15 +22,30 @@ impl<'a> Builder<'a> {
                 };
                 self.constructor_value(&key, class.span)
             }
-            // The digits as the source wrote them, parsed once at run time.
-            //
-            // The emitter has no arbitrary-precision arithmetic of its own, so
-            // folding a literal into limbs here would be a second
-            // implementation of the one in `runtime/bigint.c`, and the two
-            // would be free to disagree about a value nothing else checks.
             Expression::BigIntLiteral(n) => {
                 let text = n.raw.as_ref().map_or("0", |r| r.as_str());
                 let digits = text.strip_suffix('n').unwrap_or(text);
+                let clean = digits.replace('_', "");
+                let (radix, value) = match clean.get(..2) {
+                    Some("0x" | "0X") => (16, &clean[2..]),
+                    Some("0o" | "0O") => (8, &clean[2..]),
+                    Some("0b" | "0B") => (2, &clean[2..]),
+                    _ => (10, clean.as_str()),
+                };
+                // Only immediate values bypass the persistent slot: boxing a larger
+                // literal here would allocate on every evaluation instead of once.
+                let inline_max = (1u64 << (self.a.target.ptr_bytes * 8 - 2)) - 1;
+                if let Ok(value) = u64::from_str_radix(value, radix)
+                    && value <= inline_max
+                {
+                    let rv = self.rt_call(
+                        "ts_bigint_from_i64",
+                        vec![Operand::Const(Const::Int(value as i64))],
+                        Ty::BigInt,
+                        Repr::F64,
+                    );
+                    return Ok((rv, Ty::BigInt, Repr::F64));
+                }
                 let i = self.intern(digits);
                 // Through a slot the emitter declares per literal, so the
                 // digits are parsed once for the program rather than once per
@@ -87,6 +102,12 @@ impl<'a> Builder<'a> {
             }
             Expression::StringLiteral(s) => {
                 let i = self.intern(s.value.as_str());
+                // An unpaired surrogate has no UTF-8, so the parser spells one
+                // and the runtime reads the spelling back into the code unit.
+                if s.lone_surrogates {
+                    let text = self.rt_call("ts_str_lone", vec![Operand::Const(Const::Str(i))], Ty::Str, Repr::F64);
+                    return Ok((text, Ty::Str, Repr::F64));
+                }
                 Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::Int))
             }
             Expression::NullLiteral(_) => {
@@ -102,6 +123,11 @@ impl<'a> Builder<'a> {
             // asking would be a wrong load.
             Expression::TSAsExpression(t) => {
                 let want = self.node_ty_opt(e.node_id());
+                if let Some(want) = &want
+                    && let Some(read) = self.json_parse_as(&t.expression, want, Repr::F64)?
+                {
+                    return Ok(read);
+                }
                 if let (Some(want), Expression::CallExpression(call)) = (&want, &t.expression)
                     && !matches!(want, Ty::Void | Ty::Never | Ty::Any)
                     && let Some(result) = self.direct_dynamic_call(call, want)?
@@ -124,6 +150,18 @@ impl<'a> Builder<'a> {
                     Some(w) if matches!(w.inner(), Ty::Iface(_)) => {
                         let wr = self.node_repr(e.node_id());
                         Ok(self.convert(rv, got, r, &w, wr))
+                    }
+                    // `u as string[]` after `Array.isArray(u)`: the slots are
+                    // `unknown`s, so each is narrowed into a new array rather
+                    // than the old one being read at a type its slots are not.
+                    Some(w) if !got.is_opt() && !w.is_opt() && crate::ty::reads_unknown_slots(&got, &w) => {
+                        let source = self.materialise(rv, got, r);
+                        let built = match &w {
+                            Ty::Array(elem) => self.array_typed(&source, elem)?,
+                            Ty::Dict(elem) => self.record_typed(&source, elem)?,
+                            _ => unreachable!("`reads_unknown_slots` admits these two"),
+                        };
+                        Ok((RValue::Use(built), w, Repr::F64))
                     }
                     // `T | undefined as T`, which is `x!` written the other
                     // way round. A payload that is not a pointer is in a box,
@@ -444,6 +482,9 @@ impl<'a> Builder<'a> {
     /// Lower an expression and convert it to the wanted type and machine
     /// representation.
     pub(in crate::build) fn expr_as(&mut self, e: &'a Expression<'a>, want: &Ty, wr: Repr) -> R<(RValue, Ty, Repr)> {
+        if let Some(read) = self.json_parse_as(e, want, wr)? {
+            return Ok(read);
+        }
         let (rv, ty, repr) = self.expr(e)?;
         Ok(self.convert(rv, ty, repr, want, wr))
     }
@@ -467,6 +508,24 @@ impl<'a> Builder<'a> {
         }
         if matches!(want, Ty::Void | Ty::Never) || (ty == *want && repr == wr) {
             return (rv, ty, repr);
+        }
+        // An `unknown` read as a JSON document, which is the same cell under
+        // the same tags with one member fewer: the word as it stands, stopped
+        // where it holds the described box a document has no place for.
+        if ty == Ty::Unknown && self.a.cell_sum.is_some_and(|cell| *want == Ty::Sum(cell)) {
+            let v = self.materialise(rv, ty, repr);
+            if !self.guarded
+                && let Some(boxed) = self.narrow_test(&v, &Ty::Unknown, &Ty::Described)
+            {
+                let (stop, go) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: boxed, then: stop, else_: go });
+                self.start(stop);
+                let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                self.terminate(Term::Unreachable);
+                self.start(go);
+            }
+            return (RValue::Use(v), want.clone(), wr);
         }
         if ty == Ty::Void && *want == Ty::Unknown {
             self.emit(StmtKind::Eval(rv));
@@ -688,8 +747,7 @@ impl<'a> Builder<'a> {
                 // into a view of it, is read out of its cell, converted, and
                 // put under the member it becomes; a retag would have kept a
                 // pointer the target's reader cannot follow.
-                if !ty.is_opt()
-                    && let (Some(from), Some(to)) = (self.a.tagged_members(&g), self.a.tagged_members(&w))
+                if let (Some(from), Some(to)) = (self.a.tagged_members(&g), self.a.tagged_members(&w))
                 {
                     let boxed = std::cell::RefCell::default();
                     let assuming = std::cell::RefCell::default();
@@ -706,7 +764,21 @@ impl<'a> Builder<'a> {
                             (m.clone(), via)
                         })
                         .collect();
-                    if plan.iter().any(|(_, via)| via.is_some()) {
+                    let repack = match (self.a.tagged_slots(&g), self.a.tagged_slots(&w)) {
+                        (Some(from), Some(to)) => from.iter().any(|(member, slot, _)| {
+                            let target = to.iter().find(|(ty, _, _)| ty == member).or_else(|| {
+                                crate::ty::shape_tagged(&w, &to.iter().map(|(ty, _, _)| ty.clone()).collect::<Vec<_>>())
+                                    .then(|| crate::ty::unknown_member_for(member)).flatten()
+                                    .and_then(|mapped| to.iter().find(|(ty, _, _)| *ty == mapped))
+                            });
+                            target.is_some_and(|(_, target_slot, _)| target_slot != slot)
+                        }),
+                        _ => false,
+                    };
+                    if repack || plan.iter().any(|(_, via)| via.is_some()) {
+                        if ty.is_opt() {
+                            return self.convert_optional(rv, ty, repr, want, wr);
+                        }
                         let o = self.materialise(rv, ty.clone(), repr);
                         let out = self.dispatch_members(o, &ty, want.clone(), wr, self.span, |b, value, member| {
                             let target = plan.iter().find(|(m, _)| *m == member).and_then(|(_, via)| via.clone());
@@ -851,11 +923,22 @@ impl<'a> Builder<'a> {
                 let value = self.materialise(rv, ty, repr);
                 return self.unbox_interface(value, &g, *shape, wr);
             }
-            if g == Ty::Unknown && !self.guarded && !self.narrowing_proved(&ty, want) {
+            let rv = if g == Ty::Unknown && !self.guarded {
                 let v = self.materialise(rv, ty.clone(), repr);
-                self.narrow_guard(&v, &ty, want);
-                return self.convert_unguarded(RValue::Use(v), ty, repr, want, wr);
-            }
+                if let Some(adapted) = self.unknown_as(&v, want, wr) {
+                    return adapted.unwrap_or_else(|e| {
+                        self.refusals.push(e);
+                        (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                    });
+                }
+                if !self.narrowing_proved(&ty, want) {
+                    self.narrow_guard(&v, &ty, want);
+                    return self.convert_unguarded(RValue::Use(v), ty, repr, want, wr);
+                }
+                RValue::Use(v)
+            } else {
+                rv
+            };
             //
             // A described box is read at the type the test named rather than
             // at a member's: `instanceof Error` proved the class, and the
@@ -984,6 +1067,11 @@ impl<'a> Builder<'a> {
             // original type, so a narrowed read went on looking like a union.
             (Ty::Shape(_) | Ty::Class(_), Ty::Union(_))
             | (Ty::Union(_), Ty::Shape(_) | Ty::Class(_)) => (rv, want.clone(), wr),
+            // And a union narrowed to some of its members, which `"h" in s`
+            // does: the same pointer under the same header, read as fewer of
+            // the layouts it could be. Left as the wider one, `s.h` was asked
+            // of members the test had already ruled out.
+            (Ty::Union(_), Ty::Union(_)) => (rv, want.clone(), wr),
             // One `TsEvent` under five surfaces, so an `Event` narrowed to the
             // one `instanceof` proved it is, is the same pointer: what changes
             // is which members may be read off it. Widening back is the same
@@ -1310,6 +1398,12 @@ impl<'a> Builder<'a> {
         let v = self.materialise(rv, got.clone(), r);
         if matches!(want, Ty::Iface(_)) && self.a.tagged_members(got.inner()).is_some() {
             return Ok(self.convert(RValue::Use(v), got, r, want, Repr::F64));
+        }
+        if *got.inner() == Ty::Unknown
+            && !self.guarded
+            && let Some(adapted) = self.unknown_as(&v, want, Repr::F64)
+        {
+            return adapted;
         }
         if !self.narrow_guard(&v, &got, want) {
             return Ok((RValue::Use(v), got, r));
@@ -2668,9 +2762,44 @@ impl<'a> Builder<'a> {
             return Ok(self.bitwise(op, (l, lt, lr), (r, rt, rr), ty, repr));
         }
 
+        // A constant a double holds exactly compares as one, which is the
+        // `fcmp` below and nothing else: `x * x + y * y <= 4.0` in a loop
+        // paid a range check, a rounding and a conversion every time round.
+        let exact = |o: &Operand| matches!(o, Operand::Const(Const::Int(n)) if n.unsigned_abs() <= 1 << 53);
+        if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+            && lt.is_num() && rt.is_num() && !lt.is_opt() && !rt.is_opt() && lr != rr
+            && !exact(if lr == Repr::Int { &l } else { &r })
+        {
+            let (integer, limit, op) = if lr == Repr::Int { (l, r, op) } else {
+                let reversed = match op {
+                    BinOp::Lt => BinOp::Gt, BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt, BinOp::Ge => BinOp::Le,
+                    _ => unreachable!(),
+                };
+                (r, l, reversed)
+            };
+            return Ok(self.integer_float_cmp(integer, limit, op));
+        }
+
         let l = self.coerce(l, lt, lr, want_repr);
         let r = self.coerce(r, rt, rr, want_repr);
         Ok((RValue::Binary(op, l, r), ty, repr))
+    }
+
+    fn integer_float_cmp(&mut self, integer: Operand, limit: Operand, op: BinOp) -> (RValue, Ty, Repr) {
+        let upper = matches!(op, BinOp::Le | BinOp::Gt);
+        let rv = self.rt_call("ts_f64_integer_bound", vec![limit.clone(), Operand::Const(Const::Int(i64::from(upper)))], Ty::Num, Repr::Int);
+        let bound = self.into_temp(rv, Ty::Num, Repr::Int);
+        let below = self.into_temp(RValue::Binary(BinOp::Lt, integer, bound), Ty::Bool, Repr::Int);
+        let outside = self.into_temp(RValue::Binary(
+            if upper { BinOp::Ge } else { BinOp::Gt }, limit.clone(),
+            Operand::Const(Const::F64(9223372036854775808.0_f64.to_bits())),
+        ), Ty::Bool, Repr::Int);
+        let below = self.into_temp(RValue::Binary(BinOp::BitOr, below, outside), Ty::Bool, Repr::Int);
+        if matches!(op, BinOp::Lt | BinOp::Le) { return (RValue::Use(below), Ty::Bool, Repr::Int); }
+        let above = self.into_temp(RValue::Unary(UnOp::Not, below), Ty::Bool, Repr::Int);
+        let ordered = self.into_temp(RValue::Binary(BinOp::Eq, limit.clone(), limit), Ty::Bool, Repr::Int);
+        (RValue::Binary(BinOp::BitAnd, above, ordered), Ty::Bool, Repr::Int)
     }
 
     /// The bitwise operators, which work on 32-bit integers whatever the
@@ -2782,6 +2911,10 @@ impl<'a> Builder<'a> {
     /// store rounds half to even before it clamps and so needs the fraction a
     /// truncation would have thrown away first.
     pub(in crate::build) fn to_elem(&mut self, p: crate::ty::Prim, o: Operand) -> Operand {
+        // The emitter narrows BigInt at the store; its pointer must survive until then.
+        if p.is_big() {
+            return o;
+        }
         match p.store_repr() {
             Repr::F64 => self.to_f64(o),
             Repr::Int => self.to_wrapped_int(o),
@@ -2894,8 +3027,7 @@ impl<'a> Builder<'a> {
                     let (orv, ot, or_) = self.expr(&m.object)?;
                     if matches!(ot.inner(), Ty::Dict(_)) {
                         let d = self.materialise(orv, ot, or_);
-                        let (krv, kt, kr) = self.expr_as(&m.expression, &Ty::Str, Repr::F64)?;
-                        let k = self.materialise(krv, kt, kr);
+                        let k = self.record_key(&m.expression)?;
                         let rv = self.rt_call(
                             "ts_map_delete",
                             vec![d, Operand::Const(Const::F64(0)), k],
@@ -3851,7 +3983,7 @@ impl<'a> Builder<'a> {
                 // store is bounds-checked and dropped outside, and the read is
                 // `undefined` there, so `b[9]++` is NaN and changes nothing.
                 // That is the same three steps `b[9] += 1` takes.
-                let obj = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
+                let obj = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone());
                 if let Some(Ty::TypedArray(prim)) = obj {
                     let op = if u.operator == oxc_syntax::operator::UpdateOperator::Increment {
                         BinOp::Add

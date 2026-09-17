@@ -1084,6 +1084,32 @@ impl<'a> Infer<'a> {
                 let ret = got.ret.clone();
                 self.unify_ty(&f.return_type.type_annotation, &ret, names, out);
             }
+            // An object type written out, a property at a time against the
+            // layout the value has: `{ ok: true; value: T }` reads `T` off the
+            // `value` of a layout that has one and says nothing of one that
+            // does not, which is what lets a union of these written in place,
+            // `Result<T>`, settle `T` from the member that carries it.
+            TSType::TSTypeLiteral(lit) => {
+                let fields = match got.inner() {
+                    Ty::Shape(i) | Ty::Iface(i) => match self.a.shapes.get(*i as usize) {
+                        Some(shape) => shape.fields.clone(),
+                        None => return,
+                    },
+                    Ty::Class(c) => match self.a.classes.get(c) {
+                        Some(info) => info.fields.clone(),
+                        None => return,
+                    },
+                    _ => return,
+                };
+                for member in &lit.members {
+                    let TSSignature::TSPropertySignature(prop) = member else { continue };
+                    let Some(name) = prop_name(&prop.key) else { continue };
+                    let Some(ann) = &prop.type_annotation else { continue };
+                    let Some(field) = fields.iter().find(|f| f.name == name) else { continue };
+                    let held = field.ty.clone();
+                    self.unify_ty(&ann.type_annotation, &held, names, out);
+                }
+            }
             // `A | B` against a value that turned out to be one of them.
             // Every member syntax is tried against every member the type has,
             // which needs no pairing rule: the arm below reads the layout's
@@ -1148,9 +1174,15 @@ impl<'a> Infer<'a> {
                     // A layout the checker built for a generic declaration
                     // remembers which one and with what, so `G<T>` against it
                     // is positional.
+                    // A layout made some other way has no origin to read, and
+                    // the alias's own body is then what says: `Box<T> = {
+                    // value: T }` against a `{ value: number }` a literal made.
                     (_, Ty::Shape(i)) => match self.a.shape_origin.get(i) {
                         Some((from, args)) if from == n => args.clone(),
-                        _ => return,
+                        _ => {
+                            self.alias_args(n, got, &passed, names, out);
+                            return;
+                        }
                     },
                     // And the same for a class, which is one per set of
                     // arguments under a name of its own: `unbox(b: Box<A>)`
@@ -1276,7 +1308,10 @@ impl<'a> Infer<'a> {
 
         // The same question, for a free function. A generator's `ret` is
         // nothing and what a caller sees is built from `yields`.
-        let yields = self.yields_of(&declared, g.decl.is_generator(), g.decl.is_async(), g.decl.span());
+        // A generator that did not say what it yields is read for it below,
+        // once the instance has the signature its body is typed under.
+        let unsaid = g.decl.is_generator() && g.decl.return_type().is_none();
+        let yields = if unsaid { Ty::Void } else { self.yields_of(&declared, g.decl.is_generator(), g.decl.is_async(), g.decl.span()) };
         let ret = if g.decl.is_generator() {
             Ty::Void
         } else {
@@ -1310,6 +1345,24 @@ impl<'a> Infer<'a> {
         });
         let infer_return = g.decl.return_type().is_none();
         let constructor = matches!(&self.a.fns[&name].ret, Ty::Fn(sig) if sig.construct);
+        if unsaid {
+            let saved_file = self.file;
+            let saved_scope = self.scope;
+            self.file = body_file;
+            self.scope = scope;
+            self.type_params.push(args.clone());
+            let saved_composite = std::mem::replace(&mut self.composite, g.inner.clone());
+            let sig = self.a.fns[&name].clone();
+            let found = self.infer_body_yield(body, &name, &sig);
+            self.composite = saved_composite;
+            self.type_params.pop();
+            self.file = saved_file;
+            self.scope = saved_scope;
+            match found {
+                Some(ty) => self.a.fns.get_mut(&name).unwrap().yields = ty,
+                None => self.err(g.decl.span(), "this generator yields nothing a type can be read from; give it a `Generator<T>` return type"),
+            }
+        }
         if (infer_return || constructor) && !g.decl.is_generator() {
             if self.return_inference_depth >= 128 {
                 self.err(g.decl.span(), "generic return inference expands beyond 128 nested instantiations");

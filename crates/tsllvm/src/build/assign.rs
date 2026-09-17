@@ -355,6 +355,124 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(place.clone(), rv));
     }
 
+    /// One target of a destructuring assignment given the part of the source
+    /// its pattern names: a pattern takes the parts of that, and anything else
+    /// is the place an ordinary assignment stores into.
+    fn assign_pattern(&mut self, t: &'a AssignmentTarget<'a>, src: Operand, src_ty: &Ty, src_repr: Repr) -> R<()> {
+        match t {
+            AssignmentTarget::ArrayAssignmentTarget(p) => {
+                for (i, el) in p.elements.iter().enumerate() {
+                    let Some(el) = el else { continue };
+                    let (rv, ety, er) = self.element_of(src.clone(), src_ty, i, p.span)?;
+                    let part = self.materialise(rv, ety.clone(), er);
+                    self.assign_default(el, part, &ety, er)?;
+                }
+                let Some(rest) = &p.rest else { return Ok(()) };
+                if let Ty::Tuple(items) = src_ty.inner().clone() {
+                    let at = p.elements.len().min(items.len());
+                    let parts = items.slice(at..items.len());
+                    let Some(&shape) = self.a.tuple_shape.get(parts.as_slice()) else {
+                        return err(self.file, rest.span, "unknown tuple layout for a rest target");
+                    };
+                    let mut fields = Vec::new();
+                    for k in 0..parts.len() {
+                        let (rv, ety, er) = self.element_of(src.clone(), src_ty, at + k, p.span)?;
+                        fields.push(self.materialise(rv, ety, er));
+                    }
+                    let length = self.tuple_length(&src, &items);
+                    let length = self.bounded_tail_length(length, at, parts.len());
+                    let tail = Ty::Tuple(parts);
+                    let value = self.into_temp(RValue::Tuple { shape, items: fields, length }, tail.clone(), Repr::F64);
+                    return self.assign_pattern(&rest.target, value, &tail, Repr::F64);
+                }
+                let Ty::Array(elem) = src_ty.inner().clone() else {
+                    return err(self.file, rest.span, format!("a rest element of `{src_ty}` is not supported"));
+                };
+                let from = Operand::Const(Const::F64((p.elements.len() as f64).to_bits()));
+                let tail = Ty::Array(elem);
+                let rv = self.rt_call(
+                    "ts_array_slice",
+                    vec![src, from, Operand::Const(Const::F64(0f64.to_bits())), Operand::Const(Const::Bool(false))],
+                    tail.clone(),
+                    Repr::F64,
+                );
+                let value = self.into_temp(rv, tail.clone(), Repr::F64);
+                self.assign_pattern(&rest.target, value, &tail, Repr::F64)
+            }
+            AssignmentTarget::ObjectAssignmentTarget(p) => {
+                let mut named = Vec::new();
+                for prop in &p.properties {
+                    match prop {
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(pi) => {
+                            let name = pi.binding.name.as_str();
+                            named.push(name.to_string());
+                            let (rv, fty, fr) = self.pattern_member(src.clone(), src_ty, name, pi.span)?;
+                            let part = self.materialise(rv, fty.clone(), fr);
+                            let part = match &pi.init {
+                                Some(init) => self.defaulted(part, &fty, fr, init)?,
+                                None => part,
+                            };
+                            let (place, ty, repr) = self.ident_place(&pi.binding)?;
+                            let (rv, _, _) = self.convert(RValue::Use(part), fty, fr, &ty, repr);
+                            self.store_into(&place, rv, &ty, repr);
+                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp) => {
+                            let Some(name) = crate::infer::prop_name(&pp.name) else {
+                                return err(self.file, pp.span, "a computed key is not supported yet in the MIR builder");
+                            };
+                            let (rv, fty, fr) = self.pattern_member(src.clone(), src_ty, &name, pp.span)?;
+                            named.push(name);
+                            let part = self.materialise(rv, fty.clone(), fr);
+                            self.assign_default(&pp.binding, part, &fty, fr)?;
+                        }
+                    }
+                }
+                let Some(rest) = &p.rest else { return Ok(()) };
+                let AssignmentTarget::AssignmentTargetIdentifier(id) = &rest.target else {
+                    return err(self.file, rest.span, "the rest of an object is assigned to a name");
+                };
+                let (place, left, repr) = self.ident_place(id)?;
+                let value = self.object_rest(&src, src_ty, &left, &named, rest.span)?;
+                self.store_into(&place, RValue::Use(value), &left, repr);
+                Ok(())
+            }
+            simple => {
+                let (place, ty, repr) = self.target_place(simple)?;
+                let (rv, _, _) = self.convert(RValue::Use(src), src_ty.clone(), src_repr, &ty, repr);
+                self.store_into(&place, rv, &ty, repr);
+                Ok(())
+            }
+        }
+    }
+
+    fn assign_default(&mut self, el: &'a AssignmentTargetMaybeDefault<'a>, part: Operand, ty: &Ty, repr: Repr) -> R<()> {
+        match el {
+            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                let part = self.defaulted(part, ty, repr, &d.init)?;
+                self.assign_pattern(&d.binding, part, ty, repr)
+            }
+            other => match other.as_assignment_target() {
+                Some(target) => self.assign_pattern(target, part, ty, repr),
+                None => err(self.file, self.span, "this assignment target is not supported yet in the MIR builder"),
+            },
+        }
+    }
+
+    /// A part of a pattern with its default standing in where it is `undefined`.
+    fn defaulted(&mut self, part: Operand, ty: &Ty, repr: Repr, init: &'a Expression<'a>) -> R<Operand> {
+        let missing = self.is_undefined(part.clone(), ty);
+        let out = self.temp(ty.clone(), repr);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(part)));
+        let (fill, done) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: missing, then: fill, else_: done });
+        self.start(fill);
+        let (rv, _, _) = self.expr_as(init, ty, repr)?;
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
     fn target_place(&mut self, t: &'a AssignmentTarget<'a>) -> R<(Place, Ty, Repr)> {
         match t {
             AssignmentTarget::AssignmentTargetIdentifier(id) => self.ident_place(id),
@@ -461,6 +579,16 @@ impl<'a> Builder<'a> {
         // Taken rather than read, because the right hand side is built from
         // here and an assignment inside it answers for itself.
         let discard = std::mem::take(&mut self.discard);
+        if a.operator == AssignmentOperator::Assign
+            && matches!(&a.left, AssignmentTarget::ArrayAssignmentTarget(_) | AssignmentTarget::ObjectAssignmentTarget(_))
+        {
+            // `[a, b] = [b, a]`: the right side is one value, read before any
+            // target is written, and the expression is worth it.
+            let (rv, ty, repr) = self.expr(&a.right)?;
+            let src = self.materialise(rv, ty.clone(), repr);
+            self.assign_pattern(&a.left, src.clone(), &ty, repr)?;
+            return if discard { Ok(discarded()) } else { Ok((RValue::Use(src), ty, repr)) };
+        }
         if let Some(result) = self.assign_property_operation(a)? { return Ok(result); }
         // A property backed by a setter is a call, not a store, so the target
         // is resolved before anything asks for a place it does not have.
@@ -596,13 +724,12 @@ impl<'a> Builder<'a> {
         let object = computed_target(&a.left).map(|m| &m.object)
             .or_else(|| static_target(&a.left).map(|m| &m.object));
         if let Some(object) = object {
-            let obj_ty = self.a.ty.get(&object.node_id()).map(|t| t.inner().clone());
+            let obj_ty = self.node_ty_opt(object.node_id()).map(|t| t.inner().clone());
             if let Some(Ty::Dict(v)) = obj_ty {
                 let (orv, ot, or_) = self.expr(object)?;
                 let d = self.materialise(orv, ot, or_);
                 let k = if let Some(m) = computed_target(&a.left) {
-                    let (krv, kt, kr) = self.expr_as(&m.expression, &Ty::Str, Repr::F64)?;
-                    self.materialise(krv, kt, kr)
+                    self.record_key(&m.expression)?
                 } else {
                     let m = static_target(&a.left).expect("a dictionary member target");
                     Operand::Const(Const::Str(self.intern(m.property.name.as_str())))
@@ -612,6 +739,13 @@ impl<'a> Builder<'a> {
                     let val = self.materialise(vrv, vt, vr);
                     self.dict_set(d, k, val.clone());
                     return Ok((RValue::Use(val), (*v).clone(), Repr::F64));
+                }
+                // `(groups[k] ??= []).push(x)`: the entry is read once as
+                // what a read answers, the right side runs only on the branch
+                // that stores, and what the expression is worth is what the
+                // entry holds afterwards.
+                if matches!(a.operator, AssignmentOperator::LogicalAnd | AssignmentOperator::LogicalOr | AssignmentOperator::LogicalNullish) {
+                    return self.dict_logical(a, d, k, &v, discard);
                 }
                 // `m[k] += 1`, which is a read and a write rather than a
                 // place: the key decides where the value goes and the table
@@ -630,7 +764,7 @@ impl<'a> Builder<'a> {
         // `a[9] = f()` calls `f`, and the expression still yields it
         // untruncated, because that is the value node hands back.
         if let Some(m) = computed_target(&a.left) {
-            let obj_ty = self.a.ty.get(&m.object.node_id()).map(|t| t.inner().clone());
+            let obj_ty = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone());
             if let Some(Ty::TypedArray(prim)) = obj_ty {
                 let node = a.node_id();
                 let want = self.node_ty(node);
@@ -642,8 +776,8 @@ impl<'a> Builder<'a> {
                     // `b[0] = 3.7` stores 3 and answers 3.7, which is the
                     // pair node gives. Narrowing first answered 3 twice.
                     let rr = self.node_repr(a.right.node_id());
-                    let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Num, rr)?;
-                    let v = self.materialise(vrv, vt, vr);
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &prim.elem_ty(), rr)?;
+                    let v = self.materialise(vrv, vt.clone(), vr);
                     let stored = self.to_elem(prim, v.clone());
                     let place = Place::Index { base, index: Box::new(idx) };
                     match in_range {
@@ -658,7 +792,7 @@ impl<'a> Builder<'a> {
                             self.start(join);
                         }
                     }
-                    return Ok(self.convert(RValue::Use(v), Ty::Num, vr, &want, wr));
+                    return Ok(self.convert(RValue::Use(v), vt, vr, &want, wr));
                 }
 
                 let bin = match a.operator {
@@ -762,6 +896,54 @@ impl<'a> Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
+    fn dict_logical(
+        &mut self,
+        a: &'a AssignmentExpression<'a>,
+        d: Operand,
+        k: Operand,
+        v: &Ty,
+        discard: bool,
+    ) -> R<(RValue, Ty, Repr)> {
+        let held = v.clone().opt();
+        let read = self.dict_get(d.clone(), k.clone(), v, held.clone(), Repr::F64);
+        let old = self.into_temp(read, held.clone(), Repr::F64);
+        let cond = if a.operator == AssignmentOperator::LogicalNullish {
+            self.is_nullish(old.clone(), &held)
+        } else {
+            self.truthy(old.clone(), &held)
+        };
+        let node = a.node_id();
+        let want = self.node_ty(node);
+        let wr = self.node_repr(node);
+        let out = (!discard).then(|| self.temp(want.clone(), wr));
+        let (store, keep, join) = (self.fresh(), self.fresh(), self.fresh());
+        if a.operator == AssignmentOperator::LogicalOr {
+            self.terminate(Term::If { cond, then: keep, else_: store });
+        } else {
+            self.terminate(Term::If { cond, then: store, else_: keep });
+        }
+        self.start(store);
+        let (rv, vt, vr) = self.expr_as(&a.right, v, Repr::F64)?;
+        let value = self.materialise(rv, vt.clone(), vr);
+        self.dict_set(d, k, value.clone());
+        if let Some(out) = out {
+            let (rv, _, _) = self.convert(RValue::Use(value), vt, vr, &want, wr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+        }
+        self.terminate(Term::Goto(join));
+        self.start(keep);
+        if let Some(out) = out {
+            let (rv, _, _) = self.convert(RValue::Use(old), held, Repr::F64, &want, wr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+        }
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        match out {
+            Some(out) => Ok((RValue::Use(Operand::Copy(Place::Local(out))), want, wr)),
+            None => Ok(discarded()),
+        }
+    }
+
     /// The read, the operator and the write a compound assignment into a
     /// record is.
     fn dict_rmw(

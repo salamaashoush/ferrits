@@ -350,6 +350,11 @@ pub struct Builder<'a> {
     /// thunk emitted for it.
     pub fn_thunks: std::collections::BTreeSet<String>,
     property_getters: HashMap<(Ty, Option<bool>), String>,
+    /// The walk a `JSON.parse` reviver is called from, once there is one.
+    json_reviver: Option<String>,
+    /// The function that builds each object layout, keyed by whether it reads
+    /// an `unknown` or the document `JSON.parse` is given.
+    layout_readers: HashMap<(u32, bool), String>,
     described_inspectors: HashMap<(Ty, Option<u32>), String>,
     boxed_iterators: HashMap<Ty, String>,
     /// The callback a typed cursor over a table builds its element with, one
@@ -401,6 +406,18 @@ pub struct Builder<'a> {
     /// property's separator is decided here rather than by the writer. Set
     /// only where the spacing argument is one the checker settled.
     json_compact: bool,
+    /// The name the value `json_write` is writing is held under.
+    json_key: crate::build::lower::json::JsonKey,
+    /// Whether the writer being emitted keeps the path of what it has open.
+    json_tracking: bool,
+    /// The recursive type whose own writer is being emitted, until its body
+    /// has been reached.
+    json_defining: Option<Ty>,
+    json_writers: HashMap<(Ty, bool), String>,
+    /// The function that makes each recursive type plain for a replacer, and
+    /// whether each of the two replacer walks has been emitted.
+    json_plainers: HashMap<Ty, String>,
+    json_walks: [bool; 2],
 }
 
 mod assign;
@@ -646,7 +663,7 @@ fn json_quoted(name: &str) -> String {
     out
 }
 
-fn json_key_order(sh: &crate::infer::Shape) -> Vec<String> {
+pub(in crate::build) fn json_key_order(sh: &crate::infer::Shape) -> Vec<String> {
     if sh.keys.is_empty() {
         return sh.fields.iter().map(|f| f.name.clone()).collect();
     }

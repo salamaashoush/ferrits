@@ -225,6 +225,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_intl_datetime_calendar", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_numbering", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_zone", "ptr", &["ptr"], Flag::NOUNWIND),
+    // `Date.prototype.toString` and `toTimeString`. The prefix is what the
+    // data slicer reads: `ts_intl_zone` is the zone names and nothing else a
+    // date format would carry.
+    rt("ts_intl_zone_date_string", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_intl_zone_time_string", "ptr", &["ptr"], Flag::NONE),
     rt("ts_intl_datetime_cycle", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_hour12", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_datetime_field", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),

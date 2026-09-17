@@ -90,13 +90,27 @@ impl<'a> Infer<'a> {
         let fns: Vec<&'a Function<'a>> =
             crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()).collect();
         for f in fns {
-            // A generator says what it yields in its annotation and answers
-            // nothing, so there is nothing here to find.
-            if f.generator {
-                continue;
-            }
             let Some(id) = &f.id else { continue };
             let Some(name) = self.fn_key(id.name.as_str()).cloned() else { continue };
+            // A generator answers nothing; what it did not say is what it
+            // yields, which its body says the way a body says what it returns.
+            if f.generator {
+                if f.return_type.is_none()
+                    && !self.unsettled.contains(&name)
+                    && let Some(sig) = self.a.fns.get(&name).cloned()
+                    && matches!(sig.yields, Ty::Void | Ty::Error)
+                {
+                    match self.infer_body_yield(GenericSyntax::Fn(f), &name, &sig) {
+                        Some(t) => {
+                            if let Some(e) = self.a.fns.get_mut(&name) {
+                                e.yields = t;
+                            }
+                        }
+                        None => self.err(f.span, "this generator yields nothing a type can be read from; give it a `Generator<T>` return type"),
+                    }
+                }
+                continue;
+            }
             // A body cannot say what it answers until its own parameters have
             // types. The round of `infer_params` that settles them is the one
             // that comes back here.
@@ -124,6 +138,34 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// What a generator's body yields, read off it with nothing reported: the
+    /// one type every `yield` hands over, or their join where they differ.
+    pub(super) fn infer_body_yield(&mut self, body: GenericSyntax<'a>, name: &str, sig: &FnSig) -> Option<Ty> {
+        let LamBody::Block(block) = body.body()? else { return None };
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, body.span());
+        self.bind_params(body.params(), &sig.params);
+        let prev = self.cur_fn.replace(FnKey::Free(name.to_string()));
+        let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+        let prev_yield = self.yield_ty.replace(Ty::Unknown);
+        let probe = self.yield_probe.replace(Vec::new());
+        let outer = self.narrowed.clone();
+        self.tc_seq(&block.statements);
+        self.narrowed = outer;
+        let seen = std::mem::replace(&mut self.yield_probe, probe).unwrap_or_default();
+        self.yield_ty = prev_yield;
+        self.in_async = prev_async;
+        self.cur_fn = prev;
+        self.quiet = quiet;
+        self.binds_arguments.pop();
+        let seen: Vec<Ty> = seen.into_iter().filter(|t| *t != Ty::Error).collect();
+        match seen.len() {
+            0 => None,
+            1 => seen.into_iter().next(),
+            _ => Some(Ty::Sum(self.intern_sum(seen))),
+        }
+    }
+
     pub(super) fn infer_body_return(&mut self, body: GenericSyntax<'a>, name: &str, sig: &FnSig) -> Option<Ty> {
         let body_syntax = body.body()?;
         let quiet = std::mem::replace(&mut self.quiet, true);
@@ -145,6 +187,57 @@ impl<'a> Infer<'a> {
         self.quiet = quiet;
         self.binds_arguments.pop();
         found
+    }
+
+    /// What each generator method yields, where it did not say, read off its
+    /// body once the classes it names have their members.
+    fn infer_member_yields(&mut self) {
+        let classes: Vec<String> = self.a.class_order.iter()
+            .filter(|key| self.class_sources.contains_key(*key)).cloned().collect();
+        for key in classes {
+            let (file, scope, class) = self.class_sources[&key];
+            for element in &class.body.body {
+                let ClassElement::MethodDefinition(method) = element else { continue };
+                let f = &method.value;
+                if !f.generator || f.return_type.is_some() || f.body.is_none() || method.kind != MethodDefinitionKind::Method {
+                    continue;
+                }
+                let Some(name) = crate::infer::member_name(&self.a, &method.key) else { continue };
+                let Some(info) = self.a.classes.get(&key) else { continue };
+                let sig = if method.r#static {
+                    info.static_methods.get(&name).and_then(|k| self.a.fns.get(k)).cloned()
+                } else {
+                    info.methods.get(&name).cloned()
+                };
+                let Some(sig) = sig.filter(|s| s.yields == Ty::Void) else { continue };
+                let (outer_file, outer_scope) = (self.file, self.scope);
+                let outer_params = std::mem::take(&mut self.type_params);
+                self.file = file;
+                self.scope = scope;
+                if let Some(args) = self.class_args.get(&key) { self.type_params.push(args.clone()); }
+                if !method.r#static { self.this_sym.push(Ty::Class(key.clone())); }
+                let found = self.infer_body_yield(GenericSyntax::Fn(f), &sig.ll_name, &sig);
+                if !method.r#static { self.this_sym.pop(); }
+                self.type_params = outer_params;
+                self.file = outer_file;
+                self.scope = outer_scope;
+                let Some(yields) = found else {
+                    self.err(method.span, "this generator yields nothing a type can be read from; give it a `Generator<T>` return type");
+                    continue;
+                };
+                // A member is copied into every class that inherits it, so
+                // what was read is written wherever the same body is named.
+                let ll = sig.ll_name.clone();
+                for info in self.a.classes.values_mut() {
+                    for held in info.methods.values_mut().filter(|s| s.ll_name == ll) {
+                        held.yields = yields.clone();
+                    }
+                }
+                for held in self.a.fns.values_mut().filter(|s| s.ll_name == ll) {
+                    held.yields = yields.clone();
+                }
+            }
+        }
     }
 
     /// Reading an unfinished field postpones the whole inference attempt,
@@ -315,6 +408,7 @@ impl<'a> Infer<'a> {
         self.scope = scope;
         self.file = file;
         self.inferring_members = false;
+        self.infer_member_yields();
         self.pending_member_returns.clear();
         self.member_read_pending = outer_pending;
     }
@@ -884,6 +978,13 @@ impl<'a> Infer<'a> {
             return false;
         }
         let w = want.inner();
+        // A JSON document is what an `unknown` is with the described box left
+        // out, so `const doc: Json = JSON.parse(text)` is the same read `x as
+        // T` makes: the cell as it stands, stopped on the one member a
+        // document cannot be.
+        if self.a.cell_sum.is_some_and(|cell| *w == Ty::Sum(cell)) {
+            return true;
+        }
         !matches!(w, Ty::Sum(_) | Ty::Unknown | Ty::Never | Ty::Void | Ty::Described)
             && crate::ty::unknown_member_for(w).is_some()
     }
@@ -1912,8 +2013,22 @@ impl<'a> Infer<'a> {
                 self.bind_pattern(&ap.left, inner, mutable);
             }
             BindingPattern::ObjectPattern(op) => {
-                if op.rest.is_some() {
-                    self.err(op.span, "rest properties are not supported");
+                // `const { x, ...rest } = p`: what is left is known here as
+                // exactly as `p` is, its own properties less the ones named,
+                // so `rest` is a layout of its own and not a table.
+                if let Some(rest) = &op.rest {
+                    let named: Vec<String> = op.properties.iter().filter_map(|p| prop_name(&p.key)).collect();
+                    let left = match ty.inner() {
+                        Ty::Dict(v) => Some(Ty::Dict(v.clone())),
+                        other => self.a.enumerable_fields(other).map(|fields| {
+                            let kept = fields.into_iter().filter(|f| !named.contains(&f.name)).collect();
+                            Ty::Shape(self.intern_shape(kept))
+                        }),
+                    };
+                    match left {
+                        Some(left) => self.bind_pattern(&rest.argument, left, mutable),
+                        None => self.err(rest.span, format!("the rest of a `{}` is not supported", self.a.show(&ty))),
+                    }
                 }
                 for prop in &op.properties {
                     if prop.computed {
@@ -2059,6 +2174,26 @@ impl<'a> Infer<'a> {
         (t != Ty::Void && t != Ty::Num).then_some(t)
     }
 
+    /// The type of a function written out in full, which is known before its
+    /// body is read: `const fact = (n: number): number => n * fact(n - 1)`
+    /// names itself in that body, and a name with no type yet reads as the
+    /// default, which said "`number` is not callable" of a function.
+    fn written_signature(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
+        let (params, ret, generic) = match e.without_parentheses() {
+            Expression::ArrowFunctionExpression(f) => (&f.params, f.return_type.as_deref(), f.type_parameters.is_some()),
+            Expression::FunctionExpression(f) => (&f.params, f.return_type.as_deref(), f.type_parameters.is_some()),
+            _ => return None,
+        };
+        let ret = ret?;
+        if generic || params.rest.is_some() || params.items.iter().any(|p| p.type_annotation.is_none()) {
+            return None;
+        }
+        let min = super::decl::required_args(params);
+        let types = self.param_types(params);
+        let ret = self.resolve(&ret.type_annotation);
+        Some(Ty::Fn(Box::new(crate::ty::FnTy::with_rest(types, ret, min, false))))
+    }
+
     fn tc_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
         // `using` and `await using` are Explicit Resource Management, which is
         // ES2027 and not built. They parsed as an ordinary binding and were
@@ -2154,7 +2289,7 @@ impl<'a> Infer<'a> {
                     // declares answers what its line says, and that is decided
                     // before any argument is typed. `predicted_ty` is where
                     // the conditions for that are.
-                    if let Some(t) = self.predicted_ty(e) {
+                    if let Some(t) = self.predicted_ty(e).or_else(|| self.written_signature(e)) {
                         self.pre_bind(id, &t, decl.kind);
                     }
                     // An empty container looks at what is put into it, and
@@ -2244,6 +2379,9 @@ impl<'a> Infer<'a> {
                 // the value has to have one. `null` and `undefined` are the
                 // two the specification lets through and they dispose nothing,
                 // which is how a resource that was not acquired is written.
+                if decl.kind == VariableDeclarationKind::Using {
+                    self.throwable(&Ty::Class("SuppressedError".into()));
+                }
                 if decl.kind == VariableDeclarationKind::Using && !self.disposable(&ty) {
                     let shown = self.a.show(&ty).to_string();
                     self.err(

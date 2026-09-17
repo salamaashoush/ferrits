@@ -29,6 +29,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The two `String` statics that build a string out of numbers. Both take
     // any number of arguments, so both take the array the call site builds.
     rt("ts_str_from_char_code", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_str_lone", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_str_from_code_point", "ptr", &["ptr"], Flag::NONE),
     rt("ts_str_is_well_formed", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_str_to_well_formed", "ptr", &["ptr"], Flag::NOUNWIND),

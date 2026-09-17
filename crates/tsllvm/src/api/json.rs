@@ -7,33 +7,35 @@
 //! first and no dispatch per value, which is the difference between this and
 //! every other implementation of it.
 //!
-//! What that costs is that the argument's type has to be one the checker can
-//! walk. A `Map`, a `Set`, a promise or a function each answer something the
-//! standard defines and nobody means, so each is refused by name rather than
-//! quietly written as `{}`.
+//! A type with no document of its own is what the standard says it is: a `Map`
+//! and a `Set` are `{}`, a function and a symbol are left out of an object and
+//! `null` in an array, and a `BigInt` is a `TypeError`. A type that can hold
+//! itself is written by a function of its own, which keeps the path of what it
+//! has open so that a value holding itself is node's `TypeError`. A replacer is
+//! the one form decided a value at a time, and `build/lower/json_replace.rs`
+//! is where.
 //!
 //! Neither the signature nor the lowering is a line here: what `stringify`
 //! takes is any type at all and what it does with one depends on which, so
 //! both halves are in `infer.rs` and `build.rs` the way `Array.from`'s are.
 //!
-//! `parse` is the other half and cannot be any of that: nothing knows a
-//! document's shape until it has been read. What it answers is `unknown`,
-//! which `ty.rs` describes as the closed set of shapes a value from outside
-//! the program can have, and a program narrows one by `typeof`,
-//! `Array.isArray` or a comparison with `null`. The reader is
-//! `runtime/json.c`, beside the writer, and it builds the same tagged pointer
-//! the emitter builds for a sum, so nothing translates between the two
-//! afterwards.
+//! `parse` is the same trade read backwards. Where the position it is written
+//! in says what the document is, `JSON.parse(text) as Config`, the reader is
+//! emitted from that type and builds the layout, and a document the compiler
+//! can read is read while compiling; `build/lower/json_read.rs` is both. Where
+//! nothing says, it answers `unknown`, which `ty.rs` describes as the closed
+//! set of shapes a value from outside the program can have, and the reader is
+//! `runtime/json.c`, beside the writer, building the same tagged pointer the
+//! emitter builds for a sum.
 
 use super::*;
 
 members! {
     "JSON" {
         opt1 stringify(Str, Str, Num) -> Str = Lower::Custom(crate::build::lower::json::stringify);
-        // The reviver is the second argument, declared so the surface says
-        // what node's is and refused by name rather than ignored: it is a call
-        // per name and per value with `this` bound to the holder, and a
-        // document parsed as if it were not there is a divergence.
+        // The reviver is called for every name and value from the leaves up,
+        // by a walk emitted once a program. A `function` reviver reading
+        // `this` is still refused: a function value has no receiver slot.
         opt1 parse(Str, (Fn(Str, Unknown) -> Unknown)) -> Unknown =
             Lower::Custom(crate::build::lower::json::parse);
         // ES2026's JSON.parse source text access. `rawJSON` answers text
@@ -47,8 +49,7 @@ members! {
         // way, which is what `tests/conformance/json_raw.ts` holds.
         //
         // The reviver's third argument, which carries `source`, is the other
-        // half of the same proposal and waits on the reviver itself, refused
-        // by name above.
+        // half of the same proposal and is not built.
         fn rawJSON(Str) -> RawJson = Lower::Rt("ts_json_raw_new", &[At(0)]);
         // Any type at all, so the answer comes from which one rather than from
         // a signature: `Array.isArray` is here for the same reason.

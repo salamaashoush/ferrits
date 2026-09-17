@@ -232,6 +232,8 @@ pub struct Emitter<'a> {
     /// belong in the entry block: an `alloca` inside a loop grows the stack
     /// every turn, and a million-iteration loop overflows it.
     frame_allocas: Vec<String>,
+    integer_storage: Vec<Option<crate::integer::storage::Width>>,
+    integer_returns: crate::integer::storage::Returns,
     /// The frozen bindings whose payload pointer this body holds in a slot of
     /// its own, written beside the one read of the binding at entry: the
     /// name of each, which is the slot's.
@@ -403,6 +405,8 @@ impl<'a> Emitter<'a> {
             intl_slots: std::collections::BTreeSet::new(),
             rt_eops_used: std::collections::BTreeSet::new(),
             frame_allocas: Vec::new(),
+            integer_storage: Vec::new(),
+            integer_returns: crate::integer::storage::Returns::default(),
             frozen_payloads: HashSet::default(),
             eops: std::collections::BTreeMap::new(),
             value_ops: std::collections::BTreeMap::new(),
@@ -800,6 +804,7 @@ impl<'a> Emitter<'a> {
             crate::infer::Infer::method_impls(a, class, m)
         };
         self.unwinding = crate::mir::unwinding_bodies(bodies, &seeds, &virt);
+        self.integer_returns = crate::integer::storage::returns(bodies);
         for b in bodies {
             let text = self.function(b);
             // A body can ask for a constant while it is being written, and the
@@ -1109,6 +1114,7 @@ impl<'a> Emitter<'a> {
     // ---------------------------------------------------------- function
 
     fn function(&mut self, b: &Body) -> String {
+        self.integer_storage = crate::integer::storage::locals(b, &self.integer_returns);
         self.body.clear();
         self.frame_allocas.clear();
         self.frozen_payloads.clear();
@@ -1177,7 +1183,11 @@ impl<'a> Emitter<'a> {
             if d.ty == Ty::Void {
                 continue;
             }
-            let ll = if d.boxed { "ptr" } else { d.ty.ll_repr(d.repr) };
+            let narrow;
+            let ll = if let Some(width) = self.integer_storage[i] {
+                narrow = format!("i{}", width.bits);
+                narrow.as_str()
+            } else if d.boxed { "ptr" } else { d.ty.ll_repr(d.repr) };
             let _ = writeln!(entry, "  {} = alloca {ll}", slot(i as LocalId));
         }
         for &p in &b.params {
@@ -3796,6 +3806,41 @@ impl<'a> Emitter<'a> {
             }
             self.body.push_str("own:\n");
         }
+        // A class the collector watches is released here whatever it was typed
+        // as, and what it was typed as may be a base: `catch (e) { if (e
+        // instanceof Error) ... }` holds a `Mine extends Error` as an `Error`,
+        // and releasing it as one let go of `Error`'s fields and left the
+        // subclass's own behind, 296 bytes a turn. Which class it is is its
+        // vtable, as it is for the release that is not watched.
+        if let FieldOwner::Class(c) = owner
+            && self.cyclic.is_candidate(owner)
+            && self.a.classes.get(c).is_some_and(|i| i.polymorphic)
+            && crate::infer::Infer::has_descendant(self.a, c)
+        {
+            let derived: Vec<(String, String)> = self
+                .descendants(c)
+                .into_iter()
+                .filter(|d| d != c)
+                .map(|d| { let drop = self.layout_drop(&FieldOwner::Class(d.clone())); (d, drop) })
+                .collect();
+            let null = self.t();
+            self.line(format!("{null} = icmp eq ptr %p, null"));
+            self.line(format!("br i1 {null}, label %done, label %exact"));
+            self.body.push_str("exact:\n");
+            let vp = self.t();
+            self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
+            let vt = self.t();
+            self.line(format!("{vt} = load ptr, ptr {vp}"));
+            for (i, (d, drop)) in derived.iter().enumerate() {
+                let eq = self.t();
+                self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
+                self.line(format!("br i1 {eq}, label %is{i}, label %not{i}"));
+                let _ = writeln!(self.body, "is{i}:");
+                self.line(format!("call void @{drop}(ptr %p)"));
+                self.line("br label %done");
+                let _ = writeln!(self.body, "not{i}:");
+            }
+        }
         let dead = self.t();
         self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
         let last = self.t();
@@ -5311,7 +5356,12 @@ impl<'a> Emitter<'a> {
 
     fn store(&mut self, b: &Body, place: &Place, v: &str, ll: &str) {
         match place {
-            Place::Local(l) => self.line(format!("store {ll} {v}, ptr {}", slot(*l))),
+            Place::Local(l) => {
+                if let Some(width) = self.integer_storage[*l as usize] {
+                    let v = self.integer_resize(v.to_string(), 64, width.bits as u32, false);
+                    self.line(format!("store i{} {v}, ptr {}", width.bits, slot(*l)));
+                } else { self.line(format!("store {ll} {v}, ptr {}", slot(*l))); }
+            }
             Place::Cell(l) => {
                 let cell = self.t();
                 self.line(format!("{cell} = load ptr, ptr {}", slot(*l)));
@@ -5376,6 +5426,11 @@ impl<'a> Emitter<'a> {
     }
 
     fn load_local(&mut self, b: &Body, l: LocalId) -> String {
+        if let Some(width) = self.integer_storage[l as usize] {
+            let t = self.t();
+            self.line(format!("{t} = load i{}, ptr {}", width.bits, slot(l)));
+            return self.integer_resize(t, width.bits as u32, 64, width.signed);
+        }
         let ll = if b.locals[l as usize].boxed {
             "ptr"
         } else {
@@ -5620,10 +5675,115 @@ impl<'a> Emitter<'a> {
 
     // ----------------------------------------------------------- values
 
+    fn integer_resize(&mut self, value: String, from: u32, to: u32, signed: bool) -> String {
+        if from == to { return value; }
+        let op = if from > to { "trunc" } else if signed { "sext" } else { "zext" };
+        let out = self.t();
+        self.line(format!("{out} = {op} i{from} {value} to i{to}"));
+        out
+    }
+
+    fn integer_expr(&mut self, expr: &IntegerExpr, args: &[String]) -> String {
+        // Keeping the complete upper word lets LLVM recognize a sign-extended
+        // machine integer. An i96 product otherwise legalizes into an unsigned
+        // multiply plus a separate sign correction instead of one signed mul.
+        let width = if expr.width > 64 { 128 } else { expr.width };
+        match &expr.op {
+            IntegerOp::Words { low, high } => {
+                let low = self.integer_resize(args[*low].clone(), 64, width, false);
+                if let Some(high) = high {
+                    let high = self.integer_resize(args[*high].clone(), 64, width, false);
+                    let shifted = self.t();
+                    self.line(format!("{shifted} = shl i{width} {high}, 64"));
+                    let out = self.t();
+                    self.line(format!("{out} = or i{width} {low}, {shifted}"));
+                    out
+                } else { low }
+            }
+            IntegerOp::Binary(op, a, b) => {
+                let a = self.integer_expr(a, args);
+                let b = self.integer_expr(b, args);
+                let op = match op {
+                    BinOp::Add => "add", BinOp::Sub => "sub", BinOp::Mul => "mul",
+                    BinOp::BitAnd => "and", BinOp::BitOr => "or", BinOp::BitXor => "xor",
+                    BinOp::Div => "sdiv", BinOp::Rem => "srem",
+                    BinOp::Eq => "icmp eq", BinOp::Ne => "icmp ne",
+                    BinOp::Lt => "icmp slt", BinOp::Le => "icmp sle",
+                    BinOp::Gt => "icmp sgt", BinOp::Ge => "icmp sge",
+                    _ => unreachable!("non-modular integer operation"),
+                };
+                let out = self.t();
+                self.line(format!("{out} = {op} i{width} {a}, {b}"));
+                if op.starts_with("icmp ") { self.integer_resize(out, 1, width, false) } else { out }
+            }
+            IntegerOp::Unary { negate, value } => {
+                let value = self.integer_expr(value, args);
+                let out = self.t();
+                let operation = if *negate { format!("sub i{width} 0, {value}") } else { format!("xor i{width} {value}, -1") };
+                self.line(format!("{out} = {operation}"));
+                out
+            }
+            IntegerOp::Shift { right, value } => {
+                let from = if value.width > 64 { 128 } else { value.width };
+                let value = self.integer_expr(value, args);
+                let count = right.unsigned_abs();
+                if count >= u64::from(from) { return "0".into(); }
+                let out = self.t();
+                let op = if *right >= 0 { "lshr" } else { "shl" };
+                self.line(format!("{out} = {op} i{from} {value}, {count}"));
+                self.integer_resize(out, from, width, false)
+            }
+            IntegerOp::DynamicShift { right, value, count } => {
+                let source_width = if count.width > 64 { 128 } else { count.width };
+                let count_width = source_width.max(8);
+                let value = self.integer_expr(value, args);
+                let count = self.integer_expr(count, args);
+                let count = self.integer_resize(count, source_width, count_width, true);
+                let negative = self.t();
+                self.line(format!("{negative} = icmp slt i{count_width} {count}, 0"));
+                let negated = self.t();
+                self.line(format!("{negated} = sub i{count_width} 0, {count}"));
+                let magnitude = self.t();
+                self.line(format!("{magnitude} = select i1 {negative}, i{count_width} {negated}, i{count_width} {count}"));
+                let in_range = self.t();
+                self.line(format!("{in_range} = icmp ult i{count_width} {magnitude}, {width}"));
+                let clamped = self.t();
+                self.line(format!("{clamped} = select i1 {in_range}, i{count_width} {magnitude}, i{count_width} {}", width - 1));
+                let clamped = self.integer_resize(clamped, count_width, width, false);
+                let left = self.t();
+                self.line(format!("{left} = shl i{width} {value}, {clamped}"));
+                let left_result = self.t();
+                self.line(format!("{left_result} = select i1 {in_range}, i{width} {left}, i{width} 0"));
+                let right_result = self.t();
+                self.line(format!("{right_result} = ashr i{width} {value}, {clamped}"));
+                let (negative_result, positive_result) = if *right { (left_result, right_result) } else { (right_result, left_result) };
+                let out = self.t();
+                self.line(format!("{out} = select i1 {negative}, i{width} {negative_result}, i{width} {positive_result}"));
+                out
+            }
+            IntegerOp::ArithmeticShift { right, value } => {
+                let value = self.integer_expr(value, args);
+                let out = self.t();
+                self.line(format!("{out} = ashr i{width} {value}, {right}"));
+                out
+            }
+            IntegerOp::Truncate(value) => {
+                let from = if value.width > 64 { 128 } else { value.width };
+                let value = self.integer_expr(value, args);
+                self.integer_resize(value, from, width, false)
+            }
+        }
+    }
+
     /// Returns the LLVM value and its type. `void` means the rvalue produced
     /// nothing, which happens for a call to a helper that returns nothing.
     fn rvalue(&mut self, b: &Body, rv: &RValue, want: Option<(Ty, Repr)>) -> (String, String) {
         match rv {
+            RValue::Integer { expr, args, signed } => {
+                let args = args.iter().map(|a| self.operand(b, a).0).collect::<Vec<_>>();
+                let value = self.integer_expr(expr, &args);
+                (self.integer_resize(value, expr.width, 64, *signed), "i64".into())
+            }
             RValue::Use(o) => self.operand(b, o),
             // The pool of thunks for one signature, as a pointer to its
             // descriptor. Written once per signature and shared by every

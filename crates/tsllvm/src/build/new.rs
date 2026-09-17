@@ -997,14 +997,25 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, Ty::WsServer, Repr::F64));
         }
-        // No arguments reads the clock; one is an instant in milliseconds;
-        // more is a local civil time, which the runtime turns into an instant
-        // by taking the zone off after the fact.
+        // No arguments reads the clock; one is an instant, a string to parse
+        // or a date to copy, and which is the argument's type; more is a local
+        // civil time, which the runtime turns into an instant by taking the
+        // zone off after the fact.
         if cname == "Date" {
             let n_args = n.arguments.len();
             if n_args == 0 {
                 let rv = self.rt_call_pure("ts_date_now");
                 self.used_rt.insert("ts_date_now");
+                return Ok((rv, Ty::Date, Repr::F64));
+            }
+            if let [a] = n.arguments.as_slice() {
+                let Some(e) = a.as_expression() else {
+                    return err(self.file, n.span, "`new Date` takes a number, a string or a date");
+                };
+                let (rv, t, r) = self.expr(e)?;
+                let v = self.materialise(rv, t.clone(), r);
+                let ms = self.date_instant(v, &t, r, n.span)?;
+                let rv = self.rt_call("ts_date_new", vec![ms], Ty::Date, Repr::F64);
                 return Ok((rv, Ty::Date, Repr::F64));
             }
             let mut parts: Vec<Operand> = Vec::new();
@@ -1015,21 +1026,17 @@ impl<'a> Builder<'a> {
                 let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
                 parts.push(self.materialise(rv, t, r));
             }
-            let ms = if n_args == 1 {
-                parts[0].clone()
-            } else {
-                // The defaults the specification gives: the day of the month
-                // is one and everything else is zero.
-                let d = |i: usize, fallback: f64| -> Operand {
-                    parts.get(i).cloned().unwrap_or(Operand::Const(Const::F64(fallback.to_bits())))
-                };
-                let args = vec![
-                    d(0, 0.0), d(1, 0.0), d(2, 1.0), d(3, 0.0),
-                    d(4, 0.0), d(5, 0.0), d(6, 0.0),
-                ];
-                let rv = self.rt_call("ts_date_local", args, Ty::Num, Repr::F64);
-                self.materialise(rv, Ty::Num, Repr::F64)
+            // The defaults the specification gives: the day of the month is
+            // one and everything else is zero.
+            let d = |i: usize, fallback: f64| -> Operand {
+                parts.get(i).cloned().unwrap_or(Operand::Const(Const::F64(fallback.to_bits())))
             };
+            let args = vec![
+                d(0, 0.0), d(1, 0.0), d(2, 1.0), d(3, 0.0),
+                d(4, 0.0), d(5, 0.0), d(6, 0.0),
+            ];
+            let rv = self.rt_call("ts_date_local", args, Ty::Num, Repr::F64);
+            let ms = self.materialise(rv, Ty::Num, Repr::F64);
             let rv = self.rt_call("ts_date_new", vec![ms], Ty::Date, Repr::F64);
             return Ok((rv, Ty::Date, Repr::F64));
         }
@@ -1468,7 +1475,7 @@ impl<'a> Builder<'a> {
             }
             // The values, converted at this width, which is the same
             // operation `Int32Array.from` is.
-            if matches!(self.node_ty_opt(e.node_id()).as_ref().map(Ty::inner), Some(Ty::Array(el)) if el.is_num())
+            if matches!(self.node_ty_opt(e.node_id()).as_ref().map(Ty::inner), Some(Ty::Array(el)) if (el.is_num() && !p.is_big()) || (el.inner() == &Ty::BigInt && p.is_big()))
             {
                 let (arv, at, ar) = self.expr(e)?;
                 let src = self.materialise(arv, at, ar);

@@ -1,0 +1,17 @@
+const byLen: Record<number, string[]> = {};
+for (const w of ["a", "bb", "cc", "dddd"]) (byLen[w.length] ??= []).push(w);
+byLen[10] = ["ten"];
+byLen[1.5] = ["frac"];
+console.log(byLen[2], byLen["2"], byLen[3], Object.keys(byLen), 2 in byLen, "10" in byLen);
+delete byLen[1];
+console.log(Object.keys(byLen), JSON.stringify(byLen));
+const scores: Record<string, number> = {};
+const ids = [7, 8, 7];
+for (const id of ids) scores[id] = (scores[id] ?? 0) + 1;
+console.log(scores);
+const byHalf: Record<number, string> = {};
+byHalf[1.5] = "frac";
+byHalf[2] = "two";
+const k = 2.5;
+byHalf[k] = "v";
+console.log(Object.keys(byHalf), byHalf[1.5], byHalf[k]);

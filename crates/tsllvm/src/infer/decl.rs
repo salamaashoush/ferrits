@@ -2561,7 +2561,25 @@ impl<'a> Infer<'a> {
         }
         members.sort();
         members.dedup();
+        // A string, a number, a boolean, `null`, an array of itself and a
+        // record of itself is a JSON document, which is the cell: the same six
+        // shapes under the same tags `JSON.parse` builds. Written as one alias
+        // it was a sum of its own that nothing `JSON.parse` answered fitted,
+        // where the same type spelled as three aliases already was the cell.
+        let mut document = crate::ty::unknown_members().into_iter().map(|m| match m {
+            Ty::Array(_) => Ty::Array(Box::new(reserved.clone())),
+            Ty::Dict(_) => Ty::Dict(Box::new(reserved.clone())),
+            other => other,
+        }).collect::<Vec<_>>();
+        document.sort();
+        let is_document = members == document;
         self.a.sums[index as usize].members = members;
+        if is_document {
+            let cell = Ty::Sum(self.cell_sum());
+            self.cells += 1;
+            self.alias_sums.insert(key, (cell.clone(), None));
+            return cell;
+        }
         // Absorbing unknown does not require an extra tagged type at uses of
         // the alias. The reservation still describes recursive references.
         let answer = if built == Ty::Unknown { built } else { reserved };
@@ -4537,17 +4555,40 @@ impl<'a> Infer<'a> {
                 Ty::StrSet(vs) => vs.clone(),
                 _ => Vec::new(),
             };
+            // A filter that names no discriminant is one by what a member
+            // has: `Extract<Shape, { h: number }>` is the members with an `h`
+            // that is a number, which is `tsc`'s own reading, a member being
+            // kept where it is assignable to the filter.
+            let fits = |me: &Self, owner: &FieldOwner| -> Option<bool> {
+                let Ty::Shape(i) = b.inner() else { return None };
+                let asked = me.a.shapes.get(*i as usize)?.fields.clone();
+                let has = me.a.member_fields(owner);
+                Some(asked.iter().all(|w| {
+                    has.iter().any(|f| f.name == w.name && me.compatible(&f.ty, &w.ty)) || w.may_be_absent()
+                }))
+            };
             if want.is_empty() {
-                self.err(
-                    span,
-                    format!(
-                        "`{name}` over a discriminated union filters on its `{}`, and \
-                         `{}` does not name one",
-                        info.tag,
-                        self.a.show(&b)
-                    ),
-                );
-                return a;
+                let kept: Option<Vec<(String, FieldOwner)>> = info.members.iter()
+                    .map(|(l, o)| fits(self, o).map(|f| (f == keep).then(|| (l.clone(), o.clone()))))
+                    .collect::<Option<Vec<_>>>()
+                    .map(|v| v.into_iter().flatten().collect());
+                let Some(left) = kept else {
+                    self.err(
+                        span,
+                        format!(
+                            "`{name}` over a discriminated union filters on its `{}` or on what a member has, and \
+                             `{}` is neither",
+                            info.tag,
+                            self.a.show(&b)
+                        ),
+                    );
+                    return a;
+                };
+                return match left.len() {
+                    0 => Ty::Never,
+                    1 => self.a.member_ty(&left[0].1),
+                    _ => self.union_of(&info.tag, left).unwrap_or_else(|| a.clone()),
+                };
             }
             let left: Vec<(String, FieldOwner)> = info
                 .members
@@ -7085,6 +7126,8 @@ impl<'a> Infer<'a> {
         }
         match (declared, is_async) {
             (Ty::Gen(t), false) | (Ty::AsyncGen(t), true) => (**t).clone(),
+            // Not said: `infer_member_yields` reads it off the body.
+            (Ty::Void, _) => Ty::Void,
             (_, false) => {
                 self.err(span, "a generator method needs a `Generator<T>` return type");
                 Ty::Error
@@ -8332,6 +8375,14 @@ impl<'a> Infer<'a> {
                                 // writing the constructor most classes have.
                                 // The field is declared here and the store is
                                 // emitted with the initialisers.
+                                //
+                                // Ahead of the fields the class body declares,
+                                // wherever the constructor is written: that is
+                                // where `tsc` declares them, so it is the order
+                                // `Object.keys` and `JSON.stringify` list them
+                                // in. `class L { next = null; constructor(public
+                                // id: number) {} }` is `id` and then `next`.
+                                let mut ahead = 0;
                                 for (i, prm) in f.params.items.iter().enumerate() {
                                     if !is_param_property(prm) {
                                         continue;
@@ -8347,7 +8398,8 @@ impl<'a> Infer<'a> {
                                     let ty = if prm.initializer.is_some() { ty.without_undef() } else { ty };
                                     let name = id.name.as_str().to_string();
                                     if !fields.iter().any(|f| f.name == name) {
-                                        fields.push(Field { optional: false, name, ty, repr: Repr::Int });
+                                        fields.insert(ahead, Field { optional: false, name, ty, repr: Repr::Int });
+                                        ahead += 1;
                                     }
                                 }
                                 // `Object.defineProperty(this, k, { value,
@@ -9682,14 +9734,17 @@ impl<'a> Infer<'a> {
             let yields = match (&declared, f.generator, f.r#async) {
                 (Ty::Gen(t), true, false) => (**t).clone(),
                 (Ty::AsyncGen(t), true, true) => (**t).clone(),
+                // Not said, so read off the body by `infer_returns`, as what a
+                // function returns is where that is not said.
+                (_, true, _) if f.return_type.is_none() => Ty::Void,
                 (_, true, false) => {
-                    self.err(f.span, "a generator function needs a `Generator<T>` return type");
+                    self.err(f.span, "a generator function's return type is a `Generator<T>`");
                     Ty::Error
                 }
                 (_, true, true) => {
                     self.err(
                         f.span,
-                        "an `async function*` needs an `AsyncGenerator<T>` return type",
+                        "an `async function*`'s return type is an `AsyncGenerator<T>`",
                     );
                     Ty::Error
                 }
@@ -9775,11 +9830,6 @@ pub(super) fn key_index(s: &str) -> Option<u64> {
     s.parse::<u64>().ok().filter(|&index| index < u32::MAX as u64)
 }
 
-/// JavaScript's own property order: an integer-like key comes first and in
-/// ascending numeric order, everything else in the order it was written.
-/// The three shapes `JSON.stringify` refuses, written out rather than built
-/// inline so the wrapping does not change what a program reads.
-pub(super) const RECURSIVE_JSON: &str = "a layout that contains itself is not written yet: the walk is emitted where the call is, so it has nowhere to stop";
 pub(super) const CONFLICTING_JSON: &str = "this layout was written with more than one property order, so it has no single order to write it as JSON in";
 
 /// Two spellings of one layout's property order, merged where they agree.

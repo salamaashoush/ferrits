@@ -21,4 +21,12 @@ void ts_date_dup(void *p);
 // tests `ts_date_time` for a NaN first.
 TsString *ts_date_iso(TsDate *d);
 
+// `intl.c`'s, which has the zone's name and not the fields: `toString` and
+// `toTimeString` end in one, and which of the four arrangements is wanted is
+// the constant.
+enum { TSI_DATE_BOTH = 0, TSI_DATE_DAY = 1, TSI_DATE_CLOCK = 2, TSI_DATE_UTC = 3 };
+TsString *tsi_date_text(TsDate *d, int which, const char *zone, int64_t zone_len);
+double tsi_date_equivalent(double ms);
+int64_t tsi_date_zone_offset(int64_t epoch_s);
+
 #endif

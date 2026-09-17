@@ -37,7 +37,24 @@ impl<'a> Builder<'a> {
         let mut fields = Vec::new();
         for (index, ty) in items.iter().enumerate() {
             let (rv, got, repr) = self.element_of(source.clone(), &array, index, self.span)?;
-            let (rv, got, repr) = self.convert(rv, got, repr, ty, Repr::F64);
+            // `promise_tuple_inputs` widened this position from `ty`, so what
+            // is under the tag is a `ty` and the read is the pointer: asking
+            // an array what its slots hold is for a value nobody can vouch for,
+            // and it refused a `Promise<string[]>` its own `string[]`.
+            let (rv, got, repr) = if let Ty::Array(_) | Ty::Dict(_) = ty.inner() {
+                let held = self.materialise(rv, got, repr);
+                let slots = match ty.inner() {
+                    Ty::Array(_) => Ty::Array(Box::new(Ty::Unknown)),
+                    _ => Ty::Dict(Box::new(Ty::Unknown)),
+                };
+                let RValue::SumGet { value, slot, .. } = self.sum_get(&Ty::Unknown, &slots, held) else {
+                    unreachable!("`sum_get` answers a `SumGet`");
+                };
+                let read = RValue::SumGet { value, ty: ty.inner().clone(), slot };
+                self.convert(read, ty.inner().clone(), Repr::F64, ty, Repr::F64)
+            } else {
+                self.convert(rv, got, repr, ty, Repr::F64)
+            };
             fields.push(self.materialise(rv, got, repr));
         }
         let shape = self.a.tuple_shape[items.as_slice()];

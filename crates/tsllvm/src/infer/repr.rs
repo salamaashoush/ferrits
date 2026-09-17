@@ -150,6 +150,31 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// What a document's numbers are wherever a type says one goes: doubles,
+    /// `JSON.parse` having no other kind. Every number the type reaches is one
+    /// the reader writes, so none of them may have settled on an integer.
+    fn demote_for_read(&mut self, t: &Ty, seen: &mut Vec<u32>) {
+        match t.inner() {
+            Ty::Array(e) | Ty::Dict(e) => {
+                if e.inner().is_num() {
+                    self.demote_elem();
+                }
+                self.demote_for_read(&e.clone(), seen);
+            }
+            Ty::Shape(i) => {
+                if seen.contains(i) {
+                    return;
+                }
+                seen.push(*i);
+                for f in self.a.shapes[*i as usize].fields.clone() {
+                    self.demote_shape_field(*i, &f.name, Repr::F64);
+                    self.demote_for_read(&f.ty, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Mark an inline callback and say what the loop feeds each parameter.
     ///
     /// The narrowing happens in the callee's prologue, so the only thing that
@@ -867,6 +892,7 @@ impl<'a> Infer<'a> {
 
     fn rp_stmt(&mut self, stmt: &'a Statement<'a>) {
         match stmt {
+            Statement::FunctionDeclaration(f) => self.rp_function(f),
             Statement::VariableDeclaration(decl) => self.rp_var_decl(decl),
             Statement::ExpressionStatement(e) => {
                 self.rp_expr(&e.expression);
@@ -1017,6 +1043,11 @@ impl<'a> Infer<'a> {
             let r = self.rp_expr(init);
             match &d.id {
                 BindingPattern::BindingIdentifier(id) => {
+                    if self.ty_at_opt(init.node_id()).is_some_and(|t| *t.inner() == Ty::Unknown)
+                        && let Some(declared) = self.binding_sym(id).and_then(|s| self.var_ty_of(s).cloned())
+                    {
+                        self.demote_for_read(&declared, &mut Vec::new());
+                    }
                     if let Some(s) = self.binding_sym(id)
                         && self.var_ty_of(s).is_some_and(|t| t.is_num()) && r == Repr::F64
                     {
@@ -1219,7 +1250,15 @@ impl<'a> Infer<'a> {
             },
             Expression::ParenthesizedExpression(p) => self.rp_expr(&p.expression),
             Expression::TSNonNullExpression(p) => self.rp_expr(&p.expression),
-            Expression::TSAsExpression(a) => self.rp_expr(&a.expression),
+            Expression::TSAsExpression(a) => {
+                if let Some(got) = self.ty_at_opt(a.expression.node_id())
+                    && *got.inner() == Ty::Unknown
+                    && let Some(want) = self.ty_at_opt(e.node_id())
+                {
+                    self.demote_for_read(&want, &mut Vec::new());
+                }
+                self.rp_expr(&a.expression)
+            }
             Expression::TSSatisfiesExpression(a) => self.rp_expr(&a.expression),
             Expression::TemplateLiteral(t) => {
                 for x in &t.expressions {
@@ -1306,7 +1345,9 @@ impl<'a> Infer<'a> {
                 let l = self.rp_expr(&b.left);
                 let r = self.rp_expr(&b.right);
                 match b.operator {
-                    B::Addition | B::Subtraction | B::Multiplication | B::Remainder => l.join(r),
+                    B::Addition | B::Subtraction | B::Multiplication => l.join(r),
+                    // Even integer operands can produce NaN or negative zero.
+                    B::Remainder => Repr::F64,
                     B::BitwiseAnd | B::BitwiseOR | B::BitwiseXOR | B::ShiftLeft
                     | B::ShiftRight | B::ShiftRightZeroFill => Repr::Int,
                     _ => Repr::F64,
@@ -1323,14 +1364,28 @@ impl<'a> Infer<'a> {
                 let b = self.rp_expr(&c.alternate);
                 a.join(b)
             }
+            Expression::AssignmentExpression(a)
+                if matches!(&a.left, AssignmentTarget::ArrayAssignmentTarget(_) | AssignmentTarget::ObjectAssignmentTarget(_)) =>
+            {
+                self.rp_pattern_assign(a);
+                Repr::F64
+            }
             Expression::AssignmentExpression(a) => {
+                // The index a store is made through is an expression like any
+                // other and was never read here, so it kept the integer every
+                // slot starts at: `r[1.5] = v` stored under `1`.
+                if let AssignmentTarget::ComputedMemberExpression(m) = &a.left {
+                    self.rp_expr(&m.object);
+                    self.rp_expr(&m.expression);
+                }
                 let rhs = self.rp_expr(&a.right);
                 let target_repr = self.target_repr(&a.left);
                 let effective = match a.operator {
                     // Division answers a fraction whatever it was given, and
                     // exponentiation goes through `llvm.pow`, which is a
                     // double either way.
-                    AssignmentOperator::Division | AssignmentOperator::Exponential => Repr::F64,
+                    AssignmentOperator::Division | AssignmentOperator::Remainder
+                    | AssignmentOperator::Exponential => Repr::F64,
                     // A bitwise assignment truncates to 32 bits, so its answer
                     // is an integer however the right hand side was held.
                     AssignmentOperator::BitwiseAnd
@@ -1596,21 +1651,25 @@ impl<'a> Infer<'a> {
                 Repr::F64
             }
             Expression::FunctionExpression(f) => {
-                let node = e.node_id();
-                if let Some(l) = self.lam(node).cloned() {
-                    let free = self.elem_cb.contains(&node);
-                    self.bind_param_reprs_at(&f.params, &l.params, &l.param_repr, free);
-                    let prev = self.cur_fn.replace(FnKey::Lambda(node));
-                    if let Some(b) = &f.body {
-                        for s in &b.statements {
-                            self.rp_stmt(s);
-                        }
-                    }
-                    self.cur_fn = prev;
-                }
+                self.rp_function(f);
                 Repr::F64
             }
             _ => Repr::F64,
+        }
+    }
+
+    fn rp_function(&mut self, f: &'a Function<'a>) {
+        let node = f.node_id();
+        if let Some(l) = self.lam(node).cloned() {
+            let free = self.elem_cb.contains(&node);
+            self.bind_param_reprs_at(&f.params, &l.params, &l.param_repr, free);
+            let prev = self.cur_fn.replace(FnKey::Lambda(node));
+            if let Some(b) = &f.body {
+                for s in &b.statements {
+                    self.rp_stmt(s);
+                }
+            }
+            self.cur_fn = prev;
         }
     }
 
@@ -2199,6 +2258,82 @@ impl<'a> Infer<'a> {
                 }
             }
             _ => Repr::F64,
+        }
+    }
+
+    /// `[a, b] = [b, a]`: each target takes what the position it names was
+    /// written as, so a swap of two integers leaves them integers. Anything
+    /// read out of a value rather than written here comes back a double, a
+    /// tuple's slots and a layout's fields being stored as one wherever this
+    /// cannot see them, and a target it lands in is one.
+    fn rp_pattern_assign(&mut self, a: &'a AssignmentExpression<'a>) {
+        if let (AssignmentTarget::ArrayAssignmentTarget(p), Expression::ArrayExpression(list)) = (&a.left, a.right.without_parentheses())
+            && p.rest.is_none()
+            && list.elements.iter().all(|e| e.as_expression().is_some())
+        {
+            let written: Vec<Repr> = list.elements.iter().filter_map(|e| e.as_expression()).map(|e| self.rp_expr(e)).collect();
+            for (i, el) in p.elements.iter().enumerate() {
+                let Some(el) = el else { continue };
+                let r = written.get(i).copied().unwrap_or(Repr::F64);
+                self.rp_assign_default(el, r);
+            }
+            return;
+        }
+        self.rp_expr(&a.right);
+        self.rp_assign_into(&a.left, Repr::F64);
+    }
+
+    fn rp_assign_default(&mut self, el: &'a AssignmentTargetMaybeDefault<'a>, r: Repr) {
+        match el {
+            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                let init = self.rp_expr(&d.init);
+                self.rp_assign_into(&d.binding, r.join(init));
+            }
+            other => {
+                if let Some(target) = other.as_assignment_target() {
+                    self.rp_assign_into(target, r);
+                }
+            }
+        }
+    }
+
+    fn rp_assign_into(&mut self, t: &'a AssignmentTarget<'a>, r: Repr) {
+        match t {
+            AssignmentTarget::ArrayAssignmentTarget(p) => {
+                for el in p.elements.iter().flatten() {
+                    self.rp_assign_default(el, Repr::F64);
+                }
+                if let Some(rest) = &p.rest {
+                    self.rp_assign_into(&rest.target, Repr::F64);
+                }
+            }
+            AssignmentTarget::ObjectAssignmentTarget(p) => {
+                for prop in &p.properties {
+                    match prop {
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(pi) => {
+                            if let Some(init) = &pi.init {
+                                self.rp_expr(init);
+                            }
+                            if let Some(s) = self.sym_of(&pi.binding)
+                                && self.var_ty_of(s).is_some_and(|t| t.is_num())
+                            {
+                                self.demote_var(s);
+                            }
+                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp) => self.rp_assign_default(&pp.binding, Repr::F64),
+                    }
+                }
+                if let Some(rest) = &p.rest {
+                    self.rp_assign_into(&rest.target, Repr::F64);
+                }
+            }
+            simple => {
+                if let AssignmentTarget::ComputedMemberExpression(m) = simple {
+                    self.rp_expr(&m.object);
+                    self.rp_expr(&m.expression);
+                }
+                self.demote_target(simple, r);
+            }
         }
     }
 

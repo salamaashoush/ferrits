@@ -793,6 +793,13 @@ impl<'a> Builder<'a> {
                 owner: FieldOwner::Frame(frame),
             });
             let v = self.into_temp(read, ty.clone(), repr);
+            // Before the binding, for the reason the lambda's coroutine gives
+            // above: `function* range(a, b, step = 1)` called with two
+            // arguments stepped by nothing and never ended.
+            let v = match &p.initializer {
+                Some(init) => self.default_applied(v, init, &ty, repr)?,
+                None => v,
+            };
             self.bind_pattern(&p.pattern, v, &ty, repr)?;
         }
         // The rest is a field of its own on the parameter list rather than the

@@ -87,8 +87,8 @@ members! {
     
         // `join` with a comma, which is what both of these are. The second
         // calls `toLocaleString` on each element, so what it answers depends on
-        // the element type: a number has one and a `Date` does not yet.
-        fn toString() -> Str = Lower::Todo;
+        // the element type.
+        fn toString() -> Str = Lower::Custom(crate::build::lower::array::method);
         opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(
             "it calls `toLocaleString` on each element, and which surface that is depends on \
              the element type; `join` is the same walk without that claim, and \
@@ -166,7 +166,12 @@ fn filter_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // `Derived` sits in a `Base` slot unchanged, so narrowing the array's type
     // would say the payload is something the release reads differently while
     // nothing about the bytes moved.
-    let tagged = matches!(elem.inner(), Ty::Sum(_) | Ty::Unknown);
+    //
+    // A discriminated union is: each element's header says which layout it is,
+    // so an array of some of its members is the same payload read as fewer of
+    // them, which is what `shapes.filter(isTall)` has to be for `s.h` to be
+    // read off what it answers.
+    let tagged = matches!(elem.inner(), Ty::Sum(_) | Ty::Unknown | Ty::Union(_));
     if !tagged || proved == **elem {
         return Ok(recv);
     }

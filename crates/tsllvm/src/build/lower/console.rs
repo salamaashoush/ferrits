@@ -1614,7 +1614,7 @@ impl<'a> Builder<'a> {
             c.arguments[1..].iter().filter_map(|a| a.as_expression()).collect();
         let first_is_str = match rest.first() {
             Some(e) => matches!(
-                self.a.ty.get(&e.node_id()).map(crate::ty::Ty::inner),
+                self.node_ty_opt(e.node_id()).as_ref().map(crate::ty::Ty::inner),
                 Some(Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
             ),
             None => false,

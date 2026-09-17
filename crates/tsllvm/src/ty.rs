@@ -2849,6 +2849,49 @@ pub fn type_of_name(t: &Ty) -> &'static str {
     }
 }
 
+/// Whether a value of this type names a record's entry: a string, or a number,
+/// which names the property its digits spell.
+pub fn record_key(t: &Ty) -> bool {
+    !t.is_opt() && matches!(t.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Error)
+}
+
+/// Whether `got as want` reads a container of `unknown`s out at an element
+/// type: `unknown[] as string[]`, which the checker and the builder both ask.
+pub fn reads_unknown_slots(got: &Ty, want: &Ty) -> bool {
+    match (got, want) {
+        (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) => {
+            **g == Ty::Unknown && !matches!(**w, Ty::Unknown | Ty::Any)
+        }
+        _ => false,
+    }
+}
+
+/// Which kind of value a type holds, where it holds exactly one.
+///
+/// `None` for whatever decides at run time, a sum, an `unknown`, an optional,
+/// so two answers that differ name two types no value is in both of.
+pub fn value_kind(t: &Ty) -> Option<u8> {
+    Some(match t {
+        Ty::Num | Ty::NumSet(_) => 0,
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 1,
+        Ty::Bool | Ty::BoolLit(_) => 2,
+        Ty::BigInt => 3,
+        Ty::Null => 4,
+        Ty::Undef | Ty::Void => 5,
+        Ty::Array(_) => 6,
+        Ty::Tuple(_) => 7,
+        Ty::Shape(_) => 8,
+        Ty::Date => 9,
+        Ty::TypedArray(_) => 10,
+        Ty::Class(_) => 11,
+        Ty::Map(_, _) => 12,
+        Ty::Set(_) => 13,
+        Ty::Dict(_) => 14,
+        Ty::Fn(_) => 15,
+        _ => return None,
+    })
+}
+
 /// The six shapes an `unknown` can hold whatever the program does, in the
 /// order their tags are handed out.
 ///

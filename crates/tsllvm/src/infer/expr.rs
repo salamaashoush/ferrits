@@ -38,6 +38,11 @@ enum DeleteTarget {
 
 pub const MATH_INTEGRAL: &[&str] = &["floor", "ceil", "trunc", "round", "sign", "abs"];
 
+fn empty_array_tree(expr: &Expression<'_>) -> bool {
+    matches!(expr, Expression::ArrayExpression(array)
+        if array.elements.iter().all(|element| element.as_expression().is_some_and(empty_array_tree)))
+}
+
 impl<'a> Infer<'a> {
     /// What a tuple walks as, where something walks it one element at a time.
     ///
@@ -540,7 +545,8 @@ impl<'a> Infer<'a> {
                     self.viewed.borrow_mut().insert(*shape);
                 }
                 let narrowing = matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
-                    && self.tagged_member_of(&got, &want).is_some();
+                    && (self.tagged_member_of(&got, &want).is_some()
+                        || (*got.inner() == Ty::Unknown && self.a.reads_from_unknown(&want)));
                 // `x as T` where `x` is `T | undefined` is `x!` written the
                 // other way round, and it is how a great deal of TypeScript
                 // is written: `f32[0] as number` after an indexed read, which
@@ -552,6 +558,7 @@ impl<'a> Infer<'a> {
                 if !narrowing
                     && !unwrapping
                     && !indexed
+                    && !crate::ty::reads_unknown_slots(&got, &want)
                     && got != want
                     && !(got.is_num() && want.is_num())
                     && !self.compatible(&got, &want)
@@ -738,6 +745,32 @@ impl<'a> Infer<'a> {
                 // Its own value is `inner`'s `return` value, which is always
                 // `undefined` here because a generator that returns one is
                 // rejected above.
+                // A generator that did not say what it yields is read once for
+                // it: what each `yield` hands over is recorded, and nothing is
+                // held to a type there is not one of yet.
+                if self.yield_probe.is_some() {
+                    let handed = match &y.argument {
+                        Some(e) => {
+                            let got = self.tc_expr(e, None);
+                            if y.delegate {
+                                match got.inner() {
+                                    Ty::Gen(t) | Ty::AsyncGen(t) | Ty::Array(t) | Ty::Iter(t) | Ty::Set(t) => (**t).clone(),
+                                    Ty::Str => Ty::Str,
+                                    _ => Ty::Error,
+                                }
+                            } else {
+                                got.widen_lits()
+                            }
+                        }
+                        None => Ty::Undef,
+                    };
+                    if let Some(seen) = &mut self.yield_probe
+                        && !seen.contains(&handed)
+                    {
+                        seen.push(handed);
+                    }
+                    return Ty::Undef;
+                }
                 if y.delegate {
                     let Some(e) = &y.argument else {
                         self.err(y.span, "`yield*` needs something to delegate to");
@@ -826,6 +859,7 @@ impl<'a> Infer<'a> {
                 if u.operator == UnaryOperator::Delete
                     && let Some((sym, name)) = self.deleted_off_local(&u.argument)
                 {
+                    self.clear_path(&format!("v{}.{}", sym.index(), name));
                     self.deleted.entry(sym).or_default().insert(name);
                     return Ty::Bool;
                 }
@@ -895,6 +929,9 @@ impl<'a> Infer<'a> {
                                 u.span,
                                 "`delete` is only defined on a declared property here",
                             ),
+                        }
+                        if let Some(key) = self.path_key(&u.argument) {
+                            self.clear_path(&key);
                         }
                         Ty::Bool
                     }
@@ -1066,8 +1103,15 @@ impl<'a> Infer<'a> {
                 // Two members of the same union are that union, not one of
                 // them: `cond ? okShape : errShape` under a `Settled` hint
                 // answers `Settled`.
+                //
+                // A sum the same: `cond ? { ok: false, error } : { ok: true,
+                // value }` under the sum of those two is that sum. Falling
+                // through to `arm_at_layout` retyped each literal with no hint
+                // at all, so it was built at a layout of its own whose `value`
+                // held what was stored while the member it was read as never
+                // had anything stored in it, and `3.5` came back `3`.
                 if let Some(h) = hint.map(Ty::inner)
-                    && matches!(h, Ty::Union(_))
+                    && matches!(h, Ty::Union(_) | Ty::Sum(_))
                         && self.compatible(&a, h)
                         && self.compatible(&b, h)
                     {
@@ -1089,10 +1133,11 @@ impl<'a> Infer<'a> {
                 // layout instead and there is no union at all:
                 // `cond ? { name: v } : pv` is a `pv`. Only a literal, nothing
                 // else being free to change the layout it already has.
-                if let Some(t) = self.arm_at_layout(c, &a, &b, true) {
+                let second = lit_hint.cloned().unwrap_or_else(|| a.clone());
+                if let Some(t) = self.arm_at_layout(c, &a, &b, true, hint) {
                     return t;
                 }
-                if let Some(t) = self.arm_at_layout(c, &b, &a, false) {
+                if let Some(t) = self.arm_at_layout(c, &b, &a, false, Some(&second)) {
                     return t;
                 }
                 self.either(c.span, &a, &b)
@@ -1121,6 +1166,11 @@ impl<'a> Infer<'a> {
                         return self.tc_expr(&a.right, None);
                     }
                 }
+                if a.operator == AssignmentOperator::Assign
+                    && matches!(&a.left, AssignmentTarget::ArrayAssignmentTarget(_) | AssignmentTarget::ObjectAssignmentTarget(_))
+                {
+                    return self.tc_pattern_assign(a);
+                }
                 let target = self.tc_target(&a.left);
                 match a.operator {
                     AssignmentOperator::Assign => {
@@ -1138,7 +1188,13 @@ impl<'a> Infer<'a> {
                         // the branch rejoins.
                         match self.assign_key(&a.left) {
                             Some(key) => {
-                                self.narrowed.insert(key, got);
+                                self.clear_path(&key);
+                                // An `any` stored into a declared type leaves
+                                // the path at what it was declared, which is
+                                // `tsc`'s rule: `later = JSON.parse(text)` read
+                                // `later.n` off an `unknown` afterwards.
+                                let held = if *got.inner() == Ty::Unknown && *target.inner() != Ty::Unknown { target.clone() } else { got };
+                                self.narrowed.insert(key, held);
                             }
                             None => self.clear_target(&a.left),
                         }
@@ -1195,19 +1251,55 @@ impl<'a> Infer<'a> {
                         } else {
                             target.clone()
                         };
+                        // `a &&= b` reads `b` only where `a` was truthy, so
+                        // `n &&= n + 1` on a `number | null` adds to a number:
+                        // the right side is typed under that, as the right of
+                        // `a && b` is.
+                        let key = self.assign_key(&a.left);
+                        let truthy = (a.operator == AssignmentOperator::LogicalAnd && target.is_opt())
+                            .then(|| key.clone())
+                            .flatten()
+                            .map(|k| { let prev = self.narrowed.insert(k.clone(), target.inner().clone()); (k, prev) });
                         let got = self.tc_expr(&a.right, Some(&want));
+                        if let Some((k, prev)) = truthy {
+                            match prev {
+                                Some(t) => { self.narrowed.insert(k, t); }
+                                None => { self.narrowed.remove(&k); }
+                            }
+                        }
                         self.check(a.right.span(), &got, &want);
                         // An `unknown` is nullish: the absent case is the
                         // null pointer, which is what `catch (e)` leaves a
                         // binding holding before anything is thrown into it.
+                        // A record's entry is absent wherever the key is,
+                        // whatever the type it is stored at says:
+                        // `(groups[k] ??= []).push(x)` is how a grouping is
+                        // written, and the read it makes is the `T |
+                        // undefined` every other read of one is.
+                        let keyed = matches!(&a.left, AssignmentTarget::ComputedMemberExpression(m)
+                            if matches!(self.ty_at_opt(m.object.node_id()).as_ref().map(Ty::inner), Some(Ty::Dict(_))));
                         if a.operator == AssignmentOperator::LogicalNullish
                             && !target.is_opt()
+                            && !keyed
                             && target != Ty::Unknown
                             && target.inner() != &Ty::Error
                         {
                             self.err(a.span, format!("`{target}` is never nullish, so `??=` never stores"));
                         }
                         self.clear_target(&a.left);
+                        // What the path holds afterwards, which is `tsc`'s
+                        // narrowing by assignment: `??=` and `||=` leave what
+                        // was there with its absence taken out, or what was
+                        // stored, so a store that cannot be absent leaves a
+                        // value that cannot be either.
+                        if a.operator != AssignmentOperator::LogicalAnd
+                            && target.is_opt()
+                            && !got.is_opt()
+                            && !matches!(got.inner(), Ty::Null | Ty::Undef | Ty::Void | Ty::Unknown | Ty::Error)
+                            && let Some(key) = key
+                        {
+                            self.narrowed.insert(key, target.inner().clone());
+                        }
                         return want;
                     }
                 }
@@ -1278,6 +1370,10 @@ impl<'a> Infer<'a> {
                 // literal is holding two and has no element type at all.
                 let annotated = elem.is_some();
                 let mut inferred = elem;
+                let sibling = !annotated && a.elements.iter().any(|element| {
+                    !element.as_expression().is_some_and(empty_array_tree)
+                });
+                let mut deferred = Vec::new();
                 // Under a `const` type parameter a literal whose elements
                 // are of different types is the tuple of them, which is what
                 // `tsc` reads for every array literal there: `Schema.Union([
@@ -1371,6 +1467,11 @@ impl<'a> Infer<'a> {
                         continue;
                     };
                     minimum += 1;
+                    if sibling && inferred.is_none() && empty_array_tree(x) {
+                        deferred.push((parts.len(), x));
+                        parts.push(Ty::Never);
+                        continue;
+                    }
                     // Its own type first under a `const` parameter, because
                     // a literal typed against the first element's layout
                     // takes that layout and reports the difference, and
@@ -1413,6 +1514,11 @@ impl<'a> Infer<'a> {
                         Some(_) => {}
                         None => inferred = Some(t),
                     }
+                }
+                for (index, expr) in deferred {
+                    let ty = self.tc_expr(expr, inferred.as_ref());
+                    if let Some(want) = &inferred { self.check(expr.span(), &ty, want); }
+                    parts[index] = ty;
                 }
                 if tuple && !spread {
                     return Ty::tuple(parts);
@@ -1556,9 +1662,18 @@ impl<'a> Infer<'a> {
                             }
                             continue;
                         };
+                        // A record's names are data, so a computed one is a
+                        // key like any `r[k]` reads: a string, or a number,
+                        // which an enum's member is.
                         if crate::infer::prop_name(&pr.key).is_none() {
-                            self.err(pr.span, "a record's key has to be a literal here");
-                            continue;
+                            let Some(computed) = pr.key.as_expression() else {
+                                self.err(pr.span, "a record's key has to be a name or a value here");
+                                continue;
+                            };
+                            let k = self.tc_expr(computed, Some(&Ty::Str));
+                            if !crate::ty::record_key(&k) {
+                                self.err(computed.span(), format!("a record's key is a string or a number, found `{k}`"));
+                            }
                         }
                         let got = self.tc_expr(&pr.value, Some(&v));
                         self.check(pr.value.span(), &got, &v);
@@ -2324,20 +2439,152 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// `[a, b] = [b, a]` and `({ x, y } = p)`: the right side is read once and
+    /// each target is assigned the part of it the pattern names, which is what
+    /// a declaration's pattern binds. The expression is worth the right side.
+    fn tc_pattern_assign(&mut self, a: &'a AssignmentExpression<'a>) -> Ty {
+        // A list written out is read a position at a time, so it is the tuple
+        // of what was written rather than an array of their join: that is what
+        // lets a swap assign a `number` and not a `number | undefined`.
+        let listed = match (&a.left, a.right.without_parentheses()) {
+            (AssignmentTarget::ArrayAssignmentTarget(_), Expression::ArrayExpression(list)) => Some(list.node_id()),
+            _ => None,
+        };
+        let outer = self.tuple_context;
+        self.tuple_context = listed.or(outer);
+        let got = self.tc_expr(&a.right, None);
+        self.tuple_context = outer;
+        self.tc_assign_into(&a.left, got.clone(), a.span);
+        got
+    }
+
+    fn tc_assign_into(&mut self, t: &'a AssignmentTarget<'a>, ty: Ty, span: Span) {
+        match t {
+            AssignmentTarget::ArrayAssignmentTarget(p) => {
+                for (i, el) in p.elements.iter().enumerate() {
+                    let Some(el) = el else { continue };
+                    let part = match ty.inner() {
+                        Ty::Tuple(items) => items.get(i).cloned().unwrap_or(Ty::Undef),
+                        Ty::Array(e) | Ty::Gen(e) | Ty::Iter(e) => (**e).clone().opt(),
+                        Ty::Error => Ty::Error,
+                        other => {
+                            self.err(p.span, format!("cannot destructure a `{}` as an array", self.a.show(other)));
+                            return;
+                        }
+                    };
+                    self.tc_assign_default(el, part, span);
+                }
+                if let Some(rest) = &p.rest {
+                    let left = match ty.inner() {
+                        Ty::Array(e) | Ty::Gen(e) | Ty::Iter(e) => Ty::Array(e.clone()),
+                        Ty::Tuple(items) => {
+                            let at = p.elements.len().min(items.len());
+                            Ty::Tuple(items.slice(at..items.len()))
+                        }
+                        other => {
+                            self.err(rest.span, format!("a rest element of `{}` is not supported", self.a.show(other)));
+                            return;
+                        }
+                    };
+                    self.tc_assign_into(&rest.target, left, span);
+                }
+            }
+            AssignmentTarget::ObjectAssignmentTarget(p) => {
+                let mut named = Vec::new();
+                for prop in &p.properties {
+                    match prop {
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(pi) => {
+                            let name = pi.binding.name.as_str().to_string();
+                            let part = self.tc_member_of(ty.clone(), &name, pi.span);
+                            named.push(name);
+                            let part = match &pi.init {
+                                Some(init) => self.tc_default(part, init),
+                                None => part,
+                            };
+                            let target = self.tc_ident_target(&pi.binding);
+                            self.check(pi.span, &part, &target);
+                            if let Some(s) = self.sym_of(&pi.binding) {
+                                self.clear_path(&format!("v{}", s.index()));
+                            }
+                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp) => {
+                            let Some(name) = prop_name(&pp.name).filter(|_| !pp.computed) else {
+                                self.err(pp.span, "computed keys are not supported here");
+                                continue;
+                            };
+                            let part = self.tc_member_of(ty.clone(), &name, pp.span);
+                            named.push(name);
+                            self.tc_assign_default(&pp.binding, part, span);
+                        }
+                    }
+                }
+                if let Some(rest) = &p.rest {
+                    let left = match ty.inner() {
+                        Ty::Dict(v) => Some(Ty::Dict(v.clone())),
+                        other => self.a.enumerable_fields(other).map(|fields| {
+                            let kept = fields.into_iter().filter(|f| !named.contains(&f.name)).collect();
+                            Ty::Shape(self.intern_shape(kept))
+                        }),
+                    };
+                    match left {
+                        Some(left) => self.tc_assign_into(&rest.target, left, span),
+                        None => self.err(rest.span, format!("the rest of a `{}` is not supported", self.a.show(&ty))),
+                    }
+                }
+            }
+            simple => {
+                let target = self.tc_target(simple);
+                self.check(simple.span(), &ty, &target);
+                self.clear_target(simple);
+            }
+        }
+    }
+
+    /// What a position is once its default has stood in for `undefined`.
+    fn tc_default(&mut self, part: Ty, init: &'a Expression<'a>) -> Ty {
+        let inner = match part.nullish() {
+            Some(n) if n.undef => {
+                let rest = Nullish { null: n.null, undef: false };
+                if rest.null { part.inner().clone().opt_with(rest) } else { part.inner().clone() }
+            }
+            _ => part,
+        };
+        let got = self.tc_expr(init, Some(&inner));
+        self.check(init.span(), &got, &inner);
+        inner
+    }
+
+    fn tc_assign_default(&mut self, el: &'a AssignmentTargetMaybeDefault<'a>, part: Ty, span: Span) {
+        match el {
+            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                let inner = self.tc_default(part, &d.init);
+                self.tc_assign_into(&d.binding, inner, span);
+            }
+            other => match other.as_assignment_target() {
+                Some(target) => self.tc_assign_into(target, part, span),
+                None => self.err(span, "unsupported assignment target"),
+            },
+        }
+    }
+
+    fn tc_ident_target(&mut self, id: &'a IdentifierReference<'a>) -> Ty {
+        match self.sym_of(id) {
+            Some(s) => {
+                if self.a.var_mut.get(&s) == Some(&false) {
+                    self.err(id.span, format!("`{}` is a `const`", id.name));
+                }
+                if self.cur_fn.is_some() && self.a.is_global.contains(&s) {
+                    self.a.captured.insert(s);
+                }
+                self.var_ty_of(s).cloned().unwrap_or(Ty::Num)
+            }
+            None => self.undefined(id.span, &id.name),
+        }
+    }
+
     fn tc_target(&mut self, t: &'a AssignmentTarget<'a>) -> Ty {
         match t {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => match self.sym_of(id) {
-                Some(s) => {
-                    if self.a.var_mut.get(&s) == Some(&false) {
-                        self.err(id.span, format!("`{}` is a `const`", id.name));
-                    }
-                    if self.cur_fn.is_some() && self.a.is_global.contains(&s) {
-                        self.a.captured.insert(s);
-                    }
-                    self.var_ty_of(s).cloned().unwrap_or(Ty::Num)
-                }
-                None => self.undefined(id.span, &id.name),
-            },
+            AssignmentTarget::AssignmentTargetIdentifier(id) => self.tc_ident_target(id),
             AssignmentTarget::StaticMemberExpression(m) => {
                 if let Some(t) = self.ext_global_ty(&m.object, m.property.name.as_str()) {
                     return t;
@@ -3213,10 +3460,10 @@ impl<'a> Infer<'a> {
         if let Ty::Dict(v) = obj.inner() {
             let v = (**v).clone();
             let k = self.tc_expr(&m.expression, Some(&Ty::Str));
-            if !matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+            if !crate::ty::record_key(&k) {
                 self.err(
                     m.expression.span(),
-                    format!("a record's key is a string, found `{k}`"),
+                    format!("a record's key is a string or a number, found `{k}`"),
                 );
             }
             return v.opt();
@@ -3245,10 +3492,10 @@ impl<'a> Infer<'a> {
                 .collect();
             if let Some(vals) = vals.filter(|v| !v.is_empty()) {
                 let k = self.tc_expr(&m.expression, Some(&Ty::Str));
-                if !matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                if !crate::ty::record_key(&k) {
                     self.err(
                         m.expression.span(),
-                        format!("a record's key is a string, found `{k}`"),
+                        format!("a record's key is a string or a number, found `{k}`"),
                     );
                 }
                 let first = vals[0].clone();
@@ -3881,16 +4128,21 @@ impl<'a> Infer<'a> {
     /// the test above the assignment proved it was. Clearing first made
     /// `while (d !== null) { d = d.next }` report the very null the loop had
     /// just ruled out.
+    fn clear_path(&mut self, key: &str) {
+        let children = format!("{key}.");
+        self.narrowed.retain(|path, _| path != key && !path.starts_with(&children));
+    }
+
     fn clear_target(&mut self, t: &'a AssignmentTarget<'a>) {
         match t {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
                 if let Some(s) = self.sym_of(id) {
-                    self.narrowed.remove(&format!("v{}", s.index()));
+                    self.clear_path(&format!("v{}", s.index()));
                 }
             }
             AssignmentTarget::StaticMemberExpression(m) => {
                 if let Some(k) = self.member_key(m) {
-                    self.narrowed.remove(&k);
+                    self.clear_path(&k);
                 }
             }
             _ => {}
@@ -3965,6 +4217,7 @@ impl<'a> Infer<'a> {
         _lit_ty: &Ty,
         want: &Ty,
         first: bool,
+        started: Option<&Ty>,
     ) -> Option<Ty> {
         let arm = if first { &c.consequent } else { &c.alternate };
         if !matches!(arm, Expression::ObjectExpression(_)) {
@@ -3979,7 +4232,7 @@ impl<'a> Infer<'a> {
         self.quiet = quiet;
         let fits = self.compatible(&again, want);
         if !fits {
-            self.tc_expr(arm, None);
+            self.tc_expr(arm, started);
         }
         self.unnarrow(saved);
         fits.then(|| want.clone())
@@ -4827,6 +5080,11 @@ impl<'a> Infer<'a> {
                     .and_then(|ci| ci.methods.get(name))
                     .and_then(|sig| sig.predicate.clone())
             }
+            // A guard written where it is handed over:
+            // `xs.filter((s): s is Tall => "h" in s)`.
+            Expression::ArrowFunctionExpression(f) => self.predicate_of(f.return_type.as_deref(), &f.params),
+            Expression::FunctionExpression(f) => self.predicate_of(f.return_type.as_deref(), &f.params),
+            Expression::ParenthesizedExpression(p) => self.callee_predicate(&p.expression),
             _ => None,
         }
     }

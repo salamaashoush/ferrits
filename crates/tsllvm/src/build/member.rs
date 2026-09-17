@@ -54,6 +54,38 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(value), result, repr))
     }
 
+    /// A record's key as the string it is looked up under. A number names the
+    /// property its digits spell, as it does in node: `byLen[2]` and
+    /// `byLen["2"]` are one entry.
+    pub(in crate::build) fn record_key(&mut self, index: &'a Expression<'a>) -> R<Operand> {
+        let (rv, ty, repr) = self.expr(index)?;
+        if ty.inner().is_num() && !ty.is_opt() {
+            let number = self.materialise(rv, ty.clone(), repr);
+            return self.to_string_op(number, &ty, repr, index.span());
+        }
+        let (rv, ty, repr) = self.convert(rv, ty, repr, &Ty::Str, Repr::F64);
+        Ok(self.materialise(rv, ty, repr))
+    }
+
+    fn field_ty(&self, base: &Ty, name: &str) -> Option<Ty> {
+        match base.inner() {
+            Ty::Shape(shape) => self.a.shapes[*shape as usize].field(name).map(|(_, field)| field.ty.clone()),
+            Ty::Class(class) => self.a.classes.get(class)?.field(name).map(|(_, field)| field.ty.clone()),
+            _ => None,
+        }
+    }
+
+    fn ruled_out(&self, got: &Ty, want: &Ty) -> bool {
+        match want {
+            Ty::Sum(u) => self.a.sums[*u as usize].members.iter().all(|m| self.ruled_out(got, m)),
+            Ty::Opt(inner, _) => !matches!(got, Ty::Null | Ty::Undef | Ty::Void) && self.ruled_out(got, inner),
+            _ => matches!(
+                (crate::ty::value_kind(got), crate::ty::value_kind(want)),
+                (Some(g), Some(w)) if g != w
+            ),
+        }
+    }
+
     /// `a?.b.c` stops at the first nullish link and yields undefined for the
     /// whole chain, rather than for that one step. The bail block is shared by
     /// every link, so a chain of any length is one branch per link and one
@@ -791,7 +823,16 @@ impl<'a> Builder<'a> {
         // untagged to. What comes out is one type, which is what checking
         // established before it got here.
         if matches!(base, Ty::Sum(_)) {
+            let want = ty.clone();
             return self.dispatch_members(o, &base, ty, repr, span, |b, value, member| {
+                // `typeof x.a === "number"` types this read as what survived
+                // it and leaves `x` every member it was, so a member it ruled
+                // out still has an arm. That arm never runs, and its field is
+                // not a value the result can hold, so it answers what the
+                // default does rather than a conversion there is none of.
+                if b.field_ty(&member, prop).is_some_and(|held| b.ruled_out(&held, &want)) {
+                    return Ok((RValue::Use(zero_of(&want, repr)), want.clone(), repr));
+                }
                 b.member_on((value, member, Repr::F64), prop, node, span)
             });
         }
@@ -1010,8 +1051,7 @@ impl<'a> Builder<'a> {
                 })
                 .collect();
             if let Some(vals) = vals.filter(|v| !v.is_empty()) {
-                let (krv, kt, kr) = self.expr_as(index, &Ty::Str, Repr::F64)?;
-                let key = self.materialise(krv, kt, kr);
+                let key = self.record_key(index)?;
                 let out = self.temp(ty.clone(), repr);
                 let join = self.fresh();
                 let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
@@ -1067,8 +1107,7 @@ impl<'a> Builder<'a> {
         // than through the integer path every other indexable type takes.
         if let Ty::Dict(v) = ot.inner() {
             let v = (**v).clone();
-            let (krv, kt, kr) = self.expr_as(index, &Ty::Str, Repr::F64)?;
-            let key = self.materialise(krv, kt, kr);
+            let key = self.record_key(index)?;
             return Ok((self.dict_get(o, key, &v, ty.clone(), repr), ty, repr));
         }
         // `o[k]` where the key is known: the same field access `o.k` lowers

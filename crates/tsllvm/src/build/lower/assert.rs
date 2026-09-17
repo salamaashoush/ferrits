@@ -945,28 +945,7 @@ fn disjoint(a: &Ty, b: &Ty) -> Option<bool> {
 /// Whether two types are the same kind of thing, which is what decides whether
 /// a comparison between them has an answer that is not a constant.
 fn same_kind(a: &Ty, b: &Ty) -> bool {
-    let k = |t: &Ty| -> Option<u8> {
-        Some(match t {
-            Ty::Num | Ty::NumSet(_) => 0,
-            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 1,
-            Ty::Bool | Ty::BoolLit(_) => 2,
-            Ty::BigInt => 3,
-            Ty::Null => 4,
-            Ty::Undef | Ty::Void => 5,
-            Ty::Array(_) => 6,
-            Ty::Tuple(_) => 7,
-            Ty::Shape(_) => 8,
-            Ty::Date => 9,
-            Ty::TypedArray(_) => 10,
-            Ty::Class(_) => 11,
-            Ty::Map(_, _) => 12,
-            Ty::Set(_) => 13,
-            Ty::Dict(_) => 14,
-            Ty::Fn(_) => 15,
-            _ => return None,
-        })
-    };
-    match (k(a), k(b)) {
+    match (crate::ty::value_kind(a), crate::ty::value_kind(b)) {
         (Some(x), Some(y)) => {
             x == y
                 && match (a, b) {

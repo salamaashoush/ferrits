@@ -251,6 +251,14 @@ impl Field {
     }
 }
 
+/// Whether a method named `toJSON` is the one `JSON.stringify` calls: it takes
+/// nothing, or the name the value is held under.
+pub fn json_to_json(sig: &FnSig) -> bool {
+    !sig.rest
+        && sig.min_args <= 1
+        && sig.params.first().is_none_or(|p| matches!(p.inner(), Ty::Str | Ty::Unknown | Ty::Any))
+}
+
 /// Whether a layout has to record which of its properties were written.
 ///
 /// A property whose type admits `undefined` may be left out of the literal
@@ -757,6 +765,16 @@ impl Analysis {
     /// A `Sum`'s are an entry in `sums` and an `unknown`'s are a constant, and
     /// everything downstream, the widening, the narrowing, `typeof` and the
     /// release, wants only the list.
+    /// What `new Date(value)` takes: an instant, a string to parse, a date to
+    /// copy, or a union of them.
+    pub fn date_value(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Num | Ty::NumSet(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Date => true,
+            Ty::Sum(u) if self.cell_sum != Some(*u) => self.sums[*u as usize].members.iter().all(|m| self.date_value(m)),
+            _ => false,
+        }
+    }
+
     pub fn tagged_members(&self, ty: &Ty) -> Option<Vec<Ty>> {
         match ty {
             Ty::Sum(u) => self.sums.get(*u as usize).map(|s| s.members.clone()),
@@ -1285,6 +1303,32 @@ impl Analysis {
             }
         }
         s
+    }
+
+    /// Whether `unknown as T` has a reading. What a document holds is strings,
+    /// numbers, booleans, `null`, arrays and records, so `T` is readable where
+    /// it is made of those and of layouts whose fields are.
+    pub fn reads_from_unknown(&self, want: &Ty) -> bool {
+        fn go(a: &Analysis, t: &Ty, seen: &mut Vec<u32>) -> bool {
+            match t.inner() {
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_)
+                | Ty::Null | Ty::Undef | Ty::Unknown => true,
+                Ty::Array(e) | Ty::Dict(e) => go(a, e, seen),
+                Ty::Tuple(items) => items.iter().all(|i| go(a, i, seen)),
+                Ty::Sum(u) => a.sums[*u as usize].members.clone().iter().all(|m| go(a, m, seen)),
+                Ty::Union(u) => a.unions[*u as usize].members.iter().all(|(_, owner)| {
+                    matches!(owner, FieldOwner::Shape(i) if go(a, &Ty::Shape(*i), seen))
+                }),
+                Ty::Shape(i) => {
+                    if seen.contains(i) { return true; }
+                    seen.push(*i);
+                    a.shapes.get(*i as usize).is_some_and(|s| !s.iface && s.fields.iter().all(|f| go(a, &f.ty, seen)))
+                }
+                _ => false,
+            }
+        }
+        matches!(want.inner(), Ty::Array(_) | Ty::Dict(_) | Ty::Shape(_) | Ty::Tuple(_) | Ty::Union(_))
+            && go(self, want, &mut Vec::new())
     }
 
     /// The type a union member is, which is the layout it names.
@@ -3035,6 +3079,9 @@ pub struct Infer<'a> {
     /// What `yield` in the body being checked must hand over, when that body
     /// is a generator.
     yield_ty: Option<Ty>,
+    /// What each `yield` hands over, collected while a generator that did not
+    /// say is read for it.
+    yield_probe: Option<Vec<Ty>>,
     /// Flow-narrowed types, keyed by a canonical access path.
     narrowed: Narrowed,
     /// Final pass: record per-node reprs instead of only propagating.
@@ -3307,6 +3354,7 @@ fn analyze_once<'a>(
         in_async: false,
         ret_hinted: false,
         yield_ty: None,
+        yield_probe: None,
         narrowed: Narrowed::default(),
         recording: false,
         scope: 0,

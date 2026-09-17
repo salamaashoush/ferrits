@@ -124,13 +124,19 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             };
-            let Some(name) = crate::infer::prop_name(&prop.key) else {
-                return err(self.file, prop.span, "a record's key has to be a literal here");
+            // `{ [Level.Warn]: "W" }`: a record's names are data, so one that
+            // is computed is a key like the one `r[k] = v` stores under, read
+            // before the value as the source has them.
+            let key = match crate::infer::prop_name(&prop.key) {
+                Some(name) => Operand::Const(Const::Str(self.intern(&name))),
+                None => match prop.key.as_expression() {
+                    Some(computed) => self.record_key(computed)?,
+                    None => return err(self.file, prop.span, "a record's key has to be a name or a value here"),
+                },
             };
-            let i = self.intern(&name);
             let (rv, t, r) = self.expr_as(&prop.value, vty, Repr::F64)?;
             let v = self.materialise(rv, t, r);
-            self.dict_set(d.clone(), Operand::Const(Const::Str(i)), v);
+            self.dict_set(d.clone(), key, v);
         }
         Ok((RValue::Use(d), ty, Repr::F64))
     }

@@ -575,6 +575,10 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
         want("windowsZones.res");
         want("dayPeriods.res");
     }
+    if surfaces.zone {
+        want("zoneinfo64.res");
+        want("metaZones.res");
+    }
     // `units.res` is what a measure-unit *identifier* is parsed against, so
     // it is needed before any locale's unit names are: without it
     // `unit/year` is not a stem ICU reads at all and the skeleton fails to
@@ -628,6 +632,9 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     }
     if surfaces.segmenter {
         dirs.push("brkitr/");
+    }
+    if surfaces.zone && !surfaces.datetime {
+        dirs.push("zone/");
     }
     if surfaces.datetime {
         dirs.push("zone/");
@@ -783,6 +790,10 @@ pub struct Surfaces {
     /// NFKC and NFKD are a table in it. A program that only normalises carries
     /// `nfkc.nrm` and no locale's bundle at all.
     pub normalize: bool,
+    /// `Date.prototype.toString`, which is not an `Intl` surface either and
+    /// ends in the zone's English name. It reads the zone tables and one
+    /// locale's names for them, and none of what formatting a date reaches.
+    pub zone: bool,
 }
 
 impl Surfaces {
@@ -806,6 +817,7 @@ impl Surfaces {
                 || has("_supported_many")
                 || has("@ts_intl_supported_values"),
             normalize: has("@ts_str_normalize"),
+            zone: has("@ts_intl_zone"),
         }
     }
 
@@ -822,6 +834,7 @@ impl Surfaces {
             || self.duration
             || self.locale
             || self.normalize
+            || self.zone
     }
 }
 

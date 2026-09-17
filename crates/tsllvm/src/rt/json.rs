@@ -47,11 +47,37 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_json_arr_open", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_json_arr_close", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_json_end", "ptr", &["ptr"], Flag::NOUNWIND),
+    // What a writer stops on. A type that can hold itself is the one kind of
+    // value that can hold itself in fact, so only its writer keeps the path,
+    // and a `BigInt` has no document at all. Both are node's `TypeError`.
+    rt("ts_json_enter", "void", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_json_leave", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_json_at", "void", &["ptr", "i64"], Flag::NOUNWIND),
+    rt("ts_json_bigint", "void", &["ptr"], Flag::COLD),
+    rt("ts_json_date_unknown", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     // The reader, which is the one call here that walks a value rather than a
     // layout: nothing knows a document's shape until it has been read. It
     // throws on anything that is not JSON, so it is the only member of this
     // table that can unwind.
     rt("ts_json_parse", "ptr", &["ptr"], Flag::UNKNOWN),
+    // `JSON.parse` at a type: the cursor the emitted reader drives, a call a
+    // token. Every one can throw, the document being whatever it is.
+    rt("ts_json_read_begin", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_json_read_end", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_json_read_str", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_json_read_num", "double", &["ptr"], Flag::NONE),
+    rt("ts_json_read_bool", "i32", &["ptr"], Flag::NONE),
+    rt("ts_json_read_null", "i32", &["ptr"], Flag::NONE),
+    rt("ts_json_read_arr", "i32", &["ptr"], Flag::NONE),
+    rt("ts_json_read_arr_next", "i32", &["ptr"], Flag::NONE),
+    rt("ts_json_read_name", "ptr", &["ptr", "i32"], Flag::NONE),
+    rt("ts_json_read_key", "i32", &["ptr", "ptr", "i32", "i32"], Flag::NONE),
+    rt("ts_json_read_kind", "i32", &["ptr"], Flag::NONE),
+    rt("ts_json_read_tag", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_json_read_tag_num", "double", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_json_read_arr_rest", "void", &["ptr", "i32"], Flag::NONE),
+    rt("ts_json_read_unknown", "ptr", &["ptr"], Flag::UNKNOWN),
+    rt("ts_json_read_missing", "void", &["ptr"], Flag::COLD),
     // And the way back out. Every other type is walked where the call is,
     // the layout being known there; an `unknown` holds an array of them and a
     // record of them, so the walk has no end at compile time and is a loop at

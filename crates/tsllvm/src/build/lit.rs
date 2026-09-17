@@ -110,6 +110,230 @@ impl<'a> Builder<'a> {
         Ok(self.into_temp(tuple, Ty::Tuple(items.clone()), Repr::F64))
     }
 
+    /// What `unknown as T` reads where `T` is an array, a record or an object
+    /// layout: `JSON.parse(s) as Config`. `None` for any other `T`.
+    ///
+    /// The value is adapted rather than reinterpreted. A container whose slots
+    /// already hold what the assertion names is the container that went in;
+    /// one of `unknown`s, which is what `JSON.parse` builds, is read a slot at
+    /// a time with each narrowed the way `array_tuple` narrows a position, so
+    /// a document that is not the type stops the program where node would go
+    /// on with a value of the wrong type.
+    pub(in crate::build) fn unknown_as(&mut self, value: &Operand, want: &Ty, wr: Repr) -> Option<R<(RValue, Ty, Repr)>> {
+        let adapts = match want.inner() {
+            Ty::Array(e) | Ty::Dict(e) => **e != Ty::Unknown && **e != Ty::Any,
+            Ty::Shape(i) => !self.a.shapes[*i as usize].iface,
+            _ => false,
+        };
+        if !adapts || matches!(want, Ty::ArrayMin(..) | Ty::Indexed { .. }) {
+            return None;
+        }
+        Some(self.unknown_as_inner(value, want, wr))
+    }
+
+    fn unknown_as_inner(&mut self, value: &Operand, want: &Ty, wr: Repr) -> R<(RValue, Ty, Repr)> {
+        let inner = want.inner().clone();
+        let out = self.temp(want.clone(), wr);
+        let join = self.fresh();
+        if let Some(nullish) = want.nullish() {
+            for (allowed, absent, ty) in [(nullish.null, Const::Null, Ty::Null), (nullish.undef, Const::Undef, Ty::Undef)] {
+                if !allowed { continue; }
+                let missing = self.into_temp(RValue::Binary(BinOp::Eq, value.clone(), Operand::Const(absent.clone())), Ty::Bool, Repr::Int);
+                let gone = self.fresh();
+                let here = self.fresh();
+                self.terminate(Term::If { cond: missing, then: gone, else_: here });
+                self.start(gone);
+                let (rv, _, _) = self.convert(RValue::Use(Operand::Const(absent)), ty, Repr::F64, want, wr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(here);
+            }
+        }
+        let built = match &inner {
+            Ty::Array(elem) => self.unknown_array_as(value, elem)?,
+            Ty::Dict(elem) => self.unknown_record_as(value, elem)?,
+            Ty::Shape(shape) => self.unknown_shape_as(value, *shape)?,
+            _ => unreachable!("`unknown_as` admits these three"),
+        };
+        let (rv, _, _) = self.convert(RValue::Use(built), inner, Repr::F64, want, wr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr))
+    }
+
+    /// The container under the tag, read a slot at a time into one of the
+    /// element the program named.
+    fn unknown_array_as(&mut self, value: &Operand, elem: &Ty) -> R<Operand> {
+        let slots = Ty::Array(Box::new(Ty::Unknown));
+        self.narrow_guard(value, &Ty::Unknown, &slots);
+        let source = self.rt_call("ts_unknown_array", vec![value.clone()], slots.clone(), Repr::F64);
+        let source = self.into_temp(source, slots, Repr::F64);
+        self.array_typed(&source, elem)
+    }
+
+    fn unknown_record_as(&mut self, value: &Operand, elem: &Ty) -> R<Operand> {
+        let slots = Ty::Dict(Box::new(Ty::Unknown));
+        self.narrow_guard(value, &Ty::Unknown, &slots);
+        let source = self.rt_call("ts_unknown_record", vec![value.clone()], slots.clone(), Repr::F64);
+        let source = self.into_temp(source, slots, Repr::F64);
+        self.record_typed(&source, elem)
+    }
+
+    /// An object layout out of an `unknown`: the layout itself where that is
+    /// what went in, and a record's keys read into its fields otherwise.
+    ///
+    /// One function a layout, emitted once, and not the walk written out where
+    /// it is asked for: a layout may name itself, and
+    /// `interface Tree { kids: Tree[] }` written out in place never ends.
+    fn unknown_shape_as(&mut self, value: &Operand, shape: u32) -> R<Operand> {
+        let want = self.a.shape_ty(shape);
+        let reader = self.layout_reader(shape, false)?;
+        let call = self.user_call(reader, vec![value.clone()], want.clone(), Repr::F64);
+        Ok(self.into_temp(call, want, Repr::F64))
+    }
+
+    /// The function that builds one layout, out of an `unknown` or out of the
+    /// document `JSON.parse` is reading. The name goes in the table before the
+    /// body is written, which is what lets the body call itself.
+    pub(in crate::build) fn layout_reader(&mut self, shape: u32, document: bool) -> R<String> {
+        if let Some(name) = self.layout_readers.get(&(shape, document)) { return Ok(name.clone()); }
+        let name = format!("ts.{}.layout.{}", if document { "json" } else { "unknown" }, self.layout_readers.len());
+        self.layout_readers.insert((shape, document), name.clone());
+        let want = self.a.shape_ty(shape);
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (want.clone(), Repr::F64));
+        let input = self.body.new_local(if document { Ty::Undef } else { Ty::Unknown }, Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let input = Operand::Copy(Place::Local(input));
+        let built = if document { self.json_read_layout(&input, shape) } else { self.unknown_shape_read(&input, shape, &want) };
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    fn unknown_shape_read(&mut self, value: &Operand, shape: u32, want: &Ty) -> R<()> {
+        let slots = Ty::Dict(Box::new(Ty::Unknown));
+        let (record, boxed) = (self.fresh(), self.fresh());
+        let Some(is_record) = self.narrow_test(value, &Ty::Unknown, &slots) else {
+            return err(self.file, self.span, "this program's `unknown` has no record to read an object out of");
+        };
+        self.terminate(Term::If { cond: is_record, then: record, else_: boxed });
+        self.start(record);
+        let source = self.rt_call("ts_unknown_record", vec![value.clone()], slots.clone(), Repr::F64);
+        let source = self.into_temp(source, slots, Repr::F64);
+        let built = self.record_shape(&source, shape)?;
+        self.terminate(Term::Return(Some(built)));
+        self.start(boxed);
+        if self.narrow_guard(value, &Ty::Unknown, want) {
+            let (rv, got, repr) = self.convert_unguarded(RValue::Use(value.clone()), Ty::Unknown, Repr::F64, want, Repr::F64);
+            let held = self.materialise(rv, got, repr);
+            self.terminate(Term::Return(Some(held)));
+        } else {
+            let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            self.terminate(Term::Unreachable);
+        }
+        Ok(())
+    }
+
+    fn narrowed_slot(&mut self, load: RValue, want: &Ty, repr: Repr) -> R<Operand> {
+        let (rv, got, r) = self.checked_narrow(load, Ty::Unknown, Repr::F64, want)?;
+        let (rv, got, r) = self.convert(rv, got, r, want, repr);
+        Ok(self.materialise(rv, got, r))
+    }
+
+    pub(in crate::build) fn array_typed(&mut self, array: &Operand, elem: &Ty) -> R<Operand> {
+        let Some(base) = array.local() else {
+            return err(self.file, self.span, "this array is not supported yet in the MIR builder");
+        };
+        let repr = self.elem_r(elem);
+        let out = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new(), on_stack: false },
+            Ty::Array(Box::new(elem.clone())), Repr::F64);
+        self.each_index(array, |b, index| {
+            let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+            let value = b.narrowed_slot(load, elem, repr)?;
+            b.push_array(&out, value, elem, repr);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    pub(in crate::build) fn record_typed(&mut self, record: &Operand, elem: &Ty) -> R<Operand> {
+        let want = Ty::Dict(Box::new(elem.clone()));
+        let out = self.dict_new(elem, want.clone());
+        let out = self.into_temp(out, want, Repr::F64);
+        let names = Ty::Array(Box::new(Ty::Str));
+        let keys = self.rt_call("ts_record_keys", vec![record.clone()], names.clone(), Repr::F64);
+        let keys = self.into_temp(keys, names, Repr::F64);
+        let base = keys.local().expect("`into_temp` answers a local");
+        self.each_index(&keys, |b, index| {
+            let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
+            let load = b.dict_get(record.clone(), key.clone(), &Ty::Unknown, Ty::Unknown, Repr::F64);
+            let value = b.narrowed_slot(load, elem, Repr::F64)?;
+            b.dict_set(out.clone(), key, value);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    fn record_shape(&mut self, record: &Operand, shape: u32) -> R<Operand> {
+        let Some(layout) = self.a.shapes.get(shape as usize).cloned() else {
+            return err(self.file, self.span, "unknown object layout");
+        };
+        let tracks = self.presence_of(&FieldOwner::Shape(shape)).is_some();
+        let bits = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(bits), RValue::Use(Operand::Const(Const::Int(0)))));
+        let mut fields = Vec::with_capacity(layout.fields.len());
+        let mut present: u32 = 0;
+        let mut carried = Vec::new();
+        for (index, field) in layout.fields.iter().enumerate() {
+            let key = Operand::Const(Const::Str(self.intern(&field.name)));
+            let load = self.dict_get(record.clone(), key, &Ty::Unknown, Ty::Unknown, Repr::F64);
+            let held = self.into_temp(load, Ty::Unknown, Repr::F64);
+            if tracks && field.may_be_absent() {
+                let here = self.into_temp(RValue::Binary(BinOp::Ne, held.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                let (yes, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: here, then: yes, else_: next });
+                self.start(yes);
+                let with = self.into_temp(RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(bits)),
+                    Operand::Const(Const::Int(1i64 << index))), Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(bits), RValue::Use(with)));
+                self.terminate(Term::Goto(next));
+                self.start(next);
+                carried.push((index as u32, index as u32));
+            } else if index < 32 {
+                present |= 1u32 << index;
+            }
+            fields.push(self.narrowed_slot(RValue::Use(held), &field.ty, field.repr)?);
+        }
+        let spread = if carried.is_empty() { Vec::new() } else { vec![(Operand::Copy(Place::Local(bits)), carried)] };
+        let object = RValue::Object { shape, fields, present, spread, on_stack: false };
+        Ok(self.into_temp(object, self.a.shape_ty(shape), Repr::F64))
+    }
+
+    pub(in crate::build) fn each_index(&mut self, array: &Operand, mut visit: impl FnMut(&mut Self, Operand) -> R<()>) -> R<()> {
+        let index = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(index), RValue::Use(Operand::Const(Const::Int(0)))));
+        let (head, body, exit) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let length = self.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
+        let more = self.into_temp(RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(index)), length), Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: more, then: body, else_: exit });
+        self.start(body);
+        visit(self, Operand::Copy(Place::Local(index)))?;
+        let next = self.into_temp(RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(index)), Operand::Const(Const::Int(1))), Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(index), RValue::Use(next)));
+        self.terminate(Term::Goto(head));
+        self.start(exit);
+        Ok(())
+    }
+
     pub(in crate::build) fn tuple_array(&mut self, value: &Operand, items: &crate::ty::TupleTy, elem: &Ty) -> R<Operand> {
         let repr = self.elem_r(elem);
         let array = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new(), on_stack: false },
@@ -327,6 +551,75 @@ impl<'a> Builder<'a> {
     /// what node does. This used to be an unconditional load, so the slot took
     /// `b`'s `undefined` while the presence word, which is ORed across the
     /// sources, went on claiming the property was there.
+    /// What `const { x, ...rest } = p` binds `rest` to: `p`'s own properties
+    /// less the ones named, read out of its layout into one of their own, each
+    /// present exactly where it was present in `p`. A record's are copied and
+    /// the named ones taken back out, its names being data.
+    pub(in crate::build) fn object_rest(&mut self, src: &Operand, src_ty: &Ty, left: &Ty, named: &[String], span: Span) -> R<Operand> {
+        if let Ty::Dict(value) = left.inner() {
+            let copy = self.dict_new(value, left.clone());
+            let copy = self.into_temp(copy, left.clone(), Repr::F64);
+            let extend = self.rt_call("ts_map_extend", vec![copy.clone(), src.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(extend));
+            for name in named {
+                let key = Operand::Const(Const::Str(self.intern(name)));
+                let gone = self.rt_call("ts_map_delete", vec![copy.clone(), Operand::Const(Const::F64(0)), key], Ty::Bool, Repr::Int);
+                self.emit(StmtKind::Eval(gone));
+            }
+            return Ok(copy);
+        }
+        let Ty::Shape(rest) = left.inner() else {
+            return err(self.file, span, format!("the rest of a `{src_ty}` is not supported"));
+        };
+        let layout = self.a.shapes[*rest as usize].fields.clone();
+        let mut fields = Vec::with_capacity(layout.len());
+        let mut present: u32 = 0;
+        let mut spread = Vec::new();
+        match src_ty.inner().clone() {
+            Ty::Shape(si) => {
+                let source = self.a.shapes[si as usize].fields.clone();
+                let Some(base) = src.local() else { return err(self.file, span, "a rest binding's source has to be in a local") };
+                let mut carried = Vec::new();
+                for (at, want) in layout.iter().enumerate() {
+                    let Some(j) = source.iter().position(|f| f.name == want.name) else {
+                        return err(self.file, span, format!("the source has no `{}`", want.name));
+                    };
+                    fields.push(self.spread_field(base, si, j as u32, &source[j], want, None, span)?);
+                    carried.push((j as u32, at as u32));
+                }
+                match self.presence_of(&FieldOwner::Shape(si)) {
+                    Some(word) => {
+                        let bits = self.into_temp(RValue::Load(Place::Field { base, index: word, owner: FieldOwner::Shape(si) }), Ty::Num, Repr::Int);
+                        spread.push((bits, carried));
+                    }
+                    None => {
+                        for (_, at) in carried {
+                            if at < 32 { present |= 1u32 << at; }
+                        }
+                    }
+                }
+            }
+            inner @ (Ty::Class(_) | Ty::Iface(_)) => {
+                for (at, want) in layout.iter().enumerate() {
+                    let read = if let Ty::Iface(_) = &inner {
+                        Some(self.member_value(src.clone(), &inner, &want.name, &want.ty)?)
+                    } else {
+                        self.named_field_value(src, &inner, &want.name, span)?
+                    };
+                    let Some((rv, ty, repr)) = read else {
+                        return err(self.file, span, format!("the rest of a `{src_ty}` cannot read `{}`", want.name));
+                    };
+                    let (rv, ty, repr) = self.convert(rv, ty, repr, &want.ty, want.repr);
+                    fields.push(self.materialise(rv, ty, repr));
+                    if at < 32 { present |= 1u32 << at; }
+                }
+            }
+            _ => return err(self.file, span, format!("the rest of a `{src_ty}` is not supported")),
+        }
+        let object = RValue::Object { shape: *rest, fields, present, spread, on_stack: false };
+        Ok(self.into_temp(object, left.clone(), Repr::F64))
+    }
+
     pub(in crate::build) fn spread_field(
         &mut self,
         base: LocalId,
@@ -1077,6 +1370,10 @@ impl<'a> Builder<'a> {
             // for the string by name.
             (Ty::Symbol | Ty::UniqueSym(_), _) => {
                 let rv = self.rt_call("ts_symbol_to_string", vec![o], Ty::Str, Repr::F64);
+                return Ok(self.into_temp(rv, Ty::Str, Repr::F64));
+            }
+            (Ty::Date, _) => {
+                let rv = self.date_zone_string(o, "ts_intl_zone_date_string");
                 return Ok(self.into_temp(rv, Ty::Str, Repr::F64));
             }
             _ => {

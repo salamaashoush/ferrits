@@ -42,17 +42,13 @@ members! {
                 AtOr(4, F(0.0)), AtOr(5, F(0.0)), AtOr(6, F(0.0)),
             ]);
 
-        // Declared and not built, and this one is not a gap to fill later.
-        //
         // The specification fixes the Date Time String Format and leaves every
         // other spelling to "implementation-specific heuristics", which for
         // node means V8's own `DateParser`: `Date.parse("Dec 25, 1995")` is a
-        // number there because that parser has a keyword table for it. Parsing
-        // the ISO form alone would answer NaN where node answers a number,
-        // which is a divergence, and the contract's answer to a divergence is
-        // to stop rather than approximate. Building it means porting that
-        // parser, which is a change of its own and not a line here.
-        fn parse(Str) -> Num = Lower::Todo;
+        // number there because that parser has a keyword table for it. The
+        // helper is that parser, since reading the ISO form alone would answer
+        // NaN where node answers a number.
+        fn parse(Str) -> Num = Lower::Rt("ts_date_parse", &[At(0)]);
     }
 
     "Date.prototype" {
@@ -102,33 +98,49 @@ members! {
             Lower::Rt("ts_date_tz_offset", &[Recv]);
     
         // The setters, which are the half of this surface that writes. Each
-        // takes the fields it names and leaves the rest, and the awkward one
-        // is that they clamp nothing: `setMonth(13)` rolls into the next year,
-        // which is what makes them arithmetic on the epoch rather than field
-        // stores.
-        opt1 setFullYear(Num, Num, Num) -> Num = Lower::Todo;
-        opt0 setMonth(Num, Num) -> Num = Lower::Todo;
-        fn setDate(Num) -> Num = Lower::Todo;
-        opt1 setHours(Num, Num, Num, Num) -> Num = Lower::Todo;
-        opt1 setMinutes(Num, Num, Num) -> Num = Lower::Todo;
-        opt1 setSeconds(Num, Num) -> Num = Lower::Todo;
-        fn setMilliseconds(Num) -> Num = Lower::Todo;
-        fn setTime(Num) -> Num = Lower::Todo;
-        opt1 setUTCFullYear(Num, Num, Num) -> Num = Lower::Todo;
-        opt0 setUTCMonth(Num, Num) -> Num = Lower::Todo;
-        fn setUTCDate(Num) -> Num = Lower::Todo;
-        opt1 setUTCHours(Num, Num, Num, Num) -> Num = Lower::Todo;
-        opt1 setUTCMinutes(Num, Num, Num) -> Num = Lower::Todo;
-        opt1 setUTCSeconds(Num, Num) -> Num = Lower::Todo;
-        fn setUTCMilliseconds(Num) -> Num = Lower::Todo;
+        // takes the fields it names and leaves the rest, and they clamp
+        // nothing: `setMonth(13)` rolls into the next year, which is what
+        // makes them arithmetic on the epoch rather than field stores. One
+        // helper is all of them, told which field the first argument is and
+        // how many were written.
+        opt1 setFullYear(Num, Num, Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(FULL_YEAR), Const(LOCAL), At(0), AtOr(1, F(0.0)), AtOr(2, F(0.0)), Const(F(0.0)), Given]);
+        opt1 setMonth(Num, Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(MONTH), Const(LOCAL), At(0), AtOr(1, F(0.0)), Const(F(0.0)), Const(F(0.0)), Given]);
+        fn setDate(Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(DATE), Const(LOCAL), At(0), Const(F(0.0)), Const(F(0.0)), Const(F(0.0)), Given]);
+        opt1 setHours(Num, Num, Num, Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(HOURS), Const(LOCAL), At(0), AtOr(1, F(0.0)), AtOr(2, F(0.0)), AtOr(3, F(0.0)), Given]);
+        opt1 setMinutes(Num, Num, Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(MINUTES), Const(LOCAL), At(0), AtOr(1, F(0.0)), AtOr(2, F(0.0)), Const(F(0.0)), Given]);
+        opt1 setSeconds(Num, Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(SECONDS), Const(LOCAL), At(0), AtOr(1, F(0.0)), Const(F(0.0)), Const(F(0.0)), Given]);
+        fn setMilliseconds(Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(MILLISECONDS), Const(LOCAL), At(0), Const(F(0.0)), Const(F(0.0)), Const(F(0.0)), Given]);
+        fn setTime(Num) -> Num = Lower::Rt("ts_date_set_time", &[Recv, At(0)]);
+        opt1 setUTCFullYear(Num, Num, Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(FULL_YEAR), Const(UTC), At(0), AtOr(1, F(0.0)), AtOr(2, F(0.0)), Const(F(0.0)), Given]);
+        opt1 setUTCMonth(Num, Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(MONTH), Const(UTC), At(0), AtOr(1, F(0.0)), Const(F(0.0)), Const(F(0.0)), Given]);
+        fn setUTCDate(Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(DATE), Const(UTC), At(0), Const(F(0.0)), Const(F(0.0)), Const(F(0.0)), Given]);
+        opt1 setUTCHours(Num, Num, Num, Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(HOURS), Const(UTC), At(0), AtOr(1, F(0.0)), AtOr(2, F(0.0)), AtOr(3, F(0.0)), Given]);
+        opt1 setUTCMinutes(Num, Num, Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(MINUTES), Const(UTC), At(0), AtOr(1, F(0.0)), AtOr(2, F(0.0)), Const(F(0.0)), Given]);
+        opt1 setUTCSeconds(Num, Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(SECONDS), Const(UTC), At(0), AtOr(1, F(0.0)), Const(F(0.0)), Const(F(0.0)), Given]);
+        fn setUTCMilliseconds(Num) -> Num =
+            Lower::Rt("ts_date_set", &[Recv, Const(MILLISECONDS), Const(UTC), At(0), Const(F(0.0)), Const(F(0.0)), Const(F(0.0)), Given]);
 
-        // The other spellings of a date. `toISOString` is built and these are
-        // not: each is a different arrangement of the same fields, and
-        // `toString`'s is the one whose exact words a program compares against.
-        fn toString() -> Str = Lower::Todo;
-        fn toDateString() -> Str = Lower::Todo;
-        fn toTimeString() -> Str = Lower::Todo;
-        fn toUTCString() -> Str = Lower::Todo;
+        // The other spellings of a date, each a different arrangement of the
+        // same fields. The two that end in the zone's name are lowered by hand
+        // because the name is ICU's English one and the data slice has to be
+        // told the program reaches it.
+        fn toString() -> Str = Lower::Custom(crate::build::lower::date::to_string);
+        fn toTimeString() -> Str = Lower::Custom(crate::build::lower::date::to_time_string);
+        fn toDateString() -> Str = Lower::Rt("ts_date_day_string", &[Recv]);
+        fn toUTCString() -> Str = Lower::Rt("ts_date_utc_string", &[Recv]);
 
         // `Intl.DateTimeFormat` with no object left over, which is what the
         // standard says these are. Each asks `ToDateTimeOptions` a different
