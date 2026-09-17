@@ -273,7 +273,7 @@ pub fn peer_certificate<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
     let rv = RValue::Object {
         shape,
         fields: fields.into_iter().map(|(_, o)| o).collect(),
-        present: u32::MAX,
+        present: crate::mir::Presence::all(),
         spread: Vec::new(), on_stack: false
     };
     Ok((rv, cx.ty.clone(), cx.repr))

@@ -3655,7 +3655,7 @@ impl<'a> Builder<'a> {
                 let shape = self.a.shapes.get(*idx as usize)?;
                 let fields = shape.fields.iter().map(|f| zero_of(&f.ty, f.repr)).collect();
                 Some(RValue::Object {
-                    shape: *idx, fields, present: 0, spread: Vec::new(), on_stack: true,
+                    shape: *idx, fields, present: crate::mir::Presence::default(), spread: Vec::new(), on_stack: true,
                 })
             }
             _ => None,

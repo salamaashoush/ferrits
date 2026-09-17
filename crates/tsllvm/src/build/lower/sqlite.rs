@@ -450,7 +450,7 @@ pub fn read_row<'a>(
                     None => return err(b.file, span, "a row field has no result column"),
                 }
             }
-            let present = if fields.len() >= 32 { u32::MAX } else { (1u32 << fields.len()) - 1 };
+            let present = crate::mir::Presence::all();
             Ok(b.into_temp(
                 RValue::Object { shape: *shape, fields: items, present, spread: Vec::new(), on_stack: false },
                 row.clone(),
@@ -554,7 +554,7 @@ pub fn run<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         RValue::Object {
             shape: *shape,
             fields: vec![changes, rowid],
-            present: 0b11,
+            present: crate::mir::Presence::all(),
             spread: Vec::new(), on_stack: false
         },
         ty,

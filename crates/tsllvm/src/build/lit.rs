@@ -286,32 +286,47 @@ impl<'a> Builder<'a> {
             return err(self.file, self.span, "unknown object layout");
         };
         let tracks = self.presence_of(&FieldOwner::Shape(shape)).is_some();
-        let bits = self.temp(Ty::Num, Repr::Int);
-        self.emit(StmtKind::Assign(Place::Local(bits), RValue::Use(Operand::Const(Const::Int(0)))));
+        // The bits a field that may be absent sets are the record's to say
+        // while the program runs, so they are gathered a word at a time and
+        // handed over as a spread's are: a word, and the bits it decides.
+        let count = crate::infer::shape_presence_words(self.a, shape) as usize;
+        let words: Vec<LocalId> = std::iter::repeat_with(|| {
+            let word = self.temp(Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(word), RValue::Use(Operand::Const(Const::Int(0)))));
+            word
+        })
+        .take(count)
+        .collect();
         let mut fields = Vec::with_capacity(layout.fields.len());
-        let mut present: u32 = 0;
-        let mut carried = Vec::new();
+        let mut present = crate::mir::Presence::default();
+        let mut carried: Vec<Vec<(u32, u32)>> = vec![Vec::new(); words.len()];
         for (index, field) in layout.fields.iter().enumerate() {
             let key = Operand::Const(Const::Str(self.intern(&field.name)));
             let load = self.dict_get(record.clone(), key, &Ty::Unknown, Ty::Unknown, Repr::F64);
             let held = self.into_temp(load, Ty::Unknown, Repr::F64);
             if tracks && field.may_be_absent() {
+                let (word, bit) = (index / 32, (index % 32) as u32);
                 let here = self.into_temp(RValue::Binary(BinOp::Ne, held.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
                 let (yes, next) = (self.fresh(), self.fresh());
                 self.terminate(Term::If { cond: here, then: yes, else_: next });
                 self.start(yes);
-                let with = self.into_temp(RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(bits)),
-                    Operand::Const(Const::Int(1i64 << index))), Ty::Num, Repr::Int);
-                self.emit(StmtKind::Assign(Place::Local(bits), RValue::Use(with)));
+                let with = self.into_temp(RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(words[word])),
+                    Operand::Const(Const::Int(1i64 << bit))), Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(words[word]), RValue::Use(with)));
                 self.terminate(Term::Goto(next));
                 self.start(next);
-                carried.push((index as u32, index as u32));
-            } else if index < 32 {
-                present |= 1u32 << index;
+                carried[word].push((bit, index as u32));
+            } else {
+                present.set(index);
             }
             fields.push(self.narrowed_slot(RValue::Use(held), &field.ty, field.repr)?);
         }
-        let spread = if carried.is_empty() { Vec::new() } else { vec![(Operand::Copy(Place::Local(bits)), carried)] };
+        let spread: Vec<(Operand, Vec<(u32, u32)>)> = words
+            .iter()
+            .zip(carried)
+            .filter(|(_, pairs)| !pairs.is_empty())
+            .map(|(word, pairs)| (Operand::Copy(Place::Local(*word)), pairs))
+            .collect();
         let object = RValue::Object { shape, fields, present, spread, on_stack: false };
         Ok(self.into_temp(object, self.a.shape_ty(shape), Repr::F64))
     }
@@ -418,11 +433,13 @@ impl<'a> Builder<'a> {
                 RValue::Use(value),
             ));
         }
-        if let Some(at) = self.presence_of(&owner) {
-            self.emit(StmtKind::Assign(
-                Place::Field { base: slot, index: at, owner },
-                RValue::Use(Operand::Const(Const::Int(i64::from(present)))),
-            ));
+        if let Some(first) = self.presence_of(&owner) {
+            for word in 0..crate::infer::shape_presence_words(self.a, idx) {
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: slot, index: first + word, owner: owner.clone() },
+                    RValue::Use(Operand::Const(Const::Int(i64::from(present.word(word as usize))))),
+                ));
+            }
         }
         Ok(())
     }
@@ -440,7 +457,7 @@ impl<'a> Builder<'a> {
         // slot for an optional property whether or not one was written, and
         // JavaScript lists only the ones that were, so the literal is the only
         // place that knows.
-        let mut written: u32 = 0;
+        let mut written = crate::mir::Presence::default();
         let mut spread: Vec<(Operand, Vec<(u32, u32)>)> = Vec::new();
         for prop in &o.properties {
             // A spread is the source's fields read out one by one, because
@@ -473,7 +490,7 @@ impl<'a> Builder<'a> {
                         let want = shape.fields[at].clone();
                         let (rv, t, r) = self.convert(rv, t, r, &want.ty, want.repr);
                         values[at] = Some(self.materialise(rv, t, r));
-                        written |= 1u32 << at;
+                        written.set(at);
                     }
                     continue;
                 }
@@ -497,25 +514,7 @@ impl<'a> Builder<'a> {
                     values[at] =
                         Some(self.spread_field(base, si, j as u32, f, &want, prev, sp.span)?);
                 }
-                // A field carried over by a spread is present here exactly
-                // where it was present there. A source that records nothing
-                // has no absent field to carry, so every one of them counts.
-                if let Some(at) = self.presence_of(&FieldOwner::Shape(si)) {
-                    let bits = self.into_temp(
-                        RValue::Load(Place::Field {
-                            base,
-                            index: at,
-                            owner: FieldOwner::Shape(si),
-                        }),
-                        Ty::Num,
-                        Repr::Int,
-                    );
-                    spread.push((bits, carried));
-                } else {
-                    for (_, at) in carried {
-                        written |= 1u32 << at;
-                    }
-                }
+                self.carried_presence(base, si, carried, &mut written, &mut spread);
                 continue;
             };
             let Some(name) = self.key_name(&p.key) else {
@@ -530,7 +529,7 @@ impl<'a> Builder<'a> {
             // Written is written, `x: undefined` included: node answers `["x"]`
             // to `Object.keys({ x: undefined })` and `{}` to `JSON.stringify`
             // of it, which are two different questions about the same slot.
-            written |= 1u32 << at;
+            written.set(at);
         }
 
         let mut fields = Vec::new();
@@ -573,7 +572,7 @@ impl<'a> Builder<'a> {
         };
         let layout = self.a.shapes[*rest as usize].fields.clone();
         let mut fields = Vec::with_capacity(layout.len());
-        let mut present: u32 = 0;
+        let mut present = crate::mir::Presence::default();
         let mut spread = Vec::new();
         match src_ty.inner().clone() {
             Ty::Shape(si) => {
@@ -587,17 +586,7 @@ impl<'a> Builder<'a> {
                     fields.push(self.spread_field(base, si, j as u32, &source[j], want, None, span)?);
                     carried.push((j as u32, at as u32));
                 }
-                match self.presence_of(&FieldOwner::Shape(si)) {
-                    Some(word) => {
-                        let bits = self.into_temp(RValue::Load(Place::Field { base, index: word, owner: FieldOwner::Shape(si) }), Ty::Num, Repr::Int);
-                        spread.push((bits, carried));
-                    }
-                    None => {
-                        for (_, at) in carried {
-                            if at < 32 { present |= 1u32 << at; }
-                        }
-                    }
-                }
+                self.carried_presence(base, si, carried, &mut present, &mut spread);
             }
             inner @ (Ty::Class(_) | Ty::Iface(_)) => {
                 for (at, want) in layout.iter().enumerate() {
@@ -611,7 +600,7 @@ impl<'a> Builder<'a> {
                     };
                     let (rv, ty, repr) = self.convert(rv, ty, repr, &want.ty, want.repr);
                     fields.push(self.materialise(rv, ty, repr));
-                    if at < 32 { present |= 1u32 << at; }
+                    present.set(at);
                 }
             }
             _ => return err(self.file, span, format!("the rest of a `{src_ty}` is not supported")),
@@ -661,6 +650,41 @@ impl<'a> Builder<'a> {
 
         self.start(join);
         Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// The presence fields copied out of a layout bring with them: present
+    /// here exactly where they were present there, which is the source's own
+    /// words a bit at a time, and present outright where the source records
+    /// nothing, having no absent field to carry. `carried` pairs a field of
+    /// the source with the field of ours it fills.
+    pub(in crate::build) fn carried_presence(
+        &mut self,
+        base: LocalId,
+        source: u32,
+        carried: Vec<(u32, u32)>,
+        written: &mut crate::mir::Presence,
+        spread: &mut Vec<(Operand, Vec<(u32, u32)>)>,
+    ) {
+        let owner = FieldOwner::Shape(source);
+        let Some(first) = self.presence_of(&owner) else {
+            for (_, at) in carried {
+                written.set(at as usize);
+            }
+            return;
+        };
+        for word in 0..crate::infer::shape_presence_words(self.a, source) {
+            let pairs: Vec<(u32, u32)> =
+                carried.iter().filter(|(from, _)| from / 32 == word).map(|(from, to)| (from % 32, *to)).collect();
+            if pairs.is_empty() {
+                continue;
+            }
+            let bits = self.into_temp(
+                RValue::Load(Place::Field { base, index: first + word, owner: owner.clone() }),
+                Ty::Num,
+                Repr::Int,
+            );
+            spread.push((bits, pairs));
+        }
     }
 
     pub(in crate::build) fn array_lit(&mut self, a: &'a ArrayExpression<'a>) -> R<(RValue, Ty, Repr)> {

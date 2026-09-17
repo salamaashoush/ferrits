@@ -266,15 +266,31 @@ pub fn json_to_json(sig: &FnSig) -> bool {
 /// there: `Object.keys({ y: 2 } as { x?: number; y: number })` is `["y"]` and
 /// not `["x", "y"]`. The slot exists either way, so the slot cannot answer it.
 ///
-/// A layout with one of those carries a word of presence bits after its
-/// fields, one bit per field, and the walks that enumerate read it. A layout
+/// A layout with one of those carries presence bits after its fields, one
+/// bit per field in words of thirty-two, and the walks that enumerate read
+/// them. A layout
 /// with no such property has nothing that can be absent and pays nothing,
 /// which is most of them.
 ///
 /// Classes use family-wide presence storage so inherited fields keep their
 /// offsets across the hierarchy.
 pub fn tracks_presence(fields: &[Field]) -> bool {
-    fields.len() <= 32 && fields.iter().any(Field::may_be_absent)
+    fields.iter().any(Field::may_be_absent)
+}
+
+/// How many words of presence bits a layout carries: one for every thirty-two
+/// fields where it tracks presence at all, and none where it does not.
+pub fn presence_words(fields: &[Field]) -> u32 {
+    if tracks_presence(fields) { fields.len().div_ceil(32) as u32 } else { 0 }
+}
+
+/// The same for a layout this analysis holds, with `shape_tracks_presence`'s
+/// exception for a tuple.
+pub fn shape_presence_words(a: &Analysis, i: u32) -> u32 {
+    if !shape_tracks_presence(a, i) {
+        return 0;
+    }
+    a.shapes.get(i as usize).map_or(0, |sh| presence_words(&sh.fields))
 }
 
 /// The same question about a layout this analysis holds, which is the one to

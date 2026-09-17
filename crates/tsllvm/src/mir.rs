@@ -1218,6 +1218,56 @@ pub enum IntegerOp {
     Truncate(Box<IntegerExpr>),
 }
 
+/// Which fields of a layout a literal wrote, a bit a field in words of
+/// thirty-two, as many as the layout has fields for.
+///
+/// A literal written by the compiler for a value it built whole says `all`,
+/// which is every bit of every word and saves each of those sites knowing how
+/// wide the layout is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Presence {
+    all: bool,
+    words: Vec<u32>,
+}
+
+impl Presence {
+    pub fn all() -> Self {
+        Presence { all: true, words: Vec::new() }
+    }
+
+    pub fn set(&mut self, index: usize) {
+        let at = index / 32;
+        if self.words.len() <= at {
+            self.words.resize(at + 1, 0);
+        }
+        self.words[at] |= 1u32 << (index % 32);
+    }
+
+    /// The word holding fields `32 * at` onwards.
+    pub fn word(&self, at: usize) -> u32 {
+        if self.all { u32::MAX } else { self.words.get(at).copied().unwrap_or(0) }
+    }
+}
+
+/// A mask over a layout's first thirty-two fields, which is the whole of most
+/// layouts. Every bit set is `all`, so a site that wrote `u32::MAX` for "each
+/// field I built" says the same of a wider layout.
+impl From<u32> for Presence {
+    fn from(mask: u32) -> Self {
+        if mask == u32::MAX { Presence::all() } else { Presence { all: false, words: vec![mask] } }
+    }
+}
+
+impl std::fmt::Display for Presence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.all {
+            return f.write_str("all");
+        }
+        let words: Vec<String> = self.words.iter().map(|w| format!("{w:#x}")).collect();
+        f.write_str(&words.join(":"))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum RValue {
     Use(Operand),
@@ -1249,11 +1299,12 @@ pub enum RValue {
         /// Which fields this literal wrote, one bit each, for a layout that
         /// records that. `infer::tracks_presence` says which layouts do and
         /// why; one that does not never reads this.
-        present: u32,
+        present: Presence,
         /// Spread sources whose own presence decides some of these bits, as
-        /// that source's presence word and the (its field, our field) pairs it
-        /// carried over. `{ ...opts, y: 2 }` is present in `y` outright and in
-        /// whatever `opts` was present in.
+        /// one of that source's presence words and the pairs it carried over:
+        /// the bit within that word, and the field of ours it decides.
+        /// `{ ...opts, y: 2 }` is present in `y` outright and in whatever
+        /// `opts` was present in.
         ///
         /// The word rather than the object, because the object's last read is
         /// the spread and the release pass puts its drop between there and
@@ -1864,7 +1915,7 @@ impl std::fmt::Display for RValue {
             }
             RValue::Object { shape, fields, present, on_stack, .. } => {
                 let frame = if *on_stack { "frame " } else { "" };
-                write!(f, "{frame}shape#{shape} {{{}}} present {present:#x}", join(fields))
+                write!(f, "{frame}shape#{shape} {{{}}} present {present}", join(fields))
             }
             RValue::UnionTag { value, union } => write!(f, "tag#{union}({value})"),
             RValue::UnionIndex(value) => write!(f, "layout {value}"),

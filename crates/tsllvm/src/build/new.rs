@@ -1821,6 +1821,7 @@ impl<'a> Builder<'a> {
         if let Some(first) = self.presence_of(&owner) {
             let words = match &owner {
                 FieldOwner::Class(class) => self.a.classes[class].presence_words,
+                FieldOwner::Shape(shape) => crate::infer::shape_presence_words(self.a, *shape),
                 _ => 1,
             };
             for at in first..first + words {

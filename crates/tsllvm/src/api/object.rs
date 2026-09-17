@@ -215,6 +215,10 @@ fn one_field_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
     let fields = shape_of(r, what)?;
     match fields.first().map(|f| f.ty.clone()) {
         Some(ft) if fields.iter().all(|f| f.ty == ft) => Ok(ft),
+        // Properties of one type of which some may be left out, which is the
+        // type with the absence in it: `{ a: number; b?: number }` holds
+        // numbers, and an `undefined` wherever `b` was written as one.
+        Some(ft) if fields.iter().all(|f| f.ty.inner() == ft.inner()) => Ok(ft.inner().clone().opt()),
         _ => Err(format!("`Object.{what}` needs every property to have the same type")),
     }
 }

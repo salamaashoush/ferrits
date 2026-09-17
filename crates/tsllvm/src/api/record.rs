@@ -471,8 +471,6 @@ pub fn layout(r: &Record) -> Result<String, String> {
     // keys were written, so `Object.keys` can leave one out rather than answer
     // it as `undefined`. The runtime writes the word itself for those, this
     // being the one kind of record it builds a bit of rather than only slots.
-    if crate::infer::tracks_presence(&layout_fields(r)) {
-        parts.push("i32");
-    }
+    parts.extend(std::iter::repeat_n("i32", crate::infer::presence_words(&layout_fields(r)) as usize));
     Ok(format!("{{ {} }}", parts.join(", ")))
 }

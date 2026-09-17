@@ -284,11 +284,11 @@ impl<'a> Builder<'a> {
             (Doc::Obj(members), Ty::Shape(shape)) => {
                 let layout = self.a.shapes[*shape as usize].fields.clone();
                 let mut fields = Vec::with_capacity(layout.len());
-                let mut present: u32 = 0;
+                let mut present = crate::mir::Presence::default();
                 for (index, field) in layout.iter().enumerate() {
                     fields.push(match members.iter().rev().find(|(name, _)| *name == field.name) {
                         Some((_, value)) => {
-                            present |= 1u32 << index;
+                            present.set(index);
                             self.json_written(value, &field.ty, field.repr)?
                         }
                         None => zero_of(&field.ty, field.repr),
@@ -660,16 +660,16 @@ impl<'a> Builder<'a> {
         }
         self.start(done);
         let mut required: i64 = 0;
-        let mut present: u32 = 0;
-        let mut carried = Vec::new();
+        let mut present = crate::mir::Presence::default();
+        // `seen` is one word of sixty-four and a layout's presence is words of
+        // thirty-two, so the fields it decides are split where those are.
+        let mut carried: [Vec<(u32, u32)>; 2] = [Vec::new(), Vec::new()];
         for (at, field) in layout.iter().enumerate() {
             if field.may_be_absent() {
-                carried.push((at as u32, at as u32));
+                carried[at / 32].push(((at % 32) as u32, at as u32));
             } else {
                 required |= 1i64 << at;
-                if at < 32 {
-                    present |= 1u32 << at;
-                }
+                present.set(at);
             }
         }
         let had = self.into_temp(RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(seen)), Operand::Const(Const::Int(required))), Ty::Num, Repr::Int);
@@ -679,8 +679,16 @@ impl<'a> Builder<'a> {
         self.start(missing);
         self.json_mismatch(cursor);
         self.start(build);
-        let tracks = self.presence_of(&FieldOwner::Shape(shape)).is_some();
-        let spread = if tracks && !carried.is_empty() { vec![(Operand::Copy(Place::Local(seen)), carried)] } else { Vec::new() };
+        let mut spread = Vec::new();
+        if self.presence_of(&FieldOwner::Shape(shape)).is_some() {
+            for (word, pairs) in carried.into_iter().enumerate().filter(|(_, pairs)| !pairs.is_empty()) {
+                let shifted = self.into_temp(RValue::Binary(BinOp::Shr, Operand::Copy(Place::Local(seen)),
+                    Operand::Const(Const::Int(32 * word as i64))), Ty::Num, Repr::Int);
+                let half = self.into_temp(RValue::Binary(BinOp::BitAnd, shifted,
+                    Operand::Const(Const::Int(0xFFFF_FFFF))), Ty::Num, Repr::Int);
+                spread.push((half, pairs));
+            }
+        }
         let fields = slots.iter().map(|slot| Operand::Copy(Place::Local(*slot))).collect();
         let object = RValue::Object { shape, fields, present, spread, on_stack: false };
         let built = self.into_temp(object, self.a.shape_ty(shape), Repr::F64);

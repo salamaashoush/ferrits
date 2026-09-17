@@ -488,9 +488,21 @@ fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
             op(length);
             for item in items { op(item); }
         }
+        // A literal reads the presence words its spreads carried as well as
+        // its fields. They are plain integers and nothing counts them, but a
+        // pass that asks what is read has to hear about them: left out, the
+        // assignment that made one was removed as dead and the literal read a
+        // word nothing had written.
+        RValue::Object { fields, spread, .. } => {
+            for x in fields {
+                op(x);
+            }
+            for (word, _) in spread {
+                op(word);
+            }
+        }
         RValue::New { args: xs, .. }
         | RValue::Array { items: xs, .. }
-        | RValue::Object { fields: xs, .. }
         | RValue::Closure { env: xs, .. }
         | RValue::ConcatN(xs)
         | RValue::Integer { args: xs, .. }

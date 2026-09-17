@@ -465,9 +465,6 @@ impl<'a> Builder<'a> {
             }
             Ty::Shape(idx) => {
                 let shape = self.a.shapes[*idx as usize].clone();
-                if shape.fields.len() > 32 && shape.fields.iter().any(crate::infer::Field::may_be_absent) {
-                    return err(self.file, self.span, "property presence tracking needs more than one word for this layout");
-                }
                 if shape.fields.iter().any(|field| field.name.starts_with("@@")) {
                     return err(self.file, self.span, "property presence on symbol-keyed layouts needs separate string and symbol key metadata");
                 }
@@ -837,7 +834,7 @@ impl<'a> Builder<'a> {
             return err(self.file, span, "unknown object layout");
         };
         let mut values: Vec<Option<Operand>> = vec![None; out.fields.len()];
-        let mut written: u32 = 0;
+        let mut written = crate::mir::Presence::default();
         let mut spread: Vec<(Operand, Vec<(u32, u32)>)> = Vec::new();
         for (src, sty, sowner) in &lowered {
             let FieldOwner::Shape(si) = sowner else {
@@ -858,21 +855,7 @@ impl<'a> Builder<'a> {
                 let prev = values[at].clone();
                 values[at] = Some(self.spread_field(base, si, j as u32, f, &want, prev, span)?);
             }
-            match self.presence_of(&FieldOwner::Shape(si)) {
-                Some(at) => {
-                    let bits = self.into_temp(
-                        RValue::Load(Place::Field { base, index: at, owner: FieldOwner::Shape(si) }),
-                        Ty::Num,
-                        Repr::Int,
-                    );
-                    spread.push((bits, carried));
-                }
-                None => {
-                    for (_, at) in carried {
-                        written |= 1u32 << at;
-                    }
-                }
-            }
+            self.carried_presence(base, si, carried, &mut written, &mut spread);
         }
         let fields: Vec<Operand> = values
             .into_iter()

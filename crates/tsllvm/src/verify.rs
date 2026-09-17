@@ -333,9 +333,16 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
             check_operand(body, length, n, at, p);
             for item in items { check_operand(body, item, n, at, p); }
         }
+        RValue::Object { fields, spread, .. } => {
+            for x in fields {
+                check_operand(body, x, n, at, p);
+            }
+            for (word, _) in spread {
+                check_operand(body, word, n, at, p);
+            }
+        }
         RValue::New { args: xs, .. }
         | RValue::Array { items: xs, .. }
-        | RValue::Object { fields: xs, .. }
         | RValue::Closure { env: xs, .. }
         | RValue::ConcatN(xs)
         | RValue::AppendN(xs) => {
@@ -521,9 +528,16 @@ fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
             op(length);
             for item in items { op(item); }
         }
+        RValue::Object { fields, spread, .. } => {
+            for x in fields {
+                op(x);
+            }
+            for (word, _) in spread {
+                op(word);
+            }
+        }
         RValue::New { args: xs, .. }
         | RValue::Array { items: xs, .. }
-        | RValue::Object { fields: xs, .. }
         | RValue::Closure { env: xs, .. }
         | RValue::ConcatN(xs)
         | RValue::Integer { args: xs, .. }

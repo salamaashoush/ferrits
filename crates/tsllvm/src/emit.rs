@@ -563,9 +563,8 @@ impl<'a> Emitter<'a> {
             let mut fields: Vec<&str> = sh.fields.iter().map(|f| f.ty.ll_repr(f.repr)).collect();
             // The presence word, after the fields so no index the MIR names
             // moves. `tracks_presence` says which layouts have one and why.
-            if crate::infer::shape_tracks_presence(self.a, i as u32) {
-                fields.push("i32");
-            }
+            let words = crate::infer::shape_presence_words(self.a, i as u32);
+            fields.extend(std::iter::repeat_n("i32", words as usize));
             let _ = writeln!(m, "%S.{i} = type {{ {} }}", fields.join(", "));
         }
         for (layout, tys) in tuple_layouts(self.a) {
@@ -2765,14 +2764,16 @@ impl<'a> Emitter<'a> {
                 // tracks presence at all only does so for an optional field,
                 // and this boundary carries none yet.
                 if let Some(slot) = self.presence_slot(&FieldOwner::Shape(shape)) {
-                    let bits = (1u32 << fields.len()).wrapping_sub(1);
-                    *t += 1;
-                    let pp = format!("%t{t}");
-                    let _ = writeln!(
-                        o,
-                        "  {pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"
-                    );
-                    let _ = writeln!(o, "  store i32 {bits}, ptr {pp}");
+                    for w in 0..crate::infer::shape_presence_words(self.a, shape) {
+                        *t += 1;
+                        let pp = format!("%t{t}");
+                        let _ = writeln!(
+                            o,
+                            "  {pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {}",
+                            slot + w
+                        );
+                        let _ = writeln!(o, "  store i32 -1, ptr {pp}");
+                    }
                 }
                 obj
             }
@@ -6186,32 +6187,41 @@ impl<'a> Emitter<'a> {
                     ));
                     self.line(format!("store {want} {v}, ptr {p}"));
                 }
-                // The presence word, after the fields. What the literal wrote
+                // The presence words, after the fields. What the literal wrote
                 // outright is a constant; what a spread carried over is the
                 // source's own word, one bit at a time because the two layouts
                 // order their fields independently.
                 if let Some(slot) = self.presence_slot(&FieldOwner::Shape(*shape)) {
-                    let mut bits = format!("{present}");
-                    for (word, carried) in spread {
-                        let (wv, wll) = self.operand(b, word);
-                        let sw = self.coerce(&wv, &wll, "i32");
-                        for (from, to) in carried {
-                            let one = self.t();
-                            self.line(format!("{one} = lshr i32 {sw}, {from}"));
-                            let bit = self.t();
-                            self.line(format!("{bit} = and i32 {one}, 1"));
-                            let at = self.t();
-                            self.line(format!("{at} = shl i32 {bit}, {to}"));
-                            let acc = self.t();
-                            self.line(format!("{acc} = or i32 {bits}, {at}"));
-                            bits = acc;
+                    let sources: Vec<(String, &Vec<(u32, u32)>)> = spread
+                        .iter()
+                        .map(|(word, carried)| {
+                            let (wv, wll) = self.operand(b, word);
+                            (self.coerce(&wv, &wll, "i32"), carried)
+                        })
+                        .collect();
+                    let words = crate::infer::shape_presence_words(self.a, *shape);
+                    for w in 0..words {
+                        let mut bits = format!("{}", present.word(w as usize));
+                        for (sw, carried) in &sources {
+                            for (from, to) in carried.iter().filter(|(_, to)| to / 32 == w) {
+                                let one = self.t();
+                                self.line(format!("{one} = lshr i32 {sw}, {from}"));
+                                let bit = self.t();
+                                self.line(format!("{bit} = and i32 {one}, 1"));
+                                let at = self.t();
+                                self.line(format!("{at} = shl i32 {bit}, {}", to % 32));
+                                let acc = self.t();
+                                self.line(format!("{acc} = or i32 {bits}, {at}"));
+                                bits = acc;
+                            }
                         }
+                        let pp = self.t();
+                        self.line(format!(
+                            "{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {}",
+                            slot + w
+                        ));
+                        self.line(format!("store i32 {bits}, ptr {pp}"));
                     }
-                    let pp = self.t();
-                    self.line(format!(
-                        "{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"
-                    ));
-                    self.line(format!("store i32 {bits}, ptr {pp}"));
                 }
                 (obj, "ptr".into())
             }

@@ -8885,8 +8885,9 @@ impl<'a> Infer<'a> {
                 size = size.div_ceil(fa) * fa + fs;
                 al = al.max(fa);
             }
-            if !tuples.contains(&(i as u32)) && crate::infer::tracks_presence(&sh.fields) {
-                size = size.div_ceil(4) * 4 + 4;
+            let words = u64::from(crate::infer::presence_words(&sh.fields));
+            if !tuples.contains(&(i as u32)) && words != 0 {
+                size = size.div_ceil(4) * 4 + 4 * words;
                 al = al.max(4);
             }
             sh.size = (size.div_ceil(al) * al).max(1);

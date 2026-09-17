@@ -1220,7 +1220,7 @@ impl<'a> Builder<'a> {
         let built = RValue::Object {
             shape: ok_shape,
             fields: ok_fields.into_iter().map(|(_, o)| o).collect(),
-            present: u32::MAX,
+            present: crate::mir::Presence::all(),
             spread: Vec::new(), on_stack: false
         };
         let made = self.into_temp(built, Ty::Shape(ok_shape), Repr::F64);
@@ -1247,7 +1247,7 @@ impl<'a> Builder<'a> {
         let built = RValue::Object {
             shape: bad_shape,
             fields: bad_fields.into_iter().map(|(_, o)| o).collect(),
-            present: u32::MAX,
+            present: crate::mir::Presence::all(),
             spread: Vec::new(), on_stack: false
         };
         let made = self.into_temp(built, Ty::Shape(bad_shape), Repr::F64);
@@ -1370,7 +1370,7 @@ impl<'a> Builder<'a> {
                     RValue::Object {
                         shape,
                         fields: fields.into_iter().map(|(_, o)| o).collect(),
-                        present: u32::MAX,
+                        present: crate::mir::Presence::all(),
                         spread: Vec::new(), on_stack: false
                     }
                 }

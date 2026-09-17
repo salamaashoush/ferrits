@@ -68,11 +68,7 @@ pub fn dlopen<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     for f in &inner_sh.fields {
         addresses.push(resolve(b, &lib, &f.name, &f.ty));
     }
-    let present = if inner_sh.fields.len() >= 32 {
-        u32::MAX
-    } else {
-        (1u32 << inner_sh.fields.len()) - 1
-    };
+    let present = crate::mir::Presence::all();
     let functions = b.into_temp(
         RValue::Object { shape: *inner, fields: addresses, present, spread: Vec::new(), on_stack: false },
         inner_ty,
@@ -86,7 +82,7 @@ pub fn dlopen<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         _ => return err(b.file, cx.span, "`dlopen`'s answer has the wrong layout"),
     };
     Ok((
-        RValue::Object { shape: *outer, fields, present: 0b11, spread: Vec::new(), on_stack: false },
+        RValue::Object { shape: *outer, fields, present: crate::mir::Presence::all(), spread: Vec::new(), on_stack: false },
         ty,
         Repr::F64,
     ))
@@ -107,8 +103,7 @@ pub fn get_functions<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr
     for f in &sh.fields {
         addresses.push(resolve(b, &lib, &f.name, &f.ty));
     }
-    let present =
-        if sh.fields.len() >= 32 { u32::MAX } else { (1u32 << sh.fields.len()) - 1 };
+    let present = crate::mir::Presence::all();
     Ok((
         RValue::Object { shape: *shape, fields: addresses, present, spread: Vec::new(), on_stack: false },
         ty,
