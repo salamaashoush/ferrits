@@ -37,9 +37,16 @@ TsString *ts_str_append_n(TsString **parts, int64_t n);
 // A string with room past its length, for a caller with an upper bound rather
 // than an answer. It fills `bytes`, then sets `len` and `u16len` itself.
 TsString *tsi_str_grow(int64_t cap, char **bytes);
+// A string and its bytes in one block, for text that fits `TS_NUM_BUF` with
+// its terminator: a number, a short concatenation, a date. The caller fills
+// `bytes`, then sets `len`, `u16len` and `hash`.
+TsString *tsi_str_inline(char **bytes);
 // The decimal of an integer, into a caller's buffer. 24 bytes is enough, and
 // these are the only two ways to write one: a digit-at-a-time loop costs a
 // division each where the table behind these does two digits for one multiply.
+// `00` to `99`, two bytes each: what every formatter here that writes a number
+// of known width reads, a date's fields included.
+extern const char tsi_digit_pairs[201];
 int64_t tsi_int_to_buf(int64_t v, char *out);
 int64_t tsi_uint_to_buf(uint64_t v, char *out);
 // The shortest decimal that reads back as the same double, as

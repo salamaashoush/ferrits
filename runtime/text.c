@@ -81,7 +81,7 @@ TsString *tsi_str_known(char *data, int64_t len, int64_t u16len) {
 // The size is fixed rather than derived from the length, which is what lets
 // `ts_str_drop` hand the block back knowing only the kind, and what lets a
 // caller write into it before it knows how much it is about to write.
-static TsString *tsi_str_inline(char **bytes) {
+TsString *tsi_str_inline(char **bytes) {
   TsString *s = tsi_bump_k(TS_STR_INLINE_BLOCK, TS_K_STR_HDR);
   s->rc = 1;
   s->kind = TS_STR_INLINE;
@@ -835,7 +835,7 @@ void tsi_shortest_digits(double x, uint64_t *significand, int32_t *exponent);
 // is twenty cycles where a division by a hundred the compiler turns into a
 // multiply is three; on a seventeen-digit significand that is the difference
 // between seventeen of them and nine.
-static const char DIGIT_PAIRS[201] =
+const char tsi_digit_pairs[201] =
     "00010203040506070809"
     "10111213141516171819"
     "20212223242526272829"
@@ -869,9 +869,9 @@ static int decimal_digits(uint64_t v, char *out) {
     uint32_t r = (uint32_t)(v % 100);
     v /= 100;
     e -= 2;
-    memcpy(e, DIGIT_PAIRS + r * 2, 2);
+    memcpy(e, tsi_digit_pairs + r * 2, 2);
   }
-  if (v >= 10) memcpy(e - 2, DIGIT_PAIRS + v * 2, 2);
+  if (v >= 10) memcpy(e - 2, tsi_digit_pairs + v * 2, 2);
   else e[-1] = (char)('0' + (int)v);
   return k;
 }
