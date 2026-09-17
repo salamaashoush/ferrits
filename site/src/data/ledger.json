@@ -35,22 +35,22 @@
   ],
   "counts": {
     "all": {
-      "built": 4648,
-      "declared": 1128,
-      "undeclared": 1446,
-      "no-type": 420,
+      "built": 4673,
+      "declared": 1106,
+      "undeclared": 1445,
+      "no-type": 419,
       "no-module": 164,
-      "unclear": 705,
+      "unclear": 704,
       "total": 8511
     },
     "realms": {
       "ecmascript": {
-        "built": 711,
-        "declared": 101,
-        "undeclared": 10,
-        "no-type": 46,
+        "built": 736,
+        "declared": 79,
+        "undeclared": 9,
+        "no-type": 45,
         "no-module": 0,
-        "unclear": 84,
+        "unclear": 83,
         "total": 952
       },
       "web": {
@@ -95,7 +95,7 @@
         "total": 3
       },
       "ES2018": {
-        "built": 3,
+        "built": 4,
         "total": 6
       },
       "ES2019": {
@@ -131,38 +131,38 @@
         "total": 17
       },
       "ES2027": {
-        "built": 237,
+        "built": 239,
         "total": 269
       },
       "standard library through ES2025": {
-        "built": 411,
+        "built": 433,
         "total": 608
       }
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1558,
+        "built": 1581,
         "refused": 97,
         "failed": 0,
-        "probed": 1655
+        "probed": 1678
       },
       "wasm32-wasip2": {
-        "built": 1622,
+        "built": 1645,
         "refused": 33,
         "failed": 0,
-        "probed": 1655
+        "probed": 1678
       },
       "wasm32-wasip3": {
-        "built": 1622,
+        "built": 1645,
         "refused": 33,
         "failed": 0,
-        "probed": 1655
+        "probed": 1678
       },
       "wasm32-wasip1-threads": {
-        "built": 1578,
+        "built": 1601,
         "refused": 77,
         "failed": 0,
-        "probed": 1655
+        "probed": 1678
       }
     }
   },
@@ -664,8 +664,7 @@
       "surface": "(syntax)",
       "name": "new SuppressedError",
       "kind": "syntax",
-      "verdict": "declared",
-      "reason": "`SuppressedError` is declared but not implemented yet",
+      "verdict": "built",
       "edition": 2027,
       "proposal": "Explicit Resource Management",
       "source": "probe"
@@ -699,8 +698,7 @@
       "surface": "(syntax)",
       "name": "object spread and rest",
       "kind": "syntax",
-      "verdict": "undeclared",
-      "reason": "rest properties are not supported",
+      "verdict": "built",
       "edition": 2018,
       "proposal": "object rest and spread",
       "source": "probe"
@@ -1644,13 +1642,18 @@
       "surface": "Array.prototype",
       "name": "toString",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Array.prototype.toString` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3057,13 +3060,18 @@
       "surface": "Date",
       "name": "parse",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.parse` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3441,13 +3449,18 @@
       "surface": "Date.prototype",
       "name": "setDate",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setDate` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3455,13 +3468,18 @@
       "surface": "Date.prototype",
       "name": "setFullYear",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setFullYear` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3469,13 +3487,18 @@
       "surface": "Date.prototype",
       "name": "setHours",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setHours` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3483,13 +3506,18 @@
       "surface": "Date.prototype",
       "name": "setMilliseconds",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setMilliseconds` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3497,13 +3525,18 @@
       "surface": "Date.prototype",
       "name": "setMinutes",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setMinutes` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3511,13 +3544,18 @@
       "surface": "Date.prototype",
       "name": "setMonth",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setMonth` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3525,13 +3563,18 @@
       "surface": "Date.prototype",
       "name": "setSeconds",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setSeconds` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3539,13 +3582,18 @@
       "surface": "Date.prototype",
       "name": "setTime",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setTime` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3553,13 +3601,18 @@
       "surface": "Date.prototype",
       "name": "setUTCDate",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setUTCDate` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3567,13 +3620,18 @@
       "surface": "Date.prototype",
       "name": "setUTCFullYear",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setUTCFullYear` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3581,13 +3639,18 @@
       "surface": "Date.prototype",
       "name": "setUTCHours",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setUTCHours` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3595,13 +3658,18 @@
       "surface": "Date.prototype",
       "name": "setUTCMilliseconds",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setUTCMilliseconds` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3609,13 +3677,18 @@
       "surface": "Date.prototype",
       "name": "setUTCMinutes",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setUTCMinutes` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3623,13 +3696,18 @@
       "surface": "Date.prototype",
       "name": "setUTCMonth",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setUTCMonth` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3637,13 +3715,18 @@
       "surface": "Date.prototype",
       "name": "setUTCSeconds",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.setUTCSeconds` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3665,13 +3748,18 @@
       "surface": "Date.prototype",
       "name": "toDateString",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.toDateString` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3788,13 +3876,18 @@
       "surface": "Date.prototype",
       "name": "toString",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.toString` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3823,13 +3916,18 @@
       "surface": "Date.prototype",
       "name": "toTimeString",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.toTimeString` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3837,13 +3935,18 @@
       "surface": "Date.prototype",
       "name": "toUTCString",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Date.prototype.toUTCString` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -8007,13 +8110,18 @@
       "surface": "Object",
       "name": "fromEntries",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`Object.fromEntries` needs an array of pairs, got `number[]`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -10970,15 +11078,20 @@
       "surface": "SuppressedError.prototype",
       "name": "message",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`SuppressedError` is declared but not implemented yet",
+      "verdict": "built",
       "edition": 2027,
       "proposal": "Explicit Resource Management",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",

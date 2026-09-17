@@ -27,20 +27,20 @@ ES2027 is tracked against a pinned draft until publication.
 compiler tsllvm 0.1.0, surface from node 26.8.1 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    711       101          10       46          0       84    952
+ECMAScript                    736        79           9       45          0       83    952
 Web APIs                      192        20          38      188          0      140    578
 node modules and globals      800        88        1398      186        164      481   3117
 tsllvm: modules              2945       919           0        0          0        0   3864
 
-wasm32-wasip1               1558 of 1655 built members compile, 97 refused by name, 0 failed
-wasm32-wasip2               1622 of 1655 built members compile, 33 refused by name, 0 failed
-wasm32-wasip3               1622 of 1655 built members compile, 33 refused by name, 0 failed
-wasm32-wasip1-threads       1578 of 1655 built members compile, 77 refused by name, 0 failed
+wasm32-wasip1               1581 of 1678 built members compile, 97 refused by name, 0 failed
+wasm32-wasip2               1645 of 1678 built members compile, 33 refused by name, 0 failed
+wasm32-wasip3               1645 of 1678 built members compile, 33 refused by name, 0 failed
+wasm32-wasip1-threads       1601 of 1678 built members compile, 77 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
 ES2017                     3 of 3 built
-ES2018                     3 of 6 built
+ES2018                     4 of 6 built
 ES2019                     2 of 2 built
 ES2020                     6 of 7 built
 ES2021                     2 of 2 built
@@ -49,8 +49,8 @@ ES2023                     2 of 2 built
 ES2024                     0 of 1 built
 ES2025                     1 of 3 built
 ES2026                    16 of 17 built
-ES2027                   237 of 269 built
-standard library through ES2025   411 of 608 built
+ES2027                   239 of 269 built
+standard library through ES2025   433 of 608 built
 
 globals                        2 of 3 built
 node:assert                   14 of 41 built

@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **4648** built
-- **1128** declared and refused by name
-- **1446** refused, and not in the API table at all
-- **420** on a type that does not exist here
+- **4673** built
+- **1106** declared and refused by name
+- **1445** refused, and not in the API table at all
+- **419** on a type that does not exist here
 - **164** on a module this compiler does not implement
-- **705** known to the checker, no probe could call them
+- **704** known to the checker, no probe could call them
 - 8511 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1558 of 1655 built members compile, 97 refused by name
+### `wasm32-wasip1`: 1581 of 1678 built members compile, 97 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -49,7 +49,7 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 3: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 1622 of 1655 built members compile, 33 refused by name
+### `wasm32-wasip2`: 1645 of 1678 built members compile, 33 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
@@ -59,7 +59,7 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 1622 of 1655 built members compile, 33 refused by name
+### `wasm32-wasip3`: 1645 of 1678 built members compile, 33 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
@@ -69,7 +69,7 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1578 of 1655 built members compile, 77 refused by name
+### `wasm32-wasip1-threads`: 1601 of 1678 built members compile, 77 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -161,13 +161,13 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `trailing comma in parameters and arguments` built
 
 
-### ES2018: 3 of 6 built
+### ES2018: 4 of 6 built
 
 **async iteration**, 1 of 1.
 - `for await over an async generator` built
 
-**object rest and spread**, 0 of 1.
-- `object spread and rest` undeclared: rest properties are not supported
+**object rest and spread**, 1 of 1.
+- `object spread and rest` built
 
 **regexp**, 2 of 4.
 - `dotAll flag` built
@@ -294,15 +294,14 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `WeakMap.prototype.getOrInsertComputed` built
 
 
-### ES2027: 237 of 269 built
+### ES2027: 239 of 269 built
 
 **Atomics.pause**, 1 of 1.
 - `pause` built
 
-**Explicit Resource Management**, 3 of 22.
-17 no-type, 2 declared, 3 built.
+**Explicit Resource Management**, 5 of 22.
+1 declared, 16 no-type, 5 built.
 - `await using` declared: `await using` is declared and not built: its disposal is awaited, so a scope holding one suspends where it exits and every path out of it becomes a state the coroutine has to carry. `using` is built; a resource that closes asynchronously wants an explicit `await` for now
-- `new SuppressedError` declared: `SuppressedError` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.Symbol(Symbol.asyncDispose)` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.Symbol(Symbol.toStringTag)` no-type: `AsyncDisposableStack` is declared but not implemented yet
 - `AsyncDisposableStack.prototype.adopt` no-type: `AsyncDisposableStack` is declared but not implemented yet
@@ -319,7 +318,6 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `DisposableStack.prototype.disposed` no-type: `DisposableStack` is declared but not implemented yet
 - `DisposableStack.prototype.move` no-type: `DisposableStack` is declared but not implemented yet
 - `DisposableStack.prototype.use` no-type: `DisposableStack` is declared but not implemented yet
-- `SuppressedError.prototype.message` no-type: `SuppressedError` is declared but not implemented yet
 
 **Joint Iteration**, 2 of 2.
 - `zip` built
@@ -342,16 +340,15 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1 argument(s), got 2
 
 
-### standard library through ES2025: 411 of 608 built
+### standard library through ES2025: 433 of 608 built
 
-****, 411 of 608.
-2 undeclared, 28 no-type, 411 built, 68 unclear, 99 declared.
+****, 433 of 608.
+2 undeclared, 28 no-type, 433 built, 67 unclear, 78 declared.
 - `AggregateError.prototype.message` no-type: `AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
 - `Array.prototype.Symbol(Symbol.unscopables)` unclear: array index must be a number, found `symbol`
 - `Array.prototype.toLocaleString` declared: `Array.prototype.toLocaleString` is declared and not built: it calls `toLocaleString` on each element, and which surface that is depends on the element type; `join` is the same walk without that claim, and `map(x => x.toLocaleString(l))` is the one with it
-- `Array.prototype.toString` declared: `Array.prototype.toString` is declared and not built yet
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `ArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
@@ -364,30 +361,10 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `Boolean.prototype.valueOf` no-type: `boolean` has no method `__tsllvm_ledger_probe__`
 - `BYTES_PER_ELEMENT` no-type: `DataView` is a type here rather than a value: there is no `DataView` to call or read, only values that are one
 - `DataView.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `parse` declared: `Date.parse` is declared and not built yet
 - `Date.prototype.Symbol(Symbol.toPrimitive)` unclear: array index must be a number, found `symbol`
 - `Date.prototype.getYear` declared: `Date.prototype.getYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
-- `Date.prototype.setDate` declared: `Date.prototype.setDate` is declared and not built yet
-- `Date.prototype.setFullYear` declared: `Date.prototype.setFullYear` is declared and not built yet
-- `Date.prototype.setHours` declared: `Date.prototype.setHours` is declared and not built yet
-- `Date.prototype.setMilliseconds` declared: `Date.prototype.setMilliseconds` is declared and not built yet
-- `Date.prototype.setMinutes` declared: `Date.prototype.setMinutes` is declared and not built yet
-- `Date.prototype.setMonth` declared: `Date.prototype.setMonth` is declared and not built yet
-- `Date.prototype.setSeconds` declared: `Date.prototype.setSeconds` is declared and not built yet
-- `Date.prototype.setTime` declared: `Date.prototype.setTime` is declared and not built yet
-- `Date.prototype.setUTCDate` declared: `Date.prototype.setUTCDate` is declared and not built yet
-- `Date.prototype.setUTCFullYear` declared: `Date.prototype.setUTCFullYear` is declared and not built yet
-- `Date.prototype.setUTCHours` declared: `Date.prototype.setUTCHours` is declared and not built yet
-- `Date.prototype.setUTCMilliseconds` declared: `Date.prototype.setUTCMilliseconds` is declared and not built yet
-- `Date.prototype.setUTCMinutes` declared: `Date.prototype.setUTCMinutes` is declared and not built yet
-- `Date.prototype.setUTCMonth` declared: `Date.prototype.setUTCMonth` is declared and not built yet
-- `Date.prototype.setUTCSeconds` declared: `Date.prototype.setUTCSeconds` is declared and not built yet
 - `Date.prototype.setYear` declared: `Date.prototype.setYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
-- `Date.prototype.toDateString` declared: `Date.prototype.toDateString` is declared and not built yet
 - `Date.prototype.toGMTString` declared: `Date.prototype.toGMTString` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
-- `Date.prototype.toString` declared: `Date.prototype.toString` is declared and not built yet
-- `Date.prototype.toTimeString` declared: `Date.prototype.toTimeString` is declared and not built yet
-- `Date.prototype.toUTCString` declared: `Date.prototype.toUTCString` is declared and not built yet
 - `appendStackTrace` declared: `Error.appendStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
 - `captureStackTrace` declared: `Error.captureStackTrace` is declared and not built yet
 - `prepareStackTrace` declared: `Error.prepareStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
@@ -443,7 +420,6 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `defineProperties` declared: `Object.defineProperties` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
 - `defineProperty` declared: `Object.defineProperty` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
 - `freeze` declared: `Object.freeze` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, and a write is a store the emitter has already chosen rather than a check it could make
-- `fromEntries` unclear: `Object.fromEntries` needs an array of pairs, got `number[]`
 - `getOwnPropertyDescriptor` declared: `Object.getOwnPropertyDescriptor` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
 - `getOwnPropertyDescriptors` declared: `Object.getOwnPropertyDescriptors` is declared and not built yet
 - `getOwnPropertySymbols` declared: `Object.getOwnPropertySymbols` is declared and not built: every property key here is a string and `Symbol` is not a type, so there are no symbol keys for it to answer with

@@ -14,16 +14,41 @@ written with stop on today. The loop, the poller and the server's batching are
 [io.md](io.md)'s; sockets, WebSockets and the typed emitters are
 [network.md](network.md)'s.
 
-## `JSON.parse` answers `unknown`
+## `JSON.parse` reads into the type where one is written
 
-`unknown` is the closed set of shapes a value from outside the program can
-have: string, number, boolean, `null`, an array of them and a record of them,
-held as the same low-bit tagged word a sum is and narrowed by `typeof`,
-`Array.isArray` or a comparison with `null` ([types.md](types.md)). The tags
-are computed by `ty::sum_slots` from what retaining each member costs and are
-handed to the runtime once at startup through `ts_set_unknown_layout`, the way
-the `Error` layout is, so there is no second source to drift. That is what
-`JSON.parse` answers, and it is what a configuration file holds.
+`JSON.parse(text) as Config`, `const c: Config = JSON.parse(text)`, a return, an
+argument, an assignment and a generic `parse<T>` all say what the document is
+while the program is being compiled, so the reader is emitted from that type,
+which is `JSON.stringify` read backwards (`build/lower/json_read.rs`). The
+runtime is a cursor with a call a token; what is built is the layout, a number
+in its field and not a cell behind a tag, an object its layout and not a table,
+and nothing is narrowed afterwards because there was never an `unknown`. A
+layout's names are one constant and the runtime answers each as the index of
+its field, tried first at the position after the last, so the emitted reader is
+a jump table. A union of primitives is decided by the token, a discriminated
+union by its discriminant read ahead, and a type that holds itself by a
+function a layout rather than a walk written out in place. A document the
+compiler can read, a literal or a `const` holding one, is read while compiling
+and leaves no call at all.
+
+On 31.5 MB of records that is 23 ms against serde's derived struct at 44
+(34 with borrowed strings), bun's 65 and node's 72, the same checksum from all
+of them; `benchmarks/json/parse_typed.ts` is that case against serde's derive.
+
+A document that is not valid JSON fails with node's message at node's
+position on this path too, the mismatch path reading the document again as any
+value first. A valid document that is not the type is where this and node
+part: node answers a value the annotation lied about and a layout has nowhere
+to put one, so it is a `TypeError`, as `x as T` on an `unknown` is. A layout
+also lists its own names in its own order and drops a name it does not
+declare, which is what serde does and not what node does.
+
+`JSON.parse(text, reviver)` is the generic read and then a walk emitted once a
+program, leaves first, as the standard's `InternalizeJSONProperty` is. A
+`function` reviver that reads `this` is refused, a function value having no
+receiver slot, and the third `context` argument is not built.
+
+## `JSON.parse` answers `unknown` where nothing says more
 
 The reader in `runtime/json.c` is one pass over the bytes with the containers
 on an explicit stack rather than the C one, so nesting costs no frame. A string
@@ -51,9 +76,7 @@ and `__proto__` is an ordinary key, as in node. A document nested deeper than
 ten thousand is refused as a `RangeError` where node reads a million: the
 reader could go on, and what cannot is letting the result go again, a nested
 container's release being recursive. `JSON.rawJSON` and `isRawJSON` are built,
-the brand costing nothing at run time because `Ty::RawJson` carries it. The
-reviver is declared and refused by name, being a call per name and per value
-with `this` bound to the holder.
+the brand costing nothing at run time because `Ty::RawJson` carries it.
 
 ## `JSON.stringify` is an emitted walk
 
@@ -61,8 +84,15 @@ The writer is a walk the compiler emits over the layout it was handed: the
 field names are constants quoted at compile time, a name and its value go over
 in one call, and nothing at run time asks a value what it is. 39 ms on a 27 KB
 document against node's 37 and bun's 39, from 307 before it was measured. A
-type the walk cannot write is a compile error naming it rather than the `{}`
-the standard answers for a `Map`. The one walk the compiler cannot emit is over
+type with no document of its own writes what the standard says: `{}` for a
+`Map` and a `Set`, a function and a symbol left out of an object and `null` in
+an array, a `TypeError` for a `BigInt`. A type that holds itself is written by
+a function of its own that keeps the path of what it has open, so a value
+holding itself is node's `TypeError` with V8's own description of the way
+round. A `toJSON` is called with the name the value is held under. A replacer,
+the function and the list of names alike, is decided a value at a time, so the
+value is made plain by a walk emitted from its type and written by one emitted
+once a program (`build/lower/json_replace.rs`). The one walk the compiler cannot emit is over
 an `unknown`, two of whose six shapes are made of the type, so `ts_json_unknown`
 walks that one over the same explicit stack the reader uses, which is what lets
 a document go back out as deep as it came in. The shortest digits of a double

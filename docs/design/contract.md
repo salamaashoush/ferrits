@@ -174,6 +174,11 @@ the answer.
 - A class instance crossing a port or a `structuredClone` is copied into its
   class, where node's clone drops the prototype and `instanceof` answers false
   at the far end. `tests/divergent/clone_class.ts`.
+- `JSON.parse` read at a type, `JSON.parse(text) as Config`, builds the
+  layout: a valid document that is not the type is a `TypeError` where node
+  answers the mistyped value, a property the type does not declare is dropped,
+  and the names are listed in the type's order rather than the document's.
+  A lone surrogate as a property's *name* is written as U+FFFD.
 - `JSON.parse` throws the program's one `Error` with `name` set to
   `SyntaxError`, and a document nested deeper than ten thousand is refused as a
   `RangeError` where node reads a million: the reader is iterative and the
