@@ -39,9 +39,12 @@ pub fn fetch<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             );
         }
         let out = Ty::Promise(Box::new(Ty::Response));
+        // The request's own `redirect` and `signal` where the init gave
+        // neither, which the runtime reads off it for a `-1` and a null.
+        let follow = if init.redirect_given { init.follow } else { Operand::Const(Const::Int(-1)) };
         let rv = b.rt_call(
             "ts_fetch_request",
-            vec![req, init.follow, init.signal],
+            vec![req, follow, init.signal],
             out.clone(),
             Repr::F64,
         );
@@ -102,6 +105,20 @@ struct Init {
     /// the values cannot answer it: `method: "GET"` is the default written out
     /// and is indistinguishable from the default itself.
     describes_message: bool,
+    /// The boundary a `FormData` body was encoded under, whose media type
+    /// goes on the head where the program set none.
+    multipart: Option<Operand>,
+    /// `cache`, `credentials`, `mode`, `referrerPolicy` and `priority`, each
+    /// the word written out, and `keepalive`, `referrer` and `integrity`:
+    /// a `Request` keeps them and `fetch` has no use for them, which is
+    /// node's too outside a browser.
+    words: Vec<(i64, Operand)>,
+    keepalive: Option<Operand>,
+    referrer: Option<Operand>,
+    integrity: Option<Operand>,
+    /// Whether `redirect` was written at all, so `fetch(request)` can tell
+    /// the request's own from the init's.
+    redirect_given: bool,
     /// Whether a streaming body was written without `duplex: "half"`, which
     /// node refuses. Reported at the end so the message names the option
     /// rather than the body.
@@ -122,10 +139,16 @@ fn read_init<'a>(
         body_str: Operand::Const(Const::Undef),
         body_bytes: Operand::Const(Const::Undef),
         body_stream: Operand::Const(Const::Undef),
-        follow: Operand::Const(Const::Bool(true)),
+        follow: Operand::Const(Const::Int(1)),
         signal: Operand::Const(Const::Undef),
         form: false,
         describes_message: false,
+        multipart: None,
+        words: Vec::new(),
+        keepalive: None,
+        referrer: None,
+        integrity: None,
+        redirect_given: false,
         duplex: false,
         stream_body: false,
     };
@@ -219,6 +242,23 @@ fn read_init<'a>(
                         out.body_stream = b.materialise(rv, t, r);
                         out.stream_body = true;
                     }
+                    // Encoded as undici encodes it, under a boundary made for
+                    // this body, which the media type carries; the type goes
+                    // on the head after the loop, where the program's own
+                    // headers are known.
+                    Ty::FormData(_) => {
+                        let fd = b.materialise(rv, t, r);
+                        let rv = b.rt_call("ts_formdata_boundary", vec![], Ty::Str, Repr::F64);
+                        let boundary = b.into_temp(rv, Ty::Str, Repr::F64);
+                        let rv = b.rt_call(
+                            "ts_formdata_encode",
+                            vec![fd, boundary.clone()],
+                            Ty::TypedArray(crate::ty::Prim::U8),
+                            Repr::F64,
+                        );
+                        out.body_bytes = b.into_temp(rv, Ty::TypedArray(crate::ty::Prim::U8), Repr::F64);
+                        out.multipart = Some(boundary);
+                    }
                     _ => {
                         let (rv, t, r) = b.convert(rv, t, r, &Ty::Str, Repr::F64);
                         out.body_str = b.materialise(rv, t, r);
@@ -241,33 +281,59 @@ fn read_init<'a>(
                 }
                 out.duplex = true;
             }
-            // Node's third value, `manual`, hands the redirect back as the
-            // response it was; `error` rejects. Only the first two are here,
-            // and the third is refused by name rather than answered as one of
-            // them.
+            // Node's three: `follow`, `manual`, which hands the redirect back
+            // as the response it was, and `error`, which fails the request
+            // the moment a redirect's head arrives.
             "redirect" => {
                 let Some(word) = literal_word(&p.value) else {
                     return err(
                         b.file,
                         span,
-                        "`redirect` is one of `follow` and `manual`, written out",
+                        "`redirect` is one of `follow`, `manual` and `error`, written out",
                     );
                 };
+                out.redirect_given = true;
                 match word.as_str() {
-                    "follow" => out.follow = Operand::Const(Const::Bool(true)),
-                    "manual" => out.follow = Operand::Const(Const::Bool(false)),
+                    "follow" => out.follow = Operand::Const(Const::Int(1)),
+                    "manual" => out.follow = Operand::Const(Const::Int(0)),
+                    "error" => out.follow = Operand::Const(Const::Int(2)),
                     other => {
                         return err(
                             b.file,
                             span,
-                            format!(
-                                "`redirect` here is `follow` or `manual`, and this is \
-                                 `{other}`: `error` would need a rejection this does not \
-                                 tell apart from a failure"
-                            ),
+                            format!("`redirect` is `follow`, `manual` or `error`, and this is `{other}`"),
                         )
                     }
                 }
+            }
+            // The standard's policy fields, each one word out of its list,
+            // checked here so a misspelling is an error rather than a request
+            // that quietly means something else.
+            "cache" | "credentials" | "mode" | "referrerPolicy" | "priority" => {
+                let Some(word) = literal_word(&p.value) else {
+                    return err(b.file, span, format!("`{}` is one of the standard's words, written out", name));
+                };
+                let (which, allowed): (i64, &[&str]) = match name.as_ref() {
+                    "cache" => (0, &["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"]),
+                    "credentials" => (1, &["same-origin", "omit", "include"]),
+                    "mode" => (2, &["cors", "no-cors", "same-origin", "navigate"]),
+                    "referrerPolicy" => (3, &["", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"]),
+                    _ => (4, &["auto", "high", "low"]),
+                };
+                if !allowed.contains(&word.as_str()) {
+                    return err(b.file, span, format!("`{}` is one of {}, and this is `{word}`", name, allowed.iter().map(|w| format!("`{w}`")).collect::<Vec<_>>().join(", ")));
+                }
+                let w = b.intern(&word);
+                out.words.push((which, Operand::Const(Const::Str(w))));
+            }
+            "keepalive" => {
+                let (rv, t, r) = b.expr_as(&p.value, &Ty::Bool, Repr::Int)?;
+                out.keepalive = Some(b.materialise(rv, t, r));
+            }
+            "referrer" | "integrity" => {
+                let (rv, t, r) = b.expr_as(&p.value, &Ty::Str, Repr::F64)?;
+                let v = b.materialise(rv, t, r);
+                if name.as_ref() == "referrer" { out.referrer = Some(v); } else { out.integrity = Some(v); }
             }
             other => {
                 return err(
@@ -275,8 +341,9 @@ fn read_init<'a>(
                     span,
                     format!(
                         "`{what}` here reads `method`, `headers`, `body`, \
-                         `redirect`, `duplex` and `signal`, and this object has \
-                         a `{other}`"
+                         `redirect`, `duplex`, `signal`, `cache`, `credentials`, \
+                         `mode`, `referrer`, `referrerPolicy`, `integrity`, \
+                         `keepalive` and `priority`, and this object has a `{other}`"
                     ),
                 )
             }
@@ -289,6 +356,19 @@ fn read_init<'a>(
             "a body that is a stream needs `duplex: \"half\"` beside it, which is \
              what node asks for: sending one means not reading the response first",
         );
+    }
+    if let Some(boundary) = out.multipart.take() {
+        if matches!(out.headers, Operand::Const(Const::Undef)) {
+            let rv = b.rt_call("ts_headers_new", vec![], Ty::Headers, Repr::F64);
+            out.headers = b.into_temp(rv, Ty::Headers, Repr::F64);
+        }
+        let call = b.rt_call(
+            "ts_formdata_content_type",
+            vec![out.headers.clone(), boundary],
+            Ty::Void,
+            Repr::Int,
+        );
+        b.emit(StmtKind::Eval(call));
     }
     Ok(out)
 }
@@ -373,14 +453,6 @@ pub fn request_new<'a>(
     };
     let init = n.arguments.get(1).and_then(|a| a.as_expression());
     let init = read_init(b, n.span, init, "new Request")?;
-    if init.duplex || !matches!(init.signal, Operand::Const(Const::Undef)) {
-        return err(
-            b.file,
-            n.span,
-            "`duplex` and `signal` describe a request being made rather than one \
-             being built; write them on the `fetch` that sends this",
-        );
-    }
     if init.stream_body {
         return err(
             b.file,
@@ -402,7 +474,22 @@ pub fn request_new<'a>(
         Ty::Request,
         Repr::F64,
     );
-    Ok((rv, Ty::Request, Repr::F64))
+    let req = b.into_temp(rv, Ty::Request, Repr::F64);
+    // What a request keeps for the `fetch` that sends it, and what it only
+    // answers back: each is one call where the init gave it.
+    let apply = |b: &mut Builder<'a>, helper: &'static str, mut extra: Vec<Operand>| {
+        let mut argv = vec![req.clone()];
+        argv.append(&mut extra);
+        let call = b.rt_call(helper, argv, Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(call));
+    };
+    if init.redirect_given { apply(b, "ts_request_set_redirect", vec![init.follow.clone()]); }
+    if !matches!(init.signal, Operand::Const(Const::Undef)) { apply(b, "ts_request_set_signal", vec![init.signal.clone()]); }
+    for (which, word) in &init.words { apply(b, "ts_request_set_word", vec![Operand::Const(Const::Int(*which)), word.clone()]); }
+    if let Some(v) = &init.keepalive { apply(b, "ts_request_set_keepalive", vec![v.clone()]); }
+    if let Some(v) = &init.referrer { apply(b, "ts_request_set_referrer", vec![v.clone()]); }
+    if let Some(v) = &init.integrity { apply(b, "ts_request_set_integrity", vec![v.clone()]); }
+    Ok((RValue::Use(req), Ty::Request, Repr::F64))
 }
 
 /// `http.request` and `http.get`, and the `https` pair, in all three of
@@ -810,4 +897,31 @@ pub fn agent_new<'a>(b: &mut Builder<'a>, n: &'a NewExpression<'a>) -> R<(RValue
         }
     }
     Ok((RValue::Use(agent), Ty::Agent, Repr::F64))
+}
+
+/// `formData()` on either message: the entry union's counting pair and the
+/// two tags cross with the call, the runtime never naming a shape.
+pub fn form_data<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let out = b.node_ty(cx.call.node_id());
+    let Ty::Promise(inner) = out.inner() else {
+        return err(b.file, cx.span, "`formData` answers a promise of a FormData");
+    };
+    let Ty::FormData(value) = inner.inner() else {
+        return err(b.file, cx.span, "`formData` answers a FormData");
+    };
+    let Some((_, string_tag)) = b.a.slot_of(&Ty::Sum(*value), &Ty::Str) else {
+        return err(b.file, cx.span, "FormData string tag is missing");
+    };
+    let Some((_, file_tag)) = b.a.slot_of(&Ty::Sum(*value), &Ty::File) else {
+        return err(b.file, cx.span, "FormData File tag is missing");
+    };
+    let args = vec![
+        recv,
+        Operand::Const(Const::ElemOps(Ty::Sum(*value))),
+        Operand::Const(Const::Int(i64::from(string_tag))),
+        Operand::Const(Const::Int(i64::from(file_tag))),
+    ];
+    let rv = b.rt_call("ts_msg_form_data", args, out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
 }

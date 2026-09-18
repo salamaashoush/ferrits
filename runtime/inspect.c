@@ -283,6 +283,15 @@ void ts_ins_null_proto(TsMap *m) {
   if (m && ts_map_is_null_proto(m)) ts_ins_null_proto_layout();
 }
 
+// The name node writes in front of an object's brace where the object has
+// a class: `Blob { ... }`, `File { ... }`.
+void ts_ins_brace(TsString *name) {
+  const char *d = ts_str_flatten(name);
+  brace_off = arena_put(d, (size_t)name->len);
+  brace_len = (size_t)name->len;
+  has_brace = 1;
+}
+
 void ts_ins_key(TsString *s) {
   const char *d = ts_str_flatten(s);
   size_t n = (size_t)s->len;

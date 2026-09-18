@@ -376,6 +376,45 @@ impl<'a> Builder<'a> {
                 let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
             }
+            // `Blob { size: 3, type: 'x/y' }` and a `File` with its name and
+            // `lastModified` after them: an object group under the class's
+            // name, so node's line-breaking applies to it as to any object.
+            Ty::Blob | Ty::File => {
+                let is_file = ty.inner() == &Ty::File;
+                let pre = self.intern(if is_file { "File " } else { "Blob " });
+                let rv = self.rt_call("ts_ins_brace", vec![Operand::Const(Const::Str(pre))], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                let begin = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(begin));
+                let key = |b: &mut Self, name: &str| {
+                    let k = b.intern(name);
+                    let rv = b.rt_call("ts_ins_key", vec![Operand::Const(Const::Str(k))], Ty::Void, Repr::Int);
+                    b.emit(StmtKind::Eval(rv));
+                };
+                key(self, "size");
+                let size = self.rt_call("ts_blob_size", vec![o.clone()], Ty::Num, Repr::F64);
+                let size = self.materialise(size, Ty::Num, Repr::F64);
+                let rv = self.rt_call("ts_ins_num", vec![size], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                key(self, "type");
+                let t = self.rt_call("ts_blob_type", vec![o.clone()], Ty::Str, Repr::F64);
+                let t = self.materialise(t, Ty::Str, Repr::F64);
+                let rv = self.rt_call("ts_ins_str", vec![t], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                if is_file {
+                    key(self, "name");
+                    let n = self.rt_call("ts_file_name", vec![o.clone()], Ty::Str, Repr::F64);
+                    let n = self.materialise(n, Ty::Str, Repr::F64);
+                    let rv = self.rt_call("ts_ins_str", vec![n], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    key(self, "lastModified");
+                    let lm = self.rt_call("ts_file_last_modified", vec![o], Ty::Num, Repr::F64);
+                    let lm = self.materialise(lm, Ty::Num, Repr::F64);
+                    let rv = self.rt_call("ts_ins_num", vec![lm], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                }
+                call0(self, "ts_ins_end");
+            }
             // The same, for a pattern the builder compiled. There is no
             // object to ask and nothing to ask it: the answer was decided
             // where the pattern was written, and the operand a pattern carries

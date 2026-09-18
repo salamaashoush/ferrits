@@ -1860,6 +1860,22 @@ impl<'a> Builder<'a> {
                 let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
                 (val, arr_ty)
             }
+            // The same pairs `entries()` answers, in the standard's order:
+            // sorted by name, joined, `set-cookie` a row at a time.
+            Ty::Headers => {
+                let pair = Ty::tuple(vec![Ty::Str, Ty::Str]);
+                let arr_ty = Ty::Array(Box::new(pair));
+                let rv = self.zip_entries(
+                    subject,
+                    "ts_headers_keys",
+                    "ts_headers_values",
+                    &Ty::Str,
+                    &Ty::Str,
+                    s.span,
+                )?;
+                let val = self.materialise(rv, arr_ty.clone(), Repr::F64);
+                (val, arr_ty)
+            }
             _ => (subject, subject_ty),
         };
         let elem = match subject_ty.inner().clone() {

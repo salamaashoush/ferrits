@@ -4843,7 +4843,7 @@ impl<'a> Infer<'a> {
                         out.push(Ty::tuple(vec![Ty::Str, (**v).clone()]));
                     }
                     // The same for a query, whose pairs are always strings.
-                    Ty::SearchParams => out.push(Ty::tuple(vec![Ty::Str, Ty::Str])),
+                    Ty::SearchParams | Ty::Headers => out.push(Ty::tuple(vec![Ty::Str, Ty::Str])),
                     Ty::FormData(value) => out.push(Ty::tuple(vec![Ty::Str, Ty::Sum(*value)])),
                     Ty::Fn(f) => {
                         for p in &f.params {

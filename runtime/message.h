@@ -10,6 +10,7 @@
 
 #include "http.h"
 
+#include "async.h"
 #include "emitter.h"
 #include "rt.h"
 
@@ -92,6 +93,11 @@ typedef struct TsMessage {
   // the bytes were here is waiting on, and which of the four it was.
   TsPromise *body_promise;
   int32_t body_promise_as;
+  // What a parked `formData()` builds its answer with: the entry union's
+  // counting pair and the two tags, which are the program's own.
+  const TsElemOps *form_values;
+  int32_t form_string_tag;
+  int32_t form_file_tag;
   TsHeaders *headers;
   // The node-shaped response, which is a `ServerResponse` rather than a
   // `Response`: the handler is handed one to fill in and finishes it later.
@@ -130,6 +136,16 @@ typedef struct TsMessage {
   void *conn;
   const struct TsConnOps *conn_ops;
   struct TsMessage *conn_next;
+  // A built `Request`'s own settings, which `fetch(request)` reads where the
+  // call gave none: `redirect` as the client's mode, the signal, and the
+  // words the standard's other fields hold, each as its index into the list
+  // `request_words` in `message.c` spells.
+  int32_t redirect_mode;
+  TsSignal *signal;
+  int8_t cache, credentials, mode, referrer_policy, priority;
+  int32_t keepalive;
+  TsString *referrer;
+  TsString *integrity;
   // What `req.on("data")` and `req.on("end")` registered.
   //
   // Node's `IncomingMessage` is a stream and a program reads its body by

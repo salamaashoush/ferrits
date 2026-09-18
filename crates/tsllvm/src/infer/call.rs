@@ -6828,16 +6828,11 @@ impl<'a> Infer<'a> {
     ) -> Ty {
         match (recv, prop) {
             (Ty::Controller, "abort") => {
+                // No reason is node's `AbortError`, built in the runtime.
                 let want = Ty::Class("Error".into());
-                match c.arguments.first().and_then(|a| a.as_expression()) {
-                    Some(e) => {
-                        let got = self.tc_expr(e, Some(&want));
-                        self.check_assign(e.span(), &got, &want);
-                    }
-                    None => self.err(
-                        span,
-                        "`abort` needs a reason here: node and bun disagree about the default one, so there is no default that matches both",
-                    ),
+                if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
+                    let got = self.tc_expr(e, Some(&want));
+                    self.check_assign(e.span(), &got, &want);
                 }
                 Ty::Void
             }

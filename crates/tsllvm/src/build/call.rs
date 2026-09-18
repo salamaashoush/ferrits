@@ -3362,6 +3362,10 @@ impl<'a> Builder<'a> {
                 match prop.as_str() {
                     "abort" => {
                         let want = Ty::Class("Error".into());
+                        if c.arguments.is_empty() {
+                            let rv = self.rt_call("ts_signal_abort_default", vec![recv], Ty::Void, Repr::Int);
+                            return Ok((rv, Ty::Void, Repr::Int));
+                        }
                         let args = self.args_as(c, std::slice::from_ref(&want), &[Repr::F64])?;
                         let Some(reason) = args.into_iter().next() else {
                             return err(self.file, m_span, "`abort` needs a reason");

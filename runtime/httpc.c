@@ -1511,7 +1511,13 @@ static int hc_take_head(HcReq *r, size_t before) {
   // A content coding is the other: the whole body has to be inflated before
   // any of it means anything, so there is nothing to stream and handing the
   // response over early would only let a program read an empty one sooner.
-  if (!(r->location && r->follow && r->redirects < HC_MAX_REDIRECTS) &&
+  // `redirect: "error"`: the head is a redirect and the request was made
+  // not to follow one, which node's `fetch` fails as `unexpected redirect`.
+  if (r->location && r->follow == 2) {
+    hc_fail(r, "unexpected redirect");
+    return 0;
+  }
+  if (!(r->location && r->follow == 1 && r->redirects < HC_MAX_REDIRECTS) &&
       !r->encoding) {
     hc_hand_over(r);
   }
@@ -1569,7 +1575,7 @@ static void hc_read_settled(void *p) {
     if (!r->paused) hc_read(r);
     return;
   }
-  if (r->location && r->follow && r->redirects < HC_MAX_REDIRECTS) {
+  if (r->location && r->follow == 1 && r->redirects < HC_MAX_REDIRECTS) {
     hc_redirect(r);
     return;
   }
@@ -2434,6 +2440,9 @@ void ts_creq_set_tls(HcReq *r, void *ctx, TsString *servername) {
 // already carries whatever media type extracting the body gave it, so nothing
 // here adds one.
 TsPromise *ts_fetch_request(TsMessage *req, int32_t follow, void *signal) {
+  // The init's, where the call gave one; the request's own otherwise.
+  if (follow < 0) follow = tsi_msg_redirect_mode(req);
+  if (!signal) signal = tsi_msg_signal(req);
   TsString *url = ts_msg_url(req);
   TsString *method = ts_msg_method(req);
   TsHeaders *headers = ts_msg_headers(req);

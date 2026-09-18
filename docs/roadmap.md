@@ -322,7 +322,6 @@ Each is a compile error naming itself today.
 6. **The rest of the Streams Standard**: the BYOB reader in its three
    spellings, `ReadableStream.from`, the queuing strategies, `pipeTo`'s
    options, the five `async` callbacks ([design/io.md](design/io.md)).
-   `FormData` and `formData()`, which want the multipart encoder.
 7. **The rest of `node:worker_threads`** (`stdio`, `resourceLimits`, a
    worker's `error` event, `Atomics.waitAsync`), the message types read off
    senders as well as listeners, and which values are shared computed over the
@@ -352,7 +351,7 @@ values are built; complete Symbol-key behavior is not.
 
 Refused by decision outside that language scope. `mock` in
 `node:test`. Brotli and zstd. Relaxed SIMD, and a wasm module whose bytes
-arrive at run time. `AbortSignal.timeout`. The `iso8601` calendar under `Intl`.
+arrive at run time. The `iso8601` calendar under `Intl`.
 And a bundled trust store or time zone database. Each is a sentence in the compiler naming what to
 write instead, and [design/contract.md](design/contract.md) names the
 divergences kept beside them.

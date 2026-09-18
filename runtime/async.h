@@ -53,6 +53,7 @@ void ts_signal_dup(TsSignal *s);
 void ts_signal_drop(TsSignal *s);
 
 void tsi_timer_cancel(TsPromise *p);
+void tsi_timer_unref(TsPromise *p);
 TsPromise *ts_timer(double ms);
 
 // A handle that keeps the loop up on its own, the way node's open socket
@@ -74,7 +75,11 @@ int32_t ts_immediate_has_ref(void *p);
 
 // `AbortSignal.abort(reason)` and `AbortSignal.any(signals)`, the two statics
 // that answer a signal nothing owns a controller for.
+void *ts_signal_new(void);
 void *ts_signal_aborted_with(void *reason, const TsElemOps *ops);
+void *ts_signal_aborted_default(void);
+void ts_signal_abort_default(TsSignal *s);
+void *ts_signal_timeout(double ms);
 void *ts_signal_any(TsArray *signals);
 
 // A pending promise that will hold a string, and the two ways to settle one

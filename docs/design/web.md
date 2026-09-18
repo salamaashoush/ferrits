@@ -96,10 +96,10 @@ stream means and not on which valid encoding they write.
 
 ## What is declared and not built
 
-Read from the tables at this writing; the ledger is the authority. `FormData`
-is not a type here, and `formData()` on a message is a `Todo`: what it needs is
-the multipart encoder and parser, `File` being built over `Blob` already.
-`ByteLengthQueuingStrategy` and `CountQueuingStrategy` are refused with the
+Read from the tables at this writing; the ledger is the authority.
+`FormData` is a type, a `fetch` body and what `formData()` answers, the
+multipart encoder and parser being `runtime/formdata.c`'s
+([http.md](http.md)). `ByteLengthQueuingStrategy` and `CountQueuingStrategy` are refused with the
 sentence that a chunk counts as one here. `ReadableStream.prototype.values` and
 `WritableStream`'s `signal` are `Todo`. On `Event`, `target`, `currentTarget`
 and `composedPath` are `Todo`, as are `MessageEvent.source` and `ports` and
@@ -107,8 +107,7 @@ and `composedPath` are `Todo`, as are `MessageEvent.source` and `ports` and
 `addEventListener` and `withCredentials` are `Todo`, because a server chooses
 an `event:` name while running and the event table resolves a signature from a
 name it can see, so every event reaches the `message` listener carrying its
-name. `AbortSignal.timeout` and `onabort` are refused and `Todo` respectively,
-the first by decision ([concurrency.md](concurrency.md)). `PerformanceObserver`,
+name. Reading `onabort` back is `Todo`. `PerformanceObserver`,
 `URLPattern`, `DOMException`, `BroadcastChannel`, `navigator`, `localStorage`
 and `reportError` are not types or globals here at all, which the node ledger
 reports as such.

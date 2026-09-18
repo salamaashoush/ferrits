@@ -1,14 +1,11 @@
-// tsllvm-refuses: its reason is a `TimeoutError` whose message node and bun disagree about
-//
-// `AbortSignal.timeout(ms)` answers a signal whose reason is a `TimeoutError`,
-// and the two engines write it differently: "The operation was aborted due to
-// timeout" under node and "The operation timed out." under bun. That is the
-// same disagreement `controller.abort()` already refuses over, one message
-// further out of reach, because unlike `abort` there is no argument a caller
-// could settle it with.
-//
-// A program that wants one arms a timer and calls `abort(reason)` from it,
-// which is the reason the refusal says so.
+// `AbortSignal.timeout(ms)` answers a signal whose reason is node's
+// `TimeoutError`, "The operation was aborted due to timeout", once the timer
+// has run. Bun writes "The operation timed out." for the same signal, and
+// node is the contract, so the message is printed under `bun-diverges` in
+// `tests/conformance/fetch_request_init.ts` and only the name here.
 const signal = AbortSignal.timeout(5);
 
 console.log(signal.aborted);
+signal.addEventListener("abort", () => {
+  console.log(signal.aborted, (signal.reason as Error).name);
+});

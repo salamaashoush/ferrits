@@ -19,6 +19,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // what a `SELECT`'s row is: the shape carries the flag, so there is
     // nothing to ask at run time.
     rt("ts_ins_null_proto_layout", "void", &[], Flag::NOUNWIND),
+    // The class name in front of the brace, for a builtin object printed as
+    // one: `Blob { size: 3, type: '' }`.
+    rt("ts_ins_brace", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ins_arrow", "void", &[], Flag::NOUNWIND),
     rt("ts_ins_str", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_ins_word", "void", &["ptr"], Flag::NOUNWIND),

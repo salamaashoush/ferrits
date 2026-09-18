@@ -30,6 +30,15 @@ fn http_address(r: &mut dyn Ret) -> Result<Ty, String> {
     record::ty(r, "AddressInfo")
 }
 
+/// `formData()` answers a `FormData` whose entries are a string or a `File`,
+/// the union the constructor interns.
+fn form_data_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Ty::Sum(value) = r.intern_sum(vec![Ty::Str, Ty::File]) else {
+        return Err("a FormData's entry union could not be made".into());
+    };
+    Ok(Ty::Promise(Box::new(Ty::FormData(value))))
+}
+
 /// What `request` and `get` type a callback against.
 ///
 /// Whichever of the two positions it was written in: node's `(url, callback)`
@@ -720,6 +729,25 @@ members! {
         prop method() -> Str = Lower::Rt("ts_msg_method", &[Recv]);
         prop url() -> Str = Lower::Rt("ts_msg_url", &[Recv]);
         prop headers() -> Headers = Lower::Rt("ts_msg_headers", &[Recv]);
+        // The standard's other fields, each the word the init gave or its
+        // default, which `fetch(request)` reads `redirect` and `signal` off.
+        // `cache`, `credentials`, `mode` and `referrerPolicy` are a
+        // browser's policies with no meaning outside one, kept as node keeps
+        // them; `keepalive` and `integrity` likewise.
+        prop redirect() -> Str = Lower::Rt("ts_request_redirect", &[Recv]);
+        prop signal() -> Signal = Lower::Rt("ts_request_signal", &[Recv]);
+        prop cache() -> Str = Lower::Rt("ts_request_word", &[Recv, Const(I(0))]);
+        prop credentials() -> Str = Lower::Rt("ts_request_word", &[Recv, Const(I(1))]);
+        prop mode() -> Str = Lower::Rt("ts_request_word", &[Recv, Const(I(2))]);
+        prop referrerPolicy() -> Str = Lower::Rt("ts_request_word", &[Recv, Const(I(3))]);
+        prop keepalive() -> Bool = Lower::Rt("ts_request_keepalive", &[Recv]);
+        prop referrer() -> Str = Lower::Rt("ts_request_referrer", &[Recv]);
+        prop integrity() -> Str = Lower::Rt("ts_request_integrity", &[Recv]);
+        // Node answers these three constants for every request it makes.
+        prop duplex() -> Str = Lower::Const(S("half"));
+        prop destination() -> Str = Lower::Const(S(""));
+        prop isHistoryNavigation() -> Bool = Lower::Const(B(false));
+        prop isReloadNavigation() -> Bool = Lower::Const(B(false));
         // `null` rather than a stream with nothing in it, which is what the
         // specification says and what tells a request with a body from one
         // without: `bodyUsed` is false for both, and this is the difference a
@@ -760,11 +788,10 @@ members! {
         // on it. The standard says exactly that, so there is no second rule
         // here about which type a blob made out of a body has.
         fn blob() -> (Promise<Blob>) = Lower::Rt("ts_msg_blob", &[Recv]);
-        fn formData() -> _ = Lower::Refused(
-            "`FormData` is a multi-map whose values are a string or a `Blob`, \
-             which is a union this compiler does not have, over a multipart \
-             parser that has to be written. `text()` and `bytes()` are the body \
-             this build hands over");
+        // The body read back as the entries it was posted as, multipart by
+        // its boundary or urlencoded, and a rejection for anything else.
+        fn formData() -> _ from form_data_ty =
+            Lower::Custom(crate::build::lower::httpc::form_data);
     }
 
     "Response.prototype" {
@@ -811,11 +838,8 @@ members! {
         // on it. The standard says exactly that, so there is no second rule
         // here about which type a blob made out of a body has.
         fn blob() -> (Promise<Blob>) = Lower::Rt("ts_msg_blob", &[Recv]);
-        fn formData() -> _ = Lower::Refused(
-            "`FormData` is a multi-map whose values are a string or a `Blob`, \
-             which is a union this compiler does not have, over a multipart \
-             parser that has to be written. `text()` and `bytes()` are the body \
-             this build hands over");
+        fn formData() -> _ from form_data_ty =
+            Lower::Custom(crate::build::lower::httpc::form_data);
     }
 
     // The statics, which build a response rather than answer about one.

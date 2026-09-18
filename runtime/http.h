@@ -104,6 +104,7 @@ enum {
   TS_BODY_AS_JSON = 2,
   TS_BODY_AS_BUFFER = 3,
   TS_BODY_AS_BLOB = 4,
+  TS_BODY_AS_FORM = 5,
 };
 
 // Who is still filling a body, as a table the message holds rather than as
@@ -122,6 +123,11 @@ typedef struct TsBodyOps {
   // wanted and the connection goes. NULL where a filler has no such notion.
   void (*destroy)(void *owner, TsMessage *m);
 } TsBodyOps;
+
+// What a built `Request` carries for the `fetch` that sends it: the
+// redirect mode, 1 to follow, 0 to hand back and 2 to fail, and its signal.
+int32_t tsi_msg_redirect_mode(const TsMessage *m);
+struct TsSignal *tsi_msg_signal(const TsMessage *m);
 
 // A filler, which the message holds borrowed: the filler outlives the body it
 // is filling and clears this when there is no more. `NULL` ops means the body

@@ -27,6 +27,7 @@
 // `TsBodyOps` in `http.h` is that table, and it is why nothing here names a
 // socket.
 #include "blob.h"
+#include "formdata.h"
 #include "message.h"
 #include "picohttpparser.h"
 
@@ -561,6 +562,9 @@ void ts_msg_drop(void *p) {
   if (m->conn) m->conn_ops->forget(m->conn, m);
   if (m->socket) m->socket_drop(m->socket);
   if (m->trailers) ts_headers_drop(m->trailers);
+  if (m->signal) ts_signal_drop(m->signal);
+  if (m->referrer) ts_str_drop(m->referrer);
+  if (m->integrity) ts_str_drop(m->integrity);
   // A message that was never handed its body still holds what registered for
   // it, and one of those listeners may have captured the message: the count
   // would then never reach here at all if this were the only place they were
@@ -899,6 +903,7 @@ TsMessage *ts_request_new(TsString *url, TsString *method, TsHeaders *headers,
   const char *m = method ? tsi_cstr(method) : "GET";
   const char *u = url ? tsi_cstr(url) : "";
   TsMessage *r = tsi_msg_new_request(m, strlen(m), u, strlen(u));
+  r->redirect_mode = 1;
   if (headers) {
     for (int32_t i = 0; i < headers->n; i++) {
       const HeaderRow *row = &headers->rows[i];
@@ -927,6 +932,97 @@ TsMessage *ts_request_new(TsString *url, TsString *method, TsHeaders *headers,
     }
   }
   return r;
+}
+
+// A `Request`'s other settings, each a word out of the standard's list, kept
+// as its index and answered as the word. The defaults are what `new
+// Request(url)` answers under node.
+static const char *const request_words[] = {
+    // cache
+    "default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached",
+    // credentials
+    "same-origin", "omit", "include",
+    // mode
+    "cors", "no-cors", "same-origin", "navigate",
+    // referrerPolicy
+    "", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin",
+    "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin",
+    "unsafe-url",
+    // priority
+    "auto", "high", "low",
+};
+enum { RW_CACHE = 0, RW_CREDENTIALS = 6, RW_MODE = 9, RW_REFERRER_POLICY = 13, RW_PRIORITY = 22 };
+
+// `which` is the field and `value` its word, which the compiler checked
+// against the list before it got here.
+void ts_request_set_word(TsMessage *m, int32_t which, TsString *value) {
+  const char *v = tsi_cstr(value);
+  int base = which == 0 ? RW_CACHE : which == 1 ? RW_CREDENTIALS : which == 2 ? RW_MODE
+           : which == 3 ? RW_REFERRER_POLICY : RW_PRIORITY;
+  int end = which == 0 ? RW_CREDENTIALS : which == 1 ? RW_MODE : which == 2 ? RW_REFERRER_POLICY
+          : which == 3 ? RW_PRIORITY : (int)(sizeof request_words / sizeof request_words[0]);
+  for (int i = base; i < end; i++) {
+    if (strcmp(request_words[i], v) == 0) {
+      int8_t at = (int8_t)(i - base);
+      if (which == 0) m->cache = at;
+      else if (which == 1) m->credentials = at;
+      else if (which == 2) m->mode = at;
+      else if (which == 3) m->referrer_policy = at;
+      else m->priority = at;
+      return;
+    }
+  }
+  tsi_throw_named("TypeError", "the option's value is not one the standard lists");
+}
+
+TsString *ts_request_word(TsMessage *m, int32_t which) {
+  int base = which == 0 ? RW_CACHE : which == 1 ? RW_CREDENTIALS : which == 2 ? RW_MODE
+           : which == 3 ? RW_REFERRER_POLICY : RW_PRIORITY;
+  int8_t at = which == 0 ? m->cache : which == 1 ? m->credentials : which == 2 ? m->mode
+            : which == 3 ? m->referrer_policy : m->priority;
+  return ts_str_new_lit(request_words[base + at]);
+}
+
+void ts_request_set_redirect(TsMessage *m, int32_t mode) { m->redirect_mode = mode; }
+TsString *ts_request_redirect(TsMessage *m) {
+  return ts_str_new_lit(m->redirect_mode == 2 ? "error" : m->redirect_mode == 0 ? "manual" : "follow");
+}
+int32_t tsi_msg_redirect_mode(const TsMessage *m) { return m->redirect_mode; }
+
+void ts_request_set_signal(TsMessage *m, TsSignal *s) {
+  if (m->signal) ts_signal_drop(m->signal);
+  m->signal = s;
+  if (s) ts_signal_dup(s);
+}
+// A request made with no signal answers one that never fires, as node's does.
+TsSignal *ts_request_signal(TsMessage *m) {
+  if (!m->signal) m->signal = ts_signal_new();
+  ts_signal_dup(m->signal);
+  return m->signal;
+}
+TsSignal *tsi_msg_signal(const TsMessage *m) { return m->signal; }
+
+void ts_request_set_keepalive(TsMessage *m, int32_t on) { m->keepalive = on; }
+int32_t ts_request_keepalive(TsMessage *m) { return m->keepalive; }
+void ts_request_set_referrer(TsMessage *m, TsString *s) {
+  if (m->referrer) ts_str_drop(m->referrer);
+  m->referrer = s;
+  if (s) ts_str_dup(s);
+}
+TsString *ts_request_referrer(TsMessage *m) {
+  if (!m->referrer) return ts_str_new_lit("about:client");
+  ts_str_dup(m->referrer);
+  return m->referrer;
+}
+void ts_request_set_integrity(TsMessage *m, TsString *s) {
+  if (m->integrity) ts_str_drop(m->integrity);
+  m->integrity = s;
+  if (s) ts_str_dup(s);
+}
+TsString *ts_request_integrity(TsMessage *m) {
+  if (!m->integrity) return ts_str_new_lit("");
+  ts_str_dup(m->integrity);
+  return m->integrity;
 }
 
 // `req.body`, which is `null` for a message with none and the same stream
@@ -1060,6 +1156,50 @@ TsPromise *ts_msg_blob(TsMessage *m) {
   if (type) ts_str_drop(type);
   ts_array_drop(a);
   tsi_promise_settle_ptr(p, b);
+  return p;
+}
+
+// `formData()`: the body read back as the entries it was posted as, by its
+// media type, multipart or urlencoded, and a rejection carrying node's
+// words for a body that is neither.
+static void msg_settle_form(TsMessage *m, TsPromise *p, const char *raw, int64_t n) {
+  TsString *type = msg_content_type(m);
+  const char *why = NULL;
+  TsFormData *form = tsi_formdata_parse(raw ? raw : "", (size_t)n,
+                                        type ? tsi_bytes(type) : "", type ? (size_t)type->len : 0,
+                                        m->form_values, m->form_string_tag, m->form_file_tag, &why);
+  if (type) ts_str_drop(type);
+  if (!form) {
+    void *err = tsi_error_named("TypeError", why);
+    if (err) tsi_promise_reject_owned(p, err);
+    else tsi_promise_settle_error(p, why);
+    return;
+  }
+  tsi_promise_settle_ptr(p, form);
+}
+
+TsPromise *ts_msg_form_data(TsMessage *m, const TsElemOps *values, int32_t string_tag,
+                            int32_t file_tag) {
+  TsPromise *p = tsi_promise_for(&ts_elem_formdata);
+  m->form_values = values;
+  m->form_string_tag = string_tag;
+  m->form_file_tag = file_tag;
+  const char *no = msg_unreadable(m);
+  if (no) {
+    reject_unreadable(p, no);
+    return p;
+  }
+  if (m->filler) {
+    m->fill_ops->await_body(m->filler, m, p, TS_BODY_AS_FORM);
+    return p;
+  }
+  TsArray *a = msg_whole_bytes(m);
+  if (!a) {
+    reject_unreadable(p, "Body is unusable: Body has already been read");
+    return p;
+  }
+  msg_settle_form(m, p, a->data, a->len);
+  ts_array_drop(a);
   return p;
 }
 
@@ -1217,6 +1357,9 @@ void tsi_msg_body_settled(TsMessage *m) {
     }
     case TS_BODY_AS_JSON:
       msg_settle_json(p, raw ? str_utf8(raw, (size_t)n) : ts_str_new_lit(""));
+      break;
+    case TS_BODY_AS_FORM:
+      msg_settle_form(m, p, raw, n);
       break;
     default:
       tsi_promise_settle_str(p, raw ? str_utf8(raw, (size_t)n)

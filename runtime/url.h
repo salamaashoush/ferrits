@@ -27,6 +27,11 @@ extern const TsElemOps ts_elem_url;
 void ts_params_dup(void *p);
 void ts_params_drop(void *p);
 extern const TsElemOps ts_elem_params;
+// The query text read into pairs and the pairs read back, which is what a
+// form body is once its encoding is known.
+TsParams *ts_params_new(TsString *init);
+TsArray *ts_params_keys(TsParams *p);
+TsArray *ts_params_values(TsParams *p);
 
 // What an HTTP client needs of a URL: the origin it opens a connection to and
 // the target it writes on the request line.

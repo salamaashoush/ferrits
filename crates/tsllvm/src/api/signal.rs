@@ -17,27 +17,20 @@ use super::*;
 members! {
     // The statics, which answer a signal nothing owns a controller for.
     "AbortSignal" {
-        // The reason is required, for the reason `controller.abort` requires
-        // one: node's default reads "This operation was aborted" and bun's
-        // reads "The operation was aborted.", so there is no default this
-        // could pick that agrees with both.
-        fn abort(Error) -> Signal = Lower::Custom(crate::build::lower::signal::abort);
+        // With no reason, node's `AbortError` reading "This operation was
+        // aborted"; bun's reads "The operation was aborted." and node is the
+        // contract, which a fixture marks `bun-diverges`.
+        opt0 abort(Error) -> Signal = Lower::Custom(crate::build::lower::signal::abort);
         // A signal that ends as soon as any of these does, carrying that
         // one's reason. Where several had already ended it is the first of
         // them, which is what both engines answer and was measured rather
         // than read.
         fn any([Signal]) -> Signal = Lower::Rt("ts_signal_any", &[At(0)]);
-        // Declared and not going to be built. Its reason is a `TimeoutError`
-        // reading "The operation was aborted due to timeout" under node and
-        // "The operation timed out." under bun, and unlike `abort` there is no
-        // argument a program could pass to settle it. That is the same
-        // disagreement `abort()` already refuses over, one message further
-        // out of reach.
-        fn timeout(Num) -> _ = Lower::Refused(
-            "its reason is a `TimeoutError` whose message node and bun disagree \
-             about, and nothing a caller writes can settle it; arm a timer of \
-             your own and call `abort(reason)` from it",
-        );
+        // A signal that ends when the timer does, with node's `TimeoutError`
+        // reading "The operation was aborted due to timeout"; bun's reads
+        // "The operation timed out." and node is the contract. The timer
+        // does not keep the process up, as node's does not.
+        fn timeout(Num) -> Signal = Lower::Rt("ts_signal_timeout", &[At(0)]);
     }
 
     "AbortSignal.prototype" {

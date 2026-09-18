@@ -1716,6 +1716,18 @@ void tsi_timer_cancel(TsPromise *p) {
   }
 }
 
+// A timer that fires if the loop is up for another reason and does not keep
+// it up by itself, named by its promise: what `unref` means.
+void tsi_timer_unref(TsPromise *p) {
+  TsLoop *lp = cur_loop();
+  for (int64_t i = 0; i < lp->ntimers; i++) {
+    Timer *t = lp->timers[i];
+    if (t->promise != p || t->cancelled) continue;
+    t->refed = 0;
+    return;
+  }
+}
+
 // Fire the earliest timer if it is due, and answer whether one was fired.
 //
 // One, not every due one. Node drains the microtask queue between two timer
@@ -3521,6 +3533,64 @@ void ts_signal_check(TsSignal *s) {
 void *ts_signal_aborted_with(void *reason, const TsElemOps *ops) {
   TsSignal *s = ts_signal_new();
   ts_signal_abort(s, reason, ops);
+  return s;
+}
+
+// `abort()` with no reason, which is node's `AbortError` reading "This
+// operation was aborted". Node's is a `DOMException`; the one `Error` here
+// carries the name and the message, which is what a program reads. Bun's
+// reads "The operation was aborted.", and node is the contract.
+static void *signal_default_reason(void) {
+  return tsi_error_named("AbortError", "This operation was aborted");
+}
+
+void ts_signal_abort_default(TsSignal *s) {
+  void *reason = signal_default_reason();
+  ts_signal_abort(s, reason, tsi_error_ops);
+  if (reason && tsi_error_ops) tsi_error_ops->drop(reason);
+}
+
+void *ts_signal_aborted_default(void) {
+  TsSignal *s = ts_signal_new();
+  ts_signal_abort_default(s);
+  return s;
+}
+
+// `AbortSignal.timeout(ms)`: a signal that ends when the timer does, with
+// node's `TimeoutError` reading "The operation was aborted due to timeout".
+// The timer holds the signal and not the loop, as node's does not: a program
+// that made one and finished is not kept up by it.
+typedef struct SignalTimeout {
+  TsSignal *s;
+  TsPromise *p;
+} SignalTimeout;
+
+static void signal_timeout_drop(void *p) {
+  SignalTimeout *w = p;
+  ts_promise_drop(w->p);
+  ts_signal_drop(w->s);
+  free(w);
+}
+
+static void signal_timed_out(void *p) {
+  SignalTimeout *w = p;
+  void *reason = tsi_error_named("TimeoutError", "The operation was aborted due to timeout");
+  ts_signal_abort(w->s, reason, tsi_error_ops);
+  if (reason && tsi_error_ops) tsi_error_ops->drop(reason);
+}
+
+void *ts_signal_timeout(double ms) {
+  TsSignal *s = ts_signal_new();
+  TsPromise *t = ts_timer(ms > 0 ? ms : 0);
+  tsi_timer_unref(t);
+  SignalTimeout *w = malloc(sizeof *w);
+  if (!w) trap("out of memory arming a signal's timeout");
+  w->s = s;
+  ts_signal_dup(s);
+  w->p = t;
+  ts_promise_dup(t);
+  tsi_promise_continue(t, signal_timed_out, w, signal_timeout_drop);
+  ts_promise_drop(t);
   return s;
 }
 

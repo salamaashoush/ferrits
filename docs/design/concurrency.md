@@ -157,11 +157,13 @@ sources each holding the other end, so a source cannot be freed while something
 derived from it is alive and there is no cycle. Its order is the standard's: an
 abort algorithm runs before a signal's own `abort` event and a dependent signal
 is aborted after it, which the first shape got backwards.
-Two decisions are deliberate. `abort()` requires its reason, because node's
-default `DOMException` reads "This operation was aborted" and bun's "The
-operation was aborted." and no third string agrees with both.
-`AbortSignal.timeout` is refused for the same disagreement one message further
-out of reach.
+`abort()` with no reason is node's `AbortError` reading "This operation was
+aborted", and `AbortSignal.timeout` a signal that ends when its timer does
+with node's `TimeoutError`, "The operation was aborted due to timeout"; the
+timer holds the signal and not the loop, as node's does not. Both used to
+be refused because bun's messages differ, "The operation was aborted." and
+"The operation timed out.", and no string agrees with both; node is the
+contract, and a fixture that prints either is marked `bun-diverges`.
 
 Underneath, `TsTask` carries an atomic cancelled flag, a reason and a parent,
 and cancellation is cooperative, observed at suspension points. It is observed
@@ -206,7 +208,7 @@ released on the way back from a throwing call and not on the way out of it.
 
 `next(v)` into a generator and `return v` out of one, both refused by name. A
 `then` callback answering a promise, unflattened where TypeScript flattens.
-The task group's join still drives a nested loop. `AbortSignal.timeout`, by
-decision. And the top-level module body's tick order, which is a divergence
+The task group's join still drives a nested loop. And the top-level module
+body's tick order, which is a divergence
 kept because closing it means running every module body as a queued job and
 moving when a program's first statement runs.

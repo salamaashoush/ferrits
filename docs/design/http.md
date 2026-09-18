@@ -245,10 +245,20 @@ The init is `method`, `headers`, `body` (a string, bytes, an `ArrayBuffer`, a
 parts it was made from, because `stream()` yields one chunk per part and a
 slice keeps the parts it spans. A failed `fetch` says what went wrong in its
 message where node says `fetch failed` and puts the detail on `cause`, there
-being one `Error` class here with no `cause`. Refused by name: `formData()`,
-which needs the multipart encoder over a multi-map, and `redirect: "error"`,
-which would need a rejection this cannot tell from a failure. `node:url`'s
-`fileURLToPath` and `pathToFileURL` are built, with node's three refusals.
+being one `Error` class here with no `cause`. `redirect: "error"` fails the
+request the moment a redirect's head arrives, as `unexpected redirect`. A
+`FormData` body goes as the multipart undici writes, under a boundary of
+undici's shape carried by the media type, a string's line endings as CRLF
+and a file's name and type in its part, and `formData()` reads one back off
+either message, multipart by its boundary or urlencoded, rejecting anything
+else with node's words (`runtime/formdata.c`, `tests/conformance/fetch_form_data.ts`).
+A built `Request` keeps `redirect`, `signal` and the standard's policy
+words, each checked against its list where it is written, and
+`fetch(request)` reads the first two off it where the call gave neither.
+`abort()` with no reason and `AbortSignal.timeout` carry node's two errors
+([concurrency.md](concurrency.md)); a `Headers` walks with `for...of` as
+its `entries()` do. `node:url`'s `fileURLToPath` and `pathToFileURL` are
+built, with node's three refusals.
 
 ## The six modules the frameworks stop on
 
@@ -337,6 +347,6 @@ HTTP/3, which is the nghttp2 argument again with ngtcp2 and picotls or quicly,
 plus a UDP path in the poller. It is a larger argument as well: QUIC is its own
 transport rather than a framing over the socket that is here, and it wants a
 connection demultiplexed by connection id over one descriptor, which is the
-opposite of every assumption in `runtime/net.c`. `formData()` and `FormData`. The reviver.
+opposite of every assumption in `runtime/net.c`. The reviver's `context`.
 Node's event-shaped HTTP/2 server. And the response reuse above, once its
 counts are worked out and measured.

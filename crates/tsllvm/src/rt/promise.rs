@@ -68,6 +68,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // one of those may throw. Claiming otherwise deletes the landing pad and
     // the releases on it from every frame between here and the handler.
     rt("ts_signal_abort", "void", &["ptr", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_signal_abort_default", "void", &["ptr"], Flag::LOOP),
+    rt("ts_signal_aborted_default", "ptr", &[], Flag::LOOP),
+    rt("ts_signal_timeout", "ptr", &["double"], Flag::LOOP),
     // Registering one is a store into a list and calls nothing back.
     // The two statics that answer a signal nothing owns a controller for.
     // Neither claims `NOUNWIND`: both end in `ts_signal_abort`, which runs the
