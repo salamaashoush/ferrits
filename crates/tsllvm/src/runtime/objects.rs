@@ -81,23 +81,24 @@ pub fn version_define() -> String {
 
 /// The node this compiler answers `process.versions.node` with.
 ///
-/// A compatibility claim rather than a boast, and the same one bun and deno
-/// make: both report `26.3.0` beside their own key, so a cross-runtime program
-/// that compares this against a floor lands in the same bucket as the other
-/// two node-compatible runtimes rather than in one of its own.
+/// A compatibility claim rather than a boast: the version whose API surface a
+/// program may expect here, which is how such a program asks whether that
+/// surface is present rather than whose binary is running. It is a floor a
+/// cross-runtime library reads to pick its node branch, and answering
+/// `undefined`, which this used to, sent every one of them into the browser
+/// branch, which is the surface supported least here.
 ///
-/// Reporting it at all is the point. The field is how such a program asks
-/// whether the node API surface is present, not whose binary is running.
-/// Answering `undefined`, which this used to, sent every one of them past its
-/// bun, deno and node branches into the browser branch, which is the surface
-/// supported least here.
+/// It sits above bun's and deno's own claim, which is still `26.3.0`: this
+/// compiler's node surface has moved past that, so the claim moves with it
+/// rather than being pinned to whatever the other two report. A floor check
+/// against it still passes for anything `26.3` or older.
 ///
 /// It is deliberately not `mise.toml`'s pin. That pin says which node
 /// `just conformance` compares output against, which is a question about the
 /// test bench; this says which node's API a program may expect, which is a
-/// question about the runtime. Tying them would move this every time the
-/// bench moved.
-pub const NODE_COMPAT: &str = "26.3.0";
+/// question about the runtime. The bench is a superset, node 26.8, so a
+/// program that matches this claim matches it there too.
+pub const NODE_COMPAT: &str = "26.7.0";
 
 pub fn node_version_define() -> String {
     format!("-DTSLLVM_NODE_VERSION=\"{NODE_COMPAT}\"")
