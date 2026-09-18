@@ -1450,8 +1450,9 @@ uint64_t ts_map_slot_unknown(TsMap *m, const uint64_t *slot) {
       value = ts_alloc_raw(8, TS_OBJ_PLAIN);
       memcpy(value, &bits, sizeof bits);
       return (uint64_t)(uintptr_t)tsi_unknown(value, TSI_UNK_NUM);
+    // The singleton under its tag: bare, its low bits are `null`'s.
     case TSI_ANY_BOOL:
-      return (uint64_t)(uintptr_t)(bits ? tsi_unknown_true : tsi_unknown_false);
+      return (uint64_t)(uintptr_t)tsi_unknown(bits ? tsi_unknown_true : tsi_unknown_false, TSI_UNK_BOOL);
     case TSI_ANY_STR: kind = TSI_UNK_STR; break;
     case TSI_ANY_ARR: kind = TSI_UNK_ARR; break;
     case TSI_ANY_REC: kind = TSI_UNK_REC; break;
@@ -1907,6 +1908,22 @@ static TsArray *map_keys(TsMap *m, int all) {
 TsArray *ts_map_keys(TsMap *m) { return map_keys(m, 0); }
 TsArray *ts_map_own_names(TsMap *m) { return map_keys(m, 1); }
 
+static uint64_t map_key_unknown(const TsMap *m, const MapEntry *e);
+
+// The keys as `unknown`s, for a walk whose type said nothing of them: what a
+// `Set<any>` narrowed out of an `unknown` by `instanceof` hands `for...of`.
+// Each is boxed by what the table holds, since the type did not say.
+TsArray *ts_map_keys_unknown(TsMap *m) {
+  TsArray *a = ts_array_new(TS_PTR, 0, tsi_unknown_ops);
+  for (int64_t i = 0; i < m->used; i++) {
+    if (!m->entries[i].live || !m->entries[i].enumerable) continue;
+    void *slot = ts_array_push_slot(a);
+    uint64_t key = map_key_unknown(m, &m->entries[i]);
+    ts_store_ptr(slot, (void *)(uintptr_t)key);
+  }
+  return a;
+}
+
 static uint32_t record_index(TsString *key) {
   int64_t len = key->len;
   if (len == 0) return UINT32_MAX;
@@ -2019,6 +2036,11 @@ int64_t ts_map_walk_next(TsMap *m, int64_t pos) {
 }
 
 double *ts_map_walk_kn(TsMap *m, int64_t pos) { return &m->entries[pos].kn; }
+
+// The key and the value at a position as `unknown`s the caller owns, boxed
+// by what the table holds, for a walk whose type said nothing of them.
+uint64_t ts_map_walk_key_unknown(TsMap *m, int64_t pos) { return map_key_unknown(m, &m->entries[pos]); }
+uint64_t ts_map_walk_val_unknown(TsMap *m, int64_t pos) { return ts_map_slot_unknown(m, &m->entries[pos].val); }
 TsString **ts_map_walk_ks(TsMap *m, int64_t pos) { return &m->entries[pos].ks; }
 uint64_t *ts_map_walk_val(TsMap *m, int64_t pos) { return &m->entries[pos].val; }
 
@@ -2414,7 +2436,42 @@ typedef struct {
   // target: a `call_indirect` checks it.
   uint64_t (*box)(double, void *, uint64_t);
   int32_t values;
+  // Which halves the callback was compiled to read as an `unknown`: bit zero
+  // the key, bit one the value. A `Map<any, any>` is what a table narrowed
+  // out of an `unknown` by `instanceof` reads as, and the table itself may
+  // hold anything: its keys as strings, its values as doubles. The callback
+  // knows only what the type said, so the entry is boxed here by what the
+  // table says it holds, which is the one place both are known.
+  int32_t boxed;
 } TsMapCursor;
+
+// A key as an `unknown` the caller owns, for a callback that reads one. A
+// key that is one already is handed over as it is, with a reference.
+static uint64_t map_key_unknown(const TsMap *m, const MapEntry *e) {
+  const TsElemOps *ops = m->kops;
+  if (m->key_kind == TS_MAP_KEY_STR) {
+    ts_str_dup(e->ks);
+    return (uint64_t)(uintptr_t)tsi_unknown(e->ks, TSI_UNK_STR);
+  }
+  if (m->key_kind == TS_MAP_KEY_NUM) {
+    int any = ops ? ops->any : TSI_ANY_F64;
+    if (any == TSI_ANY_BOOL) {
+      return (uint64_t)(uintptr_t)tsi_unknown(e->kn != 0 ? tsi_unknown_true : tsi_unknown_false, TSI_UNK_BOOL);
+    }
+    uint64_t bits;
+    memcpy(&bits, &e->kn, sizeof bits);
+    if (any == TSI_ANY_OPT_NUM) {
+      if (bits == TS_OPT_NUM_UNDEF) return 0;
+      if (bits == TS_OPT_NUM_NULL) return (uint64_t)(uintptr_t)tsi_null;
+    }
+    void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
+    memcpy(cell, &e->kn, sizeof e->kn);
+    return (uint64_t)(uintptr_t)tsi_unknown(cell, TSI_UNK_NUM);
+  }
+  if (ops && ops->dup) ops->dup(e->ks);
+  if (ops && ops->any == TSI_ANY_UNKNOWN) return (uint64_t)(uintptr_t)e->ks;
+  return (uint64_t)(uintptr_t)ts_exc_unknown_of(e->ks, ops);
+}
 
 static int32_t map_cursor_next(void *state, int64_t position, uint64_t *value) {
   TsMapCursor *cursor = state;
@@ -2426,12 +2483,27 @@ static int32_t map_cursor_next(void *state, int64_t position, uint64_t *value) {
     cursor->position = at;
     cursor->yielded = position;
   }
+  int keys_boxed = (cursor->boxed & 1)
+                   && !(map->key_kind == TS_MAP_KEY_OBJ && map->kops && map->kops->any == TSI_ANY_UNKNOWN);
+  int values_boxed = (cursor->boxed & 2) && map->vops && map->vops->any != TSI_ANY_UNKNOWN;
   while (cursor->position < map->used) {
     MapEntry *entry = &map->entries[cursor->position++];
     if (!entry->live) continue;
-    if (cursor->values && map->vops && map->vops->dup)
-      map->vops->dup((void *)(uintptr_t)entry->val);
-    *value = cursor->box(entry->kn, entry->ks, entry->val);
+    // The callback borrows the key and takes a reference to what it keeps,
+    // so a boxed one is let go once it has answered.
+    void *key = entry->ks;
+    uint64_t owned_key = 0;
+    if (keys_boxed) {
+      owned_key = map_key_unknown(map, entry);
+      key = (void *)(uintptr_t)owned_key;
+    }
+    uint64_t val = entry->val;
+    if (cursor->values) {
+      if (values_boxed) val = ts_map_slot_unknown(map, &entry->val);
+      else if (map->vops && map->vops->dup) map->vops->dup((void *)(uintptr_t)val);
+    }
+    *value = cursor->box(entry->kn, key, val);
+    if (owned_key && tsi_unknown_ops && tsi_unknown_ops->drop) tsi_unknown_ops->drop((void *)(uintptr_t)owned_key);
     cursor->yielded++;
     return 1;
   }
@@ -2449,25 +2521,33 @@ static const TsIterSource map_cursor_source = {
 };
 
 static TsIter *map_iter(TsMap *map, uint64_t (*box)(double, void *, uint64_t),
-                        const TsElemOps *elements, int32_t values) {
+                        const TsElemOps *elements, int32_t values, int32_t boxed) {
   TsIter *iterator = tsi_iter_source_new(&map_cursor_source, elements);
   TsMapCursor *cursor = tsi_iter_source_state(iterator);
-  *cursor = (TsMapCursor){ map, 0, 0, box, values };
+  *cursor = (TsMapCursor){ map, 0, 0, box, values, boxed };
   map->iterators++;
   ts_map_dup(map);
   return iterator;
 }
 
 TsIter *ts_map_iter(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements) {
-  return map_iter(map, box, elements, 1);
+  return map_iter(map, box, elements, 1, 0);
 }
 
 TsIter *ts_map_iter_values(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements) {
-  return map_iter(map, box, elements, 1);
+  return map_iter(map, box, elements, 1, 0);
 }
 
 TsIter *ts_map_iter_keys(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements) {
-  return map_iter(map, box, elements, 0);
+  return map_iter(map, box, elements, 0, 0);
+}
+
+// The cursor for a callback that reads a half as an `unknown`: `boxed` says
+// which, and `values` whether the value travels at all. Its own entry so
+// that a program walking a typed table never pays for the `unknown` layout.
+TsIter *ts_map_iter_boxed(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements,
+                          int32_t values, int32_t boxed) {
+  return map_iter(map, box, elements, values, boxed);
 }
 
 static void iter_clear_current(TsIter *it) {

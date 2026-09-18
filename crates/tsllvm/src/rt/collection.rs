@@ -42,6 +42,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_record_values", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_record_own_names", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_map_keys", "ptr", &["ptr"], Flag::NOUNWIND),
+    // The same as `unknown`s, and one entry's halves the same way, for a walk
+    // over a table whose type said nothing of what it holds: the table says.
+    rt("ts_map_keys_unknown", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_map_walk_key_unknown", "i64", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_map_walk_val_unknown", "i64", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_map_values", "ptr", &["ptr"], Flag::NOUNWIND),
     // The walk in place a `for...of` over a table is: the next live position
     // and the three fields of the entry there, each an interior pointer that

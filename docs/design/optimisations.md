@@ -442,6 +442,19 @@ the map is a `Map<any, any>`, the runtime reads the slot as a number by what
 its values are, `ts_map_slot_read_number`, and answers a third spare NaN for
 anything else, which is the cast's own failure.
 
+**A walk over a `Map<any, any>` boxes by what the table holds.** The type is
+what `instanceof` narrows an `unknown` to, and the table itself was made with
+whatever it was made with: string keys, doubles, booleans, objects. A cursor
+compiled for `any` reads a key as a tagged word, which a `TsString *` is not,
+so `[...m.keys()]` answered `null` and a number key was a crash. The cursor,
+the dense snapshots and the entry walk now take a `boxed` word saying which
+halves the callback reads as `unknown`s, and box those by the table's own
+kinds, `ts_map_iter_boxed` and `ts_map_walk_key_unknown` being the entries;
+`Object.fromEntries` over one walks rather than copies. A typed table pays
+nothing: the plain entries keep their signatures and the `unknown` layout
+is handed over only where a boxed entry is reached.
+`tests/conformance/collection_narrowed_iteration.ts`.
+
 **A binding nothing writes keeps its narrowing.** Reading a flow-narrowed
 `unknown` tested the tag again at every use, because `convert` cannot tell a
 narrowed read from an `any` written where a type is wanted. A binding with no

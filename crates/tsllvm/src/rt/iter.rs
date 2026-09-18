@@ -35,6 +35,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // callback builds the element the type names rather than an `unknown`.
     rt("ts_map_iter_values", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_map_iter_keys", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    // The cursor for a callback reading a key or a value as an `unknown`,
+    // which the table may not hold as one: it boxes by what the table holds.
+    rt("ts_map_iter_boxed", "ptr", &["ptr", "ptr", "ptr", "i32", "i32"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_iter_rest", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_iter_next_slot", "ptr", &["ptr"], Flag::NOUNWIND),
     // Where a chain leaves the iterator it walked, which is as far as it read

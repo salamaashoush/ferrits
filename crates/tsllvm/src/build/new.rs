@@ -1628,9 +1628,14 @@ impl<'a> Builder<'a> {
             };
             let kind = crate::build::lower::collection::key_kind(&kty);
             // An object key is counted like any other thing the map holds, so
-            // it needs its operations; a number or a string needs none.
+            // it needs its operations; a number or a string needs none. A
+            // boolean is kept as a number and carries its operations anyway,
+            // which is how a walk that reads the keys as `unknown`s knows to
+            // answer `true` and not `1`.
             let kops = if kind == 2 {
                 self.runtime_array(&kty, "a map's keys", n.span)?;
+                elem_ops_operand(&kty)
+            } else if kty.is_bool() {
                 elem_ops_operand(&kty)
             } else {
                 Operand::Const(Const::Undef)

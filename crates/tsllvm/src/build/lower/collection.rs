@@ -223,6 +223,14 @@ impl<'a> Builder<'a> {
     /// number key is the double in `kn`, and every other kind is the word in
     /// `ks`, which is the key as the program holds it.
     fn walk_key(&mut self, recv: &Operand, at: Operand, kty: &Ty) -> Operand {
+        // A type that says nothing of the key is a table narrowed out of an
+        // `unknown`, whose keys are whatever the table holds: the runtime
+        // boxes each by what that is, and hands it over owned.
+        if matches!(kty.inner(), Ty::Unknown | Ty::Any) {
+            let call = self.rt_call("ts_map_walk_key_unknown", vec![recv.clone(), at], Ty::Num, Repr::Int);
+            let bits = self.into_temp(call, Ty::Num, Repr::Int);
+            return self.into_temp(RValue::FromBits(bits, kty.clone()), kty.clone(), Repr::F64);
+        }
         // An optional number's table is keyed by objects for the table's
         // purposes, and its key is still the double in `kn`: see `map_key`.
         let optional_number = matches!(kty, Ty::Opt(inner, _) if inner.is_num());
@@ -251,6 +259,11 @@ impl<'a> Builder<'a> {
     /// slot: a counted value as itself, anything else as the bits the store
     /// wrote.
     fn walk_val(&mut self, recv: &Operand, at: Operand, vty: &Ty) -> Operand {
+        if matches!(vty.inner(), Ty::Unknown | Ty::Any) {
+            let call = self.rt_call("ts_map_walk_val_unknown", vec![recv.clone(), at], Ty::Num, Repr::Int);
+            let bits = self.into_temp(call, Ty::Num, Repr::Int);
+            return self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64);
+        }
         let held = crate::rc::runtime_counts(vty);
         let (slot_ty, slot_repr) = if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
         let slot = self.slot_temp(slot_ty, slot_repr, recv);
@@ -1567,6 +1580,12 @@ impl WalkItem {
 /// because hashing and comparing them are different operations: a number by
 /// value, a string by its bytes, and anything else by identity, which is what
 /// the specification says two objects are equal by.
+/// The helper that snapshots a set's members as an array: the keys as they
+/// are, or boxed by what the table holds where the type said nothing of them.
+pub(in crate::build) fn set_snapshot(elem: &Ty) -> &'static str {
+    if matches!(elem.inner(), Ty::Unknown | Ty::Any) { "ts_map_keys_unknown" } else { "ts_map_keys" }
+}
+
 pub(in crate::build) fn key_kind(kty: &Ty) -> i64 {
     match kty {
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 1,

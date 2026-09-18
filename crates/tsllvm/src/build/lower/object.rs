@@ -967,10 +967,41 @@ pub fn from_entries<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
     // A `Map<string, V>` is the same runtime object a `Dict` is, so this is
     // the table's own shape copied with a reference taken on every key and
     // value rather than a walk that reinserts each.
-    if matches!(at.inner(), Ty::Map(..)) {
-        let m = b.materialise(rv, at, ar);
-        let out = b.rt_call("ts_dict_from_map", vec![m], cx.ty.clone(), Repr::F64);
-        return Ok((out, cx.ty.clone(), Repr::F64));
+    //
+    // Not where the type says nothing of the keys or the values: that is a
+    // table narrowed out of an `unknown`, which holds whatever it holds, so
+    // its entries are walked, each boxed by what the table says, the key
+    // taking its string form as any key of an object does.
+    if let Ty::Map(k, v) = at.inner().clone() {
+        let any = |t: &Ty| matches!(t.inner(), Ty::Unknown | Ty::Any);
+        let m = b.materialise(rv, at.clone(), ar);
+        if !any(&k) && !any(&v) {
+            let out = b.rt_call("ts_dict_from_map", vec![m], cx.ty.clone(), Repr::F64);
+            return Ok((out, cx.ty.clone(), Repr::F64));
+        }
+        let pair = Ty::tuple(vec![(*k).clone(), (*v).clone()]);
+        let Some(&ti) = b.a.tuple_shape.get(&[(*k).clone(), (*v).clone()][..]) else {
+            return err(b.file, cx.span, "this pair has no layout");
+        };
+        let entries = b.map_entries(m, &k, &v, cx.span)?;
+        let pairs = b.into_temp(entries, Ty::Array(Box::new(pair.clone())), Repr::F64);
+        let Some(base) = pairs.local() else {
+            return err(b.file, cx.span, "an `Object.fromEntries` argument has to be in a local");
+        };
+        let rv = b.dict_new(&vty, cx.ty.clone());
+        let d = b.into_temp(rv, cx.ty.clone(), Repr::F64);
+        b.each_index(&pairs, |b, index| {
+            let item = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), pair.clone(), Repr::F64);
+            let Some(pbase) = item.local() else { return err(b.file, cx.span, "a pair has to be in a local") };
+            let name = b.into_temp(RValue::Load(Place::Field { base: pbase, index: 0, owner: FieldOwner::Tuple(ti) }), (*k).clone(), Repr::F64);
+            let key = b.to_string_op(name, &k, Repr::F64, cx.span)?;
+            let load = RValue::Load(Place::Field { base: pbase, index: 1, owner: FieldOwner::Tuple(ti) });
+            let (rv, t, r) = b.convert(load, (*v).clone(), Repr::F64, &vty, Repr::F64);
+            let value = b.materialise(rv, t, r);
+            b.dict_set(d.clone(), key, value);
+            Ok(())
+        })?;
+        return Ok((RValue::Use(d), cx.ty, Repr::F64));
     }
     let Ty::Array(pair) = at.inner().clone() else {
         return err(b.file, cx.span, format!("`Object.fromEntries` needs an array of pairs, got `{at}`"));

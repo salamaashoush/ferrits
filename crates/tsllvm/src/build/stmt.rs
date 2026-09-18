@@ -1556,7 +1556,7 @@ impl<'a> Builder<'a> {
             Ty::Set(e) => {
                 self.runtime_array(&e, "iterating", span)?;
                 let arr = Ty::Array(e.clone());
-                let rv = self.rt_call("ts_map_keys", vec![subject], arr.clone(), Repr::F64);
+                let rv = self.rt_call(crate::build::lower::collection::set_snapshot(&e), vec![subject], arr.clone(), Repr::F64);
                 (self.materialise(rv, arr, Repr::F64), *e)
             }
             Ty::Str => {
@@ -1800,8 +1800,9 @@ impl<'a> Builder<'a> {
             // is the same dense snapshot `values()` and `entries()` build.
             Ty::Set(e) => {
                 self.runtime_array(&e, "iterating", s.span)?;
+                let helper = crate::build::lower::collection::set_snapshot(&e);
                 let arr_ty = Ty::Array(e);
-                let rv = self.rt_call("ts_map_keys", vec![subject], arr_ty.clone(), Repr::F64);
+                let rv = self.rt_call(helper, vec![subject], arr_ty.clone(), Repr::F64);
                 let v = self.materialise(rv, arr_ty.clone(), Repr::F64);
                 (v, arr_ty)
             }

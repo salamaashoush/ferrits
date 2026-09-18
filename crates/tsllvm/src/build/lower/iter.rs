@@ -245,14 +245,22 @@ impl<'a> Builder<'a> {
         };
         let keys_only = is_set || walk == Walk::Keys;
         let callback = self.map_view_callback(cty, walk, &kty, &vty, is_set, span)?;
-        let helper = if keys_only { "ts_map_iter_keys" } else { "ts_map_iter_values" };
         let out = Ty::Iter(Box::new(elem.clone()));
-        let rv = self.rt_call(
-            helper,
-            vec![recv, Operand::Const(Const::FnRef(callback)), Operand::Const(Const::ValueOps(elem))],
-            out.clone(),
-            Repr::F64,
-        );
+        // Which halves the callback reads as an `unknown`, which the table
+        // may not hold as one: `TsMapCursor::boxed` has the rest.
+        let any = |t: &Ty| matches!(t.inner(), Ty::Unknown | Ty::Any);
+        let boxed = i64::from(any(&kty)) | (i64::from(!keys_only && any(&vty)) << 1);
+        let mut args = vec![recv, Operand::Const(Const::FnRef(callback)), Operand::Const(Const::ValueOps(elem))];
+        let helper = if boxed != 0 {
+            args.push(Operand::Const(Const::Int(i64::from(!keys_only))));
+            args.push(Operand::Const(Const::Int(boxed)));
+            "ts_map_iter_boxed"
+        } else if keys_only {
+            "ts_map_iter_keys"
+        } else {
+            "ts_map_iter_values"
+        };
+        let rv = self.rt_call(helper, args, out.clone(), Repr::F64);
         Ok((rv, out))
     }
 
@@ -986,9 +994,10 @@ impl<'a> Builder<'a> {
         if let Ty::Set(elem) = t.inner().clone() {
             let set = self.materialise(rv, t, r);
             self.runtime_array(&elem, "iterating a Set", e.span())?;
+            let helper = super::collection::set_snapshot(&elem);
             let of = Ty::Array(elem);
-            self.used_rt.insert("ts_map_keys");
-            let snap = self.rt_call_args("ts_map_keys", vec![set]);
+            self.used_rt.insert(helper);
+            let snap = self.rt_call_args(helper, vec![set]);
             let snap = self.into_temp(snap, of.clone(), Repr::F64);
             let (rv, t, r) = self.convert(RValue::Use(snap), of, Repr::F64, arr, Repr::F64);
             return Ok(self.materialise(rv, t, r));

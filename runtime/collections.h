@@ -79,6 +79,9 @@ double *ts_map_walk_kn(TsMap *m, int64_t pos);
 TsString **ts_map_walk_ks(TsMap *m, int64_t pos);
 uint64_t *ts_map_walk_val(TsMap *m, int64_t pos);
 uint64_t ts_map_slot_unknown(TsMap *m, const uint64_t *slot);
+TsArray *ts_map_keys_unknown(TsMap *m);
+uint64_t ts_map_walk_key_unknown(TsMap *m, int64_t pos);
+uint64_t ts_map_walk_val_unknown(TsMap *m, int64_t pos);
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks);
 // Borrow a value, retaining it before releasing the previous entry.
 void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits);
@@ -160,6 +163,12 @@ TsIter *ts_iter_new(TsArray *a);
 TsIter *ts_map_iter(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements);
 TsIter *ts_map_iter_values(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements);
 TsIter *ts_map_iter_keys(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements);
+// The same where the callback reads a half as an `unknown`: `boxed` says
+// which, bit zero the key and bit one the value, and the cursor boxes those
+// by what the table holds, which a `Map<any, any>` narrowed out of an
+// `unknown` needs.
+TsIter *ts_map_iter_boxed(TsMap *map, uint64_t (*box)(double, void *, uint64_t), const TsElemOps *elements,
+                          int32_t values, int32_t boxed);
 void ts_iter_dup(TsIter *it);
 void ts_iter_drop(TsIter *it);
 

@@ -1108,7 +1108,7 @@ impl<'a> Builder<'a> {
                             // the whole of what a set has to hand over.
                             Ty::Set(el) => {
                                 self.runtime_array(el, "Array.from", m.span)?;
-                                self.rt_call("ts_map_keys", vec![o], ty.clone(), repr)
+                                self.rt_call(crate::build::lower::collection::set_snapshot(el), vec![o], ty.clone(), repr)
                             }
                             // A typed array's payload is its width and an
                             // ordinary array's is a `number`, so this is a

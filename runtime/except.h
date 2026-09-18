@@ -53,6 +53,10 @@ void *tsi_error_named(const char *name, const char *message);
 void *ts_current_exc(void);
 // The same value as an `unknown`, which is what an unannotated `catch` binds.
 void *ts_current_exc_unknown(void);
+// A value as the `unknown` its element operations say it is, the reference
+// handed over travelling in the tagged word. A cursor over a table whose type
+// said nothing of its keys uses it for the same reason a handler does.
+void *ts_exc_unknown_of(void *v, const TsElemOps *ops);
 
 void ts_discard_exc(void);
 
