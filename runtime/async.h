@@ -55,6 +55,12 @@ void ts_signal_drop(TsSignal *s);
 void tsi_timer_cancel(TsPromise *p);
 TsPromise *ts_timer(double ms);
 
+// A handle that keeps the loop up on its own, the way node's open socket
+// does whether or not it is being read: taken while the handle is open and
+// `ref`'d, given back when it closes or `unref`s.
+void tsi_loop_ref(void);
+void tsi_loop_unref(void);
+
 // `setImmediate` and the handle it answers, which is node's `Immediate` and
 // not its `Timeout`: each clear takes only its own kind there, so the two
 // cannot be one type here either.

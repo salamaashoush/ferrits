@@ -431,6 +431,11 @@ typedef struct TsLoop {
   // because it is asked at every one of the places that decide whether there
   // is any work left.
   int64_t imm_refed;
+  // Handles that keep the loop up on their own, which is node's rule for a
+  // socket that is open: it need not be registered with the poller, a
+  // paused one being registered for nothing, and it still holds the
+  // process until it is closed or `unref`'d. `tsi_loop_ref` and its pair.
+  int64_t handles;
   int64_t live_tasks;
   // The pending timers, as a four-ary min-heap on (due_ms, seq).
   //
@@ -1530,7 +1535,7 @@ static void await_settled(TsPromise *p) {
     }
 #else
     if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
-        && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
+        && !lp->poll.watched && !lp->handles && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
 #endif
@@ -1696,6 +1701,9 @@ static int64_t timers_live(TsLoop *lp) {
 // the promise can: a scan that finds nothing means it fired, which is the
 // answer rather than a use after free. The heap is small and this happens once
 // per cancelled timer, so the scan is not worth a second index to get wrong.
+void tsi_loop_ref(void) { cur_loop()->handles++; }
+void tsi_loop_unref(void) { cur_loop()->handles--; }
+
 void tsi_timer_cancel(TsPromise *p) {
   TsLoop *lp = cur_loop();
   for (int64_t i = 0; i < lp->ntimers; i++) {
@@ -1972,7 +1980,7 @@ static void pump_once(int block) {
   // order and is what returning to the top of the pump gives.
   if (lp->imm_head && run_one_immediate(lp)) return;
   if (!lp->tick_head && !immediates_live(lp) && !timers_live(lp) && !lp->poll.watched
-      && !tsi_pool_outstanding(&lp->pool))
+      && !lp->handles && !tsi_pool_outstanding(&lp->pool))
     return;
   // The root of the heap is the earliest. With no timer at all the wait is
   // open-ended, which only happens once something is registered.
@@ -2506,7 +2514,7 @@ int64_t ts_promise_any_wait(TsArray *ps) {
     }
 #else
     if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
-        && !lp->poll.watched && !tsi_pool_outstanding(&lp->pool))
+        && !lp->poll.watched && !lp->handles && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
 #endif

@@ -243,6 +243,27 @@ struct TsHttp {
   size_t pending_off;
   size_t pending_cap;
   int32_t closing;
+  // Node's four timeouts, on a listener, in milliseconds with 0 for none:
+  // how long an idle keep-alive connection is kept, how long a busy one may
+  // go without a byte moving before `timeout` fires, and how long a request
+  // may take to arrive, its head and the whole of it. Enforced by a sweep a
+  // second while any connection is open, which `sweep` is the timer for,
+  // rather than by a timer per connection: a timer armed per request is an
+  // allocation on the path every request takes, and a second's slack on a
+  // five-second timeout is what node's own timers have too.
+  double keep_alive_timeout;
+  double timeout;
+  double headers_timeout;
+  double request_timeout;
+  TsPromise *sweep;
+  TsListener *on_timeout;
+  TsListener *on_connection;
+  // On a connection: when a byte last moved either way, when the request
+  // now arriving started, 0 between requests, and whether a response has
+  // gone out on it, which is what makes an idle one a keep-alive one.
+  double last_active;
+  double request_started;
+  int32_t served;
   // On a listener: node's `close` was called, so no connection is accepted,
   // the idle ones were closed and the busy ones close as they finish, and the
   // last one to go is what fires `close` and settles `done`.
@@ -321,6 +342,8 @@ struct TsHttp {
 
 static void http_shut(TsHttp *h);
 static void held_leave(TsHttp *h);
+static void sweep_cancel(TsHttp *s);
+static int conn_idle(const TsHttp *c);
 
 void ts_http_dup(void *p) {
   TsHttp *h = p;
@@ -349,6 +372,7 @@ void ts_http_drop(void *p) {
   if (h->done) ts_promise_drop(h->done);
   if (h->server) ts_http_drop(h->server);
   if (h->req) ts_msg_drop(h->req);
+  sweep_cancel(h);
   free(h->partial);
   free(h->pending);
   free(h->body_buf);
@@ -358,12 +382,36 @@ void ts_http_drop(void *p) {
 
 TS_ELEM_OPS(ts_elem_http, void, ts_http_dup, ts_http_drop);
 
+static void sweep_cancel(TsHttp *s);
+static void sweep_arm(TsHttp *s);
+
+// The coarse monotonic clock where the platform has one: a sweep compares
+// stamps a second apart and the read is on the path every request takes.
+static double http_now_ms(void) {
+  struct timespec t;
+#ifdef CLOCK_MONOTONIC_COARSE
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
+#else
+  clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
+  return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+
 static TsHttp *http_new(int fd, int32_t role) {
   TsHttp *h = ts_alloc((int64_t)sizeof(TsHttp));
   h->rc = 1;
   h->kind = TS_OBJ_HTTP;
   h->fd = fd;
   h->role = role;
+  if (role == ROLE_LISTEN) {
+    // Node's defaults: five seconds idle, no busy timeout, a minute for a
+    // head and five minutes for a request.
+    h->keep_alive_timeout = 5000;
+    h->headers_timeout = 60000;
+    h->request_timeout = 300000;
+  } else {
+    h->last_active = http_now_ms();
+  }
   return h;
 }
 
@@ -801,7 +849,15 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
   }
   if (!res->srv || !res->srv->no_date) cork_put(date_line, date_len);
   if (keep_alive) {
-    CORK_LIT("Connection: keep-alive\r\nKeep-Alive: timeout=5\r\n");
+    // The seconds node advertises are `keepAliveTimeout`'s, and none where
+    // it is off, which is what node writes then.
+    CORK_LIT("Connection: keep-alive\r\n");
+    double secs = c->server ? c->server->keep_alive_timeout / 1000 : 5;
+    if (secs > 0) {
+      CORK_LIT("Keep-Alive: timeout=");
+      cork_used += put_uint(shared_cork + cork_used, (uint64_t)secs);
+      CORK_LIT("\r\n");
+    }
   } else {
     CORK_LIT("Connection: close\r\n");
   }
@@ -1237,10 +1293,22 @@ static void body_release(TsHttp *c) {
 // than having its own overwritten.
 // The view `req.socket` answers, one per connection so that every request on
 // it and its response answer the same object, as node's do.
+// `destroy` on the view: the connection goes, and the poller's next word
+// about it is what frees the rest.
+static void conn_view_destroy(void *p) {
+  TsHttp *c = p;
+  ts_http_dup(c);
+  http_shut(c);
+  ts_http_drop(c);
+}
+
 static void *conn_socket(void *p, TsMessage *m) {
   TsHttp *c = p;
   (void)m;
-  if (!c->socket_view) c->socket_view = tsi_watch_view(c->fd);
+  if (!c->socket_view) {
+    c->socket_view = tsi_watch_view(c->fd);
+    tsi_watch_view_owner(c->socket_view, c, conn_view_destroy);
+  }
   ts_watch_dup(c->socket_view);
   return c->socket_view;
 }
@@ -2054,6 +2122,8 @@ static void conn_readable(TsHttp *c) {
       return;
     }
     size_t have = pre + (size_t)got;
+    c->last_active = http_now_ms();
+    if (c->request_started == 0) c->request_started = c->last_active;
     // The padding the parser reads into rather than bounds-testing every byte.
     memset(shared_recv + have, 0, RECV_PAD);
     c->partial_len = 0;
@@ -2095,6 +2165,9 @@ static void handler_settled(void *ctx) {
     return;
   }
   int ok = render(c, res, w->keep_alive);
+  c->last_active = http_now_ms();
+  c->request_started = 0;
+  c->served = 1;
   // Node's order once the response has left for the socket, which is now:
   // the callbacks `end` was given, `finish`, the response's `close`, and
   // then the request's, its body having ended before its answer did.
@@ -2197,14 +2270,142 @@ static void listener_readable(TsHttp *s) {
     if (c->conn_next) c->conn_next->conn_at = &c->conn_next;
     s->conns = c;
     c->conn_at = &s->conns;
+    sweep_arm(s);
     // Registered for reading once, for the life of the connection. A server
     // always has somewhere to put the next request, so unlike a plain socket
     // there is nothing to disarm between two of them.
     if (!http_arm(c, TS_POLL_READ)) {
       http_shut(c);
     }
+    // Node's `connection`, handed the socket: the same view `req.socket`
+    // answers, built now only because something asked to be told.
+    if (tsi_listening(s->on_connection) && c->fd >= 0) {
+      void *view = conn_socket(c, NULL);
+      tsi_emit1(&s->on_connection, view);
+    }
     ts_http_drop(c);
   }
+}
+
+// ------------------------------------------------------------- the sweep
+
+typedef struct SweepWait {
+  TsHttp *s;
+  TsPromise *p;
+} SweepWait;
+
+static void sweep_wait_drop(void *p) {
+  SweepWait *w = p;
+  ts_promise_drop(w->p);
+  ts_http_drop(w->s);
+  free(w);
+}
+
+static void sweep_cancel(TsHttp *s) {
+  if (!s->sweep) return;
+  tsi_timer_cancel(s->sweep);
+  ts_promise_drop(s->sweep);
+  s->sweep = NULL;
+}
+
+static void sweep_tick(void *p);
+
+// One tick a second while any connection is open. The timer holds the
+// listener, which is what a server with connections is entitled to anyway.
+static void sweep_arm(TsHttp *s) {
+  if (s->sweep || !s->conns) return;
+  if (!(s->keep_alive_timeout > 0) && !(s->timeout > 0) && !(s->headers_timeout > 0) &&
+      !(s->request_timeout > 0)) {
+    return;
+  }
+  TsPromise *t = ts_timer(1000);
+  s->sweep = t;
+  SweepWait *w = malloc(sizeof *w);
+  if (!w) trap("out of memory arming a server's sweep");
+  w->s = s;
+  ts_http_dup(s);
+  w->p = t;
+  ts_promise_dup(t);
+  tsi_promise_continue(t, sweep_tick, w, sweep_wait_drop);
+}
+
+// What the sweep does to a connection that has run out a timeout, which is
+// node's socket timer read off `_http_server.js`: a connection idle after a
+// response is given `keepAliveTimeout` and node's second of slack, one that
+// is busy or arriving is given `timeout`, and either running out is the
+// server's `timeout` event with the socket, or the connection closed where
+// nothing listens. A request whose head or whole has taken longer than
+// `headersTimeout` or `requestTimeout` is answered 408 and closed.
+static void sweep_tick(void *p) {
+  SweepWait *w = p;
+  TsHttp *s = w->s;
+  if (s->sweep != w->p) return;
+  ts_promise_drop(s->sweep);
+  s->sweep = NULL;
+  if (s->fd < 0 && !s->draining) return;
+  double now = http_now_ms();
+  TsHttp *c = s->conns;
+  while (c) {
+    TsHttp *next = c->conn_next;
+    ts_http_dup(c);
+    int idle = conn_idle(c);
+    int arriving = c->request_started > 0 && !c->waiting;
+    double limit = idle ? (c->served && s->keep_alive_timeout > 0 ? s->keep_alive_timeout + 1000 : 0)
+                        : s->timeout;
+    // Each timer's own deadline, and the earliest that has passed is the
+    // one that fires: node's are separate timers and a second's sweep sees
+    // two at once.
+    double at_quiet = limit > 0 ? c->last_active + limit : 0;
+    double at_head = arriving && s->headers_timeout > 0 && c->partial_len > c->partial_off &&
+                             !c->collecting
+                         ? c->request_started + s->headers_timeout
+                         : 0;
+    double at_request = arriving && s->request_timeout > 0 && c->collecting
+                            ? c->request_started + s->request_timeout
+                            : 0;
+    double due = 0;
+    int what = 0;
+    if (at_quiet > 0 && at_quiet <= now) { due = at_quiet; what = 1; }
+    if (at_head > 0 && at_head <= now && (!due || at_head < due)) { due = at_head; what = 2; }
+    if (at_request > 0 && at_request <= now && (!due || at_request < due)) { what = 2; }
+    if (what == 2) {
+      send_error(c, 408);
+    } else if (what == 1) {
+      c->last_active = now;
+      if (tsi_listening(s->on_timeout)) {
+        void *view = conn_socket(c, NULL);
+        tsi_emit1(&s->on_timeout, view);
+      } else {
+        http_shut(c);
+      }
+    }
+    ts_http_drop(c);
+    c = next;
+  }
+  sweep_arm(s);
+}
+
+// Node's four, readable and writable; `setTimeout(ms[, callback])` is the
+// second with the callback a `timeout` listener.
+double ts_http_keep_alive_timeout(TsHttp *h) { return h->keep_alive_timeout; }
+void ts_http_set_keep_alive_timeout(TsHttp *h, double ms) {
+  h->keep_alive_timeout = ms > 0 ? ms : 0;
+  sweep_arm(h);
+}
+double ts_http_timeout(TsHttp *h) { return h->timeout; }
+void ts_http_set_timeout(TsHttp *h, double ms) {
+  h->timeout = ms > 0 ? ms : 0;
+  sweep_arm(h);
+}
+double ts_http_headers_timeout(TsHttp *h) { return h->headers_timeout; }
+void ts_http_set_headers_timeout(TsHttp *h, double ms) {
+  h->headers_timeout = ms > 0 ? ms : 0;
+  sweep_arm(h);
+}
+double ts_http_request_timeout(TsHttp *h) { return h->request_timeout; }
+void ts_http_set_request_timeout(TsHttp *h, double ms) {
+  h->request_timeout = ms > 0 ? ms : 0;
+  sweep_arm(h);
 }
 
 void tsi_http_event(void *tag, int32_t what, int32_t err) {
@@ -2333,6 +2534,7 @@ static int conn_idle(const TsHttp *c) {
 // at its end.
 static void http_closed(TsHttp *s) {
   s->draining = 0;
+  sweep_cancel(s);
   if (s->done && !ts_promise_settled(s->done)) tsi_promise_settle_void(s->done);
   tsi_emit0(&s->on_close);
   http_events_free(s);
@@ -2531,6 +2733,8 @@ void ts_res_end_bytes(TsMessage *m, TsArray *chunk) {
 // which events a server has and when each fires.
 static void http_events_free(TsHttp *h) {
   tsi_listeners_free(&h->on_request);
+  tsi_listeners_free(&h->on_timeout);
+  tsi_listeners_free(&h->on_connection);
   tsi_listeners_free(&h->on_listening);
   tsi_listeners_free(&h->on_close);
   tsi_listeners_free(&h->on_error);
@@ -2561,6 +2765,8 @@ void *tsi_http_upgrade_owner(const TsHttp *h) { return h->up_owner; }
 void tsi_http_upgrade_only(TsHttp *h) { h->upgrade_only = 1; }
 
 TS_HTTP_ON(ts_http_on_request, on_request)
+TS_HTTP_ON(ts_http_on_timeout, on_timeout)
+TS_HTTP_ON(ts_http_on_connection, on_connection)
 TS_HTTP_ON(ts_http_on_listening, on_listening)
 TS_HTTP_ON(ts_http_on_close, on_close)
 TS_HTTP_ON(ts_http_on_error, on_error)

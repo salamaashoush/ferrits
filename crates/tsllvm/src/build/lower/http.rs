@@ -449,6 +449,35 @@ pub fn add_trailers<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
 
+/// `server.setTimeout(ms[, callback])`: `timeout` with the callback a
+/// `timeout` listener, which is what node registers it as.
+pub fn server_set_timeout<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`setTimeout` needs a time in milliseconds");
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+    let ms = b.materialise(rv, t, r);
+    if let Some(cbe) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        let Some(ev) = crate::api::event::find("http.Server.prototype", "timeout", false) else {
+            return err(b.file, cx.span, "`http.Server` has no `timeout` event");
+        };
+        let want = crate::api::event::listener_ty_built(b.a, ev, &cx.recv_ty);
+        let (crv, ct, cr) = b.expr_as(cbe, &want, Repr::F64)?;
+        let cb = b.materialise(crv, ct, cr);
+        let call = b.rt_call(
+            ev.set,
+            vec![recv.clone(), cb, Operand::Const(Const::F64(0f64.to_bits())), Operand::Const(Const::ElemOps(Ty::Num))],
+            Ty::Void,
+            Repr::Int,
+        );
+        b.emit(StmtKind::Eval(call));
+    }
+    let call = b.rt_call("ts_http_set_timeout", vec![recv.clone(), ms], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(recv), cx.recv_ty.clone(), cx.repr))
+}
+
 /// `req.setTimeout(ms[, callback])` on a server's message, which is the
 /// connection's idle time and node sets on the socket: the same call.
 pub fn msg_set_timeout<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

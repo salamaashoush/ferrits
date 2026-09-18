@@ -672,6 +672,42 @@ pub fn creq_get_header<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
     Ok((rv, out, Repr::F64))
 }
 
+pub fn creq_has_header<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let hs = creq_head(b, &cx)?;
+    let name = one_string(b, &cx, "hasHeader")?;
+    let rv = b.rt_call("ts_headers_has", vec![hs, name], Ty::Bool, Repr::Int);
+    Ok((rv, Ty::Bool, Repr::Int))
+}
+
+/// `req.setTimeout(ms[, callback])`: the callback is a `timeout` listener,
+/// which is what node registers it as.
+pub fn creq_set_timeout<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`setTimeout` needs a time in milliseconds");
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+    let ms = b.materialise(rv, t, r);
+    if let Some(cbe) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        let Some(ev) = crate::api::event::find("http.ClientRequest.prototype", "timeout", false) else {
+            return err(b.file, cx.span, "`http.ClientRequest` has no `timeout` event");
+        };
+        let want = crate::api::event::listener_ty_built(b.a, ev, &cx.recv_ty);
+        let (crv, ct, cr) = b.expr_as(cbe, &want, Repr::F64)?;
+        let cb = b.materialise(crv, ct, cr);
+        let call = b.rt_call(
+            ev.set,
+            vec![recv.clone(), cb, Operand::Const(Const::F64(0f64.to_bits())), Operand::Const(Const::ElemOps(Ty::Num))],
+            Ty::Void,
+            Repr::Int,
+        );
+        b.emit(StmtKind::Eval(call));
+    }
+    let call = b.rt_call("ts_creq_set_timeout", vec![recv.clone(), ms], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(recv), cx.recv_ty.clone(), cx.repr))
+}
+
 pub fn creq_remove_header<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let hs = creq_head(b, &cx)?;
     let name = one_string(b, &cx, "removeHeader")?;

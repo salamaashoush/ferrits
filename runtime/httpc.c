@@ -34,7 +34,10 @@
 #include "picohttpparser.h"
 
 #include <math.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
+#include <sys/socket.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -452,10 +455,24 @@ typedef struct HcReq {
   HcAgent *agent;
   int32_t counted;
   char counted_key[320];
+  // `destroy` was called, and `finish` has fired: the two readings node's
+  // request has beside `sent`.
+  int32_t destroyed;
+  int32_t finished;
+  // `setNoDelay` and `setSocketKeepAlive`, kept until the connection is
+  // open where they were called before it was.
+  int32_t no_delay_set;
+  int32_t no_delay;
+  int32_t keep_alive_set;
+  int32_t keep_alive_on;
+  double keep_alive_delay;
   int32_t queued;
   struct HcReq *queue_next;
   int32_t keep;
   int32_t send_host;
+  // Whether the `Host` row in `headers` is the one this client added, so
+  // `setHost: false` can take it out and a redirect can rewrite it.
+  int32_t host_added;
   TsString *auth;
   double timeout;
   TsPromise *timer;
@@ -531,6 +548,8 @@ static void hc_drop(HcReq *r) {
 
 static void hc_start(HcReq *r);
 static void hc_use_agent(HcReq *r, HcAgent *a);
+static void hc_apply_socket_options(HcReq *r);
+static void hc_host_row(HcReq *r);
 
 // A request that was waiting for a connection under `maxSockets` and is no
 // longer waiting, because it got one or because it was given up on.
@@ -868,7 +887,6 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
   int32_t n = tsi_headers_count(r->headers);
   const char *conn = NULL;
   size_t conn_len = 0;
-  int wrote_auth = 0;
   for (int32_t i = 0; i < n; i++) {
     const char *name;
     const char *value;
@@ -878,7 +896,6 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
       conn = value;
       conn_len = vlen;
     }
-    if (hc_fold_eq(name, nlen, "authorization")) wrote_auth = 1;
   }
   int head = r->method->len == 4 && memcmp(m, "HEAD", 4) == 0;
   const char *conn_text = conn ? NULL : (head || !r->keep ? "close" : "keep-alive");
@@ -918,7 +935,14 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
     const char *value;
     size_t nlen, vlen;
     tsi_headers_at(r->headers, i, &name, &nlen, &value, &vlen);
-    if (hc_reserved(name, nlen)) continue;
+    // `fetch` writes `host` itself, first; node's client keeps the row where
+    // the program or the call put it.
+    if (r->wrapped ? hc_reserved(name, nlen)
+                   : (hc_fold_eq(name, nlen, "connection") ||
+                      hc_fold_eq(name, nlen, "content-length") ||
+                      hc_fold_eq(name, nlen, "transfer-encoding"))) {
+      continue;
+    }
     if (hc_fold_eq(name, nlen, "content-type")) typed = 1;
     if (hc_fold_eq(name, nlen, "accept")) wrote_accept = 1;
     else if (hc_fold_eq(name, nlen, "accept-language")) wrote_language = 1;
@@ -956,27 +980,9 @@ static void hc_render(HcReq *r, const char *path, size_t path_len,
     if (!wrote_encoding) hc_puts(a, "accept-encoding: gzip, deflate\r\n");
   } else {
     // Node's own client adds none of the five above and no media type: a
-    // request carries what the program set and nothing else. `setHost: false`
-    // leaves `Host` out, and `auth` is the field node writes after it.
-    if (r->send_host) {
-      hc_puts(a, "Host: ");
-      hc_puts(a, r->host);
-      if (r->port != (r->secure ? 443 : 80)) {
-        hc_puts(a, ":");
-        hc_put_uint(a, (uint64_t)r->port);
-      }
-      hc_puts(a, "\r\n");
-    }
-    if (r->auth && !wrote_auth) {
-      hc_puts(a, "Authorization: Basic ");
-      size_t alen = (size_t)r->auth->len;
-      char *enc = malloc((alen + 2) / 3 * 4 + 1);
-      if (!enc) trap("out of memory starting an HTTP request");
-      tsi_base64_bytes((const unsigned char *)tsi_bytes(r->auth), alen, enc);
-      hc_puts(a, enc);
-      free(enc);
-      hc_puts(a, "\r\n");
-    }
+    // request carries what the program set and nothing else. `Host` and an
+    // `auth`'s `Authorization` are rows of the head already, written above
+    // with the rest.
     hc_puts(a, "Connection: ");
     if (conn_text) hc_puts(a, conn_text);
     else hc_put(a, conn, conn_len);
@@ -1018,6 +1024,13 @@ static void hc_adopt(HcReq *r, const TsUrlParts *parts, TsUrl *keep) {
            r->host, r->port);
   if (r->url) ts_str_drop(r->url);
   r->url = tsi_url_parts_href(keep);
+  if (r->host_added) {
+    TsString *name = ts_str_new_lit("host");
+    ts_headers_delete(r->headers, name);
+    ts_str_drop(name);
+    r->host_added = 0;
+    hc_host_row(r);
+  }
   hc_render(r, parts->path, parts->path_len, parts->query, parts->query_len);
   tsi_url_parts_free(keep);
 }
@@ -1161,7 +1174,10 @@ static void hc_written(void *p) {
   }
   hc_activity(r);
   // Node's `finish`: the request is on the wire, whatever comes back.
-  if (!r->wrapped) tsi_emit0(&r->on_finish);
+  if (!r->wrapped) {
+    r->finished = 1;
+    tsi_emit0(&r->on_finish);
+  }
   hc_read(r);
 }
 
@@ -1742,6 +1758,7 @@ static void hc_connected(void *p) {
   void *w = NULL;
   memcpy(&w, &bits, sizeof w);
   r->watch = w;
+  hc_apply_socket_options(r);
   hc_send(r);
 }
 
@@ -1777,6 +1794,7 @@ static void hc_start(HcReq *r) {
     }
   }
   if (r->watch) {
+    hc_apply_socket_options(r);
     hc_send(r);
     return;
   }
@@ -1925,6 +1943,37 @@ void ts_creq_drop(void *p) {
 
 TS_ELEM_OPS(ts_elem_creq, void, ts_creq_dup, ts_creq_drop);
 
+// Node's `Host` row, written into the head rows when the request is made so
+// that `getHeaders` and `hasHeader` see it, as node's do: after the rows the
+// options gave and before anything set later. A program that wrote its own
+// keeps it.
+static void hc_host_row(HcReq *r) {
+  if (r->host_added || !r->send_host || !r->url) return;
+  if (tsi_headers_find(r->headers, "host", 4) >= 0) return;
+  TsUrlParts parts;
+  TsUrl *keep = NULL;
+  if (tsi_url_parts(r->url, NULL, &parts, &keep) != 1) {
+    if (keep) tsi_url_parts_free(keep);
+    return;
+  }
+  char value[300];
+  int v6 = memchr(parts.host, ':', parts.host_len) != NULL;
+  if (parts.port != (parts.secure ? 443 : 80)) {
+    snprintf(value, sizeof value, "%s%.*s%s:%d", v6 ? "[" : "", (int)parts.host_len, parts.host,
+             v6 ? "]" : "", parts.port);
+  } else {
+    snprintf(value, sizeof value, "%s%.*s%s", v6 ? "[" : "", (int)parts.host_len, parts.host,
+             v6 ? "]" : "");
+  }
+  tsi_url_parts_free(keep);
+  TsString *name = ts_str_new_lit("Host");
+  TsString *val = ts_str_new_lit(value);
+  ts_headers_append(r->headers, name, val);
+  ts_str_drop(name);
+  ts_str_drop(val);
+  r->host_added = 1;
+}
+
 // The request as it is being built, before anything is sent. Nothing is opened
 // here: `end` is what starts it, which is node's, and it is what lets a
 // program set a header on the line after the call.
@@ -1947,6 +1996,7 @@ static HcReq *creq_new(TsString *url, TsString *method, void *headers,
   r->inbuf = ts_array_new(1, HC_READ, NULL);
   r->send_host = 1;
   hc_use_agent(r, ts_agent_global(allow_tls));
+  hc_host_row(r);
   return r;
 }
 
@@ -2007,10 +2057,152 @@ void ts_creq_end_bytes(HcReq *r, TsArray *chunk) {
   ts_creq_end(r);
 }
 
-// The program giving up on a request in flight, which node calls `destroy`.
-void ts_creq_destroy(HcReq *r) {
-  if (r->body_done && !r->out) return;
-  hc_fail(r, "the request was destroyed");
+// The program giving up on a request in flight, which node calls `destroy`,
+// and `abort` before that. The request answers itself, so calls chain.
+HcReq *ts_creq_destroy(HcReq *r) {
+  hc_dup(r);
+  r->destroyed = 1;
+  if (r->body_done && !r->out) return r;
+  hc_fail(r, "socket hang up");
+  return r;
+}
+
+void ts_creq_abort(HcReq *r) {
+  HcReq *kept = ts_creq_destroy(r);
+  hc_drop(kept);
+}
+
+// The socket options, kept until the connection is open and applied then,
+// and applied now to one that already is.
+static void hc_apply_socket_options(HcReq *r) {
+  if (!r->watch) return;
+  int fd = tsi_watch_fd(r->watch);
+  if (fd < 0) return;
+  if (r->no_delay_set) {
+    int v = r->no_delay ? 1 : 0;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof v);
+  }
+  if (r->keep_alive_set) {
+    int v = r->keep_alive_on ? 1 : 0;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &v, sizeof v);
+#ifdef TCP_KEEPIDLE
+    if (v && r->keep_alive_delay > 0) {
+      int secs = (int)(r->keep_alive_delay / 1000);
+      if (secs < 1) secs = 1;
+      setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &secs, sizeof secs);
+    }
+#endif
+  }
+}
+
+void ts_creq_set_no_delay(HcReq *r, int32_t on) {
+  r->no_delay_set = 1;
+  r->no_delay = on;
+  hc_apply_socket_options(r);
+}
+
+void ts_creq_set_keep_alive(HcReq *r, int32_t on, double delay) {
+  r->keep_alive_set = 1;
+  r->keep_alive_on = on;
+  r->keep_alive_delay = delay;
+  hc_apply_socket_options(r);
+}
+
+// What the request was made to, as node spells it: the target with its
+// query, the method, the host with its port where it is not the scheme's,
+// and the scheme with its colon. Read off the URL, which `end` resolves the
+// options into, so before `end` they are what the call gave.
+static TsString *hc_url_part(HcReq *r, int which) {
+  TsUrlParts parts;
+  TsUrl *keep = NULL;
+  if (!r->url || tsi_url_parts(r->url, NULL, &parts, &keep) != 1) {
+    return ts_str_new_lit(which == 0 ? "/" : "");
+  }
+  TsString *out;
+  if (which == 0) {
+    char *buf = malloc(parts.path_len + parts.query_len + 1);
+    if (!buf) trap("out of memory reading a request's path");
+    memcpy(buf, parts.path, parts.path_len);
+    memcpy(buf + parts.path_len, parts.query, parts.query_len);
+    buf[parts.path_len + parts.query_len] = '\0';
+    out = ts_str_new_lit(buf);
+    free(buf);
+  } else if (which == 1) {
+    char *buf = malloc(parts.host_len + 1);
+    if (!buf) trap("out of memory reading a request's host");
+    memcpy(buf, parts.host, parts.host_len);
+    buf[parts.host_len] = '\0';
+    out = ts_str_new_lit(buf);
+    free(buf);
+  } else {
+    out = ts_str_new_lit(parts.secure ? "https:" : "http:");
+  }
+  tsi_url_parts_free(keep);
+  return out;
+}
+
+TsString *ts_creq_path(HcReq *r) { return hc_url_part(r, 0); }
+TsString *ts_creq_host(HcReq *r) { return hc_url_part(r, 1); }
+TsString *ts_creq_protocol(HcReq *r) { return hc_url_part(r, 2); }
+TsString *ts_creq_method(HcReq *r) {
+  ts_str_dup(r->method);
+  return r->method;
+}
+
+int32_t ts_creq_sent(HcReq *r) { return r->sent; }
+int32_t ts_creq_finished(HcReq *r) { return r->finished; }
+int32_t ts_creq_destroyed(HcReq *r) { return r->destroyed; }
+int32_t ts_creq_reused(HcReq *r) { return r->reused; }
+
+// `getHeaders` and `getHeaderNames`, over the same rows `headers` holds,
+// folded the way node folds them.
+TsMap *ts_creq_header_record(HcReq *r) {
+  TsMap *out = ts_map_new(1, &ts_elem_str, &ts_elem_str);
+  int32_t n = tsi_headers_count(r->headers);
+  for (int32_t i = 0; i < n; i++) {
+    const char *name;
+    const char *value;
+    size_t nlen, vlen;
+    tsi_headers_at(r->headers, i, &name, &nlen, &value, &vlen);
+    char lower[128];
+    if (nlen >= sizeof lower) nlen = sizeof lower - 1;
+    for (size_t j = 0; j < nlen; j++) {
+      char ch = name[j];
+      lower[j] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
+    }
+    lower[nlen] = '\0';
+    TsString *key = ts_str_new_lit(lower);
+    char *vbuf = malloc(vlen + 1);
+    if (!vbuf) trap("out of memory reading a request's headers");
+    memcpy(vbuf, value, vlen);
+    vbuf[vlen] = '\0';
+    TsString *val = ts_str_new_lit(vbuf);
+    free(vbuf);
+    uint64_t *slot = ts_map_insert(out, 0, key);
+    *slot = tsi_ptr_word(val);
+    ts_str_drop(key);
+  }
+  return out;
+}
+
+TsArray *ts_creq_header_names(HcReq *r) {
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  int32_t n = tsi_headers_count(r->headers);
+  for (int32_t i = 0; i < n; i++) {
+    const char *name;
+    const char *value;
+    size_t nlen, vlen;
+    tsi_headers_at(r->headers, i, &name, &nlen, &value, &vlen);
+    char lower[128];
+    if (nlen >= sizeof lower) nlen = sizeof lower - 1;
+    for (size_t j = 0; j < nlen; j++) {
+      char ch = name[j];
+      lower[j] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
+    }
+    lower[nlen] = '\0';
+    ts_store_ptr(ts_array_push_slot(out), ts_str_new_lit(lower));
+  }
+  return out;
 }
 
 #define TS_CREQ_ON(fn, slot)                                                 \
@@ -2066,13 +2258,34 @@ void ts_creq_set_agent(HcReq *r, HcAgent *agent, bool is_agent) {
 }
 
 // `setHost: false`: no `Host` field, for a program writing its own.
-void ts_creq_set_host(HcReq *r, int32_t send) { r->send_host = send; }
+void ts_creq_set_host(HcReq *r, int32_t send) {
+  r->send_host = send;
+  if (!send && r->host_added) {
+    TsString *name = ts_str_new_lit("host");
+    ts_headers_delete(r->headers, name);
+    ts_str_drop(name);
+    r->host_added = 0;
+  }
+}
 
-// `auth`: `user:password`, which goes over as a Basic `Authorization`.
+// `auth`: `user:password`, which goes over as a Basic `Authorization`, a
+// row of the head where the program wrote none.
 void ts_creq_set_auth(HcReq *r, TsString *auth) {
   if (r->auth) ts_str_drop(r->auth);
   r->auth = auth;
   if (auth) ts_str_dup(auth);
+  if (!auth || tsi_headers_find(r->headers, "authorization", 13) >= 0) return;
+  size_t alen = (size_t)auth->len;
+  char *enc = malloc((alen + 2) / 3 * 4 + 7);
+  if (!enc) trap("out of memory starting an HTTP request");
+  memcpy(enc, "Basic ", 6);
+  tsi_base64_bytes((const unsigned char *)tsi_bytes(auth), alen, enc + 6);
+  TsString *name = ts_str_new_lit("Authorization");
+  TsString *val = ts_str_new_lit(enc);
+  free(enc);
+  ts_headers_append(r->headers, name, val);
+  ts_str_drop(name);
+  ts_str_drop(val);
 }
 
 // `options.hostname`, `port`, `path` and `protocol`, over the URL the call

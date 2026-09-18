@@ -59,6 +59,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_socket_connecting", "i32", &["ptr"], Flag::LOOP),
     rt("ts_socket_pending", "i32", &["ptr"], Flag::LOOP),
     rt("ts_socket_ready_state", "ptr", &["ptr"], Flag::LOOP),
+    rt("ts_socket_ref", "void", &["ptr"], Flag::LOOP),
+    rt("ts_socket_unref", "void", &["ptr"], Flag::LOOP),
     rt("ts_socket_on_timeout", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
     rt("ts_socket_on_finish", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
     // One per event. The third argument is which of `on`, `once` and `off`

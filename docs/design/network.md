@@ -424,7 +424,14 @@ listener for; `closeAllConnections` and `closeIdleConnections` are the two
 halves as calls. A response's `finish` is its bytes leaving and `close`
 follows, then the request's; a request cut short by its peer reports
 `aborted`, `error` for a listener that asked, and `close`. The `Date` line is
-capitalised, as node writes it.
+capitalised, as node writes it. The server's timeouts are node's socket
+timer as a sweep a second over the open connections: an idle keep-alive
+connection is closed after `keepAliveTimeout` and the second of slack node
+adds, which is also what the `Keep-Alive` line advertises; a busy one quiet
+for `timeout` reaches the server's `timeout` listener with its socket, or is
+closed where there is none; and a head or a request past `headersTimeout` or
+`requestTimeout` is answered 408. `connection` is handed the same socket.
+`tests/conformance/http_server_timeouts.ts` holds the four.
 
 `upgrade` is the event that stops a request being one. The listener is handed
 the request that asked and the `WebSocket` it became, and the connection is

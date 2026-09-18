@@ -208,6 +208,10 @@ members! {
         prop connecting() -> Bool = Lower::Rt("ts_socket_connecting", &[Recv]);
         prop pending() -> Bool = Lower::Rt("ts_socket_pending", &[Recv]);
         prop readyState() -> Str = Lower::Rt("ts_socket_ready_state", &[Recv]);
+        // Whether an open socket keeps the process up, which it does until
+        // told otherwise, as node's does.
+        fn ref() -> Self = Lower::Rt("ts_socket_ref", &[Recv]);
+        fn unref() -> Self = Lower::Rt("ts_socket_unref", &[Recv]);
     }
 
     "net" {

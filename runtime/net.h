@@ -76,6 +76,7 @@ TsWatch *tsi_watch_adopt(int fd);
 // `destroy` work, and reading or writing through it is refused by name. The
 // owner says when the connection has gone, which is the view's `close`.
 TsWatch *tsi_watch_view(int fd);
+void tsi_watch_view_owner(TsWatch *w, void *owner, void (*destroy)(void *owner));
 void tsi_watch_view_closed(TsWatch *w);
 // The handshake, as an operation the poller drives. Answers the promise it
 // will settle with the socket itself.

@@ -410,6 +410,32 @@ members! {
         fn closeIdleConnections() -> Void =
             Lower::Rt("ts_http_close_connections", &[Recv, Const(B(true))]);
         prop listening() -> Bool = Lower::Rt("ts_http_listening", &[Recv]);
+        // Node's four timeouts, in milliseconds with 0 for none, enforced by
+        // a sweep a second over the open connections: an idle keep-alive
+        // connection is closed after `keepAliveTimeout`, which is also the
+        // number the `Keep-Alive` line advertises; a request whose head or
+        // whole takes longer than `headersTimeout` or `requestTimeout` is
+        // answered 408; and a busy connection quiet for `timeout` is handed
+        // to the `timeout` listener, or destroyed where there is none.
+        prop keepAliveTimeout() -> Num = Lower::Rt("ts_http_keep_alive_timeout", &[Recv]);
+        set keepAliveTimeout(Num) -> Void = Lower::Rt("ts_http_set_keep_alive_timeout", &[Recv, At(0)]);
+        prop timeout() -> Num = Lower::Rt("ts_http_timeout", &[Recv]);
+        set timeout(Num) -> Void = Lower::Rt("ts_http_set_timeout", &[Recv, At(0)]);
+        prop headersTimeout() -> Num = Lower::Rt("ts_http_headers_timeout", &[Recv]);
+        set headersTimeout(Num) -> Void = Lower::Rt("ts_http_set_headers_timeout", &[Recv, At(0)]);
+        prop requestTimeout() -> Num = Lower::Rt("ts_http_request_timeout", &[Recv]);
+        set requestTimeout(Num) -> Void = Lower::Rt("ts_http_set_request_timeout", &[Recv, At(0)]);
+        opt1 setTimeout(Num, _) -> Self = Lower::Custom(crate::build::lower::http::server_set_timeout);
+        // What node reads before it answers 431, and the parser's own bound
+        // here, which is not a setting.
+        prop maxHeadersCount() -> Num = Lower::Const(I(100));
+        set maxHeadersCount(Num) -> Void = Lower::Refused(
+            "the head this server reads is bounded at 100 fields and 16 KB by \
+             its parser, and neither is a setting");
+        prop maxRequestsPerSocket() -> Num = Lower::Const(I(0));
+        set maxRequestsPerSocket(Num) -> Void = Lower::Refused(
+            "a connection here serves requests until the peer or a timeout ends it; \
+             a bound per connection is not built");
     }
 
     // What a request listener reads. Node's `IncomingMessage`, which is the
@@ -628,8 +654,53 @@ members! {
         fn write(_) -> Void = Lower::Custom(crate::build::lower::httpc::creq_write);
         opt0 end(_) -> Void = Lower::Custom(crate::build::lower::httpc::creq_end);
         // Giving up on a request in flight, which fails it rather than leaving
-        // a connection nobody is reading.
-        fn destroy() -> Void = Lower::Rt("ts_creq_destroy", &[Recv]);
+        // a connection nobody is reading. `abort` is node's older name.
+        opt0 destroy(_) -> Self = Lower::Rt("ts_creq_destroy", &[Recv]);
+        fn abort() -> Void = Lower::Rt("ts_creq_abort", &[Recv]);
+        // The head, read back through the same rows `headers` answers.
+        fn getHeaders() -> (Record<Str>) = Lower::Rt("ts_creq_header_record", &[Recv]);
+        fn getHeaderNames() -> ([Str]) = Lower::Rt("ts_creq_header_names", &[Recv]);
+        fn hasHeader(Str) -> Bool = Lower::Custom(crate::build::lower::httpc::creq_has_header);
+        // The idle time after which `timeout` fires, and nothing else, which
+        // is node's; the callback is a `timeout` listener.
+        opt1 setTimeout(Num, _) -> Self = Lower::Custom(crate::build::lower::httpc::creq_set_timeout);
+        // The two socket options, applied to the connection once it is open.
+        // Node's answer nothing, unlike the socket's own.
+        opt0 setNoDelay(Bool) -> Void =
+            Lower::Rt("ts_creq_set_no_delay", &[Recv, AtOr(0, B(true))]);
+        opt0 setSocketKeepAlive(Bool, Num) -> Void =
+            Lower::Rt("ts_creq_set_keep_alive", &[Recv, AtOr(0, B(false)), AtOr(1, I(0))]);
+        // What the request was made to, as node spells the three: the
+        // target, the method and the host, and the scheme with its colon.
+        prop path() -> Str = Lower::Rt("ts_creq_path", &[Recv]);
+        prop method() -> Str = Lower::Rt("ts_creq_method", &[Recv]);
+        prop host() -> Str = Lower::Rt("ts_creq_host", &[Recv]);
+        prop protocol() -> Str = Lower::Rt("ts_creq_protocol", &[Recv]);
+        // Whether the head has gone, which is at `end` here since nothing
+        // goes out before it; `writableEnded` is `end` having been called.
+        prop headersSent() -> Bool = Lower::Rt("ts_creq_sent", &[Recv]);
+        prop writableEnded() -> Bool = Lower::Rt("ts_creq_sent", &[Recv]);
+        prop writableFinished() -> Bool = Lower::Rt("ts_creq_finished", &[Recv]);
+        prop destroyed() -> Bool = Lower::Rt("ts_creq_destroyed", &[Recv]);
+        // Whether the connection came off the pool, which is what node's
+        // client reads to decide a retry after `ECONNRESET`.
+        prop reusedSocket() -> Bool = Lower::Rt("ts_creq_reused", &[Recv]);
+        prop aborted() -> Bool = Lower::Rt("ts_creq_destroyed", &[Recv]);
+        // Node sends the head now and the body as it is written; nothing
+        // goes out here before `end`, which is what lets a request be one
+        // write, so there is no head to send early.
+        fn flushHeaders() -> Void = Lower::Refused(
+            "nothing goes out here before `end`, which is what lets a request be \
+             one write, so there is no head to send early; `end` sends it");
+        // The socket a request is on is the pool's, driven by the client
+        // rather than by listeners, and handing it out would let a program
+        // read the answer from under the parser.
+        prop socket() -> _ = Lower::Refused(
+            "the connection a request is on belongs to the pool and is driven by \
+             the client; `setTimeout`, `setNoDelay` and `setSocketKeepAlive` reach \
+             it without handing it out");
+        fn cork() -> Void = Lower::Const(Lit::Undef);
+        fn uncork() -> Void = Lower::Const(Lit::Undef);
     }
 
     "Server.prototype" {

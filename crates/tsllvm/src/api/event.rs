@@ -246,6 +246,20 @@ events! {
         // with: the descriptor, the record layer and the bytes read past the
         // request all move to `runtime/ws.c`.
         upgrade(IncomingMessage, WebSocket) = "ts_http_on_upgrade";
+        // A connection accepted, handed the same socket `req.socket` is; and
+        // a busy one quiet for `server.timeout`, which the listener is then
+        // responsible for, node destroying it only where there is none.
+        connection(NetSocket) = "ts_http_on_connection";
+        timeout(NetSocket) = "ts_http_on_timeout";
+        // Node's other four. `clientError` is handed a raw socket to answer
+        // on where this server has already answered 400; `checkContinue`
+        // withholds the 100 this server sends on its own; `connect` and
+        // `dropRequest` are tunnelling and `maxRequestsPerSocket`, neither
+        // built.
+        clientError(Error, NetSocket) = "";
+        checkContinue(IncomingMessage, ServerResponse) = "";
+        connect(IncomingMessage, NetSocket, Buffer) = "";
+        dropRequest(IncomingMessage, NetSocket) = "";
     }
 
     // `dgram.Socket`. `message` is the one event here handed two arguments,
@@ -299,6 +313,15 @@ events! {
         timeout() = "ts_creq_on_timeout";
         finish() = "ts_creq_on_finish";
         close() = "ts_creq_on_close";
+        // Node's other five carry a socket or an informational response:
+        // `socket` and `connect` hand over the connection, which is the
+        // pool's; `upgrade` a `101` with its socket; `information` a `1xx`
+        // head and `continue` the `100` a body waits for.
+        socket(NetSocket) = "";
+        connect(IncomingMessage, NetSocket, Buffer) = "";
+        upgrade(IncomingMessage, NetSocket, Buffer) = "";
+        information(IncomingMessage) = "";
+        continue() = "";
     }
 
     // `net.Socket`. `data` is handed a `Buffer`, as node's is: the same

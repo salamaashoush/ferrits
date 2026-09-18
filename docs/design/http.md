@@ -199,7 +199,11 @@ A chunked body's trailers are read on both sides rather than parsed as the
 next message, which they were: `req.trailers`, `rawTrailers` and the two
 `Distinct` views answer them, and `res.addTrailers` writes them after the
 last chunk. A `ClientRequest` has `finish`, `timeout` and `close` beside
-`response` and `error`; a response's `socket` is a view over the connection.
+`response` and `error`, its head read back with the `Host` row node adds,
+`path`, `method`, `host` and `protocol`, `setTimeout`, the two socket
+options, and `abort`, which fails it with node's `socket hang up`; a
+response's `socket` is a view over the connection, and the request's is
+refused, being the pool's (`tests/conformance/http_client_request.ts`).
 
 The wire bytes were read off node through a raw socket rather than out of its
 documentation, and every one is a line in `tests/extensions/fetch_wire.ts`:
