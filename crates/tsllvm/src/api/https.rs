@@ -11,7 +11,51 @@
 //! request writer, a response parser and a connection pool, and it is a piece
 //! of work rather than a transport swap.
 
+use super::http::{client_request_params, client_request_ty_with, ClientOption};
 use super::*;
+
+/// What the record layer adds to a request's options: the same names
+/// `tls.createSecureContext` reads, plus a context already built. Each of
+/// node's others is refused with why.
+const TLS_OPTIONS: &[(&str, ClientOption)] = &[
+    ("ca", ClientOption::Str),
+    ("cert", ClientOption::Str),
+    ("key", ClientOption::Str),
+    ("rejectUnauthorized", ClientOption::Bool),
+    ("servername", ClientOption::Str),
+    ("secureContext", ClientOption::Context),
+    ("pfx", ClientOption::Refused(
+        "`pfx` is a PKCS#12 archive, and the context here is built from PEM \
+         text: `cert` and `key` are the two halves of it written out",
+    )),
+    ("passphrase", ClientOption::Refused(
+        "`passphrase` unlocks an encrypted key, and the context here takes the \
+         key as plain PEM",
+    )),
+    ("ciphers", ClientOption::Refused(
+        "`ciphers` names the suites to offer, and the record layer here offers \
+         BoringSSL's own list",
+    )),
+    ("minVersion", ClientOption::Refused(
+        "TLS 1.2 is the floor here and 1.3 the ceiling, and the range is not a setting",
+    )),
+    ("maxVersion", ClientOption::Refused(
+        "TLS 1.2 is the floor here and 1.3 the ceiling, and the range is not a setting",
+    )),
+    ("checkServerIdentity", ClientOption::Refused(
+        "`checkServerIdentity` replaces the name check with a function, and the \
+         check here is the handshake's own; `tls.checkServerIdentity` runs the \
+         same rule over a certificate a program has in hand",
+    )),
+    ("ALPNProtocols", ClientOption::Refused(
+        "this client speaks HTTP/1.1, so the one name it could offer is the one \
+         it offers; `node:http2` is the client that offers `h2`",
+    )),
+];
+
+fn https_request_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    client_request_ty_with(r, "request", TLS_OPTIONS)
+}
 
 members! {
     "https" {
@@ -32,19 +76,12 @@ members! {
         // The same request with the record layer under it, which is the whole
         // of what `node:https`'s client half is: `runtime/httpc.c` drives one
         // implementation and the scheme decides the connector.
-        opt1 request(Str, _) -> ClientRequest =
+        opt1 request(_, _, _) -> _ hint client_request_params from https_request_ty =
             Lower::Custom(crate::build::lower::httpc::client_request);
-        opt1 get(Str, _) -> ClientRequest =
+        opt1 get(_, _, _) -> _ hint client_request_params from https_request_ty =
             Lower::Custom(crate::build::lower::httpc::client_request);
-        // Node's `Agent` is a socket pool with a keep-alive policy on it, and
-        // `globalAgent` is the process-wide one every request shares. There is
-        // a pool here and `runtime/httpc.c` owns it; what node's object adds is
-        // the knobs, and a program that read `maxSockets` off this and set it
-        // would be told a number that decided nothing.
-        prop globalAgent() -> _ = Lower::Refused(
-            "node's `Agent` is a connection pool a program tunes through \
-             `maxSockets`, `keepAlive` and the rest. `runtime/httpc.c` keeps the \
-             pool here and does not take those settings, so an object answering \
-             them would report numbers that decided nothing");
+        // Node keeps one pool per module, and the two differ in nothing but
+        // the port a bare host means: the same object under two names here.
+        prop globalAgent() -> Agent = Lower::Rt("ts_agent_global", &[Const(B(true))]);
     }
 }

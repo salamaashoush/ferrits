@@ -51,7 +51,8 @@ members! {
         // shares rather than copies. The parameters are `_` because one line
         // cannot say four argument lists; the lowering is what checks each.
         opt1 from(_, _, _) -> Buffer = Lower::Custom(crate::build::lower::buffer::from);
-        opt1 concat([Buffer], Num) -> Buffer =
+        // Node takes any `Uint8Array`s, a `Buffer` being one.
+        opt1 concat([Bytes], Num) -> Buffer =
             Lower::Rt("ts_buf_concat", &[At(0), AtOr(1, I(0)), Have(1)]);
         // Answered from the argument's type rather than from the value: a
         // `Buffer` and a `Uint8Array` are one object at run time and nothing

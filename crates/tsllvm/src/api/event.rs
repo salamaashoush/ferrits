@@ -175,14 +175,14 @@ events! {
     // string beside a typed array.
     args "WebSocket.prototype" {
         open() = "ts_ws_on_open";
-        message(Bytes, Bool) = "ts_ws_on_message";
+        message(Buffer, Bool) = "ts_ws_on_message";
         close(Num, Str) = "ts_ws_on_close";
         error(Error) = "ts_ws_on_error";
         // The two control frames. An incoming ping is answered whether or not
         // anything is listening, which is what the standard requires; these
         // are how a program measuring liveness is told one arrived.
-        ping(Bytes) = "ts_ws_on_ping";
-        pong(Bytes) = "ts_ws_on_pong";
+        ping(Buffer) = "ts_ws_on_ping";
+        pong(Buffer) = "ts_ws_on_pong";
     }
 
     // The same four under the standard's spelling, which is what node's own
@@ -251,7 +251,7 @@ events! {
     // `dgram.Socket`. `message` is the one event here handed two arguments,
     // which is why `tsi_emit` takes a count rather than a flag.
     args "dgram.Socket.prototype" {
-        message(Bytes, (Rec<RemoteInfo>)) = "ts_udp_on_message";
+        message(Buffer, (Rec<RemoteInfo>)) = "ts_udp_on_message";
         listening() = "ts_udp_on_listening";
         close() = "ts_udp_on_close";
         error(Error) = "ts_udp_on_error";
@@ -260,28 +260,49 @@ events! {
     // `http.IncomingMessage`, which is how node's own surface reads a body:
     // the listener registers and returns, and the bytes arrive after that.
     //
-    // The chunk is a `Uint8Array` for the reason a socket's is: node hands
-    // over a `Buffer`, which is a subclass of it and is not built, so what
-    // goes over is the same bytes and the same methods under the name they
-    // actually have. `setEncoding` would make it a string, and that is
+    // The chunk is a `Buffer`, which is what node hands over and what makes
+    // `chunk.toString()` the text rather than a list of numbers. It is the
+    // same object a `Uint8Array` is at run time, so the type is the whole of
+    // the difference. `setEncoding` would make it a string, and that is
     // declared and not built rather than answered wrongly.
     args "http.IncomingMessage.prototype" {
-        data(Bytes) = "ts_msg_on_data";
+        data(Buffer) = "ts_msg_on_data";
         end() = "ts_msg_on_end";
+        // After `end`, or after `aborted` where the connection went first:
+        // the message's last event either way.
+        close() = "ts_msg_on_close";
+        // The peer went before the body had all arrived. `aborted` is the
+        // deprecated name node still fires, and `error` follows it for a
+        // listener that asked and nobody else, which is node's rule.
+        aborted() = "ts_msg_on_aborted";
+        error(Error) = "ts_msg_on_error";
+    }
+
+    // `http.ServerResponse`: `finish` is the response leaving for the
+    // socket, `close` follows it, and `close` alone is a connection that
+    // went before the response was sent.
+    args "http.ServerResponse.prototype" {
+        finish() = "ts_msg_on_finish";
+        close() = "ts_msg_on_close";
     }
 
     // `http.ClientRequest`, which is node's own client: the answer is an event
     // rather than a value. `response` is handed the message to read, exactly
     // as a server's `request` listener is, and `error` is where a connection
-    // that never answered is reported.
+    // that never answered is reported. `finish` is the request on the wire,
+    // `timeout` the idle time `options.timeout` or `setTimeout` named running
+    // out, which node reports and does nothing about, and `close` the last
+    // event either way.
     args "http.ClientRequest.prototype" {
         response(IncomingMessage) = "ts_creq_on_response";
         error(Error) = "ts_creq_on_error";
+        timeout() = "ts_creq_on_timeout";
+        finish() = "ts_creq_on_finish";
+        close() = "ts_creq_on_close";
     }
 
-    // `net.Socket`. Node hands `data` a `Buffer`, which is a `Uint8Array`
-    // subclass and is not built, so this hands over the `Uint8Array` itself:
-    // the same bytes and the same methods, and it prints as what it is.
+    // `net.Socket`. `data` is handed a `Buffer`, as node's is: the same
+    // object a `Uint8Array` is, under the type whose `toString` is the text.
     // `node:stream`'s own `Readable`. A closed set, like every other emitter
     // here: what a listener is handed is decided by the name at the call, so
     // there is no general emitter under this and no name looked up at run
@@ -326,15 +347,23 @@ events! {
     }
 
     args "net.Socket.prototype" {
-        data(Bytes) = "ts_socket_on_data";
+        data(Buffer) = "ts_socket_on_data";
         end() = "ts_socket_on_end";
-        close() = "ts_socket_on_close";
+        // Whether the socket closed because of an error, which is node's one
+        // argument here.
+        close(Bool) = "ts_socket_on_close";
         error(Error) = "ts_socket_on_error";
         drain() = "ts_socket_on_drain";
         // The client half: a socket answered before it is connected reports
         // that it is through this, which is node's shape and the whole
         // difference from `net/promises`, where the promise is the report.
         connect() = "ts_socket_on_connect";
+        // `setTimeout`'s idle time ran out. Node fires it and does nothing
+        // else, so the listener is where the socket is destroyed.
+        timeout() = "ts_socket_on_timeout";
+        // This side's writing is over: `end` was called and the last bytes
+        // have gone, which is before the peer's own end and before `close`.
+        finish() = "ts_socket_on_finish";
     }
 }
 

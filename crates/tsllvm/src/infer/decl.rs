@@ -319,6 +319,9 @@ impl<'a> Infer<'a> {
                     // sends the lookup to the surface the bare global reaches.
                     if let Some(sym) = self.binding_sym(binding) {
                         self.a.ns_imports.insert(sym, name.to_string());
+                        if crate::api::builtin_type(module, name).is_some() {
+                            self.a.class_imports.insert(sym, (module.to_string(), name.to_string()));
+                        }
                     }
                     return;
                 }
@@ -748,6 +751,14 @@ impl<'a> Infer<'a> {
                 Some(local.to_string())
             }
             Expression::StaticMemberExpression(m) => {
+                // `new http.Agent(...)`, a builtin module's class with a
+                // constructor arm of its own, before the dotted lookup below
+                // reads `http.Agent.prototype` as a surface under that name.
+                if let Some(Dep::Builtin(module)) = self.module_of(&m.object)
+                    && crate::api::constructible(module, m.property.name.as_str())
+                {
+                    return Some(m.property.name.to_string());
+                }
                 // `new Intl.NumberFormat(...)`, where the class is a surface
                 // the table holds under a dotted name rather than something a
                 // module exports. What is not built under one is then the
@@ -5374,6 +5385,7 @@ impl<'a> Infer<'a> {
                 "CustomEvent" => return Ty::CustomEvent,
                 "EventTarget" => return Ty::EventTarget,
                 "WebSocketServer" => return Ty::WsServer,
+                "Agent" => return Ty::Agent,
                 "ServerSentEvents" => return Ty::ServerSentEvents,
                 "EventSource" => return Ty::EventSource,
                 "StringDecoder" => return Ty::StringDecoder,
@@ -5706,6 +5718,16 @@ impl<'a> Infer<'a> {
                     .and_then(|reference| self.sem().scoping().get_reference(reference).symbol_id())
                     .is_none_or(|symbol| self.sem().scoping().symbol_flags(symbol).is_type_parameter());
                 let parameter = parameters && self.type_params.iter().rev().any(|scope| scope.contains_key(name));
+                // `import { Socket } from "node:net"` names `net.Socket`, and
+                // the bare `Socket` is `net/promises`' own: the module the
+                // name came from is part of the type it names.
+                if !parameter
+                    && let Some(sym) = self.sym_of(id)
+                    && let Some((module, exported)) = self.a.class_imports.get(&sym)
+                    && let Some(t) = crate::api::builtin_type(module, exported)
+                {
+                    return t;
+                }
                 let n = if parameter { name.to_string() }
                     else { self.lexical_type_name(name).unwrap_or_else(|| name.to_string()) };
                 let here = self.file;

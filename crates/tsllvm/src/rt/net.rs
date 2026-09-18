@@ -42,8 +42,25 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_net_create_server", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_server_listen", "void", &["ptr", "ptr", "double"], Flag::LOOP),
     rt("ts_socket_write_now", "i32", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_socket_write_str", "i32", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_socket_write_callback", "void", &["ptr", "i32", "ptr"], Flag::LOOP),
     rt("ts_socket_end_now", "void", &["ptr"], Flag::LOOP),
     rt("ts_socket_destroy", "void", &["ptr"], Flag::LOOP),
+    // Node's socket options and readings. The two `setsockopt`s reach the
+    // descriptor whichever unit owns it, so they work on `req.socket` too.
+    rt("ts_socket_set_no_delay", "void", &["ptr", "i32"], Flag::LOOP),
+    rt("ts_socket_set_keep_alive", "void", &["ptr", "i32", "double"], Flag::LOOP),
+    rt("ts_socket_set_timeout", "void", &["ptr", "double"], Flag::LOOP),
+    rt("ts_socket_pause", "void", &["ptr"], Flag::LOOP),
+    rt("ts_socket_resume", "void", &["ptr"], Flag::LOOP),
+    rt("ts_socket_bytes_read", "double", &["ptr"], Flag::LOOP),
+    rt("ts_socket_bytes_written", "double", &["ptr"], Flag::LOOP),
+    rt("ts_socket_destroyed", "i32", &["ptr"], Flag::LOOP),
+    rt("ts_socket_connecting", "i32", &["ptr"], Flag::LOOP),
+    rt("ts_socket_pending", "i32", &["ptr"], Flag::LOOP),
+    rt("ts_socket_ready_state", "ptr", &["ptr"], Flag::LOOP),
+    rt("ts_socket_on_timeout", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_socket_on_finish", "void", &["ptr", "ptr", "double", "ptr"], Flag::LOOP),
     // One per event. The third argument is which of `on`, `once` and `off`
     // this is, and the fourth is the counting pair for whichever of the
     // listener's parameters is a record, or null where none is: the runtime

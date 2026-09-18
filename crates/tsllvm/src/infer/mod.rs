@@ -1627,6 +1627,13 @@ pub struct Analysis {
     /// statics. Nothing is bound to the symbol, so a lookup through it has to
     /// find the same thing the bare global would, which is what this says.
     pub ns_imports: HashMap<SymbolId, String>,
+    /// `import { IncomingMessage } from "node:http"` binds a name whose type
+    /// is the module's own rather than the bare global's: `Server` out of
+    /// `node:http` is `http.Server` and `Socket` out of `node:net` is
+    /// `net.Socket`, where the bare names are `serve`'s and `net/promises`'.
+    /// The module and the exported name, so a type position can ask
+    /// `api::builtin_type` the qualified question.
+    pub class_imports: HashMap<SymbolId, (String, String)>,
     /// `import * as fs from "node:fs"` and `import * as m from "./m"` bind a
     /// symbol to a whole module.
     pub namespaces: HashMap<SymbolId, Dep>,

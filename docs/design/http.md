@@ -163,6 +163,44 @@ it works over TLS unchanged and `ts_fetch` is the one function in it that names
 `https` pair, whose `ClientRequest` has two events with known signatures,
 `response` and `error`, so it needed no general emitter.
 
+`http.request` and `http.get` take all three of node's shapes,
+`(url[, options][, callback])` and `(options[, callback])`, the callback
+being a one-time `response` listener and the options read where they are
+written: `hostname`, `host`, `port`, `path`, `protocol` and `defaultPort`
+assemble the target, over a URL where one was also given, and a protocol the
+module does not speak is node's `TypeError` at the call; `method` and
+`headers` are the head; `auth` is a Basic `Authorization`; `setHost: false`
+leaves `Host` out; `timeout` is the idle time after which `timeout` fires,
+which node reports and does nothing about; `signal` fails the request with an
+`AbortError` through `error`; and `agent` names the pool. The rest of node's
+list, `family`, `localAddress`, `socketPath`, `lookup`, `createConnection`
+and the parser knobs, is refused by name with why
+(`crates/tsllvm/src/api/http.rs`). `IncomingMessage`, `ServerResponse`,
+`ClientRequest`, `Server` and `Agent` are exported as types, and a name
+imported out of `node:http` is the module's own: `Server` there is
+`http.Server` where the bare name is `serve`'s.
+
+`http.Agent` is the pool with its policy, one per agent in `runtime/httpc.c`:
+`maxSockets` bounds the connections one origin has open and a request past it
+waits its turn, `maxTotalSockets` bounds them all, `maxFreeSockets` bounds the
+idle ones kept, `keepAlive` decides whether any is, `scheduling` picks the
+most recently returned or the longest idle, and `destroy` closes the idle
+ones. `globalAgent` is one per module and keeps connections alive, as node's
+has since 19; `new Agent()` neither keeps nor bounds, so its requests say
+`Connection: close`, which is node's rule for a pool that would never reuse
+one; `agent: false` is a connection of the request's own. A name that
+resolves to several addresses is tried at each in turn, which is what makes
+`localhost` reach a server listening on `127.0.0.1` when the resolver answers
+`::1` first, and a connect refused at every one of them is node's
+`AggregateError` with an empty message. `tests/conformance/http_agent.ts` and
+`http_client_options.ts` hold both.
+
+A chunked body's trailers are read on both sides rather than parsed as the
+next message, which they were: `req.trailers`, `rawTrailers` and the two
+`Distinct` views answer them, and `res.addTrailers` writes them after the
+last chunk. A `ClientRequest` has `finish`, `timeout` and `close` beside
+`response` and `error`; a response's `socket` is a view over the connection.
+
 The wire bytes were read off node through a raw socket rather than out of its
 documentation, and every one is a line in `tests/extensions/fetch_wire.ts`:
 the header set `fetch` adds and its order, that a string body carries

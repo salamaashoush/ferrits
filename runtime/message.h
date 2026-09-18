@@ -116,6 +116,20 @@ typedef struct TsMessage {
   // `cors` and `opaque`, are a browser's answer to a cross-origin policy that
   // has no meaning outside one.
   int32_t msg_type;
+  // Node's `req.socket`: a view over the connection this arrived on, which
+  // the server builds when a program first asks and closes with the
+  // connection, and which the client hands its response. Counted through the
+  // pair beside it, because `net.c` is not this file's to name. NULL until
+  // asked for, and for a message nothing carried.
+  void *socket;
+  void (*socket_drop)(void *);
+  // The connection a server's message belongs to while that connection is
+  // open, borrowed: `conn_ops->socket` builds the view above and `forget` is
+  // how a message that is going stops being one the connection will tell.
+  // `http.c` clears it when the connection closes, walking `conn_next`.
+  void *conn;
+  const struct TsConnOps *conn_ops;
+  struct TsMessage *conn_next;
   // What `req.on("data")` and `req.on("end")` registered.
   //
   // Node's `IncomingMessage` is a stream and a program reads its body by
@@ -125,7 +139,32 @@ typedef struct TsMessage {
   // body is handed over after that.
   TsListener *on_data;
   TsListener *on_end;
+  // The rest of node's two message surfaces. A request's `close` follows
+  // its `end`, and `aborted` and `error` come first where the connection
+  // went before the body had; a response's `finish` is its bytes leaving
+  // and `close` follows, or comes alone where the connection went first.
+  TsListener *on_close;
+  TsListener *on_finish;
+  TsListener *on_error;
+  TsListener *on_aborted;
+  // Whether `close` has been delivered, which happens once.
+  int32_t closed;
+  // Whether the connection went before the body had, which is `aborted`.
+  int32_t was_aborted;
+  // The trailers a chunked body ended with, owned rows, or NULL where the
+  // body carried none or was not chunked.
+  TsHeaders *trailers;
 } TsMessage;
+
+// What a message asks of the connection it arrived on. `socket` answers the
+// view `req.socket` is, one reference; `forget` unlinks a message that is
+// being freed.
+typedef struct TsConnOps {
+  void *(*socket)(void *conn, TsMessage *m);
+  void (*forget)(void *conn, TsMessage *m);
+  // `destroy` on either message, which on a server is the connection.
+  void (*destroy)(void *conn, TsMessage *m);
+} TsConnOps;
 
 // What a `ServerResponse` is over a `Response`: somewhere to accumulate the
 // body, and the promise `end` settles.
@@ -156,10 +195,37 @@ typedef struct SrvRes {
   // rather than at the end, so the boundaries are the ones the program made
   // and the bytes on the wire are node's.
   int32_t chunked;
+  // The request this answers, one reference, for `res.req`.
+  TsMessage *req;
+  // Node writes `Date` unless `sendDate` was turned off.
+  int32_t no_date;
+  // Informational responses written ahead of the real one, rendered as
+  // they were given and sent in front of it.
+  char *early;
+  size_t early_len;
+  // Trailers for a chunked body, written after its last chunk.
+  TsHeaders *trailers;
+  // What `end(callback)` and `write(chunk, callback)` were given, run in
+  // order before `finish` as node runs them.
+  TsListener *end_callbacks;
+  // The bytes have left, which is true inside those callbacks already.
+  int32_t finished;
 } SrvRes;
 
 // What `message.c` lays out and `http.c` reaches for. Everything else about a
 // message is in `http.h`, which every other unit reads.
+// A chunked body's trailer section, which the decoder leaves unconsumed:
+// answers 1 with its length once the whole of it is here, 0 while it is
+// not, and -1 where it cannot be one. `tsi_msg_take_trailers` then reads it
+// into the message, empty section included.
+int tsi_trailers_scan(const char *buf, size_t len, size_t *section);
+int tsi_msg_take_trailers(TsMessage *m, const char *buf, size_t len);
+
+// The terminal events, delivered by whichever unit owns the connection:
+// `close` once, and the abort sequence for a request cut short.
+void tsi_msg_closed(TsMessage *m);
+void tsi_msg_aborted(TsMessage *m);
+
 TsHeaders *tsi_headers_new(int32_t owned);
 void tsi_headers_clear(TsHeaders *h);
 void tsi_headers_borrow(TsHeaders *h, const char *n, size_t nn, const char *v,

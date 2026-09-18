@@ -7,9 +7,9 @@
 //
 // What it pins is the order and the capitalisation, which nothing did before
 // and which is visible to anything reading the bytes: node writes what the
-// handler set first, in the order it set them, then `date` folded, then
-// `Connection` and `Keep-Alive` and the framing capitalised. Writing them the
-// other way round is a response that parses the same and is not node's.
+// handler set first, in the order it set them, then `Date`, `Connection`,
+// `Keep-Alive` and the framing, capitalised. Writing them the other way round
+// is a response that parses the same and is not node's.
 //
 // The request half is here because a client joins a repeated field before a
 // server ever sees two: only a raw socket can send one.
@@ -59,7 +59,7 @@ await new Promise<void>((done) => {
     const at = raw.indexOf("\r\n\r\n");
     const head = at < 0 ? raw : raw.slice(0, at);
     for (const line of head.split("\r\n")) {
-      console.log("| " + line.replace(/^date: .*$/i, "date: <>"));
+      console.log("| " + line.replace(/^Date: .*$/, "Date: <>"));
     }
     console.log("body", JSON.stringify(at < 0 ? "" : raw.slice(at + 4)));
     server.close();

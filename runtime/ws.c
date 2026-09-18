@@ -523,32 +523,6 @@ static const unsigned char WS_PMD_TAIL[4] = {0x00, 0x00, 0xFF, 0xFF};
 
 // ------------------------------------------------------------ the handshake
 
-static const char B64A[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-// Base64 of a fixed run of bytes, which the shared encoder cannot do: that one
-// takes a string of octets and this has bytes.
-static void ws_base64(const unsigned char *in, size_t n, char *out) {
-  size_t o = 0;
-  size_t i = 0;
-  for (; i + 3 <= n; i += 3) {
-    uint32_t v = (uint32_t)in[i] << 16 | (uint32_t)in[i + 1] << 8 | in[i + 2];
-    out[o++] = B64A[v >> 18 & 63];
-    out[o++] = B64A[v >> 12 & 63];
-    out[o++] = B64A[v >> 6 & 63];
-    out[o++] = B64A[v & 63];
-  }
-  size_t rest = n - i;
-  if (rest) {
-    uint32_t v = (uint32_t)in[i] << 16;
-    if (rest == 2) v |= (uint32_t)in[i + 1] << 8;
-    out[o++] = B64A[v >> 18 & 63];
-    out[o++] = B64A[v >> 12 & 63];
-    out[o++] = rest == 2 ? B64A[v >> 6 & 63] : '=';
-    out[o++] = '=';
-  }
-  out[o] = '\0';
-}
 
 // The answer to a key, which is the whole of what the handshake proves: both
 // ends compute it and a client that gets a different one refuses the
@@ -560,7 +534,7 @@ static void ws_accept_of(const char *key, size_t key_len, char *out) {
   memcpy(buf + n, WS_GUID, sizeof WS_GUID - 1);
   unsigned char digest[SHA_DIGEST_LENGTH];
   SHA1(buf, n + sizeof WS_GUID - 1, digest);
-  ws_base64(digest, sizeof digest, out);
+  tsi_base64_bytes(digest, sizeof digest, out);
 }
 
 // ---------------------------------------------------------------- the events
@@ -1424,7 +1398,7 @@ static void ws_write_handshake(TsWs *w, const WsUrl *u, TsString *protocols) {
   unsigned char nonce[16];
   if (!RAND_bytes(nonce, sizeof nonce)) trap("no random bytes for a WebSocket key");
   char key[32];
-  ws_base64(nonce, sizeof nonce, key);
+  tsi_base64_bytes(nonce, sizeof nonce, key);
   ws_accept_of(key, strlen(key), w->expect);
 
   char head[2048];

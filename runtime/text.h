@@ -47,6 +47,10 @@ TsString *tsi_str_inline(char **bytes);
 // `00` to `99`, two bytes each: what every formatter here that writes a number
 // of known width reads, a date's fields included.
 extern const char tsi_digit_pairs[201];
+
+// Base64 of `n` bytes with padding, written and NUL-terminated into `out`,
+// which holds at least `(n + 2) / 3 * 4 + 1`; answers the length written.
+size_t tsi_base64_bytes(const unsigned char *in, size_t n, char *out);
 int64_t tsi_int_to_buf(int64_t v, char *out);
 int64_t tsi_uint_to_buf(uint64_t v, char *out);
 // The shortest decimal that reads back as the same double, as

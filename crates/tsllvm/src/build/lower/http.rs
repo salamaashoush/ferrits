@@ -180,6 +180,39 @@ pub fn listen<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(recv), Ty::HttpServer, Repr::F64))
 }
 
+/// `server.close([callback])`, node's: the callback is a one-time `close`
+/// listener and the server answers itself, so registrations chain.
+pub fn close<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    if let Some(cbe) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        let Some(ev) = crate::api::event::find("http.Server.prototype", "close", false) else {
+            return err(b.file, cx.span, "`http.Server` has no `close` event");
+        };
+        let want = crate::api::event::listener_ty_built(b.a, ev, &cx.recv_ty);
+        let (crv, ct, cr) = b.expr_as(cbe, &want, Repr::F64)?;
+        let cb = b.materialise(crv, ct, cr);
+        let call = b.rt_call(
+            ev.set,
+            vec![
+                recv.clone(),
+                cb,
+                Operand::Const(Const::F64(1f64.to_bits())),
+                Operand::Const(Const::ElemOps(Ty::Num)),
+            ],
+            Ty::Void,
+            Repr::Int,
+        );
+        b.emit(StmtKind::Eval(call));
+    }
+    // The promise is `done`'s, which `Server.done()` already hands out; node
+    // answers the server here, so the temporary holding it is released by
+    // the counting pass as one nothing reads.
+    let promise = Ty::Promise(Box::new(Ty::Void));
+    let rv = b.rt_call("ts_http_close_node", vec![recv.clone()], promise.clone(), Repr::F64);
+    let _ = b.into_temp(rv, promise, Repr::F64);
+    Ok((RValue::Use(recv), cx.recv_ty.clone(), cx.repr))
+}
+
 /// `res.writeHead(status[, statusMessage][, headers])`.
 ///
 /// All three of node's shapes, and the headers are read where they are written
@@ -284,25 +317,165 @@ fn chunk_call<'a>(
     Ok(())
 }
 
+/// A one-time listener on one of the response's events, which is what node
+/// makes of the callbacks `write`, `end` and `setTimeout` take.
+fn once_on<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, recv: &Operand, surface: &str, event: &str, cbe: &'a Expression<'a>) -> R<()> {
+    let Some(ev) = crate::api::event::find(surface, event, false) else {
+        return err(b.file, cx.span, format!("`{surface}` has no `{event}` event"));
+    };
+    let want = crate::api::event::listener_ty_built(b.a, ev, &cx.recv_ty);
+    let (crv, ct, cr) = b.expr_as(cbe, &want, Repr::F64)?;
+    let cb = b.materialise(crv, ct, cr);
+    let call = b.rt_call(
+        ev.set,
+        vec![recv.clone(), cb, Operand::Const(Const::F64(1f64.to_bits())), Operand::Const(Const::ElemOps(Ty::Num))],
+        Ty::Void,
+        Repr::Int,
+    );
+    b.emit(StmtKind::Eval(call));
+    Ok(())
+}
+
+/// The callbacks `write` and `end` take, which node runs in order once the
+/// bytes have gone and before `finish`. Nothing goes out here before `end`,
+/// so a `write`'s waits with the `end`'s.
+fn end_callback<'a>(b: &mut Builder<'a>, recv: &Operand, cbe: &'a Expression<'a>) -> R<()> {
+    let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
+    let (crv, ct, cr) = b.expr_as(cbe, &want, Repr::F64)?;
+    let cbv = b.materialise(crv, ct, cr);
+    let call = b.rt_call("ts_res_end_callback", vec![recv.clone(), cbv], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok(())
+}
+
+/// `res.write(chunk[, callback])`; the answer is node's, that the caller may
+/// keep writing.
 pub fn write<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
     let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
         return err(b.file, cx.span, "`write` needs something to write");
     };
-    chunk_call(b, &cx, e, recv, "ts_res_write", "ts_res_write_bytes")?;
-    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    chunk_call(b, &cx, e, recv.clone(), "ts_res_write", "ts_res_write_bytes")?;
+    if let Some(cbe) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        end_callback(b, &recv, cbe)?;
+    }
+    Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int))
 }
 
-/// `res.end([chunk])`, which is what settles the promise the handler answered
-/// with and hands the response back to the machinery `serve` already had.
+/// `res.end([chunk][, callback])`.
+///
+/// What settles the promise the handler answered with and hands the response
+/// back to the machinery `serve` already had. The callback runs before
+/// `finish`, as node's does.
 pub fn end<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
-    match cx.call.arguments.first().and_then(|a| a.as_expression()) {
-        Some(e) => chunk_call(b, &cx, e, recv, "ts_res_end_str", "ts_res_end_bytes")?,
+    let args: Vec<&'a Expression<'a>> = cx.call.arguments.iter().filter_map(|a| a.as_expression()).collect();
+    let is_fn = |e: &Expression<'a>| matches!(e, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_));
+    let (data, cb) = match args.as_slice() {
+        [] => (None, None),
+        [one] if is_fn(one) => (None, Some(*one)),
+        [one] => (Some(*one), None),
+        [d, c] => (Some(*d), Some(*c)),
+        _ => return err(b.file, cx.span, "`end` takes at most a chunk and a callback"),
+    };
+    if let Some(cbe) = cb {
+        end_callback(b, &recv, cbe)?;
+    }
+    match data {
+        Some(e) => chunk_call(b, &cx, e, recv.clone(), "ts_res_end_str", "ts_res_end_bytes")?,
         None => {
-            let call = b.rt_call("ts_res_end", vec![recv], Ty::Void, Repr::Int);
+            let call = b.rt_call("ts_res_end", vec![recv.clone()], Ty::Void, Repr::Int);
             b.emit(StmtKind::Eval(call));
         }
     }
+    Ok((RValue::Use(recv), cx.recv_ty.clone(), cx.repr))
+}
+
+/// `res.writeEarlyHints({ link: ..., ... })`: each field written out at the
+/// call becomes a row of a 103 sent ahead of the response. `link` may be a
+/// list, which goes as one row each, as node writes it.
+pub fn write_early_hints<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(Expression::ObjectExpression(o)) = cx.call.arguments.first().and_then(|a| a.as_expression()).map(|e| e.without_parentheses()) else {
+        return err(b.file, cx.span, "`writeEarlyHints` takes its hints as an object written out at the call");
+    };
+    for p in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = p else {
+            return err(b.file, cx.span, "`writeEarlyHints`'s hints are named, not spread");
+        };
+        let Some(name) = p.key.static_name() else {
+            return err(b.file, cx.span, "a hint's name has to be written out");
+        };
+        // `link` is the one the standard names, and node capitalises it;
+        // the rest go as written.
+        let wire = if name.as_ref() == "link" { "Link".to_string() } else { name.to_string() };
+        let key = Operand::Const(Const::Str(b.intern(&wire)));
+        let (rv, t, r) = b.expr(&p.value)?;
+        let helper = match t.inner() {
+            Ty::Array(e) if matches!(e.inner(), Ty::Str) => "ts_res_early_hint_list",
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "ts_res_early_hint",
+            other => {
+                return err(b.file, cx.span, format!("a hint is a string or a list of them, and `{name}` is a `{other}`"));
+            }
+        };
+        let v = b.materialise(rv, t, r);
+        let call = b.rt_call(helper, vec![recv.clone(), key, v], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(call));
+    }
+    let call = b.rt_call("ts_res_early_hint_end", vec![recv], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+/// `res.addTrailers({ name: value })`, read where it is written.
+pub fn add_trailers<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(Expression::ObjectExpression(o)) = cx.call.arguments.first().and_then(|a| a.as_expression()).map(|e| e.without_parentheses()) else {
+        return err(b.file, cx.span, "`addTrailers` takes its trailers as an object written out at the call");
+    };
+    for p in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = p else {
+            return err(b.file, cx.span, "`addTrailers`'s trailers are named, not spread");
+        };
+        let Some(name) = p.key.static_name() else {
+            return err(b.file, cx.span, "a trailer's name has to be written out");
+        };
+        let key = Operand::Const(Const::Str(b.intern(&name)));
+        let (rv, t, r) = b.expr_as(&p.value, &Ty::Str, Repr::F64)?;
+        let v = b.materialise(rv, t, r);
+        let call = b.rt_call("ts_res_add_trailer", vec![recv.clone(), key, v], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(call));
+    }
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+/// `req.setTimeout(ms[, callback])` on a server's message, which is the
+/// connection's idle time and node sets on the socket: the same call.
+pub fn msg_set_timeout<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`setTimeout` needs a time in milliseconds");
+    };
+    let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+    let ms = b.materialise(rv, t, r);
+    let sock = b.rt_call("ts_msg_socket", vec![recv.clone()], Ty::NetSocket, Repr::F64);
+    let sock = b.into_temp(sock, Ty::NetSocket, Repr::F64);
+    if let Some(cbe) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        let Some(ev) = crate::api::event::find("net.Socket.prototype", "timeout", false) else {
+            return err(b.file, cx.span, "`net.Socket` has no `timeout` event");
+        };
+        let want = crate::api::event::listener_ty_built(b.a, ev, &Ty::NetSocket);
+        let (crv, ct, cr) = b.expr_as(cbe, &want, Repr::F64)?;
+        let cb = b.materialise(crv, ct, cr);
+        let call = b.rt_call(
+            ev.set,
+            vec![sock.clone(), cb, Operand::Const(Const::F64(1f64.to_bits())), Operand::Const(Const::ElemOps(Ty::Num))],
+            Ty::Void,
+            Repr::Int,
+        );
+        b.emit(StmtKind::Eval(call));
+    }
+    let call = b.rt_call("ts_socket_set_timeout", vec![sock, ms], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(recv), cx.recv_ty.clone(), cx.repr))
 }

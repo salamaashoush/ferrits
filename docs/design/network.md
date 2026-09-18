@@ -69,12 +69,25 @@ gone), `end`, `destroy`, `address()` and the six address properties.
 `net.connect` and `createConnection` are one function, as they are in node,
 and answer a socket before it is connected that says so through `connect`,
 which is the whole difference from `net/promises`, where the promise is the
-report. `once`, `off` and node's `addListener` and `removeListener` aliases
-are built; several listeners on one event run in registration order.
-`tests/conformance/net_server.ts` is a program written entirely against
-node's surface, which is why it is a conformance case rather than an
-extension: bun and node run the same bytes and all three agree. What a socket
-still lacks is in the closing section.
+report; both take `{ port, host, noDelay, keepAlive, keepAliveInitialDelay,
+timeout }` written out as well as the positional form. `once`, `off` and
+node's `addListener` and `removeListener` aliases are built; several
+listeners on one event run in registration order. A `data` chunk is a
+`Buffer`, the same object a `Uint8Array` is under the type whose `toString`
+is the text, which is what `data += chunk` in every node program depends
+on. `write` takes a string or bytes and a callback, answers node's boolean,
+and what the kernel would not take is held and sent as the socket drains,
+with `drain` when it has; `end` waits for those bytes before the FIN and
+`finish` says it went. `pause` and `resume` take the socket off the poller's
+read side and back; `setNoDelay`, `setKeepAlive` and `setTimeout` reach the
+descriptor and the idle clock, `timeout` firing and nothing else; `close`
+carries `hadError`; and `bytesRead`, `bytesWritten`, `readyState`,
+`connecting`, `pending` and `destroyed` are the readings. A name that
+resolves to several addresses is tried at each until one takes, and refused
+at all of them is node's `AggregateError`. `tests/conformance/net_server.ts`
+is a program written entirely against node's surface, which is why it is a
+conformance case rather than an extension: bun and node run the same bytes
+and all three agree.
 
 `net.isIP`, `isIPv4` and `isIPv6` are pure text and live in `runtime/addr.c`,
 a unit of its own because none of it opens a descriptor. A helper defined in
@@ -399,6 +412,19 @@ compiled before the call runs. `new TextDecoder().decode(chunk)` is the string
 at the point the program wants one. `writeHead` takes all three of node's
 shapes, a status, a status and a reason, and either with an object of headers
 written out at the call.
+
+`req.socket` and `res.socket` are one `net.Socket` per connection, a view
+over the descriptor the server keeps owning: its addresses, its options and
+`destroy` are the connection's, its `close` fires when the connection goes,
+and reading or writing through it is refused by name, the server owning the
+readiness. `close()` on the server is node's: no more connections are
+accepted, the idle ones close now and the busy ones once they have answered,
+and `close` fires when the last has gone, which the callback is a one-time
+listener for; `closeAllConnections` and `closeIdleConnections` are the two
+halves as calls. A response's `finish` is its bytes leaving and `close`
+follows, then the request's; a request cut short by its peer reports
+`aborted`, `error` for a listener that asked, and `close`. The `Date` line is
+capitalised, as node writes it.
 
 `upgrade` is the event that stops a request being one. The listener is handed
 the request that asked and the `WebSocket` it became, and the connection is
@@ -853,9 +879,9 @@ the absent ones where node prints nothing. NAPTR is the same question asked
 about `replacement`. A TCP retry for a truncated answer is not built either; a
 truncated answer is `EBADRESP`.
 
-A `net.Socket` lacks `setNoDelay`, `setKeepAlive`, `setTimeout`, `pause`,
-`resume`, `bytesRead` and the flags, each answered "`net.Socket` has no method
-`setNoDelay`" today. None is blocked by anything.
+A `net.Socket` lacks `ref`, `unref`, `setEncoding` (refused for the reason
+`IncomingMessage`'s is) and a Unix domain `path`; `allowHalfOpen` is refused
+with why.
 
 A general `EventEmitter` is declared and not built, for the typing reason in
 the section on it: an open set of names with no signature for any of them.

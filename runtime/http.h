@@ -118,6 +118,9 @@ enum {
 typedef struct TsBodyOps {
   void (*await_body)(void *owner, TsMessage *m, TsPromise *p, int32_t as);
   TsStream *(*body_stream)(void *owner, TsMessage *m);
+  // `res.destroy()` on node's client surface: the rest of the body is not
+  // wanted and the connection goes. NULL where a filler has no such notion.
+  void (*destroy)(void *owner, TsMessage *m);
 } TsBodyOps;
 
 // A filler, which the message holds borrowed: the filler outlives the body it
@@ -141,7 +144,7 @@ void tsi_msg_body_done(TsMessage *m);
 // The body to whatever registered for it with `on("data")` and `on("end")`,
 // which is how node's own surface reads one. A listener registers and returns,
 // and this is what runs after that.
-void tsi_msg_deliver_body(TsMessage *m);
+void tsi_msg_deliver_body(TsMessage *m, int close_after);
 void tsi_msg_drop_body(TsMessage *m);
 void tsi_msg_trim_body(TsMessage *m, int64_t len);
 // The stream a filler is feeding, which it makes and the message keeps. NULL

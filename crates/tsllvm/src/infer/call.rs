@@ -1601,8 +1601,24 @@ impl<'a> Infer<'a> {
             return;
         }
         let cb_ty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
+        // Node's other spelling, `{ port, host }` written out, which the
+        // lowering reads field by field: what it takes is checked here.
+        let options = matches!(
+            c.arguments[0].as_expression().map(|e| e.without_parentheses()),
+            Some(Expression::ObjectExpression(_))
+        );
         for (i, a) in c.arguments.iter().enumerate() {
             let Some(e) = a.as_expression() else { continue };
+            if i == 0 && options {
+                let got = self.tc_expr(e, None);
+                if let Ty::Shape(shape) = got.inner() {
+                    let fields = self.a.shapes[*shape as usize].fields.clone();
+                    if let Err(why) = crate::api::net::check_socket_options(what, &fields) {
+                        self.err(e.span(), why);
+                    }
+                }
+                continue;
+            }
             let want = if i == 0 {
                 Ty::Num
             } else if matches!(
@@ -1610,6 +1626,9 @@ impl<'a> Infer<'a> {
                 Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
             ) {
                 cb_ty.clone()
+            } else if options {
+                self.err(e.span(), format!("`{what}` with its options written out takes only a callback after them"));
+                continue;
             } else {
                 Ty::Str
             };
@@ -2486,6 +2505,25 @@ impl<'a> Infer<'a> {
                 );
             }
             return Ty::WebSocket;
+        }
+        // `new http.Agent(options?)`, whose options are read where they are
+        // written; the lowering refuses a name it does not take.
+        if cname == "Agent" {
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, None);
+                if let Ty::Shape(shape) = got.inner() {
+                    let fields = self.a.shapes[*shape as usize].fields.clone();
+                    if let Err(why) = crate::api::http::check_agent_options(&fields) {
+                        self.err(e.span(), why);
+                    }
+                } else {
+                    self.err(e.span(), format!("`new Agent` takes its options as an object written out at the call, and this is a `{got}`"));
+                }
+            }
+            if n.arguments.len() > 1 {
+                self.err(n.span, "`new Agent` takes its options and nothing else");
+            }
+            return Ty::Agent;
         }
         // `new ServerSentEvents()`, which takes nothing: what it is, is a
         // stream and the framing that goes into it.

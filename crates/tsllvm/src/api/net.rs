@@ -26,6 +26,67 @@ fn address_info(r: &mut dyn Ret) -> Result<Ty, String> {
     record::ty(r, "AddressInfo")
 }
 
+/// The options `connect`, `createConnection` and `listen` read as an object.
+///
+/// What each has to be, and the ones this socket layer does not take, each
+/// with why. `listen` reads the first two.
+pub const SOCKET_OPTIONS: &[(&str, &str, Option<&str>)] = &[
+    ("port", "number", None),
+    ("host", "string", None),
+    ("noDelay", "boolean", None),
+    ("keepAlive", "boolean", None),
+    ("keepAliveInitialDelay", "number", None),
+    ("timeout", "number", None),
+    ("path", "string", Some("a Unix domain socket, and the sockets here are TCP")),
+    ("family", "number", Some("chooses between the addresses a name resolves to, and the connector here takes the first the resolver answers; write the address instead of the name")),
+    ("localAddress", "string", Some("binds this end before it connects, and the connector here does not take an address to bind")),
+    ("localPort", "number", Some("binds this end before it connects, and the connector here does not take a port to bind")),
+    ("lookup", "function", Some("replaces the resolver with a function, and names here go through `dns.lookup` and nothing else")),
+    ("hints", "number", Some("are `dns.lookup` flags, and the resolver here takes none")),
+    ("autoSelectFamily", "boolean", Some("races the addresses a name resolves to, and the connector here takes the first")),
+    ("autoSelectFamilyAttemptTimeout", "number", Some("times the race `autoSelectFamily` runs, and there is none here")),
+    ("allowHalfOpen", "boolean", Some("keeps the writable side open past the peer's end, and a socket here ends when the peer does")),
+    ("onread", "object", Some("reads into a buffer of the program's own, and `data` is how bytes arrive here")),
+    ("signal", "object", Some("aborts the connect, and `destroy` is how a socket here is given up on")),
+    ("fd", "number", Some("wraps a descriptor the program already has, and a socket here opens its own")),
+    ("backlog", "number", Some("sizes the kernel's queue of connections not yet accepted, and the listener here takes the kernel's default")),
+    ("exclusive", "boolean", Some("is about sharing a port across a cluster, and there is no cluster here")),
+    ("ipv6Only", "boolean", Some("turns dual-stack binding off, and the listener here binds the one address it was given")),
+    ("readableAll", "boolean", Some("is a Unix domain socket's permission bits")),
+    ("writableAll", "boolean", Some("is a Unix domain socket's permission bits")),
+    ("reusePort", "boolean", Some("shares a port across processes, and the listener here binds it alone")),
+];
+
+/// The object at `connect({ ... })` or `listen({ ... })`, field by field.
+pub fn check_socket_options(what: &str, fields: &[crate::infer::Field]) -> Result<(), String> {
+    let listen = what == "listen";
+    for f in fields {
+        let Some((_, want, refused)) = SOCKET_OPTIONS.iter().find(|(n, _, _)| *n == f.name) else {
+            return Err(format!(
+                "`{what}` here reads {}, and this object has a `{}`",
+                if listen { "`port` and `host`" } else { "`port`, `host`, `noDelay`, `keepAlive`, `keepAliveInitialDelay` and `timeout`" },
+                f.name
+            ));
+        };
+        if let Some(why) = refused {
+            return Err(format!("`{what}`'s `{}` {why}", f.name));
+        }
+        if listen && !matches!(f.name.as_str(), "port" | "host") {
+            return Err(format!("`listen` here reads `port` and `host`, and this object has a `{}`", f.name));
+        }
+        let ok = match *want {
+            "number" => f.ty.inner() == &Ty::Num,
+            "string" => f.ty.inner().is_str(),
+            "boolean" => f.ty.inner().is_bool(),
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("`{what}`'s `{}` is a {want}, and this is a `{}`", f.name, f.ty));
+        }
+    }
+    Ok(())
+}
+
 members! {
     "net/promises" {
         // The host is optional and loopback by default, because a server that
@@ -112,8 +173,12 @@ members! {
         // Whether the caller may keep writing without waiting for `drain`,
         // which is node's answer and `process.stdout.write`'s, rather than
         // whether the bytes have gone.
-        fn write(Bytes) -> Bool = Lower::Rt("ts_socket_write_now", &[Recv, At(0)]);
-        fn end() -> Void = Lower::Rt("ts_socket_end_now", &[Recv]);
+        // A string or bytes, and a callback for when they have left for the
+        // kernel, which is node's; a string goes as UTF-8. The answer is
+        // whether the caller may keep writing without waiting for `drain`.
+        opt1 write(_, _) -> Bool = Lower::Custom(crate::build::lower::net::write);
+        // `end([data][, callback])`: the last bytes and then the FIN.
+        opt0 end(_, _) -> Void = Lower::Custom(crate::build::lower::net::end);
         fn destroy() -> Void = Lower::Rt("ts_socket_destroy", &[Recv]);
         fn address() -> _ from address_info = Lower::Rt("ts_watch_address_info", &[Recv, Ops]);
         prop remoteAddress() -> Str = Lower::Rt("ts_watch_peer_address", &[Recv]);
@@ -121,6 +186,28 @@ members! {
         prop remoteFamily() -> Str = Lower::Rt("ts_watch_peer_family", &[Recv]);
         prop localAddress() -> Str = Lower::Rt("ts_watch_address", &[Recv]);
         prop localPort() -> Num = Lower::Rt("ts_watch_port", &[Recv]);
+        // Node's options, each answering the socket so calls chain. Both
+        // `setsockopt`s reach the descriptor whichever unit owns it, which
+        // is what makes them work on `req.socket`.
+        opt0 setNoDelay(Bool) -> Self =
+            Lower::Rt("ts_socket_set_no_delay", &[Recv, AtOr(0, B(true))]);
+        opt0 setKeepAlive(Bool, Num) -> Self =
+            Lower::Rt("ts_socket_set_keep_alive", &[Recv, AtOr(0, B(false)), AtOr(1, I(0))]);
+        // The idle time after which `timeout` fires and nothing else happens,
+        // which is node's: a program that wants the socket gone destroys it
+        // from the listener. The callback is a one-time `timeout` listener.
+        opt1 setTimeout(Num, _) -> Self = Lower::Custom(crate::build::lower::net::set_timeout);
+        // Off the poller's read side and back on it. Bytes the peer sends
+        // meanwhile wait in the kernel's buffer, which is what backpressure
+        // on a socket is.
+        fn pause() -> Self = Lower::Rt("ts_socket_pause", &[Recv]);
+        fn resume() -> Self = Lower::Rt("ts_socket_resume", &[Recv]);
+        prop bytesRead() -> Num = Lower::Rt("ts_socket_bytes_read", &[Recv]);
+        prop bytesWritten() -> Num = Lower::Rt("ts_socket_bytes_written", &[Recv]);
+        prop destroyed() -> Bool = Lower::Rt("ts_socket_destroyed", &[Recv]);
+        prop connecting() -> Bool = Lower::Rt("ts_socket_connecting", &[Recv]);
+        prop pending() -> Bool = Lower::Rt("ts_socket_pending", &[Recv]);
+        prop readyState() -> Str = Lower::Rt("ts_socket_ready_state", &[Recv]);
     }
 
     "net" {

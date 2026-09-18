@@ -772,6 +772,8 @@ pub enum Ty {
     /// `http.Server` with a hook on its upgrade rather than a second server,
     /// which is why it shares that type's counting pair.
     WsServer,
+    /// `http.Agent`, a connection pool with its policy: `runtime/httpc.c`.
+    Agent,
     /// A `node:diagnostics_channel` channel, carrying the type of the message
     /// it publishes: node's own declarations are generic in exactly that, and
     /// a subscriber that is handed an `unknown` would have to narrow a value
@@ -1671,6 +1673,11 @@ impl Ty {
         matches!(self, Ty::Num | Ty::NumSet(_))
     }
 
+    /// A `string` or a literal type of one, the way `is_bool` reads a boolean.
+    pub fn is_str(&self) -> bool {
+        matches!(self, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+    }
+
     /// A `boolean` or one of the two values of one, which are held the same
     /// way and differ only in what the checker knows about them.
     pub fn is_bool(&self) -> bool {
@@ -1914,6 +1921,7 @@ impl Ty {
             | Ty::CustomEvent
             | Ty::EventTarget
             | Ty::WsServer
+            | Ty::Agent
             | Ty::WritableController
             | Ty::TextDecoderStream
             | Ty::TextEncoderStream
@@ -1989,6 +1997,15 @@ impl Ty {
             // `const c: string | Uint8Array = Buffer.from("hello world")`
             // answered 0 for `c.length` and leaked the buffer.
             (Ty::TypedArray(Prim::U8B), Ty::TypedArray(Prim::U8)) => true,
+            // And a list of them is a list of `Uint8Array`s, which is what
+            // `Buffer.concat` and node's `readonly Uint8Array[]` parameters
+            // take. Sound where array covariance in general is not, because
+            // the two are one object with one element layout.
+            (Ty::Array(a), Ty::Array(b))
+                if matches!((a.inner(), b.inner()), (Ty::TypedArray(Prim::U8B), Ty::TypedArray(Prim::U8))) =>
+            {
+                true
+            }
             // A literal string is a `string`, and one of a set of them.
             // Nothing goes the other way: widening `string` back to a literal
             // would accept every string where one value was meant.
@@ -2152,6 +2169,7 @@ impl std::fmt::Display for Ty {
             Ty::AsyncResource => f.write_str("AsyncResource"),
             Ty::WebSocket => f.write_str("WebSocket"),
             Ty::WsServer => f.write_str("WebSocketServer"),
+            Ty::Agent => f.write_str("http.Agent"),
             Ty::Event => f.write_str("Event"),
             Ty::MessageEvent => f.write_str("MessageEvent"),
             Ty::CloseEvent => f.write_str("CloseEvent"),
@@ -2692,6 +2710,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Library, Some("DynamicLibrary.prototype"), ("ts_ffi_dup", "ts_ffi_drop"), "@ts_elem_library"),
     b(Ty::Session, Some("Session.prototype"), ("ts_sqlite_session_dup", "ts_sqlite_session_drop"), "@ts_elem_sqlite_session"),
     b(Ty::ClientRequest, Some("http.ClientRequest.prototype"), ("ts_creq_dup", "ts_creq_drop"), "@ts_elem_creq"),
+    b(Ty::Agent, Some("http.Agent.prototype"), ("ts_agent_dup", "ts_agent_drop"), "@ts_elem_agent"),
     b(Ty::Http2Session, Some("ClientHttp2Session.prototype"), ("ts_http2_dup", "ts_http2_drop"), "@ts_elem_http2"),
     b(Ty::Http2Server, Some("Http2SecureServer.prototype"), ("ts_http2_server_dup", "ts_http2_server_drop"), "@ts_elem_http2srv"),
 ];

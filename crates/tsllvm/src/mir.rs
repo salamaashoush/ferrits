@@ -1728,6 +1728,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::AsyncResource
         | Ty::WebSocket
         | Ty::WsServer
+        | Ty::Agent
         | Ty::Event
         | Ty::CustomEvent
         | Ty::EventTarget

@@ -405,62 +405,242 @@ pub fn request_new<'a>(
     Ok((rv, Ty::Request, Repr::F64))
 }
 
-/// `http.request(url, options?)`, `http.get`, and the `https` pair.
+/// `http.request` and `http.get`, and the `https` pair, in all three of
+/// node's shapes: `(url[, options][, callback])` and `(options[, callback])`.
 ///
-/// The options are read where they are written, exactly as `fetch`'s init is,
-/// so `method` and `headers` are checked at compile time and a name this does
-/// not implement is an error naming it. `get` is `request` with the body ended
-/// for you, which is the whole of node's difference between them.
+/// Which argument is which is read off the source, the way `listen`'s host
+/// and callback are: an object written out is the options and a function is
+/// the callback, and the checker's rule has already refused anything else.
+/// The options are read where they are written, each becoming one call on
+/// the request before `end` sends it, and a callback is a one-time
+/// `response` listener, which is what node registers it as.
 pub fn client_request<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    let Some(input) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
-        return err(b.file, cx.span, "`request` needs a URL");
+    let what = cx.name();
+    let args: Vec<&'a Expression<'a>> =
+        cx.call.arguments.iter().filter_map(|a| a.as_expression()).collect();
+    let Some(&first) = args.first() else {
+        return err(b.file, cx.span, format!("`{what}` needs a URL or its options"));
     };
-    let (rv, ty, repr) = b.expr(input)?;
-    let url = match ty.inner() {
-        Ty::Url => {
-            let u = b.materialise(rv, ty, repr);
-            let rv = b.rt_call("ts_url_href", vec![u], Ty::Str, Repr::F64);
-            b.into_temp(rv, Ty::Str, Repr::F64)
-        }
-        _ => {
-            let (rv, ty, repr) = b.convert(rv, ty, repr, &Ty::Str, Repr::F64);
-            b.materialise(rv, ty, repr)
+    let is_options = |e: &Expression<'a>| matches!(e.without_parentheses(), Expression::ObjectExpression(_));
+    let (url_e, options_e, callback_e) = if is_options(first) {
+        (None, Some(first), args.get(1).copied())
+    } else if args.get(1).is_some_and(|e| is_options(e)) {
+        (Some(first), args.get(1).copied(), args.get(2).copied())
+    } else {
+        (Some(first), None, args.get(1).copied())
+    };
+    let secure = cx.member.surface == "https";
+
+    // The URL as written, where one was.
+    let mut url = match url_e {
+        None => Operand::Const(Const::Undef),
+        Some(input) => {
+            let (rv, ty, repr) = b.expr(input)?;
+            match ty.inner() {
+                Ty::Url => {
+                    let u = b.materialise(rv, ty, repr);
+                    let rv = b.rt_call("ts_url_href", vec![u], Ty::Str, Repr::F64);
+                    b.into_temp(rv, Ty::Str, Repr::F64)
+                }
+                _ => {
+                    let (rv, ty, repr) = b.convert(rv, ty, repr, &Ty::Str, Repr::F64);
+                    b.materialise(rv, ty, repr)
+                }
+            }
         }
     };
-    let init = cx.call.arguments.get(1).and_then(|a| a.as_expression());
-    let init = read_init(b, cx.span, init, cx.name())?;
-    if init.stream_body
-        || !matches!(init.body_str, Operand::Const(Const::Undef))
-        || !matches!(init.body_bytes, Operand::Const(Const::Undef))
-    {
-        return err(
-            b.file,
-            cx.span,
-            "a request's body is written into it rather than given to it: call \
-             `req.write(...)` or `req.end(body)`",
-        );
+
+    let undef = || Operand::Const(Const::Undef);
+    let nan = || Operand::Const(Const::F64(f64::NAN.to_bits()));
+    let get = b.intern("GET");
+    let mut method = Operand::Const(Const::Str(get));
+    let mut headers = undef();
+    let (mut protocol, mut host, mut path, mut auth, mut servername) =
+        (undef(), undef(), undef(), undef(), undef());
+    let (mut port, mut default_port) = (nan(), nan());
+    let mut timeout = None;
+    let mut signal = None;
+    // `agent`: `None` is the module's global pool; otherwise the pool and
+    // whether it is one, `false` being a connection of the request's own.
+    let mut agent: Option<(Operand, Operand)> = None;
+    let mut send_host = true;
+    // The record layer's options, which make a context of the request's own.
+    let (mut ca, mut cert, mut key) = (undef(), undef(), undef());
+    let mut reject = Operand::Const(Const::Bool(true));
+    let mut context = None;
+    let mut has_tls_options = false;
+    let mut targets = false;
+
+    if let Some(Expression::ObjectExpression(o)) = options_e.map(|e| e.without_parentheses()) {
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return err(b.file, cx.span, format!("`{what}`'s options are named, not spread"));
+            };
+            let Some(name) = p.key.static_name() else {
+                return err(b.file, cx.span, format!("a `{what}` option's name has to be written out"));
+            };
+            let str_of = |b: &mut Builder<'a>| -> R<Operand> {
+                let (rv, t, r) = b.expr_as(&p.value, &Ty::Str, Repr::F64)?;
+                Ok(b.materialise(rv, t, r))
+            };
+            let num_of = |b: &mut Builder<'a>| -> R<Operand> {
+                let (rv, t, r) = b.expr_as(&p.value, &Ty::Num, Repr::F64)?;
+                Ok(b.materialise(rv, t, r))
+            };
+            match name.as_ref() {
+                "method" => method = str_of(b)?,
+                "headers" => headers = read_headers(b, cx.span, &p.value, what)?,
+                "protocol" => { protocol = str_of(b)?; targets = true; }
+                // `hostname` wins over `host`, which is node's own precedence.
+                "hostname" => { host = str_of(b)?; targets = true; }
+                "host" => {
+                    if matches!(host, Operand::Const(Const::Undef)) { host = str_of(b)?; }
+                    targets = true;
+                }
+                "port" => { port = num_of(b)?; targets = true; }
+                "defaultPort" => { default_port = num_of(b)?; targets = true; }
+                "path" => { path = str_of(b)?; targets = true; }
+                "auth" => auth = str_of(b)?,
+                "timeout" => timeout = Some(num_of(b)?),
+                "signal" => {
+                    let (rv, t, r) = b.expr(&p.value)?;
+                    signal = Some(b.materialise(rv, t, r));
+                }
+                "agent" => {
+                    let ty = b.node_ty(p.value.node_id());
+                    agent = Some(match ty.inner() {
+                        Ty::Agent => {
+                            let (rv, t, r) = b.expr(&p.value)?;
+                            (b.materialise(rv, t, r), Operand::Const(Const::Bool(true)))
+                        }
+                        // `Agent | false`, which is how node types the
+                        // option: the tag says which, and the pointer is
+                        // read either way, being bits under a tag that the
+                        // runtime is told to ignore where it is the boolean.
+                        Ty::Sum(_) => {
+                            let Some((slot, tag)) = b.a.slot_of(ty.inner(), &Ty::Agent) else {
+                                return err(b.file, cx.span, format!("`agent` is `false` or an `Agent`, and this is a `{ty}`"));
+                            };
+                            let (rv, t, r) = b.expr(&p.value)?;
+                            let word = b.materialise(rv, t, r);
+                            let got = b.into_temp(RValue::SumTag(word.clone()), Ty::Num, Repr::Int);
+                            let is_agent = b.into_temp(
+                                RValue::Binary(BinOp::Eq, got, Operand::Const(Const::Int(i64::from(tag)))),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            let ptr = b.into_temp(RValue::SumGet { value: word, ty: Ty::Agent, slot }, Ty::Agent, Repr::F64);
+                            (ptr, is_agent)
+                        }
+                        _ => {
+                            if !matches!(p.value.without_parentheses(), Expression::BooleanLiteral(l) if !l.value) {
+                                return err(b.file, cx.span, "`agent` is `false` written out, or an `Agent`: node throws for any other value");
+                            }
+                            (undef(), Operand::Const(Const::Bool(false)))
+                        }
+                    });
+                }
+                "setHost" => {
+                    let (rv, t, r) = b.expr_as(&p.value, &Ty::Bool, Repr::Int)?;
+                    let v = b.materialise(rv, t, r);
+                    send_host = !matches!(v, Operand::Const(Const::Bool(false)));
+                    if !matches!(v, Operand::Const(Const::Bool(_))) {
+                        return err(b.file, cx.span, "`setHost` is `true` or `false`, written out");
+                    }
+                }
+                "ca" => { ca = str_of(b)?; has_tls_options = true; }
+                "cert" => { cert = str_of(b)?; has_tls_options = true; }
+                "key" => { key = str_of(b)?; has_tls_options = true; }
+                "rejectUnauthorized" => {
+                    let (rv, t, r) = b.expr_as(&p.value, &Ty::Bool, Repr::Int)?;
+                    reject = b.materialise(rv, t, r);
+                    has_tls_options = true;
+                }
+                "servername" => servername = str_of(b)?,
+                "secureContext" => {
+                    let (rv, t, r) = b.expr(&p.value)?;
+                    context = Some(b.materialise(rv, t, r));
+                }
+                other => {
+                    return err(b.file, cx.span, format!("`{what}` does not read a `{other}` option"));
+                }
+            }
+        }
     }
-    if init.duplex || !matches!(init.signal, Operand::Const(Const::Undef)) {
-        return err(
-            b.file,
-            cx.span,
-            "`duplex` and `signal` are `fetch`'s: a request destroys with \
-             `req.destroy()`",
+
+    // Node's `(options)` shape has no URL, and `(url, options)` lets a part
+    // written out override the URL's own; both are one assembly in the
+    // runtime, which is also where a protocol the module does not speak is
+    // thrown for.
+    if url_e.is_none() || targets {
+        let rv = b.rt_call(
+            "ts_http_url_from",
+            vec![url, protocol, host, port, path, default_port, Operand::Const(Const::Bool(secure))],
+            Ty::Str,
+            Repr::F64,
         );
+        url = b.into_temp(rv, Ty::Str, Repr::F64);
     }
+
     // The scheme is the module's rather than the URL's, which is what makes
     // `http.request` unable to link the record layer at all: `node:https` is a
     // different import and a different helper.
-    let helper = if cx.member.surface == "https" { "ts_https_request" } else { "ts_http_request" };
-    let rv = b.rt_call(
-        helper,
-        vec![url, init.method, init.headers],
-        Ty::ClientRequest,
-        Repr::F64,
-    );
+    let helper = if secure { "ts_https_request" } else { "ts_http_request" };
+    let rv = b.rt_call(helper, vec![url, method, headers], Ty::ClientRequest, Repr::F64);
     let req = b.into_temp(rv, Ty::ClientRequest, Repr::F64);
+    let apply = |b: &mut Builder<'a>, helper: &'static str, mut extra: Vec<Operand>| {
+        let mut argv = vec![req.clone()];
+        argv.append(&mut extra);
+        let call = b.rt_call(helper, argv, Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(call));
+    };
+    if let Some(ms) = timeout { apply(b, "ts_creq_set_timeout", vec![ms]); }
+    if let Some(sg) = signal { apply(b, "ts_creq_set_signal", vec![sg]); }
+    if let Some((pool, is_agent)) = agent { apply(b, "ts_creq_set_agent", vec![pool, is_agent]); }
+    if !send_host { apply(b, "ts_creq_set_host", vec![Operand::Const(Const::Bool(false))]); }
+    if !matches!(auth, Operand::Const(Const::Undef)) { apply(b, "ts_creq_set_auth", vec![auth]); }
+    if secure && (has_tls_options || context.is_some() || !matches!(servername, Operand::Const(Const::Undef))) {
+        let ctx = match context {
+            Some(ctx) => ctx,
+            None if has_tls_options => {
+                let alpn = b.intern("http/1.1");
+                let rv = b.rt_call(
+                    "ts_tlsctx_new",
+                    vec![cert, key, ca, Operand::Const(Const::Str(alpn)), reject, Operand::Const(Const::Bool(false))],
+                    Ty::SecureContext,
+                    Repr::F64,
+                );
+                b.into_temp(rv, Ty::SecureContext, Repr::F64)
+            }
+            None => undef(),
+        };
+        apply(b, "ts_creq_set_tls", vec![ctx, servername]);
+    }
+
+    // The callback, which node registers as a one-time `response` listener:
+    // typed against the row's signature so the runtime calls it as one.
+    if let Some(cbe) = callback_e {
+        let Some(ev) = crate::api::event::find("http.ClientRequest.prototype", "response", false) else {
+            return err(b.file, cx.span, "`http.ClientRequest` has no `response` event");
+        };
+        let want = crate::api::event::listener_ty_built(b.a, ev, &Ty::ClientRequest);
+        let (crv, ct, cr) = b.expr_as(cbe, &want, Repr::F64)?;
+        let cb = b.materialise(crv, ct, cr);
+        let call = b.rt_call(
+            ev.set,
+            vec![
+                req.clone(),
+                cb,
+                Operand::Const(Const::F64(1f64.to_bits())),
+                Operand::Const(Const::ElemOps(Ty::Num)),
+            ],
+            Ty::Void,
+            Repr::Int,
+        );
+        b.emit(StmtKind::Eval(call));
+    }
     // `get` is `request` with the body ended, which is node's own difference.
-    if cx.name() == "get" {
+    if what == "get" {
         let call = b.rt_call("ts_creq_end", vec![req.clone()], Ty::Void, Repr::Int);
         b.emit(StmtKind::Eval(call));
     }
@@ -561,4 +741,37 @@ fn two_strings<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, what: &str) -> R<(Operand, 
     };
     let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
     Ok((name, b.materialise(rv, t, r)))
+}
+
+/// `new http.Agent(options?)`, the options read where they are written and
+/// handed over as one call each; the checker has refused a name this does
+/// not take.
+pub fn agent_new<'a>(b: &mut Builder<'a>, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
+    let rv = b.rt_call("ts_agent_new", vec![], Ty::Agent, Repr::F64);
+    let agent = b.into_temp(rv, Ty::Agent, Repr::F64);
+    if let Some(Expression::ObjectExpression(o)) = n.arguments.first().and_then(|a| a.as_expression()).map(|e| e.without_parentheses()) {
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return err(b.file, n.span, "`new Agent`'s options are named, not spread");
+            };
+            let Some(name) = p.key.static_name() else {
+                return err(b.file, n.span, "an option's name has to be written out");
+            };
+            let (helper, want, repr) = match name.as_ref() {
+                "keepAlive" => ("ts_agent_set_keep_alive", Ty::Bool, Repr::Int),
+                "keepAliveMsecs" => ("ts_agent_set_keep_alive_msecs", Ty::Num, Repr::F64),
+                "maxSockets" => ("ts_agent_set_max_sockets", Ty::Num, Repr::F64),
+                "maxFreeSockets" => ("ts_agent_set_max_free", Ty::Num, Repr::F64),
+                "maxTotalSockets" => ("ts_agent_set_max_total", Ty::Num, Repr::F64),
+                "timeout" => ("ts_agent_set_timeout", Ty::Num, Repr::F64),
+                "scheduling" => ("ts_agent_set_scheduling", Ty::Str, Repr::F64),
+                other => return err(b.file, n.span, format!("`new Agent` does not read a `{other}` option")),
+            };
+            let (rv, t, r) = b.expr_as(&p.value, &want, repr)?;
+            let v = b.materialise(rv, t, r);
+            let call = b.rt_call(helper, vec![agent.clone(), v], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(call));
+        }
+    }
+    Ok((RValue::Use(agent), Ty::Agent, Repr::F64))
 }

@@ -30,6 +30,250 @@ fn http_address(r: &mut dyn Ret) -> Result<Ty, String> {
     record::ty(r, "AddressInfo")
 }
 
+/// What `request` and `get` type a callback against.
+///
+/// Whichever of the two positions it was written in: node's `(url, callback)`
+/// and `(url, options, callback)` put it second or third. An options object
+/// in either position takes no hint from a function type, so hinting both is
+/// safe.
+///
+/// The result is `Never`, which is the hint's way of saying the body decides:
+/// a hint answering `void` is filtered out as the table saying nothing.
+pub fn client_request_params(_: &[Ty]) -> Vec<Ty> {
+    let callback = || {
+        Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::IncomingMessage], Ty::Never)))
+    };
+    vec![Ty::Void, callback(), callback()]
+}
+
+/// The options node's client reads, with what each has to be, and the ones
+/// this client does not read, each with why. Shared with `node:https`, whose
+/// request adds the record layer's own.
+pub const CLIENT_OPTIONS: &[(&str, ClientOption)] = &[
+    ("protocol", ClientOption::Str),
+    ("host", ClientOption::Str),
+    ("hostname", ClientOption::Str),
+    ("port", ClientOption::Port),
+    ("path", ClientOption::Str),
+    ("method", ClientOption::Str),
+    ("headers", ClientOption::Headers),
+    ("auth", ClientOption::Str),
+    ("timeout", ClientOption::Num),
+    ("signal", ClientOption::Signal),
+    ("agent", ClientOption::Agent),
+    ("setHost", ClientOption::Bool),
+    ("defaultPort", ClientOption::Port),
+    ("family", ClientOption::Refused(
+        "`family` chooses between the addresses a name resolves to, and the \
+         connector here takes the first the resolver answers; write the \
+         address instead of the name",
+    )),
+    ("socketPath", ClientOption::Refused(
+        "`socketPath` is a request over a Unix domain socket, and the client \
+         here opens TCP connections only",
+    )),
+    ("localAddress", ClientOption::Refused(
+        "`localAddress` binds the connection's own end before it connects, \
+         and the connector here does not take an address to bind",
+    )),
+    ("localPort", ClientOption::Refused(
+        "`localPort` binds the connection's own end before it connects, and \
+         the connector here does not take a port to bind",
+    )),
+    ("lookup", ClientOption::Refused(
+        "`lookup` replaces the resolver with a function, and names here go \
+         through `dns.lookup` and nothing else",
+    )),
+    ("createConnection", ClientOption::Refused(
+        "`createConnection` hands the request a socket the program opened, and \
+         a request here opens its own",
+    )),
+    ("insecureHTTPParser", ClientOption::Refused(
+        "`insecureHTTPParser` accepts a response head the grammar rejects, and \
+         the parser here has no lenient mode",
+    )),
+    ("joinDuplicateHeaders", ClientOption::Refused(
+        "`joinDuplicateHeaders` joins a repeated field with `, `, which is what \
+         `res.headers` already answers for every name but `set-cookie`",
+    )),
+    ("maxHeaderSize", ClientOption::Refused(
+        "`maxHeaderSize` is the size of head this client reads before it gives \
+         up, which is 16 KB here and not a setting",
+    )),
+    ("uniqueHeaders", ClientOption::Refused(
+        "`uniqueHeaders` names the fields that may not repeat, and a field \
+         written twice in an object literal is already one field",
+    )),
+    ("highWaterMark", ClientOption::Refused(
+        "`highWaterMark` sizes the body's buffer, and the body here arrives \
+         through `data` as it lands rather than through a buffer of a size",
+    )),
+];
+
+/// What a client option has to be.
+#[derive(Clone, Copy)]
+pub enum ClientOption {
+    Str,
+    Num,
+    Bool,
+    /// A number or a string holding one, which is what node accepts.
+    Port,
+    /// An object written out at the call or a `Headers`.
+    Headers,
+    Signal,
+    /// `false`, written out, or an `Agent`.
+    Agent,
+    /// A `SecureContext` the program built.
+    Context,
+    /// Node reads it and this client does not, for the reason given.
+    Refused(&'static str),
+}
+
+/// The options object at argument `at`, checked field by field against the
+/// two lists: node's client's own and whatever the caller adds.
+pub fn check_client_options(
+    r: &dyn Ret,
+    at: usize,
+    member: &str,
+    extra: &[(&str, ClientOption)],
+) -> Result<(), String> {
+    let Some(arg) = r.args().get(at) else { return Ok(()) };
+    let Ty::Shape(i) = arg.inner() else {
+        return Err(format!(
+            "`{member}` takes its options as an object written out at the call, \
+             and this is a `{arg}`"
+        ));
+    };
+    let read = |name: &str| {
+        extra.iter().chain(CLIENT_OPTIONS.iter()).find(|(n, _)| *n == name).map(|(_, o)| *o)
+    };
+    let readable = || {
+        extra
+            .iter()
+            .chain(CLIENT_OPTIONS.iter())
+            .filter(|(_, o)| !matches!(o, ClientOption::Refused(_)))
+            .map(|(n, _)| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for f in r.fields_of(*i) {
+        let Some(option) = read(&f.name) else {
+            return Err(format!(
+                "`{member}` here reads {}, and this object has a `{}`",
+                readable(),
+                f.name
+            ));
+        };
+        let ok = match option {
+            ClientOption::Refused(why) => return Err(format!("`{member}`'s `{}`: {why}", f.name)),
+            ClientOption::Str => f.ty.inner().is_str(),
+            ClientOption::Num => f.ty.inner() == &Ty::Num,
+            ClientOption::Bool => f.ty.inner().is_bool(),
+            ClientOption::Port => f.ty.inner() == &Ty::Num || f.ty.inner().is_str(),
+            ClientOption::Headers => matches!(f.ty.inner(), Ty::Shape(_) | Ty::Headers),
+            ClientOption::Signal => f.ty.inner() == &Ty::Signal,
+            // A sum is `Agent | false`, which the lowering reads the tag of;
+            // a `boolean` is `false` written out, which the lowering holds
+            // it to.
+            ClientOption::Agent => matches!(f.ty.inner(), Ty::BoolLit(false) | Ty::Bool | Ty::Agent | Ty::Sum(_)),
+            ClientOption::Context => f.ty.inner() == &Ty::SecureContext,
+        };
+        if !ok {
+            let want = match option {
+                ClientOption::Str => "a string",
+                ClientOption::Num => "a number",
+                ClientOption::Bool => "a boolean",
+                ClientOption::Port => "a port number",
+                ClientOption::Headers => "an object written out at the call or a `Headers`",
+                ClientOption::Signal => "an `AbortSignal`",
+                ClientOption::Agent => "`false`, written out, or an `Agent`",
+                ClientOption::Context => "a `SecureContext`",
+                ClientOption::Refused(_) => unreachable!(),
+            };
+            return Err(format!("`{member}`'s `{}` is {want}, and this is a `{}`", f.name, f.ty));
+        }
+    }
+    Ok(())
+}
+
+/// `request(url[, options][, callback])` and `request(options[, callback])`,
+/// which is one rule for both modules: the options are checked against the
+/// list above plus whatever the module adds.
+pub fn client_request_ty_with(
+    r: &mut dyn Ret,
+    member: &str,
+    extra: &[(&str, ClientOption)],
+) -> Result<Ty, String> {
+    let args = r.args();
+    if args.is_empty() || args.len() > 3 {
+        return Err(format!("`{member}` takes a URL or an options object, then optionally options and a callback"));
+    }
+    let is_fn = |t: &Ty| matches!(t.inner(), Ty::Fn(_));
+    let first_is_options = matches!(args[0].inner(), Ty::Shape(_));
+    if !first_is_options && !args[0].inner().is_str() && args[0].inner() != &Ty::Url {
+        return Err(format!(
+            "`{member}` takes a URL, as a string or a `URL`, or its options written out, \
+             and this is a `{}`",
+            args[0]
+        ));
+    }
+    let options_at = if first_is_options { Some(0) } else if args.get(1).is_some_and(|t| matches!(t.inner(), Ty::Shape(_))) { Some(1) } else { None };
+    if let Some(at) = options_at {
+        check_client_options(r, at, member, extra)?;
+    }
+    let callback_at = options_at.map_or(1, |at| at + 1);
+    for (i, t) in args.iter().enumerate().skip(1) {
+        if Some(i) == options_at { continue; }
+        if i != callback_at || !is_fn(t) {
+            return Err(format!(
+                "`{member}`'s argument {} is {}, and this is a `{t}`",
+                i + 1,
+                if i == callback_at { "the callback" } else { "one too many" }
+            ));
+        }
+    }
+    Ok(Ty::ClientRequest)
+}
+
+fn client_request_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    client_request_ty_with(r, "request", &[])
+}
+
+/// `new Agent({ ... })`'s options, checked field by field. The names node
+/// reads and this pool honours, each with its type; the rest of node's are
+/// refused with why.
+pub fn check_agent_options(fields: &[crate::infer::Field]) -> Result<(), String> {
+    for f in fields {
+        let ok = match f.name.as_str() {
+            "keepAlive" => f.ty.inner().is_bool(),
+            "keepAliveMsecs" | "maxSockets" | "maxFreeSockets" | "maxTotalSockets" | "timeout" => {
+                f.ty.inner() == &Ty::Num
+            }
+            "scheduling" => f.ty.inner().is_str(),
+            "family" => {
+                return Err("`family` chooses between the addresses a name resolves to, and the connector here tries each in turn; write the address instead of the name".into());
+            }
+            "localAddress" => {
+                return Err("`localAddress` binds the connection's own end before it connects, and the connector here does not take an address to bind".into());
+            }
+            "lookup" => {
+                return Err("`lookup` replaces the resolver with a function, and names here go through `dns.lookup` and nothing else".into());
+            }
+            other => {
+                return Err(format!(
+                    "`new Agent` here reads `keepAlive`, `keepAliveMsecs`, `maxSockets`, \
+                     `maxFreeSockets`, `maxTotalSockets`, `timeout` and `scheduling`, and \
+                     this object has a `{other}`"
+                ));
+            }
+        };
+        if !ok {
+            return Err(format!("`new Agent`'s `{}` is a `{}` here", f.name, f.ty));
+        }
+    }
+    Ok(())
+}
+
 members! {
     "http" {
         // Port zero asks the kernel for one, and `server.port` is what it gave.
@@ -56,12 +300,15 @@ members! {
         // event. `fetch` is the same machinery under the Web surface, and
         // `runtime/httpc.c` is the one implementation of both.
         //
-        // The options are read where they are written, so `method` and
-        // `headers` are checked at compile time. `get` is `request` with the
-        // body ended for you, which is the whole of node's difference.
-        opt1 request(Str, _) -> ClientRequest =
+        // All three of node's shapes: `(url[, options][, callback])` and
+        // `(options[, callback])`. The options are read where they are
+        // written, so `method` and `headers` are checked at compile time, and
+        // the callback is a one-time `response` listener. `get` is `request`
+        // with the body ended for you, which is the whole of node's
+        // difference.
+        opt1 request(_, _, _) -> _ hint client_request_params from client_request_ty =
             Lower::Custom(crate::build::lower::httpc::client_request);
-        opt1 get(Str, _) -> ClientRequest =
+        opt1 get(_, _, _) -> _ hint client_request_params from client_request_ty =
             Lower::Custom(crate::build::lower::httpc::client_request);
 
         // The reason phrase for every code node has one for, keyed by the code
@@ -76,6 +323,9 @@ members! {
         // What node reads before it answers 431, and what this server's own
         // limit is.
         prop maxHeaderSize() -> Num = Lower::Const(I(16384));
+        // The pool every request shares unless given another: node's keeps
+        // connections alive since 19, and so does this.
+        prop globalAgent() -> Agent = Lower::Rt("ts_agent_global", &[Const(B(false))]);
         // Both answer nothing and throw where the argument is not one, which
         // is what node's do: a name is a token and a value carries no control
         // character but a horizontal tab.
@@ -83,6 +333,57 @@ members! {
             Lower::Rt("ts_http_validate_header_name", &[At(0)]);
         fn validateHeaderValue(Str, Str) -> Void =
             Lower::Rt("ts_http_validate_header_value", &[At(0), At(1)]);
+    }
+
+    // A connection pool and the policy over it, which `runtime/httpc.c`
+    // keeps per agent: how many connections one origin may have open at
+    // once, how many idle ones are kept, whether they are kept at all, and
+    // how they are chosen. Each is readable and the bounds are writable, as
+    // node's are.
+    "http.Agent.prototype" {
+        prop keepAlive() -> Bool = Lower::Rt("ts_agent_keep_alive", &[Recv]);
+        prop keepAliveMsecs() -> Num = Lower::Rt("ts_agent_keep_alive_msecs", &[Recv]);
+        prop maxSockets() -> Num = Lower::Rt("ts_agent_max_sockets", &[Recv]);
+        set maxSockets(Num) -> Void = Lower::Rt("ts_agent_set_max_sockets", &[Recv, At(0)]);
+        prop maxFreeSockets() -> Num = Lower::Rt("ts_agent_max_free", &[Recv]);
+        set maxFreeSockets(Num) -> Void = Lower::Rt("ts_agent_set_max_free", &[Recv, At(0)]);
+        prop maxTotalSockets() -> Num = Lower::Rt("ts_agent_max_total", &[Recv]);
+        set maxTotalSockets(Num) -> Void = Lower::Rt("ts_agent_set_max_total", &[Recv, At(0)]);
+        prop timeout() -> Num = Lower::Rt("ts_agent_timeout", &[Recv]);
+        prop scheduling() -> Str = Lower::Rt("ts_agent_scheduling", &[Recv]);
+        prop protocol() -> Str = Lower::Rt("ts_agent_protocol", &[Recv]);
+        prop defaultPort() -> Num = Lower::Rt("ts_agent_default_port", &[Recv]);
+        // Closes the idle connections; the ones in use finish their request
+        // and are not kept.
+        fn destroy() -> Void = Lower::Rt("ts_agent_destroy", &[Recv]);
+        // Node's three tables of sockets and pending requests, keyed by
+        // origin. What they hold are `net.Socket`s and `ClientRequest`s the
+        // pool owns, and handing those out would let a program read a
+        // connection another request is on; the counts are what a program
+        // reads them for.
+        prop sockets() -> _ = Lower::Refused(
+            "the pool's sockets are the connections its requests are on, and a \
+             program handed one could read another request's answer; `maxSockets` \
+             and `maxFreeSockets` are the bounds and `destroy` closes the idle ones");
+        prop freeSockets() -> _ = Lower::Refused(
+            "the pool's idle connections are its own; `maxFreeSockets` bounds them \
+             and `destroy` closes them");
+        prop requests() -> _ = Lower::Refused(
+            "the requests waiting for a connection are the pool's own; `maxSockets` \
+             is what makes any wait");
+        fn getName(_) -> Str = Lower::Refused(
+            "`getName` spells the pool's key for an options object, which is the \
+             pool's own business: node's is `host:port:localAddress:family`");
+        fn createConnection(_, _) -> _ = Lower::Refused(
+            "the connection an agent opens is the socket layer's, not a function a \
+             program supplies");
+        fn keepSocketAlive(NetSocket) -> Bool = Lower::Refused(
+            "whether an idle connection is kept is the agent's `keepAlive` and \
+             `maxFreeSockets`, decided in the pool");
+        fn reuseSocket(NetSocket, ClientRequest) -> Void = Lower::Refused(
+            "a pooled connection is reused by the pool; nothing here hands one out");
+        fn addRequest(ClientRequest, _) -> Void = Lower::Refused(
+            "a request is on its agent from the `agent` option at the call");
     }
 
     // Node's own server, which is the same `TsHttp` `Server` is. A program
@@ -98,7 +399,17 @@ members! {
             Lower::Custom(crate::build::lower::http::listen);
         fn address() -> _ from http_address =
             Lower::Rt("ts_http_address_info", &[Recv, Ops]);
-        fn close() -> (Promise<Void>) = Lower::Rt("ts_http_close", &[Recv]);
+        // Node's: no more connections are accepted, the idle ones close now
+        // and the busy ones once they have answered, and `close` fires when
+        // the last has gone. The callback is a one-time `close` listener.
+        opt0 close(_) -> Self = Lower::Custom(crate::build::lower::http::close);
+        // The two halves of `close` as calls of their own: every connection,
+        // or only the ones with nothing in flight.
+        fn closeAllConnections() -> Void =
+            Lower::Rt("ts_http_close_connections", &[Recv, Const(B(false))]);
+        fn closeIdleConnections() -> Void =
+            Lower::Rt("ts_http_close_connections", &[Recv, Const(B(true))]);
+        prop listening() -> Bool = Lower::Rt("ts_http_listening", &[Recv]);
     }
 
     // What a request listener reads. Node's `IncomingMessage`, which is the
@@ -125,6 +436,34 @@ members! {
         // either.
         prop statusCode() -> Num = Lower::Rt("ts_msg_status", &[Recv]);
         prop statusMessage() -> Str = Lower::Rt("ts_msg_status_text", &[Recv]);
+        // The connection this arrived on, as a `net.Socket` over the same
+        // descriptor: its addresses, its options and `destroy` are the
+        // connection's, and reading or writing through it is refused by
+        // name, the server owning the readiness. `connection` is node's
+        // older name for the same object.
+        prop socket() -> NetSocket = Lower::Rt("ts_msg_socket", &[Recv]);
+        prop connection() -> NetSocket = Lower::Rt("ts_msg_socket", &[Recv]);
+        // `resume` is how node reads a body nobody wants, and the body here
+        // is already off the wire, so it is `end` and `close` with no `data`;
+        // `pause` holds nothing back that is not already held.
+        fn resume() -> Self = Lower::Rt("ts_msg_resume", &[Recv]);
+        fn pause() -> Self = Lower::Const(Lit::Undef);
+        // Giving up on the message, which on a server is the connection.
+        opt0 destroy(_) -> Self = Lower::Rt("ts_msg_destroy", &[Recv]);
+        prop aborted() -> Bool = Lower::Rt("ts_msg_aborted_flag", &[Recv]);
+        prop closed() -> Bool = Lower::Rt("ts_msg_closed", &[Recv]);
+        prop destroyed() -> Bool = Lower::Rt("ts_msg_closed", &[Recv]);
+        prop readableEnded() -> Bool = Lower::Rt("ts_msg_complete", &[Recv]);
+        // The trailers a chunked body ended with, folded the way `headers`
+        // are, and the wire's own rows of them.
+        prop trailers() -> (Record<Str>) = Lower::Rt("ts_msg_trailer_record", &[Recv]);
+        prop rawTrailers() -> ([Str]) = Lower::Rt("ts_msg_raw_trailers", &[Recv]);
+        // Every value of every name, unjoined, which is node's other view
+        // of the same rows.
+        prop headersDistinct() -> (Record<[Str]>) = Lower::Rt("ts_msg_headers_distinct", &[Recv]);
+        prop trailersDistinct() -> (Record<[Str]>) = Lower::Rt("ts_msg_trailers_distinct", &[Recv]);
+        // The idle time on the connection, which is the socket's own timeout.
+        opt1 setTimeout(Num, _) -> Self = Lower::Custom(crate::build::lower::http::msg_set_timeout);
         // The body, which node reads as a stream: `data` then `end`, delivered
         // after the request listener has returned. `src/api/event.rs` carries
         // what each hands over.
@@ -181,6 +520,65 @@ members! {
         // written: the same moment for every response this server sends.
         prop headersSent() -> Bool = Lower::Rt("ts_res_headers_sent", &[Recv]);
         prop writableEnded() -> Bool = Lower::Rt("ts_res_writable_ended", &[Recv]);
+        // The same object `req.socket` is, which is what node answers.
+        prop socket() -> NetSocket = Lower::Rt("ts_msg_socket", &[Recv]);
+        prop connection() -> NetSocket = Lower::Rt("ts_msg_socket", &[Recv]);
+        fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn addListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        fn removeListener(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
+        // Batching writes, which is what every response here already is:
+        // nothing goes out before `end`, so both are the no-op they mean.
+        fn cork() -> Void = Lower::Const(Lit::Undef);
+        fn uncork() -> Void = Lower::Const(Lit::Undef);
+        prop writableCorked() -> Num = Lower::Const(I(0));
+        prop writableHighWaterMark() -> Num = Lower::Const(I(16384));
+        prop writableNeedDrain() -> Bool = Lower::Const(B(false));
+        prop writableObjectMode() -> Bool = Lower::Const(B(false));
+        // How much is buffered and not sent, which is the whole body here
+        // until `end`.
+        prop writableLength() -> Num = Lower::Rt("ts_res_writable_length", &[Recv]);
+        // `finished` is node's older name for `writableEnded`, and
+        // `writableFinished` says the bytes have gone, which they have once
+        // `finish` fired.
+        prop finished() -> Bool = Lower::Rt("ts_res_writable_ended", &[Recv]);
+        prop writableFinished() -> Bool = Lower::Rt("ts_res_writable_finished", &[Recv]);
+        prop closed() -> Bool = Lower::Rt("ts_msg_closed", &[Recv]);
+        prop destroyed() -> Bool = Lower::Rt("ts_msg_closed", &[Recv]);
+        // The request this answers, which is the other argument the listener
+        // was handed.
+        prop req() -> IncomingMessage = Lower::Rt("ts_res_req", &[Recv]);
+        // Node sends `Date` unless told not to, and so does this.
+        prop sendDate() -> Bool = Lower::Rt("ts_res_send_date", &[Recv]);
+        set sendDate(Bool) -> Void = Lower::Rt("ts_res_set_send_date", &[Recv, At(0)]);
+        // Giving up on the connection, which node does through the socket:
+        // the peer reads a reset where the rest of the answer would have
+        // been.
+        fn destroy() -> Void = Lower::Rt("ts_res_destroy", &[Recv]);
+        // Every request carrying `Expect: 100-continue` is answered 100 the
+        // moment its head is read, so there is nothing left for this to send.
+        fn writeContinue() -> Void = Lower::Const(Lit::Undef);
+        // An informational response ahead of the real one. The head goes out
+        // with the response here, so the bytes are in node's order and a
+        // client reads the same, but they arrive together: a hint sent to be
+        // acted on before the response is ready is what this cannot be.
+        fn writeEarlyHints(_) -> Void =
+            Lower::Custom(crate::build::lower::http::write_early_hints);
+        // The header names as they were set, before folding.
+        fn getRawHeaderNames() -> ([Str]) = Lower::Rt("ts_res_raw_header_names", &[Recv]);
+        // Every row of a `Headers`, set as if by `setHeader` each.
+        fn setHeaders(Headers) -> Self = Lower::Rt("ts_res_set_headers", &[Recv, At(0)]);
+        // Trailers after a chunked body: node writes them after the last
+        // chunk where the response was chunked and drops them otherwise.
+        fn addTrailers(_) -> Void = Lower::Custom(crate::build::lower::http::add_trailers);
+        fn assignSocket(NetSocket) -> Void = Lower::Refused(
+            "the socket a response goes out on is the connection its request came \
+             in on, and node's own only reaches for this from `http.Agent`'s \
+             internals");
+        fn detachSocket(NetSocket) -> Void = Lower::Refused(
+            "the socket a response goes out on is the connection its request came \
+             in on, and node's own only reaches for this from its internals");
         // Appending makes `getHeader` answer an array for that name and
         // `getHeaders` hold one, which is `string | string[]`: a union this
         // compiler does not have, and one that would change the type of every
@@ -200,9 +598,13 @@ members! {
             "nothing goes out here before `end`, which is what lets a response \
              be one write, so there is no head to send early. A no-op would make \
              `headersSent` say the head had gone when it had not");
-        // A string or bytes, which are the same body written two ways.
-        fn write(_) -> Void = Lower::Custom(crate::build::lower::http::write);
-        opt0 end(_) -> Void = Lower::Custom(crate::build::lower::http::end);
+        // A string or bytes, which are the same body written two ways, and a
+        // callback for when the chunk has gone, which here is the response
+        // leaving at `end`; node answers whether the caller may keep writing.
+        opt1 write(_, _) -> Bool = Lower::Custom(crate::build::lower::http::write);
+        // `end([data][, callback])`: the callback is a one-time `finish`
+        // listener, which is what node registers it as.
+        opt0 end(_, _) -> Self = Lower::Custom(crate::build::lower::http::end);
     }
 
     // What a program writes a request into, and asks about it.

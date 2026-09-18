@@ -583,6 +583,7 @@ macro_rules! t {
     ($r:expr, AsyncResource) => { Ty::AsyncResource };
     ($r:expr, WebSocket) => { Ty::WebSocket };
     ($r:expr, WsServer) => { Ty::WsServer };
+    ($r:expr, Agent) => { Ty::Agent };
     ($r:expr, ServerSentEvents) => { Ty::ServerSentEvents };
     ($r:expr, EventSource) => { Ty::EventSource };
     ($r:expr, JsValue) => { Ty::JsValue };
@@ -1047,8 +1048,21 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("diagnostics_channel", &["Channel"]),
     ("events", &["EventEmitter"]),
     ("fs", &["Dir", "Dirent", "ReadStream", "Stats", "WriteStream"]),
-    ("http", &["CloseEvent", "MessageEvent", "Server", "WebSocket"]),
-    ("https", &["Server"]),
+    (
+        "http",
+        &[
+            "Agent",
+            "ClientRequest",
+            "CloseEvent",
+            "IncomingMessage",
+            "MessageEvent",
+            "OutgoingMessage",
+            "Server",
+            "ServerResponse",
+            "WebSocket",
+        ],
+    ),
+    ("https", &["Agent", "Server"]),
     ("net", &["Server", "Socket"]),
     ("ffi", &["DynamicLibrary"]),
     ("readline", &["Interface"]),
@@ -1104,6 +1118,14 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("ws", &["WebSocket", "WebSocketServer"]),
 ];
 
+/// Whether `new module.Name(...)` is a constructor this compiler builds.
+///
+/// As an arm in `tc_new` and `new_expr`. `http.Agent` and `https.Agent` are
+/// one class, node's own being the same object under two modules.
+pub fn constructible(module: &str, name: &str) -> bool {
+    matches!((module, name), ("http" | "https", "Agent"))
+}
+
 /// Whether a builtin module exports this class by name.
 pub fn module_class(module: &str, name: &str) -> bool {
     MODULE_CLASSES
@@ -1126,7 +1148,10 @@ pub fn module_export<'a>(module: &str, name: &'a str) -> Option<(&'a str, Module
     let kind = if let Some(nested) = surface_name(&format!("{module}.{name}")) {
         ModuleExport::Namespace(nested)
     } else if module_class(module, name)
-        && (has_surface(&format!("{name}.prototype")) || constructor_only(name)) {
+        && (has_surface(&format!("{name}.prototype"))
+            || constructor_only(name)
+            || builtin_type(module, name).is_some())
+    {
         ModuleExport::Class
     } else if callable(module, name).is_some() || property(module, name).is_some() {
         ModuleExport::Member
@@ -1313,6 +1338,9 @@ pub fn member_reprs(
 /// two modules wanting the same name, is not reachable here yet and is an
 /// error naming the pair rather than a guess at which module meant it.
 pub fn builtin_type(module: &str, name: &str) -> Option<crate::ty::Ty> {
+    // `https` exports `http`'s classes under its own name, and node's are the
+    // same objects: `https.Server` is an `http.Server` with a context on it.
+    let module = if module == "https" { "http" } else { module };
     let want = format!("{module}.{name}.prototype");
     crate::ty::BUILTINS
         .iter()

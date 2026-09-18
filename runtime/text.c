@@ -2728,3 +2728,32 @@ TsString *ts_style_text(void *fmt, TsString *text, int32_t validate) {
   *o = 0;
   return tsi_str_known(out, len, text->u16len + on + off);
 }
+
+static const char B64A[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+// Base64 of a run of bytes, with padding, into a buffer the caller sized at
+// four thirds and one. `ts_base64_encode` is `btoa` over a string of octets;
+// a WebSocket key, a digest and an `Authorization` field are bytes.
+size_t tsi_base64_bytes(const unsigned char *in, size_t n, char *out) {
+  size_t o = 0;
+  size_t i = 0;
+  for (; i + 3 <= n; i += 3) {
+    uint32_t v = (uint32_t)in[i] << 16 | (uint32_t)in[i + 1] << 8 | in[i + 2];
+    out[o++] = B64A[v >> 18 & 63];
+    out[o++] = B64A[v >> 12 & 63];
+    out[o++] = B64A[v >> 6 & 63];
+    out[o++] = B64A[v & 63];
+  }
+  size_t rest = n - i;
+  if (rest) {
+    uint32_t v = (uint32_t)in[i] << 16;
+    if (rest == 2) v |= (uint32_t)in[i + 1] << 8;
+    out[o++] = B64A[v >> 18 & 63];
+    out[o++] = B64A[v >> 12 & 63];
+    out[o++] = rest == 2 ? B64A[v >> 6 & 63] : '=';
+    out[o++] = '=';
+  }
+  out[o] = '\0';
+  return o;
+}

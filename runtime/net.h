@@ -71,6 +71,12 @@ int tsi_watch_fd(const TsWatch *w);
 // an upgraded HTTP connection is: the server accepted it, spoke HTTP on it,
 // and has finished with it. The watcher takes the descriptor and closes it.
 TsWatch *tsi_watch_adopt(int fd);
+// A view over a descriptor the caller keeps owning and polling, which is
+// node's `req.socket` on an HTTP connection: addresses, options and
+// `destroy` work, and reading or writing through it is refused by name. The
+// owner says when the connection has gone, which is the view's `close`.
+TsWatch *tsi_watch_view(int fd);
+void tsi_watch_view_closed(TsWatch *w);
 // The handshake, as an operation the poller drives. Answers the promise it
 // will settle with the socket itself.
 TsPromise *tsi_watch_handshake(TsWatch *w);

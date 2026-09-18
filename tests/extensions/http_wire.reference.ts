@@ -53,7 +53,7 @@ await new Promise<void>((done) => {
     const at = raw.indexOf("\r\n\r\n");
     const head = at < 0 ? raw : raw.slice(0, at);
     for (const line of head.split("\r\n")) {
-      console.log("| " + line.replace(/^date: .*$/i, "date: <>"));
+      console.log("| " + line.replace(/^Date: .*$/, "Date: <>"));
     }
     console.log("body", JSON.stringify(at < 0 ? "" : raw.slice(at + 4)));
     server.close();

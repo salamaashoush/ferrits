@@ -28,6 +28,7 @@
 // socket.
 #include "blob.h"
 #include "message.h"
+#include "picohttpparser.h"
 
 #include "async.h"
 #include "arraybuffer.h"
@@ -540,7 +541,11 @@ void ts_msg_drop(void *p) {
   free(m->status_text);
   if (m->srv) {
     free(m->srv->out);
+    free(m->srv->early);
     if (m->srv->done) ts_promise_drop(m->srv->done);
+    if (m->srv->req) ts_msg_drop(m->srv->req);
+    if (m->srv->trailers) ts_headers_drop(m->srv->trailers);
+    tsi_listeners_free(&m->srv->end_callbacks);
     free(m->srv);
     m->srv = NULL;
   }
@@ -553,6 +558,9 @@ void ts_msg_drop(void *p) {
   }
   if (m->body) ts_str_drop(m->body);
   if (m->headers) ts_headers_drop(m->headers);
+  if (m->conn) m->conn_ops->forget(m->conn, m);
+  if (m->socket) m->socket_drop(m->socket);
+  if (m->trailers) ts_headers_drop(m->trailers);
   // A message that was never handed its body still holds what registered for
   // it, and one of those listeners may have captured the message: the count
   // would then never reach here at all if this were the only place they were
@@ -560,6 +568,10 @@ void ts_msg_drop(void *p) {
   // is over. This is the message nothing listened to.
   tsi_listeners_free(&m->on_data);
   tsi_listeners_free(&m->on_end);
+  tsi_listeners_free(&m->on_close);
+  tsi_listeners_free(&m->on_finish);
+  tsi_listeners_free(&m->on_error);
+  tsi_listeners_free(&m->on_aborted);
   ts_free(m, (int64_t)sizeof(TsMessage));
 }
 
@@ -975,16 +987,6 @@ int32_t ts_msg_complete(TsMessage *m) { return m->complete; }
 // `req.rawHeaders`, which is the wire's own: the case it used, the order it
 // sent them in, repeats kept apart, and a flat array of name and value rather
 // than pairs. `req.headers` is the folded and joined view of the same rows.
-TsArray *ts_msg_raw_headers(TsMessage *m) {
-  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
-  if (!m->headers) return out;
-  for (int32_t i = 0; i < m->headers->n; i++) {
-    const HeaderRow *r = &m->headers->rows[i];
-    ts_store_ptr(ts_array_push_slot(out), tsi_msg_str_of(r->name, (size_t)r->name_len));
-    ts_store_ptr(ts_array_push_slot(out), tsi_msg_str_of(r->value, (size_t)r->value_len));
-  }
-  return out;
-}
 
 TsString *ts_msg_type(TsMessage *m) {
   switch (m->msg_type) {
@@ -1516,7 +1518,7 @@ int32_t tsi_msg_streamed(const TsMessage *m) {
 // The same, for a filler outside this file. A client's `response` listener
 // registers for the body and returns exactly as a server's `request` listener
 // does, so the body is handed over after that and through the same path.
-void tsi_msg_deliver_body(TsMessage *m) {
+void tsi_msg_deliver_body(TsMessage *m, int close_after) {
   if (tsi_listening(m->on_data)) {
     // The same bytes `request.bytes()` answers, through the same helper: this
     // is node's surface over the message `serve` already built and not a
@@ -1538,6 +1540,37 @@ void tsi_msg_deliver_body(TsMessage *m) {
   tsi_emit0(&m->on_end);
   tsi_listeners_free(&m->on_data);
   tsi_listeners_free(&m->on_end);
+  // A client's response that has ended is done with, and `close` is how
+  // node says so; a server's request closes after its answer has gone.
+  if (close_after) tsi_msg_closed(m);
+}
+
+// `close`, once. The terminal state of either message, which is where a
+// listener that captured the message it is on is let go of.
+void tsi_msg_closed(TsMessage *m) {
+  if (m->closed) return;
+  m->closed = 1;
+  tsi_emit0(&m->on_close);
+  tsi_listeners_free(&m->on_data);
+  tsi_listeners_free(&m->on_end);
+  tsi_listeners_free(&m->on_close);
+  tsi_listeners_free(&m->on_finish);
+  tsi_listeners_free(&m->on_error);
+  tsi_listeners_free(&m->on_aborted);
+}
+
+// The connection went before the request's body had all arrived. Node's
+// order: `aborted`, then `error` for a listener that asked for one and
+// nobody else, then `close`.
+void tsi_msg_aborted(TsMessage *m) {
+  if (m->closed) return;
+  m->complete = 0;
+  m->was_aborted = 1;
+  tsi_emit0(&m->on_aborted);
+  if (tsi_listening(m->on_error)) {
+    tsi_emit1(&m->on_error, tsi_error_new("aborted"));
+  }
+  tsi_msg_closed(m);
 }
 
 #define TS_MSG_ON(fn, slot)                                                 \
@@ -1548,6 +1581,10 @@ void tsi_msg_deliver_body(TsMessage *m) {
 
 TS_MSG_ON(ts_msg_on_data, on_data)
 TS_MSG_ON(ts_msg_on_end, on_end)
+TS_MSG_ON(ts_msg_on_close, on_close)
+TS_MSG_ON(ts_msg_on_finish, on_finish)
+TS_MSG_ON(ts_msg_on_error, on_error)
+TS_MSG_ON(ts_msg_on_aborted, on_aborted)
 
 
 // `req.headers`, which node answers as a plain object rather than as a
@@ -1581,11 +1618,11 @@ static const char *header_join(const char *name, size_t n) {
   return ", ";
 }
 
-TsMap *ts_msg_header_record(TsMessage *m) {
+static TsMap *header_record_of(TsHeaders *h) {
   TsMap *out = ts_map_new(1 /* keyed by string */, &ts_elem_str, &ts_elem_str);
-  if (!m->headers) return out;
-  for (int32_t i = 0; i < m->headers->n; i++) {
-    const HeaderRow *row = &m->headers->rows[i];
+  if (!h) return out;
+  for (int32_t i = 0; i < h->n; i++) {
+    const HeaderRow *row = &h->rows[i];
     char lower[128];
     size_t n = (size_t)row->name_len;
     if (n >= sizeof lower) n = sizeof lower - 1;
@@ -1628,4 +1665,123 @@ TsMap *ts_msg_header_record(TsMessage *m) {
     ts_str_drop(key);
   }
   return out;
+}
+
+TsMap *ts_msg_header_record(TsMessage *m) { return header_record_of(m->headers); }
+
+// `trailers`, folded the way `headers` are.
+TsMap *ts_msg_trailer_record(TsMessage *m) { return header_record_of(m->trailers); }
+
+static TsArray *raw_rows_of(TsHeaders *h) {
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  if (!h) return out;
+  for (int32_t i = 0; i < h->n; i++) {
+    const HeaderRow *r = &h->rows[i];
+    ts_store_ptr(ts_array_push_slot(out), tsi_msg_str_of(r->name, (size_t)r->name_len));
+    ts_store_ptr(ts_array_push_slot(out), tsi_msg_str_of(r->value, (size_t)r->value_len));
+  }
+  return out;
+}
+
+TsArray *ts_msg_raw_headers(TsMessage *m) { return raw_rows_of(m->headers); }
+TsArray *ts_msg_raw_trailers(TsMessage *m) { return raw_rows_of(m->trailers); }
+
+// `headersDistinct` and `trailersDistinct`: every value under its name,
+// unjoined, in an array each, which is node's other view of the rows.
+static TsMap *distinct_of(TsHeaders *h) {
+  TsMap *out = ts_map_new(1, &ts_elem_str, &ts_elem_array);
+  if (!h) return out;
+  for (int32_t i = 0; i < h->n; i++) {
+    const HeaderRow *row = &h->rows[i];
+    char lower[128];
+    size_t n = (size_t)row->name_len;
+    if (n >= sizeof lower) n = sizeof lower - 1;
+    for (size_t j = 0; j < n; j++) {
+      char ch = row->name[j];
+      lower[j] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
+    }
+    lower[n] = '\0';
+    TsString *key = ts_str_new_lit(lower);
+    uint64_t *found = ts_map_slot(out, 0, key);
+    TsArray *list;
+    if (found) {
+      list = tsi_word_ptr(*found);
+    } else {
+      list = ts_array_new(TS_PTR, 0, &ts_elem_str);
+      uint64_t *slot = ts_map_insert(out, 0, key);
+      *slot = tsi_ptr_word(list);
+    }
+    ts_store_ptr(ts_array_push_slot(list), tsi_msg_str_of(row->value, (size_t)row->value_len));
+    ts_str_drop(key);
+  }
+  return out;
+}
+
+TsMap *ts_msg_headers_distinct(TsMessage *m) { return distinct_of(m->headers); }
+TsMap *ts_msg_trailers_distinct(TsMessage *m) { return distinct_of(m->trailers); }
+
+int tsi_trailers_scan(const char *buf, size_t len, size_t *section) {
+  // An empty section is the bare line that ends the body.
+  if (len >= 1 && buf[0] == '\n') {
+    *section = 1;
+    return 1;
+  }
+  if (len >= 2 && buf[0] == '\r' && buf[1] == '\n') {
+    *section = 2;
+    return 1;
+  }
+  if (len >= 1 && buf[0] == '\r') return 0;
+  for (size_t i = 0; i + 3 < len; i++) {
+    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+      *section = i + 4;
+      return 1;
+    }
+  }
+  // A section that cannot be trailer lines: no name may start with these.
+  if (len >= 1 && (buf[0] == ' ' || buf[0] == ':')) return -1;
+  return 0;
+}
+
+int tsi_msg_take_trailers(TsMessage *m, const char *buf, size_t len) {
+  if (m->trailers) {
+    ts_headers_drop(m->trailers);
+    m->trailers = NULL;
+  }
+  if (len <= 2) return 1;
+  struct phr_header rows[32];
+  size_t n = sizeof rows / sizeof rows[0];
+  int got = phr_parse_headers(buf, len, rows, &n, 0);
+  if (got < 0) return 0;
+  m->trailers = tsi_headers_new(0);
+  for (size_t i = 0; i < n; i++) {
+    tsi_headers_borrow(m->trailers, rows[i].name, rows[i].name_len, rows[i].value, rows[i].value_len);
+  }
+  headers_detach(m->trailers);
+  return 1;
+}
+
+// The flags and the two calls node's readable half has.
+int32_t ts_msg_closed(TsMessage *m) { return m->closed; }
+int32_t ts_msg_aborted_flag(TsMessage *m) { return m->was_aborted; }
+
+// `resume`, which node reads a body nobody wants with: the body here is
+// already off the wire and delivered after the listener returns, `end` and
+// `close` included, so there is nothing to start. The message answers itself.
+TsMessage *ts_msg_resume(TsMessage *m) {
+  ts_msg_dup(m);
+  return m;
+}
+
+// `destroy`, which on a server is the connection and on a client is the
+// response being given up on.
+TsMessage *ts_msg_destroy(TsMessage *m) {
+  ts_msg_dup(m);
+  if (m->conn) {
+    m->conn_ops->destroy(m->conn, m);
+  } else if (m->filler && m->fill_ops && m->fill_ops->destroy) {
+    m->fill_ops->destroy(m->filler, m);
+  } else if (!m->closed) {
+    tsi_msg_closed(m);
+  }
+  return m;
 }
