@@ -68,7 +68,8 @@
   X(AdapterGetLimits) X(DeviceGetLimits) X(InstanceGetWGSLLanguageFeatures) X(SupportedWGSLLanguageFeaturesFreeMembers) \
   X(InstanceCreateSurface) X(SurfaceGetCapabilities) X(SurfaceConfigure) X(SurfaceUnconfigure) \
   X(SurfaceGetCurrentTexture) X(SurfacePresent) X(SurfaceRelease) X(SurfaceCapabilitiesFreeMembers) \
-  X(TextureAddRef) X(DeviceCreateErrorTexture) X(DeviceGetLostFuture) X(InstanceWaitAny) X(DeviceTick)
+  X(TextureAddRef) X(DeviceCreateErrorTexture) X(DeviceGetLostFuture) X(InstanceWaitAny) X(DeviceTick) \
+  X(ShaderModuleGetCompilationInfo) X(DeviceCreateRenderPipelineAsync) X(DeviceCreateComputePipelineAsync)
 
 static struct {
 #define GPU_MEMBER(name) WGPUProc##name name;
@@ -1588,6 +1589,7 @@ TsPromise *ts_gpu_pop_error_scope(TsGpuValue *device, const TsElemOps *ops) {
 }
 
 #include "webgpu_render.inc"
+#include "webgpu_shader.inc"
 #include "webgpu_info.inc"
 #include "webgpu_surface.inc"
 

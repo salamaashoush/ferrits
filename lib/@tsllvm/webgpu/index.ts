@@ -4,7 +4,8 @@ import type { GPUFeatureName, GPUPowerPreference, GPUBufferMapState, GPUErrorFil
   GPUAddressMode, GPUFilterMode, GPUMipmapFilterMode, GPUCompareFunction, GPUAutoLayoutMode,
   GPUPrimitiveTopology, GPUIndexFormat, GPUFrontFace, GPUCullMode, GPUBlendOperation,
   GPUBlendFactor, GPUStencilOperation, GPUVertexFormat, GPUVertexStepMode, GPULoadOp,
-  GPUStoreOp, GPUQueryType } from "./enums";
+  GPUStoreOp, GPUQueryType, GPUCanvasAlphaMode, GPUCanvasToneMappingMode,
+  GPUCompilationMessageType, GPUPipelineErrorReason } from "./enums";
 export * from "./enums";
 export type GPUAllowSharedBufferSource = ArrayBuffer | SharedArrayBuffer | ArrayBufferView;
 
@@ -46,6 +47,16 @@ export interface GPUBindGroupDescriptor extends GPUObjectDescriptorBase {
   entries: GPUBindGroupEntry[];
 }
 export interface GPUComputePassDescriptor extends GPUObjectDescriptorBase { timestampWrites?: GPUComputePassTimestampWrites; }
+export interface GPUPipelineErrorInit { reason: GPUPipelineErrorReason; }
+export interface GPUCanvasToneMapping { mode?: GPUCanvasToneMappingMode; }
+export interface GPUCanvasConfiguration {
+  device: GPUDevice; format: GPUTextureFormat; usage?: number;
+  viewFormats?: GPUTextureFormat[]; colorSpace?: "srgb" | "display-p3";
+  toneMapping?: GPUCanvasToneMapping; alphaMode?: GPUCanvasAlphaMode;
+}
+// The window a context presents to: `@tsllvm/window`'s `Window` is one, and
+// the browser bridge resolves the same id to the canvas its host owns.
+export interface GPUCanvasTarget { readonly id: number; }
 export interface GPUPipelineLayoutDescriptor extends GPUObjectDescriptorBase {
   bindGroupLayouts: (GPUBindGroupLayout | null)[];
   immediateSize?: number;
@@ -218,6 +229,13 @@ type RawBlend = NonNullable<NonNullable<RawFragment["targets"][number]>["blend"]
 type RawDepthStencil = NonNullable<RawPipeline["depthStencil"]>;
 type RawPass = Parameters<typeof raw.beginRenderPass>[1];
 
+function computePipeline(descriptor: GPUComputePipelineDescriptor): Parameters<typeof raw.createComputePipelineAsync>[1] {
+  const stage = stageValues(descriptor.compute);
+  return { label: (descriptor.label ?? "").toWellFormed(), layout: pipelineLayout(descriptor.layout),
+    module: stage.module, entryPoint: stage.entryPoint, hasEntryPoint: stage.hasEntryPoint,
+    constantNames: stage.constantNames, constantValues: stage.constantValues };
+}
+
 function stageValues(stage: GPUProgrammableStage): {
   module: GPUValue; entryPoint: string; hasEntryPoint: boolean; constantNames: string[]; constantValues: Float64Array;
 } {
@@ -355,17 +373,117 @@ function bufferCopy(value: GPUTexelCopyBufferLayout, buffer?: GPUBuffer): Parame
     offset: size64(value.offset ?? 0), rowsPerImage: size32(value.rowsPerImage ?? 0) };
 }
 
+class GPUStringSet {
+  private readonly members: Set<string>;
+
+  constructor(names: string[]) { this.members = new Set(names); }
+  get size(): number { return this.members.size; }
+  has(value: string): boolean { return this.members.has(value); }
+  *keys(): IterableIterator<string> { for (const value of this.members) yield value; }
+  *values(): IterableIterator<string> { for (const value of this.members) yield value; }
+  *entries(): IterableIterator<[string, string]> { for (const value of this.members) yield [value, value]; }
+  forEach(callback: (value: string, key: string, parent: GPUStringSet) => void): void {
+    for (const value of this.members) callback(value, value, this);
+  }
+  *[Symbol.iterator](): IterableIterator<string> { for (const value of this.members) yield value; }
+}
+
+export class GPUSupportedFeatures extends GPUStringSet {}
+export class WGSLLanguageFeatures extends GPUStringSet {}
+
+// Every limit is read through when it is asked for. A program reads a handful
+// and the adapter holds the rest, so answering all thirty-six up front would
+// be thirty-six calls into Dawn for the two a renderer wants.
+export class GPUSupportedLimits {
+  constructor(private readonly handle: GPUValue) {}
+  get maxTextureDimension1D(): number { return raw.limit(this.handle, "maxTextureDimension1D"); }
+  get maxTextureDimension2D(): number { return raw.limit(this.handle, "maxTextureDimension2D"); }
+  get maxTextureDimension3D(): number { return raw.limit(this.handle, "maxTextureDimension3D"); }
+  get maxTextureArrayLayers(): number { return raw.limit(this.handle, "maxTextureArrayLayers"); }
+  get maxBindGroups(): number { return raw.limit(this.handle, "maxBindGroups"); }
+  get maxBindGroupsPlusVertexBuffers(): number { return raw.limit(this.handle, "maxBindGroupsPlusVertexBuffers"); }
+  get maxImmediateSize(): number { return raw.limit(this.handle, "maxImmediateSize"); }
+  get maxBindingsPerBindGroup(): number { return raw.limit(this.handle, "maxBindingsPerBindGroup"); }
+  get maxDynamicUniformBuffersPerPipelineLayout(): number { return raw.limit(this.handle, "maxDynamicUniformBuffersPerPipelineLayout"); }
+  get maxDynamicStorageBuffersPerPipelineLayout(): number { return raw.limit(this.handle, "maxDynamicStorageBuffersPerPipelineLayout"); }
+  get maxSampledTexturesPerShaderStage(): number { return raw.limit(this.handle, "maxSampledTexturesPerShaderStage"); }
+  get maxSamplersPerShaderStage(): number { return raw.limit(this.handle, "maxSamplersPerShaderStage"); }
+  get maxStorageBuffersPerShaderStage(): number { return raw.limit(this.handle, "maxStorageBuffersPerShaderStage"); }
+  get maxStorageBuffersInVertexStage(): number { return raw.limit(this.handle, "maxStorageBuffersInVertexStage"); }
+  get maxStorageBuffersInFragmentStage(): number { return raw.limit(this.handle, "maxStorageBuffersInFragmentStage"); }
+  get maxStorageTexturesPerShaderStage(): number { return raw.limit(this.handle, "maxStorageTexturesPerShaderStage"); }
+  get maxStorageTexturesInVertexStage(): number { return raw.limit(this.handle, "maxStorageTexturesInVertexStage"); }
+  get maxStorageTexturesInFragmentStage(): number { return raw.limit(this.handle, "maxStorageTexturesInFragmentStage"); }
+  get maxUniformBuffersPerShaderStage(): number { return raw.limit(this.handle, "maxUniformBuffersPerShaderStage"); }
+  get maxUniformBufferBindingSize(): number { return raw.limit(this.handle, "maxUniformBufferBindingSize"); }
+  get maxStorageBufferBindingSize(): number { return raw.limit(this.handle, "maxStorageBufferBindingSize"); }
+  get minUniformBufferOffsetAlignment(): number { return raw.limit(this.handle, "minUniformBufferOffsetAlignment"); }
+  get minStorageBufferOffsetAlignment(): number { return raw.limit(this.handle, "minStorageBufferOffsetAlignment"); }
+  get maxVertexBuffers(): number { return raw.limit(this.handle, "maxVertexBuffers"); }
+  get maxBufferSize(): number { return raw.limit(this.handle, "maxBufferSize"); }
+  get maxVertexAttributes(): number { return raw.limit(this.handle, "maxVertexAttributes"); }
+  get maxVertexBufferArrayStride(): number { return raw.limit(this.handle, "maxVertexBufferArrayStride"); }
+  get maxInterStageShaderVariables(): number { return raw.limit(this.handle, "maxInterStageShaderVariables"); }
+  get maxColorAttachments(): number { return raw.limit(this.handle, "maxColorAttachments"); }
+  get maxColorAttachmentBytesPerSample(): number { return raw.limit(this.handle, "maxColorAttachmentBytesPerSample"); }
+  get maxComputeWorkgroupStorageSize(): number { return raw.limit(this.handle, "maxComputeWorkgroupStorageSize"); }
+  get maxComputeInvocationsPerWorkgroup(): number { return raw.limit(this.handle, "maxComputeInvocationsPerWorkgroup"); }
+  get maxComputeWorkgroupSizeX(): number { return raw.limit(this.handle, "maxComputeWorkgroupSizeX"); }
+  get maxComputeWorkgroupSizeY(): number { return raw.limit(this.handle, "maxComputeWorkgroupSizeY"); }
+  get maxComputeWorkgroupSizeZ(): number { return raw.limit(this.handle, "maxComputeWorkgroupSizeZ"); }
+  get maxComputeWorkgroupsPerDimension(): number { return raw.limit(this.handle, "maxComputeWorkgroupsPerDimension"); }
+}
+
+export class GPUCompilationMessage {
+  constructor(readonly message: string, readonly type: GPUCompilationMessageType,
+    readonly lineNum: number, readonly linePos: number,
+    readonly offset: number, readonly length: number) {}
+}
+
+export class GPUCompilationInfo {
+  constructor(readonly messages: readonly GPUCompilationMessage[]) {}
+}
+
+export class GPUPipelineError extends DOMException {
+  readonly reason: GPUPipelineErrorReason;
+
+  constructor(message: string, options: GPUPipelineErrorInit) {
+    super(message, "GPUPipelineError");
+    this.reason = options.reason;
+  }
+}
+
 export class GPU {
   private handle: GPUValue | null = null;
+  private features: WGSLLanguageFeatures | null = null;
+
+  // Every surface a device presents to has to come from the instance its
+  // adapter came from, so the one this answers first is the one it keeps.
+  private instance(): GPUValue {
+    if (this.handle === null) this.handle = raw.instance();
+    return this.handle;
+  }
 
   async requestAdapter(options: GPURequestAdapterOptions = {}): Promise<GPUAdapter | null> {
     const power = options.powerPreference;
     if (power !== undefined && power !== "low-power" && power !== "high-performance")
       throw new TypeError("Invalid GPUPowerPreference");
-    if (this.handle === null) this.handle = raw.instance();
-    const result = await raw.requestAdapter(this.handle, power ?? "",
+    const result = await raw.requestAdapter(this.instance(), power ?? "",
       options.forceFallbackAdapter ?? false, options.featureLevel ?? "core");
     return result === null ? null : new GPUAdapter(result);
+  }
+
+  getPreferredCanvasFormat(): GPUTextureFormat {
+    return raw.preferredFormat(this.instance()) as GPUTextureFormat;
+  }
+
+  get wgslLanguageFeatures(): WGSLLanguageFeatures {
+    if (this.features === null) this.features = new WGSLLanguageFeatures(raw.wgslFeatures(this.instance()));
+    return this.features;
+  }
+
+  getContext(target: GPUCanvasTarget): GPUCanvasContext {
+    return new GPUCanvasContext(raw.canvas(this.instance(), target.id), target);
   }
 }
 
@@ -375,6 +493,8 @@ export class GPUAdapterInfo {
   readonly device: string;
   readonly description: string;
   readonly isFallbackAdapter: boolean;
+  readonly subgroupMinSize: number;
+  readonly subgroupMaxSize: number;
 
   constructor(handle: GPUValue) {
     this.vendor = raw.adapterText(handle, 0);
@@ -382,13 +502,21 @@ export class GPUAdapterInfo {
     this.device = raw.adapterText(handle, 2);
     this.description = raw.adapterText(handle, 3);
     this.isFallbackAdapter = raw.adapterFallback(handle);
+    this.subgroupMinSize = raw.adapterNumber(handle, 0);
+    this.subgroupMaxSize = raw.adapterNumber(handle, 1);
   }
 }
 
 export class GPUAdapter {
   readonly info: GPUAdapterInfo;
+  readonly features: GPUSupportedFeatures;
+  readonly limits: GPUSupportedLimits;
 
-  constructor(readonly _handle: GPUValue) { this.info = new GPUAdapterInfo(_handle); }
+  constructor(readonly _handle: GPUValue) {
+    this.info = new GPUAdapterInfo(_handle);
+    this.features = new GPUSupportedFeatures(raw.features(_handle));
+    this.limits = new GPUSupportedLimits(_handle);
+  }
 
   async requestDevice(descriptor: GPUDeviceDescriptor = {}): Promise<GPUDevice> {
     const features: string[] = [];
@@ -406,7 +534,7 @@ export class GPUAdapter {
     const queueLabel = (descriptor.defaultQueue?.label ?? "").toWellFormed();
     const handle = await raw.requestDevice(this._handle, label, features, names,
       new Float64Array(values), queueLabel);
-    return new GPUDevice(handle, label, queueLabel);
+    return new GPUDevice(handle, label, queueLabel, this.info);
   }
 }
 
@@ -472,15 +600,35 @@ class GPURenderCommands extends GPUBindingCommands {
 
 export class GPUDevice extends GPUObject {
   readonly queue: GPUQueue;
+  readonly features: GPUSupportedFeatures;
+  readonly limits: GPUSupportedLimits;
+  readonly adapterInfo: GPUAdapterInfo;
 
-  constructor(handle: GPUValue, label: string, queueLabel: string) {
+  constructor(handle: GPUValue, label: string, queueLabel: string, adapterInfo: GPUAdapterInfo) {
     super(handle, label);
     this.queue = new GPUQueue(raw.queue(handle), queueLabel);
+    this.features = new GPUSupportedFeatures(raw.features(handle));
+    this.limits = new GPUSupportedLimits(handle);
+    this.adapterInfo = adapterInfo;
   }
   destroy(): void { raw.destroy(this._handle); }
   createRenderPipeline(descriptor: GPURenderPipelineDescriptor): GPURenderPipeline {
     const normalized = renderPipeline(descriptor);
     return new GPURenderPipeline(raw.createRenderPipeline(this._handle, normalized), normalized.label);
+  }
+  async createRenderPipelineAsync(descriptor: GPURenderPipelineDescriptor): Promise<GPURenderPipeline> {
+    const normalized = renderPipeline(descriptor);
+    const result = await raw.createRenderPipelineAsync(this._handle, normalized);
+    if (result.pipeline === undefined)
+      throw new GPUPipelineError(result.errorMessage, { reason: result.errorReason as GPUPipelineErrorReason });
+    return new GPURenderPipeline(result.pipeline, normalized.label);
+  }
+  async createComputePipelineAsync(descriptor: GPUComputePipelineDescriptor): Promise<GPUComputePipeline> {
+    const normalized = computePipeline(descriptor);
+    const result = await raw.createComputePipelineAsync(this._handle, normalized);
+    if (result.pipeline === undefined)
+      throw new GPUPipelineError(result.errorMessage, { reason: result.errorReason as GPUPipelineErrorReason });
+    return new GPUComputePipeline(result.pipeline, normalized.label);
   }
   createRenderBundleEncoder(descriptor: GPURenderBundleEncoderDescriptor): GPURenderBundleEncoder {
     const label = (descriptor.label ?? "").toWellFormed();
@@ -628,7 +776,65 @@ export class GPUTexture extends GPUObject {
   }
   destroy(): void { raw.destroy(this._handle); }
 }
-export class GPUShaderModule extends GPUObject {}
+export class GPUCanvasContext {
+  private settings: GPUCanvasConfiguration | null = null;
+  private texture: GPUTexture | null = null;
+  private generation: number = -1;
+
+  constructor(readonly _handle: GPUValue, readonly canvas: GPUCanvasTarget) {}
+
+  configure(configuration: GPUCanvasConfiguration): void {
+    const formats: GPUTextureFormat[] = [];
+    const viewFormats: string[] = [];
+    for (const format of configuration.viewFormats ?? []) { formats.push(format); viewFormats.push(format); }
+    const usage = size32(configuration.usage ?? GPUTextureUsage.RENDER_ATTACHMENT);
+    const colorSpace = configuration.colorSpace ?? "srgb";
+    const toneMappingMode = configuration.toneMapping?.mode ?? "standard";
+    const alphaMode = configuration.alphaMode ?? "opaque";
+    raw.configureCanvas(this._handle, { device: configuration.device._handle,
+      format: configuration.format, usage, viewFormats, colorSpace, toneMappingMode, alphaMode });
+    this.settings = { device: configuration.device, format: configuration.format, usage,
+      viewFormats: formats, colorSpace, toneMapping: { mode: toneMappingMode }, alphaMode };
+    this.forget();
+  }
+
+  unconfigure(): void {
+    raw.unconfigureCanvas(this._handle);
+    this.settings = null;
+    this.forget();
+  }
+
+  getConfiguration(): GPUCanvasConfiguration | null { return this.settings; }
+
+  // The runtime presents the acquired texture at the end of the frame and
+  // counts that up, so a second call inside one frame is the same texture and
+  // the first call after a present is a new one.
+  getCurrentTexture(): GPUTexture {
+    const generation = raw.canvasGeneration(this._handle);
+    const texture = this.texture;
+    if (texture !== null && generation === this.generation) return texture;
+    const acquired = new GPUTexture(raw.canvasTexture(this._handle), "");
+    this.texture = acquired;
+    this.generation = generation;
+    return acquired;
+  }
+
+  private forget(): void {
+    this.texture = null;
+    this.generation = -1;
+  }
+}
+
+export class GPUShaderModule extends GPUObject {
+  async getCompilationInfo(): Promise<GPUCompilationInfo> {
+    const raws = await raw.shaderInfo(this._handle);
+    const messages: GPUCompilationMessage[] = [];
+    for (const message of raws)
+      messages.push(new GPUCompilationMessage(message.message, message.type as GPUCompilationMessageType,
+        message.lineNum, message.linePos, message.offset, message.length));
+    return new GPUCompilationInfo(messages);
+  }
+}
 export class GPUBindGroupLayout extends GPUObject {}
 export class GPUBindGroup extends GPUObject {}
 export class GPUPipelineLayout extends GPUObject {}

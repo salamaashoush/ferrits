@@ -1,4 +1,3 @@
-#include "frame.h"
 #include "window_client.h"
 #include <SDL3/SDL_metal.h>
 
@@ -15,7 +14,7 @@ struct GpuCanvas {
   WGPUSurfaceConfiguration configuration;
   WGPUTextureFormat *view_formats;
   size_t view_formats_bytes;
-  TsiFrameRequest *request;
+  TsiLoopSource *present;
   double window_id;
   uint64_t generation;
   size_t retiring;
@@ -41,12 +40,7 @@ static GpuCanvas *gpu_canvas_require(TsGpuValue *value, bool open) {
 }
 
 static void gpu_canvas_expire(GpuCanvas *canvas) {
-  TsiFrameRequest *request = canvas->request;
-  canvas->request = NULL;
-  if (request) {
-    void *error = tsi_frame_cancel(request);
-    if (error) tsi_error_ops->drop(error);
-  }
+  if (canvas->present) tsi_loop_source_schedule(canvas->present, -1);
   WGPUTexture current = canvas->current;
   canvas->current = NULL;
   canvas->presentable = false;
@@ -59,6 +53,8 @@ static void gpu_canvas_expire(GpuCanvas *canvas) {
 
 static void gpu_canvas_free(GpuCanvas *canvas) {
   if (canvas->retiring || !canvas->dropping) return;
+  if (canvas->present) tsi_loop_source_remove(canvas->present);
+  canvas->present = NULL;
   if (canvas->metal_view) SDL_Metal_DestroyView(canvas->metal_view);
   if (canvas->claimed) tsi_window_unclaim_renderer(canvas->window, canvas);
   tsi_window_release(canvas->window);
@@ -128,17 +124,26 @@ static void gpu_canvas_resize(GpuCanvas *canvas) {
   }
 }
 
-static void gpu_canvas_present(void *context, double time_stamp) {
-  (void)time_stamp;
+// The end of the turn that acquired the texture, which is where a page
+// presents one: the program has encoded and submitted its frame by the time
+// the loop polls again, and the next acquisition answers a new texture.
+//
+// A frame-interval timer was the other option and lost half the frames. Its
+// deadline is the next frame boundary, which is also when the reader waiting
+// on `nextFrame` wakes, so a program drawing once per frame overwrote the
+// texture it had not presented yet.
+static double gpu_canvas_present(void *context) {
   TsGpuValue *value = context;
   ts_gpu_dup(value);
   GpuCanvas *canvas = value->canvas;
-  canvas->request = NULL;
-  if (canvas->presentable && canvas->device && !canvas->device->destroyed &&
-      tsi_window_is_open(canvas->window))
-    (void)gpu.SurfacePresent(canvas->surface);
-  gpu_canvas_expire(canvas);
+  if (canvas) {
+    if (canvas->presentable && canvas->device && !canvas->device->destroyed &&
+        tsi_window_is_open(canvas->window))
+      (void)gpu.SurfacePresent(canvas->surface);
+    gpu_canvas_expire(canvas);
+  }
   ts_gpu_drop(value);
+  return -1;
 }
 
 TsGpuValue *ts_gpu_canvas(TsGpuValue *instance, double window_id) {
@@ -201,7 +206,6 @@ TsGpuValue *ts_gpu_canvas_texture(TsGpuValue *value) {
   if (!canvas->device) tsi_throw_dom("InvalidStateError", "WebGPU canvas is not configured");
   gpu_canvas_resize(canvas);
   if (!canvas->current) {
-    double period = tsi_window_frame_interval(canvas->window_id);
     WGPUSurfaceTexture acquired = WGPU_SURFACE_TEXTURE_INIT;
     gpu.SurfaceGetCurrentTexture(canvas->surface, &acquired);
     if (acquired.status == WGPUSurfaceGetCurrentTextureStatus_Outdated) {
@@ -233,12 +237,17 @@ TsGpuValue *ts_gpu_canvas_texture(TsGpuValue *value) {
       canvas->current = gpu.DeviceCreateErrorTexture(canvas->device->handle.device, &descriptor);
     }
     if (!canvas->current) tsi_throw_dom("OperationError", "Dawn did not return a surface texture");
-    void *error = NULL;
-    canvas->request = tsi_frame_request(period, 0, false, gpu_canvas_present, NULL, value, &error);
-    if (!canvas->request) {
-      gpu_canvas_expire(canvas);
-      ts_throw(error, tsi_error_ops);
+    if (!canvas->present) {
+      // Unreferenced, as the frame request it replaces was: a pending present
+      // is not a reason to keep the loop alive.
+      canvas->present = tsi_loop_source_new(gpu_canvas_present, NULL, value);
+      if (!canvas->present) {
+        gpu_canvas_expire(canvas);
+        tsi_throw_dom("OperationError", "Cannot register the WebGPU presentation source");
+      }
+      tsi_loop_source_ref(canvas->present, 0);
     }
+    tsi_loop_source_schedule(canvas->present, 0);
   }
   gpu.TextureAddRef(canvas->current);
   TsGpuValue *texture = new_gpu(TSI_GPU_TEXTURE, value);

@@ -71,8 +71,9 @@ static void gpu_pipeline_result(GpuInfoPending *pending, TsJsValue *object) {
   ts_str_dup(message);
   ts_str_dup(reason);
   TsRecGPUPipelineResultRaw *result = ts_alloc((int64_t)sizeof(*result));
+  TsGpuValue *pipeline = handle ? gpu_wrap(tsi_js_wrap(handle), pending->result_kind, pending->parent) : NULL;
   *result = (TsRecGPUPipelineResultRaw){.errorMessage = message, .errorReason = reason,
-      .pipeline = handle ? gpu_wrap(tsi_js_wrap(handle), pending->result_kind, pending->parent) : tsi_null};
+      .pipeline = pipeline, .present = GPU_PIPELINE_RESULT_PRESENT(pipeline)};
   ts_array_drop(strings);
   tsi_promise_settle_ptr(pending->output, result);
 }

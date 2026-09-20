@@ -101,3 +101,14 @@ TsArray *ts_gpu_wgsl_features(TsGpuValue *instance) {
   gpu.SupportedWGSLLanguageFeaturesFreeMembers(supported);
   return out;
 }
+
+// Dawn's node binding answers this from the build target rather than the
+// adapter, in `GPU::getPreferredCanvasFormat`.
+TsString *ts_gpu_preferred_format(TsGpuValue *instance) {
+  require_gpu(instance, TSI_GPU_INSTANCE);
+#if defined(__ANDROID__)
+  return ts_str_new_lit("rgba8unorm");
+#else
+  return ts_str_new_lit("bgra8unorm");
+#endif
+}

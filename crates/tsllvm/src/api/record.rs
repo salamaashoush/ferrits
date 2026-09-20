@@ -120,6 +120,12 @@ records! {
     GPURenderPassDepthStencilRaw { depthClearValue: Num, depthLoadOp: Str, depthReadOnly: Bool, depthStoreOp: Str, hasDepthClearValue: Bool, stencilClearValue: Num, stencilLoadOp: Str, stencilReadOnly: Bool, stencilStoreOp: Str, view: GPUValue }
     GPURenderPassDescriptorRaw { colorAttachments: [(Null<(Rec<GPURenderPassColorRaw>)>)], depthStencilAttachment: (Opt<(Rec<GPURenderPassDepthStencilRaw>)>), label: Str, maxDrawCount: Num, occlusionQuerySet: (Opt<GPUValue>), timestampWrites: (Opt<(Rec<GPUTimestampWritesRaw>)>) }
     GPURenderBundleEncoderDescriptorRaw { colorFormats: [(Null<Str>)], depthReadOnly: Bool, depthStencilFormat: Str, label: Str, sampleCount: Num, stencilReadOnly: Bool }
+    GPUComputePipelineDescriptorRaw { label: Str, layout: (Opt<GPUValue>), module: GPUValue, entryPoint: Str, hasEntryPoint: Bool, constantNames: [Str], constantValues: (Prim<F64>) }
+    GPUCanvasConfigurationRaw { device: GPUValue, format: Str, usage: Num, viewFormats: [Str], colorSpace: Str, toneMappingMode: Str, alphaMode: Str }
+    // The two the runtime answers with rather than reads, in the order the
+    // specification's interfaces enumerate them.
+    GPUCompilationMessageRaw { message: Str, type: Str, lineNum: Num, linePos: Num, offset: Num, length: Num }
+    GPUPipelineResultRaw { pipeline: (Opt<GPUValue>), errorReason: Str, errorMessage: Str }
     // One segment of `Intl.Segmenter`, whose two shapes are node's two:
     // `isWordLike` is a property of a word segment and is absent under the
     // other granularities rather than false, so a record carrying it always

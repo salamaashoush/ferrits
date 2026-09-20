@@ -62,6 +62,7 @@ typedef struct {
   bool hasRowsPerImage;
   double offset;
   double rowsPerImage;
+  int32_t present;
 } TsRecGPUBufferCopyRaw;
 
 typedef struct {
@@ -106,6 +107,7 @@ typedef struct {
   TsRecGPUBlendStateRaw *blend;
   TsString *format;
   double writeMask;
+  int32_t present;
 } TsRecGPUColorTargetStateRaw;
 
 typedef struct {
@@ -160,6 +162,7 @@ typedef struct {
   TsRecGPUMultisampleStateRaw *multisample;
   TsRecGPUPrimitiveStateRaw *primitive;
   TsRecGPUVertexStateRaw *vertex;
+  int32_t present;
 } TsRecGPURenderPipelineDescriptorRaw;
 
 typedef struct {
@@ -185,6 +188,7 @@ typedef struct {
   TsGpuValue *resolveTarget;
   TsString *storeOp;
   TsGpuValue *view;
+  int32_t present;
 } TsRecGPURenderPassColorRaw;
 
 typedef struct {
@@ -207,6 +211,7 @@ typedef struct {
   double maxDrawCount;
   TsGpuValue *occlusionQuerySet;
   TsRecGPUTimestampWritesRaw *timestampWrites;
+  int32_t present;
 } TsRecGPURenderPassDescriptorRaw;
 
 typedef struct {
@@ -227,5 +232,37 @@ typedef struct {
   double usage;
   TsArray *viewFormats;
 } TsRecGPUCanvasConfigurationRaw;
+
+typedef struct {
+  TsArray *constantNames;
+  TsArray *constantValues;
+  TsString *entryPoint;
+  bool hasEntryPoint;
+  TsString *label;
+  TsGpuValue *layout;
+  TsGpuValue *module;
+  int32_t present;
+} TsRecGPUComputePipelineDescriptorRaw;
+
+typedef struct {
+  double length;
+  double lineNum;
+  double linePos;
+  TsString *message;
+  double offset;
+  TsString *type;
+} TsRecGPUCompilationMessageRaw;
+
+typedef struct {
+  TsString *errorMessage;
+  TsString *errorReason;
+  TsGpuValue *pipeline;
+  int32_t present;
+} TsRecGPUPipelineResultRaw;
+
+// A presence bit is the field's place in the layout, which is alphabetical:
+// `errorMessage`, `errorReason`, then `pipeline`, and the last is written only
+// where the pipeline compiled.
+#define GPU_PIPELINE_RESULT_PRESENT(pipeline) ((pipeline) ? 7 : 3)
 
 #endif

@@ -455,6 +455,7 @@ TsPromise *ts_gpu_pop_error_scope(TsGpuValue *device, const TsElemOps *ops) {
 }
 
 #include "webgpu_web_render.inc"
+#include "webgpu_web_shader.inc"
 #include "webgpu_web_surface.inc"
 
 TsGpuValue *ts_gpu_create_shader(TsGpuValue *device, TsString *label, TsString *code) {

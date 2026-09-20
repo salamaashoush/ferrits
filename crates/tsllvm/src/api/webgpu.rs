@@ -4,6 +4,14 @@ fn error_result(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Promise(Box::new(Ty::Opt(Box::new(record::ty(r, "GPUErrorResult")?), crate::ty::Nullish::NULL))))
 }
 
+fn compilation_messages(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(Ty::Array(Box::new(record::ty(r, "GPUCompilationMessageRaw")?)))))
+}
+
+fn pipeline_result(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(record::ty(r, "GPUPipelineResultRaw")?)))
+}
+
 members! {
     "tsllvm:webgpu/raw" {
         fn createRenderPipeline(GPUValue, (Rec<GPURenderPipelineDescriptorRaw>)) -> GPUValue = Lower::Rt("ts_gpu_create_render_pipeline", &[At(0), At(1)]);
@@ -32,6 +40,21 @@ members! {
         fn queryCount(GPUValue) -> Num = Lower::Rt("ts_gpu_query_count", &[At(0)]);
         fn resolveQuerySet(GPUValue, GPUValue, Num, Num, GPUValue, Num) -> Void = Lower::Rt("ts_gpu_resolve_queries", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
         fn createPipelineLayout(GPUValue, Str, [(Null<GPUValue>)], Num) -> GPUValue = Lower::Rt("ts_gpu_create_pipeline_layout", &[At(0), At(1), At(2), At(3)]);
+        fn shaderInfo(GPUValue) -> _ from compilation_messages = Lower::Rt("ts_gpu_shader_info", &[At(0), Ops]);
+        fn createRenderPipelineAsync(GPUValue, (Rec<GPURenderPipelineDescriptorRaw>)) -> _ from pipeline_result =
+            Lower::Rt("ts_gpu_render_pipeline_async", &[At(0), At(1), Ops]);
+        fn createComputePipelineAsync(GPUValue, (Rec<GPUComputePipelineDescriptorRaw>)) -> _ from pipeline_result =
+            Lower::Rt("ts_gpu_compute_pipeline_async", &[At(0), At(1), Ops]);
+        fn features(GPUValue) -> ([Str]) = Lower::Rt("ts_gpu_features", &[At(0)]);
+        fn limit(GPUValue, Str) -> Num = Lower::Rt("ts_gpu_limit", &[At(0), At(1)]);
+        fn adapterNumber(GPUValue, Num) -> Num = Lower::Rt("ts_gpu_adapter_number", &[At(0), At(1)]);
+        fn wgslFeatures(GPUValue) -> ([Str]) = Lower::Rt("ts_gpu_wgsl_features", &[At(0)]);
+        fn preferredFormat(GPUValue) -> Str = Lower::Rt("ts_gpu_preferred_format", &[At(0)]);
+        fn canvas(GPUValue, Num) -> GPUValue = Lower::Rt("ts_gpu_canvas", &[At(0), At(1)]);
+        fn configureCanvas(GPUValue, (Rec<GPUCanvasConfigurationRaw>)) -> Void = Lower::Rt("ts_gpu_canvas_configure", &[At(0), At(1)]);
+        fn unconfigureCanvas(GPUValue) -> Void = Lower::Rt("ts_gpu_canvas_unconfigure", &[At(0)]);
+        fn canvasGeneration(GPUValue) -> Num = Lower::Rt("ts_gpu_canvas_generation", &[At(0)]);
+        fn canvasTexture(GPUValue) -> GPUValue = Lower::Rt("ts_gpu_canvas_texture", &[At(0)]);
         fn instance() -> GPUValue = Lower::Rt("ts_gpu_instance", &[]);
         fn createTexture(GPUValue, (Rec<GPUTextureDescriptorRaw>)) -> GPUValue = Lower::Rt("ts_gpu_create_texture", &[At(0), At(1)]);
         fn createTextureView(GPUValue, (Rec<GPUTextureViewDescriptorRaw>)) -> GPUValue = Lower::Rt("ts_gpu_texture_view", &[At(0), At(1)]);

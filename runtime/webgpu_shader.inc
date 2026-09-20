@@ -91,6 +91,7 @@ static void gpu_pipeline_complete(GpuPending *pending, WGPUCreatePipelineAsyncSt
     *result = (TsRecGPUPipelineResultRaw){
       .errorMessage = pipeline ? ts_str_new_lit("") : gpu_string(message),
       .errorReason = ts_str_new_lit(reason), .pipeline = pipeline,
+      .present = GPU_PIPELINE_RESULT_PRESENT(pipeline),
     };
     tsi_promise_settle_ptr(pending->promise, result);
   }
