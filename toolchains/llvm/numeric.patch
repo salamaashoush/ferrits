@@ -1,0 +1,848 @@
+diff --git a/llvm/lib/CodeGen/CodeGenPrepare.cpp b/llvm/lib/CodeGen/CodeGenPrepare.cpp
+index 6161f78182eef8e1957df3e5657dfe271551d4d1..b130227903e7771f84c351c25b04e334efc17956 100644
+--- a/llvm/lib/CodeGen/CodeGenPrepare.cpp
++++ b/llvm/lib/CodeGen/CodeGenPrepare.cpp
+@@ -605,6 +605,7 @@ bool CodeGenPrepare::_run(Function &F) {
+ 
+   /// This optimization identifies DIV instructions that can be
+   /// profitably bypassed and carried out with a shorter, faster divide.
++  bool BypassedSlowDivision = false;
+   if (!OptSize && !PSI->hasHugeWorkingSetSize() && TLI->isSlowDivBypassed()) {
+     const DenseMap<unsigned int, unsigned int> &BypassWidths =
+         TLI->getBypassSlowDivWidths();
+@@ -614,10 +615,17 @@ bool CodeGenPrepare::_run(Function &F) {
+       // optimization to those blocks.
+       BasicBlock *Next = BB->getNextNode();
+       if (!llvm::shouldOptimizeForSize(BB, PSI, BFI.get()))
+-        EverMadeChange |= bypassSlowDivision(BB, BypassWidths);
++        BypassedSlowDivision |= bypassSlowDivision(BB, BypassWidths);
+       BB = Next;
+     }
+   }
++  if (BypassedSlowDivision) {
++    EverMadeChange = true;
++    // New division blocks must belong to their loops before preheader removal.
++    DT.reset();
++    LI->releaseMemory();
++    LI->analyze(getDT(F));
++  }
+ 
+   // Get rid of @llvm.assume builtins before attempting to eliminate empty
+   // blocks, since there might be blocks that only contain @llvm.assume calls
+diff --git a/llvm/lib/Target/X86/X86ISelLowering.cpp b/llvm/lib/Target/X86/X86ISelLowering.cpp
+index 8dfd800a182840c04c8b12bbce471f0cd506e2e7..80d140a6d466e9fa8cf437650c831817ab6e95eb 100644
+--- a/llvm/lib/Target/X86/X86ISelLowering.cpp
++++ b/llvm/lib/Target/X86/X86ISelLowering.cpp
+@@ -2722,6 +2722,10 @@ X86TargetLowering::X86TargetLowering(const X86TargetMachine &TM,
+                        ISD::FP_TO_UINT_SAT,
+                        ISD::SETCC,
+                        ISD::MUL,
++                       ISD::UDIV,
++                       ISD::SDIV,
++                       ISD::UREM,
++                       ISD::SREM,
+                        ISD::XOR,
+                        ISD::MSCATTER,
+                        ISD::MGATHER,
+@@ -50078,6 +50082,166 @@ static SDValue combineMulToPMADD52(SDNode *N, const SDLoc &DL,
+   return SDValue();
+ }
+ 
++// The operands fit the float mantissa exactly so one float divide recovers
++// the exact quotient.
++static SDValue
++combineIntDivRemViaExactFPDiv(SDNode *N, MVT FPSclVT, bool IsSigned, bool IsRem,
++                              bool IsStrict, SelectionDAG &DAG,
++                              TargetLowering::DAGCombinerInfo &DCI,
++                              const X86Subtarget &Subtarget, const SDLoc &DL) {
++  EVT VT = N->getValueType(0);
++  SDValue Dividend = N->getOperand(0);
++  SDValue Divisor = N->getOperand(1);
++  EVT FPVT = VT.changeVectorElementType(*DAG.getContext(), FPSclVT);
++
++  // Unsigned i32 needs FP_TO_UINT(f64->u32) which is emulated and a loss
++  // for latency and code size before AVX2.
++  if (!IsStrict && !IsSigned && VT.getScalarSizeInBits() == 32 &&
++      !Subtarget.hasAVX2())
++    return SDValue();
++
++  // Nothing will split an illegal FP type after type legalization and the
++  // strict SAE divide is 512-bit only.
++  bool FPVTUsable = IsStrict
++                        ? FPVT.getSizeInBits() <= 512
++                        : DCI.isBeforeLegalize() ||
++                              DAG.getTargetLoweringInfo().isTypeLegal(FPVT);
++
++  // Halve the divide while the integer halves stay legal.
++  if (!FPVTUsable) {
++    if (VT.is256BitVector() || VT.is512BitVector()) {
++      EVT HalfVT = VT.getHalfNumVectorElementsVT(*DAG.getContext());
++      if (DAG.getTargetLoweringInfo().isTypeLegal(HalfVT))
++        return splitVectorIntBinary(SDValue(N, 0), DAG, DL);
++    }
++    return SDValue();
++  }
++
++  unsigned ToFP = IsSigned ? ISD::SINT_TO_FP : ISD::UINT_TO_FP;
++  SDValue X = DAG.getNode(ToFP, DL, FPVT, Dividend);
++  SDValue Y = DAG.getNode(ToFP, DL, FPVT, Divisor);
++  SDValue Q;
++  if (IsStrict) {
++    // The converts are exact so only the divide and the truncate can
++    // raise flags.
++    unsigned WideElts = 512 / FPSclVT.getSizeInBits(); // 16 f32 or 8 f64
++    MVT WideFP = MVT::getVectorVT(FPSclVT, WideElts);
++    MVT WideIScl = MVT::i32;
++    MVT WideI = MVT::getVectorVT(WideIScl, WideElts);
++    SDValue RN = DAG.getTargetConstant(X86::STATIC_ROUNDING::TO_NEAREST_INT, DL,
++                                       MVT::i32); // {rn-sae}
++    SDValue Quot =
++        DAG.getNode(X86ISD::FDIV_RND, DL, WideFP,
++                    widenSubVector(X, false, Subtarget, DAG, DL, 512),
++                    widenSubVector(Y, false, Subtarget, DAG, DL, 512), RN);
++    unsigned FromFP = IsSigned ? X86ISD::CVTTP2SI_SAE : X86ISD::CVTTP2UI_SAE;
++    Q = DAG.getNode(FromFP, DL, WideI, Quot); // vcvttp*2dq {sae}
++    MVT NarrowI = MVT::getVectorVT(WideIScl, VT.getVectorNumElements());
++    Q = extractSubVector(Q, 0, DAG, DL, NarrowI.getSizeInBits());
++    Q = IsSigned ? DAG.getSExtOrTrunc(Q, DL, VT)
++                 : DAG.getZExtOrTrunc(Q, DL, VT);
++  } else {
++    unsigned FromFP = IsSigned ? ISD::FP_TO_SINT : ISD::FP_TO_UINT;
++    Q = DAG.getNode(FromFP, DL, VT, DAG.getNode(ISD::FDIV, DL, FPVT, X, Y));
++  }
++  if (!IsRem)
++    return Q;
++  // rem = dividend - quotient * divisor
++  return DAG.getNode(ISD::SUB, DL, VT, Dividend,
++                     DAG.getNode(ISD::MUL, DL, VT, Q, Divisor));
++}
++
++// x86 has no vector integer divide instructions. Lower vector
++// UDIV/SDIV/UREM/SREM through float division instead of scalarizing into N
++// scalar hardware divides.
++static SDValue combineIntDivRem(SDNode *N, SelectionDAG &DAG,
++                                TargetLowering::DAGCombinerInfo &DCI,
++                                const X86Subtarget &Subtarget) {
++  EVT VT = N->getValueType(0);
++  SDLoc DL(N);
++
++  // Vector division never survives op legalization to reach later rounds.
++  if (!VT.isVector() || !Subtarget.hasSSE2())
++    return SDValue();
++
++  SDValue Dividend = N->getOperand(0);
++  SDValue Divisor = N->getOperand(1);
++  unsigned Opc = N->getOpcode();
++
++  bool IsRem = Opc == ISD::UREM || Opc == ISD::SREM;
++  bool IsSigned = Opc == ISD::SDIV || Opc == ISD::SREM;
++
++  // If the result is only read back as scalar extracts, scalarization computes
++  // just the demanded lanes. Keep the vector operation when every lane is
++  // extracted, which occurs when non-power-of-two vectors are returned.
++  APInt ExtractedElts = APInt::getZero(VT.getVectorNumElements());
++  bool OnlyExtracts = true;
++  for (const SDNode *U : N->users()) {
++    if (U->getOpcode() != ISD::EXTRACT_VECTOR_ELT) {
++      OnlyExtracts = false;
++      break;
++    }
++    auto *Idx = dyn_cast<ConstantSDNode>(U->getOperand(1));
++    if (!Idx)
++      continue;
++    const APInt &IdxVal = Idx->getAPIntValue();
++    if (IdxVal.uge(VT.getVectorNumElements()))
++      continue;
++    ExtractedElts.setBit(IdxVal.getZExtValue());
++  }
++  if (OnlyExtracts && !ExtractedElts.isAllOnes())
++    return SDValue();
++
++  // Magic multiply lowers constant divisors cheaper than a divide.
++  if (DAG.isConstantIntBuildVectorOrConstantInt(Divisor))
++    return SDValue();
++
++  unsigned EltBits = VT.getScalarSizeInBits();
++  auto FitsFP = [&](SDValue V, const fltSemantics &Sem) {
++    unsigned Precision = APFloat::semanticsPrecision(Sem);
++    return IsSigned ? DAG.ComputeNumSignBits(V) + Precision > EltBits
++                    : DAG.computeKnownBits(V).countMaxActiveBits() <= Precision;
++  };
++  auto BothFitFP = [&](const fltSemantics &Sem) {
++    return FitsFP(Dividend, Sem) && FitsFP(Divisor, Sem);
++  };
++
++  if (EltBits > 32)
++    return SDValue();
++
++  // f32 recovers the quotient exactly when both operands fit in 24 bits
++  MVT FPSclVT = MVT::f64;
++  if (EltBits <= 16 || BothFitFP(APFloat::IEEEsingle()))
++    FPSclVT = MVT::f32;
++
++  bool IsStrict = DAG.getMachineFunction().getFunction().hasFnAttribute(
++      Attribute::StrictFP);
++
++  // The SAE forms are 512-bit only. Inputs widen into a zmm below, which
++  // requires 512-bit types to be legal.
++  if (IsStrict && !Subtarget.useAVX512Regs())
++    return SDValue();
++
++  // Widen a non-power-of-two lane count to get a machine type, but only
++  // while it still fits one divide. Two chains lose to a chain plus a scalar.
++  unsigned NumElts = VT.getVectorNumElements();
++  if (IsStrict && !isPowerOf2_32(NumElts)) {
++    if (NextPowerOf2(NumElts) * FPSclVT.getSizeInBits() > 512)
++      return SDValue();
++    Dividend = DAG.WidenVector(Dividend, DL);
++    Divisor = DAG.WidenVector(Divisor, DL);
++    N = DAG.getNode(Opc, DL, Dividend.getValueType(), Dividend, Divisor)
++            .getNode();
++  }
++
++  SDValue Res = combineIntDivRemViaExactFPDiv(
++      N, FPSclVT, IsSigned, IsRem, IsStrict, DAG, DCI, Subtarget, DL);
++  // Narrow a widened result back to VT.
++  if (Res && Res.getValueType() != VT)
++    Res = DAG.getExtractSubvector(DL, VT, Res, 0);
++  return Res;
++}
++
+ static SDValue combineMul(SDNode *N, SelectionDAG &DAG,
+                           TargetLowering::DAGCombinerInfo &DCI,
+                           const X86Subtarget &Subtarget) {
+@@ -61569,6 +61733,10 @@ SDValue X86TargetLowering::PerformDAGCombine(SDNode *N,
+   case X86ISD::SBB:         return combineSBB(N, DAG);
+   case X86ISD::ADC:         return combineADC(N, DAG, DCI);
+   case ISD::MUL:            return combineMul(N, DAG, DCI, Subtarget);
++  case ISD::UDIV:
++  case ISD::SDIV:
++  case ISD::UREM:
++  case ISD::SREM:           return combineIntDivRem(N, DAG, DCI, Subtarget);
+   case ISD::SHL:            return combineShiftLeft(N, DAG, Subtarget);
+   case ISD::SRA:            return combineShiftRightArithmetic(N, DAG, Subtarget);
+   case ISD::SRL:            return combineShiftRightLogical(N, DAG, DCI, Subtarget);
+diff --git a/llvm/lib/Target/X86/X86TargetTransformInfo.cpp b/llvm/lib/Target/X86/X86TargetTransformInfo.cpp
+index 9fb97918cb71ace9bf705ec8a1ad5c7a2adae5bc..17199ad11d900487f45ebf76a0e37297c5ade172 100644
+--- a/llvm/lib/Target/X86/X86TargetTransformInfo.cpp
++++ b/llvm/lib/Target/X86/X86TargetTransformInfo.cpp
+@@ -689,6 +689,302 @@ InstructionCost X86TTIImpl::getArithmeticInstrCost(
+       if (auto KindCost = Entry->Cost[CostKind])
+         return LT.first * *KindCost;
+ 
++  // rem matches div because the divider returns the remainder for free.
++  static const CostKindTblEntry ScalarVarDivCostTable[] = {
++    { ISD::SDIV, MVT::i8,  { 15, 20, 2, 4 } },
++    { ISD::UDIV, MVT::i8,  { 15, 20, 2, 4 } },
++    { ISD::SREM, MVT::i8,  { 15, 20, 2, 4 } },
++    { ISD::UREM, MVT::i8,  { 15, 20, 2, 4 } },
++    { ISD::SDIV, MVT::i16, { 17, 20, 2, 4 } },
++    { ISD::UDIV, MVT::i16, { 17, 20, 2, 4 } },
++    { ISD::SREM, MVT::i16, { 17, 20, 2, 4 } },
++    { ISD::UREM, MVT::i16, { 17, 20, 2, 4 } },
++    { ISD::SDIV, MVT::i32, { 25, 22, 2, 4 } },
++    { ISD::UDIV, MVT::i32, { 25, 22, 2, 4 } },
++    { ISD::SREM, MVT::i32, { 25, 22, 2, 4 } },
++    { ISD::UREM, MVT::i32, { 25, 22, 2, 4 } },
++  };
++
++  if (!LT.second.isVector() && !Op2Info.isConstant())
++    if (const auto *Entry =
++            CostTableLookup(ScalarVarDivCostTable, ISD, LT.second))
++      if (auto KindCost = Entry->Cost[CostKind])
++        return LT.first * *KindCost;
++
++  // Variable divisors lower through a float divide. strictfp needs SAE
++  // rounding which is 512-bit only.
++  bool IsStrictFP =
++      CxtI && CxtI->getFunction()->hasFnAttribute(Attribute::StrictFP);
++  bool IsDivRem = ISD == ISD::UDIV || ISD == ISD::SDIV || ISD == ISD::UREM ||
++                  ISD == ISD::SREM;
++  bool VarDivToFP = IsDivRem && !Op2Info.isConstant() &&
++                    (!IsStrictFP || ST->useAVX512Regs());
++
++  // The DAG combine picks between the two sequences with these same two
++  // queries, so the cost cannot disagree with what codegen emits.
++  bool IsSignedDiv = ISD == ISD::SDIV || ISD == ISD::SREM;
++  auto OperandsFit = [&](unsigned Mantissa) {
++    if (Args.size() != 2 || !CxtI)
++      return false;
++    unsigned EltBits = LT.second.getScalarSizeInBits();
++    const DataLayout &DL = CxtI->getDataLayout();
++    auto Fits = [&](const Value *V) {
++      if (IsSignedDiv)
++        return ComputeNumSignBits(V, DL, /*AC=*/nullptr, CxtI) + Mantissa >
++               EltBits;
++      return computeKnownBits(V, DL, /*AC=*/nullptr, CxtI)
++                 .countMaxActiveBits() <= Mantissa;
++    };
++    return Fits(Args[0]) && Fits(Args[1]);
++  };
++
++  // An i32 divide goes through f32 when both operands fit in 24 bits, and
++  // through f64 at twice the vector width when they do not.
++  bool ExactI32 =
++      VarDivToFP && LT.second.getScalarType() == MVT::i32 &&
++      OperandsFit(APFloat::semanticsPrecision(APFloat::IEEEsingle()));
++
++  static const CostKindTblEntry AVX512BWVarDivCostTable[] = {
++    { ISD::UDIV, MVT::v16i8,  {  10 } }, // unpack+cvt+divps sequence
++    { ISD::SDIV, MVT::v16i8,  {  10 } },
++    { ISD::UREM, MVT::v16i8,  {  10 } },
++    { ISD::SREM, MVT::v16i8,  {  10 } },
++    { ISD::UDIV, MVT::v32i8,  {  20 } },
++    { ISD::SDIV, MVT::v32i8,  {  20 } },
++    { ISD::UREM, MVT::v32i8,  {  20 } },
++    { ISD::SREM, MVT::v32i8,  {  20 } },
++    { ISD::UDIV, MVT::v64i8,  {  40 } },
++    { ISD::SDIV, MVT::v64i8,  {  40 } },
++    { ISD::UREM, MVT::v64i8,  {  40 } },
++    { ISD::SREM, MVT::v64i8,  {  40 } },
++    { ISD::UDIV, MVT::v8i16,  {   5 } },
++    { ISD::SDIV, MVT::v8i16,  {   5 } },
++    { ISD::UREM, MVT::v8i16,  {   5 } },
++    { ISD::SREM, MVT::v8i16,  {   5 } },
++    { ISD::UDIV, MVT::v16i16, {  10 } },
++    { ISD::SDIV, MVT::v16i16, {  10 } },
++    { ISD::UREM, MVT::v16i16, {  10 } },
++    { ISD::SREM, MVT::v16i16, {  10 } },
++    { ISD::UDIV, MVT::v32i16, {  20 } },
++    { ISD::SDIV, MVT::v32i16, {  20 } },
++    { ISD::UREM, MVT::v32i16, {  20 } },
++    { ISD::SREM, MVT::v32i16, {  20 } },
++    { ISD::UDIV, MVT::v4i32,  {   8 } }, // cvt+divpd sequence
++    { ISD::SDIV, MVT::v4i32,  {   8 } },
++    { ISD::UREM, MVT::v4i32,  {   8 } },
++    { ISD::SREM, MVT::v4i32,  {   8 } },
++    { ISD::UDIV, MVT::v8i32,  {  16 } },
++    { ISD::SDIV, MVT::v8i32,  {  16 } },
++    { ISD::UREM, MVT::v8i32,  {  16 } },
++    { ISD::SREM, MVT::v8i32,  {  16 } },
++    { ISD::UDIV, MVT::v16i32, {  32 } },
++    { ISD::SDIV, MVT::v16i32, {  32 } },
++    { ISD::UREM, MVT::v16i32, {  32 } },
++    { ISD::SREM, MVT::v16i32, {  32 } },
++  };
++
++  static const CostKindTblEntry AVX512BWExactVarDivCostTable[] = {
++    { ISD::UDIV, MVT::v4i32,  {   3 } }, // cvt+divps sequence
++    { ISD::SDIV, MVT::v4i32,  {   3 } },
++    { ISD::UREM, MVT::v4i32,  {   3 } },
++    { ISD::SREM, MVT::v4i32,  {   3 } },
++    { ISD::UDIV, MVT::v8i32,  {   5 } },
++    { ISD::SDIV, MVT::v8i32,  {   5 } },
++    { ISD::UREM, MVT::v8i32,  {   5 } },
++    { ISD::SREM, MVT::v8i32,  {   5 } },
++    { ISD::UDIV, MVT::v16i32, {  10 } },
++    { ISD::SDIV, MVT::v16i32, {  10 } },
++    { ISD::UREM, MVT::v16i32, {  10 } },
++    { ISD::SREM, MVT::v16i32, {  10 } },
++  };
++
++  if (VarDivToFP && ST->hasBWI()) {
++    ArrayRef<CostKindTblEntry> Tbl = AVX512BWVarDivCostTable;
++    if (ExactI32)
++      Tbl = AVX512BWExactVarDivCostTable;
++    if (const auto *Entry = CostTableLookup(Tbl, ISD, LT.second))
++      if (auto KindCost = Entry->Cost[CostKind])
++        return LT.first * *KindCost;
++  }
++
++  static const CostKindTblEntry AVX512VarDivCostTable[] = {
++    { ISD::UDIV, MVT::v16i8,  {  14 } }, // unpack+cvt+divps sequence
++    { ISD::SDIV, MVT::v16i8,  {  14 } },
++    { ISD::UREM, MVT::v16i8,  {  14 } },
++    { ISD::SREM, MVT::v16i8,  {  14 } },
++    { ISD::UDIV, MVT::v32i8,  {  28 } },
++    { ISD::SDIV, MVT::v32i8,  {  28 } },
++    { ISD::UREM, MVT::v32i8,  {  28 } },
++    { ISD::SREM, MVT::v32i8,  {  28 } },
++    { ISD::UDIV, MVT::v64i8,  {  56 } },
++    { ISD::SDIV, MVT::v64i8,  {  56 } },
++    { ISD::UREM, MVT::v64i8,  {  56 } },
++    { ISD::SREM, MVT::v64i8,  {  56 } },
++    { ISD::UDIV, MVT::v8i16,  {  14 } },
++    { ISD::SDIV, MVT::v8i16,  {  14 } },
++    { ISD::UREM, MVT::v8i16,  {  14 } },
++    { ISD::SREM, MVT::v8i16,  {  14 } },
++    { ISD::UDIV, MVT::v16i16, {  14 } },
++    { ISD::SDIV, MVT::v16i16, {  14 } },
++    { ISD::UREM, MVT::v16i16, {  14 } },
++    { ISD::SREM, MVT::v16i16, {  14 } },
++    { ISD::UDIV, MVT::v32i16, {  28 } },
++    { ISD::SDIV, MVT::v32i16, {  28 } },
++    { ISD::UREM, MVT::v32i16, {  28 } },
++    { ISD::SREM, MVT::v32i16, {  28 } },
++    { ISD::UDIV, MVT::v4i32,  {  28 } }, // cvt+divpd sequence
++    { ISD::SDIV, MVT::v4i32,  {  28 } },
++    { ISD::UREM, MVT::v4i32,  {  28 } },
++    { ISD::SREM, MVT::v4i32,  {  28 } },
++    { ISD::UDIV, MVT::v8i32,  {  28 } },
++    { ISD::SDIV, MVT::v8i32,  {  28 } },
++    { ISD::UREM, MVT::v8i32,  {  28 } },
++    { ISD::SREM, MVT::v8i32,  {  28 } },
++    { ISD::UDIV, MVT::v16i32, {  56 } },
++    { ISD::SDIV, MVT::v16i32, {  56 } },
++    { ISD::UREM, MVT::v16i32, {  56 } },
++    { ISD::SREM, MVT::v16i32, {  56 } },
++  };
++
++  static const CostKindTblEntry AVX512ExactVarDivCostTable[] = {
++    { ISD::UDIV, MVT::v4i32,  {   7 } }, // cvt+divps sequence
++    { ISD::SDIV, MVT::v4i32,  {   7 } },
++    { ISD::UREM, MVT::v4i32,  {   7 } },
++    { ISD::SREM, MVT::v4i32,  {   7 } },
++    { ISD::UDIV, MVT::v8i32,  {  14 } },
++    { ISD::SDIV, MVT::v8i32,  {  14 } },
++    { ISD::UREM, MVT::v8i32,  {  14 } },
++    { ISD::SREM, MVT::v8i32,  {  14 } },
++    { ISD::UDIV, MVT::v16i32, {  14 } },
++    { ISD::SDIV, MVT::v16i32, {  14 } },
++    { ISD::UREM, MVT::v16i32, {  14 } },
++    { ISD::SREM, MVT::v16i32, {  14 } },
++  };
++
++  if (VarDivToFP && ST->hasAVX512()) {
++    ArrayRef<CostKindTblEntry> Tbl = AVX512VarDivCostTable;
++    if (ExactI32)
++      Tbl = AVX512ExactVarDivCostTable;
++    if (const auto *Entry = CostTableLookup(Tbl, ISD, LT.second))
++      if (auto KindCost = Entry->Cost[CostKind])
++        return LT.first * *KindCost;
++  }
++
++  static const CostKindTblEntry AVX2VarDivCostTable[] = {
++    { ISD::UDIV, MVT::v16i8,  {  28 } }, // unpack+cvt+divps sequence
++    { ISD::SDIV, MVT::v16i8,  {  28 } },
++    { ISD::UREM, MVT::v16i8,  {  28 } },
++    { ISD::SREM, MVT::v16i8,  {  28 } },
++    { ISD::UDIV, MVT::v32i8,  {  56 } },
++    { ISD::SDIV, MVT::v32i8,  {  56 } },
++    { ISD::UREM, MVT::v32i8,  {  56 } },
++    { ISD::SREM, MVT::v32i8,  {  56 } },
++    { ISD::UDIV, MVT::v8i16,  {  14 } },
++    { ISD::SDIV, MVT::v8i16,  {  14 } },
++    { ISD::UREM, MVT::v8i16,  {  14 } },
++    { ISD::SREM, MVT::v8i16,  {  14 } },
++    { ISD::UDIV, MVT::v16i16, {  28 } },
++    { ISD::SDIV, MVT::v16i16, {  28 } },
++    { ISD::UREM, MVT::v16i16, {  28 } },
++    { ISD::SREM, MVT::v16i16, {  28 } },
++    { ISD::UDIV, MVT::v4i32,  {  28 } }, // cvt+divpd sequence
++    { ISD::SDIV, MVT::v4i32,  {  28 } },
++    { ISD::UREM, MVT::v4i32,  {  28 } },
++    { ISD::SREM, MVT::v4i32,  {  28 } },
++    { ISD::UDIV, MVT::v8i32,  {  56 } },
++    { ISD::SDIV, MVT::v8i32,  {  56 } },
++    { ISD::UREM, MVT::v8i32,  {  56 } },
++    { ISD::SREM, MVT::v8i32,  {  56 } },
++  };
++
++  static const CostKindTblEntry AVX2ExactVarDivCostTable[] = {
++    { ISD::UDIV, MVT::v4i32,  {   9 } }, // cvt+divps sequence
++    { ISD::SDIV, MVT::v4i32,  {   8 } },
++    { ISD::UREM, MVT::v4i32,  {   9 } },
++    { ISD::SREM, MVT::v4i32,  {   8 } },
++    { ISD::UDIV, MVT::v8i32,  {  14 } },
++    { ISD::SDIV, MVT::v8i32,  {  14 } },
++    { ISD::UREM, MVT::v8i32,  {  14 } },
++    { ISD::SREM, MVT::v8i32,  {  14 } },
++  };
++
++  if (VarDivToFP && ST->hasAVX2()) {
++    ArrayRef<CostKindTblEntry> Tbl = AVX2VarDivCostTable;
++    if (ExactI32)
++      Tbl = AVX2ExactVarDivCostTable;
++    if (const auto *Entry = CostTableLookup(Tbl, ISD, LT.second))
++      if (auto KindCost = Entry->Cost[CostKind])
++        return LT.first * *KindCost;
++  }
++
++  // No unsigned i32 entries below AVX2, where the u32 to f64 converts are
++  // emulated and the fold stays off.
++  static const CostKindTblEntry AVX1VarDivCostTable[] = {
++    { ISD::UDIV, MVT::v16i8,  {  56 } }, // unpack+cvt+divps sequence
++    { ISD::SDIV, MVT::v16i8,  {  56 } },
++    { ISD::UREM, MVT::v16i8,  {  56 } },
++    { ISD::SREM, MVT::v16i8,  {  56 } },
++    { ISD::UDIV, MVT::v32i8,  { 112 } },
++    { ISD::SDIV, MVT::v32i8,  { 112 } },
++    { ISD::UREM, MVT::v32i8,  { 112 } },
++    { ISD::SREM, MVT::v32i8,  { 112 } },
++    { ISD::UDIV, MVT::v8i16,  {  28 } },
++    { ISD::SDIV, MVT::v8i16,  {  28 } },
++    { ISD::UREM, MVT::v8i16,  {  28 } },
++    { ISD::SREM, MVT::v8i16,  {  28 } },
++    { ISD::UDIV, MVT::v16i16, {  56 } },
++    { ISD::SDIV, MVT::v16i16, {  56 } },
++    { ISD::UREM, MVT::v16i16, {  56 } },
++    { ISD::SREM, MVT::v16i16, {  56 } },
++    { ISD::SDIV, MVT::v4i32,  {  44 } }, // cvt+divpd sequence
++    { ISD::SREM, MVT::v4i32,  {  44 } },
++    { ISD::SDIV, MVT::v8i32,  {  88 } },
++    { ISD::SREM, MVT::v8i32,  {  88 } },
++  };
++
++  static const CostKindTblEntry AVX1ExactVarDivCostTable[] = {
++    { ISD::SDIV, MVT::v4i32,  {  14 } }, // cvt+divps sequence
++    { ISD::SREM, MVT::v4i32,  {  14 } },
++    { ISD::SDIV, MVT::v8i32,  {  28 } },
++    { ISD::SREM, MVT::v8i32,  {  28 } },
++  };
++
++  if (VarDivToFP && ST->hasAVX()) {
++    ArrayRef<CostKindTblEntry> Tbl = AVX1VarDivCostTable;
++    if (ExactI32)
++      Tbl = AVX1ExactVarDivCostTable;
++    if (const auto *Entry = CostTableLookup(Tbl, ISD, LT.second))
++      if (auto KindCost = Entry->Cost[CostKind])
++        return LT.first * *KindCost;
++  }
++
++  static const CostKindTblEntry SSE2VarDivCostTable[] = {
++    { ISD::UDIV, MVT::v16i8,  {  56 } }, // unpack+cvt+divps sequence
++    { ISD::SDIV, MVT::v16i8,  {  56 } },
++    { ISD::UREM, MVT::v16i8,  {  56 } },
++    { ISD::SREM, MVT::v16i8,  {  56 } },
++    { ISD::UDIV, MVT::v8i16,  {  28 } },
++    { ISD::SDIV, MVT::v8i16,  {  28 } },
++    { ISD::UREM, MVT::v8i16,  {  28 } },
++    { ISD::SREM, MVT::v8i16,  {  28 } },
++    { ISD::SDIV, MVT::v4i32,  {  44 } }, // cvt+divpd sequence
++    { ISD::SREM, MVT::v4i32,  {  44 } },
++  };
++
++  static const CostKindTblEntry SSE2ExactVarDivCostTable[] = {
++    { ISD::SDIV, MVT::v4i32,  {  14 } }, // cvt+divps sequence
++    { ISD::SREM, MVT::v4i32,  {  14 } },
++  };
++
++  if (VarDivToFP && ST->hasSSE2()) {
++    ArrayRef<CostKindTblEntry> Tbl = SSE2VarDivCostTable;
++    if (ExactI32)
++      Tbl = SSE2ExactVarDivCostTable;
++    if (const auto *Entry = CostTableLookup(Tbl, ISD, LT.second))
++      if (auto KindCost = Entry->Cost[CostKind])
++        return LT.first * *KindCost;
++  }
++
+   static const CostKindTblEntry AVX512BWUniformCostTable[] = {
+     { ISD::SHL,  MVT::v16i8,  { 3, 5, 5, 7 } }, // psllw + pand.
+     { ISD::SRL,  MVT::v16i8,  { 3,10, 5, 8 } }, // psrlw + pand.
+diff --git a/llvm/test/CodeGen/X86/bypass-div-preserve-preheader.ll b/llvm/test/CodeGen/X86/bypass-div-preserve-preheader.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..90b7d081aac5f51b8bb372a00616498281bbb579
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/bypass-div-preserve-preheader.ll
+@@ -0,0 +1,49 @@
++; RUN: llc -O3 -mcpu=x86-64-v2 -stop-after=codegenprepare -o - %s | FileCheck %s --check-prefix=CFG
++; RUN: llc -O3 -mcpu=x86-64-v2 -o - %s | FileCheck %s --check-prefix=ASM
++
++; CFG-LABEL: define i64 @remainders(
++; CFG: preheader:
++; CFG-NEXT: %count = phi i64
++; CFG-NEXT: br label %loop
++; CFG: loop:
++; CFG: urem i32
++; CFG: urem i64
++
++; ASM-LABEL: remainders:
++; ASM: movdqa {{.*}}(%rip), [[INCREMENT:%xmm[0-9]+]]
++; ASM: # %loop
++; ASM: paddq [[INCREMENT]],
++; ASM-NOT: (%rip)
++; ASM: retq
++
++target triple = "x86_64-pc-linux-gnu"
++
++define i64 @remainders(i1 %mode, i64 %left_count, i64 %right_count, <2 x i64> %initial) {
++entry:
++  br i1 %mode, label %left, label %right
++left:
++  %left_positive = icmp sgt i64 %left_count, 0
++  br i1 %left_positive, label %preheader, label %exit
++right:
++  %right_positive = icmp sgt i64 %right_count, 0
++  br i1 %right_positive, label %preheader, label %exit
++preheader:
++  %count = phi i64 [ %left_count, %left ], [ %right_count, %right ]
++  br label %loop
++loop:
++  %remaining = phi i64 [ %count, %preheader ], [ %next_count, %loop ]
++  %value = phi <2 x i64> [ %initial, %preheader ], [ %next_value, %loop ]
++  %sum = phi i64 [ 0, %preheader ], [ %next_sum, %loop ]
++  %next_value = add <2 x i64> %value, <i64 4294967297, i64 8589934595>
++  %numerator = extractelement <2 x i64> %next_value, i64 0
++  %denominator = extractelement <2 x i64> %next_value, i64 1
++  %nonzero = or i64 %denominator, 1
++  %remainder = urem i64 %numerator, %nonzero
++  %next_sum = add i64 %sum, %remainder
++  %next_count = sub i64 %remaining, 1
++  %done = icmp eq i64 %next_count, 0
++  br i1 %done, label %exit, label %loop
++exit:
++  %result = phi i64 [ 0, %left ], [ 0, %right ], [ %next_sum, %loop ]
++  ret i64 %result
++}
+diff --git a/llvm/test/CodeGen/X86/vector-div-exact-fp.ll b/llvm/test/CodeGen/X86/vector-div-exact-fp.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ba830190770e158e6e8b8506eb47f570bdc237e
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/vector-div-exact-fp.ll
+@@ -0,0 +1,152 @@
++; RUN: llc -mtriple=x86_64-linux-gnu -mattr=+sse2 < %s | FileCheck %s --check-prefix=SSE
++; RUN: llc -mtriple=x86_64-linux-gnu -mattr=+avx2 < %s | FileCheck %s --check-prefix=AVX
++
++define <4 x i32> @signed_divide(<4 x i32> %a, <4 x i32> %b) {
++; SSE-LABEL: signed_divide:
++; SSE: cvtdq2pd
++; SSE: divpd
++; SSE: cvttpd2dq
++; SSE-NOT: idiv
++; SSE: retq
++; AVX-LABEL: signed_divide:
++; AVX: vdivpd
++; AVX: vcvttpd2dq
++; AVX-NOT: idiv
++; AVX: retq
++  %q = sdiv <4 x i32> %a, %b
++  ret <4 x i32> %q
++}
++
++define <4 x i32> @signed_remainder(<4 x i32> %a, <4 x i32> %b) {
++; SSE-LABEL: signed_remainder:
++; SSE: divpd
++; SSE: psubd
++; SSE-NOT: idiv
++; SSE: retq
++; AVX-LABEL: signed_remainder:
++; AVX: vdivpd
++; AVX: vpsubd
++; AVX-NOT: idiv
++; AVX: retq
++  %r = srem <4 x i32> %a, %b
++  ret <4 x i32> %r
++}
++
++define <4 x i32> @unsigned_divide(<4 x i32> %a, <4 x i32> %b) {
++; SSE-LABEL: unsigned_divide:
++; SSE-NOT: divpd
++; SSE: divl
++; SSE-NOT: divpd
++; SSE: retq
++; AVX-LABEL: unsigned_divide:
++; AVX: vdivpd
++; AVX-NOT: divl
++; AVX: retq
++  %q = udiv <4 x i32> %a, %b
++  ret <4 x i32> %q
++}
++
++define <4 x i32> @strict_divide(<4 x i32> %a, <4 x i32> %b) strictfp {
++; SSE-LABEL: strict_divide:
++; SSE-NOT: divpd
++; SSE: idivl
++; SSE-NOT: divpd
++; SSE: retq
++; AVX-LABEL: strict_divide:
++; AVX-NOT: vdivpd
++; AVX: idivl
++; AVX-NOT: vdivpd
++; AVX: retq
++  %q = sdiv <4 x i32> %a, %b
++  ret <4 x i32> %q
++}
++
++define <4 x i32> @constant_divide(<4 x i32> %a) {
++; SSE-LABEL: constant_divide:
++; SSE-NOT: divpd
++; SSE-NOT: idiv
++; SSE: retq
++; AVX-LABEL: constant_divide:
++; AVX-NOT: vdivpd
++; AVX-NOT: idiv
++; AVX: retq
++  %q = sdiv <4 x i32> %a, <i32 3, i32 3, i32 3, i32 3>
++  ret <4 x i32> %q
++}
++
++define i32 @one_lane(<4 x i32> %a, <4 x i32> %b) {
++; SSE-LABEL: one_lane:
++; SSE-NOT: divpd
++; SSE: idivl
++; SSE-NOT: divpd
++; SSE: retq
++; AVX-LABEL: one_lane:
++; AVX-NOT: vdivpd
++; AVX: idivl
++; AVX-NOT: vdivpd
++; AVX: retq
++  %q = sdiv <4 x i32> %a, %b
++  %r = extractelement <4 x i32> %q, i32 2
++  ret i32 %r
++}
++
++define <16 x i8> @signed_divide8(<16 x i8> %a, <16 x i8> %b) {
++  %r = sdiv <16 x i8> %a, %b
++  ret <16 x i8> %r
++}
++
++define <16 x i8> @signed_remainder8(<16 x i8> %a, <16 x i8> %b) {
++  %r = srem <16 x i8> %a, %b
++  ret <16 x i8> %r
++}
++
++define <16 x i8> @unsigned_divide8(<16 x i8> %a, <16 x i8> %b) {
++  %r = udiv <16 x i8> %a, %b
++  ret <16 x i8> %r
++}
++
++define <16 x i8> @unsigned_remainder8(<16 x i8> %a, <16 x i8> %b) {
++  %r = urem <16 x i8> %a, %b
++  ret <16 x i8> %r
++}
++
++define <8 x i16> @signed_divide16(<8 x i16> %a, <8 x i16> %b) {
++  %r = sdiv <8 x i16> %a, %b
++  ret <8 x i16> %r
++}
++
++define <8 x i16> @signed_remainder16(<8 x i16> %a, <8 x i16> %b) {
++  %r = srem <8 x i16> %a, %b
++  ret <8 x i16> %r
++}
++
++define <8 x i16> @unsigned_divide16(<8 x i16> %a, <8 x i16> %b) {
++  %r = udiv <8 x i16> %a, %b
++  ret <8 x i16> %r
++}
++
++define <8 x i16> @unsigned_remainder16(<8 x i16> %a, <8 x i16> %b) {
++  %r = urem <8 x i16> %a, %b
++  ret <8 x i16> %r
++}
++
++define <4 x i32> @unsigned_remainder(<4 x i32> %a, <4 x i32> %b) {
++  %r = urem <4 x i32> %a, %b
++  ret <4 x i32> %r
++}
++
++define <4 x i32> @bounded_divide(<4 x i32> %input, <4 x i32> %denominator) {
++; SSE-LABEL: bounded_divide:
++; SSE: divps
++; SSE-NOT: idiv
++; SSE: retq
++; AVX-LABEL: bounded_divide:
++; AVX: vdivps
++; AVX-NOT: idiv
++; AVX: retq
++  %a = ashr <4 x i32> %input, <i32 8, i32 8, i32 8, i32 8>
++  %b0 = ashr <4 x i32> %denominator, <i32 8, i32 8, i32 8, i32 8>
++  %b = or <4 x i32> %b0, <i32 1, i32 1, i32 1, i32 1>
++  %r = sdiv <4 x i32> %a, %b
++  ret <4 x i32> %r
++}
+diff --git a/llvm/test/CodeGen/X86/Inputs/vector-div-exact-check.c b/llvm/test/CodeGen/X86/Inputs/vector-div-exact-check.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..184cacae39aee2db329c439fb6eef7c80fccaf97
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/Inputs/vector-div-exact-check.c
+@@ -0,0 +1,98 @@
++#include <assert.h>
++#include <limits.h>
++#include <stdint.h>
++#include <stdio.h>
++
++typedef int8_t S8 __attribute__((vector_size(16)));
++typedef uint8_t U8 __attribute__((vector_size(16)));
++typedef int16_t S16 __attribute__((vector_size(16)));
++typedef uint16_t U16 __attribute__((vector_size(16)));
++typedef int32_t S32 __attribute__((vector_size(16)));
++typedef uint32_t U32 __attribute__((vector_size(16)));
++
++extern S8 signed_divide8(S8, S8), signed_remainder8(S8, S8);
++extern U8 unsigned_divide8(U8, U8), unsigned_remainder8(U8, U8);
++extern S16 signed_divide16(S16, S16), signed_remainder16(S16, S16);
++extern U16 unsigned_divide16(U16, U16), unsigned_remainder16(U16, U16);
++extern S32 signed_divide(S32, S32), signed_remainder(S32, S32);
++extern U32 unsigned_divide(U32, U32), unsigned_remainder(U32, U32);
++extern S32 bounded_divide(S32, S32), strict_divide(S32, S32);
++extern S32 constant_divide(S32);
++extern int32_t one_lane(S32, S32);
++
++static uint32_t state = 2654435769u;
++static uint32_t next(void) {
++  state ^= state << 13;
++  state ^= state >> 17;
++  state ^= state << 5;
++  return state;
++}
++
++int main(void) {
++  uint64_t checks = 0;
++  for (unsigned batch = 0; batch < 4096; batch++) {
++    S8 a, b;
++    U8 x, y;
++    for (unsigned i = 0; i < 16; i++) {
++      unsigned pair = batch * 16 + i;
++      a[i] = (int8_t)(pair >> 8);
++      b[i] = (int8_t)pair;
++      x[i] = (uint8_t)(pair >> 8);
++      y[i] = (uint8_t)pair;
++      if (b[i] == 0 || (a[i] == INT8_MIN && b[i] == -1)) b[i] = 1;
++      if (y[i] == 0) y[i] = 1;
++    }
++    S8 q = signed_divide8(a, b), r = signed_remainder8(a, b);
++    U8 uq = unsigned_divide8(x, y), ur = unsigned_remainder8(x, y);
++    for (unsigned i = 0; i < 16; i++) {
++      assert(q[i] == a[i] / b[i]); assert(r[i] == a[i] % b[i]);
++      assert(uq[i] == x[i] / y[i]); assert(ur[i] == x[i] % y[i]);
++      checks += 4;
++    }
++  }
++  const int32_t edges[] = { INT32_MIN, INT32_MIN + 1, -16777217, -16777216,
++    -16777215, -65537, -3, -2, -1, 0, 1, 2, 3, 65537, 16777215, 16777216,
++    16777217, INT32_MAX - 1, INT32_MAX };
++  for (unsigned batch = 0; batch < 200000; batch++) {
++    S16 a16, b16;
++    U16 x16, y16;
++    S32 a, b;
++    U32 x, y;
++    for (unsigned i = 0; i < 8; i++) {
++      a16[i] = (int16_t)next(); b16[i] = (int16_t)next();
++      x16[i] = (uint16_t)next(); y16[i] = (uint16_t)next();
++      if (b16[i] == 0 || (a16[i] == INT16_MIN && b16[i] == -1)) b16[i] = 1;
++      if (y16[i] == 0) y16[i] = 1;
++    }
++    S16 q16 = signed_divide16(a16, b16), r16 = signed_remainder16(a16, b16);
++    U16 uq16 = unsigned_divide16(x16, y16), ur16 = unsigned_remainder16(x16, y16);
++    for (unsigned i = 0; i < 8; i++) {
++      assert(q16[i] == a16[i] / b16[i]); assert(r16[i] == a16[i] % b16[i]);
++      assert(uq16[i] == x16[i] / y16[i]); assert(ur16[i] == x16[i] % y16[i]);
++      checks += 4;
++    }
++    for (unsigned i = 0; i < 4; i++) {
++      unsigned pair = batch * 4 + i;
++      unsigned count = sizeof(edges) / sizeof(edges[0]);
++      a[i] = pair < count * count ? edges[pair / count] : (int32_t)next();
++      b[i] = pair < count * count ? edges[pair % count] : (int32_t)next();
++      x[i] = (uint32_t)a[i]; y[i] = (uint32_t)b[i];
++      if (b[i] == 0 || (a[i] == INT32_MIN && b[i] == -1)) b[i] = 1;
++      if (y[i] == 0) y[i] = 1;
++    }
++    S32 q = signed_divide(a, b), r = signed_remainder(a, b);
++    S32 bounded = bounded_divide(a, b), strict = strict_divide(a, b);
++    S32 constant = constant_divide(a);
++    U32 uq = unsigned_divide(x, y), ur = unsigned_remainder(x, y);
++    for (unsigned i = 0; i < 4; i++) {
++      assert(q[i] == a[i] / b[i]); assert(r[i] == a[i] % b[i]);
++      assert(uq[i] == x[i] / y[i]); assert(ur[i] == x[i] % y[i]);
++      assert(bounded[i] == (a[i] >> 8) / ((b[i] >> 8) | 1));
++      assert(strict[i] == a[i] / b[i]); assert(constant[i] == a[i] / 3);
++      checks += 7;
++    }
++    assert(one_lane(a, b) == a[2] / b[2]);
++    checks++;
++  }
++  printf("vector division checks %llu\n", (unsigned long long)checks);
++}
