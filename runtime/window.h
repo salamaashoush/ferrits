@@ -15,6 +15,8 @@ bool tsi_window_claim_renderer(TsiWindow *window, const void *owner);
 void tsi_window_unclaim_renderer(TsiWindow *window, const void *owner);
 void tsi_window_close(TsiWindow *window);
 bool tsi_window_is_open(const TsiWindow *window);
+// How many pixel-size changes this window has delivered.
+uint64_t tsi_window_pixels(const TsiWindow *window);
 bool tsi_window_set_cursor(TsiWindow *window, SDL_SystemCursor kind, bool visible);
 bool tsi_window_pump(void);
 bool tsi_window_wait(void);

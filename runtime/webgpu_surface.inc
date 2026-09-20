@@ -18,6 +18,8 @@ struct GpuCanvas {
   double window_id;
   uint64_t generation;
   size_t retiring;
+  uint64_t pixels;
+  bool sized;
   bool dropping;
   bool claimed;
   bool presentable;
@@ -112,6 +114,13 @@ static void gpu_canvas_apply(GpuCanvas *canvas) {
 
 static void gpu_canvas_resize(GpuCanvas *canvas) {
   if (!canvas->device) return;
+  // The window counts the pixel-size changes it delivered, so a frame that
+  // did not resize asks the platform nothing. `SDL_GetWindowSizeInPixels` a
+  // frame was four thousand instructions of the twenty this loop was over C.
+  uint64_t pixels = tsi_window_pixels(canvas->window);
+  if (canvas->sized && pixels == canvas->pixels && !canvas->reconfigure) return;
+  canvas->pixels = pixels;
+  canvas->sized = true;
   uint32_t width, height;
   if (!gpu_canvas_pixels(canvas, &width, &height))
     tsi_throw_dom("InvalidStateError", "Cannot query the WebGPU window pixel size");
@@ -187,10 +196,11 @@ void ts_gpu_canvas_unconfigure(TsGpuValue *value) {
   ts_gpu_drop(device);
 }
 
+// The acquisition resizes; this only says whether the texture a program holds
+// is still the frame's, which a resize has already expired through the
+// present that ended the last one.
 double ts_gpu_canvas_generation(TsGpuValue *value) {
-  GpuCanvas *canvas = gpu_canvas_require(value, true);
-  gpu_canvas_resize(canvas);
-  return (double)canvas->generation;
+  return (double)gpu_canvas_require(value, true)->generation;
 }
 
 static void gpu_canvas_texture_destroyed(TsGpuValue *texture) {

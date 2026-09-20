@@ -122,6 +122,10 @@ int main(void) {
   const char *asked = getenv("TSLLVM_WEBGPU_FRAMES");
   if (asked && *asked) total = strtol(asked, NULL, 10);
   if (total <= 0) total = 600;
+  long draws = 1;
+  const char *wanted = getenv("TSLLVM_WEBGPU_DRAWS");
+  if (wanted && *wanted) draws = strtol(wanted, NULL, 10);
+  if (draws <= 0) draws = 1;
 
   if (!SDL_Init(SDL_INIT_VIDEO)) {
     fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -267,7 +271,7 @@ int main(void) {
     WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor);
     wgpuRenderPassEncoderSetPipeline(pass, pipeline);
     wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, NULL);
-    wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    for (long draw = 0; draw < draws; draw++) wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
     wgpuRenderPassEncoderEnd(pass);
     WGPUCommandBufferDescriptor buffer_descriptor = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, &buffer_descriptor);

@@ -24,6 +24,10 @@ struct TsiWindow {
   SDL_SystemCursor cursor_kind;
   const void *renderer;
   unsigned leases;
+  // Bumped where SDL says the pixel size changed, so a renderer can ask
+  // whether its surface is still the window's size without a platform call a
+  // frame. `webgpu_surface.inc` is the reader.
+  uint64_t pixels;
   bool open;
   bool closing;
   bool cursor_visible;
@@ -130,6 +134,10 @@ SDL_Window *tsi_window_sdl(TsiWindow *window) {
 
 bool tsi_window_is_open(const TsiWindow *window) {
   return window && window->open;
+}
+
+uint64_t tsi_window_pixels(const TsiWindow *window) {
+  return window ? window->pixels : 0;
 }
 
 bool tsi_window_acquire(TsiWindow *window) {
@@ -365,6 +373,7 @@ bool tsi_window_pump(void) {
     bool broadcast = !target && broadcast_event(&event);
     for (TsiWindow *window = windows; window; window = window->next) {
       if (!window->open || (!broadcast && target != window->native)) continue;
+      if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) window->pixels++;
       if (event.type == SDL_EVENT_WINDOW_MOUSE_ENTER || event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
         platform_depth++;
         bool ok = apply_cursor(window, window->cursor, window->cursor_visible);

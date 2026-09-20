@@ -7,12 +7,15 @@
 //
 //     tsllvm run --release benchmarks/webgpu/frames.ts
 //
-// `TSLLVM_WEBGPU_FRAMES` is how many frames to draw, 600 by default.
+// `TSLLVM_WEBGPU_FRAMES` is how many frames to draw, 600 by default, and
+// `TSLLVM_WEBGPU_DRAWS` how many draw calls each frame carries, one by
+// default: what a complex scene costs is that call repeated.
 
 import { Window } from "tsllvm:window";
 import { gpu, GPUBufferUsage } from "tsllvm:webgpu";
 
 const total = Number(process.env["TSLLVM_WEBGPU_FRAMES"] ?? "600");
+const draws = Number(process.env["TSLLVM_WEBGPU_DRAWS"] ?? "1");
 const adapter = await gpu.requestAdapter();
 if (adapter === null) throw new Error("WebGPU adapter required");
 const device = await adapter.requestDevice();
@@ -55,7 +58,7 @@ for (let frame = 0; frame < total; frame++) {
     clearValue: [0, 0, 0, 1], loadOp: "clear", storeOp: "store" }] });
   pass.setPipeline(pipeline);
   pass.setBindGroup(0, bindGroup);
-  pass.draw(3);
+  for (let draw = 0; draw < draws; draw++) pass.draw(3);
   pass.end();
   device.queue.submit([encoder.finish()]);
 }

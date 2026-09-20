@@ -810,12 +810,13 @@ export class GPUCanvasContext {
   // counts that up, so a second call inside one frame is the same texture and
   // the first call after a present is a new one.
   getCurrentTexture(): GPUTexture {
-    const generation = raw.canvasGeneration(this._handle);
     const texture = this.texture;
-    if (texture !== null && generation === this.generation) return texture;
+    if (texture !== null && raw.canvasGeneration(this._handle) === this.generation) return texture;
     const acquired = new GPUTexture(raw.canvasTexture(this._handle), "");
     this.texture = acquired;
-    this.generation = generation;
+    // After the acquisition rather than before it: acquiring resizes, and a
+    // resize expires the frame it was asked in.
+    this.generation = raw.canvasGeneration(this._handle);
     return acquired;
   }
 

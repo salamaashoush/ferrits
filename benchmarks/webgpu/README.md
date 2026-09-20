@@ -27,24 +27,26 @@ blank. What the comparison is about is the other two numbers.
 An NVIDIA GeForce RTX 5090 on driver 610.57.04, Wayland, one 60 Hz display,
 instructions counted with `perf stat -e instructions`. Running each program at
 120 and at 360 frames separates what a frame costs from what starting costs:
-the slope is the frame, the intercept is everything before the loop.
+the slope is the frame, the intercept is everything before the loop. Running
+it again at 2,000 draw calls a frame separates the frame from the call.
 
-| | frames presented | per frame | before the loop |
+| | before the loop | per frame | per draw call |
 | --- | --- | --- | --- |
-| `frames.c` | 360 of 360 | 170.5k | 222.3M |
-| `frames.ts` | 360 of 360 | 190.5k | 236.2M |
+| `frames.c` | 223.3M | 167.4k | 980 |
+| `frames.ts` | 236.7M | 185.3k | 1,050 |
 
-Presentation is at parity: every frame the program draws reaches the surface.
-Before presentation moved to the end of the turn that acquired the texture, a
-program drawing once per frame presented 31 of 60.
+Both present every frame they draw: 360 of 360, no texture reused. Before
+presentation moved to the end of the turn that acquired the texture, a program
+drawing once per frame presented 31 of 60.
 
-Opening a window alone is 29.1M instructions against the 28.1M an SDL window
-costs in C. It was 206M until the gamepad subsystem stopped being part of
-opening one: SDL enumerates every device udev knows about when that subsystem
-starts, which is 173M instructions on this machine and is what
-`new Window({ gamepads: true })` now asks for.
+A draw call through the binding costs seventy instructions more than the C one,
+which is the checked conversion of four counts from `double` and the receiver's
+kind check. A frame costs eighteen thousand more, and the binding's own code is
+about five per cent of the frame's instructions; the rest is Dawn and the
+driver, which both programs share.
 
-What is left is 20k instructions a frame, around twelve per cent. A single
-triangle is not a draw-call-bound workload, so neither number generalises to a
-renderer; the encoding path is where the remaining difference is, and hoisting
-the render pass descriptor out of the loop accounts for about 6k of it.
+Opening a window is 29.1M instructions against the 28.1M an SDL window costs in
+C. It was 206M until the gamepad subsystem stopped being part of opening one:
+SDL enumerates every device udev knows about when that subsystem starts, which
+is 173M instructions here and is what `new Window({ gamepads: true })` now asks
+for.
