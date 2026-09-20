@@ -107,7 +107,12 @@ pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
         return Some(x.counts);
     }
     match ty.inner() {
-        Ty::Str => Some(("ts_str_dup", "ts_str_drop")),
+        // A literal string type and a set of them are a `string`, which is
+        // what `rc_managed` says of them. Leaving them out answered `None`
+        // here, and `rc_before_pointer` reads that as a count behind the
+        // pointer: a sum holding one then incremented the eight bytes in front
+        // of a constant `TsString`, which is another global.
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(("ts_str_dup", "ts_str_drop")),
         // A witness holds its value, and letting go of it goes through the
         // table it carries: what that value is, is not known here.
         Ty::Iface(_) => Some(("ts_obj_dup", "ts_iface_drop")),

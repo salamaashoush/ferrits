@@ -7540,6 +7540,13 @@ impl<'a> Emitter<'a> {
             // finished, and the runtime knows to expect it back because
             // `ts_task_park` said so.
             Term::Park => self.line("ret void"),
+            // A synchronous generator is driven by `next()` and owns no
+            // task: `ts_gen_next` reads the end of the body from the missing
+            // yield. Settling here would resolve whatever task was current,
+            // which is the caller's, and a `for ... of` over a generator
+            // inside an async function resolved that function's promise
+            // before its own `throw` could reject it.
+            Term::Return(None) if b.is_generator && !b.is_async => self.line("ret void"),
             Term::Return(None) if b.coroutine.is_some() => {
                 self.rt_used("ts_task_resolve");
                 self.line("call void @ts_task_resolve(i64 0)");
