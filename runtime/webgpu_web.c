@@ -506,6 +506,22 @@ TsGpuValue *ts_gpu_bind_group_layout(TsGpuValue *pipeline, double index) {
 // back into the module rather than the module polling for an event. One
 // closure a device, replaced, and the device's handle is the key the host
 // hands back.
+void ts_gpu_set_immediates(TsGpuValue *encoder, double range_offset,
+    TsBuffer *data, double data_offset, double size) {
+  if (!gpu_present(encoder) || encoder->kind != TS_OBJ_GPU ||
+      (encoder->type != TSI_GPU_COMPUTE_PASS && encoder->type != TSI_GPU_RENDER_PASS &&
+       encoder->type != TSI_GPU_BUNDLE_ENCODER))
+    tsi_throw_named("TypeError", "Expected a WebGPU pass or bundle encoder");
+  double start = trunc(data_offset), length = trunc(size);
+  if (!(start >= 0) || !(length >= 0) || data->detached ||
+      start > (double)data->len || length > (double)data->len - start)
+    tsi_throw_dom("OperationError", "Invalid WebGPU setImmediates source range");
+  int32_t error = 0;
+  tsi_web_gpu_set_immediates(tsi_js_idx(encoder->object), range_offset,
+      data->data + (size_t)start, length, &error);
+  tsi_js_check(error);
+}
+
 typedef struct GpuWebHandler {
   struct GpuWebHandler *next;
   int32_t device;

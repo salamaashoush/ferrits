@@ -30,7 +30,14 @@ export interface GPUBufferDescriptor extends GPUObjectDescriptorBase {
 }
 export interface GPUCommandEncoderDescriptor extends GPUObjectDescriptorBase {}
 export interface GPUCommandBufferDescriptor extends GPUObjectDescriptorBase {}
-export interface GPUShaderModuleDescriptor extends GPUObjectDescriptorBase { code: string; }
+export interface GPUShaderModuleCompilationHint {
+  entryPoint: string;
+  layout?: GPUPipelineLayout | GPUAutoLayoutMode;
+}
+export interface GPUShaderModuleDescriptor extends GPUObjectDescriptorBase {
+  code: string;
+  compilationHints?: GPUShaderModuleCompilationHint[];
+}
 export interface GPUProgrammableStage {
   module: GPUShaderModule;
   entryPoint?: string;
@@ -604,10 +611,50 @@ class GPUCommands extends GPUObject {
   insertDebugMarker(label: string): void { raw.debug(this._handle, 2, label.toWellFormed()); }
 }
 
+// A `BufferSource` as the runtime takes one: its storage, the byte offset it
+// starts at, and how many bytes the caller asked for.
+function bufferSource(data: GPUAllowSharedBufferSource, dataOffset: number,
+    size: number | undefined, what: string): { storage: ArrayBuffer | SharedArrayBuffer; offset: number; bytes: number } {
+  let storage: ArrayBuffer | SharedArrayBuffer;
+  let byteOffset = 0;
+  let byteLength = 0;
+  let elementSize = 1;
+  if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) {
+    storage = data;
+    byteLength = data.byteLength;
+  } else {
+    if (!ArrayBuffer.isView(data)) throw new TypeError("Expected a BufferSource");
+    storage = data.buffer;
+    byteOffset = data.byteOffset;
+    byteLength = data.byteLength;
+    if (data instanceof Int16Array || data instanceof Uint16Array || data instanceof Float16Array)
+      elementSize = 2;
+    else if (data instanceof Int32Array || data instanceof Uint32Array || data instanceof Float32Array)
+      elementSize = 4;
+    else if (data instanceof Float64Array || data instanceof BigInt64Array || data instanceof BigUint64Array)
+      elementSize = 8;
+  }
+  if (storage instanceof ArrayBuffer && storage.detached)
+    throw new TypeError("Cannot read a detached ArrayBuffer");
+  const offset = size64(dataOffset) * elementSize;
+  const bytes = size === undefined ? byteLength - offset : size64(size) * elementSize;
+  if (offset > byteLength || bytes > byteLength - offset || bytes % 4 !== 0)
+    throw new DOMException(`Invalid source range for ${what}`, "OperationError");
+  return { storage, offset: byteOffset + offset, bytes };
+}
+
 class GPUBindingCommands extends GPUCommands {
   setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsets?: number[]): void;
   setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsetsData: Uint32Array,
     dynamicOffsetsDataStart: number, dynamicOffsetsDataLength: number): void;
+  setImmediates(rangeOffset: number, data: GPUAllowSharedBufferSource,
+    dataOffset: number = 0, dataSize?: number): void {
+    const source = bufferSource(data, dataOffset, dataSize, "GPUBindingCommandsMixin.setImmediates");
+    const at = size32(rangeOffset);
+    if (source.storage instanceof SharedArrayBuffer)
+      raw.setSharedImmediates(this._handle, at, source.storage, source.offset, source.bytes);
+    else raw.setImmediates(this._handle, at, source.storage, source.offset, source.bytes);
+  }
   setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsets: number[] | Uint32Array = [],
     start: number = 0, length?: number): void {
     let offsets: Uint32Array;
@@ -772,6 +819,10 @@ export class GPUDevice extends GPUObject {
   }
   createShaderModule(descriptor: GPUShaderModuleDescriptor): GPUShaderModule {
     const label = (descriptor.label ?? "").toWellFormed();
+    // Dawn's C surface has no hints to pass them to, and a hint that is read
+    // by nothing is worse than one refused by name.
+    if (descriptor.compilationHints !== undefined && descriptor.compilationHints.length > 0)
+      throw new DOMException("GPUShaderModuleDescriptor.compilationHints is not implemented", "NotSupportedError");
     return new GPUShaderModule(raw.createShaderModule(this._handle, label, descriptor.code.toWellFormed()), label);
   }
   createComputePipeline(descriptor: GPUComputePipelineDescriptor): GPUComputePipeline {
@@ -1053,10 +1104,27 @@ export class GPUCommandEncoder extends GPUCommands {
     const label = (descriptor.label ?? "").toWellFormed();
     return new GPUComputePassEncoder(raw.beginComputePass(this._handle, label, timestampWrites(descriptor.timestampWrites)), label);
   }
+  copyBufferToBuffer(source: GPUBuffer, destination: GPUBuffer, size?: number): void;
   copyBufferToBuffer(source: GPUBuffer, sourceOffset: number, destination: GPUBuffer,
-    destinationOffset: number, size: number): void {
+    destinationOffset: number, size?: number): void;
+  // Two shapes, which is what the standard has: the short one copies from the
+  // start of each buffer, and a size nobody wrote is the rest of the source.
+  copyBufferToBuffer(source: GPUBuffer, second: GPUBuffer | number, third?: GPUBuffer | number,
+    fourth?: number, fifth?: number): void {
+    let sourceOffset = 0, destinationOffset = 0, size: number | undefined;
+    let destination: GPUBuffer;
+    if (second instanceof GPUBuffer) {
+      destination = second;
+      size = typeof third === "number" ? third : undefined;
+    } else {
+      if (!(third instanceof GPUBuffer)) throw new TypeError("copyBufferToBuffer wants a destination buffer");
+      sourceOffset = size64(second);
+      destination = third;
+      destinationOffset = size64(fourth ?? 0);
+      size = fifth;
+    }
     raw.copyBufferToBuffer(this._handle, source._handle, sourceOffset,
-      destination._handle, destinationOffset, size);
+      destination._handle, destinationOffset, size64(size ?? source.size - sourceOffset));
   }
   finish(descriptor: GPUCommandBufferDescriptor = {}): GPUCommandBuffer {
     const label = (descriptor.label ?? "").toWellFormed();

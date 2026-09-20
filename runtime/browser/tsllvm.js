@@ -1371,6 +1371,8 @@ class Host {
         }));
       },
       gpu_bind_group_layout: (pipeline, index) => this.hold(object(pipeline).getBindGroupLayout(index)),
+      gpu_set_immediates: (encoder, offset, data, size) =>
+        object(encoder).setImmediates(offset, this.bytes().subarray(data >>> 0, (data >>> 0) + size)),
       gpu_on_uncaptured: (device, on) => {
         const target = object(device);
         const existing = this.gpuErrorListeners?.get(device);

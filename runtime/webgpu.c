@@ -70,7 +70,8 @@
   X(SurfaceGetCurrentTexture) X(SurfacePresent) X(SurfaceRelease) X(SurfaceCapabilitiesFreeMembers) \
   X(TextureAddRef) X(DeviceCreateErrorTexture) X(DeviceGetLostFuture) X(InstanceWaitAny) X(DeviceTick) \
   X(ShaderModuleGetCompilationInfo) X(DeviceCreateRenderPipelineAsync) X(DeviceCreateComputePipelineAsync) \
-  X(DeviceCreateBindGroupLayout)
+  X(DeviceCreateBindGroupLayout) X(ComputePassEncoderSetImmediates) \
+  X(RenderPassEncoderSetImmediates) X(RenderBundleEncoderSetImmediates)
 
 static struct {
 #define GPU_MEMBER(name) WGPUProc##name name;
@@ -1003,6 +1004,34 @@ void ts_gpu_write_buffer(TsGpuValue *queue, TsGpuValue *buffer, double offset,
     tsi_throw_dom("OperationError", "Invalid WebGPU writeBuffer source range");
   gpu.QueueWriteBuffer(queue->handle.queue, buffer->handle.buffer, destination,
       data->data + start, (size_t)length);
+}
+
+// `setImmediates`, which is the small block a pass carries beside its bind
+// groups: the three encoders that take one take it the same way.
+void ts_gpu_set_immediates(TsGpuValue *encoder, double range_offset,
+    TsBuffer *data, double data_offset, double size) {
+  if (!encoder || encoder == tsi_null || encoder->kind != TS_OBJ_GPU)
+    tsi_throw_named("TypeError", "Invalid WebGPU receiver");
+  uint32_t at = gpu_flags(range_offset);
+  uint64_t start = gpu_integer(data_offset);
+  uint64_t length = gpu_integer(size);
+  if (data->detached) tsi_throw_named("TypeError", "Cannot read a detached ArrayBuffer");
+  if (start > (uint64_t)data->len || length > (uint64_t)data->len - start || length % 4)
+    tsi_throw_dom("OperationError", "Invalid WebGPU setImmediates source range");
+  const void *bytes = data->data + start;
+  switch (encoder->type) {
+    case TSI_GPU_COMPUTE_PASS:
+      gpu.ComputePassEncoderSetImmediates(encoder->handle.compute_pass, at, bytes, (size_t)length);
+      return;
+    case TSI_GPU_RENDER_PASS:
+      gpu.RenderPassEncoderSetImmediates(encoder->handle.render_pass, at, bytes, (size_t)length);
+      return;
+    case TSI_GPU_BUNDLE_ENCODER:
+      gpu.RenderBundleEncoderSetImmediates(encoder->handle.bundle_encoder, at, bytes, (size_t)length);
+      return;
+    default:
+      tsi_throw_named("TypeError", "Expected a WebGPU pass or bundle encoder");
+  }
 }
 
 TsGpuValue *ts_gpu_create_texture(TsGpuValue *device, TsRecGPUTextureDescriptorRaw *input) {
