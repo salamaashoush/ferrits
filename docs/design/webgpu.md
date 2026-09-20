@@ -86,11 +86,16 @@ The following typed fixtures passed on native Dawn hardware with `--rc-check`:
   immediate block, a shader reading it, and a source range that is refused.
 - [ranges.ts](../../tests/webgpu/ranges.ts): the edges of an enforced range,
   a NaN and an infinity among them, against a fraction that truncates.
+- [timestamps.ts](../../tests/webgpu/timestamps.ts): a query set of
+  timestamps, a pass that writes one at each end, the resolve into a buffer
+  and a write index past the end of the set. Dawn quantises a timestamp to a
+  hundred microseconds, so what the readings are held to is that both were
+  written and that time did not run backwards.
 - [examples/webgpu/cubes.ts](../../examples/webgpu/cubes.ts): ten thousand
   instanced cubes with a depth attachment, four-sample multisampling resolved
   into the surface, a sampled texture and a camera written every frame.
 
-These are eleven passing fixtures and an example, not CTS results. Sanitizer
+These are twelve passing fixtures and an example, not CTS results. Sanitizer
 coverage, cross-target differential behaviour and external image sources
 against real video frames remain verification work.
 
