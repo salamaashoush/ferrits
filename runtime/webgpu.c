@@ -179,17 +179,20 @@ static TsGpuValue *gpu_device(TsGpuValue *value) {
   tsi_throw_named("TypeError", "This WebGPU object has no device");
 }
 
+// WebIDL's `[EnforceRange]` truncates towards zero and refuses what is then
+// out of range, which the cast already does: what is left is the range, and
+// writing it as one pair of comparisons rather than `trunc` plus `isfinite`
+// takes a libm call out of every count a draw carries. A NaN fails both.
 static uint64_t gpu_integer(double value) {
-  value = trunc(value);
-  if (!isfinite(value) || value < 0 || value >= 0x1p64)
+  if (!(value > -1.0 && value < 0x1p64))
     tsi_throw_named("TypeError", "WebGPU integer is outside the unsigned 64-bit range");
   return (uint64_t)value;
 }
 
 static uint32_t gpu_flags(double value) {
-  uint64_t n = gpu_integer(value);
-  if (n > UINT32_MAX) tsi_throw_named("TypeError", "WebGPU flags are outside the unsigned 32-bit range");
-  return (uint32_t)n;
+  if (!(value > -1.0 && value < 0x1p32))
+    tsi_throw_named("TypeError", "WebGPU flags are outside the unsigned 32-bit range");
+  return (uint32_t)value;
 }
 
 static WGPUStringView gpu_label(TsString *label) {
