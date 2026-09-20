@@ -19,5 +19,9 @@ if (listened !== 1) throw new Error("a listener is called beside the handler");
 // handler's.
 device.removeEventListener("uncapturederror", listener);
 device.onuncapturederror = null;
+// The event is constructible, which is what the standard says of it.
+const made = new GPUUncapturedErrorEvent("uncapturederror", { error: new GPUValidationError("salama") });
+if (made.type !== "uncapturederror" || made.error.message !== "salama")
+  throw new Error("a constructed event carries its error");
 device.destroy();
 console.log("webgpu errors: ok", listened);

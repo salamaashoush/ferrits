@@ -125,6 +125,10 @@ TS_WEB_IMPORT("gpu_resolve_queries") void tsi_web_gpu_resolve_queries(int32_t en
     int32_t query, double first, double count, int32_t buffer, double offset, int32_t *error);
 TS_WEB_IMPORT("gpu_create_pipeline_layout") int32_t tsi_web_gpu_create_pipeline_layout(int32_t device,
     const char *label, int32_t label_length, const int32_t *layouts, int32_t count, double immediate_size, int32_t *error);
+TS_WEB_IMPORT("gpu_import_external_texture") int32_t tsi_web_gpu_import_external_texture(int32_t device,
+    int32_t source, const char *label, int32_t label_length, const char *color_space, int32_t color_space_length, int32_t *error);
+TS_WEB_IMPORT("gpu_copy_external_image") void tsi_web_gpu_copy_external_image(int32_t queue,
+    int32_t source, int32_t destination, int32_t size, int32_t *error);
 TS_WEB_IMPORT("gpu_set_immediates") void tsi_web_gpu_set_immediates(int32_t encoder, double offset, const void *data, double size, int32_t *error);
 TS_WEB_IMPORT("gpu_on_uncaptured") void tsi_web_gpu_on_uncaptured(int32_t device, int32_t on, int32_t *error);
 TS_WEB_IMPORT("gpu_device_lost") int32_t tsi_web_gpu_device_lost(int32_t device, int32_t *error);

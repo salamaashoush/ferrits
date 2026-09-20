@@ -5,6 +5,10 @@
 #include "async.h"
 
 typedef struct TsGpuValue TsGpuValue;
+// A page's object, which only the browser bridge ever dereferences: the two
+// members that take one are refused on every other target, and a repeated
+// typedef is what keeps `dom.h` out of a native translation unit.
+typedef struct TsJsValue TsJsValue;
 typedef struct {
   double kind;
   TsString *message;
@@ -17,7 +21,7 @@ typedef enum {
   TSI_GPU_TEXTURE, TSI_GPU_TEXTURE_VIEW, TSI_GPU_SAMPLER,
   TSI_GPU_RENDER_PIPELINE, TSI_GPU_RENDER_PASS, TSI_GPU_BUNDLE_ENCODER,
   TSI_GPU_BUNDLE, TSI_GPU_QUERY_SET, TSI_GPU_PIPELINE_LAYOUT,
-  TSI_GPU_CANVAS,
+  TSI_GPU_CANVAS, TSI_GPU_EXTERNAL_TEXTURE,
 } TsiGpuKind;
 #include "webgpu_records.h"
 extern const TsElemOps ts_elem_gpu;

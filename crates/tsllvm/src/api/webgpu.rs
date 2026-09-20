@@ -106,6 +106,10 @@ members! {
         fn createComputePipeline(GPUValue, Str, GPUValue, Str, Bool, [Str], (Prim<F64>), (Opt<GPUValue>)) -> GPUValue =
             Lower::Rt("ts_gpu_create_compute_pipeline", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
         fn getBindGroupLayout(GPUValue, Num) -> GPUValue = Lower::Rt("ts_gpu_bind_group_layout", &[At(0), At(1)]);
+        fn importExternalTexture(GPUValue, JsValue, Str, Str) -> GPUValue =
+            Lower::Rt("ts_gpu_import_external_texture", &[At(0), At(1), At(2), At(3)]);
+        fn copyExternalImage(GPUValue, JsValue, (Rec<GPUExternalCopyRaw>), (Rec<GPUTextureCopyRaw>), (Rec<GPUExtentRaw>)) -> Void =
+            Lower::Rt("ts_gpu_copy_external_image", &[At(0), At(1), At(2), At(3), At(4)]);
         fn setImmediates(GPUValue, Num, ArrayBuffer, Num, Num) -> Void =
             Lower::Rt("ts_gpu_set_immediates", &[At(0), At(1), At(2), At(3), At(4)]);
         fn setSharedImmediates(GPUValue, Num, SharedArrayBuffer, Num, Num) -> Void =

@@ -79,6 +79,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_gpu_device_lost", "ptr", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_gpu_on_uncaptured", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_gpu_set_immediates", "void", &["ptr", "double", "ptr", "double", "double"], Flag::LOOP),
+    rt("ts_gpu_import_external_texture", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_gpu_copy_external_image", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
     rt("ts_gpu_begin_compute_pass", "ptr", &["ptr", "ptr", "ptr"], Flag::LOOP),
     rt("ts_gpu_compute_pipeline", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_gpu_compute_group", "void", &["ptr", "double", "ptr", "ptr", "double", "double"], Flag::LOOP),

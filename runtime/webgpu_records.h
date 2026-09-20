@@ -111,6 +111,14 @@ typedef struct {
 } TsRecGPUColorTargetStateRaw;
 
 typedef struct {
+  TsString *colorSpace;
+  bool flipY;
+  double originX;
+  double originY;
+  bool premultipliedAlpha;
+} TsRecGPUExternalCopyRaw;
+
+typedef struct {
   TsString *message;
   TsString *reason;
 } TsRecGPUDeviceLostRaw;

@@ -326,6 +326,9 @@ void ts_gpu_drop(TsGpuValue *value) {
     case TSI_GPU_BUNDLE: gpu.RenderBundleRelease(value->handle.bundle); break;
     case TSI_GPU_QUERY_SET: gpu.QuerySetRelease(value->handle.query_set); break;
     case TSI_GPU_PIPELINE_LAYOUT: gpu.PipelineLayoutRelease(value->handle.pipeline_layout); break;
+    // A native build has no image source to import one from, so nothing
+    // ever reaches this arm; the enumeration is shared with the page's.
+    case TSI_GPU_EXTERNAL_TEXTURE: break;
     case TSI_GPU_CANVAS: break;
   }
   if (value->cleanup) value->cleanup(value);
@@ -1008,6 +1011,34 @@ void ts_gpu_write_buffer(TsGpuValue *queue, TsGpuValue *buffer, double offset,
 
 // `setImmediates`, which is the small block a pass carries beside its bind
 // groups: the three encoders that take one take it the same way.
+// An external texture is a frame of a video or a canvas, which a native
+// process has neither of: Dawn imports one from planes a browser decoded.
+// Refused by name rather than answered with an empty texture.
+TsGpuValue *ts_gpu_import_external_texture(TsGpuValue *device, TsJsValue *source,
+    TsString *label, TsString *color_space) {
+  (void)source;
+  (void)label;
+  (void)color_space;
+  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_throw_dom("NotSupportedError",
+      "GPUDevice.importExternalTexture needs a browser image source");
+}
+
+[[noreturn]] void ts_gpu_copy_external_image(TsGpuValue *queue, TsJsValue *source,
+    TsRecGPUExternalCopyRaw *layout, TsRecGPUTextureCopyRaw *destination,
+    TsRecGPUExtentRaw *size) {
+  (void)source;
+  (void)destination;
+  (void)size;
+  // Read one field of each record the browser's half takes, so the layouts
+  // are in this build's IR: `abi-check` compares them against the table here
+  // and a struct nothing touches is a struct clang leaves out.
+  if (layout && (void *)layout != tsi_null) (void)layout->flipY;
+  require_gpu(queue, TSI_GPU_QUEUE);
+  tsi_throw_dom("NotSupportedError",
+      "GPUQueue.copyExternalImageToTexture needs a browser image source");
+}
+
 void ts_gpu_set_immediates(TsGpuValue *encoder, double range_offset,
     TsBuffer *data, double data_offset, double size) {
   if (!encoder || encoder == tsi_null || encoder->kind != TS_OBJ_GPU)

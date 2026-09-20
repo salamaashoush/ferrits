@@ -522,6 +522,55 @@ void ts_gpu_set_immediates(TsGpuValue *encoder, double range_offset,
   tsi_js_check(error);
 }
 
+TsGpuValue *ts_gpu_import_external_texture(TsGpuValue *device, TsJsValue *source,
+    TsString *label, TsString *color_space) {
+  int32_t parent = gpu_handle(device, TSI_GPU_DEVICE);
+  if (!source || (void *)source == tsi_null)
+    tsi_throw_named("TypeError", "GPUExternalTextureDescriptor.source is required");
+  int32_t error = 0;
+  int32_t handle = tsi_web_gpu_import_external_texture(parent, tsi_js_idx(source),
+      tsi_bytes(label), (int32_t)label->len, tsi_bytes(color_space), (int32_t)color_space->len, &error);
+  tsi_js_check(error);
+  return gpu_wrap(tsi_js_wrap(handle), TSI_GPU_EXTERNAL_TEXTURE, device);
+}
+
+void ts_gpu_copy_external_image(TsGpuValue *queue, TsJsValue *source,
+    TsRecGPUExternalCopyRaw *layout, TsRecGPUTextureCopyRaw *destination,
+    TsRecGPUExtentRaw *size) {
+  int32_t parent = gpu_handle(queue, TSI_GPU_QUEUE);
+  if (!source || (void *)source == tsi_null)
+    tsi_throw_named("TypeError", "GPUCopyExternalImageSourceInfo.source is required");
+  if (!gpu_present(layout) || !gpu_present(destination) || !gpu_present(size))
+    tsi_throw_named("TypeError", "GPU external image copy is incomplete");
+  GpuDescriptorArena arena = {0};
+  int32_t from = gpu_descriptor_new(&arena, false);
+  gpu_descriptor_object(&arena, from, "source", tsi_js_idx(source));
+  gpu_descriptor_boolean(&arena, from, "flipY", layout->flipY);
+  int32_t origin = gpu_descriptor_new(&arena, false);
+  gpu_descriptor_number(&arena, origin, "x", layout->originX);
+  gpu_descriptor_number(&arena, origin, "y", layout->originY);
+  gpu_descriptor_object(&arena, from, "origin", origin);
+  int32_t into = gpu_descriptor_new(&arena, false);
+  gpu_descriptor_object(&arena, into, "texture",
+      gpu_descriptor_gpu(&arena, destination->texture, TSI_GPU_TEXTURE));
+  gpu_descriptor_number(&arena, into, "mipLevel", destination->mipLevel);
+  gpu_descriptor_text(&arena, into, "aspect", destination->aspect);
+  int32_t target = gpu_descriptor_new(&arena, false);
+  gpu_descriptor_number(&arena, target, "x", destination->originX);
+  gpu_descriptor_number(&arena, target, "y", destination->originY);
+  gpu_descriptor_number(&arena, target, "z", destination->originZ);
+  gpu_descriptor_object(&arena, into, "origin", target);
+  gpu_descriptor_text(&arena, into, "colorSpace", layout->colorSpace);
+  gpu_descriptor_boolean(&arena, into, "premultipliedAlpha", layout->premultipliedAlpha);
+  int32_t extent = gpu_descriptor_new(&arena, false);
+  gpu_descriptor_number(&arena, extent, "width", size->width);
+  gpu_descriptor_number(&arena, extent, "height", size->height);
+  gpu_descriptor_number(&arena, extent, "depthOrArrayLayers", size->depthOrArrayLayers);
+  int32_t error = 0;
+  if (!arena.error) tsi_web_gpu_copy_external_image(parent, from, into, extent, &error);
+  gpu_descriptor_finish(&arena, error);
+}
+
 typedef struct GpuWebHandler {
   struct GpuWebHandler *next;
   int32_t device;

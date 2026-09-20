@@ -1371,6 +1371,11 @@ class Host {
         }));
       },
       gpu_bind_group_layout: (pipeline, index) => this.hold(object(pipeline).getBindGroupLayout(index)),
+      gpu_import_external_texture: (device, source, label, labelLength, colorSpace, colorSpaceLength) =>
+        this.hold(object(device).importExternalTexture({ source: object(source),
+          label: this.text(label, labelLength), colorSpace: this.text(colorSpace, colorSpaceLength) })),
+      gpu_copy_external_image: (queue, source, destination, size) =>
+        object(queue).copyExternalImageToTexture(object(source), object(destination), object(size)),
       gpu_set_immediates: (encoder, offset, data, size) =>
         object(encoder).setImmediates(offset, this.bytes().subarray(data >>> 0, (data >>> 0) + size)),
       gpu_on_uncaptured: (device, on) => {

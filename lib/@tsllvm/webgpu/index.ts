@@ -15,6 +15,7 @@ export interface GPURequestAdapterOptions {
   featureLevel?: string;
   powerPreference?: GPUPowerPreference;
   forceFallbackAdapter?: boolean;
+  xrCompatible?: boolean;
 }
 export interface GPUObjectDescriptorBase { label?: string; }
 export interface GPUQueueDescriptor extends GPUObjectDescriptorBase {}
@@ -50,7 +51,7 @@ export interface GPUComputePipelineDescriptor extends GPUPipelineDescriptorBase 
   compute: GPUProgrammableStage;
 }
 export interface GPUBufferBinding { buffer: GPUBuffer; offset?: number; size?: number; }
-export type GPUBindingResource = GPUSampler | GPUTextureView | GPUBufferBinding;
+export type GPUBindingResource = GPUSampler | GPUTextureView | GPUExternalTexture | GPUBufferBinding;
 export interface GPUBindGroupEntry { binding: number; resource: GPUBindingResource; }
 export interface GPUBindGroupDescriptor extends GPUObjectDescriptorBase {
   layout: GPUBindGroupLayout;
@@ -86,6 +87,27 @@ export interface GPUBindGroupLayoutEntry {
   texture?: GPUTextureBindingLayout;
   storageTexture?: GPUStorageTextureBindingLayout;
   externalTexture?: GPUExternalTextureBindingLayout;
+}
+// A DOM object, by the handle every `@tsllvm/dom` class carries. The handle's
+// type is the page's `JsValue`, which a native build refuses to name at all,
+// so the interface says `object` and the two members that read one take the
+// handle out inside their own bodies: a program that never imports an
+// external texture never mentions the browser.
+export interface GPUImageSource { readonly raw: object; }
+export interface GPUExternalTextureDescriptor extends GPUObjectDescriptorBase {
+  source: GPUImageSource;
+  colorSpace?: "srgb" | "display-p3";
+}
+export interface GPUOrigin2DDict { x?: number; y?: number; }
+export type GPUOrigin2D = number[] | GPUOrigin2DDict;
+export interface GPUCopyExternalImageSourceInfo {
+  source: GPUImageSource;
+  origin?: GPUOrigin2D;
+  flipY?: boolean;
+}
+export interface GPUCopyExternalImageDestInfo extends GPUTexelCopyTextureInfo {
+  colorSpace?: "srgb" | "display-p3";
+  premultipliedAlpha?: boolean;
 }
 export interface GPUBindGroupLayoutDescriptor extends GPUObjectDescriptorBase {
   entries: GPUBindGroupLayoutEntry[];
@@ -501,6 +523,11 @@ export class GPU {
     const power = options.powerPreference;
     if (power !== undefined && power !== "low-power" && power !== "high-performance")
       throw new TypeError("Invalid GPUPowerPreference");
+    // An adapter compatible with WebXR is a session this runtime has no way
+    // to be in, so the option is refused rather than answered with an adapter
+    // that is not one.
+    if (options.xrCompatible === true)
+      throw new DOMException("GPURequestAdapterOptions.xrCompatible is not implemented", "NotSupportedError");
     const result = await raw.requestAdapter(this.instance(), power ?? "",
       options.forceFallbackAdapter ?? false, options.featureLevel ?? "core");
     return result === null ? null : new GPUAdapter(result);
@@ -571,9 +598,16 @@ export class GPUAdapter {
   }
 }
 
+export interface GPUUncapturedErrorEventInit { error: GPUError; }
+
 export class GPUUncapturedErrorEvent {
-  readonly type: string = "uncapturederror";
-  constructor(readonly error: GPUError) {}
+  readonly type: string;
+  readonly error: GPUError;
+
+  constructor(type: string, init: GPUUncapturedErrorEventInit) {
+    this.type = type;
+    this.error = init.error;
+  }
 }
 
 export class GPUDeviceLostInfo {
@@ -866,6 +900,12 @@ export class GPUDevice extends GPUObject {
         index += 3;
         continue;
       }
+      if (resource instanceof GPUExternalTexture) {
+        resources.push(resource._handle);
+        bindings[index++] = 3;
+        index += 3;
+        continue;
+      }
       resources.push(resource.buffer._handle);
       bindings[index++] = 0;
       bindings[index++] = size64(resource.offset ?? 0);
@@ -917,7 +957,7 @@ export class GPUDevice extends GPUObject {
       return;
     }
     raw.onUncapturedError(this._handle, (kind: number, message: string) => {
-      this.deliverError(new GPUUncapturedErrorEvent(errorOf(kind, message)));
+      this.deliverError(new GPUUncapturedErrorEvent("uncapturederror", { error: errorOf(kind, message) }));
     });
   }
 }
@@ -1018,6 +1058,7 @@ export class GPUCanvasContext {
   }
 }
 
+export class GPUExternalTexture extends GPUObject {}
 export class GPUShaderModule extends GPUObject {
   async getCompilationInfo(): Promise<GPUCompilationInfo> {
     const raws = await raw.shaderInfo(this._handle);

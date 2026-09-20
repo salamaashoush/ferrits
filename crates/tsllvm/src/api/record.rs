@@ -123,6 +123,12 @@ records! {
     // One `GPUBindGroupLayoutEntry`, whose four resource dictionaries are
     // flattened: a record has one shape, so `kind` says which of them the
     // rest of the fields belong to rather than four optional records.
+    // What `copyExternalImageToTexture` says about the image beside the
+    // texture it copies into: where in the source to start, whether to flip
+    // it, and what the destination expects of its alpha.
+    GPUExternalCopyRaw {
+        originX: Num, originY: Num, flipY: Bool, colorSpace: Str, premultipliedAlpha: Bool
+    }
     GPUDeviceLostRaw { reason: Str, message: Str }
     GPUBindGroupLayoutEntryRaw {
         binding: Num, visibility: Num, kind: Num,
