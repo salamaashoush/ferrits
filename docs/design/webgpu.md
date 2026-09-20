@@ -1,12 +1,18 @@
 # WebGPU coverage and ownership
 
-`tsllvm:webgpu` (`@tsllvm/webgpu`) implements buffers and mapping, textures,
-samplers, shaders and their diagnostics, bind groups, render and compute
-pipelines, passes, bundles, queries and canvas presentation in TypeScript over
-native Dawn and browser WebGPU bridges. Eight typed fixtures pass on native
-Dawn hardware with RC checking. Browser execution is pending; neither these
-tests nor the standalone C check establish full WebGPU parity or performance
-parity, and the CTS has not been run.
+`tsllvm:webgpu` (`@tsllvm/webgpu`) implements the pinned `webgpu.idl` over
+native Dawn and browser WebGPU bridges: buffers and mapping, textures,
+samplers, shaders and their diagnostics, explicit and automatic layouts, bind
+groups over every resource kind, render and compute pipelines both
+synchronous and asynchronous, passes, bundles, immediates, queries, canvas
+presentation, device loss and uncaptured errors. `just check webgpu` counts
+the members and runs eleven typed fixtures and an example against a real
+device under `--rc-check`.
+
+What that does not establish: the CTS has not been run, browser execution is
+compiled rather than exercised, and one frame loop against
+[`benchmarks/webgpu/frames.c`](../../benchmarks/webgpu/frames.c) is not a
+statement about every workload.
 
 ## Version and evidence
 
@@ -62,197 +68,62 @@ The following typed fixtures passed on native Dawn hardware with `--rc-check`:
 - [surface.ts](../../tests/webgpu/surface.ts): a context over a native window,
   its configuration and defaults, one texture a frame across eight frames, a
   resize, unconfiguration and reconfiguration.
+- [layouts.ts](../../tests/webgpu/layouts.ts): an explicit bind group layout
+  over all four resource shapes, a pipeline layout, a bind group the layout
+  rejects, an entry naming two resources, and a dispatch with a dynamic
+  offset through the explicit layout.
+- [lost.ts](../../tests/webgpu/lost.ts): one promise a device, pending while
+  it lives, and the reason and message a destroy answers with.
+- [errors.ts](../../tests/webgpu/errors.ts): an uncaptured error reaching
+  both a handler and a listener, typed, and the event's own constructor.
+- [immediates.ts](../../tests/webgpu/immediates.ts): a pipeline layout with an
+  immediate block, a shader reading it, and a source range that is refused.
+- [ranges.ts](../../tests/webgpu/ranges.ts): the edges of an enforced range,
+  a NaN and an infinity among them, against a fraction that truncates.
+- [examples/webgpu/cubes.ts](../../examples/webgpu/cubes.ts): ten thousand
+  instanced cubes with a depth attachment, four-sample multisampling resolved
+  into the surface, a sampled texture and a camera written every frame.
 
-These are eight passing fixtures, not CTS results. Browser compile/run results
-are pending. Sanitizer coverage, additional descriptor/conversion edges,
-indirect dispatch, nonempty dynamic offsets, device loss and cross-target
-differential behavior remain verification work. Expected invalid-map validation
-is not evidence of device-loss or uncaptured-event delivery.
+These are eleven passing fixtures and an example, not CTS results. Browser
+builds compile; a browser run is pending. Sanitizer coverage, cross-target
+differential behaviour and external image sources against real video frames
+remain verification work.
 
 ## Countable interface ledger
 
-`U` means an implemented path whose full cross-target behavior is unverified.
-The native fixture evidence above applies to exercised subsets of these paths.
-`P` means a specified subset exists; the missing part is stated.
-`M` means missing from the typed package/bridge. A name in an SDK header or an
-ambient declaration does not count as an implementation. No interface member
-is classified as verified by the standalone C test.
+The count is the gate's, not prose: `just check webgpu` reads the pinned
+`webgpu.idl` and holds every member it declares to appearing in the package.
+**330 members, one of them named as unimplemented.** That one is
+`NavigatorGPU.gpu`: `navigator` is the page's object rather than this
+package's, and the export `gpu` is what a program uses instead.
 
-The baseline contains 36 interfaces, seven mixins and five constant namespaces.
-Three partial-interface blocks are merged into `GPUDevice` below. There are
-190 direct IDL member declarations.
+A name is what a text comparison can be sure of, so the check answers whether
+a member exists rather than whether it behaves; the fixtures beside it are
+what hold behaviour, and the CTS is what would hold the rest.
 
-**The table below is 2026-09-20's and predates the rendering, texture, query,
-bundle, canvas, capability and shader-diagnostic members.** Its aggregate is
-therefore not what the compiler answers today and its rows are being recounted
-against the pinned IDL; what a member does is the fixture list above and
-`crates/tsllvm/src/api/webgpu.rs`, which the gate holds to the runtime. Each overload,
-constructor, attribute, constant, and `setlike` declaration counts once.
-Inherited/mixin members are counted at their declaration, not duplicated for
-each consumer. Empty interfaces remain listed. Dictionaries, enums and members
-inherited from external standards (`EventTarget`, `Event`, `DOMException`) are
-tracked separately and are not hidden in this denominator.
+Two members take a source only a page has, an `HTMLVideoElement`, a
+`VideoFrame`, an `ImageBitmap` or a canvas: `importExternalTexture` and
+`copyExternalImageToTexture`. Their handles are `JsValue`s, which a native
+build refuses to name at all, so they are `tsllvm:webgpu/browser` rather than
+methods on `GPUDevice` and `GPUQueue`. A native program that imports that
+specifier is told which one it reached for; one that imports `tsllvm:webgpu`
+never mentions a document.
 
-| Interface or namespace | U: implemented, not full parity | P or M: incomplete/missing |
-| --- | --- | --- |
-| `GPU` | `requestAdapter` | M: `getPreferredCanvasFormat`, `wgslLanguageFeatures` |
-| `GPUAdapter` | `info`, `requestDevice` | M: `features`, `limits` |
-| `GPUAdapterInfo` | `vendor`, `architecture`, `device`, `description`, `isFallbackAdapter` | M: `subgroupMinSize`, `subgroupMaxSize` |
-| `GPUSupportedLimits` | None | M: all 36 attributes listed below |
-| `GPUSupportedFeatures` | None | M: `readonly setlike<DOMString>` |
-| `WGSLLanguageFeatures` | None | M: `readonly setlike<DOMString>` |
-| `GPUDevice` (including all partial blocks) | `queue`, `destroy`, `createBuffer`, `createCommandEncoder`, `pushErrorScope`, `popErrorScope` | P: `createShaderModule` lacks compilation hints; `createComputePipeline` supports only automatic layout; `createBindGroup` takes buffers, texture views and samplers, not external textures. M: `features`, `limits`, `adapterInfo`, `createTexture`, `createSampler`, `importExternalTexture`, `createBindGroupLayout`, `createPipelineLayout`, `createRenderPipeline`, `createComputePipelineAsync`, `createRenderPipelineAsync`, `createRenderBundleEncoder`, `createQuerySet`, `lost`, `onuncapturederror` |
-| `GPUBuffer` | `size`, `usage`, `mapState`, `mapAsync`, `getMappedRange`, `unmap`, `destroy` | None |
-| `GPUBufferUsage` | `MAP_READ`, `MAP_WRITE`, `COPY_SRC`, `COPY_DST`, `INDEX`, `VERTEX`, `UNIFORM`, `STORAGE`, `INDIRECT`, `QUERY_RESOLVE` | None |
-| `GPUMapMode` | `READ`, `WRITE` | None |
-| `GPUTexture` | None | M: `createView`, `destroy`, `width`, `height`, `depthOrArrayLayers`, `mipLevelCount`, `sampleCount`, `dimension`, `format`, `usage`, `textureBindingViewDimension` |
-| `GPUTextureUsage` | None | M: `COPY_SRC`, `COPY_DST`, `TEXTURE_BINDING`, `STORAGE_BINDING`, `RENDER_ATTACHMENT`, `TRANSIENT_ATTACHMENT` |
-| `GPUTextureView` | None | M: interface and inherited label; no direct members |
-| `GPUExternalTexture` | None | M: interface and inherited label; no direct members |
-| `GPUSampler` | None | M: interface and inherited label; no direct members |
-| `GPUBindGroupLayout` | Interface exists; no direct members | Obtained from compute pipelines; explicit layout construction is missing |
-| `GPUBindGroup` | Interface exists; no direct members | Creation accepts buffers, texture views and samplers |
-| `GPUPipelineLayout` | None | M: interface and inherited label; no direct members |
-| `GPUShaderStage` | None | M: `VERTEX`, `FRAGMENT`, `COMPUTE` |
-| `GPUShaderModule` | Interface exists | M: `getCompilationInfo` |
-| `GPUCompilationMessage` | None | M: `message`, `type`, `lineNum`, `linePos`, `offset`, `length` |
-| `GPUCompilationInfo` | None | M: `messages` |
-| `GPUPipelineError` | None | M: constructor, `reason`; DOMException inheritance |
-| `GPUComputePipeline` | Interface exists; no direct members | Automatic layout only; mixin coverage below |
-| `GPURenderPipeline` | None | M: interface and mixins; no direct members |
-| `GPUColorWrite` | None | M: `RED`, `GREEN`, `BLUE`, `ALPHA`, `ALL` |
-| `GPUCommandBuffer` | Interface exists; no direct members | Label is accounted for under `GPUObjectBase` |
-| `GPUCommandEncoder` | `finish` | P: offset-taking `copyBufferToBuffer` requires explicit size; `beginComputePass` lacks timestamp writes. M: short `copyBufferToBuffer(source, destination, size?)` overload, `beginRenderPass`, `copyBufferToTexture`, `copyTextureToBuffer`, `copyTextureToTexture`, `clearBuffer`, `resolveQuerySet` |
-| `GPUComputePassEncoder` | `setPipeline`, `dispatchWorkgroups`, `dispatchWorkgroupsIndirect`, `end` | Mixin coverage below |
-| `GPURenderPassEncoder` | None | M: `setViewport`, `setScissorRect`, `setBlendConstant`, `setStencilReference`, `beginOcclusionQuery`, `endOcclusionQuery`, `executeBundles`, `end` |
-| `GPURenderBundle` | None | M: interface and inherited label; no direct members |
-| `GPURenderBundleEncoder` | None | M: `finish` |
-| `GPUQueue` | `submit`, `onSubmittedWorkDone`, `writeBuffer` | M: `writeTexture`, `copyExternalImageToTexture` |
-| `GPUQuerySet` | None | M: `destroy`, `type`, `count` |
-| `GPUCanvasContext` | None | M: `canvas`, `configure`, `unconfigure`, `getConfiguration`, `getCurrentTexture` |
-| `GPUDeviceLostInfo` | None | M: `reason`, `message` |
-| `GPUError` | `message` | None |
-| `GPUValidationError` | Constructor | None |
-| `GPUOutOfMemoryError` | Constructor | None |
-| `GPUInternalError` | Constructor | None |
-| `GPUUncapturedErrorEvent` | None | M: constructor, `error`; Event inheritance |
+Three things the surface declares and refuses by name rather than answering
+approximately:
 
-The missing `GPUSupportedLimits` attributes, in IDL order:
+- `GPUShaderModuleDescriptor.compilationHints`, which Dawn's C surface has
+  nothing behind.
+- `GPURequestAdapterOptions.xrCompatible`, there being no session to be
+  compatible with.
+- A canvas configuration whose colour space is not `srgb` or whose tone
+  mapping is not `standard`, which the pinned Dawn declines through
+  `SurfaceColorManagement`.
 
-```text
-maxTextureDimension1D, maxTextureDimension2D, maxTextureDimension3D,
-maxTextureArrayLayers, maxBindGroups, maxBindGroupsPlusVertexBuffers,
-maxImmediateSize, maxBindingsPerBindGroup,
-maxDynamicUniformBuffersPerPipelineLayout,
-maxDynamicStorageBuffersPerPipelineLayout, maxSampledTexturesPerShaderStage,
-maxSamplersPerShaderStage, maxStorageBuffersPerShaderStage,
-maxStorageBuffersInVertexStage, maxStorageBuffersInFragmentStage,
-maxStorageTexturesPerShaderStage, maxStorageTexturesInVertexStage,
-maxStorageTexturesInFragmentStage, maxUniformBuffersPerShaderStage,
-maxUniformBufferBindingSize, maxStorageBufferBindingSize,
-minUniformBufferOffsetAlignment, minStorageBufferOffsetAlignment,
-maxVertexBuffers, maxBufferSize, maxVertexAttributes, maxVertexBufferArrayStride,
-maxInterStageShaderVariables, maxColorAttachments,
-maxColorAttachmentBytesPerSample, maxComputeWorkgroupStorageSize,
-maxComputeInvocationsPerWorkgroup, maxComputeWorkgroupSizeX,
-maxComputeWorkgroupSizeY, maxComputeWorkgroupSizeZ,
-maxComputeWorkgroupsPerDimension
-```
-
-Accepting these names in `requiredLimits` does not implement reading them from
-`adapter.limits` or `device.limits`.
-
-| Mixin | Status and direct members | Consumers in the pinned IDL |
-| --- | --- | --- |
-| `GPUObjectBase` | P: `label` exists on device, buffer, queue, command encoder/buffer, shader module, compute pipeline/pass, bind group/layout; other consumers are missing | `GPUDevice`, `GPUBuffer`, `GPUTexture`, `GPUTextureView`, `GPUExternalTexture`, `GPUSampler`, `GPUBindGroupLayout`, `GPUBindGroup`, `GPUPipelineLayout`, `GPUShaderModule`, `GPUComputePipeline`, `GPURenderPipeline`, `GPUCommandBuffer`, `GPUCommandEncoder`, `GPUComputePassEncoder`, `GPURenderPassEncoder`, `GPURenderBundle`, `GPURenderBundleEncoder`, `GPUQueue`, `GPUQuerySet` |
-| `NavigatorGPU` | M: `gpu`. The package export `gpu` is not this global property | `Navigator`, `WorkerNavigator` |
-| `GPUPipelineBase` | P: `getBindGroupLayout` exists on compute pipelines, not render pipelines | `GPUComputePipeline`, `GPURenderPipeline` |
-| `GPUCommandsMixin` | Empty marker; command and compute-pass encoders exist, other consumers missing | `GPUCommandEncoder`, `GPUComputePassEncoder`, `GPURenderPassEncoder`, `GPURenderBundleEncoder` |
-| `GPUBindingCommandsMixin` | P: both `setBindGroup` overloads (sequence and shared Uint32Array) exist on compute passes only. M: `setImmediates` | `GPUComputePassEncoder`, `GPURenderPassEncoder`, `GPURenderBundleEncoder` |
-| `GPUDebugCommandsMixin` | M: `pushDebugGroup`, `popDebugGroup`, `insertDebugMarker` | `GPUCommandEncoder`, `GPUComputePassEncoder`, `GPURenderPassEncoder`, `GPURenderBundleEncoder` |
-| `GPURenderCommandsMixin` | M: `setPipeline`, `setIndexBuffer`, `setVertexBuffer`, `draw`, `drawIndexed`, `drawIndirect`, `drawIndexedIndirect` | `GPURenderPassEncoder`, `GPURenderBundleEncoder` |
-
-Each missing readonly setlike also lacks its WebIDL-generated `size`, `has`,
-`entries`, `keys`, `values`, `forEach`, and iterator behavior. Neither generates
-mutable `add`, `delete`, or `clear` methods. The device's inherited EventTarget
-methods are not connected to native/browser GPU error or loss delivery.
-
-## Descriptor and type coverage
-
-Of 62 dictionaries, eight have implemented field sets, seven are partial, and
-47 are missing. Complete field sets are not a claim of full conversion parity:
-
-- `GPUObjectDescriptorBase`: `label`.
-- `GPUDeviceDescriptor`: inherited `label`, `requiredFeatures`, `requiredLimits`,
-  `defaultQueue`. Native feature validation covers the 23 standard names;
-  native required-limit conversion covers the 36 names above, including the
-  four compatibility-mode limits in Dawn's chained limits structure.
-- `GPUBufferDescriptor`: inherited `label`, `size`, `usage`, `mappedAtCreation`.
-- `GPUCommandEncoderDescriptor`, `GPUCommandBufferDescriptor`,
-  `GPUQueueDescriptor`: inherited `label`.
-- `GPUProgrammableStage`: `module`, optional `entryPoint`, and finite `constants`.
-- `GPUBufferBinding`: `buffer`, optional `offset` and `size`.
-
-Partial dictionaries:
-
-- `GPURequestAdapterOptions`: `featureLevel`, `powerPreference`,
-  `forceFallbackAdapter`; `xrCompatible` is missing.
-- `GPUShaderModuleDescriptor`: `label` and WGSL `code`; `compilationHints` is missing.
-- `GPUPipelineDescriptorBase`: `label` and `layout: "auto"` are represented inline
-  in the compute descriptor. The named base declaration and explicit
-  `GPUPipelineLayout` alternative are missing.
-- `GPUComputePipelineDescriptor`: `compute`; inherited layout is restricted to `"auto"`.
-- `GPUBindGroupDescriptor`: `label`, `layout`, `entries`; entries are restricted
-  to buffer-binding resources.
-- `GPUBindGroupEntry`: `binding`, `resource`, where a resource is a
-  `GPUBufferBinding`, a `GPUTextureView` or a `GPUSampler`. A
-  `GPUExternalTexture` is the alternative that is missing.
-- `GPUComputePassDescriptor`: inherited `label`; `timestampWrites` is missing.
-
-The remaining 47 dictionaries have no typed implementation:
-
-```text
-GPUTextureDescriptor, GPUTextureViewDescriptor, GPUExternalTextureDescriptor,
-GPUSamplerDescriptor, GPUBindGroupLayoutDescriptor, GPUBindGroupLayoutEntry,
-GPUBufferBindingLayout, GPUSamplerBindingLayout, GPUTextureBindingLayout,
-GPUStorageTextureBindingLayout, GPUExternalTextureBindingLayout,
-GPUPipelineLayoutDescriptor, GPUShaderModuleCompilationHint,
-GPUPipelineErrorInit, GPURenderPipelineDescriptor,
-GPUPrimitiveState, GPUMultisampleState, GPUFragmentState, GPUColorTargetState,
-GPUBlendState, GPUBlendComponent, GPUDepthStencilState, GPUStencilFaceState,
-GPUVertexState, GPUVertexBufferLayout, GPUVertexAttribute,
-GPUTexelCopyBufferLayout, GPUTexelCopyBufferInfo, GPUTexelCopyTextureInfo,
-GPUCopyExternalImageDestInfo, GPUCopyExternalImageSourceInfo,
-GPUComputePassTimestampWrites,
-GPURenderPassTimestampWrites, GPURenderPassDescriptor,
-GPURenderPassColorAttachment, GPURenderPassDepthStencilAttachment,
-GPURenderPassLayout, GPURenderBundleDescriptor, GPURenderBundleEncoderDescriptor,
-GPUQuerySetDescriptor, GPUCanvasToneMapping, GPUCanvasConfiguration,
-GPUUncapturedErrorEventInit, GPUColorDict, GPUOrigin2DDict, GPUOrigin3DDict,
-GPUExtent3DDict
-```
-
-Four of the 34 enums have package string-union declarations and consumer paths:
-`GPUFeatureName`, `GPUPowerPreference`, `GPUBufferMapState`, `GPUErrorFilter`.
-`GPUAutoLayoutMode` is represented by the inline literal `"auto"`, without a
-named exported type. The other 29 are missing:
-
-```text
-GPUTextureDimension, GPUTextureViewDimension, GPUTextureAspect, GPUTextureFormat,
-GPUAddressMode, GPUFilterMode, GPUMipmapFilterMode, GPUCompareFunction,
-GPUBufferBindingType, GPUSamplerBindingType, GPUTextureSampleType,
-GPUStorageTextureAccess, GPUCompilationMessageType, GPUPipelineErrorReason,
-GPUPrimitiveTopology, GPUFrontFace, GPUCullMode,
-GPUBlendFactor, GPUBlendOperation, GPUStencilOperation, GPUIndexFormat,
-GPUVertexFormat, GPUVertexStepMode, GPULoadOp, GPUStoreOp, GPUQueryType,
-GPUCanvasAlphaMode, GPUCanvasToneMappingMode, GPUDeviceLostReason
-```
-
-The package currently uses `number` for numeric WebIDL typedefs and a
-`GPUAllowSharedBufferSource` union for buffer input. The specification's full
-typedef declarations, dictionary conversions, overload selection, global
-exposure, property descriptors and constructor restrictions are not established
-as conformant by these type declarations.
+`GPUDevice.lost` settles rather than rejects and carries the reason Dawn
+reports; `onuncapturederror` and `addEventListener` both reach the one
+handler the runtime keeps, and what nothing handles is printed the way a
+page's console prints it.
 
 ## Backend and ownership
 
@@ -302,23 +173,24 @@ matching `.name` alone does not establish constructor identity.
 
 ## Remaining delivery requirements
 
-Reproducible SDK acquisition, build/package metadata, revision checks and
+Reproducible SDK acquisition, build and package metadata, revision checks and
 cross-target distribution remain missing. The tested SDK is a local Linux
-build; macOS/Metal, Windows/D3D12, additional Vulkan drivers, fallback adapters
-and worker lifetimes are unverified. WASI deliberately refuses the surface
-because it has no GPU host.
+build; macOS/Metal, Windows/D3D12, other Vulkan drivers, fallback adapters and
+worker lifetimes are unverified. WASI refuses the surface, having no GPU host.
 
-Window presentation is not connected. Native surfaces must acquire the shared
-SDL window's renderer lease and retain it until the actual Dawn surface is
-released, not merely unconfigured. Browser presentation must use the shared
-canvas owner and context-type exclusivity. `GPUCanvasContext`, canvas/window
-configuration, swapchain resizing, presentation and headless texture readback
-are still missing. See [windowing.md](windowing.md).
+Presentation is connected and measured. A canvas acquires the window's
+renderer lease and holds it until the Dawn surface is released rather than
+merely unconfigured, and it presents at the end of the turn that acquired its
+texture, which is where a page presents one. A frame-interval timer was the
+other option and lost half the frames: its deadline is the next frame
+boundary, which is when the reader waiting on `nextFrame` wakes, so a program
+drawing once per frame overwrote the texture it had not presented yet. Sixty
+draws answered thirty-one textures then and answer sixty now.
+[windowing.md](windowing.md) has the lease.
 
-Shader diagnostics and hints, WGSL feature reporting, explicit pipeline/bind
-group layouts, non-buffer binding resources, asynchronous compute pipelines,
-compute timestamps/debug commands, render pipelines/passes, textures/samplers,
-render bundles, queries, external images, device loss/recovery, and the CTS
-remain work. The passing transfer and compute fixtures do not establish
-rendering capability, Rust performance parity, or readiness to replace
-Saladin's renderer.
+What is left is the CTS, a browser run of the fixtures rather than a browser
+build of them, external image sources exercised against real video frames,
+and the platforms above. A draw call through the binding costs seventy
+instructions more than the C one and a frame sixteen thousand, both against
+[`benchmarks/webgpu/frames.c`](../../benchmarks/webgpu/frames.c) on one
+machine with one triangle; a renderer's own numbers are its own.

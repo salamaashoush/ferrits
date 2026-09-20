@@ -38,14 +38,123 @@ fn presents() -> bool {
 pub fn checks(ctx: &Ctx) -> Vec<Check> {
     let mut files = ts_files(&ctx.root.join("tests/webgpu"));
     files.extend(ts_files(&ctx.root.join("examples/webgpu")));
-    files
+    let mut out: Vec<Check> = files
         .into_iter()
         .map(|path| {
             let p = Program::load(&ctx.root, &path);
             let windowed = p.name.contains("surface") || p.name.contains("cubes");
             Check::new(GROUP, p.name.clone(), move |ctx| fixture(ctx, &p, windowed))
         })
-        .collect()
+        .collect();
+    out.push(Check::new(GROUP, "every member of the pinned IDL", coverage));
+    out
+}
+
+/// What the package does not implement, and why. A member here is a sentence
+/// rather than a silence; everything else in the pinned IDL has to appear in
+/// the package's source.
+const UNIMPLEMENTED: &[(&str, &str)] = &[
+    ("gpu", "`navigator.gpu` is the page's global rather than this package's export"),
+];
+
+/// Every interface member the pinned `webgpu.idl` declares, against the
+/// package that implements it.
+///
+/// The check is by name, which is what a text comparison can be sure of: a
+/// member the package never spells is missing, and one it spells is held to
+/// its behaviour by the fixtures beside this. The IDL is vendored, so this
+/// answers for one revision and says which.
+fn coverage(ctx: &Ctx) -> Outcome {
+    let idl = ctx.root.join("runtime/vendor/dawn/gpuweb/webgpu.idl");
+    let Ok(text) = std::fs::read_to_string(&idl) else {
+        return Outcome::Fail(format!("cannot read {}", idl.display()));
+    };
+    let mut package = String::new();
+    for name in ["index.ts", "browser.ts", "enums.ts"] {
+        let path = ctx.root.join("lib/@tsllvm/webgpu").join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(source) => package.push_str(&source),
+            Err(e) => return Outcome::Fail(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+    let mut missing: Vec<String> = Vec::new();
+    let mut members = 0usize;
+    let mut interface = String::new();
+    let mut depth = 0usize;
+    for line in text.lines() {
+        let line = line.split("//").next().unwrap_or("").trim().to_string();
+        if depth == 0 {
+            if let Some(name) = declared(&line) {
+                interface = name;
+            }
+            if line.ends_with('{') {
+                depth = 1;
+            }
+            continue;
+        }
+        if line.starts_with('}') {
+            depth = 0;
+            continue;
+        }
+        // An enumeration's members are its strings, which the package's
+        // unions carry; everything else names an identifier before `(` or `;`.
+        let Some(member) = member_name(&line) else { continue };
+        if member.is_empty() || member == "constructor" {
+            continue;
+        }
+        members += 1;
+        if UNIMPLEMENTED.iter().any(|(name, _)| *name == member) {
+            continue;
+        }
+        if !package.contains(&member) {
+            missing.push(format!("{interface}.{member}"));
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        missing.dedup();
+        return Outcome::Fail(format!(
+            "{} of {members} members of the pinned IDL are not in the package:\n{}",
+            missing.len(),
+            missing.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+        ));
+    }
+    Outcome::Pass(format!("{members} members, {} named as unimplemented", UNIMPLEMENTED.len()))
+}
+
+/// The name a block declares, for the four kinds of block that have members.
+fn declared(line: &str) -> Option<String> {
+    for prefix in ["interface mixin ", "partial interface ", "interface ", "dictionary ", "namespace ", "enum "] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// The identifier a member line declares: what stands before its arguments or
+/// its semicolon, less the type in front of it.
+fn member_name(line: &str) -> Option<String> {
+    let line = line.trim_start_matches('[');
+    let line = line.rsplit(']').next().unwrap_or(line).trim();
+    if line.starts_with('"') || line.is_empty() {
+        return None;
+    }
+    // Whichever comes first: a constant carries both an `=` and a `;`, and
+    // reading past the `=` takes its value for its name.
+    let end = ['(', '=', ';'].iter().filter_map(|c| line.find(*c)).min()?;
+    let head = &line[..end];
+    let word: String = head
+        .rsplit(|c: char| c.is_whitespace() || c == '>' || c == '?')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    Some(word)
 }
 
 fn fixture(ctx: &Ctx, p: &Program, windowed: bool) -> Outcome {
