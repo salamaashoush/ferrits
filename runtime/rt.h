@@ -239,6 +239,7 @@ enum {
   TS_OBJ_FORMDATA = 0x9C,
   TS_OBJ_JS = 0x9D,
   TS_OBJ_AGENT = 0x9E,
+  TS_OBJ_GPU = 0x9F,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

@@ -79,6 +79,47 @@ macro_rules! records {
 }
 
 records! {
+    GPUTextureDescriptorRaw {
+        depthOrArrayLayers: Num, dimension: Str, format: Str, height: Num, label: Str,
+        mipLevelCount: Num, sampleCount: Num, textureBindingViewDimension: Str,
+        usage: Num, viewFormats: [Str], width: Num
+    }
+    GPUTextureViewDescriptorRaw {
+        arrayLayerCount: Num, aspect: Str, baseArrayLayer: Num, baseMipLevel: Num,
+        dimension: Str, format: Str, hasArrayLayerCount: Bool, hasMipLevelCount: Bool,
+        label: Str, mipLevelCount: Num, swizzle: Str, usage: Num
+    }
+    GPUSamplerDescriptorRaw {
+        addressModeU: Str, addressModeV: Str, addressModeW: Str, compare: Str,
+        label: Str, lodMaxClamp: Num, lodMinClamp: Num, magFilter: Str,
+        maxAnisotropy: Num, minFilter: Str, mipmapFilter: Str
+    }
+    GPUTextureCopyRaw {
+        aspect: Str, mipLevel: Num, originX: Num, originY: Num, originZ: Num, texture: GPUValue
+    }
+    GPUBufferCopyRaw {
+        buffer: (Opt<GPUValue>), bytesPerRow: Num, hasBytesPerRow: Bool,
+        hasRowsPerImage: Bool, offset: Num, rowsPerImage: Num
+    }
+    GPUExtentRaw { depthOrArrayLayers: Num, height: Num, width: Num }
+    GPUVertexAttributeRaw { format: Str, offset: Num, shaderLocation: Num }
+    GPUVertexBufferLayoutRaw { arrayStride: Num, attributes: [(Rec<GPUVertexAttributeRaw>)], stepMode: Str }
+    GPUVertexStateRaw { buffers: [(Null<(Rec<GPUVertexBufferLayoutRaw>)>)], constantNames: [Str], constantValues: (Prim<F64>), entryPoint: Str, hasEntryPoint: Bool, module: GPUValue }
+    GPUBlendComponentRaw { dstFactor: Str, operation: Str, srcFactor: Str }
+    GPUBlendStateRaw { alpha: (Rec<GPUBlendComponentRaw>), color: (Rec<GPUBlendComponentRaw>) }
+    GPUColorTargetStateRaw { blend: (Opt<(Rec<GPUBlendStateRaw>)>), format: Str, writeMask: Num }
+    GPUFragmentStateRaw { constantNames: [Str], constantValues: (Prim<F64>), entryPoint: Str, hasEntryPoint: Bool, module: GPUValue, targets: [(Null<(Rec<GPUColorTargetStateRaw>)>)] }
+    GPUPrimitiveStateRaw { cullMode: Str, frontFace: Str, stripIndexFormat: Str, topology: Str, unclippedDepth: Bool }
+    GPUMultisampleStateRaw { alphaToCoverageEnabled: Bool, count: Num, mask: Num }
+    GPUStencilFaceStateRaw { compare: Str, depthFailOp: Str, failOp: Str, passOp: Str }
+    GPUDepthStencilStateRaw { depthBias: Num, depthBiasClamp: Num, depthBiasSlopeScale: Num, depthCompare: Str, depthWriteEnabled: Bool, format: Str, hasDepthWriteEnabled: Bool, stencilBack: (Rec<GPUStencilFaceStateRaw>), stencilFront: (Rec<GPUStencilFaceStateRaw>), stencilReadMask: Num, stencilWriteMask: Num }
+    GPURenderPipelineDescriptorRaw { depthStencil: (Opt<(Rec<GPUDepthStencilStateRaw>)>), fragment: (Opt<(Rec<GPUFragmentStateRaw>)>), label: Str, layout: (Opt<GPUValue>), multisample: (Rec<GPUMultisampleStateRaw>), primitive: (Rec<GPUPrimitiveStateRaw>), vertex: (Rec<GPUVertexStateRaw>) }
+    GPUTimestampWritesRaw { beginningOfPassWriteIndex: Num, endOfPassWriteIndex: Num, hasBeginning: Bool, hasEnd: Bool, querySet: GPUValue }
+    GPUColorRaw { a: Num, b: Num, g: Num, r: Num }
+    GPURenderPassColorRaw { clearValue: (Rec<GPUColorRaw>), depthSlice: Num, hasDepthSlice: Bool, loadOp: Str, resolveTarget: (Opt<GPUValue>), storeOp: Str, view: GPUValue }
+    GPURenderPassDepthStencilRaw { depthClearValue: Num, depthLoadOp: Str, depthReadOnly: Bool, depthStoreOp: Str, hasDepthClearValue: Bool, stencilClearValue: Num, stencilLoadOp: Str, stencilReadOnly: Bool, stencilStoreOp: Str, view: GPUValue }
+    GPURenderPassDescriptorRaw { colorAttachments: [(Null<(Rec<GPURenderPassColorRaw>)>)], depthStencilAttachment: (Opt<(Rec<GPURenderPassDepthStencilRaw>)>), label: Str, maxDrawCount: Num, occlusionQuerySet: (Opt<GPUValue>), timestampWrites: (Opt<(Rec<GPUTimestampWritesRaw>)>) }
+    GPURenderBundleEncoderDescriptorRaw { colorFormats: [(Null<Str>)], depthReadOnly: Bool, depthStencilFormat: Str, label: Str, sampleCount: Num, stencilReadOnly: Bool }
     // One segment of `Intl.Segmenter`, whose two shapes are node's two:
     // `isWordLike` is a property of a word segment and is absent under the
     // other granularities rather than false, so a record carrying it always
@@ -215,6 +256,20 @@ records! {
     // would be a row in `ty::BUILTINS` and five exhaustive matches to carry a
     // pair a record already holds.
     PtySession { fd: Num, pid: Num }
+    WindowFrame { timeStamp: Num, source: Str }
+    GPUErrorResult { kind: Num, message: Str }
+    WindowMonitor {
+        id: Num, name: Str, current: Bool, x: Num, y: Num, width: Num, height: Num,
+        positionKnown: Bool, workX: Num, workY: Num, workWidth: Num, workHeight: Num,
+        workAreaKnown: Bool, scale: Num, refreshRate: Num
+    }
+    WindowEvent {
+        type: Str, timeStamp: Num, windowId: Num,
+        x: Num, y: Num, deltaX: Num, deltaY: Num, deltaUnit: Str, width: Num, height: Num,
+        code: Str, key: Str, text: Str, button: Num, buttons: Num, modifiers: Num,
+        repeat: Bool, start: Num, length: Num, candidates: ([Str]), candidateIndex: Num, candidateHorizontal: Bool,
+        pointerId: BigInt, deviceId: BigInt, pressure: Num
+    }
 
     // `process.cpuUsage()`, in microseconds, which is node's unit and not the
     // seconds `getrusage` reports.
@@ -344,7 +399,7 @@ pub fn nested(t: &Ty) -> Option<&str> {
 /// `os.cpus()` answers `{ model, speed, times: { user, ... } }` with both
 /// halves in the program's own shape table.
 pub fn ty(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
-    interned_layout(r, name, false)
+    interned_layout(r, name, false, &mut Vec::new())
 }
 
 /// The same, for a record standing for an object node made without a
@@ -354,19 +409,65 @@ pub fn ty(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
 /// Interned apart from the layout with
 /// the same fields, which is what `Shape::null_proto` is for.
 pub fn row_ty(r: &mut dyn Ret, name: &str) -> Result<Ty, String> {
-    interned_layout(r, name, true)
+    interned_layout(r, name, true, &mut Vec::new())
 }
 
-fn interned_layout(r: &mut dyn Ret, name: &str, null_proto: bool) -> Result<Ty, String> {
+pub fn resolve(r: &mut dyn Ret, value: &Ty) -> Result<Ty, String> {
+    map_records(value, &mut |name| interned_layout(r, name, false, &mut Vec::new()))
+}
+
+pub fn resolve_interned(shapes: &[crate::infer::Shape], value: &Ty) -> Option<Ty> {
+    map_records(value, &mut |name| interned(shapes, name).ok_or(())).ok()
+}
+
+fn map_records<E>(value: &Ty, resolve: &mut impl FnMut(&str) -> Result<Ty, E>) -> Result<Ty, E> {
+    if let Some(name) = nested(value) { return resolve(name); }
+    let mut value = value.clone();
+    match &mut value {
+        Ty::Array(inner) | Ty::Opt(inner, _) | Ty::Dict(inner) | Ty::Set(inner)
+        | Ty::Promise(inner) | Ty::Iter(inner) | Ty::ArrayMin(inner, _) | Ty::RowIter(inner)
+        | Ty::PgStatement(inner) | Ty::Statement(inner) | Ty::Gen(inner) | Ty::AsyncGen(inner)
+        | Ty::Readable(inner) | Ty::Writable(inner) | Ty::AsyncLocalStorage(inner)
+        | Ty::Channel(inner) | Ty::TracingChannel(inner) | Ty::ReadableStream(inner)
+        | Ty::StreamReader(inner) | Ty::StreamController(inner) | Ty::WritableStream(inner)
+        | Ty::StreamWriter(inner) | Ty::TransformController(inner) | Ty::Awaitable(inner)
+        | Ty::Group(inner) => **inner = map_records(inner, resolve)?,
+        Ty::Map(left, right) | Ty::Worker(left, right) | Ty::MessagePort(left, right)
+        | Ty::MessageChannel(left, right) | Ty::TransformStream(left, right)
+        | Ty::Indexed { object: left, value: right } => {
+            **left = map_records(left, resolve)?;
+            **right = map_records(right, resolve)?;
+        }
+        Ty::Tuple(items) => {
+            for item in items.iter_mut() { *item = map_records(item, resolve)?; }
+        }
+        Ty::Fn(function) => {
+            for param in &mut function.params { *param = map_records(param, resolve)?; }
+            function.ret = map_records(&function.ret, resolve)?;
+            if let Some(this) = &mut function.this_param { **this = map_records(this, resolve)?; }
+        }
+        _ => {}
+    }
+    Ok(value)
+}
+
+fn interned_layout(r: &mut dyn Ret, name: &str, null_proto: bool, active: &mut Vec<String>) -> Result<Ty, String> {
     let Some(rec) = find(name) else {
         return Err(format!("there is no record named `{name}`"));
     };
-    let mut fields = (rec.fields)();
-    for f in &mut fields {
-        let Some(inner) = nested(&f.ty).map(str::to_string) else { continue };
-        f.ty = ty(r, &inner)?;
+    if active.iter().any(|entry| entry == name) {
+        return Err(format!("runtime record `{name}` recursively refers to itself"));
     }
-    Ok(Ty::Shape(if null_proto { r.intern_row(fields) } else { r.intern_shape(fields) }))
+    active.push(name.to_string());
+    let result = (|| {
+        let mut fields = (rec.fields)();
+        for field in &mut fields {
+            field.ty = map_records(&field.ty, &mut |inner| interned_layout(r, inner, false, active))?;
+        }
+        Ok(Ty::Shape(if null_proto { r.intern_row(fields) } else { r.intern_record(name, fields) }))
+    })();
+    active.pop();
+    result
 }
 
 /// The record's type in a program that has already been checked.
@@ -376,19 +477,32 @@ fn interned_layout(r: &mut dyn Ret, name: &str, null_proto: bool) -> Result<Ty, 
 /// second one would have a different id and the values would not be the same
 /// type. Matched on the field list, which is what interning keys on.
 pub fn interned(shapes: &[crate::infer::Shape], name: &str) -> Option<Ty> {
+    interned_active(shapes, name, &mut Vec::new())
+}
+
+fn interned_active(shapes: &[crate::infer::Shape], name: &str, active: &mut Vec<String>) -> Option<Ty> {
     let rec = find(name)?;
+    if active.iter().any(|entry| entry == name) { return None; }
+    active.push(name.to_string());
     let mut want = layout_fields(rec);
     // Innermost first, for the same reason `ty` interns that way: a nested
     // field's type is the shape the checker made for it, so the outer one
     // cannot be matched until the inner one has been found.
     for f in &mut want {
-        let Some(inner) = nested(&f.ty).map(str::to_string) else { continue };
-        f.ty = interned(shapes, &inner)?;
+        let resolved = map_records(&f.ty, &mut |inner| interned_active(shapes, inner, active).ok_or(()));
+        match resolved {
+            Ok(ty) => f.ty = ty,
+            Err(()) => { active.pop(); return None; }
+        }
     }
-    shapes.iter().position(|sh| {
+    active.pop();
+    let matches = |sh: &crate::infer::Shape| {
         sh.fields.len() == want.len()
             && sh.fields.iter().zip(&want).all(|(a, b)| a.name == b.name && a.ty == b.ty)
-    })
+    };
+    let canonical = format!("@rec {name}");
+    shapes.iter().position(|sh| sh.name.as_deref() == Some(canonical.as_str()) && matches(sh))
+    .or_else(|| shapes.iter().position(matches))
     .map(|i| Ty::Shape(i as u32))
 }
 
@@ -436,6 +550,8 @@ pub fn layout(r: &Record) -> Result<String, String> {
             // optional number is not this, being a double with a reserved NaN,
             // and is left out until something needs one.
             Ty::Opt(inner, _) if **inner == Ty::Str => "ptr",
+            Ty::Opt(inner, _) if crate::ty::builtin(inner).is_some() => "ptr",
+            Ty::Opt(inner, _) if nested(inner).is_some_and(|n| find(n).is_some()) => "ptr",
             // Another record, which is a pointer to its own layout. The name
             // has to be one the table holds, or the C struct this is checked
             // against describes something nothing can build.
@@ -473,4 +589,85 @@ pub fn layout(r: &Record) -> Result<String, String> {
     // being the one kind of record it builds a bit of rather than only slots.
     parts.extend(std::iter::repeat_n("i32", crate::infer::presence_words(&layout_fields(r)) as usize));
     Ok(format!("{{ {} }}", parts.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infer::Shape;
+    use crate::ty::{FnTy, Nullish, TupleTy};
+
+    fn marker(name: &str) -> Ty { Ty::Class(format!("@rec {name}")) }
+
+    #[test]
+    fn canonical_lookup_resolves_nested_records_and_arrays() {
+        let fields = layout_fields(find("CpuTimes").unwrap());
+        let mut shapes = vec![
+            Shape { fields: fields.clone(), ..Default::default() },
+            Shape { name: Some("@rec CpuTimes".into()), fields, ..Default::default() },
+        ];
+        assert_eq!(interned(&shapes, "CpuTimes"), Some(Ty::Shape(1)));
+        let fields = layout_fields(find("CpuInfo").unwrap()).into_iter().map(|mut field| {
+            field.ty = resolve_interned(&shapes, &field.ty).unwrap();
+            field
+        }).collect();
+        shapes.push(Shape { name: Some("@rec CpuInfo".into()), fields, ..Default::default() });
+        let source = Ty::Array(Box::new(marker("CpuInfo").opt_with(Nullish::NULL)));
+        let expected = Ty::Array(Box::new(Ty::Shape(2).opt_with(Nullish::NULL)));
+        assert_eq!(resolve_interned(&shapes, &source), Some(expected));
+        assert!(shapes[1].fields.iter().all(|field| field.repr == Repr::F64));
+        assert_eq!(shapes[2].fields.iter().find(|field| field.name == "times").unwrap().ty, Ty::Shape(1));
+    }
+
+    #[test]
+    fn mapping_preserves_tuple_optionality_and_function_metadata() {
+        let mut tuple = TupleTy::required(vec![marker("CpuTimes")]);
+        tuple.push(Ty::Promise(Box::new(marker("CpuInfo"))), true);
+        let mut function = FnTy::with_rest(vec![Ty::Tuple(tuple)], marker("CpuUsage"), 0, true);
+        function.this_param = Some(Box::new(marker("Elu")));
+        function.properties = Some(31);
+        function.overloads = Some(41);
+        function.any = true;
+        let mapped = map_records(&Ty::Fn(Box::new(function)), &mut |name| -> Result<Ty, ()> {
+            Ok(Ty::Shape(match name {
+                "CpuTimes" => 1, "CpuInfo" => 2, "CpuUsage" => 3, "Elu" => 4,
+                _ => return Err(()),
+            }))
+        }).unwrap();
+        let Ty::Fn(function) = mapped else { panic!("expected a function") };
+        let Ty::Tuple(tuple) = &function.params[0] else { panic!("expected a rest tuple") };
+        assert_eq!(tuple.required_count(), 1);
+        assert_eq!(tuple[0], Ty::Shape(1));
+        assert_eq!(tuple[1], Ty::Promise(Box::new(Ty::Shape(2))));
+        assert_eq!(function.ret, Ty::Shape(3));
+        assert_eq!(function.this_param, Some(Box::new(Ty::Shape(4))));
+        assert!(function.rest && function.any);
+        assert_eq!(function.min_args, 0);
+        assert_eq!(function.properties, Some(31));
+        assert_eq!(function.overloads, Some(41));
+    }
+
+    #[test]
+    fn missing_and_recursive_records_do_not_become_plain_classes() {
+        let missing = Ty::Array(Box::new(marker("MissingRecord")));
+        assert_eq!(resolve_interned(&[], &missing), None);
+        assert_eq!(resolve_interned(&[], &marker("CpuTimes")), None);
+        let ordinary = Ty::Array(Box::new(Ty::Class("Salama".into())));
+        assert_eq!(resolve_interned(&[], &ordinary), Some(ordinary));
+        let mut active = vec!["CpuInfo".into()];
+        assert_eq!(interned_active(&[], "CpuInfo", &mut active), None);
+        assert_eq!(active, ["CpuInfo"]);
+    }
+
+    #[test]
+    fn nullable_nested_record_has_pointer_layout() {
+        let record = Record {
+            name: "NullableNested",
+            fields: || vec![Field {
+                name: "times".into(), ty: marker("CpuTimes").opt_with(Nullish::NULL),
+                optional: false, repr: Repr::F64,
+            }],
+        };
+        assert_eq!(layout(&record).unwrap(), "{ ptr }");
+    }
 }

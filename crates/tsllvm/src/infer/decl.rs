@@ -897,7 +897,7 @@ impl<'a> Infer<'a> {
             Dep::Napi(_, dts) => {
                 return self.tc_module_call(Dep::File(dts), prop, c, span, hint);
             }
-            Dep::Builtin(m) => match crate::api::callable(m, prop) {
+            Dep::Builtin(m) => match self.api_callable(m, prop, span) {
                 Some(sg) => (sg.params, sg.ret, sg.min, sg.variadic),
                 None => {
                     self.err(span, format!("`{m}.{prop}` is not supported"));
@@ -977,6 +977,34 @@ impl<'a> Infer<'a> {
                 self.err(span, format!("`{name}` is not exported by {what}"));
                 None
             }
+        }
+    }
+
+    fn type_query_module(&self, name: &TSTypeName<'a>) -> Option<Dep> {
+        match name {
+            TSTypeName::IdentifierReference(id) => {
+                if let Some(symbol) = self.sym_of(id) {
+                    return self.a.namespaces.get(&symbol).copied();
+                }
+                if let Some(file) = self.namespace_file(id) { return Some(Dep::File(file)); }
+                let name = id.name.as_str();
+                if crate::api::MODULES.contains(&name)
+                    && !matches!(name, "process" | "crypto" | "performance" | "console")
+                {
+                    return None;
+                }
+                crate::api::surface_name(name).or_else(|| crate::api::namespace_root(name)).map(Dep::Builtin)
+            }
+            TSTypeName::QualifiedName(member) if member.right.name != "prototype" => match self.type_query_module(&member.left)? {
+                Dep::Builtin(surface) => {
+                    let name = format!("{surface}.{}", member.right.name);
+                    crate::api::surface_name(&name).or_else(|| crate::api::namespace_root(&name)).map(Dep::Builtin)
+                }
+                Dep::File(file) | Dep::Napi(_, file) => self.exports[file as usize]
+                    .get(member.right.name.as_str()).and_then(|export| export.module),
+                Dep::Wasm(_) => None,
+            },
+            _ => None,
         }
     }
 
@@ -4679,6 +4707,18 @@ impl<'a> Infer<'a> {
         self.intern_layout(fields, LayoutOptions::default())
     }
 
+    pub(super) fn intern_runtime_record(&mut self, name: &str, mut fields: Vec<Field>) -> u32 {
+        let name = format!("@rec {name}");
+        if let Some(index) = self.a.shapes.iter().position(|shape| shape.name.as_ref() == Some(&name)) {
+            return index as u32;
+        }
+        let keys = js_key_order(fields.iter().map(|field| field.name.clone()).collect());
+        fields.sort_by(layout_cmp);
+        let index = self.a.shapes.len() as u32;
+        self.a.shapes.push(Shape { name: Some(name), fields, keys, ..Default::default() });
+        index
+    }
+
     pub(super) fn array_buffer_view_ty(&mut self, buffer: Option<Ty>) -> Ty {
         let buffer = buffer.unwrap_or_else(|| Ty::Sum(self.intern_sum(vec![Ty::ArrayBuffer, Ty::SharedArrayBuffer])));
         let fields = [("buffer", buffer), ("byteLength", Ty::Num), ("byteOffset", Ty::Num)]
@@ -5365,6 +5405,7 @@ impl<'a> Infer<'a> {
                 // every class it generates, and a program that reaches past
                 // those classes names it too.
                 "JsValue" => return Ty::JsValue,
+                "GPUValue" => return Ty::GpuValue,
                 "Blob" => return Ty::Blob,
                 // A blob with a name and a modification time, which is what
                 // `formData` hands back and what a program writing one out
@@ -6107,9 +6148,21 @@ impl<'a> Infer<'a> {
                     // program imported as a namespace: the export's own
                     // value type, read the way the bare name below is read.
                     if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
-                        && let TSTypeName::IdentifierReference(ns) = &qn.left
-                        && let Some(sym) = self.sym_of(ns)
-                        && let Some(Dep::File(home)) = self.a.namespaces.get(&sym).copied()
+                        && let Some(Dep::Builtin(module)) = self.type_query_module(&qn.left)
+                    {
+                        let member = qn.right.name.as_str();
+                        if crate::api::numeric_constant(module, member).is_some() { return Ty::Num; }
+                        if let Some(ty) = crate::infer::port_property(&self.a, self.file, module, member) {
+                            return ty;
+                        }
+                        if let Some(entry) = crate::api::find(module, member) {
+                            return self.api_query_type(entry, q.span);
+                        }
+                        self.err(q.span, format!("`{module}` has no member `{member}`"));
+                        return Ty::Error;
+                    }
+                    if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
+                        && let Some(Dep::File(home)) = self.type_query_module(&qn.left)
                     {
                         let member = qn.right.name.as_str().to_string();
                         let (var, func) = match self.exports[home as usize].get(&member) {
@@ -6134,38 +6187,21 @@ impl<'a> Infer<'a> {
                             return Ty::Fn(Box::new(sig.as_value()));
                         }
                     }
-                    if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
-                        && let TSTypeName::IdentifierReference(surface) = &qn.left
-                        && self.sym_of(surface).is_none()
-                        && let Some(m) =
-                            crate::api::find(surface.name.as_str(), qn.right.name.as_str())
-                        && !m.is_property
-                    {
-                        let params = (m.params)(&Ty::Void);
-                        let ret = (m.ret)(&Ty::Void);
-                        let min = m.min;
-                        return Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
-                            params,
-                            ret,
-                            min,
-                            m.is_variadic,
-                        )));
+                    if let TSTypeQueryExprName::QualifiedName(name) = &q.expr_name {
+                        let prefix = dotted(&name.left).unwrap_or_default();
+                        self.err(q.span, format!("`typeof {prefix}.{}` needs a resolved namespace or receiver type", name.right.name));
+                    } else {
+                        self.err(q.span, "this type query does not name a supported value");
                     }
-                    self.err(q.span, "`typeof` here takes a plain name");
                     return Ty::Error;
                 };
                 let name = id.name.as_str().to_string();
                 if let Some(sym) = self.sym_of(id) {
                     if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
-                        if let Some(sg) = crate::api::callable(&module, &member) {
-                            // `variadic` is not a rest parameter: it says the
-                            // member takes any number of arguments and
-                            // `params` is a lower bound, where a rest packs
-                            // what is left into one array. Only the minimum
-                            // carries over.
-                            return Ty::Fn(Box::new(crate::ty::FnTy::with_rest(
-                                sg.params, sg.ret, sg.min, false,
-                            )));
+                        if let Some(entry) = crate::api::find(&module, &member)
+                            && !entry.is_property
+                        {
+                            return self.api_query_type(entry, q.span);
                         }
                         if let Some(t) =
                             crate::infer::port_property(&self.a, self.file, &module, &member)
@@ -7400,7 +7436,7 @@ impl<'a> Infer<'a> {
             return;
         }
         let options = self.error_options_shape();
-        for name in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "SuppressedError"]
+        for name in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "SuppressedError", "DOMException"]
         {
             if self.a.classes.contains_key(name) {
                 continue;
@@ -7450,7 +7486,8 @@ impl<'a> Infer<'a> {
                     methods: HashMap::default(),
                     ctor: Some(if name == "SuppressedError" {
                         vec![Ty::Unknown, Ty::Unknown, Ty::Unknown]
-                    } else { vec![Ty::Str.opt(), Ty::Shape(options).opt()] }),
+                    } else if name == "DOMException" { vec![Ty::Str.opt(), Ty::Str.opt()] }
+                    else { vec![Ty::Str.opt(), Ty::Shape(options).opt()] }),
                     has_ctor: true,
                     ctor_repr: vec![Repr::F64; if name == "SuppressedError" { 3 } else { 2 }],
                     ctor_min: 0,
@@ -7461,8 +7498,17 @@ impl<'a> Infer<'a> {
             self.a.synth_errors.push(name.to_string());
             let error = self.a.classes.get_mut(name).expect("registered native Error");
             let mut signature = error.constructor_type();
-            signature.callable_constructor = true;
+            signature.callable_constructor = name != "DOMException";
             error.constructor_surface = Some(signature);
+            if name == "DOMException" {
+                error.getters.insert("code".into(), FnSig {
+                    function_kind: crate::ty::FunctionKind::NonConstructor,
+                    reads_arguments: false, ll_name: "@ts.DOMException.get$code".into(),
+                    min_args: 0, rest: false, is_async: false, is_generator: false,
+                    yields: Ty::Void, params: vec![], ret: Ty::Num, param_repr: vec![],
+                    ret_repr: Repr::F64, predicate: None,
+                });
+            }
         }
     }
 

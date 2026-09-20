@@ -1740,6 +1740,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::ServerSentEvents
         | Ty::EventSource
         | Ty::JsValue
+        | Ty::GpuValue
         | Ty::Blob
         | Ty::File
         | Ty::Timeout

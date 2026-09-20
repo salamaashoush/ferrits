@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **4747** built
+- **4763** built
 - **1107** declared and refused by name
 - **1417** refused, and not in the API table at all
 - **400** on a type that does not exist here
 - **165** on a module this compiler does not implement
 - **714** known to the checker, no probe could call them
-- 8550 members in all
+- 8566 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -31,8 +31,9 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1599 of 1730 built members compile, 131 refused by name
+### `wasm32-wasip1`: 1590 of 1730 built members compile, 140 refused by name
 
+- `Temporal.Now`, 2: `tsllvm:window`: WASI has no window host
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
@@ -41,6 +42,7 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `node:https`, 4: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
 - `node:net`, 26: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:test`, 7: `tsllvm:window`: WASI has no window host
 - `node:tls`, 3: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
@@ -49,28 +51,33 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 3: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 1697 of 1730 built members compile, 33 refused by name
+### `wasm32-wasip2`: 1688 of 1730 built members compile, 42 refused by name
 
+- `Temporal.Now`, 2: `tsllvm:window`: WASI has no window host
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:test`, 7: `tsllvm:window`: WASI has no window host
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 1697 of 1730 built members compile, 33 refused by name
+### `wasm32-wasip3`: 1688 of 1730 built members compile, 42 refused by name
 
+- `Temporal.Now`, 2: `tsllvm:window`: WASI has no window host
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
+- `node:test`, 7: `tsllvm:window`: WASI has no window host
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 13: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1619 of 1730 built members compile, 111 refused by name
+### `wasm32-wasip1-threads`: 1609 of 1730 built members compile, 121 refused by name
 
+- `Temporal.Now`, 2: `tsllvm:window`: WASI has no window host
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
@@ -79,8 +86,10 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 - `node:http2`, 2: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `node:https`, 4: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it
 - `node:net`, 26: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:test`, 7: `tsllvm:window`: WASI has no window host
 - `node:tls`, 3: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
+- `node:worker_threads`, 1: `tsllvm:window`: WASI has no window host
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 1: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
@@ -4241,6 +4250,12 @@ axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,
 
 
 ### `tsllvm:tui/widgets`: 60 of 60 built
+
+
+### `tsllvm:window`: 1 of 1 built
+
+
+### `tsllvm:window/raw`: 15 of 15 built
 
 
 

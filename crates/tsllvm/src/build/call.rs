@@ -243,6 +243,17 @@ impl<'s> ArgumentPack<'s> {
 }
 
 impl<'a> Builder<'a> {
+    pub(in crate::build) fn api_signature(&self, member: &crate::api::Member, recv: &Ty, span: Span) -> R<crate::api::Sig> {
+        let mut signature = member.sig(recv);
+        for ty in signature.params.iter_mut().chain(std::iter::once(&mut signature.ret)) {
+            let Some(resolved) = crate::api::record::resolve_interned(&self.a.shapes, ty) else {
+                return err(self.file, span, format!("`{}.{}` has an unresolved runtime record", member.surface, member.name));
+            };
+            *ty = resolved;
+        }
+        Ok(signature)
+    }
+
     /// A call to a runtime helper. The table says whether it can throw, which
     /// decides whether it stays inside the block or ends it with an unwind
     /// edge, so a release placed on that edge actually runs.
@@ -877,7 +888,7 @@ impl<'a> Builder<'a> {
                         let Some(rt) = crate::rt::find(helper) else {
                             return err(self.file, m.span, format!("the runtime has no `{helper}`"));
                         };
-                        let sig = entry.sig(&Ty::Void);
+                        let sig = self.api_signature(entry, &Ty::Void, c.span)?;
                         let given = c.arguments.len();
                         let supplied = self.args_as(
                             c,
@@ -1629,7 +1640,7 @@ impl<'a> Builder<'a> {
         if let Some(why) = entry.lower.unbuilt_global(name) {
             return err(self.file, c.span, why);
         }
-        let sig = entry.sig(&Ty::Void);
+        let sig = self.api_signature(entry, &Ty::Void, c.span)?;
         // A global whose lowering is a runtime call needs nothing from here.
         // The signature says what to coerce the arguments to and the lowering
         // says how they line up, which is how the module half has always
@@ -2229,7 +2240,7 @@ impl<'a> Builder<'a> {
         if module == "util" && matches!(member, "format" | "inspect") {
             return self.util_text(member, c);
         }
-        let sig = m.sig(&Ty::Void);
+        let sig = self.api_signature(m, &Ty::Void, c.span)?;
         // A member with a `from` rule declares `_` for its result, which is
         // `void`: what it actually answers is what the rule computed, and the
         // checker has already recorded that on this node. Reading `sig.ret`
@@ -2447,7 +2458,7 @@ impl<'a> Builder<'a> {
         repr: Repr,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
-        let mut sig = m.sig(recv_ty);
+        let mut sig = self.api_signature(m, recv_ty, span)?;
         // The same `from` rule the checker read: it recorded the answer on
         // this node, and `sig.ret` here is the `_` the line declares.
         if m.ret_from.is_some() {
@@ -3074,7 +3085,7 @@ impl<'a> Builder<'a> {
         let Some(m) = crate::api::find(surface, prop) else {
             return err(self.file, c.span, format!("`{surface}.{prop}` is not supported"));
         };
-        let sig = m.sig(&Ty::Void);
+        let sig = self.api_signature(m, &Ty::Void, c.span)?;
         // A variadic member repeats its last parameter; a fixed one takes what
         // the table says, which for `sumPrecise` is an array.
         let last = sig.params.last().cloned().unwrap_or(Ty::Num);

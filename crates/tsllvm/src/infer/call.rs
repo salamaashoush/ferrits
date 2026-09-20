@@ -41,6 +41,13 @@ struct RetCtx<'x, 'a> {
     /// shape of the record it answers was decided by the options written at
     /// the construction, so the member has to reach back to that node.
     intl: Option<u32>,
+    query_reads: Option<std::cell::Cell<bool>>,
+}
+
+impl RetCtx<'_, '_> {
+    fn reads_call(&self) {
+        if let Some(reads) = &self.query_reads { reads.set(true); }
+    }
 }
 
 /// The string an object literal writes at `key`, where it writes a literal one.
@@ -107,15 +114,19 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     }
     fn compatible(&self, got: &Ty, want: &Ty) -> bool { self.inf.compatible(got, want) }
     fn args(&self) -> &[Ty] {
+        self.reads_call();
         &self.args
     }
     fn type_args(&self) -> &[Ty] {
+        self.reads_call();
         &self.type_args
     }
     fn written_name(&self, n: usize) -> Option<String> {
+        self.reads_call();
         self.names.get(n).cloned().flatten()
     }
     fn written_opt(&self, n: usize, key: &str) -> Option<String> {
+        self.reads_call();
         let found = self.opts.get(n)?.iter().find(|(k, _)| k == key)?;
         Some(found.1.clone())
     }
@@ -134,6 +145,9 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
         self.inf.intern_shape(fields)
     }
+    fn intern_record(&mut self, name: &str, fields: Vec<Field>) -> u32 {
+        self.inf.intern_runtime_record(name, fields)
+    }
     fn intern_row(&mut self, fields: Vec<Field>) -> u32 {
         self.inf.intern_row(fields)
     }
@@ -144,20 +158,25 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         self.inf.settled_union(value)
     }
     fn recv(&self) -> &Ty {
+        self.reads_call();
         &self.recv
     }
     fn proves(&self, n: usize) -> Option<Ty> {
+        self.reads_call();
         self.proves.get(n).cloned().flatten()
     }
     fn sql_row(&mut self) -> Option<Ty> {
+        self.reads_call();
         let (file, at) = self.at?;
         self.inf.sql_row_ty(file, at)
     }
     fn pg_row(&mut self) -> Option<Ty> {
+        self.reads_call();
         let (file, at) = self.at?;
         self.inf.pg_row_ty(file, at)
     }
     fn intl_resolved(&mut self) -> Result<Ty, String> {
+        self.reads_call();
         let Some(at) = self.intl else {
             return Err("`resolvedOptions` answers the options that were written at the \
                         construction, so the formatter has to be one this compiler can \
@@ -1552,6 +1571,7 @@ impl<'a> Infer<'a> {
                     proves: Vec::new(),
                     at: None,
                     intl: None,
+                    query_reads: None,
                 };
             crate::api::event::listener_ty(&mut cx, ev)
         };
@@ -3843,7 +3863,7 @@ impl<'a> Infer<'a> {
         if let Some(why) = member.lower.unbuilt(surface, prop) {
             self.err(span, why);
         }
-        let sig = member.sig(&Ty::Void);
+        let sig = self.api_signature(member, &Ty::Void, span);
         let n = c.arguments.len();
         let ok = if member.is_variadic {
             n >= sig.min
@@ -3945,6 +3965,52 @@ impl<'a> Infer<'a> {
         self.ret_rule_on(m, c, &Ty::Void)
     }
 
+    pub(super) fn api_query_type(&mut self, member: &'static crate::api::Member, span: Span) -> Ty {
+        let signature = self.api_signature(member, &Ty::Void, span);
+        let mut params = signature.params;
+        let declared = signature.ret;
+        let ret = if member.return_inferred && let Some(rule) = member.ret_from {
+            // Type queries have no call expressions. Resolve the same return
+            // rule from the declared parameter types, never its `_` placeholder.
+            let mut context = RetCtx {
+                inf: self, args: params.clone(), type_args: Vec::new(),
+                names: Vec::new(), opts: Vec::new(), recv: Ty::Void,
+                proves: Vec::new(), at: None, intl: None,
+                query_reads: Some(std::cell::Cell::new(false)),
+            };
+            let answer = rule(&mut context);
+            if context.query_reads.as_ref().is_some_and(std::cell::Cell::get) {
+                self.err(span, format!("`typeof {}.{}` needs a declared result type: its return rule depends on call arguments, options, or receiver information", member.surface, member.name));
+                return Ty::Error;
+            }
+            match answer {
+                Ok(ty) => ty,
+                Err(message) => {
+                    self.err(span, format!("cannot resolve `typeof {}.{}`: {message}", member.surface, member.name));
+                    return Ty::Error;
+                }
+            }
+        } else if member.return_inferred {
+            self.err(span, format!("`typeof {}.{}` needs a declared result type", member.surface, member.name));
+            return Ty::Error;
+        } else {
+            declared
+        };
+        if member.is_property { return ret; }
+        let min = if member.is_variadic && !member.is_rest { params.len() } else { member.min };
+        for param in &mut params {
+            if *param == Ty::Void { *param = Ty::Unknown; }
+        }
+        if member.is_rest {
+            if params.len() != 1 {
+                self.err(span, format!("`typeof {}.{}` needs a declared rest parameter type", member.surface, member.name));
+                return Ty::Error;
+            }
+            params[0] = Ty::Array(Box::new(params[0].clone()));
+        }
+        Ty::Fn(Box::new(crate::ty::FnTy::with_rest(params, ret, min, member.is_rest)))
+    }
+
     /// The same, for a method, whose rule may need what it was called on.
     /// `filter` is the one: what it answers is the receiver's own type unless
     /// the callback proves something narrower.
@@ -3983,7 +4049,7 @@ impl<'a> Infer<'a> {
         // the table saying it has nothing true to write, and a rule reading
         // what the body answers would be handed the `void` the hint imposed:
         // `als.run(store, () => n)` is what that broke.
-        let want = (m.params)(recv);
+        let want = self.api_signature(m, recv, c.span).params;
         let hinted = |t: &Ty| match t {
             Ty::Fn(f) => f.ret != Ty::Void,
             _ => false,
@@ -4057,7 +4123,7 @@ impl<'a> Infer<'a> {
         let intl = self.intl_of_callee(&c.callee);
         let answer = {
             let mut cx =
-                RetCtx { inf: self, args, type_args, names, opts, recv: recv.clone(), proves, at, intl };
+                RetCtx { inf: self, args, type_args, names, opts, recv: recv.clone(), proves, at, intl, query_reads: None };
             rule(&mut cx)
         };
         Some(match answer {
@@ -4085,8 +4151,30 @@ impl<'a> Infer<'a> {
             proves: Vec::new(),
             at: None,
             intl: None,
+            query_reads: None,
         };
         crate::api::record::ty(&mut cx, name).ok()
+    }
+
+    pub(super) fn api_signature(&mut self, member: &crate::api::Member, recv: &Ty, span: Span) -> crate::api::Sig {
+        let mut signature = member.sig(recv);
+        let mut context = RetCtx {
+            inf: self, args: Vec::new(), type_args: Vec::new(), names: Vec::new(),
+            opts: Vec::new(), recv: recv.clone(), proves: Vec::new(), at: None,
+            intl: None, query_reads: None,
+        };
+        for ty in signature.params.iter_mut().chain(std::iter::once(&mut signature.ret)) {
+            match crate::api::record::resolve(&mut context, ty) {
+                Ok(resolved) => *ty = resolved,
+                Err(message) => { context.inf.err(span, message); *ty = Ty::Error; }
+            }
+        }
+        signature
+    }
+
+    pub(super) fn api_callable(&mut self, surface: &str, name: &str, span: Span) -> Option<crate::api::Sig> {
+        let member = crate::api::find(surface, name)?;
+        (!member.is_property).then(|| self.api_signature(member, &Ty::Void, span))
     }
 
     /// The same for a property, which has no call to read arguments from.
@@ -4108,6 +4196,7 @@ impl<'a> Infer<'a> {
                 proves: Vec::new(),
                 at: None,
                 intl: None,
+                query_reads: None,
             };
             rule(&mut cx)
         };
@@ -4592,7 +4681,7 @@ impl<'a> Infer<'a> {
                         }) =>
                     {
                         let entry = crate::api::find("console", &prop).expect("checked");
-                        let sg = entry.sig(&Ty::Void);
+                        let sg = self.api_signature(entry, &Ty::Void, c.span);
                         let n = c.arguments.len();
                         if !sg.variadic && n > sg.params.len() {
                             self.err(
@@ -4834,7 +4923,7 @@ impl<'a> Infer<'a> {
                             self.err(m.span, why);
                             return Ty::Error;
                         }
-                        let sg = entry.sig(&Ty::Void);
+                        let sg = self.api_signature(entry, &Ty::Void, c.span);
                         let n = c.arguments.len();
                         if n < sg.min || (!sg.variadic && n > sg.params.len()) {
                             self.err(
@@ -5578,7 +5667,7 @@ impl<'a> Infer<'a> {
             // name falls through to the arms below, which is where the
             // iterator, generator, promise and group methods still are.
             if let Some(member) = crate::api::method(&recv, &prop) {
-                let sg = member.sig(&recv);
+                let sg = self.api_signature(member, &recv, c.span);
                 // A member with a `from` rule declares `_`, which is `void`:
                 // what it answers is what the rule computes. The static half
                 // and the module half both consult this and the method half
@@ -5832,7 +5921,7 @@ impl<'a> Infer<'a> {
                     self.err(c.span, why);
                     return (entry.ret)(&Ty::Void);
                 }
-                let Some(sg) = crate::api::callable(&module, &member) else {
+                let Some(sg) = self.api_callable(&module, &member, c.span) else {
                     self.err(c.span, format!("`{module}.{member}` is not callable"));
                     return Ty::Error;
                 };
@@ -5897,7 +5986,7 @@ impl<'a> Infer<'a> {
                     self.err(c.span, why);
                     return (entry.ret)(&Ty::Void);
                 }
-                if let Some(sg) = crate::api::callable("", &name) {
+                if let Some(sg) = self.api_callable("", &name, c.span) {
                     let n = c.arguments.len();
                     if n < sg.min || (!sg.variadic && n > sg.params.len()) {
                         self.err(c.span, format!("`{name}` takes {}..{} argument(s)", sg.min, sg.params.len()));

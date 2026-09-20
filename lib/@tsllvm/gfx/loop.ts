@@ -1,54 +1,7 @@
-// The frame loop, and how it shares one thread with promises and timers.
-//
-// This is the design decision the whole binding turns on, so it is written
-// down here rather than left to be inferred from the code.
-//
-// ## The problem
-//
-// raylib's own loop is `while (!WindowShouldClose()) { ... }` and it blocks:
-// with vsync on, `EndDrawing` sits in the driver until the monitor's next
-// vertical blank. This runtime already has an event loop, with `setTimeout`,
-// promises, sockets and a thread pool on it, and `ts_run_loop` drives that
-// after the top-level body finishes. Two loops, one thread.
-//
-// Two obvious answers are both wrong:
-//
-//   * **Block in the swap.** Perfect frame pacing, and every socket waits a
-//     whole frame to be read. At 60 Hz that is 16 ms of latency added to
-//     everything a program does that is not drawing.
-//   * **Pace with `setTimeout`.** Never blocks, and caps the frame rate at a
-//     number somebody picked. `setTimeout` clamps to a whole millisecond, so a
-//     144 Hz display asking for 6.94 ms gets 7 and loses 1% of its frames;
-//     240 Hz asking for 4.17 gets 5 and loses 17%. And it ignores the monitor
-//     entirely, which is the thing that decides how fast frames can be.
-//
-// ## What this does instead
-//
-// The frame deadline comes from the display. `getMonitorRefreshRate` is the
-// monitor's own number, so a 144 Hz screen gets 144 frames and a 60 Hz screen
-// gets 60, and `setFps` overrides it for a program that wants otherwise.
-//
-// Between drawing and that deadline, `frameGap` waits **on the event loop's
-// own descriptors** with what is left of the frame as its timeout. A socket that
-// becomes readable wakes it the moment the byte lands; a timer due before the
-// frame fires on time; and if nothing happens it returns at the deadline, to
-// within the nanosecond that `runtime/async.c` sleeps the last millisecond
-// for. It is not blocked and it is not paced by a timer.
-//
-// So the answer to "how fast does this run" is: as fast as the display, with
-// the loop fully serviced in between, and `setFps(0)` for as fast as the GPU
-// will go.
-//
-// ## Vsync
-//
-// `FLAG_VSYNC_HINT` is off here on purpose. With it on the driver blocks
-// inside `endDrawing` and this file's pacing has nothing left to do, which is
-// the first wrong answer above. What replaces it is the deadline, and the
-// tearing vsync exists to prevent is what `setFps` at the refresh rate avoids
-// in practice: the frame is presented at the same cadence, it is just not the
-// driver that waited. A program that wants the driver to do it can still set
-// the flag before `initWindow`, and then this file's wait is simply always
-// already past its deadline.
+// Renderer callbacks and begin/end drawing remain here. Waiting uses the same
+// frame provider as Window.nextFrame, leaving the event loop free between frames.
+// Native refresh-rate deadlines do not synchronize to vblank or prevent tearing;
+// opting into raylib's vsync can still block inside the driver's buffer swap.
 
 import { getFrameTime, getMonitorRefreshRate, getCurrentMonitor, beginDrawing,
          endDrawing, windowShouldClose, isWindowOpen, frameGap } from "./raw/core";
@@ -95,9 +48,9 @@ export function fps(): number {
   return budget > 0 ? 1000 / budget : displayRate();
 }
 
-// Read once a loop rather than once a frame. `GetMonitorRefreshRate` asks GLFW
+// Read once a loop rather than once a frame. `GetMonitorRefreshRate` asks SDL
 // for the monitor the window is on, and asking it after the window has closed
-// -- which the frame that closed it does -- is a warning from GLFW about a
+// -- which the frame that closed it does -- is a warning from SDL about a
 // library that is no longer initialised.
 let cachedRate = 0;
 
@@ -158,7 +111,7 @@ export function frameLoop(draw: FrameFn): Promise<void> {
 /// The pair is wrapped so an early `return` in the middle of a frame cannot
 /// leave the batch open, and it is skipped altogether on the frame a callback
 /// closes the window in: `endDrawing` on a window that is gone is a warning
-/// from GLFW and nothing else.
+/// from the platform and nothing else.
 export function frame(draw: FrameFn): Promise<void> {
   return frameLoop((dt) => {
     if (!isWindowOpen()) return;
@@ -193,12 +146,8 @@ async function run(): Promise<void> {
     nextFrame += displayBudget();
     const now = performance.now();
     if (nextFrame < now) nextFrame = now;
-    // Everything the event loop can do, waiting on its own descriptors for
-    // what is left of the frame. This is the whole mechanism. It is awaited
-    // rather than called because a page cannot wait: there the promise is
-    // the next animation frame's, and the frame drawn after it is drawn at
-    // the display's own time; on a desktop it is already settled by the
-    // time it is answered, and the `await` costs one microtask a frame.
+    // Both targets defer through the shared frame provider. The browser chooses
+    // its animation-frame cadence; native waits retain this fractional deadline.
     await frameGap(nextFrame - now);
   }
   queued = [];

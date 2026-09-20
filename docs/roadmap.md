@@ -30,12 +30,12 @@ compiler tsllvm 0.1.0, surface from node 26.9.0 and bun 1.4.2
 ECMAScript                    736        79           9       45          0       83    952
 Web APIs                      209        17          25      188          0      144    583
 node modules and globals      835        92        1383      167        165      487   3129
-tsllvm: modules              2967       919           0        0          0        0   3886
+tsllvm: modules              2983       919           0        0          0        0   3902
 
-wasm32-wasip1               1599 of 1730 built members compile, 131 refused by name, 0 failed
-wasm32-wasip2               1697 of 1730 built members compile, 33 refused by name, 0 failed
-wasm32-wasip3               1697 of 1730 built members compile, 33 refused by name, 0 failed
-wasm32-wasip1-threads       1619 of 1730 built members compile, 111 refused by name, 0 failed
+wasm32-wasip1               1590 of 1730 built members compile, 140 refused by name, 0 failed
+wasm32-wasip2               1688 of 1730 built members compile, 42 refused by name, 0 failed
+wasm32-wasip3               1688 of 1730 built members compile, 42 refused by name, 0 failed
+wasm32-wasip1-threads       1609 of 1730 built members compile, 121 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -134,6 +134,8 @@ tsllvm:sql                    20 of 21 built
 tsllvm:tui                    37 of 37 built
 tsllvm:tui/editor             12 of 12 built
 tsllvm:tui/widgets            60 of 60 built
+tsllvm:window                  1 of 1 built
+tsllvm:window/raw             15 of 15 built
 ```
 
 Six verdicts, and every one but the first is a compile error naming the

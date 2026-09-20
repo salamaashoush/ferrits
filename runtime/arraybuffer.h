@@ -49,6 +49,11 @@ typedef struct TsBuffer {
   // Fixed by construction and never written after, so reading it is not a
   // race and no lock stands behind it.
   int32_t shared;
+  // External storage may be borrowed without a finalizer or detach key.
+  int32_t external;
+  const void *detach_key;
+  void (*external_drop)(void *);
+  void *external_context;
 } TsBuffer;
 
 struct TsView {
@@ -75,6 +80,11 @@ TsBuffer *ts_buffer_slice_shared(TsBuffer *b, double from, double to);
 // helper answering an `ArrayBuffer` needs: `crypto.subtle`'s operations and
 // `res.arrayBuffer()` both. It was written twice before it was written here.
 TsBuffer *tsi_buffer_of(const void *p, int64_t n);
+// The finalizer owns external storage; it may reenter but must not throw.
+TsBuffer *tsi_buffer_external(void *data, int64_t size, void (*drop)(void *),
+                              void *context, const void *detach_key);
+void tsi_buffer_detach(TsBuffer *b, const void *key);
+void tsi_view_validate(TsArray *view);
 void ts_buffer_dup(TsBuffer *b);
 void ts_buffer_drop(TsBuffer *b);
 

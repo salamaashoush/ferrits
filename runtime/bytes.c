@@ -894,14 +894,7 @@ TsArray *ts_bytes_new(int64_t elem_size, double length) {
 
 TsArray *ts_bytes_from_typed(TsArray *src, int64_t elem_size, int32_t width,
                             int32_t source_width) {
-  if (src->owner) {
-    TsView *view = src->owner;
-    TsBuffer *buffer = view->buf;
-    if (buffer->detached || view->byte_offset > buffer->len ||
-        (!view->tracking && src->cap > (buffer->len - view->byte_offset) / src->elem_size)) {
-      tsi_throw_named("TypeError", "Typed array source is detached or out of bounds");
-    }
-  }
+  tsi_view_validate(src);
   TsArray *out = ts_bytes_new(elem_size, (double)src->len);
   TsPrim target = (TsPrim)width;
   TsPrim source = (TsPrim)source_width;

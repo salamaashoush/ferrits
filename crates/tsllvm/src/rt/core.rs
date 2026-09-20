@@ -55,6 +55,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // the message through the offset `ts_set_error_layout` installed, so it
     // works for a subclass without knowing the layout.
     rt("ts_error_to_str", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_error_dom_code", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_error_format", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     // It raises, so it is the one helper that must not be `nounwind`: LLVM
     // deletes the unwind edge of an `invoke` whose callee cannot unwind, and

@@ -32,6 +32,9 @@ extern const TsElemOps ts_elem_js;
 // `null` where it answered -1, which is a nullable member's `null`. Read immediately
 // after the import that filled it, since one room serves every call.
 TsString *tsi_js_string(int32_t len);
+void *tsi_js_error(int32_t len);
+void tsi_js_check(int32_t error);
+void tsi_js_check_callbacks(int32_t error, const int32_t *callbacks, int32_t count);
 
 // A sequence the page answered, written into the room as a count and then
 // each item: a string as its length and bytes, a handle as its index.

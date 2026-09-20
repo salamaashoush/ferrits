@@ -263,6 +263,9 @@ pub trait Ret {
     fn has_class(&self, name: &str) -> bool;
     fn observe_class_properties(&mut self, _name: &str) {}
     fn intern_shape(&mut self, fields: Vec<crate::infer::Field>) -> u32;
+    fn intern_record(&mut self, _name: &str, fields: Vec<crate::infer::Field>) -> u32 {
+        self.intern_shape(fields)
+    }
     /// The same, for a layout standing for an object made without a
     /// prototype: a `SELECT`'s row is one and `console.log` prints
     /// `[Object: null prototype]` in front of it. Interned apart from the
@@ -352,11 +355,15 @@ pub struct Member {
     /// hand-written lookups instead. The module half never needs it.
     pub params: fn(&Ty) -> Vec<Ty>,
     pub ret: fn(&Ty) -> Ty,
+    /// The declared result contains `_`, so its rule must supply the type.
+    pub return_inferred: bool,
     /// How many parameters are required; the rest are optional.
     pub min: usize,
     /// True where the member takes any number of arguments, so the arity
     /// check has only a lower bound.
     pub is_variadic: bool,
+    /// A repeated parameter, as distinct from permissive JavaScript call arity.
+    pub is_rest: bool,
     /// True for a property such as `process.argv`, which is read rather than
     /// called.
     pub is_property: bool,
@@ -587,6 +594,7 @@ macro_rules! t {
     ($r:expr, ServerSentEvents) => { Ty::ServerSentEvents };
     ($r:expr, EventSource) => { Ty::EventSource };
     ($r:expr, JsValue) => { Ty::JsValue };
+    ($r:expr, GPUValue) => { Ty::GpuValue };
     ($r:expr, Blob) => { Ty::Blob };
     ($r:expr, File) => { Ty::File };
     ($r:expr, Timeout) => { Ty::Timeout };
@@ -738,8 +746,8 @@ macro_rules! t {
     // A field holding another record, named rather than spelled: a shape's id
     // is interning order, so there is no type to write until a program is
     // being checked. `record::ty` is what turns this into one, and it is only
-    // meaningful inside `records!`; a member line that wrote it would answer
-    // an unknown class.
+    // resolved in both record fields and member signatures before checking
+    // or lowering a call.
     ($r:expr, Rec<$n:ident>) => {
         Ty::Class(concat!("@rec ", stringify!($n)).into())
     };
@@ -776,6 +784,12 @@ macro_rules! t {
 }
 
 macro_rules! members {
+    (@inferred _) => { true };
+    (@inferred ($($inside:tt)*)) => { members!(@inferred $($inside)*) };
+    (@inferred [$($inside:tt)*]) => { members!(@inferred $($inside)*) };
+    (@inferred $first:tt $($rest:tt)+) => { members!(@inferred $first) || members!(@inferred $($rest)+) };
+    (@inferred $other:tt) => { false };
+    (@inferred) => { false };
     // The optional `from` clause, which most members do not have.
     (@from) => { None };
     (@from $p:ident) => { Some($p) };
@@ -803,8 +817,10 @@ macro_rules! members {
                     name: bare(stringify!($name)),
                     params: |__r: &Ty| vec![$(t!(__r, $ptype)),*],
                     ret: |__r: &Ty| t!(__r, $ret),
+                    return_inferred: members!(@inferred $ret),
                     min: min_of(stringify!($kind), &[$(stringify!($ptype)),*]),
                     is_variadic: is_variadic(stringify!($kind)),
+                    is_rest: matches!(stringify!($kind).as_bytes(), b"rest"),
                     is_property: is_property(stringify!($kind)),
                     is_setter: is_setter(stringify!($kind)),
                     ret_from: members!(@from $($from)?),
@@ -845,7 +861,7 @@ const fn is_property(kind: &str) -> bool {
 }
 
 const fn is_variadic(kind: &str) -> bool {
-    matches!(kind.as_bytes(), b"rest")
+    matches!(kind.as_bytes(), b"rest" | b"loose")
 }
 
 const fn is_setter(kind: &str) -> bool {
@@ -854,7 +870,7 @@ const fn is_setter(kind: &str) -> bool {
 
 const fn min_of(kind: &str, params: &[&str]) -> usize {
     match kind.as_bytes() {
-        b"rest" => 0,
+        b"rest" | b"loose" => 0,
         b"set" => 1,
         b"opt0" => 0,
         b"opt1" => 1,
@@ -1012,6 +1028,8 @@ pub static MODULES: &[&str] = &[
     // surface for at all: a terminal pane in a TUI needs one, and
     // `child_process` cannot give a child a controlling terminal.
     "tsllvm:pty",
+    "tsllvm:window/raw",
+    "tsllvm:webgpu/raw",
     // postgres, over the protocol rather than over libpq. Not `node:` because
     // node has no such module and `sql` is nobody's name to take: a program
     // with a `./sql.ts` beside it keeps it.
@@ -1547,6 +1565,29 @@ pub fn property(module: &str, name: &str) -> Option<Ty> {
         return None;
     }
     Some((m.ret)(&Ty::Void))
+}
+
+pub fn numeric_constant(object: &str, name: &str) -> Option<f64> {
+    Some(match (object, name) {
+        ("Math", "PI") => std::f64::consts::PI,
+        ("Math", "E") => std::f64::consts::E,
+        ("Math", "LN2") => std::f64::consts::LN_2,
+        ("Math", "LN10") => std::f64::consts::LN_10,
+        ("Math", "LOG2E") => std::f64::consts::LOG2_E,
+        ("Math", "LOG10E") => std::f64::consts::LOG10_E,
+        ("Math", "SQRT2") => std::f64::consts::SQRT_2,
+        ("Math", "SQRT1_2") => std::f64::consts::FRAC_1_SQRT_2,
+        // 2^53 - 1: the largest integer a double represents exactly.
+        ("Number", "MAX_SAFE_INTEGER") => 9007199254740991.0,
+        ("Number", "MIN_SAFE_INTEGER") => -9007199254740991.0,
+        ("Number", "MAX_VALUE") => f64::MAX,
+        ("Number", "MIN_VALUE") => 5e-324,
+        ("Number", "EPSILON") => f64::EPSILON,
+        ("Number", "POSITIVE_INFINITY") => f64::INFINITY,
+        ("Number", "NEGATIVE_INFINITY") => f64::NEG_INFINITY,
+        ("Number", "NaN") => f64::NAN,
+        _ => return None,
+    })
 }
 
 /// The member a method call names, where the table has it.

@@ -1,0 +1,21 @@
+webgpu.idl and LICENSE.md are copied without modification from GPUWeb revision
+e95743d3940e0ff3c267ab55ced9ae6120c7d416:
+https://github.com/gpuweb/gpuweb
+
+This revision is pinned by Dawn 2f4b7a3c5ca386efcef670bd96ebc320be18a392.
+LICENSE.md contains the upstream W3C and GPU for the Web license notices.
+
+The enum generator reads this IDL, the pinned Dawn source's src/dawn/dawn.json,
+and the vendored generated C header. Regenerate from the repository root:
+
+  python3 runtime/vendor/dawn/genwebgpu.py --dawn-source /path/to/dawn
+
+Add --check to verify generated output without writing. --vendor copies the
+pinned IDL and license into this directory, refusing to replace changed files.
+
+Generated files are runtime/webgpu_enums.h and lib/@tsllvm/webgpu/enums.ts.
+Native mappings contain only IDL values validated against both the Dawn schema
+and C header. Unknown string inputs and nonstandard native values throw TypeError.
+GPUCanvasAlphaMode maps to Dawn's CompositeAlphaMode; GPUCanvasToneMappingMode
+maps to ToneMappingMode. GPUAutoLayoutMode and GPUPipelineErrorReason have no
+corresponding native enum and are reported as TypeScript-only on each run.

@@ -1,6 +1,11 @@
 # Shared graphics foundation
 
-Status: requested next objective, not implemented. Numeric optimization is
+Status: active. The native SDL ownership layer and raylib integration are
+implemented and tested. Native TypeScript controls and event streams are implemented.
+Browser controls and event streams now share the owner with raylib. Remaining
+windowing capabilities, native SDK packaging, Dawn and Skia remain incomplete.
+[Windowing design](../design/windowing.md) records the backend choice and current
+ownership boundary. Numeric optimization is
 paused at the [2026-09-20 checkpoint](../checkpoints/numeric-2026-09-20/README.md),
 with remaining strict performance failures recorded there. It is not a
 prerequisite to keep optimizing before starting this work.
@@ -9,6 +14,126 @@ Build one reusable windowing layer, then browser-compatible WebGPU backed by
 Dawn on desktop, then browser-compatible Canvas 2D backed by Skia. These are
 the graphics foundation for the Saladin TypeScript rewrite, not game-specific
 helpers. Binding native entry points alone does not establish browser parity.
+
+Current evidence: `target/window-native.erEWqn/ready.json` records 452 passes
+and one browser skip across ABI, runtime, workspace unit, graphics and browser
+checks. After adding raylib's explicit renderer lease,
+`target/window-native.erEWqn/final-native.json` records all 14 native checks
+passing with compiler `a01481432e`. Native Wayland pixel and X11 interaction
+goldens passed. Standalone ownership tests run both normally and with ASan/UBSan;
+offscreen tests cover raylib coexistence, retained gamepad references and
+multi-codepoint UTF-8 commits. None of these results proves the public window
+API, Dawn or Skia complete.
+
+Typed API and scheduler verification is under `target/window-api.zjlEvF/`.
+The broad `ready.json` run covered 3,331 checks: 3,286 passed, 42 skipped,
+and three failed. Two failures are the separately handled HTTP chunking
+differences. The third identified 32-bit C declarations for two byte-sized
+record booleans; these are corrected. The final `final-native.json` run with
+compiler `9b2f0cb31c` passed all 15 ABI/runtime/workspace-unit/graphics checks.
+The broader run also passed all 439 browser checks apart from its one recorded
+skip, including the structural representation regression. Native window tests
+exercise the public API and SDL-produced records under ordinary, RC, strict-f64
+and sanitizer builds; callback-driven closure has dedicated FFI regressions.
+
+Browser owner verification is under `target/window-browser.r1vXEi/` with
+compiler `86ab16aca5`. All 42 host lifecycle tests passed. The new real-browser
+close/reopen fixture failed against the preceding compiler because closed
+renderers still received input; it passes with owner teardown. The final
+`ready.json` gate recorded 453 passes, one skip and one timeout across browser,
+ABI, workspace unit and runtime checks. The timeout was `sort_and_math.ts`:
+its 30-second diagnostic reported zero HTTP requests and zero output posts,
+and the gate terminated it at 90 seconds. A single isolated uncached check
+passed in 3.3 seconds (`sort-startup.json`). Its cause is not established;
+the isolated pass does not replace the failed broad-run result. Browser passes
+include 24 target refusals and 23 cases explicitly not compared, not 439 executed
+conformance programs. Clippy passed; an optional repository-wide rustfmt check
+reported existing formatting differences, which were not rewritten.
+
+The checked browser exception boundary is verified by
+`target/browser-exceptions.ToezQy/ready.json`, compiler `54ff1c63fa`: 2,254 passed,
+42 skipped and the same two separately handled HTTP chunking failures across
+2,298 conformance, RC, browser, ABI, unit, runtime, sanitizer and leak checks.
+Browser results were 442 passes and one skip; the earlier startup timeout did
+not recur, but no launcher fix is claimed. All 53 host tests
+passed. The compiled exception fixture also passed release with RC checking and
+O0 with strict-f64 and RC checking. Clippy passed, and regeneration left every
+generated DOM file identical.
+
+The typed browser Window backend is verified by
+`target/window-browser-api.NsdGKW/ready.json`, compiler `27f7453d62`: 462 passed
+and one skipped across 463 browser, ABI, workspace unit, runtime, graphics and
+ledger checks. All five native window suites passed. The browser controls fixture
+also passed O0 with strict-f64 and RC checking; compiled tests cover raylib
+coexistence and JSPI delivery during nested imports. All 71 host tests passed,
+including DPI, composition, pointer chords, caret-frame lifetime and file drops.
+Clippy passed. The ledger now has 8,566 rows, 4,763 built.
+
+Cancelable window reads are verified by
+`target/window-cancel.HZCLZL/ready.json`, compiler `cf3102cae3`: 2,803 passed,
+42 skipped and three failures across 2,848 checks. All 450 browser checks,
+512 sanitizer checks, 81 leak checks, 13 C runtime tests and the workspace
+tests passed, including all seven native window suites. The failures remain
+visible: the two separately handled Node 26.9 HTTP chunking differences and
+`tests/modules/worker/main.ts --strict-f64`, whose two worker-startup log lines
+raced. Native workers write through the shared console descriptor from their
+pthread; the fixture does not synchronize those startup writes. No assertion
+was changed and the gate was not rerun to hide the failure.
+
+Window cancellation preserves FIFO input, exact rejection reasons and
+close-before-abort settlement on both targets. Its coverage exposed and fixed
+general pending async-generator lifetime/reentry, structural Promise conversion,
+void-array storage and abort-watcher removal bugs. Focused O0/strict-f64/RC runs
+passed on desktop and browser; the new compiler fixtures also passed native
+O0/strict-f64/RC. Clippy and all 71 host tests passed.
+
+The native `@tsllvm/window` API now has checked public IDs, controls, queued/FIFO
+promise reads, UTF-16 composition offsets, exact BigInt input IDs and renderer
+leases across reentrant native calls. Its scheduler source uses the existing
+runtime loop, including poll/check/timer fairness. The next work is capability
+reporting, public frame scheduling, monitor/cursor and pen
+support and high-level renderer attachment. Native SDK packaging
+and verification on the remaining desktop targets are still required before
+windowing is complete.
+Input parity still includes canonical wheel direction, native logical-key naming,
+decorated/transformed embedding geometry and real-IME coverage. Existing desktop
+wheel normalization and browser DOM deltas have different direction conventions;
+do not treat the current platform-native signs as portable content-scroll deltas.
+
+Window uses a single-consumer event stream, not a partial DOM EventTarget facade.
+Source checks found native EventTarget target/currentTarget, callback isolation,
+once/reentrancy, options and subclass/typed-payload gaps. Node and DOM also differ
+on listeners added during dispatch. Fix the common event implementation and
+reuse the browser DOM listener bridge when the standard graphics surfaces need
+EventTarget, without inventing a second callback registry or false target identity.
+The general external-source hook now exists in `runtime/async.c`; it constrains
+poll deadlines and services descriptors, immediates and timers between source
+callbacks. Native SDL uses the explicitly configurable window polling interval.
+The browser host now separates canvas ownership from renderer selection and
+registers raylib input through the existing DOM listener registry. Closing a
+renderer removes its listeners and only its runtime-created canvas. The typed
+Window binding uses this owner and the existing DOM value/promise bridge without
+adding another handle registry or event loop. Fullscreen and pointer-lock requests
+now return promises so browser permission failures remain observable.
+
+The generated DOM imports now use a shared checked exception boundary. Each C
+caller owns its error slot, and raises a named runtime error after the import
+returns. The generator marks wrappers as throwing. Promise rejections share the
+same length-delimited packet, with the built-in class tag separate from
+the display name. Callback registration rolls back without losing the original
+error. The compiled `dom_exceptions.ts` and `dom_catch.ts` fixtures cover catches,
+finally blocks, callback failures, nested calls and coroutine rejection. Reuse
+this boundary when connecting Window and WebGPU instead of adding graphics-only
+error conversion.
+DOMException construction, legacy code lookup and native operation/abort
+identity now use the Error layout machinery. Typed GPU error scopes also exist.
+These paths do not establish full DOMException or WebGPU error coverage.
+
+The typed input fixture exposed a general representation bug: interface reads
+were inferred as integers before structural fields were finalized as doubles.
+Structural representations now become uniform before the inference fixpoint.
+`tests/conformance/structural_number_repr.ts` covers fractions, signed zero,
+exceptional values, aliases, generics and captured writes without any window API.
 
 ## Constraints
 
@@ -32,14 +157,13 @@ helpers. Binding native entry points alone does not establish browser parity.
 ## Windowing comes first
 
 Choose the backend after reviewing its primary source and target coverage.
-GLFW is a reuse candidate because raylib already includes it; it is not a
-requirement. Compare it with winit and SDL3 against multi-window lifetime,
+SDL3 is selected after comparing GLFW and winit. Continue verifying multi-window lifetime,
 Wayland/X11, Windows, macOS, high-DPI coordinates, IME/text input, clipboard,
 cursor and pointer modes, drag/drop, focus, resize, display changes and
 headless/offscreen execution. A backend that cannot support the required
 surface without a second owner is not a successful reuse.
 
-Current local constraints, established from the vendored raylib sources:
+Initial constraints, established before the SDL integration:
 
 - `runtime/vendor/raylib/rcore.c` owns a global `CORE` and unconditionally
   initializes the OpenGL renderer. `runtime/gfx.c` and
@@ -74,6 +198,14 @@ before borrowing its design. The
 documents its public flow.
 
 ## WebGPU through Dawn
+
+The [versioned coverage ledger](../design/webgpu.md) records the pinned standard
+and source coverage. Native `tests/webgpu/buffers.ts`, `compute.ts` and
+`lifetimes.ts` pass with RC checking on real Dawn hardware. They exercise buffer
+transfers, a storage-buffer compute pipeline and mapping lifetimes. Browser
+execution remains pending. Shader diagnostics, explicit layouts, rendering,
+presentation, device loss/events, SDK distribution and CTS coverage remain
+incomplete; this is not full binding or standards parity.
 
 Use the [WebGPU specification](https://gpuweb.github.io/gpuweb/) as the API
 contract and Dawn's current source and headers as the native implementation

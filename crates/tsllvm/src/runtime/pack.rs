@@ -175,7 +175,7 @@ pub fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/nghttp2/includes").display()),
         format!("-I{}", dir.join("vendor/termbox2").display()),
         format!("-I{}", dir.join("vendor/raylib").display()),
-        format!("-I{}", dir.join("vendor/raylib/external/glfw/include").display()),
+        format!("-I{}", dir.join("vendor/sdl3/include").display()),
         format!("-I{}", dir.join("vendor/raygui").display()),
         format!("-I{}", dir.join("vendor/sqlite").display()),
         // ICU's two libraries, ahead of the machine's headers rather than

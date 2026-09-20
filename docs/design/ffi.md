@@ -90,18 +90,16 @@ error naming the count. `registerCallback` takes its two arguments in either
 order, because node's runtime does and its declarations spell only one of
 them.
 
-Two behaviours exceed node's rather than diverging from it, and no fixture may
-rely on either. Under node 26.8.1 a `pointer` parameter of a registered
-callback arrives as `undefined`, so `getInt32` inside one throws and the
-process dies with "Callbacks cannot throw an exception"; here it arrives as
-the address, so a comparator handed to `qsort` can read what it is comparing.
-`tests/conformance/ffi.ts` therefore uses a comparator that ignores its
-arguments, which is what both engines deliver. And the argument order above.
+One behaviour exceeds node's rather than diverging from it, and no fixture
+may rely on it: the argument order above. A `pointer` parameter of a
+registered callback arrives as the address on both sides, so a comparator
+handed to `qsort` can read what it is comparing; node 26.9.0 sorts four
+`i32`s through `getInt32` in one.
 
 ## What is left
 
 The ledger counts `node:ffi`'s surface member by member; most of what node
 exports beyond `dlopen`, `dlsym`, `registerCallback` and the typed reads and
-writes is undeclared here. `dlopen` is behind `--experimental-ffi` in node 26
-and `node:ffi` is prefix-only, which `PREFIX_ONLY` in
-`crates/tsllvm/src/api/mod.rs` records.
+writes is undeclared here. `node:ffi` needs no flag from node 26.9, which
+still prints an `ExperimentalWarning` for it, and it is prefix-only, which
+`PREFIX_ONLY` in `crates/tsllvm/src/api/mod.rs` records.

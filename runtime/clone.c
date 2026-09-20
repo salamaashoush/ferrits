@@ -198,6 +198,11 @@ static void *clone_with(void *p, TsCloneFn f, void *transfers, int32_t share) {
   if (list) {
     for (int64_t i = 0; i < list->len; i++) {
       TsBuffer *b = ts_load_ptr(list->data + i * list->elem_size);
+      if (b && b->detach_key)
+        tsi_throw_dom("DataCloneError", "ArrayBuffer cannot be transferred");
+    }
+    for (int64_t i = 0; i < list->len; i++) {
+      TsBuffer *b = ts_load_ptr(list->data + i * list->elem_size);
       if (!b) continue;
       ts_clone_add(memo, b, tsi_buffer_hand_over(b));
     }

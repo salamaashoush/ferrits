@@ -24,7 +24,8 @@
 // The loop. `request_frame` asks for one animation frame, which the page
 // answers by calling `tsllvm_frame`; `exit` is `proc_exit` with the
 // standard streams flushed first.
-TS_WEB_IMPORT("request_frame") void tsi_web_request_frame(void);
+TS_WEB_IMPORT("request_frame") void tsi_web_request_frame(double id, int32_t owner, int32_t *error);
+TS_WEB_IMPORT("cancel_frame") void tsi_web_cancel_frame(double id, int32_t *error);
 
 // A nested pump with nothing left to run, waiting for something only the
 // page can deliver: a response, a frame, an event, a timer `ms` away (or -1
@@ -41,6 +42,7 @@ TS_WEB_IMPORT("wait") int32_t tsi_web_wait(double ms);
 TS_WEB_IMPORT("canvas_init") int32_t tsi_web_canvas_init(int32_t width, int32_t height, float scale);
 TS_WEB_IMPORT("canvas_size") void tsi_web_canvas_size(int32_t *width, int32_t *height);
 TS_WEB_IMPORT("canvas_resize") void tsi_web_canvas_resize(int32_t width, int32_t height, float scale);
+TS_WEB_IMPORT("canvas_close") void tsi_web_canvas_close(void);
 TS_WEB_IMPORT("screen_size") void tsi_web_screen_size(int32_t *width, int32_t *height);
 TS_WEB_IMPORT("device_pixel_ratio") float tsi_web_device_pixel_ratio(void);
 TS_WEB_IMPORT("set_title") void tsi_web_set_title(const char *title);

@@ -1,0 +1,8 @@
+SDL public headers, unchanged from release-3.4.16:
+https://github.com/libsdl-org/SDL
+Revision: fa2c02bb6e21974a89ea9824bc53c9932abe5f9c
+License: zlib, reproduced in LICENSE.txt.
+
+Native window programs link SDL3. The public headers are embedded with the
+runtime so compilation does not accidentally use a different installed SDK.
+The SDL implementation is not duplicated or modified in this repository.

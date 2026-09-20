@@ -16,8 +16,8 @@ members! {
 
         // Variadic, so the segments become an array rather than four declared
         // parameters that a fifth would silently fall off the end of.
-        rest join() -> Str = Lower::Custom(crate::build::lower::path::segments);
-        rest resolve() -> Str = Lower::Custom(crate::build::lower::path::segments);
+        rest join(Str) -> Str = Lower::Custom(crate::build::lower::path::segments);
+        rest resolve(Str) -> Str = Lower::Custom(crate::build::lower::path::segments);
 
         // The suffix is node's second argument and used to be declared and
         // dropped, so `basename("a/b.txt", ".txt")` answered `b.txt`.
@@ -53,8 +53,8 @@ members! {
     "path.posix" {
         prop sep() -> Str = Lower::Const(S("/"));
         prop delimiter() -> Str = Lower::Const(S(":"));
-        rest join() -> Str = Lower::Custom(crate::build::lower::path::segments);
-        rest resolve() -> Str = Lower::Custom(crate::build::lower::path::segments);
+        rest join(Str) -> Str = Lower::Custom(crate::build::lower::path::segments);
+        rest resolve(Str) -> Str = Lower::Custom(crate::build::lower::path::segments);
         opt1 basename(Str, Str) -> Str =
             Lower::Rt("ts_path_basename", &[At(0), AtOr(1, Lit::Undef)]);
         fn dirname(Str) -> Str = Lower::Rt("ts_path_dirname", &[At(0)]);

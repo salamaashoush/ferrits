@@ -891,9 +891,12 @@ pub fn refusals(ir: &str, target: Option<&str>) {
         fail("`tsllvm:dom`: a document is a page's, and this build is not `--target wasm32-browser`");
     }
     let Some(t) = target else { return };
+    if (ir.contains("@ts_window_") || ir.contains("@ts_gpu_canvas")) && !browser {
+        fail(&format!("--target {t}: `tsllvm:window` needs a target SDL3 SDK"));
+    }
     if ir.contains("@ts_gfx_") && !browser {
         fail(&format!(
-            "--target {t}: `tsllvm:gfx` needs that platform's X11 or Cocoa headers, which no compiler bundles"
+            "--target {t}: `tsllvm:gfx` needs a target SDL3 and OpenGL SDK"
         ));
     }
     if let Some(w) = wasm
@@ -1264,24 +1267,26 @@ fn build_via_mir(
 /// context, and should not carry a `DT_NEEDED` on the display server for a
 /// window it never opens.
 ///
-/// These cannot be vendored the way BoringSSL and raylib itself were. `libGL`
-/// is the driver and `libX11` is the display server's client library; both are
-/// the machine's, and a program that carried its own copy would be talking to
+/// Native windows use the host's SDL3 library; its platform backend owns the
+/// display connection. Programs that reach no graphics do not link it.
 fn gl_libraries(ir: &str) -> Vec<String> {
-    if !ir.contains("@ts_gfx_") {
+    let graphics = ir.contains("@ts_gfx_");
+    let windows = ir.contains("@ts_window_") || ir.contains("@ts_gpu_canvas");
+    if !graphics && !windows {
         return Vec::new();
     }
+    if !graphics { return vec!["-lSDL3".to_string()]; }
     if cfg!(target_os = "macos") {
         ["Cocoa", "IOKit", "CoreVideo", "OpenGL"]
             .iter()
             .flat_map(|f| ["-framework".to_string(), (*f).to_string()])
+            .chain(["-lSDL3".to_string()])
             .collect()
     } else {
-        vec!["-lGL".to_string(), "-lX11".to_string()]
+        vec!["-lGL".to_string(), "-lSDL3".to_string()]
     }
 }
 
-/// the wrong one.
 /// The linker flags a program that imports a Node-API addon needs.
 ///
 /// Three things, and leaving out any one of them produces a program that

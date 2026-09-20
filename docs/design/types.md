@@ -433,6 +433,17 @@ results; the result is converted from the implementation's representation.
 The call reads the alias and checks initialization before evaluating arguments,
 so a static call target does not bypass a binding's temporal dead zone.
 
+### Qualified type queries
+
+Qualified `typeof` queries follow imported and nested module namespaces and use
+the API table's declared signatures. A record result computed by a return rule
+is interned through the same rule as a call, so `ReturnType<typeof os.cpus>[number]`
+names the actual element layout. Rules that need call arguments, options or a
+receiver cannot supply a standalone signature and are refused by name rather
+than guessed from omitted options. Actual rest parameters are distinct from
+permissive JavaScript call arity; `Math.pow` still reflects two fixed parameters.
+`typeof_namespace_members.ts` and `type_queries.rs` cover these boundaries.
+
 ### `IArguments` is a type of its own
 
 `arguments` is a `TsArray` of `unknown` here, built from the parameter locals

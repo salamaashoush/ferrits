@@ -45,6 +45,10 @@ void *tsi_error_new(const char *message);
 // use their compiler-supplied layouts, preserving `instanceof` as well as name. A program whose `Error` has no `name` field gets the message
 // alone, exactly as `tsi_throw_named` does.
 void *tsi_error_named(const char *name, const char *message);
+void *tsi_error_strings(const char *type, TsString *name, TsString *message);
+void *tsi_dom_exception(const char *name, const char *message);
+[[noreturn]] void tsi_throw_dom(const char *name, const char *message);
+double ts_error_dom_code(void *exception);
 
 // The value being handled, and letting go of it. `wasm.c` uses both: a
 // `try_table` asks what it caught before deciding whether the clause list

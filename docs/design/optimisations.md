@@ -19,6 +19,16 @@ The counting half of the story, Perceus over the MIR, is in
 [refcount.md](refcount.md); this document covers the places it meets the
 optimiser.
 
+## Structural numeric fields
+
+Structural records keep a uniform floating representation for numeric fields.
+That representation is established before the inference fixpoint, not only when
+the final layouts are written. Otherwise a read through an interface can retain
+an integer annotation and truncate a fractional value stored in a double field.
+`structural_number_repr.ts` holds wrappers, aliases, nullable/nested records and
+captured writes to the same values. Class fields retain their separate
+representation analysis.
+
 ## BigInt arithmetic
 
 Literal values that fit the target's immediate BigInt representation are lowered

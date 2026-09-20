@@ -709,6 +709,7 @@ pub enum Ty {
     /// `lib/@tsllvm/dom/`, where an `Element` is a class holding one of
     /// these, exactly as a `Texture` is a class holding raylib's handle.
     JsValue,
+    GpuValue,
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -1641,7 +1642,9 @@ impl Ty {
     pub fn layout(&self, r: Repr, t: crate::target::Target) -> (u64, u64) {
         match self {
             Ty::Bool | Ty::BoolLit(_) => (1, 1),
-            Ty::Void | Ty::Never => (0, 1),
+            // Runtime containers without element operations use eight-byte slots.
+            Ty::Void => (8, 8),
+            Ty::Never => (0, 1),
             Ty::Num | Ty::NumSet(_) => match r {
                 Repr::Int | Repr::F64 => (8, 8),
             },
@@ -1909,6 +1912,7 @@ impl Ty {
             | Ty::MessagePort(..)
             | Ty::MessageChannel(..)
             | Ty::JsValue
+            | Ty::GpuValue
             | Ty::Blob
             | Ty::File
             | Ty::WebSocket
@@ -2179,6 +2183,7 @@ impl std::fmt::Display for Ty {
             Ty::ServerSentEvents => f.write_str("ServerSentEvents"),
             Ty::EventSource => f.write_str("EventSource"),
             Ty::JsValue => f.write_str("JsValue"),
+            Ty::GpuValue => f.write_str("GPUValue"),
             Ty::Blob => f.write_str("Blob"),
             Ty::File => f.write_str("File"),
             Ty::Timeout => f.write_str("Timeout"),
@@ -2614,6 +2619,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::CustomEvent, Some("CustomEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
     b(Ty::EventTarget, Some("EventTarget.prototype"), ("ts_target_dup", "ts_target_drop"), "@ts_elem_target"),
     b(Ty::JsValue, Some("JsValue.prototype"), ("ts_js_dup", "ts_js_drop"), "@ts_elem_js"),
+    b(Ty::GpuValue, None, ("ts_gpu_dup", "ts_gpu_drop"), "@ts_elem_gpu"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     // The same object and the same pair: a file is a blob with two more
     // fields, and what tells them apart is the surface.

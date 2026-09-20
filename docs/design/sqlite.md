@@ -217,7 +217,7 @@ the program possibly having let go of the lambda.
 
 ## The library, and the one file its defines are written in
 
-`runtime/vendor/sqlite/` is SQLite 3.53.4, the version node 26.8.1 bundles,
+`runtime/vendor/sqlite/` is SQLite 3.53.4, the version node 26.9.0 bundles,
 which is what makes a program's answers node's by construction rather than by
 chasing a release's worth of behaviour changes. The define set is node's own,
 read off `PRAGMA compile_options` through `node:sqlite` rather than copied from

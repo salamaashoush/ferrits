@@ -62,6 +62,21 @@ TsPromise *ts_timer(double ms);
 void tsi_loop_ref(void);
 void tsi_loop_unref(void);
 
+// Registration, scheduling and removal belong to the current loop's thread.
+// A successful registration owns ctx until removal; NULL leaves it with the
+// caller. The source initially keeps the loop alive and is due immediately.
+// poll must not block, throw or invoke user callbacks directly. It returns a
+// finite nonnegative delay in milliseconds, or -1 to wait for explicit schedule.
+// schedule during poll overrides its returned delay. Removal invalidates the
+// handle; self-removal defers drop(ctx) until poll returns. Unref affects loop
+// liveness, not delivery while another reference or an explicit frame drives it.
+typedef struct TsiLoopSource TsiLoopSource;
+TsiLoopSource *tsi_loop_source_new(double (*poll)(void *), void (*drop)(void *),
+                                  void *ctx);
+void tsi_loop_source_remove(TsiLoopSource *source);
+void tsi_loop_source_ref(TsiLoopSource *source, int32_t on);
+void tsi_loop_source_schedule(TsiLoopSource *source, double delay_ms);
+
 // `setImmediate` and the handle it answers, which is node's `Immediate` and
 // not its `Timeout`: each clear takes only its own kind there, so the two
 // cannot be one type here either.

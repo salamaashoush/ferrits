@@ -1,0 +1,7 @@
+rcore_desktop_sdl.c is adapted from raylib revision
+2f768eb67052ca7aaa5849282342a1685bf35b20:
+https://github.com/raysan5/raylib
+
+Window creation, event routing, cursor ownership and destruction use tsllvm's shared SDL3 window
+owner. Raylib retains ownership of its OpenGL context and rendering state.
+The original zlib license and copyright are retained in the source file.

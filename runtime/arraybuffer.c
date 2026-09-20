@@ -51,6 +51,10 @@ TsBuffer *ts_buffer_new(double len, double max_len, int32_t resizable) {
   b->detached = 0;
   b->resizable = resizable != 0;
   b->shared = 0;
+  b->external = 0;
+  b->detach_key = NULL;
+  b->external_drop = NULL;
+  b->external_context = NULL;
   return b;
 }
 
@@ -71,18 +75,54 @@ TsBuffer *tsi_buffer_of(const void *p, int64_t n) {
   return b;
 }
 
+TsBuffer *tsi_buffer_external(void *data, int64_t size, void (*drop)(void *),
+                              void *context, const void *detach_key) {
+  if (size < 0 || (uint64_t)size > UINT64_C(9007199254740991) || (uint64_t)size > SIZE_MAX)
+    tsi_throw_named("RangeError", "Invalid array buffer length");
+  if (!data && size) tsi_throw_named("TypeError", "External ArrayBuffer requires storage");
+  TsBuffer *b = tsi_xalloc_uninit_k(sizeof(TsBuffer), TS_K_OBJECT);
+  *b = (TsBuffer){
+    .rc = 1, .kind = TS_OBJ_BUFFER, .len = size, .max_len = size,
+    .data = data ? data : detached_at, .external = 1, .detach_key = detach_key,
+    .external_drop = drop, .external_context = context,
+  };
+  return b;
+}
+
+static void views_refresh(TsBuffer *b);
+
+static void buffer_release_storage(TsBuffer *b) {
+  char *data = b->data;
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  size_t size = (size_t)(b->max_len > 0 ? b->max_len : 1);
+#endif
+  bool external = b->external != 0;
+  void (*drop)(void *) = b->external_drop;
+  void *context = b->external_context;
+  b->data = detached_at;
+  b->len = 0;
+  b->max_len = 0;
+  b->detached = 1;
+  b->external = 0;
+  b->external_drop = NULL;
+  b->external_context = NULL;
+  views_refresh(b);
+  if (!external) {
+    tsi_stat_release(size);
+#ifdef TS_RC_CHECK
+    memset(data, TS_POISON, size);
+#endif
+    free(data);
+  }
+  if (drop) drop(context);
+}
+
 static void buffer_free(TsBuffer *b) {
   // Every view held a reference, so reaching zero means the list is empty.
 #ifdef TS_RC_CHECK
   if (b->nviews != 0) rc_fail("a buffer was freed with views still on it", b);
 #endif
-  if (!b->detached) {
-    tsi_stat_release((size_t)(b->max_len > 0 ? b->max_len : 1));
-#ifdef TS_RC_CHECK
-    memset(b->data, TS_POISON, (size_t)(b->max_len > 0 ? b->max_len : 1));
-#endif
-    free(b->data);
-  }
+  if (!b->detached) buffer_release_storage(b);
   free(b->views);
   tsi_stat_release(sizeof(TsBuffer));
 #ifdef TS_RC_CHECK
@@ -202,6 +242,25 @@ static void views_refresh(TsBuffer *b) {
   for (int64_t i = 0; i < b->nviews; i++) view_refresh(b->views[i]);
 }
 
+void tsi_view_validate(TsArray *array) {
+  if (!array->owner) return;
+  TsView *view = array->owner;
+  TsBuffer *buffer = view->buf;
+  if (buffer->detached || view->byte_offset > buffer->len ||
+      (!view->tracking && array->cap > (buffer->len - view->byte_offset) / array->elem_size))
+    tsi_throw_named("TypeError", "ArrayBuffer view is detached or out of bounds");
+}
+
+void tsi_buffer_detach(TsBuffer *b, const void *key) {
+  if (b->shared) tsi_throw_named("TypeError", "SharedArrayBuffer cannot be detached");
+  if (b->detach_key != key) tsi_throw_named("TypeError", "ArrayBuffer detach key does not match");
+  if (b->detached) return;
+  // A finalizer may release the owner's last reference or its views.
+  ts_buffer_dup(b);
+  buffer_release_storage(b);
+  ts_buffer_drop(b);
+}
+
 int64_t ts_buffer_byte_length(TsBuffer *b) { return b->detached ? 0 : b->len; }
 
 // Zero rather than `undefined` for a fixed-length buffer, which is what node
@@ -260,6 +319,7 @@ TsBuffer *ts_buffer_transfer(TsBuffer *b, double len, int32_t fixed, int32_t giv
   // something any of them may take away.
   if (b->shared) tsi_throw_named("TypeError", "SharedArrayBuffer cannot be transferred");
   if (b->detached) tsi_throw_named("TypeError", "ArrayBuffer is detached");
+  if (b->detach_key) tsi_throw_named("TypeError", "ArrayBuffer cannot be transferred");
   int64_t n = given ? buffer_length_arg(len, "Invalid array buffer length") : b->len;
   // The bytes move to a buffer of their own rather than being handed over,
   // because the old one may have been allocated at a larger maximum and the
@@ -272,12 +332,7 @@ TsBuffer *ts_buffer_transfer(TsBuffer *b, double len, int32_t fixed, int32_t giv
   // read: the length is zero, so the subscript answers `undefined` and the
   // store is dropped, which is what a detached view does in node without a
   // test of its own anywhere on the element path.
-  tsi_stat_release((size_t)(b->max_len > 0 ? b->max_len : 1));
-  free(b->data);
-  b->data = detached_at;
-  b->len = 0;
-  b->detached = 1;
-  views_refresh(b);
+  tsi_buffer_detach(b, NULL);
   return out;
 }
 
@@ -296,6 +351,8 @@ TsBuffer *ts_buffer_transfer(TsBuffer *b, double len, int32_t fixed, int32_t giv
 TsBuffer *tsi_buffer_hand_over(TsBuffer *b) {
   if (b->shared) tsi_throw_named("TypeError", "SharedArrayBuffer cannot be transferred");
   if (b->detached) tsi_throw_named("TypeError", "ArrayBuffer is detached");
+  if (b->detach_key) tsi_throw_named("TypeError", "ArrayBuffer cannot be transferred");
+  if (b->external) return ts_buffer_transfer(b, 0, 1, 0);
   TsBuffer *out = tsi_xalloc_uninit_k(sizeof(TsBuffer), TS_K_OBJECT);
   out->rc = 1;
   out->kind = TS_OBJ_BUFFER;
@@ -308,6 +365,10 @@ TsBuffer *tsi_buffer_hand_over(TsBuffer *b) {
   out->detached = 0;
   out->resizable = b->resizable;
   out->shared = 0;
+  out->external = 0;
+  out->detach_key = NULL;
+  out->external_drop = NULL;
+  out->external_context = NULL;
   b->data = detached_at;
   b->len = 0;
   b->max_len = 0;
@@ -394,6 +455,10 @@ TsBuffer *ts_bytes_buffer(TsArray *a) {
   b->detached = 0;
   b->resizable = 0;
   b->shared = 0;
+  b->external = 0;
+  b->detach_key = NULL;
+  b->external_drop = NULL;
+  b->external_context = NULL;
 
   TsView *v = tsi_xalloc_uninit_k(sizeof(TsView), TS_K_MISC);
   v->buf = b;

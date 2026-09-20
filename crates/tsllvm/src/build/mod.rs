@@ -437,30 +437,7 @@ mod stmt;
 mod witness;
 pub mod lower;
 
-/// The numeric constants `Math` and `Number` expose. These are values, not
-/// calls, so they fold into the instruction that uses them.
-fn numeric_constant(object: &str, name: &str) -> Option<f64> {
-    Some(match (object, name) {
-        ("Math", "PI") => std::f64::consts::PI,
-        ("Math", "E") => std::f64::consts::E,
-        ("Math", "LN2") => std::f64::consts::LN_2,
-        ("Math", "LN10") => std::f64::consts::LN_10,
-        ("Math", "LOG2E") => std::f64::consts::LOG2_E,
-        ("Math", "LOG10E") => std::f64::consts::LOG10_E,
-        ("Math", "SQRT2") => std::f64::consts::SQRT_2,
-        ("Math", "SQRT1_2") => std::f64::consts::FRAC_1_SQRT_2,
-        // 2^53 - 1: the largest integer a double represents exactly.
-        ("Number", "MAX_SAFE_INTEGER") => 9007199254740991.0,
-        ("Number", "MIN_SAFE_INTEGER") => -9007199254740991.0,
-        ("Number", "MAX_VALUE") => f64::MAX,
-        ("Number", "MIN_VALUE") => 5e-324,
-        ("Number", "EPSILON") => f64::EPSILON,
-        ("Number", "POSITIVE_INFINITY") => f64::INFINITY,
-        ("Number", "NEGATIVE_INFINITY") => f64::NEG_INFINITY,
-        ("Number", "NaN") => f64::NAN,
-        _ => return None,
-    })
-}
+use crate::api::numeric_constant;
 
 /// A source name, made safe for an LLVM symbol.
 fn sanitise(name: &str) -> String {

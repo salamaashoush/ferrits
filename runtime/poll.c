@@ -57,6 +57,11 @@ static int poll_sleep(double now, double deadline) {
 #define TS_POLL_WASI 0
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#ifdef __linux__
+#include <linux/poll.h>
+#include <linux/time_types.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 
@@ -399,6 +404,45 @@ int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max) {
 
 #else
 
+#ifdef __linux__
+#ifdef SYS_epoll_pwait2
+static _Thread_local bool epoll_pwait2_missing;
+#endif
+
+static int ep_wait(int fd, struct epoll_event *events, int max, double deadline) {
+  struct __kernel_timespec ts;
+  struct __kernel_timespec *timeout = NULL;
+  if (deadline >= 0) {
+    double left = deadline - poll_now_ms();
+    if (left < 0) left = 0;
+    if (left > 2147483647.0) left = 2147483647.0;
+    ts.tv_sec = (__kernel_time64_t)(left / 1000.0);
+    ts.tv_nsec = (long long)((left - (double)ts.tv_sec * 1000.0) * 1e6);
+    timeout = &ts;
+  }
+#ifdef SYS_epoll_pwait2
+  if (!epoll_pwait2_missing) {
+    int n = (int)syscall(SYS_epoll_pwait2, fd, events, max, timeout, NULL, sizeof(uint64_t));
+    if (n >= 0 || errno != ENOSYS) return n;
+    epoll_pwait2_missing = true;
+  }
+#endif
+  // The epoll descriptor is itself pollable. Older kernels therefore keep
+  // nanosecond deadlines without linking against glibc's newer pwait2 symbol.
+  struct pollfd ready = {.fd = fd, .events = POLLIN};
+  struct __kernel_old_timespec old;
+  struct __kernel_old_timespec *wait = NULL;
+  if (timeout) {
+    old.tv_sec = (__kernel_old_time_t)timeout->tv_sec;
+    old.tv_nsec = (long)timeout->tv_nsec;
+    wait = &old;
+  }
+  int n = (int)syscall(SYS_ppoll, &ready, 1U, wait, NULL, sizeof(uint64_t));
+  if (n <= 0) return n;
+  return epoll_wait(fd, events, max, 0);
+}
+#endif
+
 int tsi_poll_ensure(TsPoll *p) {
   if (p->opened) return 1;
   p->fd = epoll_create1(EPOLL_CLOEXEC);
@@ -485,6 +529,9 @@ int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max) {
   if (max > 64) max = 64;
   double deadline = timeout_ms < 0 ? -1 : poll_now_ms() + timeout_ms;
   for (;;) {
+#ifdef __linux__
+    int n = ep_wait(p->fd, evs, max, deadline);
+#else
     int ms = -1;
     if (deadline >= 0) {
       double left = deadline - poll_now_ms();
@@ -495,6 +542,7 @@ int tsi_poll_wait(TsPoll *p, double timeout_ms, TsPollEvent *out, int max) {
       ms = up >= 2147483647.0 ? 2147483647 : (int)up;
     }
     int n = epoll_wait(p->fd, evs, max, ms);
+#endif
     if (n < 0) {
       if (errno == EINTR) continue;
       return 0;

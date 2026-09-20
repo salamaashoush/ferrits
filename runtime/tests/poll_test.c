@@ -14,12 +14,172 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <float.h>
+#include <linux/poll.h>
+#include <linux/time_types.h>
+#include <stdarg.h>
+#include <sys/epoll.h>
+#include <sys/syscall.h>
+
+static int probe_clock_gettime(clockid_t clock, struct timespec *time);
+static long probe_syscall(long number, ...);
+static int probe_epoll_wait(int fd, struct epoll_event *events, int max, int timeout);
+
+// A separate copy intercepts the kernel boundary, not the production API.
+// The ordinary tests below still exercise the real kernel through poll.o.
+#define tsi_poll_ensure probe_poll_ensure
+#define tsi_poll_close probe_poll_close
+#define tsi_poll_set probe_poll_set
+#define tsi_poll_add probe_poll_add
+#define tsi_poll_del probe_poll_del
+#define tsi_poll_wake probe_poll_wake
+#define tsi_poll_wait probe_poll_wait
+#define clock_gettime probe_clock_gettime
+#define syscall probe_syscall
+#define epoll_wait probe_epoll_wait
+#include "../poll.c"
+#undef tsi_poll_ensure
+#undef tsi_poll_close
+#undef tsi_poll_set
+#undef tsi_poll_add
+#undef tsi_poll_del
+#undef tsi_poll_wake
+#undef tsi_poll_wait
+#undef clock_gettime
+#undef syscall
+#undef epoll_wait
+
+typedef struct {
+  long number;
+  int max;
+  bool infinite;
+  int64_t sec;
+  int64_t nsec;
+} ProbeWait;
+
+static ProbeWait waits[16];
+static int wait_count;
+static int wait_errors[16];
+static int64_t probe_now;
+static bool probe_ready;
+static int probe_drains;
+static int probe_tag;
+
+static int probe_clock_gettime(clockid_t clock, struct timespec *time) {
+  (void)clock;
+  time->tv_sec = (time_t)(probe_now / 1000000000);
+  time->tv_nsec = (long)(probe_now % 1000000000);
+  return 0;
+}
+
+static long probe_syscall(long number, ...) {
+  if (wait_count >= 16) abort();
+  ProbeWait *wait = &waits[wait_count];
+  wait->number = number;
+  va_list args;
+  va_start(args, number);
+#ifdef SYS_epoll_pwait2
+  if (number == SYS_epoll_pwait2) {
+    (void)va_arg(args, int);
+    (void)va_arg(args, struct epoll_event *);
+    wait->max = va_arg(args, int);
+    struct __kernel_timespec *time = va_arg(args, struct __kernel_timespec *);
+    wait->infinite = time == NULL;
+    if (time) { wait->sec = time->tv_sec; wait->nsec = time->tv_nsec; }
+  } else
+#endif
+  if (number == SYS_ppoll) {
+    struct pollfd *fd = va_arg(args, struct pollfd *);
+    if (fd->events != POLLIN || va_arg(args, unsigned int) != 1) abort();
+    struct __kernel_old_timespec *time = va_arg(args, struct __kernel_old_timespec *);
+    wait->infinite = time == NULL;
+    if (time) { wait->sec = time->tv_sec; wait->nsec = time->tv_nsec; }
+  } else abort();
+  va_end(args);
+  int error = wait_errors[wait_count++];
+  if (error) {
+    errno = error;
+    if (error == EINTR) probe_now += 100000;
+    return -1;
+  }
+  return number == SYS_ppoll && probe_ready ? 1 : 0;
+}
+
+static int probe_epoll_wait(int fd, struct epoll_event *events, int max, int timeout) {
+  (void)fd;
+  if (timeout != 0 || max <= 0 || max > 64) abort();
+  probe_drains++;
+  events[0] = (struct epoll_event){ .events = EPOLLIN | EPOLLHUP, .data.ptr = &probe_tag };
+  return 1;
+}
+
+static void reset_probe(void) {
+  memset(waits, 0, sizeof(waits));
+  memset(wait_errors, 0, sizeof(wait_errors));
+  wait_count = 0;
+  probe_now = 0;
+  probe_ready = false;
+  probe_drains = 0;
+#ifdef SYS_epoll_pwait2
+  epoll_pwait2_missing = false;
+#endif
+}
+#endif
+
 static int failed = 0;
 
 static void check(const char *what, int ok, const char *detail) {
   printf("%-4s  %s%s%s\n", ok ? "ok" : "FAIL", what, detail[0] ? " " : "", detail);
   if (!ok) failed = 1;
 }
+
+#ifdef __linux__
+static void precise_kernel_deadlines(void) {
+  TsPoll p = {.opened = 1};
+  TsPollEvent events[64];
+  reset_probe();
+  int n = probe_poll_wait(&p, 0.4, events, 64);
+  check("fractional timeout reaches the kernel without millisecond rounding",
+        n == 0 && wait_count == 1 && waits[0].sec == 0
+        && waits[0].nsec >= 399999 && waits[0].nsec <= 400000, "");
+  reset_probe();
+  wait_errors[0] = EINTR;
+  n = probe_poll_wait(&p, 0.4, events, 64);
+  check("EINTR retains the original fractional deadline",
+        n == 0 && wait_count == 2 && waits[1].sec == 0
+        && waits[1].nsec >= 299999 && waits[1].nsec <= 300000, "");
+  reset_probe();
+  probe_poll_wait(&p, DBL_MAX, events, 64);
+  check("huge deadlines clamp before integer conversion",
+        wait_count == 1 && waits[0].sec == 2147483 && waits[0].nsec == 647000000, "");
+  reset_probe();
+  probe_poll_wait(&p, -1, events, 64);
+  check("an infinite wait has no kernel deadline", wait_count == 1 && waits[0].infinite, "");
+  reset_probe();
+  probe_poll_wait(&p, 0.4, events, 0);
+  check("an empty event buffer never reaches the kernel", wait_count == 0, "");
+#ifdef SYS_epoll_pwait2
+  reset_probe();
+  wait_errors[0] = ENOSYS;
+  probe_ready = true;
+  n = probe_poll_wait(&p, 0.4, events, 100);
+  check("ENOSYS falls back to precise ppoll and a nonblocking epoll drain",
+        n == 1 && wait_count == 2 && waits[0].max == 64 && waits[1].number == SYS_ppoll
+        && waits[1].nsec >= 399999 && waits[1].nsec <= 400000 && probe_drains == 1
+        && events[0].tag == &probe_tag && events[0].what == (TS_EV_READ | TS_EV_EOF), "");
+  wait_errors[2] = EINTR;
+  n = probe_poll_wait(&p, 0.4, events, 1);
+  check("the cached fallback preserves EINTR deadlines and readiness",
+        n == 1 && wait_count == 4 && waits[2].number == SYS_ppoll && waits[3].number == SYS_ppoll
+        && waits[3].nsec >= 299999 && waits[3].nsec <= 300000 && probe_drains == 2, "");
+  reset_probe();
+  wait_errors[0] = EINVAL;
+  n = probe_poll_wait(&p, 0.4, events, 64);
+  check("errors other than ENOSYS do not change the backend", n == 0 && wait_count == 1 && !epoll_pwait2_missing, "");
+#endif
+}
+#endif
 
 // A peer that half-closes with bytes still unread reports both, and the bytes
 // survive. A reader that treats the EOF as done without draining first loses
@@ -224,12 +384,16 @@ static void unopened_until_registered(TsPoll *p) {
 }
 
 int main(void) {
+#ifdef __linux__
+  precise_kernel_deadlines();
+#endif
   // The loop this sits in is a file-scope object, so this is the state it
   // starts every program in.
   TsPoll p = {0};
   unopened_until_registered(&p);
   a_short_timeout_still_waits(&p);
   eof_keeps_the_bytes(&p);
+  a_short_timeout_still_waits(&p);
   bad_registration_is_reported(&p);
   wake_from_another_thread(&p);
   registrations_are_counted(&p);

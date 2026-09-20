@@ -4,7 +4,7 @@
 //
 // `process.versions.node` is a compatibility claim: it says the node API
 // surface is present, not whose binary is running. bun and deno both answer it
-// beside their own key and this compiler answers the same version they do.
+// beside their own key, and this compiler answers the node `mise.toml` pins.
 // Answering `undefined`, which it used to, sent every cross-runtime library
 // past its bun, deno and node branches into the browser one, which is the
 // surface supported least here.

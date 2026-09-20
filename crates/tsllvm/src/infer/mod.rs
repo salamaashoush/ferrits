@@ -3758,6 +3758,15 @@ fn analyze_once<'a>(
         return Err(inf.errors);
     }
 
+    // Structural fields have a uniform floating representation. Establish it
+    // before inferring their readers; changing it only in finish_layouts leaves
+    // interface reads annotated as integers and truncates fractional values.
+    for shape in &mut inf.a.shapes {
+        for field in &mut shape.fields {
+            field.repr = Repr::F64;
+        }
+    }
+
     // Pass B: representation fixpoint. Demotion only, so this converges.
     if strict_f64 {
         inf.force_f64 = true;

@@ -562,7 +562,7 @@ naming the cause. `runtime/napi_todo.c` throws instead, naming the function.
 
 `./benchmarks/napi/run.sh --census` reproduces these:
 
-- node 26.8.1 exports 161 `napi_*` and `node_api_*` symbols, and the two
+- node 26.9.0 exports 161 `napi_*` and `node_api_*` symbols, and the two
   headers declare exactly 161. The counts agree, which is worth knowing before
   trusting either.
 - 230 paths named `*.node` under `$HOME`. 21 of them are not binaries at all:

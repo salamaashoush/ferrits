@@ -69,7 +69,7 @@ members! {
     }
 
     "Object" {
-        rest is(_, _) -> Bool from same_value_result value crate::build::lower::assert::same_value_call =
+        loose is(_, _) -> Bool from same_value_result value crate::build::lower::assert::same_value_call =
             Lower::Custom(crate::build::lower::assert::same_value);
         // The property order these three agree on is the layout order, which
         // is what `for...in` walks too.

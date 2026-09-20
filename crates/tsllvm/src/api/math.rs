@@ -71,7 +71,7 @@ members! {
         rest min(Num) -> Num = Lower::Custom(crate::build::lower::math::custom);
         rest max(Num) -> Num = Lower::Custom(crate::build::lower::math::custom);
         rest hypot(Num) -> Num = Lower::Custom(crate::build::lower::math::custom);
-        rest pow(Num, Num) -> Num = Lower::Custom(crate::build::lower::math::custom);
+        loose pow(Num, Num) -> Num = Lower::Custom(crate::build::lower::math::custom);
 
         // ES2026, and node has neither yet. `sumPrecise` is the exactly
         // rounded sum, so the order of the arguments cannot move it.

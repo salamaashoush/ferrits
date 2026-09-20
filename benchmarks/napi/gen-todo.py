@@ -23,7 +23,7 @@ import re
 import sys
 
 inc = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(
-    "~/.local/share/mise/installs/node/26.8.1/include/node"
+    "~/.local/share/mise/installs/node/26.9.0/include/node"
 )
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 

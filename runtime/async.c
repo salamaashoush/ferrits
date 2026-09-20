@@ -384,6 +384,27 @@ struct TsAlsFrame {
   const TsElemOps *ops;
 };
 
+struct TsiLoopSource {
+  struct TsiLoopSource *next;
+  struct TsLoop *owner;
+  double (*poll)(void *);
+  void (*drop)(void *);
+  void *ctx;
+  double due_ms;
+  uint64_t seq;
+  bool refed;
+  bool running;
+  bool removed;
+  bool scheduled;
+};
+
+typedef enum SourcePhase {
+  SOURCE_IDLE,
+  SOURCE_POLL,
+  SOURCE_CHECK,
+  SOURCE_TIMERS,
+} SourcePhase;
+
 typedef struct TsLoop {
   // Set for the duration of one `group.spawn(f)`, so the task `f` starts is
   // adopted by the group instead of by whoever called `spawn`. Only the first
@@ -436,6 +457,9 @@ typedef struct TsLoop {
   // paused one being registered for nothing, and it still holds the
   // process until it is closed or `unref`'d. `tsi_loop_ref` and its pair.
   int64_t handles;
+  TsiLoopSource *sources;
+  uint64_t source_seq;
+  SourcePhase source_phase;
   int64_t live_tasks;
   // The pending timers, as a four-ary min-heap on (due_ms, seq).
   //
@@ -1171,13 +1195,19 @@ static void enter_as(TsTask *t, int scheduled) {
   lp->from_scheduler = scheduled;
   lp->cur_task = t;
   t->parked = 0;
-  if (t->agen) t->agen->yielded = 0;
+  TsAsyncGen *agen = t->agen;
+  int32_t was_running = agen ? agen->running : 0;
+  if (agen) {
+    agen->yielded = 0;
+    agen->running = 1;
+  }
   t->resume(t->frame);
   lp->cur_task = prev;
   lp->als_cur = was_ctx;
   lp->from_scheduler = was;
-  if (t->agen) {
-    agen_after_step(t->agen);
+  if (agen) {
+    agen->running = was_running;
+    agen_after_step(agen);
     return;
   }
   if (!t->parked) finish_task(t);
@@ -1478,6 +1508,7 @@ const TsElemOps *ts_promise_value_ops(const TsPromise *p) {
 // whether anything can still settle what it is waiting for, and a cancelled
 // timer is not one of the things that can.
 static int64_t timers_live(TsLoop *lp);
+static double source_delay(TsLoop *lp);
 
 // The check queue, whose three answers the loop needs before the file gets to
 // them: whether it is holding the loop up, one callback out of it, and the
@@ -1504,8 +1535,12 @@ void ts_loop_pump(double ms);
 // answer is 0 and the exit is node's 13, the page having said why.
 static int web_nested_wait(TsLoop *lp) {
   ts_loop_pump(0);
-  double ms = timers_live(lp) ? lp->timers[0]->due_ms - now_ms_f() : -1;
-  return tsi_web_wait(ms < 0 && timers_live(lp) ? 0 : ms);
+  bool alive = tsi_loop_alive();
+  double ms = alive && lp->ntimers ? lp->timers[0]->due_ms - now_ms_f() : -1;
+  if (ms < 0 && alive && lp->ntimers) ms = 0;
+  double external = alive ? source_delay(lp) : -1;
+  if (external >= 0 && (ms < 0 || external < ms)) ms = external;
+  return tsi_web_wait(ms);
 }
 
 // A stack for a call the page starts while another activation is suspended.
@@ -1704,6 +1739,104 @@ static int64_t timers_live(TsLoop *lp) {
 void tsi_loop_ref(void) { cur_loop()->handles++; }
 void tsi_loop_unref(void) { cur_loop()->handles--; }
 
+static TsLoop *source_owner(TsiLoopSource *source) {
+  TsLoop *lp = cur_loop();
+  if (source->owner != lp) trap("external event source belongs to another loop");
+  return lp;
+}
+
+static double source_due(double delay_ms) {
+  if (delay_ms == -1) return -1;
+  if (!isfinite(delay_ms) || delay_ms < 0)
+    trap("external event source delay must be finite and nonnegative, or -1");
+  return now_ms_f() + delay_ms;
+}
+
+TsiLoopSource *tsi_loop_source_new(double (*poll)(void *), void (*drop)(void *),
+                                  void *ctx) {
+  TsLoop *lp = cur_loop();
+  if (!poll) trap("external event source requires a poll callback");
+  // A referenced source may be disarmed. An unopened poller would return
+  // immediately for its infinite wait and spin instead of sleeping.
+  if (!tsi_poll_ensure(&lp->poll)) return NULL;
+  TsiLoopSource *source = tsi_bump_k(sizeof(*source), TS_K_MISC);
+  *source = (TsiLoopSource){
+    .next = lp->sources, .owner = lp, .poll = poll, .drop = drop, .ctx = ctx,
+    .due_ms = now_ms_f(), .seq = lp->source_seq++, .refed = true,
+  };
+  lp->sources = source;
+  lp->handles++;
+  return source;
+}
+
+static void source_free(TsiLoopSource *source) {
+  if (source->drop) source->drop(source->ctx);
+  tsi_bump_free(source, sizeof(*source));
+}
+
+void tsi_loop_source_remove(TsiLoopSource *source) {
+  if (!source) return;
+  TsLoop *lp = source_owner(source);
+  if (source->removed) return;
+  source->removed = true;
+  TsiLoopSource **link = &lp->sources;
+  while (*link != source) link = &(*link)->next;
+  *link = source->next;
+  if (source->refed) lp->handles--;
+  // No list traversal survives a callback, so only the source whose poll is
+  // currently on the stack needs deferred destruction.
+  if (!source->running) source_free(source);
+}
+
+void tsi_loop_source_ref(TsiLoopSource *source, int32_t on) {
+  if (!source) return;
+  TsLoop *lp = source_owner(source);
+  if (source->removed || source->refed == (on != 0)) return;
+  source->refed = on != 0;
+  lp->handles += source->refed ? 1 : -1;
+}
+
+void tsi_loop_source_schedule(TsiLoopSource *source, double delay_ms) {
+  if (!source) return;
+  TsLoop *lp = source_owner(source);
+  if (source->removed) return;
+  source->due_ms = source_due(delay_ms);
+  source->seq = lp->source_seq++;
+  source->scheduled = true;
+}
+
+static TsiLoopSource *source_next(TsLoop *lp) {
+  TsiLoopSource *next = NULL;
+  for (TsiLoopSource *source = lp->sources; source; source = source->next) {
+    if (source->running || source->due_ms < 0) continue;
+    if (!next || source->due_ms < next->due_ms ||
+        (source->due_ms == next->due_ms && source->seq < next->seq)) next = source;
+  }
+  return next;
+}
+
+static double source_delay(TsLoop *lp) {
+  TsiLoopSource *source = source_next(lp);
+  if (!source) return -1;
+  double delay = source->due_ms - now_ms_f();
+  return delay > 0 ? delay : 0;
+}
+
+static int run_one_source(TsLoop *lp) {
+  TsiLoopSource *source = source_next(lp);
+  if (!source || source->due_ms > now_ms_f()) return 0;
+  source->running = true;
+  source->scheduled = false;
+  double delay = source->poll(source->ctx);
+  source->running = false;
+  if (source->removed) source_free(source);
+  else if (!source->scheduled) {
+    source->due_ms = source_due(delay);
+    source->seq = lp->source_seq++;
+  }
+  return 1;
+}
+
 void tsi_timer_cancel(TsPromise *p) {
   TsLoop *lp = cur_loop();
   for (int64_t i = 0; i < lp->ntimers; i++) {
@@ -1887,6 +2020,31 @@ static void deliver(TsPollEvent *evs, int n) {
   }
 }
 
+// A source is poll-phase work, not a microtask. Its continuation must reach
+// descriptors, immediates and timers before another zero-delay source runs.
+// Returning after each callback lets the normal tick/microtask drain interleave.
+static int finish_source_turn(TsLoop *lp) {
+  if (lp->source_phase == SOURCE_POLL) {
+    lp->source_phase = SOURCE_CHECK;
+    if (lp->poll.watched) {
+      TsPollEvent evs[32];
+      int n = tsi_poll_wait(&lp->poll, 0, evs, 32);
+      deliver(evs, n);
+      if (n) return 1;
+    }
+  }
+  if (lp->source_phase == SOURCE_CHECK) {
+    lp->source_phase = SOURCE_TIMERS;
+    open_check_phase(lp);
+    if (run_one_immediate(lp)) return 1;
+  }
+  if (lp->source_phase == SOURCE_TIMERS) {
+    lp->source_phase = SOURCE_IDLE;
+    if (fire_one_timer()) return 1;
+  }
+  return 0;
+}
+
 // When the loop began and how long of that it has been idle.
 //
 // The start is the first pump and not `ts_run_loop`, because that one is not
@@ -1991,9 +2149,14 @@ static void pump_once(int block) {
   // callback queues are drained before the next one runs, which is node's
   // order and is what returning to the top of the pump gives.
   if (lp->imm_head && run_one_immediate(lp)) return;
+  if (finish_source_turn(lp)) return;
   if (!lp->tick_head && !immediates_live(lp) && !timers_live(lp) && !lp->poll.watched
       && !lp->handles && !tsi_pool_outstanding(&lp->pool))
     return;
+  if (run_one_source(lp)) {
+    lp->source_phase = SOURCE_POLL;
+    return;
+  }
   // The root of the heap is the earliest. With no timer at all the wait is
   // open-ended, which only happens once something is registered.
   //
@@ -2006,7 +2169,11 @@ static void pump_once(int block) {
   // kept-alive connection is what walks that path, because every program here
   // wrote its requests in one go and read the answers back without a timer in
   // between.
-  double wait = timers_live(lp) ? lp->timers[0]->due_ms - now_ms_f() : -1;
+  timer_prune(lp);
+  double wait = lp->ntimers ? lp->timers[0]->due_ms - now_ms_f() : -1;
+  if (wait < 0 && lp->ntimers) wait = 0;
+  double external = source_delay(lp);
+  if (external >= 0 && (wait < 0 || external < wait)) wait = external;
   // Never asleep with one queued. Node's poll phase takes a zero timeout when
   // the check queue has anything in it, so what a descriptor that is already
   // readable costs is a pass rather than a wait.
@@ -2032,7 +2199,7 @@ static void pump_once(int block) {
     // path, and neither does one whose work another thread has already
     // started, so a server keeps its guarantee that the loop never blocks in a
     // syscall.
-    if (!lp->ntimers && !lp->poll.watched) {
+    if (!lp->ntimers && !lp->poll.watched && external < 0) {
       TsWork *mine = tsi_pool_steal(&lp->pool);
       if (mine) {
         mine->run(mine);
@@ -2109,18 +2276,33 @@ void ts_loop_pump(double ms) {
     for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
       w->done(w);
     }
+    if (lp->source_phase != SOURCE_IDLE) {
+      if (lp->tick_head || lp->ready_head) continue;
+      if (finish_source_turn(lp)) continue;
+    }
     // The ticks and microtasks between two timer callbacks, which is where
     // node drains them: a second timer due at the same moment runs after
     // what the first queued, not before it. Firing every due timer and
     // draining once after printed `t1 t2 m1 m2` for node's `t1 m1 t2 m2`,
     // and a page under load has two timers due together on most turns.
-    while (timers_live(lp) && lp->timers[0]->due_ms <= now_ms_f()) {
+    timer_prune(lp);
+    while (lp->ntimers && lp->timers[0]->due_ms <= now_ms_f()) {
       fire_one_timer();
       for (int i = 0; i < 1024 && (lp->tick_head || lp->ready_head); i++) {
         pump_once(0);
       }
+      timer_prune(lp);
     }
     if (lp->tick_head || lp->ready_head || immediates_live(lp)) continue;
+    if (run_one_source(lp)) {
+      lp->source_phase = SOURCE_POLL;
+      for (int i = 0; i < 1024 && (lp->tick_head || lp->ready_head); i++) {
+        pump_once(0);
+      }
+      check_unhandled();
+      if (now_ms_f() >= deadline_ms) return;
+      continue;
+    }
     check_unhandled();
 
     double left = deadline_ms - now_ms_f();
@@ -2128,10 +2310,12 @@ void ts_loop_pump(double ms) {
     // A timer due before the frame is shortens the wait to its own deadline,
     // so `setTimeout` inside a game keeps firing on time rather than being
     // rounded to the frame.
-    if (timers_live(lp)) {
+    if (lp->ntimers) {
       double until_timer = lp->timers[0]->due_ms - now_ms_f();
       if (until_timer < left) left = until_timer;
     }
+    double external = source_delay(lp);
+    if (external >= 0 && external < left) left = external;
     if (left <= 0) continue;
     if (left > 1.0 && (lp->poll.watched || tsi_pool_outstanding(&lp->pool))) {
       TsPollEvent evs[32];
@@ -2166,11 +2350,13 @@ void ts_loop_pump(double ms) {
       continue;
     }
     double spun = now_ms_f();
-    while (now_ms_f() < deadline_ms) {
+    double spin_deadline = now_ms_f() + left;
+    if (spin_deadline > deadline_ms) spin_deadline = deadline_ms;
+    while (now_ms_f() < spin_deadline) {
       if (lp->tick_head || lp->ready_head || immediates_live(lp)) pump_once(0);
     }
     lp->idle_ms += now_ms_f() - spun;
-    return;
+    if (now_ms_f() >= deadline_ms) return;
   }
 }
 
@@ -2184,7 +2370,7 @@ void ts_loop_pump(double ms) {
 int32_t tsi_loop_alive(void) {
   TsLoop *lp = cur_loop();
   return lp->tick_head || lp->ready_head || immediates_live(lp) || timers_live(lp)
-         || lp->poll.watched || tsi_pool_outstanding(&lp->pool);
+         || lp->handles || lp->poll.watched || tsi_pool_outstanding(&lp->pool);
 }
 
 void tsi_loop_turn(void) {
@@ -2232,50 +2418,20 @@ double tsi_web_turn(void) {
   ts_loop_pump(0);
   web_turn_ended = now_ms_f();
   if (lp->tick_head || lp->ready_head || immediates_live(lp)) return 0;
-  if (timers_live(lp)) {
+  double wait = -1;
+  bool alive = tsi_loop_alive();
+  if (alive && lp->ntimers) {
     double d = lp->timers[0]->due_ms - now_ms_f();
-    return d > 0 ? d : 0;
+    wait = d > 0 ? d : 0;
   }
+  double external = alive ? source_delay(lp) : -1;
+  if (external >= 0 && (wait < 0 || external < wait)) wait = external;
+  if (wait >= 0) return wait;
   if (lp->poll.watched || tsi_pool_outstanding(&lp->pool)) return 0;
-  return -1;
+  return wait;
 }
 
-// The promise the next animation frame settles, one at a time: every
-// `frameGap` awaited before the frame arrives is the same promise, so two
-// loops asking get one frame between them, which is what a display gives.
-static TsPromise *frame_promise;
-
-TS_WEB_EXPORT("tsllvm_frame") void tsi_web_frame(void) {
-  TsPromise *p = frame_promise;
-  frame_promise = NULL;
-  if (p) {
-    ts_promise_resolve(p, 0);
-    ts_promise_drop(p);
-  }
-}
 #endif
-
-// The rest of a frame, as a promise, which is the one shape of "wait for
-// the display" both hosts can give. A desktop pumps the loop for what is
-// left of the frame and answers a promise already settled, so the `await`
-// on it in `lib/@tsllvm/gfx/loop.ts` costs a microtask and changes no
-// order. A page cannot pump for a duration, so it answers the promise the
-// next `requestAnimationFrame` settles, and the frame after the `await` is
-// drawn inside that callback, at the display's own time.
-TsPromise *ts_loop_frame_gap(double ms) {
-#if TS_BROWSER
-  (void)ms;
-  if (!frame_promise) {
-    frame_promise = ts_promise_new();
-    tsi_web_request_frame();
-  }
-  ts_promise_dup(frame_promise);
-  return frame_promise;
-#else
-  ts_loop_pump(ms);
-  return ts_promise_resolved(0, NULL);
-#endif
-}
 
 static Timer *timer_new(double ms) {
   TsLoop *lp = cur_loop();
@@ -3241,6 +3397,8 @@ struct TsSignal {
     void *ctx;
   } *watchers;
   int32_t nwatch, wcap;
+  void *firing_watch;
+  bool dispatching_watch;
   // What the *program* is waiting on it for, which the watchers above cannot
   // be: those are C function pointers, and this is the same listener list
   // every other emitter here has, so `addEventListener("abort", f)` and
@@ -3388,14 +3546,22 @@ void ts_signal_abort(TsSignal *s, void *reason, const TsElemOps *ops) {
   atomic_store_explicit(&s->aborted, 1, memory_order_relaxed);
   for (int32_t i = 0; i < s->nbound; i++) task_cancel(s->bound[i], reason, ops);
   s->nbound = 0;
-  // A watcher may take itself off inside its own callback, which is what a
-  // request that fails does, so the list is emptied before any of them runs.
-  int32_t n = s->nwatch;
-  struct SigWatch *w = s->watchers;
+  // Keep pending entries visible to unwatch: one callback may destroy another
+  // operation before its abort callback runs. An aborted signal cannot append.
+  for (int32_t i = 0; i < s->nwatch; i++) {
+    struct SigWatch watch = s->watchers[i];
+    s->watchers[i] = (struct SigWatch){0};
+    if (watch.on_abort) {
+      s->firing_watch = watch.ctx;
+      s->dispatching_watch = true;
+      watch.on_abort(watch.ctx);
+      s->dispatching_watch = false;
+      s->firing_watch = NULL;
+    }
+  }
+  free(s->watchers);
   s->watchers = NULL;
   s->nwatch = s->wcap = 0;
-  for (int32_t i = 0; i < n; i++) w[i].on_abort(w[i].ctx);
-  free(w);
   // The program's own listeners after the abort algorithms above, which is the
   // order the standard gives. The event object is built inside the walk and
   // only if something wants one.
@@ -3476,6 +3642,12 @@ void tsi_signal_set_view(TsSignal *s, void *view, void (*drop)(void *)) {
 int32_t tsi_signal_watch(TsSignal *s, void (*on_abort)(void *), void *ctx) {
   if (atomic_load_explicit(&s->aborted, memory_order_relaxed)) return 1;
   if (s->nwatch == s->wcap) {
+    int32_t kept = 0;
+    for (int32_t i = 0; i < s->nwatch; i++)
+      if (s->watchers[i].on_abort) s->watchers[kept++] = s->watchers[i];
+    s->nwatch = kept;
+  }
+  if (s->nwatch == s->wcap) {
     s->wcap = s->wcap ? s->wcap * 2 : 2;
     s->watchers = realloc(s->watchers, sizeof(*s->watchers) * (size_t)s->wcap);
     if (!s->watchers) trap("out of memory watching a signal");
@@ -3487,10 +3659,10 @@ int32_t tsi_signal_watch(TsSignal *s, void (*on_abort)(void *), void *ctx) {
 }
 
 void tsi_signal_unwatch(TsSignal *s, void *ctx) {
+  if (s->dispatching_watch && s->firing_watch == ctx) return;
   for (int32_t i = 0; i < s->nwatch; i++) {
-    if (s->watchers[i].ctx != ctx) continue;
-    s->watchers[i] = s->watchers[s->nwatch - 1];
-    s->nwatch--;
+    if (!s->watchers[i].on_abort || s->watchers[i].ctx != ctx) continue;
+    s->watchers[i] = (struct SigWatch){0};
     return;
   }
 }
@@ -3840,6 +4012,9 @@ int64_t ts_group_size(TsGroup *g) { return g->nkids; }
 
 static TsAsyncGen *cur_agen_of(TsTask *t) { return t ? t->agen : NULL; }
 
+void ts_agen_dup(TsAsyncGen *g);
+void ts_agen_drop(TsAsyncGen *g);
+
 void *ts_agen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *),
                   const TsElemOps *value_ops) {
   TsAsyncGen *g = tsi_bump_k(sizeof(TsAsyncGen), TS_K_MISC);
@@ -3937,6 +4112,7 @@ static void agen_settle_head(TsAsyncGen *g, int yielded) {
     agen_release_value(g);
   }
   ts_promise_drop(p);
+  ts_agen_drop(g);
 }
 
 static void agen_pump(TsAsyncGen *g);
@@ -3945,15 +4121,18 @@ static void agen_pump(TsAsyncGen *g);
 // on a promise, or ran to the end, and those are the only three.
 static void agen_after_step(TsAsyncGen *g) {
   if (!g->yielded && g->task && g->task->parked) return;
+  ts_agen_dup(g);
   if (!g->yielded) agen_end(g);
   agen_settle_head(g, g->yielded);
   // Entered by the scheduler rather than from the loop below, so the next
   // queued request is this function's to start.
   if (!g->running) agen_pump(g);
+  ts_agen_drop(g);
 }
 
 static void agen_pump(TsAsyncGen *g) {
-  if (g->running) return;
+  if (g->running || (g->task && g->task->parked)) return;
+  ts_agen_dup(g);
   g->running = 1;
   while (g->qhead) {
     if (g->done) {
@@ -3977,6 +4156,7 @@ static void agen_pump(TsAsyncGen *g) {
     if (g->task && g->task->parked) break;
   }
   g->running = 0;
+  ts_agen_drop(g);
 }
 
 // One step. The promise settles at the next `yield`, at the end of the body,
@@ -3991,6 +4171,9 @@ TsPromise *ts_agen_step(TsAsyncGen *g) {
   AgenStep *s = tsi_bump_k(sizeof(AgenStep), TS_K_TASK);
   s->p = p;
   s->next = NULL;
+  // A requested step outlives the iterator reference that requested it.
+  // Pump guards defer its final release until no active walk still uses g.
+  ts_agen_dup(g);
   ts_promise_dup(p);  // the queue's own reference, released when it settles
   if (g->qtail) g->qtail->next = s;
   else g->qhead = s;

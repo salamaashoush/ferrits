@@ -199,9 +199,11 @@ TS_WEB_EXPORT("tsllvm_dom_fire") void tsi_web_dom_fire(DomCall *call) {
 // function. It is written by hand rather than generated because a closure is
 // not a value the page can hold: what crosses is the number above.
 double ts_dom_add_listener(TsJsValue *target, TsString *type, void *closure, int32_t once) {
+  int32_t error = 0;
   int32_t id = tsi_dom_listener_new(closure);
   dom_listener(id)->once = once;
-  tsi_web_dom_listen(tsi_js_idx(target), tsi_bytes(type), (int32_t)type->len, id, once);
+  tsi_web_dom_listen(tsi_js_idx(target), tsi_bytes(type), (int32_t)type->len, id, once, &error);
+  tsi_js_check_callbacks(error, &id, 1);
   return (double)id;
 }
 
@@ -210,7 +212,9 @@ double ts_dom_add_listener(TsJsValue *target, TsString *type, void *closure, int
 void ts_dom_remove_listener(TsJsValue *target, TsString *type, double id) {
   int32_t at = (int32_t)id;
   if (!dom_listener(at)) return;
-  tsi_web_dom_unlisten(tsi_js_idx(target), tsi_bytes(type), (int32_t)type->len, at);
+  int32_t error = 0;
+  tsi_web_dom_unlisten(tsi_js_idx(target), tsi_bytes(type), (int32_t)type->len, at, &error);
+  tsi_js_check(error);
   tsi_web_dom_forget(at);
 }
 
@@ -260,6 +264,29 @@ TsArray *tsi_js_value_array(int32_t len) {
   return out;
 }
 
+void *tsi_js_error(int32_t len) {
+  TsArray *parts = tsi_js_str_array(len);
+  if (parts->len != 3) trap("invalid browser error packet");
+  TsString *type = ts_load_ptr(parts->data);
+  TsString *name = ts_load_ptr(parts->data + TS_PTR);
+  TsString *message = ts_load_ptr(parts->data + 2 * TS_PTR);
+  void *error = tsi_error_strings(tsi_cstr(type), name, message);
+  if (!error) tsi_throw_named(tsi_cstr(name), tsi_cstr(message));
+  ts_array_drop(parts);
+  return error;
+}
+
+void tsi_js_check(int32_t error) {
+  tsi_js_check_callbacks(error, NULL, 0);
+}
+
+void tsi_js_check_callbacks(int32_t error, const int32_t *callbacks, int32_t count) {
+  if (!error) return;
+  void *value = tsi_js_error(error);
+  for (int32_t i = 0; i < count; i++) tsi_web_dom_forget(callbacks[i]);
+  ts_throw(value, tsi_error_ops);
+}
+
 // ---------------------------------------------------------- the promises
 
 // A promise the page holds, and the runtime's own that stands for it here.
@@ -296,9 +323,7 @@ TsPromise *tsi_js_promise(int32_t id, int32_t kind) {
   return p;
 }
 
-// The page's promise settled. A rejection arrives as the error's name and
-// message in the room, on two lines, and becomes an error of that name
-// here, so `catch (e)` reads the browser's own `DOMException` name.
+// Rejections share the synchronous import's length-delimited error packet.
 TS_WEB_EXPORT("tsllvm_dom_settle") void tsi_web_dom_settle(int32_t id, int32_t ok, int32_t a, double b) {
   int32_t at = -1;
   for (int32_t i = 0; i < dom_promise_count; i++) {
@@ -311,24 +336,7 @@ TS_WEB_EXPORT("tsllvm_dom_settle") void tsi_web_dom_settle(int32_t id, int32_t o
   DomPromise e = dom_promises[at];
   dom_promises[at] = dom_promises[--dom_promise_count];
   if (!ok) {
-    char name[64];
-    char message[512];
-    size_t n = a < 0 ? 0 : (size_t)a;
-    const char *nl = memchr(dom_room, '\n', n);
-    size_t name_len = nl ? (size_t)(nl - dom_room) : n;
-    size_t msg_len = nl ? n - name_len - 1 : 0;
-    if (name_len >= sizeof name) name_len = sizeof name - 1;
-    if (msg_len >= sizeof message) msg_len = sizeof message - 1;
-    memcpy(name, dom_room, name_len);
-    name[name_len] = '\0';
-    memcpy(message, nl ? nl + 1 : dom_room + n, msg_len);
-    message[msg_len] = '\0';
-    void *err = tsi_error_named(name_len ? name : "Error", message);
-    if (err) {
-      tsi_promise_reject_owned(e.p, err);
-    } else {
-      tsi_promise_settle_error(e.p, message);
-    }
+    tsi_promise_reject_owned(e.p, tsi_js_error(a));
   } else {
     switch (e.kind) {
       case TS_JSP_STR: tsi_promise_settle_ptr(e.p, tsi_js_string(a)); break;
@@ -349,7 +357,9 @@ TS_WEB_EXPORT("tsllvm_dom_settle") void tsi_web_dom_settle(int32_t id, int32_t o
 double ts_dom_request_frame(TsJsValue *target, void *closure) {
   (void)target;
   int32_t id = tsi_dom_listener_new(closure);
-  tsi_web_dom_raf(id);
+  int32_t error = 0;
+  tsi_web_dom_raf(id, &error);
+  tsi_js_check_callbacks(error, &id, 1);
   return (double)id;
 }
 
@@ -357,7 +367,9 @@ void ts_dom_cancel_frame(TsJsValue *target, double id) {
   (void)target;
   int32_t at = (int32_t)id;
   if (!dom_listener(at)) return;
-  tsi_web_dom_raf_cancel(at);
+  int32_t error = 0;
+  tsi_web_dom_raf_cancel(at, &error);
+  tsi_js_check(error);
   tsi_web_dom_forget(at);
 }
 
@@ -369,7 +381,9 @@ TS_WEB_EXPORT("tsllvm_dom_frame") void tsi_web_dom_frame(DomCall *call, double t
 // ----------------------------------------------------------- the observers
 
 void ts_dom_dispose_observer(TsJsValue *observer) {
-  tsi_web_dom_dispose_observer(tsi_js_idx(observer));
+  int32_t error = 0;
+  tsi_web_dom_dispose_observer(tsi_js_idx(observer), &error);
+  tsi_js_check(error);
 }
 
 TS_WEB_EXPORT("tsllvm_dom_notify") void tsi_web_dom_notify(DomCall *call) {
@@ -384,12 +398,30 @@ TS_WEB_EXPORT("tsllvm_dom_notify") void tsi_web_dom_notify(DomCall *call) {
 // called and takes the whole list, so the page's own method sees one call
 // with every argument, as the standard has it. Nothing runs between the
 // two, the module being one thread.
-void ts_dom_stage_text(TsString *s) { tsi_web_dom_stage_text(tsi_bytes(s), (int32_t)s->len); }
-void ts_dom_stage_node(TsJsValue *v) { tsi_web_dom_stage_node(tsi_js_idx(v)); }
+void ts_dom_stage_text(TsString *s) {
+  int32_t error = 0;
+  tsi_web_dom_stage_text(tsi_bytes(s), (int32_t)s->len, &error);
+  tsi_js_check(error);
+}
+void ts_dom_stage_node(TsJsValue *v) {
+  int32_t error = 0;
+  tsi_web_dom_stage_node(tsi_js_idx(v), &error);
+  tsi_js_check(error);
+}
 
 // ------------------------------------------------------------- the roots
 
 // Where a handle comes from. Everything else in the surface is reached
 // through one of these two, which is what a page's own globals are.
-TsJsValue *ts_dom_window(void) { return tsi_js_wrap(tsi_web_dom_window()); }
-TsJsValue *ts_dom_document(void) { return tsi_js_wrap(tsi_web_dom_document()); }
+TsJsValue *ts_dom_window(void) {
+  int32_t error = 0;
+  int32_t value = tsi_web_dom_window(&error);
+  tsi_js_check(error);
+  return tsi_js_wrap(value);
+}
+TsJsValue *ts_dom_document(void) {
+  int32_t error = 0;
+  int32_t value = tsi_web_dom_document(&error);
+  tsi_js_check(error);
+  return tsi_js_wrap(value);
+}

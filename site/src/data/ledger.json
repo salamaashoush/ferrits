@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 4747,
+      "built": 4763,
       "declared": 1107,
       "undeclared": 1417,
       "no-type": 400,
       "no-module": 165,
       "unclear": 714,
-      "total": 8550
+      "total": 8566
     },
     "realms": {
       "ecmascript": {
@@ -72,13 +72,13 @@
         "total": 3129
       },
       "tsllvm": {
-        "built": 2967,
+        "built": 2983,
         "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 3886
+        "total": 3902
       }
     },
     "editions": {
@@ -141,26 +141,26 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1599,
-        "refused": 131,
+        "built": 1590,
+        "refused": 140,
         "failed": 0,
         "probed": 1730
       },
       "wasm32-wasip2": {
-        "built": 1697,
-        "refused": 33,
+        "built": 1688,
+        "refused": 42,
         "failed": 0,
         "probed": 1730
       },
       "wasm32-wasip3": {
-        "built": 1697,
-        "refused": 33,
+        "built": 1688,
+        "refused": 42,
         "failed": 0,
         "probed": 1730
       },
       "wasm32-wasip1-threads": {
-        "built": 1619,
-        "refused": 111,
+        "built": 1609,
+        "refused": 121,
         "failed": 0,
         "probed": 1730
       }
@@ -12664,10 +12664,10 @@
       ],
       "source": "probe",
       "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
+        "wasm32-wasip1": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip1-threads": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip2": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip3": "refused: `tsllvm:window`: WASI has no window host"
       }
     },
     {
@@ -12769,10 +12769,10 @@
       ],
       "source": "probe",
       "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
+        "wasm32-wasip1": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip1-threads": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip2": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip3": "refused: `tsllvm:window`: WASI has no window host"
       }
     },
     {
@@ -52982,10 +52982,10 @@
       ],
       "source": "probe",
       "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
+        "wasm32-wasip1": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip1-threads": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip2": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip3": "refused: `tsllvm:window`: WASI has no window host"
       }
     },
     {
@@ -53031,10 +53031,10 @@
       ],
       "source": "probe",
       "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
+        "wasm32-wasip1": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip1-threads": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip2": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip3": "refused: `tsllvm:window`: WASI has no window host"
       }
     },
     {
@@ -53067,10 +53067,10 @@
       ],
       "source": "probe",
       "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
+        "wasm32-wasip1": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip1-threads": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip2": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip3": "refused: `tsllvm:window`: WASI has no window host"
       }
     },
     {
@@ -53103,10 +53103,10 @@
       ],
       "source": "probe",
       "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
+        "wasm32-wasip1": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip1-threads": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip2": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip3": "refused: `tsllvm:window`: WASI has no window host"
       }
     },
     {
@@ -53139,10 +53139,10 @@
       ],
       "source": "probe",
       "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
+        "wasm32-wasip1": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip1-threads": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip2": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip3": "refused: `tsllvm:window`: WASI has no window host"
       }
     },
     {
@@ -53157,10 +53157,10 @@
       ],
       "source": "probe",
       "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
+        "wasm32-wasip1": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip1-threads": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip2": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip3": "refused: `tsllvm:window`: WASI has no window host"
       }
     },
     {
@@ -53175,10 +53175,10 @@
       ],
       "source": "probe",
       "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
+        "wasm32-wasip1": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip1-threads": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip2": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip3": "refused: `tsllvm:window`: WASI has no window host"
       }
     },
     {
@@ -56918,10 +56918,10 @@
       ],
       "source": "probe",
       "targets": {
-        "wasm32-wasip1": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
-        "wasm32-wasip3": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does"
+        "wasm32-wasip1": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip1-threads": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip2": "refused: `tsllvm:window`: WASI has no window host",
+        "wasm32-wasip3": "refused: `tsllvm:window`: WASI has no window host"
       }
     },
     {
@@ -98047,6 +98047,150 @@
       "kind": "export",
       "verdict": "built",
       "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window",
+      "surface": "tsllvm:window",
+      "name": "Window",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "action",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "close",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "dimension",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "flags",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "isOpen",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "mode",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "nextEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "open",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "pollEvent",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "readClipboard",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "ref",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "setTitle",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "textInput",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "title",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "writeClipboard",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
     },
     {
       "realm": "web",

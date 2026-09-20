@@ -93,12 +93,10 @@ pub fn version_define() -> String {
 /// rather than being pinned to whatever the other two report. A floor check
 /// against it still passes for anything `26.3` or older.
 ///
-/// It is deliberately not `mise.toml`'s pin. That pin says which node
-/// `just conformance` compares output against, which is a question about the
-/// test bench; this says which node's API a program may expect, which is a
-/// question about the runtime. The bench is a superset, node 26.8, so a
-/// program that matches this claim matches it there too.
-pub const NODE_COMPAT: &str = "26.7.0";
+/// It is the version `mise.toml` pins for `just conformance`, so the surface
+/// claimed is the one every fixture is compared against. The toolchain reads
+/// the pin and the compiler reads this, so moving one means moving the other.
+pub const NODE_COMPAT: &str = "26.9.0";
 
 pub fn node_version_define() -> String {
     format!("-DTSLLVM_NODE_VERSION=\"{NODE_COMPAT}\"")

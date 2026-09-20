@@ -299,20 +299,81 @@ void *tsi_error_new(const char *message) {
 // an allocation once; changing the object's name later never changes its class.
 void *tsi_error_named(const char *name, const char *message) {
   if (!tsi_error_size) return NULL;
+  TsString *own = ts_str_new_lit(name);
+  TsString *msg = ts_str_new_lit(message);
+  void *e = tsi_error_strings(name, own, msg);
+  ts_str_drop(own);
+  ts_str_drop(msg);
+  return e;
+}
+
+void *tsi_dom_exception(const char *name, const char *message) {
+  if (!tsi_error_size) return NULL;
+  TsString *own = ts_str_new_lit(name);
+  TsString *msg = ts_str_new_lit(message);
+  void *e = tsi_error_strings("DOMException", own, msg);
+  ts_str_drop(own);
+  ts_str_drop(msg);
+  return e;
+}
+
+double ts_error_dom_code(void *exception) {
+  static const struct {
+    const char *name;
+    size_t length;
+    double code;
+  } codes[] = {
+#define DOM_CODE(name, code) {name, sizeof(name) - 1, code}
+    DOM_CODE("IndexSizeError", 1),
+    DOM_CODE("HierarchyRequestError", 3),
+    DOM_CODE("WrongDocumentError", 4),
+    DOM_CODE("InvalidCharacterError", 5),
+    DOM_CODE("NoModificationAllowedError", 7),
+    DOM_CODE("NotFoundError", 8),
+    DOM_CODE("NotSupportedError", 9),
+    DOM_CODE("InUseAttributeError", 10),
+    DOM_CODE("InvalidStateError", 11),
+    DOM_CODE("SyntaxError", 12),
+    DOM_CODE("InvalidModificationError", 13),
+    DOM_CODE("NamespaceError", 14),
+    DOM_CODE("InvalidAccessError", 15),
+    DOM_CODE("TypeMismatchError", 17),
+    DOM_CODE("SecurityError", 18),
+    DOM_CODE("NetworkError", 19),
+    DOM_CODE("AbortError", 20),
+    DOM_CODE("URLMismatchError", 21),
+    DOM_CODE("QuotaExceededError", 22),
+    DOM_CODE("TimeoutError", 23),
+    DOM_CODE("InvalidNodeTypeError", 24),
+    DOM_CODE("DataCloneError", 25),
+#undef DOM_CODE
+  };
+  TsString *name = error_name(exception);
+  if (!name) return 0;
+  const char *text = tsi_bytes(name);
+  for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
+    if ((uint64_t)name->len == codes[i].length &&
+        memcmp(text, codes[i].name, codes[i].length) == 0) return codes[i].code;
+  }
+  return 0;
+}
+
+void *tsi_error_strings(const char *type, TsString *name, TsString *message) {
+  if (!tsi_error_size) return NULL;
   void *e = NULL;
   for (int64_t i = 0; i < named_error_count; ++i) {
     const TsErrorLayout *layout = &named_error_layouts[i];
-    if (strcmp(name, layout->name) == 0) {
+    if (strcmp(type, layout->name) == 0) {
       e = error_alloc((size_t)layout->size, layout->vtable, (int32_t)layout->kind);
       break;
     }
   }
   if (!e) e = tsi_error_alloc();
-  TsString *msg = ts_str_new_lit(message);
-  memcpy((char *)e + tsi_error_msg_off, &msg, sizeof msg);
+  ts_str_dup(message);
+  memcpy((char *)e + tsi_error_msg_off, &message, sizeof message);
   if (tsi_error_name_off) {
-    TsString *own = ts_str_new_lit(name);
-    memcpy((char *)e + tsi_error_name_off, &own, sizeof own);
+    ts_str_dup(name);
+    memcpy((char *)e + tsi_error_name_off, &name, sizeof name);
   }
   return e;
 }
@@ -348,6 +409,11 @@ void *tsi_error_named(const char *name, const char *message) {
 [[noreturn]] void tsi_throw_named(const char *name, const char *message) {
   if (!tsi_error_size) tsi_throw_message(message);
   ts_throw(tsi_error_named(name, message), tsi_error_ops);
+}
+
+[[noreturn]] void tsi_throw_dom(const char *name, const char *message) {
+  if (!tsi_error_size) tsi_throw_message(message);
+  ts_throw(tsi_dom_exception(name, message), tsi_error_ops);
 }
 
 [[noreturn]] void tsi_throw_message(const char *message) {

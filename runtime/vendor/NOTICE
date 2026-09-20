@@ -7,7 +7,7 @@ construction rather than by a measurement retaken every release.
 
 It is node's version rather than the machine's, which is what vendoring it
 bought. The link used to be against whatever `libicu-dev` was installed, and
-here that happened to be 78.3, node 26.8.1's own exactly. That is a
+here that happened to be 78.3, node 26.9.0's own exactly. That is a
 coincidence of an up-to-date box, and it made a compiled program's output a
 function of the machine that compiled it.
 
@@ -317,7 +317,7 @@ files. Adding an interface is copying its file in and naming it in the
 generator's list; the pin above is the commit to diff against.
 
 sqlite/ is SQLite 3.53.4, public domain; the licence text is beside the
-sources. It is `node:sqlite`, and it is the version node 26.8.1 bundles, which
+sources. It is `node:sqlite`, and it is the version node 26.9.0 bundles, which
 is what makes a program's answers node's by construction rather than by chasing
 a release's worth of behaviour changes.
 

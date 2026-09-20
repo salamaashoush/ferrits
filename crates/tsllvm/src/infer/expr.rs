@@ -561,6 +561,7 @@ impl<'a> Infer<'a> {
                     && !crate::ty::reads_unknown_slots(&got, &want)
                     && got != want
                     && !(got.is_num() && want.is_num())
+                    && !(got.is_str() && want.is_str())
                     && !self.compatible(&got, &want)
                     && !(matches!(got.inner(), Ty::Iface(_)) && self.compatible(&want, &got))
                     && !self.rebrand(&got, &want)
@@ -965,6 +966,7 @@ impl<'a> Infer<'a> {
                 let lt = self.tc_expr(&l.left, hint);
                 if !(matches!(lt, Ty::Bool | Ty::Num | Ty::Str) || lt.is_opt() || lt.is_ptr())
                     && lt != Ty::Error
+                    && !(lt == Ty::Void && l.operator == LogicalOperator::Coalesce)
                 {
                     let shown = self.a.show(&lt).to_string();
                     self.err(l.left.span(), format!("`{shown}` is not usable as a condition"));
@@ -1034,7 +1036,9 @@ impl<'a> Infer<'a> {
                             narrowed
                         };
                         // `null || x` and `undefined ?? x` are always `x`.
-                        if matches!(narrowed, Ty::Null | Ty::Undef | Ty::Never) {
+                        if matches!(narrowed, Ty::Null | Ty::Undef | Ty::Never)
+                            || (narrowed == Ty::Void && l.operator == LogicalOperator::Coalesce)
+                        {
                             rt
                         } else if l.operator == LogicalOperator::Coalesce && !lt.is_opt() {
                             // A left that cannot be nullish is the answer, and
@@ -2288,8 +2292,8 @@ impl<'a> Infer<'a> {
                 // asking the narrowed type made it an error about `number`.
                 let ld = self.declared_ty(&b.left).unwrap_or_else(|| l.clone());
                 let rd = self.declared_ty(&b.right).unwrap_or_else(|| r.clone());
-                let null_cmp = (nullish(&l) && (rd.is_opt() || rd.is_ptr()))
-                    || (nullish(&r) && (ld.is_opt() || ld.is_ptr()));
+                let null_cmp = (nullish(&l) && (rd.is_opt() || rd.is_ptr() || rd == Ty::Void))
+                    || (nullish(&r) && (ld.is_opt() || ld.is_ptr() || ld == Ty::Void));
                 // Comparable rather than assignable, and past the absence on
                 // either side: `tsc` asks whether one is assignable to the
                 // other with `null` and `undefined` taken off, so a
@@ -3365,26 +3369,10 @@ impl<'a> Infer<'a> {
             if let Some(ty) = crate::api::find(&g, &prop).and_then(crate::api::Member::value_type) {
                 return ty;
             }
-            if g == "Math" {
-                return match prop.as_str() {
-                    "PI" | "E" | "LN2" | "LN10" | "SQRT2" | "SQRT1_2" | "LOG2E" | "LOG10E" => {
-                        Ty::Num
-                    }
-                    _ => {
-                        self.err(m.span, format!("`Math.{prop}` is not supported"));
-                        Ty::Error
-                    }
-                };
-            }
-            if g == "Number" {
-                return match prop.as_str() {
-                    "MAX_SAFE_INTEGER" | "MIN_SAFE_INTEGER" | "MAX_VALUE" | "MIN_VALUE"
-                    | "EPSILON" | "POSITIVE_INFINITY" | "NEGATIVE_INFINITY" | "NaN" => Ty::Num,
-                    _ => {
-                        self.err(m.span, format!("`Number.{prop}` is not supported"));
-                        Ty::Error
-                    }
-                };
+            if g == "Math" || g == "Number" {
+                if crate::api::numeric_constant(&g, &prop).is_some() { return Ty::Num; }
+                self.err(m.span, format!("`{g}.{prop}` is not supported"));
+                return Ty::Error;
             }
             // A property on a surface the table names, which is what
             // `Int32Array.BYTES_PER_ELEMENT` is. The call half of this has
@@ -4453,7 +4441,7 @@ impl<'a> Infer<'a> {
                         || self
                             .a
                             .tagged_members(&of)
-                            .is_some_and(|m| m.contains(&Ty::Described));
+                            .is_some_and(|m| m.iter().any(|ty| matches!(ty, Ty::Described | Ty::Iface(_))));
                     if boxed && crate::ty::boxable(&named) {
                         if !positive {
                             return Vec::new();
@@ -4484,7 +4472,8 @@ impl<'a> Infer<'a> {
                 // instead left no member matching and narrowed to whichever
                 // one was standing there, which for `object` is its array.
                 if let Some(members) = self.a.tagged_members(cur.inner())
-                    && crate::ty::shape_tagged(cur.inner(), &members)
+                    && (crate::ty::shape_tagged(cur.inner(), &members)
+                        || members.iter().any(|member| matches!(member, Ty::Iface(_))))
                         && cur.inner() != &Ty::Unknown
                     {
                         if !positive {
@@ -4651,16 +4640,22 @@ impl<'a> Infer<'a> {
             let is_array = m.property.name == "isArray"
                 && matches!(&m.object, Expression::Identifier(i) if i.name == "Array");
             let is_view = m.property.name == "isView"
-                && matches!(&m.object, Expression::Identifier(i) if i.name == "ArrayBuffer");
+                && matches!(&m.object, Expression::Identifier(i) if i.name == "ArrayBuffer" && self.sym_of(i).is_none());
             if is_view
                 && let Some(arg) = c.arguments.first().and_then(|a| a.as_expression())
             {
-                let cur = self.path_ty(arg);
+                let cur = self.path_key(arg).and_then(|key| self.narrowed.get(&key).cloned())
+                    .unwrap_or_else(|| self.path_ty(arg));
                 let known = self.a.tagged_members(cur.inner());
                 if matches!(cur.inner(), Ty::Iface(_)) {
                     if positive && let Some(r) = self.narrow_to(arg, cur.inner(), true) { return r; }
                 } else if cur.inner() != &Ty::Unknown && !known.as_ref().is_some_and(|members| members.contains(&Ty::Described)) {
-                    if let Some(r) = self.narrow_shape(arg, positive, |t| matches!(t, Ty::TypedArray(_) | Ty::DataView)) {
+                    // A structural witness can hold a real view or a lookalike.
+                    // Its runtime brand test can therefore take either branch.
+                    if let Some(r) = self.narrow_shape(arg, positive, |t| {
+                        if matches!(t, Ty::Iface(_)) { positive }
+                        else { matches!(t, Ty::TypedArray(_) | Ty::DataView) }
+                    }) {
                         return r;
                     }
                 } else if positive {

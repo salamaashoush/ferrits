@@ -1986,9 +1986,23 @@ impl<'a> Builder<'a> {
             } else {
                 (RValue::FromBits(bits.clone(), source.clone()), source)
             };
-            let (value, from, r) = self.convert(value, source, Repr::F64, &Ty::Unknown, Repr::F64);
-            let (value, from, r) = self.checked_narrow(value, from, r, ty)?;
-            let (value, _, _) = self.convert(value, from, r, ty, repr);
+            let direct = {
+                let boxed = std::cell::RefCell::default();
+                let assuming = std::cell::RefCell::default();
+                let widened = std::cell::RefCell::default();
+                let viewed = std::cell::RefCell::default();
+                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true };
+                *source.inner() != Ty::Unknown && relation.compatible(&source, ty)
+            };
+            // The operations table proves the source type. Preserve ordinary
+            // structural widening rather than demand an exact unknown descriptor.
+            let (value, _, _) = if direct {
+                self.convert(value, source, Repr::F64, ty, repr)
+            } else {
+                let (value, from, r) = self.convert(value, source, Repr::F64, &Ty::Unknown, Repr::F64);
+                let (value, from, r) = self.checked_narrow(value, from, r, ty)?;
+                self.convert(value, from, r, ty, repr)
+            };
             self.emit(StmtKind::Assign(Place::Local(result), value));
             self.terminate(Term::Goto(done));
             self.start(next);
@@ -2311,7 +2325,7 @@ impl<'a> Builder<'a> {
             };
             if let Some(e) = other {
                 let t = self.node_ty(e.node_id());
-                if !t.is_opt() && !t.is_ptr() && !matches!(t, Ty::Null | Ty::Undef) {
+                if !t.is_opt() && !t.is_ptr() && !matches!(t, Ty::Null | Ty::Undef | Ty::Void) {
                     // The operand is still evaluated: `f() === null` calls `f`.
                     let (rv, et, er) = self.expr(e)?;
                     let _ = self.materialise(rv, et, er);
@@ -3296,6 +3310,20 @@ impl<'a> Builder<'a> {
             let nullish = self.is_nullish(v, t);
             return Ok((RValue::Unary(UnOp::Not, nullish), Ty::Bool, Repr::Int));
         };
+        if members.iter().any(|member| matches!(member, Ty::Iface(_))) {
+            let original = v.clone();
+            let described_tag = self.desc_tag(&of);
+            return self.dispatch_members(v, &of, Ty::Bool, Repr::Int, self.span, |b, value, member| {
+                if member == Ty::Described {
+                    let ask = match named {
+                        Ty::Class(class) => crate::mir::DescAsk::Class(class.clone()),
+                        other => crate::mir::DescAsk::builtin(other.clone()),
+                    };
+                    return Ok((RValue::DescIs { value: original.clone(), ask, tag: described_tag }, Ty::Bool, Repr::Int));
+                }
+                b.instance_value_test(value, &member, named)
+            });
+        }
         let tags: Vec<i64> = members
             .iter()
             .filter(|m| **m != Ty::Described && Self::member_is(self.a, m, named))
@@ -3673,7 +3701,7 @@ impl<'a> Builder<'a> {
 
     fn is_absent(&mut self, o: Operand, ty: &Ty, requested: crate::ty::Nullish) -> Operand {
         let nullish = match ty {
-            Ty::Any | Ty::Unknown | Ty::Null | Ty::Undef => Some(crate::ty::Nullish { null: true, undef: true }),
+            Ty::Any | Ty::Unknown | Ty::Null | Ty::Undef | Ty::Void => Some(crate::ty::Nullish { null: true, undef: true }),
             Ty::Sum(_) => self.a.tagged_members(ty).map(|members| crate::ty::Nullish {
                 null: members.contains(&Ty::Null),
                 undef: members.contains(&Ty::Undef),

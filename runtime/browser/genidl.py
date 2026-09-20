@@ -1209,17 +1209,17 @@ def api_ret(kind, ty):
 # The members `runtime/dom.c` writes by hand, in every half: what they take
 # is a closure or a staged list, neither of which the generated wire carries.
 HAND_RT = [
-    ('rt("ts_dom_dispose_observer", "void", &["ptr"], Flag::NOUNWIND)'),
-    ('rt("ts_dom_add_listener", "double", &["ptr", "ptr", "ptr", "i32"], Flag::NOUNWIND)'),
-    ('rt("ts_dom_remove_listener", "void", &["ptr", "ptr", "double"], Flag::NOUNWIND)'),
-    ('rt("ts_dom_request_frame", "double", &["ptr", "ptr"], Flag::NOUNWIND)'),
-    ('rt("ts_dom_cancel_frame", "void", &["ptr", "double"], Flag::NOUNWIND)'),
-    ('rt("ts_dom_stage_text", "void", &["ptr"], Flag::NOUNWIND)'),
-    ('rt("ts_dom_stage_node", "void", &["ptr"], Flag::NOUNWIND)'),
+    ('rt("ts_dom_dispose_observer", "void", &["ptr"], Flag::NONE)'),
+    ('rt("ts_dom_add_listener", "double", &["ptr", "ptr", "ptr", "i32"], Flag::NONE)'),
+    ('rt("ts_dom_remove_listener", "void", &["ptr", "ptr", "double"], Flag::NONE)'),
+    ('rt("ts_dom_request_frame", "double", &["ptr", "ptr"], Flag::NONE)'),
+    ('rt("ts_dom_cancel_frame", "void", &["ptr", "double"], Flag::NONE)'),
+    ('rt("ts_dom_stage_text", "void", &["ptr"], Flag::NONE)'),
+    ('rt("ts_dom_stage_node", "void", &["ptr"], Flag::NONE)'),
     ('rt("ts_js_dup", "void", &["ptr"], Flag::NOUNWIND)'),
     ('rt("ts_js_drop", "void", &["ptr"], Flag::NOUNWIND)'),
-    ('rt("ts_dom_window", "ptr", &[], Flag::NOUNWIND)'),
-    ('rt("ts_dom_document", "ptr", &[], Flag::NOUNWIND)'),
+    ('rt("ts_dom_window", "ptr", &[], Flag::NONE)'),
+    ('rt("ts_dom_document", "ptr", &[], Flag::NONE)'),
 ]
 
 HAND_API = """\
@@ -1296,6 +1296,17 @@ def main():
     )
 
 
+def c_names(slots):
+    return {"self"} | {name for s in slots for name in (s.name, s.name + "_len")}
+
+
+def c_local(used, name):
+    while name in used:
+        name += "_"
+    used.add(name)
+    return name
+
+
 def write_imports(idl, built):
     lines = [
         "// What the page answers for the DOM, one import per member.",
@@ -1314,26 +1325,29 @@ def write_imports(idl, built):
         "// forgetting a handle nobody holds, the two halves of a listener and of",
         "// a frame callback, and the list a variadic call is staged into.",
         'TS_DOM_IMPORT("js_drop") void tsi_web_js_drop(int32_t idx);',
-        'TS_DOM_IMPORT("window") int32_t tsi_web_dom_window(void);',
-        'TS_DOM_IMPORT("document") int32_t tsi_web_dom_document(void);',
+        'TS_DOM_IMPORT("window") int32_t tsi_web_dom_window(int32_t *error);',
+        'TS_DOM_IMPORT("document") int32_t tsi_web_dom_document(int32_t *error);',
         'TS_DOM_IMPORT("dom_listen") void tsi_web_dom_listen(int32_t target, const char *type, int32_t type_len,',
-        "                                                    int32_t id, int32_t once);",
+        "                                                    int32_t id, int32_t once, int32_t *error);",
         'TS_DOM_IMPORT("dom_unlisten") void tsi_web_dom_unlisten(int32_t target, const char *type, int32_t type_len,',
-        "                                                        int32_t id);",
-        'TS_DOM_IMPORT("dom_raf") void tsi_web_dom_raf(int32_t id);',
-        'TS_DOM_IMPORT("dom_raf_cancel") void tsi_web_dom_raf_cancel(int32_t id);',
-        'TS_DOM_IMPORT("dom_stage_text") void tsi_web_dom_stage_text(const char *text, int32_t len);',
-        'TS_DOM_IMPORT("dom_stage_node") void tsi_web_dom_stage_node(int32_t idx);',
-        'TS_DOM_IMPORT("dom_dispose_observer") void tsi_web_dom_dispose_observer(int32_t idx);',
+        "                                                        int32_t id, int32_t *error);",
+        'TS_DOM_IMPORT("dom_raf") void tsi_web_dom_raf(int32_t id, int32_t *error);',
+        'TS_DOM_IMPORT("dom_raf_cancel") void tsi_web_dom_raf_cancel(int32_t id, int32_t *error);',
+        'TS_DOM_IMPORT("dom_stage_text") void tsi_web_dom_stage_text(const char *text, int32_t len, int32_t *error);',
+        'TS_DOM_IMPORT("dom_stage_node") void tsi_web_dom_stage_node(int32_t idx, int32_t *error);',
+        'TS_DOM_IMPORT("dom_dispose_observer") void tsi_web_dom_dispose_observer(int32_t idx, int32_t *error);',
         "",
         "// An observer's callback, kept as a listener is: `runtime/dom.c` holds",
         "// the closure and answers the number the page fires it by.",
         "int32_t tsi_dom_listener_new(void *closure);",
+        "void tsi_web_dom_forget(int32_t id);",
         "",
     ]
     for v in built:
         args = ["int32_t self"] if v.has_self else []
-        args.extend(s.h_decl() for s in slots_of(idl, v.params))
+        slots = slots_of(idl, v.params)
+        args.extend(s.h_decl() for s in slots)
+        args.append(f"int32_t *{c_local(c_names(slots), 'tsi_error')}")
         kind = ret_kind(idl, v)
         # A string answered comes back as its length in the room, a handle as
         # its index, a sequence as its length in the room, a promise as its
@@ -1365,11 +1379,34 @@ def write_wrappers(idl, built):
     ]
     for v in built:
         slots = slots_of(idl, v.params)
+        used = c_names(slots)
+        error = c_local(used, "tsi_error")
+        result = c_local(used, "tsi_result")
+        ids = {s.name: c_local(used, s.name + "_id") for s in slots if s.kind == "cb"}
         decl = ", ".join((["TsJsValue *self"] if v.has_self else []) + [s.c_decl() for s in slots]) or "void"
-        call = ", ".join((["tsi_js_idx(self)"] if v.has_self else []) + [s.c_call() for s in slots])
+        call = ", ".join((["tsi_js_idx(self)"] if v.has_self else []) +
+                         [ids[s.name] if s.kind == "cb" else s.c_call() for s in slots] + [f"&{error}"])
         kind = ret_kind(idl, v)
         inner = f"tsi_dom_{v.key}({call})"
         lines.append(f"{c_ret(kind, v.member.ret)}{'' if c_ret(kind, v.member.ret).endswith('*') else ' '}{v.helper}({decl}) {{")
+        lines.append(f"  int32_t {error} = 0;")
+        for s in slots:
+            if s.kind == "cb":
+                lines.append(f"  int32_t {ids[s.name]} = tsi_dom_listener_new({s.name});")
+        if kind == "void":
+            lines.append(f"  {inner};")
+        else:
+            result_ty = SCALARS[v.member.ret.idl][1] if kind == "num" else "int32_t"
+            lines.append(f"  {result_ty} {result} = {inner};")
+        callbacks = [s for s in slots if s.kind == "cb"]
+        if callbacks:
+            names = ", ".join(ids[s.name] for s in callbacks)
+            held = c_local(used, "tsi_callbacks")
+            lines.append(f"  int32_t {held}[] = {{{names}}};")
+            lines.append(f"  tsi_js_check_callbacks({error}, {held}, {len(callbacks)});")
+        else:
+            lines.append(f"  tsi_js_check({error});")
+        inner = result
         if kind == "str":
             lines.append(f"  return tsi_js_string({inner});")
         elif kind == "obj":
@@ -1383,7 +1420,7 @@ def write_wrappers(idl, built):
                      "promise_obj": "TS_JSP_OBJ", "promise_num": "TS_JSP_NUM"}[kind]
             lines.append(f"  return tsi_js_promise({inner}, {which});")
         elif kind == "void":
-            lines.append(f"  {inner};")
+            pass
         elif kind == "bool":
             lines.append(f"  return {inner};")
         else:
@@ -1411,7 +1448,7 @@ def write_rt(idl, built):
         kind = ret_kind(idl, v)
         ret = {"void": "void", "bool": "i32", "num": "double"}.get(kind, "ptr")
         spelled = ", ".join(f'"{a}"' for a in args)
-        lines.append(f'    rt("{v.helper}", "{ret}", &[{spelled}], Flag::NOUNWIND),')
+        lines.append(f'    rt("{v.helper}", "{ret}", &[{spelled}], Flag::NONE),')
     lines.append("];")
     (ROOT / "crates/tsllvm/src/rt/dom.rs").write_text("\n".join(lines) + "\n")
 

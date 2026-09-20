@@ -133,7 +133,7 @@ impl TypeRelation<'_> {
     /// where a retag would have kept a pointer the target cannot read.
     pub(crate) fn member_converts(&self, m: &Ty, y: &Ty) -> bool {
         let layout = |t: &Ty| matches!(t, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_));
-        m != y && layout(m) && layout(y) && self.compatible(m, y)
+        m != y && layout(y) && (layout(m) || matches!(y, Ty::Iface(_))) && self.compatible(m, y)
     }
 
     fn compatible_inner(&self, got: &Ty, want: &Ty) -> bool {
@@ -452,7 +452,8 @@ impl TypeRelation<'_> {
             return false;
         }
         let Some(sh) = self.a.shapes.get(b as usize) else { return false };
-        if sh.fields.is_empty() || sh.null_proto || !sh.brands.is_empty() {
+        if sh.fields.is_empty() || sh.null_proto || !sh.brands.is_empty()
+            || sh.name.as_deref().is_some_and(|name| name.starts_with("@rec ")) {
             return false;
         }
         if !narrowing && sh.fields.iter().all(|f| matches!(f.ty.inner(), Ty::Fn(_)))

@@ -471,12 +471,10 @@ EXTRA_API = [
      "`runtime/async.c`'s rather than raylib's, and is declared here because "
      "`lib/@tsllvm/gfx/loop.ts` is what calls it."),
     ("core", "frameGap", ["Num"], "Promise<Void>", "ts_loop_frame_gap",
-     "The rest of the frame, as a promise. On a desktop it is `pumpLoop` for "
-     "what is left of the frame and a promise already settled; in a browser "
-     "nothing may wait, so it is the promise the next animation frame "
-     "settles, and the frame after it is drawn at the display's own time. "
-     "`lib/@tsllvm/gfx/loop.ts` awaits it once a frame, and that one `await` "
-     "is what lets one loop serve both hosts."),
+     "A deferred frame wait through the shared window scheduler. Native waits "
+     "use fractional deadlines without pumping inside this call; browser waits "
+     "use the next animation frame. Both leave timers and sockets on the "
+     "existing event loop."),
 ]
 
 class Extra:

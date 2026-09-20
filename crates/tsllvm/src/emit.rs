@@ -742,6 +742,23 @@ impl<'a> Emitter<'a> {
                     .iter()
                     .position(|s| *s == sub)
                     .map_or("null".to_string(), |i| format!("@.str.{i}"));
+                if sub == "DOMException" {
+                    let default_name = self.strings.iter().position(|s| s == "Error")
+                        .map_or("null".to_string(), |i| format!("@.str.{i}"));
+                    let _ = write!(m,
+                        "\ndefine void @ts.DOMException.ctor(ptr %arg.this, ptr %m, ptr %n, i64 %argc) #0 {{\nentry:\n  \
+                         %hasm = icmp ne ptr %m, null\n  \
+                         %message = select i1 %hasm, ptr %m, ptr {empty}\n  \
+                         %hasn = icmp ne ptr %n, null\n  \
+                         %name = select i1 %hasn, ptr %n, ptr {default_name}\n  \
+                         call void @ts_str_dup(ptr %message)\n  \
+                         call void @ts_str_dup(ptr %name)\n  \
+                         %mp = getelementptr inbounds %C.DOMException, ptr %arg.this, i32 0, i32 {slot}\n  \
+                         store ptr %message, ptr %mp\n  \
+                         %np = getelementptr inbounds %C.DOMException, ptr %arg.this, i32 0, i32 {}\n  \
+                         store ptr %name, ptr %np\n  ret void\n}}\n", slot + 1);
+                    continue;
+                }
                 let cause = match options {
                     Some(o) => format!(
                         "  %hasopt = icmp ne ptr %o, null\n  \
@@ -5411,6 +5428,9 @@ impl<'a> Emitter<'a> {
                 }
             }
             Place::Index { base, index } => {
+                if matches!(b.locals[*base as usize].ty.inner(), Ty::Array(elem) if **elem == Ty::Void) {
+                    return;
+                }
                 let arr = self.load_base(b, *base);
                 let (idx, ill) = self.operand(b, index);
                 let idx = self.to_i64(&idx, &ill);
@@ -6263,6 +6283,9 @@ impl<'a> Emitter<'a> {
             }
             RValue::Box(o, ty) => {
                 let (v, ll) = self.operand(b, o);
+                if *ty == Ty::Void {
+                    return ("null".into(), "ptr".into());
+                }
                 // A `boolean` is one bit in a register and eight bytes in the
                 // box, so it widens on the way in and truncates on the way
                 // out. Storing the `i1` would leave seven bytes of whatever
@@ -6305,6 +6328,9 @@ impl<'a> Emitter<'a> {
             }
             RValue::Unbox(o, ty) => {
                 let (v, _) = self.operand(b, o);
+                if *ty == Ty::Void {
+                    return ("null".into(), "ptr".into());
+                }
                 if ty.is_bool() {
                     let w = self.t();
                     self.line(format!("{w} = load i64, ptr {v}"));
@@ -6528,6 +6554,9 @@ impl<'a> Emitter<'a> {
                 (self.load_local(b, *l), ll.to_string())
             }
             Place::Cell(l) => {
+                if b.locals[*l as usize].ty == Ty::Void {
+                    return ("null".into(), "ptr".into());
+                }
                 let ll = b.locals[*l as usize].ty.ll_repr(b.repr_of(*l));
                 let cell = self.t();
                 self.line(format!("{cell} = load ptr, ptr {}", slot(*l)));
@@ -6545,6 +6574,9 @@ impl<'a> Emitter<'a> {
                 (t, ll)
             }
             Place::Index { base, index } => {
+                if matches!(b.locals[*base as usize].ty.inner(), Ty::Array(elem) if **elem == Ty::Void) {
+                    return ("null".into(), "ptr".into());
+                }
                 let arr = self.load_base(b, *base);
                 let (idx, ill) = self.operand(b, index);
                 let idx = self.to_i64(&idx, &ill);
@@ -6927,7 +6959,7 @@ impl<'a> Emitter<'a> {
         items: &[Operand],
         on_stack: bool,
     ) -> (String, String) {
-        let ll = elem.ll_repr(elem_repr);
+        let ll = if *elem == Ty::Void { "i64" } else { elem.ll_repr(elem_repr) };
         let (size, _) = elem.layout(elem_repr, self.a.target);
         let eops = self.any_ops_symbol(elem);
         let arr = self.t();
@@ -6970,6 +7002,7 @@ impl<'a> Emitter<'a> {
         }
         for (i, it) in items.iter().enumerate() {
             let (v, _) = self.operand(b, it);
+            let v = if *elem == Ty::Void { "0" } else { &v };
             let p = self.t();
             self.line(format!(
                 "{p} = getelementptr inbounds {ll}, ptr {data}, i64 {i}"
@@ -8197,7 +8230,7 @@ pub const PRELUDE: &str = r#"
 ; surface of its own. Both are here rather than reached through a helper
 ; because a wasm load reads the length and the data pointer on every access,
 ; and a call for each would cost more than the access.
-%TsBuffer = type { i32, i32, i64, i64, ptr, ptr, i64, i64, i32, i32, i32 }
+%TsBuffer = type { i32, i32, i64, i64, ptr, ptr, i64, i64, i32, i32, i32, i32, ptr, ptr, ptr }
 %TsWasmMemory = type { i32, i32, ptr, i64 }
 %TsWasmTable = type { ptr, ptr, ptr, i64, i64, i32 }
 

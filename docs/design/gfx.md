@@ -17,6 +17,12 @@ Nothing is hidden. A binding whose lower half a program may not reach is one
 it cannot escape from when the upper half turns out to be wrong, so the eight
 `raw` modules are importable under both of the layers above them.
 
+Native window ownership now belongs to the shared SDL3 platform layer.
+Raylib retains its OpenGL renderer, but no longer initializes an independent
+GLFW backend or drains other windows' input. [windowing.md](windowing.md)
+records ownership, dependency requirements and the remaining public API work.
+The size and timing measurements below predate this backend change.
+
 ## The generator is the source of truth
 
 `runtime/vendor/raylib/genshim.py` parses `raylib.h`, `rlgl.h` and `raygui.h`
@@ -87,24 +93,21 @@ is survivable and freeing a static buffer is not.
 
 ## The frame loop
 
-`lib/@tsllvm/gfx/loop.ts`. The two obvious answers are both wrong. Blocking in
-the swap paces perfectly and makes every socket wait a whole frame. Pacing with
-`setTimeout` never blocks and caps the rate at a number somebody picked, and it
-clamps to a millisecond, so 144 Hz asking for 6.94 ms gets 7 and loses 1% of
-its frames, and 240 Hz loses 17%.
+`lib/@tsllvm/gfx/loop.ts` retains raylib's callback queue and begin/end drawing.
+Its `frameGap` now uses `runtime/frame.c`, the same one-shot provider as the
+shared Window API. Native waits are asynchronous fractional deadlines on the
+existing scheduler; browser waits use the actual animation-frame provider.
+The request returns without pumping a nested loop. Sockets, timers and microtasks
+continue through the ordinary scheduler between frames.
 
-The deadline comes from `getMonitorRefreshRate`, and `pumpLoop(ms)` waits on
-the event loop's own descriptors with what is left of the frame as its
-timeout. A readable socket wakes it immediately, a timer due sooner fires on
-time, and the deadline wins otherwise, to within the nanosecond the last
-millisecond is slept for. `ts_loop_pump` in `runtime/async.c` is that, flagged
-`LOOP` because it lives beside the loop it pumps. It takes a duration rather
-than a deadline: written as an absolute instant first, `performance.now`
-counting from the process and `CLOCK_MONOTONIC` from the machine booting put
-every deadline in the past and a sixty-frame budget ran at four thousand.
+Native deadlines come from `getMonitorRefreshRate` unless the caller overrides
+the rate. A duration crosses the runtime boundary because `performance.now` and
+the poller's monotonic clock have different origins. Deadline pacing is not
+vblank synchronization and cannot guarantee tear-free presentation.
 `FLAG_VSYNC_HINT` is off by default and a program that wants the driver to
 pace it can set it. `setFps` has three states: unset is the monitor's rate, `0`
-is uncapped, and anything else is the interval. Measured on a 60 Hz display:
+is uncapped, and anything else is the interval. Measurements below predate the
+shared asynchronous provider, on a 60 Hz display:
 
 ```
 default       60.0 fps      the monitor's own rate, exactly
@@ -229,20 +232,19 @@ the same plus 3D and audio 1,077,016        + 116 miniaudio symbols
 ```
 
 miniaudio is 3.9 MB of header and none of it reaches a program that opens no
-audio device; cgltf is zero in both. `libGL` and `libX11` are the driver and
-the display server and cannot be vendored, and a program with no `ts_gfx_` call
-links neither, so compiling a command-line program needs no display. The
-vendored tree is 11 MB of raylib's 15 (no Android, DRM, RGFW, SDL, web or win32
-`rcore`, no Wayland or Win32 half of GLFW, no GLES loader, no software
-rasteriser) and 1.9 MB of it compressed into the compiler binary. It is one
-upstream commit of raylib and one of raygui, both written in
-`runtime/vendor/NOTICE` with the one edited file, so a refresh is a copy and
-a regeneration rather than an archaeology. Every
+audio device; cgltf is zero in both. Those measurements used GLFW and direct
+GL/X11 linkage. Native graphics now link GL and SDL3; a program with no
+`ts_gfx_` call links neither, so compiling a command-line program needs no
+display. The original raylib and raygui revisions are in `runtime/vendor/NOTICE`;
+the added SDL adapter's provenance and changes are recorded separately in
+`runtime/vendor/raylib/platforms/NOTICE`. Pinned SDL headers and their license
+are under `runtime/vendor/sdl3`, while the implementation is the host library.
+Every
 `SUPPORT_FILEFORMAT_*` is on, deliberately: those formats are code already
 vendored, and a game whose textures happen to be JPEG should not meet a
 refusal that exists only because raylib's default build is sized for a demo.
-`tsllvm:gfx` is refused under every `--target` but one, its units reaching
-the window system's own headers ([cli.md](cli.md)). The one is
+`tsllvm:gfx` is refused under every `--target` but one until native target
+SDL3/GL SDK selection is implemented. The one supported cross target is
 `wasm32-browser`, where the page is the window system, WebGL 2 the driver
 and Web Audio the sound card. [wasm.md](wasm.md) under *The browser* is how
 the same binding runs there: rlgl's 94 GL calls as imports, raylib's
@@ -326,9 +328,9 @@ and the rigged model an IQM `rig.ts` writes from flat arrays.
 
 A lens profile for `VrStereo`, whose stereo mode is shaped and checked but
 whose barrel distortion belongs to a device rather than a binding. A shape over
-the compute shader entry points, which are bound in `raw/gl` and unshaped. A
-native Wayland backend, which needs `wayland-scanner` and the protocol XML at
-build time; X11 through XWayland is what a Wayland session gives today. And two
+the compute shader entry points, which are bound in `raw/gl` and unshaped.
+The shared TypeScript window API and complete desktop/browser platform
+verification described in [windowing.md](windowing.md). And two
 refusals that are the compiler's rather than the binding's: a named function
 expression that calls itself, whose environment would hold a pointer to
 itself, and a builtin member as a value, `[1, -2].map(Math.abs)`, since

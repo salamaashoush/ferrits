@@ -733,6 +733,21 @@ impl<'a> Builder<'a> {
         if self.a.synth_errors.iter().any(|name| name == "SuppressedError") {
             out.push(self.builtin_suppressed_error()?);
         }
+        if self.a.synth_errors.iter().any(|name| name == "DOMException") {
+            let saved = self.swap_out();
+            self.unwind_entry.clear();
+            self.body = Body::new("ts.DOMException.get$code".into(), (Ty::Num, Repr::F64));
+            self.body.self_class = Some("DOMException".into());
+            let recv = self.body.new_local(Ty::Class("DOMException".into()), Repr::F64, Some("this".into()));
+            self.body.params.push(recv);
+            let entry = self.fresh();
+            self.start_entry(entry);
+            let result = self.rt_call("ts_error_dom_code", vec![Operand::Copy(Place::Local(recv))], Ty::Num, Repr::F64);
+            let result = self.into_temp(result, Ty::Num, Repr::F64);
+            self.terminate(Term::Return(Some(result)));
+            out.push(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))));
+            self.swap_in(saved);
+        }
         let mut strings: Vec<_> = self.a.error_string_methods.iter().collect();
         strings.sort_by(|a, b| a.0.cmp(b.0));
         for (symbol, class) in strings {

@@ -16,7 +16,7 @@
 # than transforming them and `--experimental-transform-types`, which generated
 # the code an enum needs, was removed. `just conformance` says so per file rather
 # than dropping node from the comparison quietly, which is what it used to do.
-node = "26.8.1"
+node = "26.9.0"
 
 # The second engine, and pinned for the same reason as the first. bun is
 # JavaScriptCore, which writes its own messages for a shared failure:

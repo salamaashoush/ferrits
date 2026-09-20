@@ -35,6 +35,14 @@ own type, so `resolve` has to pack them the way that type unpacks them.
 `1.0` has a low bit of zero, and every one of them settled `false` however it
 was resolved; `tests/conformance/async_values.ts` covers each width.
 
+When a producer's operations table proves its concrete value type, consumption
+uses ordinary structural widening rather than an exact-descriptor assertion.
+Dynamic values still take checked narrowing. `promise_all_void_views.ts` covers
+shared object identity alongside `Promise<void>[]`; void results need no
+conversion callback, but their arrays use the same eight-byte slots across
+construction, growth and combinators. `void_array_storage.ts` covers copying
+between those producers and observing undefined values.
+
 An `async` lambda is a coroutine with a frame carrying the environment in slot
 zero and a spawner under the name the caller reaches. An exception that would
 leave a coroutine through a `finally` with nothing catching under it is turned
@@ -64,6 +72,13 @@ it with itself. Whether a step ended the body rides in four bytes of padding
 and a test, so the enclosing body parks and resumes as it does anywhere else,
 and the same lowering serves a `ReadableStream`, a readline interface, a
 `Readable` and a directory, which `Builder::async_steps` lists once.
+
+Each queued step retains its generator until settlement, independently of the
+iterator reference that requested it. Active pump calls hold temporary references
+while releasing completed requests. Another `next()` queues behind a parked task;
+only settlement of its awaited promise can resume that task.
+`tests/conformance/async_generator_pending_lifetime.ts` covers pending temporary
+iterators, queued fulfillment/rejection, finalizers and ignored step promises.
 
 `yield*` is a loop around the inner source, over a generator, an async
 generator, an array, a set, an iterator or a string. A `yield` converts to the
@@ -152,6 +167,12 @@ The poller, the threadpool and what each phase does with a descriptor are
 
 `AbortController` and `AbortSignal` are the surface, exactly standard, so
 `tests/conformance/cancellation.ts` matches node, bun and `tsc --strict`.
+Native abort watchers run in registration order. Removing a pending watcher
+during an earlier callback prevents it from running; self-removal is constant
+time. Removed slots are compacted stably on registration rather than swapped,
+so removal cannot reorder surviving operations. `runtime/tests/signal_watch_test.c`
+checks peer removal, nested abort, registration order and registration churn.
+
 `AbortSignal.abort` and `AbortSignal.any` are built. `any` is a list of
 sources each holding the other end, so a source cannot be freed while something
 derived from it is alive and there is no cycle. Its order is the standard's: an
@@ -194,6 +215,33 @@ the output and exit status to agree. The group's join is the one place left
 that drives a nested loop from a call, which is listed below.
 
 ## What holds it
+
+Native platform work can register a per-loop source with
+`tsi_loop_source_new`. A source polls nonblocking and returns its next deadline
+or disarms itself until explicitly scheduled. It owns its context until removal,
+supports ref/unref, and can remove itself safely while running. Deadlines bound
+both ordinary loop waits and explicit frame pumping; an unreferenced timer still
+fires when another source keeps the loop alive.
+
+After each source callback, the scheduler drains microtasks and resumes a
+nonblocking poll/check/timer turn before another source. A source returning zero
+therefore cannot starve sockets, immediates or timers. The source callback must
+settle/queue runtime work rather than directly invoke application callbacks.
+`runtime/tests/loop_source_test.c` covers removal and registration during callbacks,
+deadline overrides, references, promise settlement and native/frame fairness.
+
+`runtime/frame.c` builds one-shot frame waits on those sources. Native waits
+retain fractional deadlines; browser waits disarm until the host animation frame
+arrives. Removing a running source defers its context destructor, so delivery can
+close a window or register a successor without invalidating the active callback.
+Raylib's `frameGap` and the shared window API use this same provider.
+
+Linux poll waits use `epoll_pwait2` through the syscall ABI, without requiring a
+newer glibc symbol. An ENOSYS result is cached per thread; older kernels instead
+wait precisely on the epoll descriptor with `ppoll`, then drain ready events with
+a nonblocking epoll call. EINTR retries retain the original deadline, and a single
+kernel wait is bounded before converting to a timespec. `runtime/tests/poll_test.c`
+checks the fractional timespec, fallback, interruption and readiness paths.
 
 `tests/leaks/` runs every case at two sizes and `just leaks` fails when
 `live=` differs; `tests/exit_status/` is checked on exit status alone, because

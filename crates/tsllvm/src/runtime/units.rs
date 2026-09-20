@@ -281,18 +281,10 @@ pub fn runtime_units(
         let flags = if name == "sqlite.c" { &runtime_sqlite } else { cflags };
         units.push(Unit::new(p, name, flags));
     }
-    // raylib takes the vendor flags and four defines of its own: which platform
-    // backend `rcore.c` compiles in, which GL profile `rlgl.h` targets, and
-    // which window system GLFW builds against. Without the first two it
-    // compiles to a library with no platform at all, and `rglfw.c` refuses
-    // outright with "Cannot disable Wayland and X11 at the same time".
-    //
     // `-fno-strict-aliasing` is raylib's own Makefile's and stays: its image
     // and mesh code reads the same buffer through more than one element type.
-    // Wayland is not built. It needs `wayland-scanner` and the protocol XML at
-    // build time, which is a code generator this project would have to carry
-    // and run; X11 through XWayland is what a Wayland session gives a program
-    // that asks for X11, and that is what this does today.
+    // The native SDL adapter shares window ownership with the platform layer;
+    // only its GL context and rendering state belong to raylib.
     // Under the browser the platform is `PLATFORM_WEB`, whose file the
     // vendored tree does not carry: `rcore.c` includes it by a relative
     // name, finds nothing beside itself, and takes `runtime/browser/`'s,
@@ -312,7 +304,7 @@ pub fn runtime_units(
             "-DMA_ENABLE_CUSTOM".to_string(),
         ]
     } else {
-        vec!["-DPLATFORM_DESKTOP_GLFW".to_string(), "-DGRAPHICS_API_OPENGL_33".to_string(), "-D_GLFW_X11".to_string()]
+        vec!["-DPLATFORM_DESKTOP_SDL".to_string(), "-DUSING_SDL3_PROJECT".to_string(), "-DGRAPHICS_API_OPENGL_33".to_string()]
     };
     let raylib_flags: Vec<String> = vendor_flags
         .iter()
@@ -328,18 +320,11 @@ pub fn runtime_units(
             "-w".to_string(),
         ])
         .collect();
-    // `rglfw.c` defines `_GNU_SOURCE` itself, guarded on not already having
-    // one, and then warns that ours redefined it. It is the one raylib unit
-    // that wants the macro left alone, which is what raylib's own Makefile
-    // says too.
-    let rglfw_flags: Vec<String> =
-        raylib_flags.iter().filter(|f| *f != "-D_GNU_SOURCE").cloned().collect();
     let sqlite_flags: Vec<String> =
         vendor_flags.iter().cloned().chain(SQLITE_DEFINES.iter().map(|d| (*d).into())).collect();
     for (i, p) in vendored.iter().enumerate() {
         let name = VENDOR_UNITS[i];
         let flags = match name {
-            "vendor/raylib/rglfw.c" => &rglfw_flags,
             n if n.starts_with("vendor/raylib/") || n.starts_with("vendor/raygui/") => {
                 &raylib_flags
             }
@@ -398,25 +383,12 @@ pub fn runtime_units(
     // The data is not here. It is sliced to the program that asked for it, so
     // it is compiled beside that program's own object rather than shared: the
     // archive is one per machine and the package is one per program.
-    // raylib reaches the window system's own headers, `X11/Xlib.h` on Linux
-    // and Cocoa on macOS, and those belong to the machine rather than to any
-    // compiler: zig bundles a libc for every target it knows and no target's
-    // X11. So a cross build leaves them out, and `gl_libraries` refuses a
-    // program that reaches one by name rather than letting the link say it
-    // eight hundred symbols later.
-    // The browser is the one target away from this machine that raylib is
-    // built for: WebGL is the driver, the page is the window system and Web
-    // Audio the sound card, so the units come back, minus GLFW, which is the
-    // desktop's window system.
-    if tc.cross() {
-        let browser = tc.wasm.as_ref().is_some_and(|w| w.browser);
+    // Native cross builds still need a target SDL/GL SDK. Browser graphics use
+    // the page's platform adapter and do not link the native window system.
+    if tc.cross() && !browser {
         units.retain(|u| {
-            if browser {
-                u.name != "vendor/raylib/rglfw.c"
-            } else {
-                let n = u.obj.as_str();
-                !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
-            }
+            let n = u.obj.as_str();
+            !u.name.starts_with("window_") && !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
         });
     }
     // The page's own units, which every build that is not a page leaves out.
@@ -482,6 +454,7 @@ pub fn wasm_absent_vendor(w: &Wasm) -> impl Iterator<Item = &'static str> {
 /// signals, no terminal, and no threads outside the threaded triple. So
 /// everything below is one of those, or a library that is.
 pub const WASM_ABSENT: &[(&str, &str)] = &[
+    ("window_sdl.c", "native SDL windows are not available in WebAssembly"),
     ("child.c", "`node:child_process`: WASI has no `fork` and no `posix_spawn`"),
     ("pty.c", "a pseudo-terminal: WASI has no terminal"),
     ("tui.c", "`tsllvm:tui`: WASI has no terminal to put in raw mode"),
@@ -502,6 +475,9 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
 /// wants a driver and a window system, which a WASI runtime has neither of
 /// and a page has both of, WebGL and the canvas.
 pub const WASI_ABSENT_GFX: &[(&str, &str)] = &[
+    ("window_api.c", "`tsllvm:window`: WASI has no window host"),
+    ("webgpu.c", "`tsllvm:webgpu`: WASI has no GPU host"),
+    ("webgpu_web.c", "`tsllvm:webgpu`: WASI has no GPU host"),
     ("gfx.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
     ("gfx_core.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
     ("gfx_shapes.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
@@ -559,7 +535,7 @@ pub const BROWSER_ABSENT: &[(&str, &str)] = &[
 /// answers the two entry points it would have. `driver::wasm_refusal` reads
 /// what a unit here defines and takes those names back off the absent list,
 /// so a program that fetches is refused under preview 1 and built here.
-pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "ws_web.c", "dom.c", "dom_api.c"];
+pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "ws_web.c", "dom.c", "dom_api.c", "webgpu_web.c"];
 
 /// The vendored directories no WASI build carries.
 pub const WASM_ABSENT_VENDOR: &[&str] = &["vendor/raylib/", "vendor/raygui/", "vendor/termbox2/"];
@@ -588,11 +564,12 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 88] = [
+pub const RUNTIME_UNITS: [&str; 93] = [
+    "webgpu.c", "webgpu_web.c",
     "core.c", "cycle.c", "atomics.c", "text.c", "symbol.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "formdata.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "message.c", "http.c", "httpc.c", "fetch_web.c", "dom.c", "dom_api.c", "ws.c", "ws_web.c", "sse.c", "eventsource.c",
-    "url.c", "querystring.c", "json.c", "async.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
+    "url.c", "querystring.c", "json.c", "async.c", "frame.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "wasi1.c", "wasi2.c", "wasi3.c", "wasi3_http.c", "wasi3_send.c", "tui.c", "pty.c", "assert.c",
     // The structured clone's runtime half: the memo, and the three array
     // shapes. Its own unit because `structuredClone` is a global a program
@@ -655,7 +632,7 @@ pub const RUNTIME_UNITS: [&str; 88] = [
     // by `runtime/vendor/raylib/genshim.py`, with the hand-written half in
     // front of them: 568 wrappers nobody should read and 23 that had to be
     // written.
-    "gfx.c", "gfx_core.c", "gfx_shapes.c", "gfx_textures.c", "gfx_text.c",
+    "window_sdl.c", "window_api.c", "gfx.c", "gfx_core.c", "gfx_shapes.c", "gfx_textures.c", "gfx_text.c",
     "gfx_models.c", "gfx_audio.c",
     // rlgl, raylib's own OpenGL abstraction, and raygui, its immediate-mode
     // UI. Both are libraries raylib ships beside itself and both are bound by
@@ -670,7 +647,7 @@ pub const RUNTIME_UNITS: [&str; 88] = [
 /// turning a single warning off for everyone to accommodate it would be worse.
 /// The standard, the optimisation level and `-flto` are still the same, so the
 /// object is the same kind of object every other unit produces.
-pub const VENDOR_UNITS: [&str; 64] = [
+pub const VENDOR_UNITS: [&str; 63] = [
     "vendor/picohttpparser/picohttpparser.c",
     // zlib-ng, which is `node:zlib` and HTTP content encoding.
     //
@@ -713,14 +690,9 @@ pub const VENDOR_UNITS: [&str; 64] = [
     // the one unit that asks it for the implementation; see the NOTICE beside
     // it for the two patches the vendored copy carries.
     "vendor/termbox2/termbox2.c",
-    // raylib, which is `tsllvm:gfx`. Seven units, zlib licence, pure C: no
+    // raylib, which is `tsllvm:gfx`. Six units, zlib licence, pure C: no
     // libstdc++, which is what makes it compatible with a runtime that goes
     // out of its way not to link one.
-    //
-    // What is vendored is the desktop GLFW platform and nothing else: no
-    // Android, DRM, RGFW, SDL, web or win32 `rcore`, no Wayland or Win32 half
-    // of GLFW, no GLES loader and no software rasteriser. 15 MB of raylib's
-    // `src/` became 11, and 1.9 of it compressed into this binary.
     //
     // Every `SUPPORT_FILEFORMAT_*` in `config.h` is on, which is the opposite
     // trim and deliberate: the formats are code that is already vendored, and
@@ -729,7 +701,6 @@ pub const VENDOR_UNITS: [&str; 64] = [
     "vendor/raylib/rcore.c", "vendor/raylib/rshapes.c",
     "vendor/raylib/rtextures.c", "vendor/raylib/rtext.c",
     "vendor/raylib/rmodels.c", "vendor/raylib/raudio.c",
-    "vendor/raylib/rglfw.c",
     // raygui, which is `tsllvm:gfx/gui`. One header, 61 controls, and the
     // reason a tool with a properties panel is a hundred lines of TypeScript.
     // A vendored unit rather than one of ours, so raygui's own warnings are

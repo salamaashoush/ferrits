@@ -19,6 +19,13 @@ use super::super::*;
 
 members! {
     "tsllvm:gfx/raw/core" {
+        // A deferred frame wait through the shared window scheduler. Native
+        // waits use fractional deadlines without pumping inside this call;
+        // browser waits use the next animation frame. Both leave timers and
+        // sockets on the existing event loop.
+        fn frameGap(Num) -> (Promise<Void>) =
+            Lower::Rt("ts_loop_frame_gap", &[At(0)]);
+
         // The event loop, pumped for at most this many milliseconds. This is
         // what lets a frame loop and the rest of a program share one thread
         // without either giving anything up: a readable socket wakes it the
@@ -30,15 +37,6 @@ members! {
         // declared here because `lib/@tsllvm/gfx/loop.ts` is what calls it.
         fn pumpLoop(Num) -> Void =
             Lower::Rt("ts_loop_pump", &[At(0)]);
-
-        // The rest of the frame, as a promise. On a desktop it is `pumpLoop` for
-        // what is left of the frame and a promise already settled; in a browser
-        // nothing may wait, so it is the promise the next animation frame
-        // settles, and the frame after it is drawn at the display's own time.
-        // `lib/@tsllvm/gfx/loop.ts` awaits it once a frame, and that one `await`
-        // is what lets one loop serve both hosts.
-        fn frameGap(Num) -> (Promise<Void>) =
-            Lower::Rt("ts_loop_frame_gap", &[At(0)]);
 
         // Whether a window is open, which `windowShouldClose` cannot answer
         // before one is: raylib returns true there and a frame loop written

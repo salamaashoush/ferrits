@@ -7,12 +7,8 @@
 // lives in, the window a struct too big to flatten travels through, and the
 // twenty-one entry points whose C shape has no TypeScript shape.
 //
-// **The frame loop is not here.** raylib's own is `while (!WindowShouldClose())`,
-// which blocks, and this runtime already has an event loop with promises and
-// timers on it. `lib/@tsllvm/gfx/loop.ts` is the answer: a frame is a `setTimeout`
-// callback, so a draw at 60fps and a pending `fetch` interleave the way two
-// timers do, and nothing here has to be `LOOP`. See that file for the
-// measurement and for what vsync costs.
+// Frame waiting belongs to the shared provider in frame.c, not the renderer.
+// lib/@tsllvm/gfx/loop.ts owns only raylib's drawing callbacks and pacing policy.
 
 #include "collections.h"
 #include "except.h"

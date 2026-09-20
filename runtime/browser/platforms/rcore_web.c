@@ -463,4 +463,4 @@ int InitPlatform(void) {
   return 0;
 }
 
-void ClosePlatform(void) {}
+void ClosePlatform(void) { tsi_web_canvas_close(); }

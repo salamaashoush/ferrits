@@ -31,9 +31,26 @@ impl Builder<'_> {
             } else { Operand::Const(Const::Bool(true)) };
         };
         let mut answer = Operand::Const(Const::Bool(false));
-        for (member, _, tag) in slots {
+        for (member, slot, tag) in slots {
             let test = match member {
                 Ty::Described => RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::ArrayBufferView, tag },
+                Ty::Iface(_) => {
+                    let result = self.temp(Ty::Bool, Repr::Int);
+                    self.emit(StmtKind::Assign(Place::Local(result), RValue::Use(Operand::Const(Const::Bool(false)))));
+                    let seen = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
+                    let matches = self.into_temp(
+                        RValue::Binary(BinOp::Eq, seen, Operand::Const(Const::Int(i64::from(tag)))), Ty::Bool, Repr::Int);
+                    let (have, done) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: matches, then: have, else_: done });
+                    self.start(have);
+                    let witness = self.into_temp(RValue::SumGet { value: value.clone(), ty: member.clone(), slot },
+                        member.clone(), Repr::F64);
+                    let actual = self.array_buffer_view_test(witness, &member);
+                    self.emit(StmtKind::Assign(Place::Local(result), RValue::Use(actual)));
+                    self.terminate(Term::Goto(done));
+                    self.start(done);
+                    RValue::Use(Operand::Copy(Place::Local(result)))
+                }
                 Ty::TypedArray(_) | Ty::DataView => {
                     let seen = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
                     RValue::Binary(BinOp::Eq, seen, Operand::Const(Const::Int(i64::from(tag))))

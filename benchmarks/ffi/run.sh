@@ -65,5 +65,5 @@ column() {
 printf "%-10s %12s   %s\n" caller "ns/call" check
 column "C" "$work/c"
 column tsllvm "$work/a"
-[ -n "$NODE" ] && column node "$NODE" --experimental-ffi --no-warnings benchmarks/ffi/bench.mjs
+[ -n "$NODE" ] && column node "$NODE" --no-warnings benchmarks/ffi/bench.mjs
 command -v bun >/dev/null && column "bun:ffi" bun "$work/bun.js"

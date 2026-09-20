@@ -989,6 +989,23 @@ page's own `fetch`; and WebGL 2 behind the 94, with objects in a table since Web
 objects where GL hands out integers. That is miniquad's shape and wasm-bindgen's, with
 nothing between the module and the page but what the module imports.
 
+Generated DOM imports take a caller-owned error slot. The page catches browser
+exceptions into a length-delimited packet, and C checks the slot before wrapping
+any result. C then raises through the existing runtime unwinder, after the
+JavaScript import has returned. Each nested call owns its slot; successful calls
+need no second import or error allocation. The generator marks these wrappers as
+throwing rather than `NOUNWIND` and chooses temporary names that cannot shadow
+WebIDL parameters such as `error`.
+
+The packet keeps a built-in class tag separate from the mutable display name:
+a DOMException named `SyntaxError` is not a JavaScript `SyntaxError`. Name and
+message strings keep their lengths, including embedded NULs. Promise rejection
+uses the same packet without the old fixed-size truncation. Failed callback
+registration copies the error before releasing callback references; failed
+removal retains the registration so it can be retried. `tests/browser/dom_exceptions.ts`
+and `dom_catch.ts` exercise catches, finally blocks, reentrancy and callback cleanup
+through compiled browser code; `tests/browser/host.mjs` tests the host boundary.
+
 **The loop is the page's.** A page cannot wait, and the runtime's loop was a
 turn around a wait. Its re-entrant half already existed, `ts_loop_pump(0)`
 being everything ready now and every timer due and never a wait, and the

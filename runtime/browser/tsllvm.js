@@ -31,6 +31,12 @@
 // is told so by name rather than given a stack another is using.
 const STACK_BYTES = 1 << 20;
 const STACKS = 8;
+const CANVAS_OWNER = Symbol.for("tsllvm.canvas.owner");
+const CANVAS_TRANSITIONS = Symbol.for("tsllvm.canvas.transitions");
+const CANVAS_MODES = {
+  fullscreen: ["fullscreenElement", "requestFullscreen", "exitFullscreen", "fullscreenchange", "fullscreenerror"],
+  pointerLock: ["pointerLockElement", "requestPointerLock", "exitPointerLock", "pointerlockchange", "pointerlockerror"],
+};
 
 const ERRNO = { SUCCESS: 0, E2BIG: 1, EBADF: 8, EEXIST: 20, EINVAL: 28, EISDIR: 31, ENOENT: 44, ENOSYS: 52,
   ENOTDIR: 54, ENOTEMPTY: 55, ENOTSUP: 58, ENOTCAPABLE: 76 };
@@ -52,6 +58,8 @@ class Host {
     this.args = options.args ?? argsFromQuery();
     this.env = options.env ?? { TZ: Intl.DateTimeFormat().resolvedOptions().timeZone };
     this.canvas = options.canvas ?? null;
+    this.canvases = new Set();
+    this.gfxOwner = null;
     this.outputElement = options.output ?? null;
     this.memory = null;
     this.exports = null;
@@ -75,7 +83,6 @@ class Host {
     this.freeLocations = [];
     this.uniformsOf = new Map();
     this.deletedProgram = 0;
-    this.frameRequested = false;
     this.audio = null;
     this.fetches = new Map();
     this.values = [null];
@@ -157,7 +164,7 @@ class Host {
     // own and a program that reaches no `tsllvm:dom` never fetches it.
     const module = await WebAssembly.compileStreaming(fetch(this.url));
     if (WebAssembly.Module.imports(module).some((i) => i.module === "dom")) {
-      imports.dom = this.observing((await import("./tsllvm-dom.js")).imports(this));
+      imports.dom = this.checked(this.observing((await import("./tsllvm-dom.js")).imports(this)), ["js_drop"]);
     }
     const instance = await WebAssembly.instantiate(module, imports);
     this.syncExports = instance.exports;
@@ -359,7 +366,7 @@ class Host {
     if (!this.jspi) why = "this browser has no JavaScript Promise Integration, so a nested wait cannot be suspended";
     else if (this.stackless > 0) why = "more nested waits at once than the page has stacks for, and two cannot share one";
     else if (this.depth > 1) why = "a nested wait inside a listener the program dispatched itself";
-    else if (this.pending === 0 && this.timer === null && ms < 0 && this.listeners.size === 0 && this.armed.size === 0) why = "nothing the page holds could settle it";
+    else if (this.pending === 0 && this.timer === null && ms < 0 && !this.interactive()) why = "nothing the page holds could settle it";
     if (why !== null) {
       if (!this.saidNoJspi) {
         this.saidNoJspi = true;
@@ -447,6 +454,14 @@ class Host {
 
   // ------------------------------------------------------------------ loop
 
+  interactive() {
+    if (this.windowWakeQueued) return true;
+    if (this.armed.size) return true;
+    for (const listener of this.listeners.values()) if (!listener.owner) return true;
+    for (const owner of this.canvases) if (owner.refed) return true;
+    return false;
+  }
+
   schedule(ms) {
     if (this.trace === "loop") this.say(`[loop] schedule ${ms} pending=${this.pending} armed=${this.armed.size}`);
     if (this.finished) return;
@@ -457,7 +472,7 @@ class Host {
     if (ms < 0) {
       // Event listeners and observations keep an interactive page callable
       // after its initial work has returned.
-      if (this.pending === 0 && this.armed.size === 0 && this.listeners.size === 0) this.finish(0);
+      if (this.pending === 0 && !this.interactive()) this.finish(0);
       return;
     }
     this.timer = setTimeout(() => this.tick(), ms);
@@ -473,13 +488,19 @@ class Host {
     this.finished = true;
     this.exitCode = code;
     if (this.timer !== null) clearTimeout(this.timer);
-    for (const id of this.listeners.keys()) {
-      this.unlisten(0, "", id);
-      this.exports.tsllvm_dom_forget(id);
+    for (const owner of this.canvases) {
+      try { this.closeCanvas(owner); }
+      catch (error) { console.error(error); }
     }
-    for (const id of this.frames.keys()) {
+    for (const [id, listener] of this.listeners) {
+      // A pending browser grant still needs undoing after module exit.
+      if (listener.transition) continue;
+      this.unlisten(0, "", id);
+      if (!listener.owner) this.exports.tsllvm_dom_forget(id);
+    }
+    for (const [id, frame] of this.frames) {
       this.cancelFrame(id);
-      this.exports.tsllvm_dom_forget(id);
+      if (frame.dom) this.exports.tsllvm_dom_forget(id);
     }
     for (const obj of this.armed.keys()) {
       const idx = this.hold(obj);
@@ -971,19 +992,8 @@ class Host {
   tsllvm() {
     const self = this;
     return {
-      request_frame: () => {
-        if (self.frameRequested) return;
-        self.frameRequested = true;
-        self.pending++;
-        requestAnimationFrame(() => {
-          self.frameRequested = false;
-          self.pending--;
-          self.guard(() => {
-            self.exports.tsllvm_frame();
-            return self.turn();
-          });
-        });
-      },
+      ...this.checked(this.windowImports()),
+      ...this.checked(this.gpuImports()),
       wait: self.jspi ? new WebAssembly.Suspending((ms) => self.wait(ms)) : (ms) => self.wait(ms),
       canvas_init: (width, height, scale) => self.canvasInit(width, height, scale) ? 1 : 0,
       canvas_size: (wp, hp) => {
@@ -992,6 +1002,7 @@ class Host {
         v.setInt32(hp, self.canvas ? self.canvas.height : 0, true);
       },
       canvas_resize: (width, height, scale) => self.canvasResize(width, height, scale),
+      canvas_close: () => self.canvasClose(),
       screen_size: (wp, hp) => {
         const v = self.view();
         v.setInt32(wp, screen.width, true);
@@ -1000,17 +1011,13 @@ class Host {
       device_pixel_ratio: () => window.devicePixelRatio || 1,
       set_title: (ptr) => { document.title = self.cstr(ptr); },
       fullscreen: (on) => {
-        if (!self.canvas) return;
-        if (on) self.canvas.requestFullscreen?.().catch(() => {});
-        else if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+        if (self.gfxOwner) self.canvasMode(self.gfxOwner, "fullscreen", on !== 0).catch(() => {});
       },
       cursor_show: (shown) => {
         if (self.canvas) self.canvas.style.cursor = shown ? self.cursorName : "none";
       },
       cursor_lock: (locked) => {
-        if (!self.canvas) return;
-        if (locked) self.canvas.requestPointerLock?.();
-        else if (document.pointerLockElement) document.exitPointerLock?.();
+        if (self.gfxOwner) self.canvasMode(self.gfxOwner, "pointerLock", locked !== 0).catch(() => {});
       },
       cursor_kind: (kind) => {
         self.cursorName = CURSORS[kind] ?? "default";
@@ -1050,7 +1057,1031 @@ class Host {
     };
   }
 
+  gpuImports() {
+    const object = handle => {
+      const value = this.value(handle);
+      if (!value) throw new TypeError("the WebGPU object is unavailable");
+      return value;
+    };
+    const texts = (ptr, count) => {
+      const view = this.view(), base = ptr >>> 0;
+      return Array.from({ length: count }, (_, i) =>
+        this.text(view.getUint32(base + i * 8, true), view.getInt32(base + i * 8 + 4, true)));
+    };
+    const numbers = (ptr, count) => {
+      const view = this.view(), base = ptr >>> 0;
+      return Array.from({ length: count }, (_, i) => view.getFloat64(base + i * 8, true));
+    };
+    const imageCopy = (texture, aspect, mipLevel, x, y, z) => ({
+      texture: object(texture), aspect, mipLevel, origin: { x, y, z },
+    });
+    const bufferLayout = (offset, bytesPerRow, hasBytesPerRow, rowsPerImage, hasRowsPerImage) => ({
+      offset, bytesPerRow: hasBytesPerRow ? bytesPerRow : undefined,
+      rowsPerImage: hasRowsPerImage ? rowsPerImage : undefined,
+    });
+    const pipelinePromise = pending => {
+      const result = Promise.prototype.then.call(Promise.resolve(pending),
+        pipeline => ({ pipeline, errorMessage: "", errorReason: "" }),
+        error => {
+          if (typeof GPUPipelineError === "undefined" || !(error instanceof GPUPipelineError)) throw error;
+          return { pipeline: null, errorMessage: error.message, errorReason: error.reason };
+        });
+      return this.promise(result, "obj");
+    };
+    const canvasLease = (handle, open = true) => {
+      const lease = object(handle);
+      if (lease.host !== this || lease.released || lease.owner?.host !== this)
+        throw new TypeError("the GPU canvas context is unavailable");
+      if (open && (lease.owner.closed || this.finished))
+        throw new DOMException("the GPU canvas window is closed", "InvalidStateError");
+      return lease;
+    };
+    return {
+      gpu_canvas: handle => this.gpuCanvasAcquire(object(handle)),
+      gpu_canvas_configure: (handle, descriptor) => {
+        const lease = canvasLease(handle);
+        lease.context.configure(object(descriptor));
+        lease.lastTexture = null;
+        lease.generation++;
+        if (lease.owner.closed || lease.released || this.finished) {
+          try { this.gpuCanvasUnconfigure(lease); }
+          catch (error) { console.error(error); }
+          throw new DOMException("the GPU canvas window closed during configuration", "InvalidStateError");
+        }
+      },
+      gpu_canvas_unconfigure: handle => this.gpuCanvasUnconfigure(canvasLease(handle, false)),
+      gpu_canvas_generation: handle => {
+        const lease = canvasLease(handle);
+        this.gpuCanvasTexture(lease);
+        return lease.generation;
+      },
+      gpu_canvas_texture: handle => this.hold(this.gpuCanvasTexture(canvasLease(handle))),
+      gpu_canvas_drop: handle => this.gpuCanvasDrop(object(handle)),
+      gpu_descriptor_new: array => this.hold(array ? [] : Object.create(null)),
+      gpu_descriptor_number: (handle, key, keyLength, value) => { object(handle)[this.text(key, keyLength)] = value; },
+      gpu_descriptor_boolean: (handle, key, keyLength, value) => { object(handle)[this.text(key, keyLength)] = value !== 0; },
+      gpu_descriptor_text: (handle, key, keyLength, value, valueLength) => {
+        object(handle)[this.text(key, keyLength)] = this.text(value, valueLength);
+      },
+      gpu_descriptor_object: (handle, key, keyLength, child) => {
+        object(handle)[this.text(key, keyLength)] = child === 0 ? null : object(child);
+      },
+      gpu_descriptor_push: (handle, child) => object(handle).push(child === 0 ? null : object(child)),
+      gpu_descriptor_push_text: (handle, value, length) => object(handle).push(this.text(value, length)),
+      gpu_instance: () => {
+        if (typeof navigator === "undefined" || !navigator.gpu)
+          throw new DOMException("WebGPU is unavailable", "NotSupportedError");
+        return this.hold(navigator.gpu);
+      },
+      gpu_request_adapter: (handle, power, powerLength, fallback, level, levelLength) => {
+        const options = { forceFallbackAdapter: fallback !== 0, featureLevel: this.text(level, levelLength) };
+        if (powerLength) options.powerPreference = this.text(power, powerLength);
+        return this.promise(object(handle).requestAdapter(options), "obj");
+      },
+      gpu_adapter_text: (handle, field) => {
+        const name = ["vendor", "architecture", "device", "description"][field];
+        if (name === undefined) throw new RangeError("invalid GPU adapter information field");
+        return this.give(object(handle).info[name]);
+      },
+      gpu_adapter_fallback: handle => Number(object(handle).info.isFallbackAdapter),
+      gpu_feature_names: (handle, wgsl) => this.giveStrings(Array.from(wgsl
+        ? object(handle).wgslLanguageFeatures : object(handle).features)),
+      gpu_limit: (handle, name, length) => {
+        const value = object(handle).limits[this.text(name, length)];
+        if (typeof value !== "number") throw new TypeError("unknown WebGPU limit");
+        return value;
+      },
+      gpu_adapter_number: (handle, field) => {
+        const name = ["subgroupMinSize", "subgroupMaxSize"][field];
+        if (name === undefined) throw new RangeError("invalid GPU adapter numeric field");
+        const value = object(handle).info[name];
+        if (typeof value !== "number")
+          throw new DOMException("GPU adapter numeric information is unavailable", "NotSupportedError");
+        return value;
+      },
+      gpu_preferred_format: handle => this.give(object(handle).getPreferredCanvasFormat()),
+      gpu_features: (strings, count) => {
+        const view = this.view(), base = strings >>> 0;
+        const features = Array.from({ length: count }, (_, i) =>
+          this.text(view.getUint32(base + i * 8, true), view.getInt32(base + i * 8 + 4, true)));
+        return this.hold(features);
+      },
+      gpu_limits: (strings, values, count) => {
+        const view = this.view(), base = strings >>> 0, numbers = values >>> 0;
+        const limits = Object.create(null);
+        for (let i = 0; i < count; i++) {
+          const name = this.text(view.getUint32(base + i * 8, true), view.getInt32(base + i * 8 + 4, true));
+          limits[name] = view.getFloat64(numbers + i * 8, true);
+        }
+        return this.hold(limits);
+      },
+      gpu_request_device: (handle, label, length, features, limits, queueLabel, queueLength) =>
+        this.promise(object(handle).requestDevice({ label: this.text(label, length),
+          requiredFeatures: object(features), requiredLimits: object(limits),
+          defaultQueue: { label: this.text(queueLabel, queueLength) },
+        }), "obj"),
+      gpu_queue: handle => this.hold(object(handle).queue),
+      gpu_set_label: (handle, label, length) => { object(handle).label = this.text(label, length); },
+      gpu_destroy: handle => object(handle).destroy(),
+      gpu_create_buffer: (handle, label, length, size, usage, mapped) => this.hold(object(handle).createBuffer({
+        label: this.text(label, length), size, usage, mappedAtCreation: mapped !== 0,
+      })),
+      gpu_create_texture: (device, text, numeric, formats) => {
+        const [label, dimension, format, textureBindingViewDimension] = texts(text, 4);
+        const [width, height, depthOrArrayLayers, mipLevelCount, sampleCount, usage] = numbers(numeric, 6);
+        return this.hold(object(device).createTexture({ label, size: { width, height, depthOrArrayLayers },
+          mipLevelCount, sampleCount, dimension, format, usage, viewFormats: object(formats),
+          textureBindingViewDimension: textureBindingViewDimension || undefined,
+        }));
+      },
+      gpu_texture_view: (texture, text, numeric) => {
+        const [label, format, dimension, aspect, swizzle] = texts(text, 5);
+        const [baseMipLevel, mipLevelCount, hasMipLevelCount, baseArrayLayer, arrayLayerCount, hasArrayLayerCount, usage] = numbers(numeric, 7);
+        return this.hold(object(texture).createView({ label, format: format || undefined,
+          dimension: dimension || undefined, aspect, swizzle, baseMipLevel, baseArrayLayer, usage,
+          mipLevelCount: hasMipLevelCount ? mipLevelCount : undefined,
+          arrayLayerCount: hasArrayLayerCount ? arrayLayerCount : undefined,
+        }));
+      },
+      gpu_create_sampler: (device, text, numeric) => {
+        const [label, addressModeU, addressModeV, addressModeW, magFilter, minFilter, mipmapFilter, compare] = texts(text, 8);
+        const [lodMinClamp, lodMaxClamp, maxAnisotropy] = numbers(numeric, 3);
+        return this.hold(object(device).createSampler({ label, addressModeU, addressModeV, addressModeW,
+          magFilter, minFilter, mipmapFilter, compare: compare || undefined, lodMinClamp, lodMaxClamp, maxAnisotropy,
+        }));
+      },
+      gpu_texture_number: (texture, field) => {
+        const name = ["width", "height", "depthOrArrayLayers", "mipLevelCount", "sampleCount", "usage"][field];
+        if (name === undefined) throw new RangeError("invalid GPU texture information field");
+        return object(texture)[name];
+      },
+      gpu_texture_text: (texture, field) => {
+        const name = ["dimension", "format", "textureBindingViewDimension"][field];
+        if (name === undefined) throw new RangeError("invalid GPU texture information field");
+        const value = object(texture)[name];
+        return this.give(field === 2 && value === undefined ? "" : value);
+      },
+      gpu_copy_buffer_texture: (encoder, buffer, texture, aspect, aspectLength, numeric, toTexture) => {
+        const [offset, bytesPerRow, hasBytesPerRow, rowsPerImage, hasRowsPerImage,
+          mipLevel, x, y, z, width, height, depthOrArrayLayers] = numbers(numeric, 12);
+        const image = imageCopy(texture, this.text(aspect, aspectLength), mipLevel, x, y, z);
+        const data = { buffer: object(buffer), ...bufferLayout(offset, bytesPerRow, hasBytesPerRow, rowsPerImage, hasRowsPerImage) };
+        const size = { width, height, depthOrArrayLayers };
+        if (toTexture) object(encoder).copyBufferToTexture(data, image, size);
+        else object(encoder).copyTextureToBuffer(image, data, size);
+      },
+      gpu_copy_texture: (encoder, source, destination, text, numeric) => {
+        const [sourceAspect, destinationAspect] = texts(text, 2);
+        const [sourceMip, sourceX, sourceY, sourceZ, destinationMip, destinationX, destinationY, destinationZ,
+          width, height, depthOrArrayLayers] = numbers(numeric, 11);
+        object(encoder).copyTextureToTexture(imageCopy(source, sourceAspect, sourceMip, sourceX, sourceY, sourceZ),
+          imageCopy(destination, destinationAspect, destinationMip, destinationX, destinationY, destinationZ),
+          { width, height, depthOrArrayLayers });
+      },
+      gpu_write_texture: (queue, texture, aspect, aspectLength, numeric, data, length) => {
+        const [offset, bytesPerRow, hasBytesPerRow, rowsPerImage, hasRowsPerImage,
+          mipLevel, x, y, z, width, height, depthOrArrayLayers] = numbers(numeric, 12);
+        object(queue).writeTexture(imageCopy(texture, this.text(aspect, aspectLength), mipLevel, x, y, z),
+          new Uint8Array(this.memory.buffer, data >>> 0, length),
+          bufferLayout(offset, bytesPerRow, hasBytesPerRow, rowsPerImage, hasRowsPerImage),
+          { width, height, depthOrArrayLayers });
+      },
+      gpu_buffer_info: (handle, field) => {
+        const buffer = object(handle);
+        if (field === 0) return buffer.size;
+        if (field === 1) return buffer.usage;
+        if (field === 2) {
+          const state = ["unmapped", "pending", "mapped"].indexOf(buffer.mapState);
+          if (state < 0) throw new TypeError("invalid GPU buffer map state");
+          return state;
+        }
+        throw new RangeError("invalid GPU buffer information field");
+      },
+      gpu_map_async: (handle, mode, offset, size, given) =>
+        this.promise(object(handle).mapAsync(mode, offset, given ? size : undefined), "void"),
+      gpu_mapped_range: (handle, offset, size, given) =>
+        this.hold(object(handle).getMappedRange(offset, given ? size : undefined)),
+      gpu_range_size: handle => object(handle).byteLength,
+      gpu_range_copy: (handle, data, size, toHost) => {
+        const range = new Uint8Array(object(handle));
+        if (range.byteLength !== size) throw new RangeError("GPU mapped range size changed");
+        const bytes = new Uint8Array(this.memory.buffer, data >>> 0, size);
+        if (toHost) range.set(bytes);
+        else bytes.set(range);
+      },
+      gpu_unmap: handle => object(handle).unmap(),
+      gpu_write_buffer: (queue, buffer, offset, data, size) =>
+        object(queue).writeBuffer(object(buffer), offset, new Uint8Array(this.memory.buffer, data >>> 0, size)),
+      gpu_create_encoder: (handle, label, length) =>
+        this.hold(object(handle).createCommandEncoder({ label: this.text(label, length) })),
+      gpu_copy_buffer: (encoder, source, sourceOffset, destination, destinationOffset, size) =>
+        object(encoder).copyBufferToBuffer(object(source), sourceOffset, object(destination), destinationOffset, size),
+      gpu_finish: (handle, label, length) => this.hold(object(handle).finish({ label: this.text(label, length) })),
+      gpu_submit: (handle, commands, count) => {
+        const view = this.view();
+        const values = Array.from({ length: count }, (_, i) => object(view.getInt32((commands >>> 0) + i * 4, true)));
+        object(handle).submit(values);
+      },
+      gpu_work_done: handle => this.promise(object(handle).onSubmittedWorkDone(), "void"),
+      gpu_create_render_pipeline: (device, descriptor) => this.hold(object(device).createRenderPipeline(object(descriptor))),
+      gpu_render_pipeline_async: (device, descriptor) =>
+        pipelinePromise(object(device).createRenderPipelineAsync(object(descriptor))),
+      gpu_compute_pipeline_async: (device, descriptor) =>
+        pipelinePromise(object(device).createComputePipelineAsync(object(descriptor))),
+      gpu_pipeline_result: (handle, pipelinePointer) => {
+        const result = object(handle);
+        const length = this.giveStrings([result.errorMessage, result.errorReason]);
+        const pipeline = this.hold(result.pipeline);
+        try { this.view().setInt32(pipelinePointer >>> 0, pipeline, true); }
+        catch (error) { if (pipeline) this.release(pipeline); throw error; }
+        return length;
+      },
+      gpu_shader_info: shader => this.promise(object(shader).getCompilationInfo(), "obj"),
+      gpu_shader_message_count: info => object(info).messages.length,
+      gpu_shader_message: (info, index, numeric) => {
+        const item = object(info).messages[index];
+        if (!item) throw new RangeError("invalid GPU compilation message index");
+        const values = [item.length, item.lineNum, item.linePos, item.offset];
+        const length = this.giveStrings([item.message, item.type]);
+        const view = this.view(), base = numeric >>> 0;
+        values.forEach((value, i) => view.setFloat64(base + i * 8, value, true));
+        return length;
+      },
+      gpu_begin_render_pass: (encoder, descriptor) => this.hold(object(encoder).beginRenderPass(object(descriptor))),
+      gpu_create_bundle_encoder: (device, descriptor) => this.hold(object(device).createRenderBundleEncoder(object(descriptor))),
+      gpu_finish_bundle: (encoder, label, length) => this.hold(object(encoder).finish({ label: this.text(label, length) })),
+      gpu_render_set_pipeline: (encoder, pipeline) => object(encoder).setPipeline(object(pipeline)),
+      gpu_render_set_group: (encoder, index, group, offsets, count, start, length) =>
+        object(encoder).setBindGroup(index, group === 0 ? null : object(group),
+          new Uint32Array(this.memory.buffer, offsets >>> 0, count), start, length),
+      gpu_render_vertex: (encoder, slot, buffer, offset, size, given) =>
+        object(encoder).setVertexBuffer(slot, buffer === 0 ? null : object(buffer), offset, given ? size : undefined),
+      gpu_render_index: (encoder, buffer, format, length, offset, size, given) =>
+        object(encoder).setIndexBuffer(object(buffer), this.text(format, length), offset, given ? size : undefined),
+      gpu_draw: (encoder, count, instances, first, firstInstance) => object(encoder).draw(count, instances, first, firstInstance),
+      gpu_draw_indexed: (encoder, count, instances, first, baseVertex, firstInstance) =>
+        object(encoder).drawIndexed(count, instances, first, baseVertex, firstInstance),
+      gpu_draw_indirect: (encoder, buffer, offset, indexed) => {
+        if (indexed) object(encoder).drawIndexedIndirect(object(buffer), offset);
+        else object(encoder).drawIndirect(object(buffer), offset);
+      },
+      gpu_viewport: (pass, x, y, width, height, minDepth, maxDepth) => object(pass).setViewport(x, y, width, height, minDepth, maxDepth),
+      gpu_scissor: (pass, x, y, width, height) => object(pass).setScissorRect(x, y, width, height),
+      gpu_blend: (pass, r, g, b, a) => object(pass).setBlendConstant({ r, g, b, a }),
+      gpu_stencil: (pass, reference) => object(pass).setStencilReference(reference),
+      gpu_occlusion_begin: (pass, index) => object(pass).beginOcclusionQuery(index),
+      gpu_occlusion_end: pass => object(pass).endOcclusionQuery(),
+      gpu_execute_bundles: (pass, bundles, count) => {
+        const view = this.view(), base = bundles >>> 0;
+        object(pass).executeBundles(Array.from({ length: count }, (_, i) => object(view.getInt32(base + i * 4, true))));
+      },
+      gpu_render_end: pass => object(pass).end(),
+      gpu_debug: (encoder, op, text, length) => {
+        const value = object(encoder);
+        if (op === 0) value.pushDebugGroup(this.text(text, length));
+        else if (op === 1) value.popDebugGroup();
+        else if (op === 2) value.insertDebugMarker(this.text(text, length));
+        else throw new RangeError("invalid GPU debug operation");
+      },
+      gpu_clear_buffer: (encoder, buffer, offset, size, given) =>
+        object(encoder).clearBuffer(object(buffer), offset, given ? size : undefined),
+      gpu_create_query: (device, label, labelLength, type, typeLength, count) =>
+        this.hold(object(device).createQuerySet({ label: this.text(label, labelLength), type: this.text(type, typeLength), count })),
+      gpu_query_type: query => this.give(object(query).type),
+      gpu_query_count: query => object(query).count,
+      gpu_resolve_queries: (encoder, query, first, count, buffer, offset) =>
+        object(encoder).resolveQuerySet(object(query), first, count, object(buffer), offset),
+      gpu_create_pipeline_layout: (device, label, labelLength, layouts, count, immediateSize) => {
+        const view = this.view(), base = layouts >>> 0;
+        const bindGroupLayouts = Array.from({ length: count }, (_, i) => {
+          const handle = view.getInt32(base + i * 4, true);
+          return handle === 0 ? null : object(handle);
+        });
+        return this.hold(object(device).createPipelineLayout({ label: this.text(label, labelLength), bindGroupLayouts, immediateSize }));
+      },
+      gpu_create_shader: (device, label, labelLength, code, codeLength) =>
+        this.hold(object(device).createShaderModule({
+          label: this.text(label, labelLength), code: this.text(code, codeLength),
+        })),
+      gpu_create_compute_pipeline: (device, label, labelLength, shader, entry, entryLength, entryGiven, constants, layout) => {
+        const compute = { module: object(shader), constants: object(constants) };
+        if (entryGiven) compute.entryPoint = this.text(entry, entryLength);
+        return this.hold(object(device).createComputePipeline({
+          label: this.text(label, labelLength), layout: layout === 0 ? "auto" : object(layout), compute,
+        }));
+      },
+      gpu_bind_group_layout: (pipeline, index) => this.hold(object(pipeline).getBindGroupLayout(index)),
+      gpu_create_bind_group: (device, label, labelLength, layout, buffers, bindings, count) => {
+        const view = this.view(), base = buffers >>> 0, metadata = bindings >>> 0;
+        const entries = Array.from({ length: count }, (_, i) => {
+          const at = metadata + i * 32;
+          const resource = {
+            buffer: object(view.getInt32(base + i * 4, true)),
+            offset: view.getFloat64(at + 8, true),
+          };
+          if (view.getFloat64(at + 24, true)) resource.size = view.getFloat64(at + 16, true);
+          return { binding: view.getFloat64(at, true), resource };
+        });
+        return this.hold(object(device).createBindGroup({
+          label: this.text(label, labelLength), layout: object(layout), entries,
+        }));
+      },
+      gpu_begin_compute_pass: (encoder, label, labelLength, timestamps) =>
+        this.hold(object(encoder).beginComputePass({ label: this.text(label, labelLength),
+          timestampWrites: timestamps === 0 ? undefined : object(timestamps) })),
+      gpu_compute_pipeline: (pass, pipeline) => object(pass).setPipeline(object(pipeline)),
+      gpu_compute_group: (pass, index, group, offsets, count, start, length) =>
+        object(pass).setBindGroup(index, group === 0 ? null : object(group),
+          new Uint32Array(this.memory.buffer, offsets >>> 0, count), start, length),
+      gpu_dispatch: (pass, x, y, z) => object(pass).dispatchWorkgroups(x, y, z),
+      gpu_dispatch_indirect: (pass, buffer, offset) => object(pass).dispatchWorkgroupsIndirect(object(buffer), offset),
+      gpu_compute_end: pass => object(pass).end(),
+      gpu_push_error_scope: (handle, filter, length) => object(handle).pushErrorScope(this.text(filter, length)),
+      gpu_pop_error_scope: handle => this.promise(object(handle).popErrorScope(), "obj"),
+      gpu_error_info: (handle, kind) => {
+        const error = object(handle);
+        let tag;
+        if (typeof GPUValidationError !== "undefined" && error instanceof GPUValidationError) tag = 1;
+        else if (typeof GPUOutOfMemoryError !== "undefined" && error instanceof GPUOutOfMemoryError) tag = 2;
+        else if (typeof GPUInternalError !== "undefined" && error instanceof GPUInternalError) tag = 3;
+        else throw new TypeError("unrecognized WebGPU error scope result");
+        const length = this.give(error.message);
+        this.view().setFloat64(kind >>> 0, tag, true);
+        return length;
+      },
+    };
+  }
+
   // --------------------------------------------------------------- window
+
+  gpuCanvasAcquire(owner) {
+    if (owner.host !== this || owner.closed || this.finished)
+      throw new DOMException("the GPU canvas window is closed or foreign", "InvalidStateError");
+    if (owner.gpuCanvasLease)
+      throw new DOMException("the window already has a GPU canvas context", "InvalidStateError");
+    const lease = { host: this, owner, context: null, lastTexture: null, generation: 0, released: false };
+    owner.leases++;
+    owner.gpuCanvasLease = lease;
+    try {
+      lease.context = this.canvasContext(owner, "webgpu");
+      if (!lease.context) throw new DOMException("the canvas has an incompatible context", "InvalidStateError");
+      if (owner.closed || this.finished)
+        throw new DOMException("the window closed while acquiring its GPU context", "InvalidStateError");
+      return this.hold(lease);
+    } catch (error) {
+      try { this.gpuCanvasDrop(lease); }
+      catch (cleanupError) { console.error(cleanupError); }
+      if (owner.closed) owner.context = null;
+      throw error;
+    }
+  }
+
+  gpuCanvasTexture(lease) {
+    const texture = lease.context.getCurrentTexture();
+    if (lease.owner.closed || lease.released || this.finished)
+      throw new DOMException("the GPU canvas window is closed", "InvalidStateError");
+    if (lease.lastTexture !== texture) {
+      lease.lastTexture = texture;
+      lease.generation++;
+    }
+    return texture;
+  }
+
+  gpuCanvasUnconfigure(lease) {
+    try { lease.context?.unconfigure(); }
+    finally {
+      lease.lastTexture = null;
+      lease.generation++;
+    }
+  }
+
+  gpuCanvasDrop(lease) {
+    if (lease.host !== this || lease.owner?.host !== this)
+      throw new TypeError("the GPU canvas context belongs to another host");
+    if (lease.released) return;
+    lease.released = true;
+    try { this.gpuCanvasUnconfigure(lease); }
+    finally {
+      if (lease.owner.gpuCanvasLease === lease) delete lease.owner.gpuCanvasLease;
+      lease.owner.leases--;
+      this.releaseCanvas(lease.owner);
+    }
+  }
+
+  windowImports() {
+    const owner = handle => {
+      const value = this.value(handle);
+      if (!value || value.host !== this || value.closed) throw new Error("the window is closed");
+      return value;
+    };
+    return {
+      request_frame: (id, handle) => this.scheduleFrame(`runtime:${id}`, t =>
+        this.after(this.exports.tsllvm_frame(id, t - performance.now()), () => this.turn()),
+        handle === 0 ? null : owner(handle)),
+      cancel_frame: id => this.cancelFrame(`runtime:${id}`),
+      window_open: (id, width, height, title, length, options) =>
+        this.windowOpen(id, width, height, this.text(title, length), options),
+      window_close: handle => this.closeCanvas(owner(handle)),
+      window_ref: (handle, refed) => { owner(handle).refed = refed !== 0; },
+      window_backend: handle => { owner(handle); return this.give("browser"); },
+      window_capabilities: handle => {
+        const w = owner(handle);
+        const features = [0, 0, 0, 0, 0, 1,
+          document.fullscreenEnabled && typeof w.canvas.requestFullscreen === "function" ? 2 : 0,
+          typeof w.canvas.requestPointerLock === "function" ? 2 : 0,
+          typeof navigator.clipboard?.readText === "function" ? 2 : 0,
+          typeof navigator.clipboard?.writeText === "function" ? 2 : 0, 1];
+        return features.reduce((mask, value, index) => mask | (value << (index * 2)), 0);
+      },
+      window_cursor: (handle, ptr, length) => {
+        const w = owner(handle), cursor = this.text(ptr, length);
+        if (!["default", "text", "wait", "crosshair", "progress", "nwse-resize", "nesw-resize",
+          "ew-resize", "ns-resize", "move", "not-allowed", "pointer", "nw-resize", "n-resize",
+          "ne-resize", "e-resize", "se-resize", "s-resize", "sw-resize", "w-resize", "none"].includes(cursor))
+          throw new RangeError("unsupported window cursor");
+        w.canvas.style.cursor = cursor;
+      },
+      window_monitor: (handle, numbers) => {
+        owner(handle);
+        if (typeof screen === "undefined" || !screen)
+          throw new DOMException("screen information is unavailable", "NotSupportedError");
+        const { left, top, width, height, availLeft, availTop, availWidth, availHeight } = screen;
+        if (!Number.isFinite(width) || !Number.isFinite(height))
+          throw new DOMException("screen dimensions are unavailable", "NotSupportedError");
+        const positionKnown = Number.isFinite(left) && Number.isFinite(top);
+        const workAreaKnown = [availLeft, availTop, availWidth, availHeight].every(Number.isFinite);
+        const values = [0, positionKnown ? left : 0, positionKnown ? top : 0, width, height,
+          workAreaKnown ? availLeft : 0, workAreaKnown ? availTop : 0,
+          workAreaKnown ? availWidth : 0, workAreaKnown ? availHeight : 0,
+          window.devicePixelRatio, 0, 1, Number(positionKnown), Number(workAreaKnown)];
+        const length = this.give("");
+        const view = this.view();
+        values.forEach((value, index) => view.setFloat64(numbers + index * 8, value, true));
+        return length;
+      },
+      window_read: (handle, numbers, ids) => this.windowRead(owner(handle), numbers, ids),
+      window_dimension: (handle, which) => {
+        const w = owner(handle), rect = w.canvas.getBoundingClientRect();
+        return [w.width, w.height, w.canvas.width, w.canvas.height, w.scale, rect.left, rect.top][which];
+      },
+      window_flags: handle => {
+        const w = owner(handle);
+        const focused = (w.canvas.getRootNode?.() ?? document).activeElement;
+        return (w.canvas.hidden ? 0 : 1) | (focused === w.canvas || (w.textInput && focused === w.textInput) ? 2 : 0)
+          | (this.ownsCanvasMode(w, "fullscreenElement") ? 16 : 0)
+          | (this.ownsCanvasMode(w, "pointerLockElement") ? 32 : 0);
+      },
+      window_title: handle => this.give(owner(handle).title),
+      window_set_title: (handle, title, length) => {
+        const w = owner(handle);
+        w.title = this.text(title, length);
+        w.canvas.setAttribute("aria-label", w.title);
+      },
+      window_action: (handle, op, a, b) => this.windowAction(owner(handle), op, a, b),
+      window_mode: (handle, op, enabled) => this.promise(
+        this.canvasMode(owner(handle), op === 0 ? "fullscreen" : "pointerLock", enabled !== 0), "void"),
+      window_text_input: (handle, enabled, x, y, width, height, cursor) =>
+        this.windowText(owner(handle), enabled !== 0, x, y, width, height, cursor),
+      window_clipboard: (handle, ptr, length) => {
+        owner(handle);
+        let result;
+        try {
+          if (!navigator.clipboard) throw new DOMException("clipboard access is unavailable", "NotSupportedError");
+          result = length < 0 ? navigator.clipboard.readText() : navigator.clipboard.writeText(this.text(ptr, length));
+        } catch (error) { result = Promise.reject(error); }
+        return this.promise(result, length < 0 ? "str" : "void");
+      },
+    };
+  }
+
+  windowOpen(id, width, height, title, options) {
+    if (typeof document === "undefined" || typeof window === "undefined")
+      throw new DOMException("windows require a document", "NotSupportedError");
+    if (options & 16) throw new DOMException("always-on-top windows are unavailable in a page", "NotSupportedError");
+    const w = this.openCanvas(width, height, options & 4 ? window.devicePixelRatio || 1 : 1);
+    w.id = id;
+    w.title = title;
+    w.highDpi = (options & 4) !== 0;
+    w.focusable = !(options & 32);
+    w.events = [];
+    w.eventIndex = 0;
+    w.pointers = new Map();
+    w.windowHandle = this.hold(w);
+    try {
+      w.canvas.hidden = !(options & 2);
+      w.canvas.tabIndex = options & 32 ? -1 : 0;
+      w.canvas.setAttribute("aria-label", title);
+      w.canvas.style.resize = options & 1 ? "both" : "none";
+      w.canvas.style.overflow = "auto";
+      w.canvas.style.touchAction = "none";
+      this.windowInput(w);
+      w.resizeObserver = new ResizeObserver(entries => {
+        if (w.closed) return;
+        for (const entry of entries) {
+          if (entry.target !== w.canvas) continue;
+          const { width, height } = entry.contentRect;
+          const box = entry.devicePixelContentBoxSize?.[0];
+          const vertical = /^(vertical|sideways)/.test(getComputedStyle(w.canvas).writingMode);
+          const pixels = box && w.highDpi ? (vertical ? [box.blockSize, box.inlineSize] : [box.inlineSize, box.blockSize]) : null;
+          if (width > 0 && height > 0) this.windowSize(w, width, height, pixels);
+        }
+      });
+      try { w.resizeObserver.observe(w.canvas, { box: "device-pixel-content-box" }); }
+      catch { w.resizeObserver.observe(w.canvas); }
+      this.listenOwned(w, window, "resize", () => this.windowSize(w, w.width, w.height));
+      this.windowDpi(w);
+      if (!w.canvas.hidden && w.focusable) w.canvas.focus();
+      if (w.closed) throw new Error("the window closed while opening");
+      return w.windowHandle;
+    } catch (error) {
+      this.closeCanvas(w);
+      throw error;
+    }
+  }
+
+  windowEvent(w, type, fields = {}) {
+    if (w.closed || this.finished) return;
+    w.events.push({ type, timeStamp: performance.now(), ...fields });
+    if (this.windowWakeQueued) return;
+    this.windowWakeQueued = true;
+    queueMicrotask(() => {
+      this.windowWakeQueued = false;
+      this.guard(() => {
+        this.onStack(this.exports.tsllvm_window_ready, []);
+        return this.turn();
+      });
+    });
+  }
+
+  windowRead(w, numbers, ids) {
+    if (w.eventIndex === w.events.length) return -1;
+    const event = w.events[w.eventIndex++];
+    if (w.eventIndex === w.events.length) { w.events = []; w.eventIndex = 0; }
+    else if (w.eventIndex > 1024 && w.eventIndex * 2 > w.events.length) {
+      w.events = w.events.slice(w.eventIndex);
+      w.eventIndex = 0;
+    }
+    const length = this.giveStrings([event.code ?? "", event.deltaUnit ?? "", event.key ?? "",
+      event.text ?? "", event.type, ...(event.candidates ?? [])]);
+    const values = [event.button ?? -1, event.buttons ?? 0, event.candidateHorizontal ? 1 : 0,
+      event.candidateIndex ?? -1, event.deltaX ?? 0, event.deltaY ?? 0, event.height ?? 0,
+      event.length ?? -1, event.modifiers ?? 0, event.pressure ?? 0, event.repeat ? 1 : 0,
+      event.start ?? -1, event.timeStamp - performance.now(), event.width ?? 0, w.id, event.x ?? 0, event.y ?? 0];
+    const view = this.view();
+    values.forEach((value, i) => view.setFloat64((numbers >>> 0) + i * 8, value, true));
+    view.setBigInt64(ids >>> 0, BigInt(event.deviceId ?? 0), true);
+    view.setBigInt64((ids >>> 0) + 8, BigInt(event.pointerId ?? 0), true);
+    return length;
+  }
+
+  windowDpi(w) {
+    if (typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    const id = this.listenOwned(w, media, "change", () => {
+      this.unlisten(0, "", id);
+      this.windowSize(w, w.width, w.height);
+      if (!w.closed) this.windowDpi(w);
+    });
+  }
+
+  windowSize(w, width, height, measuredPixels = null) {
+    const scale = w.highDpi ? window.devicePixelRatio || 1 : 1;
+    const resized = width !== w.width || height !== w.height;
+    const scaled = scale !== w.scale;
+    if (!resized && !scaled && !measuredPixels) return;
+    const pixels = measuredPixels ?? [Math.round(width * scale), Math.round(height * scale)];
+    const backing = w.canvas.width !== pixels[0] || w.canvas.height !== pixels[1];
+    if (!resized && !scaled && !backing) return;
+    w.width = width; w.height = height; w.scale = scale;
+    if (w.canvas.width !== pixels[0]) w.canvas.width = pixels[0];
+    if (w.canvas.height !== pixels[1]) w.canvas.height = pixels[1];
+    if (resized) this.windowEvent(w, "resized", { width, height });
+    if (scaled) this.windowEvent(w, "scaleChanged", { width: scale });
+    if (backing) this.windowEvent(w, "pixelSizeChanged", { width: pixels[0], height: pixels[1] });
+  }
+
+  windowAction(w, op, a, b) {
+    switch (op) {
+      case 0:
+        w.canvas.style.width = `${a}px`; w.canvas.style.height = `${b}px`;
+        this.windowSize(w, a, b);
+        return;
+      case 1:
+        if (w.canvas.hidden !== !a) {
+          if (!a) this.windowText(w, false, 0, 0, 0, 0, 0);
+          if (w.closed) return;
+          w.canvas.hidden = !a;
+          this.windowEvent(w, a ? "shown" : "hidden");
+        }
+        return;
+      case 2:
+        if (!w.focusable) throw new DOMException("the window is not focusable", "InvalidStateError");
+        (w.textEnabled && w.textInput ? w.textInput : w.canvas).focus(); return;
+      case 10: w.canvas.style.opacity = String(a); return;
+      default: throw new DOMException("this window control is not available in a page", "NotSupportedError");
+    }
+  }
+
+  windowInput(w) {
+    const c = w.canvas;
+    const on = (node, type, fn, options) => this.listenOwned(w, node, type, fn, options);
+    const mods = e => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0)
+      | (e.metaKey ? 8 : 0) | (e.getModifierState?.("CapsLock") ? 16 : 0) | (e.getModifierState?.("NumLock") ? 32 : 0);
+    w.listenKeys = node => {
+      on(node, "keydown", e => this.windowEvent(w, "keyDown", {
+        code: e.code, key: e.key, modifiers: mods(e), repeat: e.repeat, timeStamp: e.timeStamp }));
+      on(node, "keyup", e => this.windowEvent(w, "keyUp", {
+        code: e.code, key: e.key, modifiers: mods(e), timeStamp: e.timeStamp }));
+      for (const type of ["focus", "blur"]) on(node, type, e => {
+        if (e.relatedTarget === c || (w.textInput && e.relatedTarget === w.textInput)) return;
+        this.windowEvent(w, type, { timeStamp: e.timeStamp });
+      });
+    };
+    w.listenKeys(c);
+    const at = (e, motion = false) => {
+      const rect = c.getBoundingClientRect();
+      const sx = rect.width ? w.width / rect.width : 0, sy = rect.height ? w.height / rect.height : 0;
+      return { x: (e.clientX - rect.left) * sx, y: (e.clientY - rect.top) * sy,
+        ...(motion ? { deltaX: (e.movementX ?? 0) * sx, deltaY: (e.movementY ?? 0) * sy } : {}) };
+    };
+    for (const [dom, suffix] of [["pointerdown", "Down"], ["pointerup", "Up"],
+      ["pointermove", "Move"], ["pointercancel", "Cancel"], ["pointerenter", "Enter"], ["pointerleave", "Leave"]]) {
+      const pointer = e => {
+        if (dom === "pointerdown") {
+          if (w.focusable) (w.textEnabled && w.textInput ? w.textInput : c).focus();
+          if (w.closed) return;
+          if (e.isTrusted) c.setPointerCapture(e.pointerId);
+        }
+        const type = e.pointerType === "touch" ? "touch" : e.pointerType === "pen" ? "pen" : "pointer";
+        const fields = { ...at(e, true), pointerId: e.pointerId, button: e.button,
+          buttons: e.buttons, pressure: e.pressure, modifiers: mods(e), deltaUnit: "pixel",
+          timeStamp: e.timeStamp };
+        if (dom === "pointerdown" || dom === "pointermove" || dom === "pointerup") {
+          const before = w.pointers.get(e.pointerId)?.buttons ?? 0;
+          if (type === "pointer") {
+            const changed = before ^ e.buttons;
+            for (const [mask, button] of [[1, 0], [2, 2], [4, 1], [8, 3], [16, 4]]) {
+              if (changed & mask) this.windowEvent(w, "pointer" + (e.buttons & mask ? "Down" : "Up"), { ...fields, button });
+            }
+            if (dom === "pointermove") this.windowEvent(w, "pointerMove", fields);
+          } else this.windowEvent(w, type + suffix, fields);
+          if (e.buttons || dom === "pointerdown") w.pointers.set(e.pointerId, { buttons: e.buttons, type });
+          else w.pointers.delete(e.pointerId);
+        } else this.windowEvent(w, type + suffix, fields);
+        if (dom === "pointerup" || dom === "pointercancel") w.pointers.delete(e.pointerId);
+      };
+      on(c, dom, pointer);
+      if (dom === "pointerup" || dom === "pointercancel" || dom === "pointermove") on(window, dom, e => {
+        if (w.pointers.has(e.pointerId) && !e.composedPath().includes(c)) pointer(e);
+      });
+    }
+    on(c, "lostpointercapture", e => {
+      if (w.pointers.has(e.pointerId)) this.windowEvent(w, "pointerCaptureLost", { ...at(e), pointerId: e.pointerId });
+    });
+    on(c, "wheel", e => {
+      this.windowEvent(w, "wheel", { ...at(e), deltaX: e.deltaX, deltaY: e.deltaY,
+        deltaUnit: ["pixel", "line", "page"][e.deltaMode], modifiers: mods(e), timeStamp: e.timeStamp });
+      e.preventDefault();
+    }, { passive: false });
+    on(document, "fullscreenchange", () => {
+      const active = this.ownsCanvasMode(w, "fullscreenElement");
+      if (active !== !!w.fullscreen) {
+        w.fullscreen = active;
+        this.windowEvent(w, active ? "enterFullscreen" : "leaveFullscreen");
+      }
+    });
+    on(document, "pointerlockchange", () => {
+      const active = this.ownsCanvasMode(w, "pointerLockElement");
+      if (active !== !!w.pointerLocked) {
+        w.pointerLocked = active;
+        this.windowEvent(w, active ? "pointerLocked" : "pointerUnlocked");
+      }
+    });
+    const beginDrop = () => {
+      if (!w.dragging) { w.dragging = true; this.windowEvent(w, "dropBegin"); }
+    };
+    on(c, "dragenter", e => { e.preventDefault(); beginDrop(); });
+    on(c, "dragover", e => {
+      e.preventDefault(); beginDrop();
+      this.windowEvent(w, "dropPosition", { ...at(e), timeStamp: e.timeStamp });
+    });
+    on(c, "dragleave", e => {
+      if (w.dragging) {
+        w.dragging = false;
+        this.windowEvent(w, "dropComplete", { ...at(e), timeStamp: e.timeStamp });
+      }
+    });
+    on(c, "drop", e => {
+      e.preventDefault(); beginDrop();
+      w.dragging = false;
+      const point = at(e);
+      const text = e.dataTransfer?.getData("text/plain") || e.dataTransfer?.getData("text/uri-list") || "";
+      if (text) this.windowEvent(w, "dropText", { ...point, text, timeStamp: e.timeStamp });
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      const serial = w.dropSerial = (w.dropSerial ?? 0) + 1;
+      Promise.all(files.map(async (file, index) => {
+        let name = file.name.replace(/[\\/]/g, "_") || "unnamed";
+        if (name === "." || name === "..") name = "_" + name;
+        return { path: `/drop/${w.id}/${serial}/${index}/${name}`, bytes: new Uint8Array(await file.arrayBuffer()) };
+      })).then(values => {
+        if (w.closed || this.finished) return;
+        for (const value of values) {
+          this.putFile(value.path, value.bytes);
+          this.windowEvent(w, "dropFile", { ...point, text: value.path });
+        }
+        this.windowEvent(w, "dropComplete", point);
+      }, error => {
+        if (w.closed || this.finished) return;
+        this.windowEvent(w, "dropError", { ...point, key: error?.name ?? "Error", text: String(error?.message ?? error) });
+        this.windowEvent(w, "dropComplete", point);
+      });
+    });
+  }
+
+  windowText(w, enabled, x, y, width, height, cursor) {
+    const generation = w.textGeneration = (w.textGeneration ?? 0) + 1;
+    if (enabled && (!w.focusable || w.canvas.hidden || !w.canvas.isConnected))
+      throw new DOMException("text input needs an attached visible focusable window", "InvalidStateError");
+    w.textEnabled = enabled;
+    if (!enabled) {
+      if (w.caretFrame !== undefined) { this.cancelFrame(w.caretFrame); w.caretFrame = undefined; }
+      const input = w.textInput;
+      if (!input) return;
+      const root = input.getRootNode();
+      if (root.activeElement === input && w.focusable && !w.canvas.hidden) w.canvas.focus();
+      else input.blur();
+      if (w.closed || w.textGeneration !== generation) return;
+      input.hidden = true;
+      input.value = "";
+      if (w.composing) this.windowEvent(w, "composition", { text: "" });
+      w.composing = false;
+      return;
+    }
+    if (!w.textInput) {
+      let input;
+      try {
+        input = document.createElement("textarea");
+        input.setAttribute("aria-label", "Text input");
+        input.autocomplete = "off";
+        input.spellcheck = false;
+        Object.assign(input.style, { position: "fixed", opacity: "0", pointerEvents: "none", padding: "0",
+          margin: "0", border: "0", fontSize: "16px", resize: "none" });
+        w.listenKeys(input);
+        const on = (type, fn) => this.listenOwned(w, input, type, e => { if (w.textEnabled) fn(e); });
+        const commit = e => {
+          const text = input.value;
+          input.value = "";
+          if (text) this.windowEvent(w, "textInput", { text, timeStamp: e.timeStamp });
+        };
+        on("compositionstart", e => {
+          w.composing = true;
+          this.windowEvent(w, "composition", { text: e.data, timeStamp: e.timeStamp });
+        });
+        on("compositionupdate", e => this.windowEvent(w, "composition", { text: e.data, timeStamp: e.timeStamp }));
+        on("compositionend", e => {
+          w.composing = false;
+          this.windowEvent(w, "composition", { text: "", timeStamp: e.timeStamp });
+          commit(e);
+        });
+        on("input", e => { if (!w.composing && !e.isComposing) commit(e); });
+        w.canvas.parentNode.insertBefore(input, w.canvas.nextSibling);
+        if (w.closed) throw new Error("the window closed while starting text input");
+        w.textInput = input;
+      } catch (error) {
+        for (const [id, listener] of this.listeners) {
+          if (listener.owner === w && listener.node === input) this.unlisten(0, "", id);
+        }
+        input?.remove();
+        w.textEnabled = false;
+        throw error;
+      }
+    }
+    w.caret = { x, y, width, height, cursor };
+    const input = w.textInput;
+    this.windowCaret(w);
+    this.windowCaretFrame(w);
+    input.hidden = false;
+    input.focus();
+  }
+
+  windowCaret(w) {
+    if (!w.textEnabled || !w.textInput || w.closed) return;
+    const { x, y, width, height, cursor } = w.caret;
+    const rect = w.canvas.getBoundingClientRect();
+    const sx = rect.width / w.width, sy = rect.height / w.height;
+    const values = { left: `${rect.left + (x + cursor) * sx}px`, top: `${rect.top + y * sy}px`,
+      width: `${Math.max(1, width * sx)}px`, height: `${Math.max(1, height * sy)}px` };
+    for (const [name, value] of Object.entries(values)) {
+      if (w.textInput.style[name] !== value) w.textInput.style[name] = value;
+    }
+  }
+
+  windowCaretFrame(w) {
+    if (w.caretFrame !== undefined || !w.textEnabled || w.closed) return;
+    const id = Symbol("caret");
+    this.scheduleFrame(id, () => {
+      w.caretFrame = undefined;
+      this.windowCaret(w);
+      this.windowCaretFrame(w);
+    }, w);
+    w.caretFrame = id;
+  }
+
+  openCanvas(width, height, scale, canvas = undefined) {
+    if (this.finished) throw new Error("tsllvm: the page has finished");
+    if (canvas === undefined) {
+      canvas = this.options.canvas ?? document.getElementById("tsllvm");
+      if (canvas?.[CANVAS_OWNER]) {
+        if (this.options.canvas === canvas && canvas[CANVAS_OWNER].host !== this)
+          throw new Error("tsllvm: canvas belongs to another host");
+        canvas = null;
+      }
+    }
+    if (canvas?.[CANVAS_OWNER]) throw new Error("tsllvm: canvas already has an owner");
+    const created = !canvas;
+    canvas ??= document.createElement("canvas");
+    const owner = { host: this, canvas, created, closed: false, refed: true,
+      width, height, scale: scale || 1, contextKind: null, context: null,
+      leases: 0, transitions: new Map(), modeWanted: new Map() };
+    canvas[CANVAS_OWNER] = owner;
+    this.canvases.add(owner);
+    try {
+      this.sizeCanvas(owner, width, height, scale);
+      if (created) document.body.append(canvas);
+      return owner;
+    } catch (error) {
+      this.closeCanvas(owner);
+      throw error;
+    }
+  }
+
+  sizeCanvas(owner, width, height, scale = owner.scale) {
+    if (owner.closed || owner.host !== this) throw new Error("tsllvm: canvas is closed or foreign");
+    owner.width = width;
+    owner.height = height;
+    owner.scale = scale || 1;
+    owner.canvas.width = Math.round(width * owner.scale);
+    owner.canvas.height = Math.round(height * owner.scale);
+    owner.canvas.style.width = `${width}px`;
+    owner.canvas.style.height = `${height}px`;
+  }
+
+  canvasContext(owner, kind, options) {
+    if (owner.closed || owner.host !== this) throw new Error("tsllvm: canvas is closed or foreign");
+    if (owner.contextKind !== null) return owner.contextKind === kind ? owner.context : null;
+    const context = owner.canvas.getContext(kind, options);
+    if (context) {
+      owner.contextKind = kind;
+      owner.context = context;
+    }
+    return context;
+  }
+
+  closeCanvas(owner) {
+    if (owner.host !== this) throw new Error("tsllvm: canvas belongs to another host");
+    if (owner.closed) return;
+    owner.closed = true;
+    let gpuFailure, gpuFailed = false;
+    if (owner.gpuCanvasLease) {
+      try { this.gpuCanvasUnconfigure(owner.gpuCanvasLease); }
+      catch (error) { gpuFailure = error; gpuFailed = true; }
+    }
+    for (const [id, frame] of this.frames) {
+      if (frame.owner === owner) this.cancelFrame(id);
+    }
+    owner.resizeObserver?.disconnect();
+    for (const id of owner.pointers?.keys() ?? []) {
+      if (owner.canvas.hasPointerCapture?.(id)) owner.canvas.releasePointerCapture(id);
+    }
+    owner.pointers?.clear();
+    owner.textInput?.remove();
+    if (owner.windowHandle) {
+      this.release(owner.windowHandle);
+      owner.windowHandle = 0;
+      owner.events = [];
+    }
+    for (const [id, listener] of this.listeners) {
+      if (listener.owner === owner && !listener.transition) this.unlisten(0, "", id);
+    }
+    this.canvases.delete(owner);
+    for (const mode of Object.keys(CANVAS_MODES)) {
+      this.canvasMode(owner, mode, false).catch(error => console.error(error));
+    }
+    this.releaseCanvas(owner);
+    if (owner.created) owner.canvas.remove();
+    owner.context = null;
+    if (this.gfxOwner === owner) {
+      this.gfxOwner = null;
+      this.canvas = null;
+      this.gl = null;
+      this.objects = [null];
+      this.free = [];
+      this.locations = [null];
+      this.freeLocations = [];
+      this.uniformsOf.clear();
+      this.deletedProgram = 0;
+    }
+    if (gpuFailed) throw gpuFailure;
+  }
+
+  releaseCanvas(owner) {
+    if (owner.closed && owner.leases === 0 && owner.canvas[CANVAS_OWNER] === owner)
+      delete owner.canvas[CANVAS_OWNER];
+  }
+
+  ownsCanvasMode(owner, property) {
+    const root = owner.canvas.getRootNode?.() ?? document;
+    return root[property] === owner.canvas;
+  }
+
+  canvasMode(owner, mode, on) {
+    if (owner.host !== this || (owner.closed && on))
+      return Promise.reject(new Error("tsllvm: canvas is closed or foreign"));
+    const config = CANVAS_MODES[mode];
+    if (!config) return Promise.reject(new Error("tsllvm: unknown canvas mode"));
+    owner.modeWanted.set(mode, on);
+    const existing = owner.transitions.get(mode);
+    if (existing) return existing;
+    if (this.ownsCanvasMode(owner, config[0]) === on) return Promise.resolve();
+    if (on && document[config[0]])
+      return Promise.reject(new Error(`tsllvm: another element owns ${mode}`));
+    const transitions = document[CANVAS_TRANSITIONS] ??= new Map();
+    const previous = transitions.get(mode);
+    if (previous) {
+      owner.leases++;
+      const retry = previous.transitions.get(mode).catch(() => {}).then(() => {
+        owner.transitions.delete(mode);
+        return this.canvasMode(owner, mode, !owner.closed && owner.modeWanted.get(mode));
+      }).finally(() => {
+        owner.leases--;
+        this.releaseCanvas(owner);
+      });
+      owner.transitions.set(mode, retry);
+      return retry;
+    }
+    transitions.set(mode, owner);
+    owner.leases++;
+    const transition = async () => {
+      let wanted = on;
+      for (;;) {
+        await this.changeCanvasMode(owner, config, wanted);
+        const next = !owner.closed && owner.modeWanted.get(mode);
+        if (next === wanted) return;
+        wanted = next;
+      }
+    };
+    const result = transition().finally(() => {
+      transitions.delete(mode);
+      owner.transitions.delete(mode);
+      owner.leases--;
+      this.releaseCanvas(owner);
+      this.guard(() => this.turn());
+    });
+    owner.transitions.set(mode, result);
+    return result;
+  }
+
+  changeCanvasMode(owner, config, on) {
+    const [property, request, exit, change, error] = config;
+    if (this.ownsCanvasMode(owner, property) === on) return Promise.resolve();
+    if (on && document[property])
+      return Promise.reject(new Error(`tsllvm: another element owns ${property}`));
+    return new Promise((resolve, reject) => {
+      const changed = Symbol(change), failed = Symbol(error);
+      const done = (failure) => {
+        this.unlisten(0, "", changed);
+        this.unlisten(0, "", failed);
+        if (failure) reject(failure);
+        else resolve();
+      };
+      this.addListener(changed, document, change, () => {
+        if (this.ownsCanvasMode(owner, property) === on) done();
+      }, false, owner, true);
+      this.addListener(failed, document, error, () => done(new Error(`tsllvm: ${request} failed`)), false, owner, true);
+      try {
+        const result = on ? owner.canvas[request]() : document[exit]();
+        if (result && typeof result.then === "function") {
+          this.unlisten(0, "", changed);
+          this.unlisten(0, "", failed);
+          result.then(() => done(), done);
+        }
+      } catch (failure) {
+        done(failure);
+      }
+    });
+  }
+
+  listenOwned(owner, node, type, callback, options) {
+    if (owner.closed || owner.host !== this) throw new Error("tsllvm: canvas is closed or foreign");
+    const id = Symbol(type);
+    const f = (event) => {
+      if (owner.closed || this.finished) return;
+      if (this.depth > 0) callback(event);
+      else this.guard(() => callback(event));
+    };
+    this.addListener(id, node, type, f, options, owner);
+    return id;
+  }
 
   // The canvas is sized twice over: its CSS size is the screen raylib
   // draws in, and its backing store is that times the scale, which is the
@@ -1058,27 +2089,39 @@ class Host {
   // arrives in CSS pixels and is scaled to the screen, so a canvas the page
   // has stretched or shrunk still reports where in the screen it was hit.
   canvasInit(width, height, scale) {
-    if (!this.canvas) {
-      this.canvas = document.getElementById("tsllvm") ?? document.createElement("canvas");
-      if (!this.canvas.isConnected) document.body.append(this.canvas);
-    }
+    if (this.gfxOwner) return false;
+    const owner = this.openCanvas(width, height, scale);
+    this.gfxOwner = owner;
+    this.canvas = owner.canvas;
     this.scale = scale || 1;
-    this.canvasSize(width, height);
-    this.canvas.tabIndex = 0;
-    this.cursorName = "default";
-    this.gl = this.canvas.getContext("webgl2", {
-      alpha: false,
-      antialias: false,
-      depth: true,
-      stencil: false,
-      premultipliedAlpha: false,
-      preserveDrawingBuffer: true,
-      powerPreference: "high-performance",
-    });
-    if (!this.gl) return false;
-    this.listenInput();
-    this.canvas.focus();
-    return true;
+    this.logical = { w: width, h: height };
+    try {
+      this.canvas.tabIndex = 0;
+      this.cursorName = "default";
+      this.gl = this.canvasContext(owner, "webgl2", {
+        alpha: false,
+        antialias: false,
+        depth: true,
+        stencil: false,
+        premultipliedAlpha: false,
+        preserveDrawingBuffer: true,
+        powerPreference: "high-performance",
+      });
+      if (!this.gl) {
+        this.closeCanvas(owner);
+        return false;
+      }
+      this.listenInput();
+      this.canvas.focus();
+      return !owner.closed;
+    } catch (error) {
+      this.closeCanvas(owner);
+      throw error;
+    }
+  }
+
+  canvasClose() {
+    if (this.gfxOwner) this.closeCanvas(this.gfxOwner);
   }
 
   canvasResize(width, height, scale) {
@@ -1089,10 +2132,7 @@ class Host {
 
   canvasSize(width, height) {
     this.logical = { w: width, h: height };
-    this.canvas.width = Math.round(width * this.scale);
-    this.canvas.height = Math.round(height * this.scale);
-    this.canvas.style.width = `${width}px`;
-    this.canvas.style.height = `${height}px`;
+    this.sizeCanvas(this.gfxOwner, width, height, this.scale);
   }
 
   gamepad(pad) {
@@ -1145,6 +2185,7 @@ class Host {
   // key or click reached the program in a page.
   listenInput() {
     const c = this.canvas;
+    const owner = this.gfxOwner;
     const x = this.exports;
     const at = (e) => {
       const r = c.getBoundingClientRect();
@@ -1152,7 +2193,7 @@ class Host {
       const sy = this.logical.h / r.height;
       return [(e.clientX - r.left) * sx, (e.clientY - r.top) * sy];
     };
-    const on = (target, name, f, opts) => target.addEventListener(name, (e) => this.guard(() => f(e)), opts);
+    const on = (target, name, f, opts) => this.listenOwned(owner, target, name, f, opts);
     on(c, "keydown", (e) => {
       const key = KEYS[e.code] ?? 0;
       if (key) x.tsllvm_key(key, 1, e.repeat ? 1 : 0);
@@ -1165,6 +2206,7 @@ class Host {
     });
     on(c, "mousedown", (e) => {
       c.focus();
+      if (owner.closed) return;
       const [px, py] = at(e);
       x.tsllvm_mouse_move(px, py, e.movementX, e.movementY);
       x.tsllvm_mouse_button(e.button, 1);
@@ -1193,11 +2235,13 @@ class Host {
     on(c, "touchmove", (e) => touches(e, 2), { passive: false });
     on(c, "touchend", (e) => touches(e, 0), { passive: false });
     on(c, "touchcancel", (e) => touches(e, 3), { passive: false });
-    on(window, "focus", () => x.tsllvm_focus(1));
+    on(c, "focus", () => x.tsllvm_focus(1));
+    on(c, "blur", () => x.tsllvm_focus(0));
+    on(window, "focus", () => x.tsllvm_focus(document.activeElement === c ? 1 : 0));
     on(window, "blur", () => x.tsllvm_focus(0));
-    on(document, "pointerlockchange", () => x.tsllvm_pointer_lock(document.pointerLockElement === c ? 1 : 0));
+    on(document, "pointerlockchange", () => x.tsllvm_pointer_lock(this.ownsCanvasMode(owner, "pointerLockElement") ? 1 : 0));
     on(document, "fullscreenchange", () => {
-      const on = document.fullscreenElement === c;
+      const on = this.ownsCanvasMode(owner, "fullscreenElement");
       x.tsllvm_fullscreen_change(on ? 1 : 0);
       if (on) {
         this.canvasSize(screen.width, screen.height);
@@ -1208,22 +2252,27 @@ class Host {
     // Files dropped on the canvas go into the volume under `/drop/` and the
     // paths to the platform, which is what `LoadDroppedFiles` answers.
     on(c, "dragover", (e) => e.preventDefault());
-    c.addEventListener("drop", (e) => {
+    on(c, "drop", (e) => {
       e.preventDefault();
       const files = Array.from(e.dataTransfer?.files ?? []);
       if (!files.length) return;
-      this.pending++;
       Promise.all(files.map(async (f) => {
-        this.putFile(`/drop/${f.name}`, new Uint8Array(await f.arrayBuffer()));
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        if (!owner.closed && !this.finished) this.putFile(`/drop/${f.name}`, bytes);
         return `/drop/${f.name}`;
       })).then((paths) => {
-        this.pending--;
         this.guard(() => {
+          if (owner.closed) return this.turn();
           const bytes = new TextEncoder().encode(paths.join("\0") + "\0");
           const ptr = this.exports.tsllvm_drop_room(bytes.length);
           if (ptr === 0) throw new Error("tsllvm: no room for the dropped paths");
           new Uint8Array(this.memory.buffer, ptr, bytes.length).set(bytes);
           this.exports.tsllvm_drop(paths.length, bytes.length);
+          return this.turn();
+        });
+      }, (error) => {
+        this.guard(() => {
+          if (!owner.closed) throw error;
           return this.turn();
         });
       });
@@ -1552,6 +2601,39 @@ class Host {
   // with an index in it, and its drop is `release` here, so an element a
   // program stops holding is one this table stops holding. Index 0 is the
   // `null` a nullable member answers and is never taken.
+  checked(imports, unchecked = []) {
+    return Object.fromEntries(Object.entries(imports).map(([name, call]) => [name,
+      unchecked.includes(name) ? call : (...args) => {
+        const error = args.pop();
+        try {
+          return call(...args);
+        } catch (value) {
+          if (value instanceof ExitStatus || value instanceof WebAssembly.Exception) throw value;
+          const len = this.giveError(value);
+          this.view().setInt32(error, len, true);
+          return 0;
+        }
+      },
+    ]));
+  }
+
+  giveError(error) {
+    let type = "Error", name = "Error", message;
+    try {
+      if (typeof DOMException !== "undefined" && error instanceof DOMException) type = "DOMException";
+      for (const [ctor, tag] of [[EvalError, "EvalError"], [RangeError, "RangeError"],
+        [ReferenceError, "ReferenceError"], [SyntaxError, "SyntaxError"], [TypeError, "TypeError"],
+        [URIError, "URIError"], [AggregateError, "AggregateError"]]) {
+        if (error instanceof ctor) { type = tag; break; }
+      }
+      if (error?.name !== undefined) name = String(error.name);
+      message = error?.message === undefined ? String(error) : String(error.message);
+    } catch {
+      message = "browser exception could not be described";
+    }
+    return this.giveStrings([type, name, message]);
+  }
+
   hold(value) {
     if (value === null || value === undefined) return 0;
     const idx = this.spare.pop() ?? this.values.length;
@@ -1598,8 +2680,12 @@ class Host {
       }
       this.guard(() => this.after(this.domCall("tsllvm_dom_fire", id, this.hold(event)), () => this.turn()));
     };
-    this.listeners.set(id, { node, type, f });
-    node.addEventListener(type, f, { once: once !== 0 });
+    this.addListener(id, node, type, f, { once: once !== 0 });
+  }
+
+  addListener(id, node, type, f, options, owner = null, transition = false) {
+    node.addEventListener(type, f, options);
+    this.listeners.set(id, { node, type, f, options, owner, transition });
   }
 
   // An observer's callback, which is a listener fired with a list: the
@@ -1650,8 +2736,8 @@ class Host {
   unlisten(target, type, id) {
     const had = this.listeners.get(id);
     if (!had) return;
+    had.node.removeEventListener(had.type, had.f, had.options);
     this.listeners.delete(id);
-    had.node.removeEventListener(had.type, had.f);
   }
 
   observer(make, id) {
@@ -1721,19 +2807,18 @@ class Host {
   // the browser's own `DOMException` name.
   promise(p, kind) {
     const id = this.nextPromise++;
+    Promise.prototype.then.call(Promise.resolve(p),
+      (v) => this.settle(id, kind, v, null, false), (e) => this.settle(id, kind, undefined, e, true));
     this.pending++;
-    Promise.resolve(p).then((v) => this.settle(id, kind, v, null), (e) => this.settle(id, kind, undefined, e));
     return id;
   }
 
-  settle(id, kind, v, error) {
+  settle(id, kind, v, error, failed) {
     this.pending--;
     if (this.finished) return;
     this.guard(() => {
-      if (error !== null) {
-        const name = error && error.name ? String(error.name) : "Error";
-        const message = error && error.message !== undefined ? String(error.message) : String(error);
-        this.exports.tsllvm_dom_settle(id, 0, this.give(`${name}\n${message}`), 0);
+      if (failed) {
+        this.exports.tsllvm_dom_settle(id, 0, this.giveError(error), 0);
       } else if (kind === "str") {
         this.exports.tsllvm_dom_settle(id, 1, this.give(v === undefined ? null : v), 0);
       } else if (kind === "obj") {
@@ -1751,21 +2836,37 @@ class Host {
   // listener fired once at the display's next frame. Outstanding, it keeps
   // the page from deciding the program is over, as a timer does.
   frame(id) {
-    this.pending++;
-    const handle = requestAnimationFrame((t) => {
+    this.scheduleFrame(id, t => this.after(this.domCall("tsllvm_dom_frame", id, 0, -1, t, true), () => this.turn()), null, true);
+  }
+
+  scheduleFrame(id, callback, owner = null, dom = false) {
+    if (this.frames.has(id)) throw new Error("animation frame ID is already registered");
+    const frame = { handle: null, owner, dom };
+    frame.handle = requestAnimationFrame((t) => {
+      if (this.frames.get(id) !== frame) return;
       this.frames.delete(id);
-      this.pending--;
-      this.guard(() => this.after(this.domCall("tsllvm_dom_frame", id, 0, -1, t, true), () => this.turn()));
+      if (!owner) this.pending--;
+      if (!this.finished && (!owner || !owner.closed)) this.guard(() => callback(t));
     });
-    this.frames.set(id, handle);
+    if (!owner) this.pending++;
+    this.frames.set(id, frame);
   }
 
   cancelFrame(id) {
-    const handle = this.frames.get(id);
-    if (handle === undefined) return;
-    this.frames.delete(id);
-    cancelAnimationFrame(handle);
-    this.pending--;
+    const frame = this.frames.get(id);
+    if (frame === undefined) return;
+    let cancelled = false;
+    try {
+      cancelAnimationFrame(frame.handle);
+      cancelled = true;
+    } finally {
+      // DOM cancellation can be retried; runtime requests have already lost
+      // their C waiter and must not deliver again after cancellation fails.
+      if (cancelled || !frame.dom) {
+        this.frames.delete(id);
+        if (!frame.owner) this.pending--;
+      }
+    }
   }
 
   // The list a variadic call was staged into, taken whole by the call.

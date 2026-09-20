@@ -200,6 +200,9 @@ pub fn run(module: &Path, args: &[String]) -> ! {
                 cmd.args(["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
                     .args(["--headless=new", "--hide-scrollbars", "--mute-audio"])
                     .arg(&url);
+                if std::env::var("TSLLVM_WEBGPU_SOFTWARE").as_deref() == Ok("1") {
+                    cmd.args(["--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader"]);
+                }
             }
         }
         Kind::Firefox => {

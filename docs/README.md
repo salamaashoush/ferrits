@@ -18,6 +18,8 @@ measurements that decided them.
   numeric optimization evidence, toolchain provenance and remaining gaps.
 - [plans/graphics-foundation.md](plans/graphics-foundation.md): the next objective,
   shared windowing followed by Dawn WebGPU and Skia Canvas 2D.
+- [WebGPU coverage](design/webgpu.md): the pinned API ledger, implemented
+  transfer/compute paths, ownership and remaining browser-parity work.
 
 ## Design
 
@@ -74,6 +76,8 @@ measurements that decided them.
   global, and the time zone database.
 - [design/gfx.md](design/gfx.md): `tsllvm:gfx`, raylib bound whole from its
   headers.
+- [design/windowing.md](design/windowing.md): shared SDL window ownership,
+  event routing and renderer lifetimes.
 - [design/tui.md](design/tui.md): `tsllvm:tui`, a terminal user interface in
   three layers.
 - [design/wasm.md](design/wasm.md): WebAssembly compiled to LLVM, and
