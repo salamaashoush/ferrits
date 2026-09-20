@@ -1,10 +1,12 @@
 # WebGPU coverage and ownership
 
-`tsllvm:webgpu` (`@tsllvm/webgpu`) implements buffer transfers and a compute
-subset in TypeScript over native Dawn and browser WebGPU bridges. Three typed
-fixtures pass on native Dawn hardware with RC checking. Browser execution is
-pending; neither these tests nor the standalone C check establish full WebGPU
-parity, rendering support, or performance parity.
+`tsllvm:webgpu` (`@tsllvm/webgpu`) implements buffers and mapping, textures,
+samplers, shaders and their diagnostics, bind groups, render and compute
+pipelines, passes, bundles, queries and canvas presentation in TypeScript over
+native Dawn and browser WebGPU bridges. Eight typed fixtures pass on native
+Dawn hardware with RC checking. Browser execution is pending; neither these
+tests nor the standalone C check establish full WebGPU parity or performance
+parity, and the CTS has not been run.
 
 ## Version and evidence
 
@@ -44,8 +46,24 @@ The following typed fixtures passed on native Dawn hardware with `--rc-check`:
 - [lifetimes.ts](../../tests/webgpu/lifetimes.ts): reservations outliving dropped
   views, mapped-write persistence, immediate abort and replacement mapping,
   buffer-destruction detachment, DOMException identity, and rejection paths.
+- [render.ts](../../tests/webgpu/render.ts): a render pipeline, a pass with
+  viewport, scissor, blend constant, stencil reference, debug groups and an
+  occlusion query, a bundle, exact pixel readback, and a rejected draw count.
+- [textures.ts](../../tests/webgpu/textures.ts): textures, views, samplers and
+  the copies between a buffer and a texture.
+- [validation.ts](../../tests/webgpu/validation.ts): the typed error classes an
+  error scope answers with.
+- [capabilities.ts](../../tests/webgpu/capabilities.ts): the adapter's and the
+  device's features and limits, a requested limit against an unrequested one,
+  the consumed adapter's second request, subgroup sizes, the preferred canvas
+  format, WGSL language features, shader compilation messages, and both
+  asynchronous pipeline creators including the `GPUPipelineError` an invalid
+  module rejects with.
+- [surface.ts](../../tests/webgpu/surface.ts): a context over a native window,
+  its configuration and defaults, one texture a frame across eight frames, a
+  resize, unconfiguration and reconfiguration.
 
-These are three passing fixtures, not CTS results. Browser compile/run results
+These are eight passing fixtures, not CTS results. Browser compile/run results
 are pending. Sanitizer coverage, additional descriptor/conversion edges,
 indirect dispatch, nonempty dynamic offsets, device loss and cross-target
 differential behavior remain verification work. Expected invalid-map validation
@@ -62,7 +80,13 @@ is classified as verified by the standalone C test.
 
 The baseline contains 36 interfaces, seven mixins and five constant namespaces.
 Three partial-interface blocks are merged into `GPUDevice` below. There are
-190 direct IDL member declarations: 45 U, nine P, 136 M. Each overload,
+190 direct IDL member declarations.
+
+**The table below is 2026-09-20's and predates the rendering, texture, query,
+bundle, canvas, capability and shader-diagnostic members.** Its aggregate is
+therefore not what the compiler answers today and its rows are being recounted
+against the pinned IDL; what a member does is the fixture list above and
+`crates/tsllvm/src/api/webgpu.rs`, which the gate holds to the runtime. Each overload,
 constructor, attribute, constant, and `setlike` declaration counts once.
 Inherited/mixin members are counted at their declaration, not duplicated for
 each consumer. Empty interfaces remain listed. Dictionaries, enums and members
