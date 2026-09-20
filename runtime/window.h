@@ -6,6 +6,7 @@
 typedef struct TsiWindow TsiWindow;
 
 bool tsi_window_init(void);
+bool tsi_window_gamepads(void);
 TsiWindow *tsi_window_open(const char *title, int width, int height, SDL_WindowFlags flags);
 SDL_Window *tsi_window_sdl(TsiWindow *window);
 bool tsi_window_acquire(TsiWindow *window);

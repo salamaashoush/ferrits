@@ -35,7 +35,12 @@ does not compile or link SDL.
 
 ## Lifetime and events
 
-The platform takes its own reference to SDL's video/gamepad subsystems. Closing
+The platform takes its own reference to SDL's video subsystem, and to its
+gamepad subsystem only where a window asked for gamepads. Starting that one
+enumerates every device udev knows about: 173 million instructions on this
+machine against the 28 million a window costs without it, paid by every
+program that opens a window whether or not it reads a gamepad. `gamepads: true`
+is what asks, and the events it delivers arrive only then. Closing
 the last managed window releases that reference, never global `SDL_Quit`, so
 another SDL consumer is not shut down. Operations run on the SDL main thread.
 The initial platform call must be made on the application's main thread.

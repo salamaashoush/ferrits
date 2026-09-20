@@ -32,6 +32,7 @@ struct TsiWindow {
 
 static TsiWindow *windows;
 static bool initialized;
+static bool gamepads;
 static bool pumping;
 static bool initializing;
 static unsigned platform_depth;
@@ -48,17 +49,34 @@ bool tsi_window_init(void) {
   if (SDL_GetVersion() < SDL_VERSIONNUM(3, 4, 16))
     return SDL_SetError("windows require SDL 3.4.16 or newer");
   initializing = true;
-  bool ok = SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
+  bool ok = SDL_InitSubSystem(SDL_INIT_VIDEO);
   initializing = false;
   if (!ok) return false;
   initialized = true;
   return true;
 }
 
+// The gamepad subsystem enumerates every input device udev knows about, which
+// is 173 million instructions on this machine against the 28 million a window
+// costs without it. A program that reads a gamepad asks for it; one that draws
+// a triangle should not pay for a device scan it never reads.
+bool tsi_window_gamepads(void) {
+  if (!tsi_window_init()) return false;
+  if (gamepads) return true;
+  if (initializing) return SDL_SetError("window initialization cannot be reentered");
+  initializing = true;
+  bool ok = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+  initializing = false;
+  if (!ok) return false;
+  gamepads = true;
+  return true;
+}
+
 static void shutdown_unused(void) {
   if (initialized && !windows && !platform_depth && !pumping) {
-    SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
+    SDL_QuitSubSystem(gamepads ? (SDL_INIT_VIDEO | SDL_INIT_GAMEPAD) : SDL_INIT_VIDEO);
     initialized = false;
+    gamepads = false;
   }
 }
 

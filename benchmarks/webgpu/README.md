@@ -22,25 +22,29 @@ TSLLVM_WEBGPU_FRAMES=300 target/release/tsllvm run --release benchmarks/webgpu/f
 The display paces both, so the rate says only that neither missed a vertical
 blank. What the comparison is about is the other two numbers.
 
-## What 300 frames measured
+## What it measured
 
 An NVIDIA GeForce RTX 5090 on driver 610.57.04, Wayland, one 60 Hz display,
-instructions counted with `perf stat -e instructions,cycles`:
+instructions counted with `perf stat -e instructions`. Running each program at
+120 and at 360 frames separates what a frame costs from what starting costs:
+the slope is the frame, the intercept is everything before the loop.
 
-| | frames presented | rate | instructions per frame |
+| | frames presented | per frame | before the loop |
 | --- | --- | --- | --- |
-| `frames.c` | 300 of 300 | 60.3 fps | 901k |
-| `frames.ts` | 300 of 300 | 59.8 fps | 1,695k |
-| `nextFrame` alone, drawing nothing | 300 | 60.0 fps | 700k |
+| `frames.c` | 360 of 360 | 170.5k | 222.3M |
+| `frames.ts` | 360 of 360 | 190.5k | 236.2M |
 
 Presentation is at parity: every frame the program draws reaches the surface.
 Before presentation moved to the end of the turn that acquired the texture, a
 program drawing once per frame presented 31 of 60.
 
-The instruction counts are one program's, not a claim about the binding as a
-whole. Their shape is what they are for: 700k of the TypeScript program's
-1,695k are the frame wait itself, which is `tsllvm:window` rather than
-anything WebGPU, leaving roughly 995k against the C program's 901k for the
-same encoding work. The window provider is therefore where the next
-measurement belongs; a single triangle is also not a draw-call-bound workload,
-so neither number generalises to a renderer.
+Opening a window alone is 29.1M instructions against the 28.1M an SDL window
+costs in C. It was 206M until the gamepad subsystem stopped being part of
+opening one: SDL enumerates every device udev knows about when that subsystem
+starts, which is 173M instructions on this machine and is what
+`new Window({ gamepads: true })` now asks for.
+
+What is left is 20k instructions a frame, around twelve per cent. A single
+triangle is not a draw-call-bound workload, so neither number generalises to a
+renderer; the encoding path is where the remaining difference is, and hoisting
+the render pass descriptor out of the loop accounts for about 6k of it.

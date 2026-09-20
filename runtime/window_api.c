@@ -508,7 +508,7 @@ static double pump(void *context) {
 double ts_window_open(double width, double height, TsString *title, double options, double interval) {
   main_thread();
   int w = integer(width, 1, INT_MAX), h = integer(height, 1, INT_MAX);
-  int config = integer(options, 0, 127);
+  int config = integer(options, 0, 255);
   if (!(interval > 0) || !isfinite(interval))
     tsi_throw_named("RangeError", "eventIntervalMs must be finite and positive");
   if (next_id > UINT64_C(9007199254740991))
@@ -531,6 +531,8 @@ double ts_window_open(double width, double height, TsString *title, double optio
   client->window = tsi_web_window_open((double)client->id, w, h, tsi_bytes(title), (int32_t)title->len, config, &error);
   if (error) { free(client); tsi_js_check(error); }
 #else
+  // Asked for before the window, so a failure leaves nothing to undo.
+  if ((config & 128) && !tsi_window_gamepads()) { free(client); fail(); }
   client->window = tsi_window_open(tsi_cstr(title), w, h, flags);
   if (!client->window) { free(client); fail(); }
 #endif

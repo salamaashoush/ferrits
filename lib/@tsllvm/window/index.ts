@@ -11,6 +11,10 @@ export interface WindowOptions {
   alwaysOnTop?: boolean;
   focusable?: boolean;
   transparent?: boolean;
+  // SDL enumerates every input device udev knows about when its gamepad
+  // subsystem starts, which costs more than the window does. A program that
+  // wants gamepad events asks for them.
+  gamepads?: boolean;
   eventIntervalMs?: number;
 }
 
@@ -92,6 +96,7 @@ export class Window {
     if (options.alwaysOnTop === true) flags |= 16;
     if (options.focusable === false) flags |= 32;
     if (options.transparent === true) flags |= 64;
+    if (options.gamepads === true) flags |= 128;
     this.handle = raw.open(options.width ?? 800, options.height ?? 600,
       options.title ?? "", flags, options.eventIntervalMs ?? 8);
   }
