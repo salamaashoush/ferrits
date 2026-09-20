@@ -67,15 +67,6 @@ const PAGE: &[(&str, &str)] = &[
     ("tests/browser/jspi.ts", "jspi: ok"),
 ];
 
-/// The pages that need the browser's WebGPU. Chromium hides it behind a flag
-/// in a headless process, which `TSLLVM_WEBGPU_SOFTWARE` turns into
-/// SwiftShader: a software adapter is a real implementation of the surface
-/// and not a hardware measurement. A browser that still answers no adapter
-/// says so on its own line and the check skips.
-const PAGE_GPU: &[(&str, &str)] = &[
-    ("tests/browser/webgpu.ts", "webgpu page: ok"),
-];
-
 /// The programs only a page can run against a server, which is this
 /// project's own: `net_server.ts` is built natively and started first, and
 /// prints the two ports it took, the event stream's and then the echo
@@ -103,11 +94,6 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
         let p = Program::load(&ctx.root, &ctx.root.join(path));
         let name = format!("{} draws in a page", p.name);
         out.push(Check::new(GROUP, name, move |ctx| on_its_own(ctx, &p, verdict)));
-    }
-    for (path, verdict) in PAGE_GPU {
-        let p = Program::load(&ctx.root, &ctx.root.join(path));
-        let name = format!("{} in a page", p.name);
-        out.push(Check::new(GROUP, name, move |ctx| with_a_gpu(ctx, &p, verdict)));
     }
     for (path, verdict) in PAGE {
         let p = Program::load(&ctx.root, &ctx.root.join(path));
@@ -306,7 +292,11 @@ fn on_its_own(ctx: &Ctx, p: &Program, verdict: &str) -> Outcome {
 /// on. The program's own `unavailable` line is the skip: a browser without
 /// WebGPU is not a broken binding, and neither is a machine whose headless
 /// process gets no adapter at all.
-fn with_a_gpu(ctx: &Ctx, p: &Program, verdict: &str) -> Outcome {
+///
+/// The `webgpu` group calls this rather than this one running it: SwiftShader
+/// is a processor rasteriser, and one of those beside four hundred pages is
+/// what took two deadline-shaped checks past their deadlines.
+pub fn with_a_gpu(ctx: &Ctx, p: &Program, verdict: &str) -> Outcome {
     let out = match run_in_page_with(ctx, p, &[], &[("TSLLVM_WEBGPU_SOFTWARE", "1")]) {
         Ok(o) => o,
         Err(o) => return o,

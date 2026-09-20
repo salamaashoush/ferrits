@@ -47,6 +47,13 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
         })
         .collect();
     out.push(Check::new(GROUP, "every member of the pinned IDL", coverage));
+    // The same package over the browser's own `navigator.gpu`, run by the
+    // browser group's page machinery and counted here, where it is one check
+    // beside a dozen rather than one beside four hundred.
+    let page = Program::load(&ctx.root, &ctx.root.join("tests/browser/webgpu.ts"));
+    out.push(Check::new(GROUP, format!("{} in a page", page.name), move |ctx| {
+        super::browser::with_a_gpu(ctx, &page, "webgpu page: ok")
+    }));
     out
 }
 
