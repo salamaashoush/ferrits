@@ -509,15 +509,22 @@ TsGpuValue *ts_gpu_create_bind_group(TsGpuValue *device, TsString *label,
   if (buffers->len < 0 || buffers->len > INT32_MAX ||
       (uint64_t)buffers->len > SIZE_MAX / sizeof(int32_t) ||
       buffers->elem_size != (int64_t)sizeof(TsGpuValue *) ||
-      bindings->elem_size != (int64_t)sizeof(double) || bindings->len != buffers->len * 4)
+      bindings->elem_size != (int64_t)sizeof(double) || bindings->len != buffers->len * 5)
     tsi_throw_named("TypeError", "Invalid WebGPU bind group entries");
-  for (int64_t i = 0; i < buffers->len; i++)
-    (void)gpu_handle(ts_load_ptr(buffers->data + i * buffers->elem_size), TSI_GPU_BUFFER);
+  // The kind beside each binding says which of the three a resource is, and
+  // the handle is checked against it before anything is allocated.
+  for (int64_t i = 0; i < buffers->len; i++) {
+    double kind = ((const double *)(const void *)bindings->data)[i * 5 + 1];
+    TsiGpuKind wanted = kind == 1 ? TSI_GPU_TEXTURE_VIEW : kind == 2 ? TSI_GPU_SAMPLER : TSI_GPU_BUFFER;
+    if (kind != 0 && kind != 1 && kind != 2)
+      tsi_throw_named("TypeError", "Invalid WebGPU binding resource");
+    (void)gpu_handle(ts_load_ptr(buffers->data + i * buffers->elem_size), wanted);
+  }
   size_t bytes = (size_t)buffers->len * sizeof(int32_t);
   int32_t *handles = tsi_bump_k(bytes, TS_K_MISC);
   for (int64_t i = 0; i < buffers->len; i++) {
-    TsGpuValue *buffer = ts_load_ptr(buffers->data + i * buffers->elem_size);
-    handles[i] = tsi_js_idx(buffer->object);
+    TsGpuValue *resource = ts_load_ptr(buffers->data + i * buffers->elem_size);
+    handles[i] = tsi_js_idx(resource->object);
   }
   int32_t error = 0;
   int32_t handle = tsi_web_gpu_create_bind_group(device_handle,

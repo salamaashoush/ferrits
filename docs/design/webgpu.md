@@ -101,7 +101,7 @@ tracked separately and are not hidden in this denominator.
 | `GPUSupportedLimits` | None | M: all 36 attributes listed below |
 | `GPUSupportedFeatures` | None | M: `readonly setlike<DOMString>` |
 | `WGSLLanguageFeatures` | None | M: `readonly setlike<DOMString>` |
-| `GPUDevice` (including all partial blocks) | `queue`, `destroy`, `createBuffer`, `createCommandEncoder`, `pushErrorScope`, `popErrorScope` | P: `createShaderModule` lacks compilation hints; `createComputePipeline` supports only automatic layout; `createBindGroup` accepts buffer-binding resources only. M: `features`, `limits`, `adapterInfo`, `createTexture`, `createSampler`, `importExternalTexture`, `createBindGroupLayout`, `createPipelineLayout`, `createRenderPipeline`, `createComputePipelineAsync`, `createRenderPipelineAsync`, `createRenderBundleEncoder`, `createQuerySet`, `lost`, `onuncapturederror` |
+| `GPUDevice` (including all partial blocks) | `queue`, `destroy`, `createBuffer`, `createCommandEncoder`, `pushErrorScope`, `popErrorScope` | P: `createShaderModule` lacks compilation hints; `createComputePipeline` supports only automatic layout; `createBindGroup` takes buffers, texture views and samplers, not external textures. M: `features`, `limits`, `adapterInfo`, `createTexture`, `createSampler`, `importExternalTexture`, `createBindGroupLayout`, `createPipelineLayout`, `createRenderPipeline`, `createComputePipelineAsync`, `createRenderPipelineAsync`, `createRenderBundleEncoder`, `createQuerySet`, `lost`, `onuncapturederror` |
 | `GPUBuffer` | `size`, `usage`, `mapState`, `mapAsync`, `getMappedRange`, `unmap`, `destroy` | None |
 | `GPUBufferUsage` | `MAP_READ`, `MAP_WRITE`, `COPY_SRC`, `COPY_DST`, `INDEX`, `VERTEX`, `UNIFORM`, `STORAGE`, `INDIRECT`, `QUERY_RESOLVE` | None |
 | `GPUMapMode` | `READ`, `WRITE` | None |
@@ -111,7 +111,7 @@ tracked separately and are not hidden in this denominator.
 | `GPUExternalTexture` | None | M: interface and inherited label; no direct members |
 | `GPUSampler` | None | M: interface and inherited label; no direct members |
 | `GPUBindGroupLayout` | Interface exists; no direct members | Obtained from compute pipelines; explicit layout construction is missing |
-| `GPUBindGroup` | Interface exists; no direct members | Creation accepts buffer-binding resources only |
+| `GPUBindGroup` | Interface exists; no direct members | Creation accepts buffers, texture views and samplers |
 | `GPUPipelineLayout` | None | M: interface and inherited label; no direct members |
 | `GPUShaderStage` | None | M: `VERTEX`, `FRAGMENT`, `COMPUTE` |
 | `GPUShaderModule` | Interface exists | M: `getCompilationInfo` |
@@ -204,8 +204,9 @@ Partial dictionaries:
 - `GPUComputePipelineDescriptor`: `compute`; inherited layout is restricted to `"auto"`.
 - `GPUBindGroupDescriptor`: `label`, `layout`, `entries`; entries are restricted
   to buffer-binding resources.
-- `GPUBindGroupEntry`: `binding`, `resource`; resource supports `GPUBufferBinding`
-  only, not the standard sampler/texture/view/buffer/external-texture alternatives.
+- `GPUBindGroupEntry`: `binding`, `resource`, where a resource is a
+  `GPUBufferBinding`, a `GPUTextureView` or a `GPUSampler`. A
+  `GPUExternalTexture` is the alternative that is missing.
 - `GPUComputePassDescriptor`: inherited `label`; `timestampWrites` is missing.
 
 The remaining 47 dictionaries have no typed implementation:

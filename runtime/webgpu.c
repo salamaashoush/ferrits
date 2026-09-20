@@ -1371,36 +1371,50 @@ TsGpuValue *ts_gpu_bind_group_layout(TsGpuValue *pipeline, double index) {
   return value;
 }
 
-static WGPUBindGroupEntry gpu_buffer_binding(TsArray *buffers, TsArray *bindings, int64_t index) {
-  TsGpuValue *buffer;
-  memcpy(&buffer, buffers->data + (size_t)index * sizeof(buffer), sizeof(buffer));
-  require_gpu(buffer, TSI_GPU_BUFFER);
+// Five numbers an entry: the binding, which of the three resources it holds,
+// and a buffer's offset, size and whether the size was written.
+static WGPUBindGroupEntry gpu_binding(TsArray *resources, TsArray *bindings, int64_t index) {
+  TsGpuValue *resource;
+  memcpy(&resource, resources->data + (size_t)index * sizeof(resource), sizeof(resource));
   WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
-  entry.binding = gpu_flags(gpu_array_number(bindings, index * 4));
-  entry.buffer = buffer->handle.buffer;
-  entry.offset = gpu_integer(gpu_array_number(bindings, index * 4 + 1));
-  if (gpu_array_number(bindings, index * 4 + 3) != 0)
-    entry.size = gpu_integer(gpu_array_number(bindings, index * 4 + 2));
+  entry.binding = gpu_flags(gpu_array_number(bindings, index * 5));
+  double kind = gpu_array_number(bindings, index * 5 + 1);
+  if (kind == 1) {
+    require_gpu(resource, TSI_GPU_TEXTURE_VIEW);
+    entry.textureView = resource->handle.texture_view;
+    return entry;
+  }
+  if (kind == 2) {
+    require_gpu(resource, TSI_GPU_SAMPLER);
+    entry.sampler = resource->handle.sampler;
+    return entry;
+  }
+  if (kind != 0) tsi_throw_named("TypeError", "Invalid WebGPU binding resource");
+  require_gpu(resource, TSI_GPU_BUFFER);
+  entry.buffer = resource->handle.buffer;
+  entry.offset = gpu_integer(gpu_array_number(bindings, index * 5 + 2));
+  if (gpu_array_number(bindings, index * 5 + 4) != 0)
+    entry.size = gpu_integer(gpu_array_number(bindings, index * 5 + 3));
   return entry;
 }
 
 TsGpuValue *ts_gpu_create_bind_group(TsGpuValue *device, TsString *label,
-    TsGpuValue *layout, TsArray *buffers, TsArray *bindings) {
+    TsGpuValue *layout, TsArray *resources, TsArray *bindings) {
   require_gpu(device, TSI_GPU_DEVICE);
   require_gpu(layout, TSI_GPU_BIND_GROUP_LAYOUT);
-  if (buffers->elem_size != sizeof(TsGpuValue *) || buffers->len < 0 ||
+  if (resources->elem_size != sizeof(TsGpuValue *) || resources->len < 0 ||
       bindings->elem_size != sizeof(double) || bindings->len < 0 ||
-      bindings->len % 4 || bindings->len / 4 != buffers->len ||
-      (uint64_t)buffers->len > SIZE_MAX / sizeof(WGPUBindGroupEntry))
-    tsi_throw_named("TypeError", "Invalid WebGPU buffer bindings");
+      bindings->len % 5 || bindings->len / 5 != resources->len ||
+      (uint64_t)resources->len > SIZE_MAX / sizeof(WGPUBindGroupEntry))
+    tsi_throw_named("TypeError", "Invalid WebGPU bindings");
   // Convert before allocating: WebIDL failures must not leak descriptor arrays.
-  for (int64_t i = 0; i < buffers->len; i++) (void)gpu_buffer_binding(buffers, bindings, i);
+  for (int64_t i = 0; i < resources->len; i++) (void)gpu_binding(resources, bindings, i);
   WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
   descriptor.label = gpu_label(label);
   descriptor.layout = layout->handle.bind_group_layout;
-  size_t count = (size_t)buffers->len;
+  size_t count = (size_t)resources->len;
   WGPUBindGroupEntry *entries = count ? tsi_xalloc_uninit_k(count * sizeof(*entries), TS_K_MISC) : NULL;
-  for (size_t i = 0; i < count; i++) entries[i] = gpu_buffer_binding(buffers, bindings, (int64_t)i);
+  for (size_t i = 0; i < count; i++) entries[i] = gpu_binding(resources, bindings, (int64_t)i);
   descriptor.entryCount = count;
   descriptor.entries = entries;
   WGPUBindGroup handle = gpu.DeviceCreateBindGroup(device->handle.device, &descriptor);

@@ -41,7 +41,8 @@ export interface GPUComputePipelineDescriptor extends GPUPipelineDescriptorBase 
   compute: GPUProgrammableStage;
 }
 export interface GPUBufferBinding { buffer: GPUBuffer; offset?: number; size?: number; }
-export interface GPUBindGroupEntry { binding: number; resource: GPUBufferBinding; }
+export type GPUBindingResource = GPUSampler | GPUTextureView | GPUBufferBinding;
+export interface GPUBindGroupEntry { binding: number; resource: GPUBindingResource; }
 export interface GPUBindGroupDescriptor extends GPUObjectDescriptorBase {
   layout: GPUBindGroupLayout;
   entries: GPUBindGroupEntry[];
@@ -707,18 +708,34 @@ export class GPUDevice extends GPUObject {
   }
   createBindGroup(descriptor: GPUBindGroupDescriptor): GPUBindGroup {
     const label = (descriptor.label ?? "").toWellFormed();
-    const buffers: GPUValue[] = [];
-    const bindings = new Float64Array(descriptor.entries.length * 4);
+    const resources: GPUValue[] = [];
+    // Five numbers an entry, because which of the three a resource is
+    // travels beside it: the runtime is handed handles and a kind rather
+    // than a shape it would have to read three ways.
+    const bindings = new Float64Array(descriptor.entries.length * 5);
     let index = 0;
     for (const entry of descriptor.entries) {
       const resource = entry.resource;
-      buffers.push(resource.buffer._handle);
       bindings[index++] = size32(entry.binding);
+      if (resource instanceof GPUTextureView) {
+        resources.push(resource._handle);
+        bindings[index++] = 1;
+        index += 3;
+        continue;
+      }
+      if (resource instanceof GPUSampler) {
+        resources.push(resource._handle);
+        bindings[index++] = 2;
+        index += 3;
+        continue;
+      }
+      resources.push(resource.buffer._handle);
+      bindings[index++] = 0;
       bindings[index++] = size64(resource.offset ?? 0);
       bindings[index++] = size64(resource.size ?? 0);
       bindings[index++] = resource.size === undefined ? 0 : 1;
     }
-    return new GPUBindGroup(raw.createBindGroup(this._handle, label, descriptor.layout._handle, buffers, bindings), label);
+    return new GPUBindGroup(raw.createBindGroup(this._handle, label, descriptor.layout._handle, resources, bindings), label);
   }
   pushErrorScope(filter: GPUErrorFilter): void { raw.pushErrorScope(this._handle, filter); }
   async popErrorScope(): Promise<GPUError | null> {

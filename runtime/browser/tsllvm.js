@@ -1374,12 +1374,12 @@ class Host {
       gpu_create_bind_group: (device, label, labelLength, layout, buffers, bindings, count) => {
         const view = this.view(), base = buffers >>> 0, metadata = bindings >>> 0;
         const entries = Array.from({ length: count }, (_, i) => {
-          const at = metadata + i * 32;
-          const resource = {
-            buffer: object(view.getInt32(base + i * 4, true)),
-            offset: view.getFloat64(at + 8, true),
-          };
-          if (view.getFloat64(at + 24, true)) resource.size = view.getFloat64(at + 16, true);
+          const at = metadata + i * 40;
+          const held = object(view.getInt32(base + i * 4, true));
+          const kind = view.getFloat64(at + 8, true);
+          if (kind !== 0) return { binding: view.getFloat64(at, true), resource: held };
+          const resource = { buffer: held, offset: view.getFloat64(at + 16, true) };
+          if (view.getFloat64(at + 32, true)) resource.size = view.getFloat64(at + 24, true);
           return { binding: view.getFloat64(at, true), resource };
         });
         return this.hold(object(device).createBindGroup({
