@@ -1,0 +1,13 @@
+The normalized unsigned 128-bit division in runtime/bigint.c is adapted to C
+from Rust compiler-builtins, src/int/specialized_div_rem/asymmetric.rs:
+https://github.com/rust-lang/compiler-builtins
+
+The adaptation uses x86-64 hardware division for the quotient estimate and
+preserves the exact multiply/subtract correction. Larger magnitudes and other
+architectures retain the existing arbitrary-precision implementation.
+
+The source attributes its algorithm to Hacker's Delight through
+https://www.codeproject.com/tips/785014/uint-division-modulus.
+
+The compiler-builtins license terms are reproduced in LICENSE.txt beside this
+notice. This directory contains attribution only, not a second implementation.

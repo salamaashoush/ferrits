@@ -745,7 +745,7 @@ stacks, framebuffers, and the blend and depth state, for the pass this layer
 has no name for.
 
 `Vector2`, `Vector3`, `Matrix`, `Color` and `Rectangle` are ordinary TypeScript
-classes in `lib/@tsllvm/gfx/math.ts`, not compiler builtins. That is measured rather
+classes in the shared `@tsllvm/math` package, not compiler builtins. That is measured rather
 than assumed: 5,000,000 iterations, `--release`, minimum of fifteen runs.
 
 ```

@@ -1478,13 +1478,39 @@ impl<'a> Builder<'a> {
         if let Some(p) = crate::ty::Prim::from_name(&cname) {
             let ty = Ty::TypedArray(p);
             let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
-                return err(self.file, n.span, "a typed array needs a length or a buffer");
+                let rv = self.rt_call(
+                    "ts_bytes_new",
+                    vec![
+                        Operand::Const(Const::Int(p.size())),
+                        Operand::Const(Const::F64(0f64.to_bits())),
+                    ],
+                    ty.clone(),
+                    Repr::F64,
+                );
+                return Ok((rv, ty, Repr::F64));
             };
             // Over a buffer it owns nothing and reads somebody else's bytes,
             // which is the other constructor entirely rather than a variation
             // on this one.
             if self.node_ty_opt(e.node_id()).is_some_and(|ty| self.a.is_array_buffer_like(&ty)) {
                 return self.new_buffer_view(n, p.size(), ty);
+            }
+            if let Some(Ty::TypedArray(from)) = self.node_ty_opt(e.node_id()).as_ref().map(Ty::inner) {
+                let from = *from;
+                let (rv, source_ty, repr) = self.expr(e)?;
+                let source = self.materialise(rv, source_ty, repr);
+                let rv = self.rt_call(
+                    "ts_bytes_from_typed",
+                    vec![
+                        source,
+                        Operand::Const(Const::Int(p.size())),
+                        Operand::Const(Const::Int(p.tag())),
+                        Operand::Const(Const::Int(from.tag())),
+                    ],
+                    ty.clone(),
+                    Repr::F64,
+                );
+                return Ok((rv, ty, Repr::F64));
             }
             // The values, converted at this width, which is the same
             // operation `Int32Array.from` is.
@@ -1510,16 +1536,11 @@ impl<'a> Builder<'a> {
                 );
                 return Ok((rv, ty, Repr::F64));
             }
-            let (lrv, lty, lrepr) = self.expr(e)?;
+            let (lrv, lty, lrepr) = self.expr_as(e, &Ty::Num, Repr::F64)?;
             let len = self.materialise(lrv, lty, lrepr);
-            let len = self.to_int(len);
             let rv = self.rt_call(
-                "ts_array_new",
-                vec![
-                    Operand::Const(Const::Int(p.size())),
-                    len,
-                    Operand::Const(Const::AnyOps(Ty::Num)),
-                ],
+                "ts_bytes_new",
+                vec![Operand::Const(Const::Int(p.size())), len],
                 ty.clone(),
                 Repr::F64,
             );

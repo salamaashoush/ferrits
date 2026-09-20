@@ -80,8 +80,9 @@ fn main() {
     // The sources, and each package's manifest: `exports` there is what the
     // compiler resolves a library specifier through.
     lib_files.retain(|f| {
+        let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
         f.extension().and_then(|e| e.to_str()) == Some("ts")
-            || f.file_name().and_then(|n| n.to_str()) == Some("package.json")
+            || name == "package.json" || name == "NOTICE" || name.starts_with("LICENSE")
     });
     lib_files.sort();
 

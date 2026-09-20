@@ -15,7 +15,8 @@
 import * as raw from "tsllvm:gfx/raw/gui";
 import * as T from "./types";
 
-import { Color, Rectangle } from "../math";
+import { Rectangle } from "@tsllvm/math/linear";
+import { Color } from "@tsllvm/math/colors";
 import { Font } from "./types";
 
 const W0 = new Float64Array(80);

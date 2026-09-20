@@ -494,7 +494,7 @@ impl Graph<'_> {
 
 /// Iterative Kosaraju traversal: linear time and storage in nodes and edges.
 /// Explicit stacks also keep long type chains off the compiler's call stack.
-fn cyclic_nodes(edges: &[Vec<usize>]) -> Vec<bool> {
+pub(crate) fn cyclic_nodes(edges: &[Vec<usize>]) -> Vec<bool> {
     let n = edges.len();
     let mut reverse = vec![Vec::new(); n];
     for (node, children) in edges.iter().enumerate() {

@@ -1,7 +1,11 @@
 {
   "dependencies": {},
   "devDependencies": {
+    "@tsllvm/math": "file:lib/@tsllvm/math",
     "@types/node": "^26.4.0",
     "typescript": "^7.0.2"
+  },
+  "scripts": {
+    "build:math": "tsc -p lib/@tsllvm/math/tsconfig.json"
   }
 }

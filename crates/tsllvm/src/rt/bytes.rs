@@ -3,6 +3,8 @@
 use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
+    rt("ts_bytes_new", "ptr", &["i64", "double"], Flag::NONE),
+    rt("ts_bytes_from_typed", "ptr", &["ptr", "i64", "i32", "i32"], Flag::NONE),
     // Typed arrays. Every one is a memset, a memcpy or a memchr, and none of
     // them throws: an index outside the array is clamped rather than refused,
     // which is what `Array.prototype.slice` does and what node does here.

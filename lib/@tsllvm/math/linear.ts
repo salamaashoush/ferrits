@@ -1,7 +1,7 @@
-// raylib's math, as classes a program wants to write.
+// General vector and matrix math, as chainable classes.
 //
-// This is the one file under `lib/ray/` that is not generated, because chaining
-// is what makes these worth having and a generator has nothing to say about
+// This implementation is hand-written because chaining is what makes these
+// worth having and a generator has nothing to say about
 // `a.add(b).scale(0.5)`.
 //
 // **Chaining here is free.** Measured against the compiler this landed on,
@@ -26,111 +26,13 @@
 // not fit in the flattened calling convention, so it travels through a window.
 // It is still an ordinary class.
 
-// --------------------------------------------------------------------- Color
-
-// 0xRRGGBBAA in one number, which is the order `runtime/ray.c` packs and
-// unpacks and the order CSS writes. There is one field rather than four,
-// because four fields and a packed form beside them is two truths about one
-// colour and they drift; the components are computed.
-//
-// Arithmetic rather than shifts: `255 << 24` is negative in JavaScript's 32-bit
-// bitwise operators and the compiler's `number` is an `i64` or a `double`, so
-// multiplying is both exact and the same on either representation.
-export class Color {
-  rgba: number;
-
-  constructor(r = 0, g = 0, b = 0, a = 255) {
-    this.rgba = r * 16777216 + g * 65536 + b * 256 + a;
-  }
-
-  static of(rgba: number): Color {
-    const c = new Color();
-    c.rgba = rgba;
-    return c;
-  }
-
-  /// `#rrggbb` or `#rrggbbaa`, which is how a designer hands over a colour.
-  static hex(text: string): Color {
-    const s = text.charAt(0) === "#" ? text.slice(1) : text;
-    const n = Number.parseInt(s, 16);
-    return Color.of(s.length <= 6 ? n * 256 + 255 : n);
-  }
-
-  get r(): number { return Math.floor(this.rgba / 16777216) % 256; }
-  get g(): number { return Math.floor(this.rgba / 65536) % 256; }
-  get b(): number { return Math.floor(this.rgba / 256) % 256; }
-  get a(): number { return this.rgba % 256; }
-
-  withAlpha(a: number): Color {
-    return new Color(this.r, this.g, this.b, a);
-  }
-
-  /// The same colour at a fraction of its opacity, which is what raylib's
-  /// `Fade` does without a round trip through C.
-  fade(alpha: number): Color {
-    return new Color(this.r, this.g, this.b, Math.round(255 * alpha));
-  }
-
-  lerp(o: Color, t: number): Color {
-    return new Color(
-      Math.round(this.r + (o.r - this.r) * t),
-      Math.round(this.g + (o.g - this.g) * t),
-      Math.round(this.b + (o.b - this.b) * t),
-      Math.round(this.a + (o.a - this.a) * t),
-    );
-  }
-
-  /// Multiplied channel by channel, which is what a tint is.
-  tint(o: Color): Color {
-    return new Color(
-      Math.round((this.r * o.r) / 255),
-      Math.round((this.g * o.g) / 255),
-      Math.round((this.b * o.b) / 255),
-      Math.round((this.a * o.a) / 255),
-    );
-  }
-
-  brightness(f: number): Color {
-    const k = f < -1 ? -1 : f > 1 ? 1 : f;
-    const at = (c: number): number => {
-      const v = k < 0 ? c * (1 + k) : c + (255 - c) * k;
-      return Math.round(v < 0 ? 0 : v > 255 ? 255 : v);
-    };
-    return new Color(at(this.r), at(this.g), at(this.b), this.a);
-  }
-
-  toString(): string {
-    return `rgba(${this.r}, ${this.g}, ${this.b}, ${this.a / 255})`;
-  }
+function normalizationScale(squaredLength: number, x: number, y: number, z: number, w: number): number {
+  // Ordinary magnitudes retain the direct sqrt/divide path. Subnormal squared
+  // lengths have already lost precision; overflow can still describe a finite direction.
+  if (squaredLength >= 2.2250738585072014e-308 && Number.isFinite(squaredLength)) return 1;
+  const scale = Math.max(Math.abs(x), Math.abs(y), Math.abs(z), Math.abs(w));
+  return scale > 0 && Number.isFinite(scale) ? scale : 1;
 }
-
-// raylib's own palette, by the names its documentation uses.
-export const LIGHTGRAY = new Color(200, 200, 200, 255);
-export const GRAY = new Color(130, 130, 130, 255);
-export const DARKGRAY = new Color(80, 80, 80, 255);
-export const YELLOW = new Color(253, 249, 0, 255);
-export const GOLD = new Color(255, 203, 0, 255);
-export const ORANGE = new Color(255, 161, 0, 255);
-export const PINK = new Color(255, 109, 194, 255);
-export const RED = new Color(230, 41, 55, 255);
-export const MAROON = new Color(190, 33, 55, 255);
-export const GREEN = new Color(0, 228, 48, 255);
-export const LIME = new Color(0, 158, 47, 255);
-export const DARKGREEN = new Color(0, 117, 44, 255);
-export const SKYBLUE = new Color(102, 191, 255, 255);
-export const BLUE = new Color(0, 121, 241, 255);
-export const DARKBLUE = new Color(0, 82, 172, 255);
-export const PURPLE = new Color(200, 122, 255, 255);
-export const VIOLET = new Color(135, 60, 190, 255);
-export const DARKPURPLE = new Color(112, 31, 126, 255);
-export const BEIGE = new Color(211, 176, 131, 255);
-export const BROWN = new Color(127, 106, 79, 255);
-export const DARKBROWN = new Color(76, 63, 47, 255);
-export const WHITE = new Color(255, 255, 255, 255);
-export const BLACK = new Color(0, 0, 0, 255);
-export const BLANK = new Color(0, 0, 0, 0);
-export const MAGENTA = new Color(255, 0, 255, 255);
-export const RAYWHITE = new Color(245, 245, 245, 255);
 
 // ------------------------------------------------------------------- Vector2
 
@@ -184,8 +86,15 @@ export class Vector2 {
   angleTo(o: Vector2): number { return Math.atan2(o.y - this.y, o.x - this.x); }
 
   normalize(): Vector2 {
-    const n = this.length;
-    return n === 0 ? new Vector2(0, 0) : new Vector2(this.x / n, this.y / n);
+    const squaredLength = this.lengthSqr;
+    const scale = normalizationScale(squaredLength, this.x, this.y, 0, 0);
+    if (scale === 1) {
+      const n = Math.sqrt(squaredLength);
+      return n === 0 ? new Vector2(0, 0) : new Vector2(this.x / n, this.y / n);
+    }
+    const x = this.x / scale, y = this.y / scale;
+    const n = Math.sqrt(x * x + y * y);
+    return new Vector2(x / n, y / n);
   }
 
   /// Never longer than `max`, which is how a velocity is capped.
@@ -280,9 +189,15 @@ export class Vector3 {
   }
 
   normalize(): Vector3 {
-    const n = this.length;
-    return n === 0 ? new Vector3(0, 0, 0)
-                   : new Vector3(this.x / n, this.y / n, this.z / n);
+    const squaredLength = this.lengthSqr;
+    const scale = normalizationScale(squaredLength, this.x, this.y, this.z, 0);
+    if (scale === 1) {
+      const n = Math.sqrt(squaredLength);
+      return n === 0 ? new Vector3(0, 0, 0) : new Vector3(this.x / n, this.y / n, this.z / n);
+    }
+    const x = this.x / scale, y = this.y / scale, z = this.z / scale;
+    const n = Math.sqrt(x * x + y * y + z * z);
+    return new Vector3(x / n, y / n, z / n);
   }
 
   lerp(o: Vector3, t: number): Vector3 {
@@ -411,9 +326,16 @@ export class Vector4 {
   }
 
   normalize(): Vector4 {
-    const n = this.length;
-    return n === 0 ? new Vector4(0, 0, 0, 0)
-                   : new Vector4(this.x / n, this.y / n, this.z / n, this.w / n);
+    const squaredLength = this.x * this.x + this.y * this.y + this.z * this.z + this.w * this.w;
+    const scale = normalizationScale(squaredLength, this.x, this.y, this.z, this.w);
+    if (scale === 1) {
+      const n = Math.sqrt(squaredLength);
+      return n === 0 ? new Vector4(0, 0, 0, 0)
+        : new Vector4(this.x / n, this.y / n, this.z / n, this.w / n);
+    }
+    const x = this.x / scale, y = this.y / scale, z = this.z / scale, w = this.w / scale;
+    const n = Math.sqrt(x * x + y * y + z * z + w * w);
+    return new Vector4(x / n, y / n, z / n, w / n);
   }
 
   /// Composition, and not commutative: `a.multiply(b)` is b then a.
@@ -536,10 +458,8 @@ export class Rectangle {
 
 // -------------------------------------------------------------------- Matrix
 
-// Column-major, in raylib's own field order: `m0 m4 m8 m12` is the first row of
-// the matrix and the first four numbers in memory are `m0 m1 m2 m3`, which is
-// its first column. The window packing in `./types.ts` is generated from the
-// same field list, so the two cannot disagree about which is which.
+// Field names follow column-major indices; constructor arguments and raylib's
+// struct windows use row order: m0, m4, m8, m12, then m1, m5, m9, m13.
 export class Matrix {
   m0: number; m4: number; m8: number; m12: number;
   m1: number; m5: number; m9: number; m13: number;
@@ -580,6 +500,125 @@ export class Matrix {
 
   static rotate(axis: Vector3, radians: number): Matrix {
     return Vector4.fromAxisAngle(axis, radians).toMatrix();
+  }
+
+  static perspective(fovyRadians: number, aspect: number, near: number, far: number): Matrix {
+    if (!Number.isFinite(fovyRadians) || !Number.isFinite(aspect) ||
+        !Number.isFinite(near) || !Number.isFinite(far) ||
+        fovyRadians <= 0 || fovyRadians >= Math.PI || aspect <= 0 || near <= 0 || far <= near) {
+      throw new RangeError("perspective requires finite 0 < fovy < PI, aspect > 0, and 0 < near < far");
+    }
+    const f = 1 / Math.tan(fovyRadians / 2);
+    const range = far - near;
+    const result = new Matrix(
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, -(far / range + near / range), -2 * (near * (far / range)),
+      0, 0, -1, 0,
+    );
+    if (!finiteMatrix(result) || result.m0 === 0 || result.m5 === 0 || result.m14 === 0) {
+      throw new RangeError("perspective coefficients are not finite and nondegenerate");
+    }
+    return result;
+  }
+
+  static orthographic(left: number, right: number, bottom: number, top: number, near: number, far: number): Matrix {
+    const width = right - left;
+    const height = top - bottom;
+    const depth = far - near;
+    if (!Number.isFinite(left) || !Number.isFinite(right) || !Number.isFinite(bottom) ||
+        !Number.isFinite(top) || !Number.isFinite(near) || !Number.isFinite(far) ||
+        !Number.isFinite(width) || !Number.isFinite(height) || !Number.isFinite(depth) ||
+        width <= 0 || height <= 0 || depth <= 0) {
+      throw new RangeError("orthographic requires finite ordered bounds and finite extents");
+    }
+    const result = new Matrix(
+      2 / width, 0, 0, -(right / width + left / width),
+      0, 2 / height, 0, -(top / height + bottom / height),
+      0, 0, -2 / depth, -(far / depth + near / depth),
+      0, 0, 0, 1,
+    );
+    if (!finiteMatrix(result)) throw new RangeError("orthographic coefficients are not finite");
+    return result;
+  }
+
+  static lookAt(eye: Vector3, target: Vector3, up: Vector3): Matrix {
+    if (!Number.isFinite(eye.x) || !Number.isFinite(eye.y) || !Number.isFinite(eye.z) ||
+        !Number.isFinite(target.x) || !Number.isFinite(target.y) || !Number.isFinite(target.z) ||
+        !Number.isFinite(up.x) || !Number.isFinite(up.y) || !Number.isFinite(up.z)) {
+      throw new RangeError("lookAt requires finite vectors");
+    }
+    const delta = eye.subtract(target);
+    if (!Number.isFinite(delta.x) || !Number.isFinite(delta.y) || !Number.isFinite(delta.z) ||
+        (delta.x === 0 && delta.y === 0 && delta.z === 0) ||
+        (up.x === 0 && up.y === 0 && up.z === 0)) {
+      throw new RangeError("lookAt requires a finite nonzero direction and up vector");
+    }
+    const backward = delta.normalize();
+    const cross = up.normalize().cross(backward);
+    if (cross.x === 0 && cross.y === 0 && cross.z === 0) {
+      throw new RangeError("lookAt up must not be parallel to the viewing direction");
+    }
+    const right = cross.normalize();
+    const vertical = backward.cross(right);
+    const result = new Matrix(
+      right.x, right.y, right.z, -right.dot(eye),
+      vertical.x, vertical.y, vertical.z, -vertical.dot(eye),
+      backward.x, backward.y, backward.z, -backward.dot(eye),
+      0, 0, 0, 1,
+    );
+    if (!finiteMatrix(result)) throw new RangeError("lookAt coefficients are not finite");
+    return result;
+  }
+
+  determinant(): number {
+    const s0 = this.m0 * this.m5 - this.m4 * this.m1;
+    const s1 = this.m0 * this.m9 - this.m8 * this.m1;
+    const s2 = this.m0 * this.m13 - this.m12 * this.m1;
+    const s3 = this.m4 * this.m9 - this.m8 * this.m5;
+    const s4 = this.m4 * this.m13 - this.m12 * this.m5;
+    const s5 = this.m8 * this.m13 - this.m12 * this.m9;
+    const c0 = this.m2 * this.m7 - this.m6 * this.m3;
+    const c1 = this.m2 * this.m11 - this.m10 * this.m3;
+    const c2 = this.m2 * this.m15 - this.m14 * this.m3;
+    const c3 = this.m6 * this.m11 - this.m10 * this.m7;
+    const c4 = this.m6 * this.m15 - this.m14 * this.m7;
+    const c5 = this.m10 * this.m15 - this.m14 * this.m11;
+    return s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+  }
+
+  inverse(): Matrix | null {
+    if (!finiteMatrix(this)) return null;
+    const a = this.m0, b = this.m4, c = this.m8, d = this.m12;
+    const e = this.m1, f = this.m5, g = this.m9, h = this.m13;
+    const i = this.m2, j = this.m6, k = this.m10, l = this.m14;
+    const m = this.m3, n = this.m7, o = this.m11, p = this.m15;
+    const s0 = a * f - b * e;
+    const s1 = a * g - c * e;
+    const s2 = a * h - d * e;
+    const s3 = b * g - c * f;
+    const s4 = b * h - d * f;
+    const s5 = c * h - d * g;
+    const c0 = i * n - j * m;
+    const c1 = i * o - k * m;
+    const c2 = i * p - l * m;
+    const c3 = j * o - k * n;
+    const c4 = j * p - l * n;
+    const c5 = k * p - l * o;
+    const determinant = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+    if (determinant === 0 || !Number.isFinite(determinant)) return null;
+    const scale = 1 / determinant;
+    const result = new Matrix(
+      (f * c5 - g * c4 + h * c3) * scale, (-b * c5 + c * c4 - d * c3) * scale,
+      (n * s5 - o * s4 + p * s3) * scale, (-j * s5 + k * s4 - l * s3) * scale,
+      (-e * c5 + g * c2 - h * c1) * scale, (a * c5 - c * c2 + d * c1) * scale,
+      (-m * s5 + o * s2 - p * s1) * scale, (i * s5 - k * s2 + l * s1) * scale,
+      (e * c4 - f * c2 + h * c0) * scale, (-a * c4 + b * c2 - d * c0) * scale,
+      (m * s4 - n * s2 + p * s0) * scale, (-i * s4 + j * s2 - l * s0) * scale,
+      (-e * c3 + f * c1 - g * c0) * scale, (a * c3 - b * c1 + c * c0) * scale,
+      (-m * s3 + n * s1 - o * s0) * scale, (i * s3 - j * s1 + k * s0) * scale,
+    );
+    return finiteMatrix(result) ? result : null;
   }
 
   multiply(o: Matrix): Matrix {
@@ -625,6 +664,13 @@ export class Matrix {
 }
 
 // -------------------------------------------------------------- free numbers
+
+function finiteMatrix(m: Matrix): boolean {
+  return Number.isFinite(m.m0) && Number.isFinite(m.m4) && Number.isFinite(m.m8) && Number.isFinite(m.m12) &&
+    Number.isFinite(m.m1) && Number.isFinite(m.m5) && Number.isFinite(m.m9) && Number.isFinite(m.m13) &&
+    Number.isFinite(m.m2) && Number.isFinite(m.m6) && Number.isFinite(m.m10) && Number.isFinite(m.m14) &&
+    Number.isFinite(m.m3) && Number.isFinite(m.m7) && Number.isFinite(m.m11) && Number.isFinite(m.m15);
+}
 
 export const DEG2RAD = Math.PI / 180;
 export const RAD2DEG = 180 / Math.PI;

@@ -15,7 +15,7 @@
 import * as raw from "tsllvm:gfx/raw/gl";
 import * as T from "./types";
 
-import { Matrix } from "../math";
+import { Matrix } from "@tsllvm/math/linear";
 import { rlRenderBatch } from "./types";
 
 const W0 = new Float64Array(80);

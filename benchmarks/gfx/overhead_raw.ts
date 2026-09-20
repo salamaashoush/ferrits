@@ -6,10 +6,9 @@
 //     ./overhead_raw tex           one kind: tex, circle, rect or text
 //     ./overhead_raw empty         the loop alone
 
-import { initWindow, closeWindow, windowShouldClose, beginDrawing, endDrawing,
-         clearBackground, pumpLoop, genImageChecked, loadTextureFromImage,
-         drawTextureV, drawCircleV, drawRectangleRec, getFontDefault, drawTextEx,
-         Vector2, Rectangle, Color, RAYWHITE, RED, BLACK, WHITE } from "tsllvm:gfx/raylib";
+import { initWindow, closeWindow, windowShouldClose, beginDrawing, endDrawing, clearBackground, pumpLoop, genImageChecked, loadTextureFromImage, drawTextureV, drawCircleV, drawRectangleRec, getFontDefault, drawTextEx } from "tsllvm:gfx/raylib";
+import { Vector2, Rectangle } from "@tsllvm/math/linear";
+import { Color, RAYWHITE, RED, BLACK, WHITE } from "@tsllvm/math/colors";
 
 const kind = process.argv[2] ?? "all";
 const frames = kind === "empty" ? 2000 : 100;

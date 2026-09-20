@@ -17,7 +17,6 @@
 // `genshim.py` prints the tally on every run rather than leaving it to be
 // copied into a comment that goes stale, as these numbers twice did.
 
-export * from "./math";
 export * from "./raw/types";
 export * from "./raw/consts";
 export * from "./loop";

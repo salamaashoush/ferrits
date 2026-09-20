@@ -37,7 +37,7 @@ BIN=./target/release/tsllvm
 [ -x "$BIN" ] || BIN=./target/debug/tsllvm
 [ -x "$BIN" ] || { echo "gfx: no compiler built"; exit 1; }
 
-# What `lib/@tsllvm/gfx/math.ts` rests on, checked before anything that needs a screen:
+# What `lib/@tsllvm/math/` rests on, checked before anything that needs a screen:
 # chaining `Vector2` and `Color` allocates nothing, because the escape analysis
 # puts every intermediate on the stack. That is the whole reason those are
 # ordinary classes rather than rows in `ty::BUILTINS`, and if it regresses the
@@ -70,7 +70,7 @@ echo "ok    chaining Vector2 and Color allocates nothing ($base at module load, 
 # thing that went wrong.
 frame_body() { # <file> -> the MIR of the frame callback, the lambda that clears
   "$BIN" build --release --emit mir "$1" 2>/dev/null \
-    | awk '/^fn lambda/{on=1; body=""} on{body=body"\n"$0} /^}/{ if (on && body ~ /Draw\.clear/) print body; on=0 }'
+    | awk '/^fn lambda/{on=1; body=""} on{body=body"\n"$0} /^}/{ if (on && body ~ /Draw\.clear|ts_gfx_clear_background/) print body; on=0 }'
 }
 heap=$(frame_body benchmarks/gfx/overhead_shaped.ts | grep -c " = new " || true)
 stack=$(frame_body benchmarks/gfx/overhead_shaped.ts | grep -c " = stack new " || true)
@@ -80,7 +80,7 @@ if [ "$heap" != 0 ] || [ "$stack" = 0 ]; then
 fi
 echo "ok    the shaped frame keeps every vector and rectangle in the frame ($stack of them)"
 
-# And the maths, which needs no screen either. `lib/@tsllvm/gfx/math.ts` is a port of
+# And the maths, which needs no screen either. `lib/@tsllvm/math/linear.ts` is a port of
 # raymath rather than a binding to it -- raymath is `static inline` in C, so
 # there is nothing to call -- and a port is what needs checking. A transposed
 # matrix still renders, just wrongly.

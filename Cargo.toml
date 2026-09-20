@@ -13,6 +13,10 @@
 resolver = "3"
 members = ["crates/tsllvm", "crates/sqlcheck", "crates/pgcheck", "crates/gate"]
 default-members = ["crates/tsllvm"]
+exclude = ["crates/tsllvm/vendor/oxc-resolver"]
+
+[patch.crates-io]
+oxc_resolver = { path = "crates/tsllvm/vendor/oxc-resolver" }
 
 [workspace.package]
 version = "0.1.0"

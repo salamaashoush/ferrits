@@ -75,11 +75,25 @@ no longer printed; the phase split that remains is under `TSLLVM_PHASES` below.
 
 ### Packages
 
+The compiler and API ledger share Oxc's resolver. The pinned 11.24.3
+dependency carries a local patch in `crates/tsllvm/vendor/oxc-resolver`:
+recursive target resolution distinguishes explicit null from an unmatched
+condition. Null blocks later conditions; an unmatched condition permits them.
+Array fallbacks preserve that distinction and the last invalid-target error.
+`crates/tsllvm/tests/resolver_targets.rs` compares imports and exports with
+Node, including nested conditions, arrays and subpath patterns.
+
 Bare specifiers walk `node_modules` upward from the importing file, as node
 does, and then the tree this binary unpacked, where `lib/` is laid out the way
 `node_modules` is. That order is what lets a program that installed
 `@tsllvm/tui`, published or linked from a workspace, get that copy by the
 ordinary rules while a program that installed nothing gets the embedded one.
+An embedded package resolves other `@tsllvm/` packages from the application's
+entry point as well. Otherwise a shared class imported by the application and
+by an embedded library would arrive from both the installed package and the
+runtime cache, creating incompatible class identities. Relative imports stay
+relative to the embedded source; ordinary installed packages keep their own
+dependency resolution context.
 
 An `exports` map is an *ordered* object and the package decides which of its
 keys wins: node walks the object's own keys and takes the first whose condition

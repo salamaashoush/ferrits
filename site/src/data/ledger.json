@@ -4,8 +4,8 @@
     "version": "tsllvm 0.1.0"
   },
   "engines": [
-    "node 26.8.1",
-    "bun 1.4.0"
+    "node 26.9.0",
+    "bun 1.4.2"
   ],
   "verdicts": [
     {
@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 4673,
-      "declared": 1106,
-      "undeclared": 1445,
-      "no-type": 419,
-      "no-module": 164,
-      "unclear": 704,
-      "total": 8511
+      "built": 4747,
+      "declared": 1107,
+      "undeclared": 1417,
+      "no-type": 400,
+      "no-module": 165,
+      "unclear": 714,
+      "total": 8550
     },
     "realms": {
       "ecmascript": {
@@ -54,31 +54,31 @@
         "total": 952
       },
       "web": {
-        "built": 192,
-        "declared": 20,
-        "undeclared": 38,
+        "built": 209,
+        "declared": 17,
+        "undeclared": 25,
         "no-type": 188,
         "no-module": 0,
-        "unclear": 140,
-        "total": 578
+        "unclear": 144,
+        "total": 583
       },
       "node": {
-        "built": 800,
-        "declared": 88,
-        "undeclared": 1398,
-        "no-type": 186,
-        "no-module": 164,
-        "unclear": 481,
-        "total": 3117
+        "built": 835,
+        "declared": 92,
+        "undeclared": 1383,
+        "no-type": 167,
+        "no-module": 165,
+        "unclear": 487,
+        "total": 3129
       },
       "tsllvm": {
-        "built": 2945,
+        "built": 2967,
         "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 3864
+        "total": 3886
       }
     },
     "editions": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1581,
-        "refused": 97,
+        "built": 1599,
+        "refused": 131,
         "failed": 0,
-        "probed": 1678
+        "probed": 1730
       },
       "wasm32-wasip2": {
-        "built": 1645,
+        "built": 1697,
         "refused": 33,
         "failed": 0,
-        "probed": 1678
+        "probed": 1730
       },
       "wasm32-wasip3": {
-        "built": 1645,
+        "built": 1697,
         "refused": 33,
         "failed": 0,
-        "probed": 1678
+        "probed": 1730
       },
       "wasm32-wasip1-threads": {
-        "built": 1601,
-        "refused": 77,
+        "built": 1619,
+        "refused": 111,
         "failed": 0,
-        "probed": 1678
+        "probed": 1730
       }
     }
   },
@@ -18572,6 +18572,32 @@
       "realm": "node",
       "group": "node:async_hooks",
       "surface": "node:async_hooks.asyncWrapProviders",
+      "name": "DTLS_ENDPOINT",
+      "kind": "value",
+      "verdict": "undeclared",
+      "reason": "`async_hooks.asyncWrapProviders` is not supported",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:async_hooks",
+      "surface": "node:async_hooks.asyncWrapProviders",
+      "name": "DTLS_SESSION",
+      "kind": "value",
+      "verdict": "undeclared",
+      "reason": "`async_hooks.asyncWrapProviders` is not supported",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:async_hooks",
+      "surface": "node:async_hooks.asyncWrapProviders",
       "name": "ELDHISTOGRAM",
       "kind": "value",
       "verdict": "undeclared",
@@ -19641,12 +19667,17 @@
       "surface": "node:buffer.Buffer",
       "name": "concat",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`Buffer.concat` takes 1 to 2 argument(s)",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -22704,6 +22735,19 @@
       "realm": "node",
       "group": "node:crypto",
       "surface": "node:crypto",
+      "name": "createMac",
+      "kind": "method",
+      "verdict": "undeclared",
+      "reason": "`crypto.createMac` is not supported",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:crypto",
+      "surface": "node:crypto",
       "name": "createPrivateKey",
       "kind": "method",
       "verdict": "undeclared",
@@ -22973,6 +23017,19 @@
       "kind": "method",
       "verdict": "undeclared",
       "reason": "`crypto.getHashes` is not supported",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:crypto",
+      "surface": "node:crypto",
+      "name": "getMacs",
+      "kind": "method",
+      "verdict": "undeclared",
+      "reason": "`crypto.getMacs` is not supported",
       "engines": [
         "node"
       ],
@@ -32697,12 +32754,17 @@
       "surface": "node:http",
       "name": "Agent",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`Agent` is not a class",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -32878,12 +32940,17 @@
       "surface": "node:http",
       "name": "globalAgent",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`http.globalAgent` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -32990,7 +33057,7 @@
       "name": "defaultMaxSockets",
       "kind": "value",
       "verdict": "undeclared",
-      "reason": "`Agent` is not exported by `node:http`",
+      "reason": "`number` has no property `defaultMaxSockets`",
       "engines": [
         "node"
       ],
@@ -33002,8 +33069,8 @@
       "surface": "node:http.Agent.prototype",
       "name": "addRequest",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Agent` is not exported by `node:http`",
+      "verdict": "unclear",
+      "reason": "expected `http.ClientRequest`, found `string`",
       "engines": [
         "node"
       ],
@@ -33015,8 +33082,8 @@
       "surface": "node:http.Agent.prototype",
       "name": "createConnection",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Agent` is not exported by `node:http`",
+      "verdict": "declared",
+      "reason": "`http.Agent.prototype.createConnection` is declared and not built: the connection an agent opens is the socket layer's, not a function a program supplies",
       "engines": [
         "node"
       ],
@@ -33028,8 +33095,8 @@
       "surface": "node:http.Agent.prototype",
       "name": "createSocket",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Agent` is not exported by `node:http`",
+      "verdict": "undeclared",
+      "reason": "`http.Agent` has no method `createSocket`",
       "engines": [
         "node"
       ],
@@ -33041,12 +33108,17 @@
       "surface": "node:http.Agent.prototype",
       "name": "destroy",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Agent` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33054,8 +33126,8 @@
       "surface": "node:http.Agent.prototype",
       "name": "getName",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Agent` is not exported by `node:http`",
+      "verdict": "declared",
+      "reason": "`http.Agent.prototype.getName` is declared and not built: `getName` spells the pool's key for an options object, which is the pool's own business: node's is `host:port:localAddress:family`",
       "engines": [
         "node"
       ],
@@ -33067,8 +33139,8 @@
       "surface": "node:http.Agent.prototype",
       "name": "keepSocketAlive",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Agent` is not exported by `node:http`",
+      "verdict": "unclear",
+      "reason": "expected `net.Socket`, found `(number) => number`",
       "engines": [
         "node"
       ],
@@ -33080,8 +33152,8 @@
       "surface": "node:http.Agent.prototype",
       "name": "removeSocket",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Agent` is not exported by `node:http`",
+      "verdict": "undeclared",
+      "reason": "`http.Agent` has no method `removeSocket`",
       "engines": [
         "node"
       ],
@@ -33093,8 +33165,8 @@
       "surface": "node:http.Agent.prototype",
       "name": "reuseSocket",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Agent` is not exported by `node:http`",
+      "verdict": "unclear",
+      "reason": "expected `net.Socket`, found `string`",
       "engines": [
         "node"
       ],
@@ -33106,12 +33178,17 @@
       "surface": "node:http.ClientRequest.prototype",
       "name": "abort",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`ClientRequest` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33119,8 +33196,8 @@
       "surface": "node:http.ClientRequest.prototype",
       "name": "clearTimeout",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`ClientRequest` is not exported by `node:http`",
+      "verdict": "undeclared",
+      "reason": "`http.ClientRequest` has no method `clearTimeout`",
       "engines": [
         "node"
       ],
@@ -33132,12 +33209,17 @@
       "surface": "node:http.ClientRequest.prototype",
       "name": "destroy",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`ClientRequest` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33145,8 +33227,8 @@
       "surface": "node:http.ClientRequest.prototype",
       "name": "onSocket",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`ClientRequest` is not exported by `node:http`",
+      "verdict": "undeclared",
+      "reason": "`http.ClientRequest` has no method `onSocket`",
       "engines": [
         "node"
       ],
@@ -33158,12 +33240,17 @@
       "surface": "node:http.ClientRequest.prototype",
       "name": "path",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`ClientRequest` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33171,12 +33258,17 @@
       "surface": "node:http.ClientRequest.prototype",
       "name": "setNoDelay",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`ClientRequest` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33184,12 +33276,17 @@
       "surface": "node:http.ClientRequest.prototype",
       "name": "setSocketKeepAlive",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`ClientRequest` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33197,12 +33294,17 @@
       "surface": "node:http.ClientRequest.prototype",
       "name": "setTimeout",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`ClientRequest` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33210,12 +33312,17 @@
       "surface": "node:http.IncomingMessage.prototype",
       "name": "connection",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`IncomingMessage` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33223,12 +33330,17 @@
       "surface": "node:http.IncomingMessage.prototype",
       "name": "headers",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`IncomingMessage` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33236,12 +33348,17 @@
       "surface": "node:http.IncomingMessage.prototype",
       "name": "headersDistinct",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`IncomingMessage` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33249,12 +33366,17 @@
       "surface": "node:http.IncomingMessage.prototype",
       "name": "setTimeout",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`IncomingMessage` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33263,7 +33385,7 @@
       "name": "signal",
       "kind": "accessor",
       "verdict": "undeclared",
-      "reason": "`IncomingMessage` is not exported by `node:http`",
+      "reason": "`http.IncomingMessage` has no property `signal`",
       "engines": [
         "node"
       ],
@@ -33275,12 +33397,17 @@
       "surface": "node:http.IncomingMessage.prototype",
       "name": "trailers",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`IncomingMessage` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33288,12 +33415,17 @@
       "surface": "node:http.IncomingMessage.prototype",
       "name": "trailersDistinct",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`IncomingMessage` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34541,12 +34673,17 @@
       "surface": "node:http.Server.prototype",
       "name": "closeAllConnections",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`http.Server` has no method `closeAllConnections`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34554,12 +34691,17 @@
       "surface": "node:http.Server.prototype",
       "name": "closeIdleConnections",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`http.Server` has no method `closeIdleConnections`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34567,12 +34709,17 @@
       "surface": "node:http.Server.prototype",
       "name": "setTimeout",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`http.Server` has no method `setTimeout`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34580,8 +34727,8 @@
       "surface": "node:http.ServerResponse.prototype",
       "name": "assignSocket",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`ServerResponse` is not exported by `node:http`",
+      "verdict": "unclear",
+      "reason": "expected `net.Socket`, found `(number) => number`",
       "engines": [
         "node"
       ],
@@ -34593,8 +34740,8 @@
       "surface": "node:http.ServerResponse.prototype",
       "name": "detachSocket",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`ServerResponse` is not exported by `node:http`",
+      "verdict": "unclear",
+      "reason": "expected `net.Socket`, found `(number) => number`",
       "engines": [
         "node"
       ],
@@ -34606,12 +34753,17 @@
       "surface": "node:http.ServerResponse.prototype",
       "name": "statusCode",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ServerResponse` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34619,12 +34771,17 @@
       "surface": "node:http.ServerResponse.prototype",
       "name": "statusMessage",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ServerResponse` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34632,8 +34789,8 @@
       "surface": "node:http.ServerResponse.prototype",
       "name": "writeContinue",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`ServerResponse` is not exported by `node:http`",
+      "verdict": "unclear",
+      "reason": "`writeContinue` takes 0..0 argument(s), got 3",
       "engines": [
         "node"
       ],
@@ -34645,8 +34802,8 @@
       "surface": "node:http.ServerResponse.prototype",
       "name": "writeEarlyHints",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`ServerResponse` is not exported by `node:http`",
+      "verdict": "unclear",
+      "reason": "`writeEarlyHints` takes 1..1 argument(s), got 2",
       "engines": [
         "node"
       ],
@@ -34658,12 +34815,17 @@
       "surface": "node:http.ServerResponse.prototype",
       "name": "writeHead",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`ServerResponse` is not exported by `node:http`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `node:http`: WASI preview 1 has no `listen`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34672,7 +34834,7 @@
       "name": "writeInformation",
       "kind": "method",
       "verdict": "undeclared",
-      "reason": "`ServerResponse` is not exported by `node:http`",
+      "reason": "`http.ServerResponse` has no method `writeInformation`",
       "engines": [
         "node"
       ],
@@ -34685,7 +34847,7 @@
       "name": "writeProcessing",
       "kind": "method",
       "verdict": "undeclared",
-      "reason": "`ServerResponse` is not exported by `node:http`",
+      "reason": "`http.ServerResponse` has no method `writeProcessing`",
       "engines": [
         "node"
       ],
@@ -38820,12 +38982,17 @@
       "surface": "node:https",
       "name": "Agent",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`Agent` is not a class",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -38877,12 +39044,17 @@
       "surface": "node:https",
       "name": "globalAgent",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot declare a variable of type void",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -38908,8 +39080,8 @@
       "surface": "node:https.Agent.prototype",
       "name": "createConnection",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Agent` is not exported by `node:https`",
+      "verdict": "declared",
+      "reason": "`http.Agent.prototype.createConnection` is declared and not built: the connection an agent opens is the socket layer's, not a function a program supplies",
       "engines": [
         "node"
       ],
@@ -38921,8 +39093,8 @@
       "surface": "node:https.Agent.prototype",
       "name": "getName",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Agent` is not exported by `node:https`",
+      "verdict": "declared",
+      "reason": "`http.Agent.prototype.getName` is declared and not built: `getName` spells the pool's key for an options object, which is the pool's own business: node's is `host:port:localAddress:family`",
       "engines": [
         "node"
       ],
@@ -38934,8 +39106,8 @@
       "surface": "node:https.Agent.prototype",
       "name": "keepSocketAlive",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`Agent` is not exported by `node:https`",
+      "verdict": "unclear",
+      "reason": "expected `net.Socket`, found `(number) => number`",
       "engines": [
         "node"
       ],
@@ -40330,12 +40502,17 @@
       "surface": "node:net.Socket.prototype",
       "name": "bytesRead",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`net.Socket` has no property `bytesRead`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40343,12 +40520,17 @@
       "surface": "node:net.Socket.prototype",
       "name": "bytesWritten",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`net.Socket` has no property `bytesWritten`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40462,12 +40644,17 @@
       "surface": "node:net.Socket.prototype",
       "name": "pause",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`net.Socket` has no method `pause`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40475,12 +40662,17 @@
       "surface": "node:net.Socket.prototype",
       "name": "pending",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`net.Socket` has no property `pending`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40501,12 +40693,17 @@
       "surface": "node:net.Socket.prototype",
       "name": "readyState",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`net.Socket` has no property `readyState`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40514,12 +40711,17 @@
       "surface": "node:net.Socket.prototype",
       "name": "ref",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`net.Socket` has no method `ref`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40594,12 +40796,17 @@
       "surface": "node:net.Socket.prototype",
       "name": "resume",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`net.Socket` has no method `resume`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40607,12 +40814,17 @@
       "surface": "node:net.Socket.prototype",
       "name": "setKeepAlive",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`net.Socket` has no method `setKeepAlive`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40620,12 +40832,17 @@
       "surface": "node:net.Socket.prototype",
       "name": "setNoDelay",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`net.Socket` has no method `setNoDelay`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40633,12 +40850,17 @@
       "surface": "node:net.Socket.prototype",
       "name": "setTimeout",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`net.Socket` has no method `setTimeout`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40659,12 +40881,17 @@
       "surface": "node:net.Socket.prototype",
       "name": "unref",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`net.Socket` has no method `unref`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -43834,6 +44061,19 @@
       "realm": "node",
       "group": "node:perf_hooks",
       "surface": "node:perf_hooks",
+      "name": "importHistogram",
+      "kind": "method",
+      "verdict": "undeclared",
+      "reason": "`perf_hooks.importHistogram` is not supported",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:perf_hooks",
+      "surface": "node:perf_hooks",
       "name": "monitorEventLoopDelay",
       "kind": "method",
       "verdict": "declared",
@@ -45812,6 +46052,19 @@
       "realm": "node",
       "group": "node:process",
       "surface": "node:process.config.variables",
+      "name": "node_enable_v8debughelper",
+      "kind": "value",
+      "verdict": "undeclared",
+      "reason": "`string` has no property `variables`",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:process",
+      "surface": "node:process.config.variables",
       "name": "node_enable_v8windbg",
       "kind": "value",
       "verdict": "undeclared",
@@ -45955,6 +46208,19 @@
       "realm": "node",
       "group": "node:process",
       "surface": "node:process.config.variables",
+      "name": "node_shared_abseil",
+      "kind": "value",
+      "verdict": "undeclared",
+      "reason": "`string` has no property `variables`",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:process",
+      "surface": "node:process.config.variables",
       "name": "node_shared_ada",
       "kind": "value",
       "verdict": "undeclared",
@@ -46021,6 +46287,19 @@
       "group": "node:process",
       "surface": "node:process.config.variables",
       "name": "node_shared_hdr_histogram",
+      "kind": "value",
+      "verdict": "undeclared",
+      "reason": "`string` has no property `variables`",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:process",
+      "surface": "node:process.config.variables",
+      "name": "node_shared_highway",
       "kind": "value",
       "verdict": "undeclared",
       "reason": "`string` has no property `variables`",
@@ -46138,6 +46417,19 @@
       "group": "node:process",
       "surface": "node:process.config.variables",
       "name": "node_shared_openssl",
+      "kind": "value",
+      "verdict": "undeclared",
+      "reason": "`string` has no property `variables`",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:process",
+      "surface": "node:process.config.variables",
+      "name": "node_shared_perfetto",
       "kind": "value",
       "verdict": "undeclared",
       "reason": "`string` has no property `variables`",
@@ -46281,6 +46573,19 @@
       "group": "node:process",
       "surface": "node:process.config.variables",
       "name": "node_use_bundled_v8",
+      "kind": "value",
+      "verdict": "undeclared",
+      "reason": "`string` has no property `variables`",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:process",
+      "surface": "node:process.config.variables",
+      "name": "node_use_dtls",
       "kind": "value",
       "verdict": "undeclared",
       "reason": "`string` has no property `variables`",
@@ -46932,6 +47237,19 @@
       "surface": "node:process.features",
       "name": "debug",
       "kind": "value",
+      "verdict": "undeclared",
+      "reason": "`process.features` is not supported",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:process",
+      "surface": "node:process.features",
+      "name": "dtls",
+      "kind": "accessor",
       "verdict": "undeclared",
       "reason": "`process.features` is not supported",
       "engines": [
@@ -55762,6 +56080,19 @@
       "group": "node:v8",
       "surface": "node:v8",
       "name": "setFlagsFromString",
+      "kind": "method",
+      "verdict": "no-module",
+      "reason": "`node:v8` is not one of the node modules this compiler implements",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "node",
+      "group": "node:v8",
+      "surface": "node:v8",
+      "name": "setHeapProfileNearHeapLimit",
       "kind": "method",
       "verdict": "no-module",
       "reason": "`node:v8` is not one of the node modules this compiler implements",
@@ -87242,366 +87573,6 @@
     },
     {
       "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "BEIGE",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "BLACK",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "BLANK",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "BLUE",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "BROWN",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "Color",
-      "kind": "class",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "DARKBLUE",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "DARKBROWN",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "DARKGRAY",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "DARKGREEN",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "DARKPURPLE",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "DEG2RAD",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "GOLD",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "GRAY",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "GREEN",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "LIGHTGRAY",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "LIME",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "MAGENTA",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "MAROON",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "Matrix",
-      "kind": "class",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "ORANGE",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "PINK",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "PURPLE",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "Quaternion",
-      "kind": "export",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "RAD2DEG",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "RAYWHITE",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "RED",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "Rectangle",
-      "kind": "class",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "SKYBLUE",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "VIOLET",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "Vector2",
-      "kind": "class",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "Vector3",
-      "kind": "class",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "Vector4",
-      "kind": "class",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "WHITE",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "YELLOW",
-      "kind": "value",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "clamp",
-      "kind": "function",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "lerp",
-      "kind": "function",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "normalize",
-      "kind": "function",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "remap",
-      "kind": "function",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
-      "group": "tsllvm:gfx/math",
-      "surface": "tsllvm:gfx/math",
-      "name": "wrap",
-      "kind": "function",
-      "verdict": "built",
-      "source": "package"
-    },
-    {
-      "realm": "tsllvm",
       "group": "tsllvm:gfx/raw/audio",
       "surface": "tsllvm:gfx/raw/audio",
       "name": "attachAudioMixedProcessor",
@@ -96143,6 +96114,564 @@
     },
     {
       "realm": "tsllvm",
+      "group": "tsllvm:math",
+      "surface": "tsllvm:math",
+      "name": "integerSqrt",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/batch",
+      "surface": "tsllvm:math/batch",
+      "name": "normalizeVectors3",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/batch",
+      "surface": "tsllvm:math/batch",
+      "name": "transformDirections3",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/batch",
+      "surface": "tsllvm:math/batch",
+      "name": "transformPoints3",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "BEIGE",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "BLACK",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "BLANK",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "BLUE",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "BROWN",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "Color",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "DARKBLUE",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "DARKBROWN",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "DARKGRAY",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "DARKGREEN",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "DARKPURPLE",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "GOLD",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "GRAY",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "GREEN",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "LIGHTGRAY",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "LIME",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "MAGENTA",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "MAROON",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "ORANGE",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "PINK",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "PURPLE",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "RAYWHITE",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "RED",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "SKYBLUE",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "VIOLET",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "WHITE",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/colors",
+      "surface": "tsllvm:math/colors",
+      "name": "YELLOW",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/fixed",
+      "surface": "tsllvm:math/fixed",
+      "name": "FixedFormat",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/geometry",
+      "surface": "tsllvm:math/geometry",
+      "name": "Bounds3",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/geometry",
+      "surface": "tsllvm:math/geometry",
+      "name": "Ray3",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/geometry",
+      "surface": "tsllvm:math/geometry",
+      "name": "RayInterval",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/geometry",
+      "surface": "tsllvm:math/geometry",
+      "name": "closestPointOnSegment2",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/geometry",
+      "surface": "tsllvm:math/geometry",
+      "name": "closestPointOnSegment3",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/geometry",
+      "surface": "tsllvm:math/geometry",
+      "name": "orient2d",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/geometry",
+      "surface": "tsllvm:math/geometry",
+      "name": "squaredDistanceToSegment2",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/geometry",
+      "surface": "tsllvm:math/geometry",
+      "name": "squaredDistanceToSegment3",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/integer",
+      "surface": "tsllvm:math/integer",
+      "name": "bitLength",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/integer",
+      "surface": "tsllvm:math/integer",
+      "name": "ceilDivide",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/integer",
+      "surface": "tsllvm:math/integer",
+      "name": "euclideanModulo",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/integer",
+      "surface": "tsllvm:math/integer",
+      "name": "floorDivide",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/integer",
+      "surface": "tsllvm:math/integer",
+      "name": "gcd",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/integer",
+      "surface": "tsllvm:math/integer",
+      "name": "isPowerOfTwo",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/integer",
+      "surface": "tsllvm:math/integer",
+      "name": "lcm",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/integer",
+      "surface": "tsllvm:math/integer",
+      "name": "modPow",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/integer",
+      "surface": "tsllvm:math/integer",
+      "name": "nextPowerOfTwo",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "DEG2RAD",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "Matrix",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "Quaternion",
+      "kind": "export",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "RAD2DEG",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "Rectangle",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "Vector2",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "Vector3",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "Vector4",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "clamp",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "lerp",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "normalize",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "remap",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:math/linear",
+      "surface": "tsllvm:math/linear",
+      "name": "wrap",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
       "group": "tsllvm:parallel",
       "surface": "tsllvm:parallel",
       "name": "configure",
@@ -97538,12 +98067,17 @@
       "surface": "AbortController.prototype",
       "name": "abort",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `Error`, found `number`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -97605,12 +98139,17 @@
       "surface": "AbortSignal",
       "name": "timeout",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`AbortSignal.timeout` is declared and not built: its reason is a `TimeoutError` whose message node and bun disagree about, and nothing a caller writes can settle it; arm a timer of your own and call `abort(reason)` from it",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -100746,6 +101285,32 @@
       "realm": "web",
       "group": "PerformanceResourceTiming",
       "surface": "PerformanceResourceTiming.prototype",
+      "name": "contentEncoding",
+      "kind": "accessor",
+      "verdict": "unclear",
+      "reason": "no receiver could be written for this surface",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "web",
+      "group": "PerformanceResourceTiming",
+      "surface": "PerformanceResourceTiming.prototype",
+      "name": "contentType",
+      "kind": "accessor",
+      "verdict": "unclear",
+      "reason": "no receiver could be written for this surface",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "web",
+      "group": "PerformanceResourceTiming",
+      "surface": "PerformanceResourceTiming.prototype",
       "name": "decodedBodySize",
       "kind": "accessor",
       "verdict": "unclear",
@@ -100837,6 +101402,32 @@
       "realm": "web",
       "group": "PerformanceResourceTiming",
       "surface": "PerformanceResourceTiming.prototype",
+      "name": "finalResponseHeadersStart",
+      "kind": "accessor",
+      "verdict": "unclear",
+      "reason": "no receiver could be written for this surface",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "web",
+      "group": "PerformanceResourceTiming",
+      "surface": "PerformanceResourceTiming.prototype",
+      "name": "firstInterimResponseStart",
+      "kind": "accessor",
+      "verdict": "unclear",
+      "reason": "no receiver could be written for this surface",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "web",
+      "group": "PerformanceResourceTiming",
+      "surface": "PerformanceResourceTiming.prototype",
       "name": "initiatorType",
       "kind": "accessor",
       "verdict": "unclear",
@@ -100877,6 +101468,19 @@
       "group": "PerformanceResourceTiming",
       "surface": "PerformanceResourceTiming.prototype",
       "name": "redirectStart",
+      "kind": "accessor",
+      "verdict": "unclear",
+      "reason": "no receiver could be written for this surface",
+      "engines": [
+        "node"
+      ],
+      "source": "probe"
+    },
+    {
+      "realm": "web",
+      "group": "PerformanceResourceTiming",
+      "surface": "PerformanceResourceTiming.prototype",
+      "name": "renderBlockingStatus",
       "kind": "accessor",
       "verdict": "unclear",
       "reason": "no receiver could be written for this surface",
@@ -101658,12 +102262,17 @@
       "surface": "Request.prototype",
       "name": "cache",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `cache`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101689,12 +102298,17 @@
       "surface": "Request.prototype",
       "name": "credentials",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `credentials`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101702,12 +102316,17 @@
       "surface": "Request.prototype",
       "name": "destination",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `destination`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101715,12 +102334,17 @@
       "surface": "Request.prototype",
       "name": "duplex",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `duplex`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101728,12 +102352,17 @@
       "surface": "Request.prototype",
       "name": "formData",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Request.prototype.formData` is declared and not built: `FormData` is a multi-map whose values are a string or a `Blob`, which is a union this compiler does not have, over a multipart parser that has to be written. `text()` and `bytes()` are the body this build hands over",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101759,12 +102388,17 @@
       "surface": "Request.prototype",
       "name": "integrity",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `integrity`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101772,12 +102406,17 @@
       "surface": "Request.prototype",
       "name": "isHistoryNavigation",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `isHistoryNavigation`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101785,12 +102424,17 @@
       "surface": "Request.prototype",
       "name": "isReloadNavigation",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `isReloadNavigation`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101816,12 +102460,17 @@
       "surface": "Request.prototype",
       "name": "keepalive",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `keepalive`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101847,12 +102496,17 @@
       "surface": "Request.prototype",
       "name": "mode",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `mode`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101860,12 +102514,17 @@
       "surface": "Request.prototype",
       "name": "redirect",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `redirect`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101873,12 +102532,17 @@
       "surface": "Request.prototype",
       "name": "referrer",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `referrer`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101886,12 +102550,17 @@
       "surface": "Request.prototype",
       "name": "referrerPolicy",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `referrerPolicy`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -101899,12 +102568,17 @@
       "surface": "Request.prototype",
       "name": "signal",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `signal`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -102136,12 +102810,17 @@
       "surface": "Response.prototype",
       "name": "formData",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Response.prototype.formData` is declared and not built: `FormData` is a multi-map whose values are a string or a `Blob`, which is a union this compiler does not have, over a multipart parser that has to be written. `text()` and `bytes()` are the body this build hands over",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",

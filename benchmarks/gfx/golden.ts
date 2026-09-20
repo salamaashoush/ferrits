@@ -18,14 +18,9 @@
 
 import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import {
-  window, draw, Canvas, Image, Texture, Camera, Font, TextBuffer,
-  Camera3D, Model, Mesh, Material, Animation, Shader, VrStereo, gl, draw3d,
-  collide3d,
-  Vector2, Rectangle, Color, Matrix, Vector3, Ray, BoundingBox,
-  RED, GREEN, BLUE, WHITE, BLACK, BLANK, MaterialMapIndex,
-  rlGetVersion, rlGlVersion,
-} from "tsllvm:gfx";
+import { window, draw, Canvas, Image, Texture, Camera, Font, TextBuffer, Camera3D, Model, Mesh, Material, Animation, Shader, VrStereo, gl, draw3d, collide3d, Ray, BoundingBox, MaterialMapIndex, rlGetVersion, rlGlVersion } from "tsllvm:gfx";
+import { Vector2, Rectangle, Matrix, Vector3 } from "@tsllvm/math/linear";
+import { Color, RED, GREEN, BLUE, WHITE, BLACK, BLANK } from "@tsllvm/math/colors";
 import { iqm, worm } from "../../examples/gfx/rig.ts";
 
 const W = 200;

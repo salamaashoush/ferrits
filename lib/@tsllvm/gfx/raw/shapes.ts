@@ -15,7 +15,8 @@
 import * as raw from "tsllvm:gfx/raw/shapes";
 import * as T from "./types";
 
-import { Color, Rectangle, Vector2 } from "../math";
+import { Rectangle, Vector2 } from "@tsllvm/math/linear";
+import { Color } from "@tsllvm/math/colors";
 import { Texture } from "./types";
 
 const RW = new Float64Array(80);

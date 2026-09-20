@@ -119,6 +119,7 @@ pub fn package_specifiers() -> Vec<String> {
             });
         }
     }
+    out.dedup();
     out
 }
 
@@ -148,11 +149,28 @@ fn embedded_packages() -> &'static [Package] {
     })
 }
 
-/// `exports` as the embedded packages write it: a string, or an object of
-/// subpath to file. A condition object is refused by name here, because an
-/// embedded package has one entry point per subpath; a package a program
-/// installed may write whatever it likes, and the resolver reads that.
-fn read_exports(dir: &Path) -> Vec<(String, String)> {
+fn export_files(value: &serde_json::Value, files: &mut Vec<String>) -> bool {
+    match value {
+        serde_json::Value::String(file) => files.push(file.clone()),
+        serde_json::Value::Object(conditions) => {
+            for target in conditions.values() {
+                if !export_files(target, files) { return false; }
+            }
+        }
+        serde_json::Value::Array(targets) => {
+            for target in targets {
+                if !export_files(target, files) { return false; }
+            }
+        }
+        serde_json::Value::Null => {}
+        _ => return false,
+    }
+    true
+}
+
+// Diagnostics name any file a condition can select; resolution still belongs
+// to the resolver, including condition order and fallback selection.
+pub fn read_exports(dir: &Path) -> Vec<(String, String)> {
     let path = dir.join("package.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -162,20 +180,23 @@ fn read_exports(dir: &Path) -> Vec<(String, String)> {
         Ok(d) => d,
         Err(e) => crate::fail(&format!("{}: {e}", path.display())),
     };
-    match doc.get("exports") {
-        Some(serde_json::Value::String(file)) => vec![(".".to_string(), file.clone())],
-        Some(serde_json::Value::Object(map)) => map
-            .iter()
-            .map(|(k, v)| match v {
-                serde_json::Value::String(file) => (k.clone(), file.clone()),
-                _ => crate::fail(&format!(
-                    "{}: export `{k}` is not a file; an embedded package names one file per entry point",
-                    path.display()
-                )),
-            })
-            .collect(),
-        _ => crate::fail(&format!("{}: a package here needs an `exports` naming its entry points", path.display())),
+    let Some(exports) = doc.get("exports") else {
+        crate::fail(&format!("{}: a package here needs an `exports` naming its entry points", path.display()));
+    };
+    let entries = match exports {
+        serde_json::Value::Object(map) if map.keys().any(|key| key.starts_with('.')) =>
+            map.iter().map(|(key, value)| (key.as_str(), value)).collect(),
+        value => vec![(".", value)],
+    };
+    let mut out = Vec::new();
+    for (subpath, value) in entries {
+        let mut files = Vec::new();
+        if !export_files(value, &mut files) {
+            crate::fail(&format!("{}: export `{subpath}` has an invalid target", path.display()));
+        }
+        out.extend(files.into_iter().map(|file| (subpath.to_string(), file)));
     }
+    out
 }
 
 /// A package under this module's own name, for the error a program written
@@ -187,4 +208,22 @@ fn read_exports(dir: &Path) -> Vec<(String, String)> {
 pub fn library_under(module: &str) -> Option<String> {
     let prefix = format!("{module}/");
     package_specifiers().into_iter().find(|n| n.starts_with(&prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn diagnostic_exports_include_conditional_and_fallback_files() {
+        let value = serde_json::json!({
+            "tsllvm": "./index.ts",
+            "import": { "node": "./node.js", "default": "./browser.js" },
+            "default": [null, "./fallback.js"],
+            "types": "./index.d.ts"
+        });
+        let mut files = Vec::new();
+        assert!(super::export_files(&value, &mut files));
+        files.sort();
+        assert_eq!(files, ["./browser.js", "./fallback.js", "./index.d.ts", "./index.ts", "./node.js"]);
+        assert!(!super::export_files(&serde_json::json!(42), &mut Vec::new()));
+    }
 }

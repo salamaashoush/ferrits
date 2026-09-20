@@ -868,7 +868,7 @@ fn on_path(cmd: &str) -> bool {
 /// `types` is not among them: the type half of a specifier goes through
 /// `resolve_dts`, which is TypeScript's own algorithm, and asking for `types`
 /// here is what made a declaration arrive where the implementation belonged.
-fn resolver(browser: bool) -> oxc_resolver::Resolver {
+pub fn resolver(browser: bool) -> oxc_resolver::Resolver {
     oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
         // The declaration spellings come last, so a file with code in it wins
         // over one that only describes code. `import type { P } from "./p"`
@@ -990,6 +990,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
     let dts = dts_resolver(&code);
     let mut l = Loader {
         alloc,
+        project_entry: absolute(opts.project_entry.as_deref().unwrap_or(&entry)),
         units: Vec::new(),
         by_path: HashMap::default(),
         wasm: Vec::new(),
@@ -1241,6 +1242,7 @@ enum DependencyUse {
 
 struct Loader<'a> {
     alloc: &'a Allocator,
+    project_entry: PathBuf,
     units: Vec<Unit<'a>>,
     by_path: HashMap<PathBuf, FileId>,
     wasm: Vec<crate::wasm::Instance>,
@@ -1282,6 +1284,13 @@ impl<'a> Loader<'a> {
         span: Span,
         usage: DependencyUse,
     ) -> Option<Dep> {
+        // Embedded packages share the application's installed peer packages,
+        // not a second class identity under the runtime cache directory.
+        let project_entry = self.project_entry.clone();
+        let file = if file.starts_with(crate::api::libs::embedded_root())
+            && (spec.starts_with(crate::api::libs::PACKAGE_SCOPE)
+                || spec.starts_with(crate::api::TSLLVM_NS))
+        { project_entry.as_path() } else { file };
         // The TypeScript half first, because a name may be in both lists and
         // only one of them can answer it: `timers/promises` is a `lib/` file
         // and is also in `MODULES`, which is what `module.builtinModules` is

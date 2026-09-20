@@ -12,6 +12,7 @@
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Target {
+    pub arch: &'static str,
     /// A WebAssembly build. Which WASI it is for is `Wasm`'s question and
     /// the toolchain's; the layouts and the emitter are the same for all of
     /// them.
@@ -31,19 +32,16 @@ impl Default for Target {
 }
 
 impl Target {
-    /// The machine this compiler runs on, and every `<arch>-linux-*` triple:
-    /// none of those is 32-bit.
+    /// The machine this compiler runs on.
     pub fn host() -> Target {
-        Target { wasm: false, browser: false, ptr_bytes: 8 }
+        Target { arch: std::env::consts::ARCH, wasm: false, browser: false, ptr_bytes: 8 }
     }
 
     pub fn wasm32() -> Target {
-        Target { wasm: true, browser: false, ptr_bytes: 4 }
+        Target { arch: "wasm32", wasm: true, browser: false, ptr_bytes: 4 }
     }
 
-    /// The target a triple names, where the compiler's own layouts have to
-    /// know it; a Linux triple of any width this project builds for is the
-    /// host's shape.
+    /// The target a triple names, including cross-compilation's architecture.
     pub fn of(triple: Option<&str>) -> Target {
         Description::resolve(triple).unwrap_or_else(|message| crate::fail(&message)).layout
     }
@@ -210,7 +208,7 @@ impl Description {
 
         let layout = match wasm {
             Some(w) => Target { browser: w.browser, ..Target::wasm32() },
-            None => Target::host(),
+            None => Target { arch, ..Target::host() },
         };
         Ok(Self {
             triple: triple.map(|t| wasm.map_or_else(|| t.to_string(), |w| w.name().to_string())),
@@ -222,7 +220,15 @@ impl Description {
 
 #[cfg(test)]
 mod description_tests {
-    use super::Description;
+    use super::{Description, Target};
+
+    #[test]
+    fn layouts_retain_their_output_architecture() {
+        assert_eq!(Target::host().arch, std::env::consts::ARCH);
+        assert_eq!(Target::wasm32().arch, "wasm32");
+        let native = Description::resolve(None).unwrap();
+        assert_eq!(native.layout.arch, native.arch);
+    }
 
     #[test]
     fn aliases_normalize_without_losing_the_environment() {
@@ -231,11 +237,13 @@ mod description_tests {
             assert_eq!(Description::resolve(Some(alias)).unwrap(), p1);
         }
         let browser = Description::resolve(Some("wasm32-browser")).unwrap();
+        assert_eq!(browser.layout.arch, "wasm32");
         assert_eq!((browser.arch, browser.os, browser.environment, browser.layout.ptr_bytes), ("wasm32", "none", "browser", 4));
         assert_ne!(browser, p1);
         assert!(!browser.threads);
         for (triple, abi, threads) in [("wasm32-wasip1", "wasip1", false), ("wasm32-wasip2", "wasip2", false), ("wasm32-wasip3", "wasip3", false), ("wasm32-wasip1-threads", "wasip1", true)] {
             let target = Description::resolve(Some(triple)).unwrap();
+            assert_eq!(target.layout.arch, "wasm32");
             assert_eq!((target.os, target.environment, target.abi, target.threads), ("wasi", "wasi", abi, threads));
         }
     }
@@ -246,6 +254,7 @@ mod description_tests {
             for abi in ["gnu", "gnu.2.39", "musl"] {
                 let target = Description::resolve(Some(&format!("{arch}-linux-{abi}"))).unwrap();
                 assert_eq!(target.arch, arch);
+                assert_eq!(target.layout.arch, arch);
                 assert_eq!(target.os, "linux");
                 assert_eq!(target.abi, abi.split('.').next().unwrap());
                 assert_eq!(target.layout.ptr_bytes, 8);

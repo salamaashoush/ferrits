@@ -1,7 +1,7 @@
 // `tsllvm:gfx`: raylib, under TypeScript's own idioms.
 //
-//     import { window, draw, frame, input, Key, Vector2, RED, RAYWHITE }
-//       from "tsllvm:gfx";
+//     import { window, draw, frame, input, Key } from "tsllvm:gfx";
+//     import { RED, RAYWHITE } from "@tsllvm/math/colors";
 //
 //     window.open(900, 560, "hello");
 //     let at = window.centre;
@@ -28,7 +28,7 @@
 //     `state.on = gui.checkBox(r, "On", state.on)`.
 //   * **Nothing allocates on the hot path.** `Vector2` and `Color` are plain
 //     classes and `a.add(b).scale(0.5)` compiles to the same code as the raw
-//     scalars, which is measured in `./math.ts`. The scratch buffers a struct
+//     scalars, measured in `benchmarks/gfx/alloc_chain.ts`. The scratch buffers a struct
 //     travels through are at module scope, one each, not one per call.
 //   * **A pair that must not be split takes what goes between it.**
 //     `camera.view(() => ...)`, `shader.use(() => ...)`,
@@ -45,9 +45,6 @@
 // doubles, packed colours, `Float64Array` windows and `i64` handles. Nothing
 // is hidden. A binding whose lower half a program may not reach is one it
 // cannot escape from when the upper half turns out to be wrong.
-
-// The maths, which is where the chaining lives, and the colours.
-export * from "./math";
 
 // The frame loop. `frame` is the one to reach for; see `./loop.ts` for why it
 // is paced against the display rather than by a timer, and how it shares the

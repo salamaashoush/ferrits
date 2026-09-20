@@ -8,7 +8,7 @@
 
 import * as raw from "./raw/core";
 import { rlDrawRenderBatchActive } from "./raw/gl";
-import { Vector2 } from "./math";
+import { Vector2 } from "@tsllvm/math/linear";
 import { setFps } from "./loop";
 import { Image } from "./raw/types";
 

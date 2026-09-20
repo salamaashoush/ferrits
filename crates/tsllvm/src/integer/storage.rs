@@ -1,5 +1,7 @@
 use super::*;
 
+mod known;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Width {
     pub bits: u8,
@@ -85,7 +87,7 @@ pub(super) fn value(rv: &RValue, widths: &[Option<Width>]) -> Option<Width> {
                 _ => FULL,
             }
         }
-        RValue::Integer { expr, signed, .. } if expr.width < 64 => Width { bits: expr.width as u8, signed: *signed },
+        RValue::Integer { expr, args, signed } => return known::width(expr, args, *signed, widths),
         _ => FULL,
     };
     Some(width)

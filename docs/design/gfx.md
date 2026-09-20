@@ -154,8 +154,10 @@ then. Every setter on `gl` calls `rlDrawRenderBatchActive` first, which is what
 raylib's own `BeginBlendMode` does.
 
 `Vector2`, `Vector3`, `Matrix`, `Color` and `Rectangle` are ordinary
-TypeScript classes in `lib/@tsllvm/gfx/math.ts`, a port of raymath rather than
-a binding, and that is measured rather than assumed. Five million iterations,
+TypeScript classes in `@tsllvm/math/linear` and `@tsllvm/math/colors`, shared
+with non-graphics programs. Graphics consumers import these classes directly;
+the graphics package does not duplicate or re-export them. The math is a port
+of raymath rather than a binding, measured rather than assumed. Five million iterations,
 `--release`, minimum of fifteen runs:
 
 ```
@@ -250,7 +252,8 @@ rewriting a GLSL 330 header to ES 3.00 so a program writes its shaders
 once. `pace.ts` in a page is 214,814 bytes of module and 50,030 of host
 against 913,288 native.
 
-Not bound, and to stay that way: raymath, which the TypeScript port beats; and
+Not bound, and to stay that way: raymath, whose operations belong to the shared
+`@tsllvm/math` package; and
 rpng, rini and rres, whose jobs `node:fs`, `node:zlib` and `JSON` already do.
 
 **The shaped layer costs nothing over the table**, and that is measured

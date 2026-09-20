@@ -20,7 +20,8 @@
 // finished, return a small record saying both.
 
 import * as raw from "./raw/gui";
-import { Color, Rectangle, Vector2 } from "./math";
+import { Rectangle, Vector2 } from "@tsllvm/math/linear";
+import { Color } from "@tsllvm/math/colors";
 import { Font } from "./assets";
 
 // The out-parameters, one each, reused. Nothing here is re-entrant, which is

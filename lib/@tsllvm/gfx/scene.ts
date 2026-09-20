@@ -8,7 +8,8 @@
 import * as core from "./raw/core";
 import * as models from "./raw/models";
 import * as T from "./raw/types";
-import { Color, Matrix, Rectangle, Vector2, Vector3, WHITE } from "./math";
+import { Matrix, Rectangle, Vector2, Vector3 } from "@tsllvm/math/linear";
+import { Color, WHITE } from "@tsllvm/math/colors";
 import { Image, Shader, Texture } from "./assets";
 
 /// A 2D camera: pan, zoom and rotate a world that is bigger than the window.

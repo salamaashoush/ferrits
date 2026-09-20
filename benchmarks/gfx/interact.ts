@@ -16,12 +16,9 @@
 //
 //     tsllvm run benchmarks/gfx/interact.ts
 
-import {
-  window, draw, gui, TextBuffer, mouse, input, Key,
-  Rectangle, Vector2, Color, AutomationEvent,
-  playAutomationEvent, beginDrawing, endDrawing,
-  RAYWHITE,
-} from "tsllvm:gfx";
+import { window, draw, gui, TextBuffer, mouse, input, Key, AutomationEvent, playAutomationEvent, beginDrawing, endDrawing } from "tsllvm:gfx";
+import { Rectangle, Vector2 } from "@tsllvm/math/linear";
+import { Color, RAYWHITE } from "@tsllvm/math/colors";
 
 // From `AutomationEventType` in `rcore.c`, which raylib does not put in its
 // header. Held here rather than guessed: a wrong code plays a different event

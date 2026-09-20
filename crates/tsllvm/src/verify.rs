@@ -258,6 +258,12 @@ fn integer_valid(expr: &IntegerExpr, args: usize) -> bool {
                 | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge))
             && a.width == expr.width && b.width == expr.width
             && integer_valid(a, args) && integer_valid(b, args),
+        IntegerOp::UnsignedDivision { dividend, divisor, .. } => (expr.width <= 64 || expr.width == 128)
+            && dividend.width == expr.width && divisor.width == expr.width
+            && integer_valid(dividend, args) && integer_valid(divisor, args),
+        IntegerOp::WordDivision { dividend, divisor, .. } => expr.width == 128
+            && dividend.width == 128 && divisor.width == 64
+            && integer_valid(dividend, args) && integer_valid(divisor, args),
         IntegerOp::Unary { value, .. } => value.width == expr.width && integer_valid(value, args),
         IntegerOp::Shift { right, value } => right.unsigned_abs() <= 128
             && i64::from(value.width) == i64::from(expr.width) + (*right).max(0)

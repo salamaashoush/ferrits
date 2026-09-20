@@ -10,6 +10,7 @@
 // three four-byte widths differ in size. That is what the `TsPrim` argument
 // carries, and it is a constant at every call site because the width is the
 // receiver's type.
+#include "arraybuffer.h"
 #include "bigint.h"
 #include "collections.h"
 #include "except.h"
@@ -881,6 +882,46 @@ void *ts_bytes_set_from_base64(TsArray *dst, TsString *s, int32_t url,
 // same eight bytes are -1 through one and 18446744073709551615 through the
 // other, and that decides the order a sort puts them in and the digits a join
 // writes.
+
+TsArray *ts_bytes_new(int64_t elem_size, double length) {
+  double n = isnan(length) ? 0 : trunc(length);
+  if (!(n >= 0) || n > 9007199254740991.0 ||
+      n > (double)(SIZE_MAX / (uint64_t)elem_size)) {
+    tsi_throw_named("RangeError", "Invalid typed array length");
+  }
+  return ts_array_new(elem_size, (int64_t)n, NULL);
+}
+
+TsArray *ts_bytes_from_typed(TsArray *src, int64_t elem_size, int32_t width,
+                            int32_t source_width) {
+  if (src->owner) {
+    TsView *view = src->owner;
+    TsBuffer *buffer = view->buf;
+    if (buffer->detached || view->byte_offset > buffer->len ||
+        (!view->tracking && src->cap > (buffer->len - view->byte_offset) / src->elem_size)) {
+      tsi_throw_named("TypeError", "Typed array source is detached or out of bounds");
+    }
+  }
+  TsArray *out = ts_bytes_new(elem_size, (double)src->len);
+  TsPrim target = (TsPrim)width;
+  TsPrim source = (TsPrim)source_width;
+  int target_big = target == TS_P_I64 || target == TS_P_U64;
+  int source_big = source == TS_P_I64 || source == TS_P_U64;
+  if (target_big != source_big) {
+    ts_array_drop(out);
+    tsi_throw_named("TypeError", "Cannot mix BigInt and Number typed arrays");
+  }
+  // Same-type copies retain NaN payloads; signed BigInt conversion preserves bits.
+  if (target == source || target_big) {
+    if (src->len > 0) memcpy(out->data, src->data, (size_t)(src->len * elem_size));
+  } else {
+    for (int64_t i = 0; i < src->len; i++) {
+      double value = tsi_prim_load(src->data + i * src->elem_size, source);
+      tsi_prim_store(out->data + i * elem_size, target, value);
+    }
+  }
+  return out;
+}
 
 // A typed array holding what a `number[]` holds, converted the way a store at
 // this width converts. `new Int32Array([1, 2, 3])` and `Int32Array.from(xs)`

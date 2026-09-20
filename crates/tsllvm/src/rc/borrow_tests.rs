@@ -1,0 +1,86 @@
+use super::*;
+
+fn fixture() -> (Body, LocalId, LocalId, LocalId) {
+    let mut body = Body::new("borrow".into(), (Ty::Num, Repr::Int));
+    body.new_block();
+    let array = body.new_local(Ty::Array(Box::new(Ty::Str)), Repr::F64, None);
+    body.params.push(array);
+    let value = body.new_local(Ty::Str, Repr::F64, None);
+    let result = body.new_local(Ty::Num, Repr::Int, None);
+    body.blocks[0].stmts.push(assign(value, RValue::Load(Place::Index {
+        base: array, index: Box::new(Operand::Const(Const::Int(0))),
+    })));
+    (body, array, value, result)
+}
+
+fn read(local: LocalId) -> Operand { Operand::Copy(Place::Local(local)) }
+
+fn assign(local: LocalId, rv: RValue) -> Stmt {
+    Stmt::new(StmtKind::Assign(Place::Local(local), rv), oxc_span::Span::default())
+}
+
+#[test]
+fn unreachable_normal_return_does_not_make_a_callback_safe() {
+    let (mut body, array, value, result) = fixture();
+    let normal = body.new_block();
+    let handler = body.new_block();
+    body.blocks[0].term = Term::Call {
+        func: Callee::Runtime("ts_array_sort"), args: vec![read(array)],
+        dest: None, ret: normal, unwind: Some(handler),
+    };
+    body.blocks[normal as usize].term = Term::Unreachable;
+    body.blocks[handler as usize].catches = true;
+    body.blocks[handler as usize].stmts.push(assign(result, RValue::Len(read(value))));
+    body.blocks[handler as usize].term = Term::Return(Some(read(result)));
+    mark_slot_borrows(&mut body);
+    assert!(!body.locals[value as usize].borrowed);
+}
+
+#[test]
+fn replacing_one_alias_does_not_end_the_other_alias_lifetime() {
+    let (mut body, array, value, result) = fixture();
+    let alias = body.new_local(Ty::Str, Repr::F64, None);
+    body.blocks[0].stmts.extend([
+        assign(alias, RValue::Use(read(value))),
+        Stmt::new(StmtKind::Eval(RValue::Call {
+            func: Callee::Runtime("ts_array_pop_slot"), args: vec![read(array)],
+        }), oxc_span::Span::default()),
+        assign(value, RValue::Use(Operand::Const(Const::Undef))),
+        assign(result, RValue::Len(read(alias))),
+    ]);
+    body.blocks[0].term = Term::Return(Some(read(result)));
+    mark_slot_borrows(&mut body);
+    assert!(!body.locals[value as usize].borrowed);
+    assert!(!body.locals[alias as usize].borrowed);
+}
+
+#[test]
+fn duplicate_copy_sites_still_name_one_frame_owner() {
+    for distinct in [false, true] {
+        let mut body = Body::new("frame_alias".into(), (Ty::Void, Repr::Int));
+        let class = Ty::Class("Salama".into());
+        let first = body.new_local(class.clone(), Repr::F64, None);
+        let second = body.new_local(class.clone(), Repr::F64, None);
+        let alias = body.new_local(class, Repr::F64, None);
+        let condition = body.new_local(Ty::Bool, Repr::Int, None);
+        body.params.push(condition);
+        for _ in 0..4 { body.new_block(); }
+        for owner in [first, second] {
+            body.blocks[0].stmts.push(assign(owner, RValue::New {
+                class: "Salama".into(), args: Vec::new(), on_stack: true, ctor: false,
+            }));
+        }
+        body.blocks[0].term = Term::If { cond: read(condition), then: 1, else_: 2 };
+        body.blocks[1].stmts.push(assign(alias, RValue::Use(read(first))));
+        body.blocks[2].stmts.push(assign(alias, RValue::Use(read(if distinct { second } else { first }))));
+        body.blocks[1].term = Term::Goto(3);
+        body.blocks[2].term = Term::Goto(3);
+        body.blocks[3].term = Term::Return(None);
+        mark_frame_locals(&mut body);
+        assert_eq!(body.locals[alias as usize].borrowed, !distinct);
+        if !distinct {
+            assert_eq!(body.locals[alias as usize].borrows, Some(first));
+            assert!(body.locals[first as usize].on_stack);
+        }
+    }
+}

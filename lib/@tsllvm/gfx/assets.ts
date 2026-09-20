@@ -17,7 +17,8 @@ import * as core from "./raw/core";
 import * as gl from "./raw/gl";
 import * as mdl from "./raw/models";
 import * as T from "./raw/types";
-import { Color, Matrix, Rectangle, Vector2, WHITE } from "./math";
+import { Matrix, Rectangle, Vector2 } from "@tsllvm/math/linear";
+import { Color, WHITE } from "@tsllvm/math/colors";
 import { rlGlVersion } from "./raw/consts";
 
 export interface DrawTextureOptions {

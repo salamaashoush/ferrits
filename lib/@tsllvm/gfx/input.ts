@@ -7,7 +7,7 @@
 // where.
 
 import * as raw from "./raw/core";
-import { Vector2 } from "./math";
+import { Vector2 } from "@tsllvm/math/linear";
 
 class Keyboard {
   /// Held right now. What movement is written against.

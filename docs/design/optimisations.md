@@ -94,7 +94,21 @@ that call another function before constructing a BigInt; the exposed constructor
 can then be eliminated by integer promotion. Branches and throwing calls keep
 their control flow; a callee without its own handler uses the caller's unwind
 edge, where reference counting subsequently releases all live locals. Functions
-with their own handlers retain their calls. Integer promotion follows every
+with their own handlers retain their calls. Allocation followed by an explicit
+constructor call and throw can inline without losing constructor side effects
+or the caller's cleanup. Callees are processed before callers, and only their
+completed, still-small bodies become templates. An expanded wrapper that exceeds
+the existing limits stays a call to its optimized body, rather than copying a
+stale body whose inner calls could exhaust the caller's budget. Strongly
+connected call-graph components are excluded, and
+each caller has a growth budget based on its original MIR size plus two
+small-body envelopes. Parameter and return copies count toward that budget.
+`inline_transitive.ts` and `inline_throw_guards.ts` cover wrapper chains,
+bounded arithmetic, recursive calls, allocation identity and nested cleanup.
+`inline_loop_callers.ts` checks that outer callers do not recover unexpanded
+inner arithmetic by copying a loop wrapper.
+`bigint_nested_inline.ts` covers nested constructors, aliases, escapes, wide
+inputs, exceptions and recursion. Integer promotion follows every
 assignment to a BigInt local, including loop backedges and proven return
 representations of direct calls. Signed width bounds propagate through
 constructors, copies, arithmetic, bitwise operators and shifts. Nonnegative facts
@@ -104,6 +118,10 @@ count's proven range to bound any leftward growth; right shifts with nonnegative
 counts preserve the operand's width. Their native operation handles reversed
 direction and clamps the instruction count before shifting, so LLVM never sees
 an overshift. Range proofs let it remove those guards when unnecessary.
+Range-proven arithmetic also stays native when its result is returned, stored
+or consumed by boxed code; materialization occurs at that boundary.
+`bigint_native_escape.ts` checks these consumers, zero divisors, signed overflow
+and arbitrary-width fallback.
 `bigint_dynamic_shift.ts` checks masked counts, negative counts, wide operands,
 large shrinking shifts, snapshots and allocation-limit exceptions.
 `bigint_dynamic_shift_native.ts` consumes both integer words and full BigInt
@@ -117,8 +135,71 @@ is nonnegative: only two signed minima can produce the extra positive bit.
 `bigint_literal_promotion.ts` checks masks, products, constant merges, escaping
 values and the signed 128-bit boundary; `bigintmask.ts` measures a bounded
 multiply/add/mask recurrence.
-A local
-whose definitions fit 64 bits retains one integer word, deriving its sign or zero
+A forward interval analysis also follows BigInt values through branches and
+loop backedges. Comparisons narrow each successor's ranges; growing endpoints
+widen to signed powers of two, and arithmetic that may exceed signed 128 bits
+loses its bound. Every reachable definition contributes to a local's storage
+proof. This admits guarded induction variables without assuming that a step
+cannot overshoot the guard. `bigint_guarded_loop.ts` checks changing steps,
+arbitrary-width assignments, descending counters and exceptional exits.
+The Number widths used at BigInt conversions include direct-call return
+summaries. A proven 32-bit return therefore bounds subsequent wide BigInt
+arithmetic even when the function cannot be inlined.
+`bigint_number_return_width.ts` checks signed and unsigned returns, side effects,
+wide products and escaping results; its code-generation test requires native
+multiplication rather than a boxed runtime call.
+Proven Number return widths are also published as LLVM return-range attributes
+on integer-return definitions. Callers can use those bounds before inlining,
+including when the callee belongs to another backend shard. Unknown/full-width
+results and floating-point ABIs receive no integer range.
+`number_return_ranges.ts` covers all-return bounds, mutation, captured values,
+indirect calls and strict-f64 behavior.
+Synchronous functions whose every BigInt return fits a signed or unsigned word
+have a native integer-return body. Direct calls use that body; an original-name
+pointer-return wrapper preserves function references and virtual dispatch.
+Boxing occurs only on successful call edges and can disappear when the caller
+consumes integer words. Mixed signed/unsigned ranges and unbounded returns retain
+their pointer ABI. `bigint_word_return.ts` covers boundaries, wide inputs,
+indirect calls, virtual methods, discarded results and exceptional exits.
+The return summary also consumes proven arithmetic ranges, rather than only
+recognizing BigInt constructors and copies. A bounded quotient can therefore
+cross a call as a word without an explicit wrapping operation in the source.
+BigInt parameters observed exclusively through their low 64-bit limb can also
+use a native argument ABI. Every other use, parameter mutation, capture or
+unsupported callable layout prevents this projection. Original-name wrappers
+preserve indirect calls and extract the limb from arbitrary-width signed inputs;
+direct callers extract it before calling the native body. Existing promotion
+then removes redundant caller-side boxes. Constructors retain their original
+identity for field-lifetime analysis. `bigint_word_arguments.ts` checks wide and
+negative inputs, mixed parameter types, function references, discarded results,
+constructor field replacement and exceptional exits.
+BigInt-to-Number consumers also request integer promotion. Values proven to fit
+signed 64 bits convert directly from their native word with one signed
+integer-to-double conversion. Nonnegative constructor inputs retain their
+narrower Number storage bounds, including masked and shifted values. Wider
+unsigned or multiword inputs keep the canonical BigInt conversion rather than
+rounding separate limbs. `bigint_number_conversion.ts` covers both native and
+runtime paths, rounding boundaries, mutation and arbitrary-width inputs.
+Inlining can expose global reads and field accesses while retaining their
+evaluation order. `bigint_global_loop.ts` checks mutable globals and wide inputs.
+Single-store globals initialized in an unconditional, acyclic prefix are
+propagated into their readers before range analysis. Analyzed synchronous calls
+may build tables or run local loops without hiding subsequent scalar constants.
+Their transitive global reads prevent propagating a value observed before its
+store. Opaque calls, recursive call graphs, handlers, suspension and branches
+in the initializer remain barriers; worker bodies disable this proof. Mutable
+globals retain their loads. `bigint_global_constants.ts`,
+`initializer_constant_ranges.ts` and MIR unit tests cover these boundaries.
+Field mutability is recorded before inlining moves constructor stores into
+callers. Immutable aliases of held parameters retain the same field-borrow
+lifetime proof; reassigned aliases, mutable fields, cells and suspending bodies
+do not. `bigint_inline_field_borrow.ts` checks callbacks, real mutation and
+escaping wide values, while its code-generation test requires retain/release
+elimination only for immutable fields. Constructors retain owning field reads:
+their initialization stores are exempt from the mutation summary, but can still
+replace a field during construction. `constructor_field_lifetime.ts` checks
+direct reads, inlined accessors and base/derived construction with heap BigInts.
+A local whose definitions fit 64 bits retains one integer word, deriving its sign or zero
 extension at each use so a separate high-word loop variable cannot hide that
 relationship from LLVM. Wider values through signed 128 bits retain two words.
 Nonnegative signed-word constants fit both signed and unsigned words. That
@@ -142,6 +223,34 @@ occur and preserve division-by-zero exceptions through the original unwind edge.
 When both operands fit signed 64 bits, division uses that machine width. A divisor
 of negative one uses the wide expression so negating the minimum integer remains
 exact; all other nonzero divisors cannot overflow the narrow operation.
+When both operands are proven nonnegative, division and remainder retain that
+fact as unsigned integer operations. Values through unsigned 64 bits use one
+machine word, including values above the signed maximum; wider operands use
+unsigned 128-bit arithmetic. No negative-one overflow check is needed in this
+case, but the original zero-divisor exception and unwind edge remain.
+Dominating branch facts are queried at the division itself; a signed local can
+use unsigned division on its positive branch without changing its representation
+on other paths. Proven constant branches are removed before subsequent analyses,
+including exception paths whose divisor is known nonzero.
+A wide dividend with a proven machine-word, nonconstant divisor retains that
+divisor width in MIR. On x86-64, unsigned magnitudes use `divq`: a high word at
+least as large as the divisor is first reduced with word division, preserving
+the full 128-bit quotient and preventing instruction overflow. Signed operations
+restore the quotient or remainder sign after exact magnitude division. Other
+architectures retain LLVM's wide division. Constant divisors remain visible to
+LLVM's strength reduction, including constants discovered after inlining via
+`llvm.is.constant`. `bigint_word_divisor.ts` checks signs, zero, full-width
+quotients and arbitrary-width source inputs; code-generation tests distinguish
+the output architecture from the compiler's host.
+The hardware-specific operation is retained only outside cycles or where the
+division result participates in a recurrence. Independent loop divisions stay
+as LLVM integer operations so the backend can vectorize surrounding arithmetic;
+inline assembly would block that vectorization. `bigint_division_loops.ts`
+checks independent and recurrent loops, wide inputs and zero-divisor exits.
+`bigint_unsigned_division.ts` checks both word boundaries, wide intermediates,
+escaping results, zero divisors and loops that change sign. The numeric
+code-generation test also requires unsigned division and remainder at both
+widths, so correct output alone cannot hide lost width information.
 Uses requiring an ordinary BigInt materialize its canonical representation at
 that use, including wide results, so escaping copies remain independent of later
 assignments. Values used only as ordinary BigInts retain their storage.
@@ -154,12 +263,42 @@ reassignment and zero-divisor exceptions against Node.
 `bigint_unsigned_merge.ts` covers the overlapping range, signed and unsigned
 accumulators, and branches that genuinely require both ranges.
 
+After bounded inlining, MIR versions small single-entry loops whose header
+combines a varying predicate with a loop-invariant numeric comparison. Expanding
+calls first avoids charging the inlining budget twice for cloned loop arms.
+Only initialized, unboxed primitive operands with no writes in the loop can be
+hoisted. Each version keeps the original locals, side effects and unwind exits;
+only the boolean combination is specialized. Internal handlers, suspension,
+multiple entries and large regions retain their original control flow.
+`number_invariant_loop.ts` checks boundary values, mutated and captured limits,
+outer variables, unusual starts, early exits and exceptions.
+
 At `-O3`, generated modules use a 200-unit budget for LLVM's pre-link loop
 unswitching. This hoists invariant Number boundary checks before early
 vectorization can obscure integer reductions. The pass option belongs to
 program-object compilation; runtime compilation and linking retain their own
 flags. `number_loop_bounds.ts` covers fractional and nonfinite limits, early
 exits, and a limit changed through a captured variable.
+The same program-only pipeline enables LLVM's ordered floating-point
+reductions. Independent inputs can be evaluated in vector lanes, but each
+addition still consumes the previous accumulator in source order. No
+reassociation or fast-math flags are added. `number_ordered_reduction.ts` checks
+cancellation, signed zero, subnormals, overflow, infinities and NaNs, including
+vector tails and empty loops.
+When a program is split into backend modules, bounded small callees are imported
+with `available_externally` linkage before LLVM optimization. This preserves
+pre-link inlining and vectorization without emitting a second function or global
+definition. Transitive references keep their original symbol identities; imports
+have instruction and byte budgets, while explicit `alwaysinline` helpers remain
+visible. Modules containing block addresses stay whole. Shard unit tests cover
+transitive private dependencies, identity, import limits and aggregate signatures.
+On WebAssembly, binary16 loads decode their sign, exponent and significand
+before widening through binary32. Every binary16 value is exactly representable
+there, including subnormals; applying the sign as bits preserves negative zero.
+This avoids LLVM's vector-half legalization passing an i64 to a conversion
+helper whose Wasm ABI takes i32, without disabling ordered reductions.
+`float16_ordered_reduction.ts` checks all 65,536 bit patterns against DataView
+and reductions spanning finite values, signed zero, infinities and NaNs.
 
 `BigInt(number)` uses the integer constructor when representation selection has
 already proved the number integral and representable in an `i64`. Booleans use
@@ -196,6 +335,12 @@ logical representation; function signatures and aggregate layouts keep theirs.
 This exposes wrapping reductions to LLVM's vectorizer instead of carrying a
 masked 64-bit accumulator. `number_storage.ts` covers range boundaries, mixed
 signedness, widening assignments, escaping values, captures and suspension.
+Known zero and one bits also propagate through native integer limbs, masks,
+constant shifts and truncations. Signed extension remains distinct from zero
+extension. BigInt-to-Number conversion retains its proven signed width, allowing
+subsequent integer consumers to use that proof instead of treating the converted
+value as an unrestricted double. `bigint_number_division.ts` checks bounded
+shifted and masked inputs with zero, negative and boundary divisors.
 
 Ordinary `%` and `%=` retain floating-point results because integer inputs can
 produce NaN or negative zero. A wrapping integer conversion can discard those
@@ -893,9 +1038,17 @@ anything above, where an object either escapes or does not. What it would add
 is the value stored away on one path and only read on the others, which is
 answered here by putting it on the heap for both.
 
-**Scalar replacement**, splitting the object into its fields rather than
-placing it: this is what LLVM's SROA already does to the `alloca`, once the
-`alloca` is there. Doing it in the compiler would be doing it twice.
+**Scalar replacement** of numeric fields remains LLVM's job when placing the
+object is enough. BigInt fields need an earlier step: their arithmetic has
+already become runtime calls by the time LLVM's SROA sees the object. The MIR
+inliner therefore exposes fields of a non-escaping, single-allocation class as
+locals before integer promotion. Copies must all refer to that same allocation,
+the allocation cannot lie in a cycle, and every field must be assigned before
+its first read. Escaping aliases, inheritance, optional fields and unsupported
+uses retain the object representation. Literal-initialized arithmetic
+recurrences can then retain native words, while ordinary merges retain their
+cached BigInts. `bigint_local_fields.ts` checks aliasing, multiple instances,
+replacement, escaping objects, captured mutation and exceptional exits.
 
 **Fusing the chain**, rewriting `a.add(b).scale(k)` into one expression with no
 intermediate. It covers exactly the methods whose body is a single expression

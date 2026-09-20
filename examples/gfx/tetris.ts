@@ -17,11 +17,9 @@
 //     down           soft drop     space    hard drop
 //     c              hold          p        pause
 
-import {
-  window, draw, frame, input, Key, audio, Sound, Wave,
-  Vector2, Rectangle, Color,
-  BLACK, WHITE, RAYWHITE, DARKGRAY, GRAY, LIGHTGRAY,
-} from "tsllvm:gfx";
+import { window, draw, frame, input, Key, audio, Sound, Wave } from "tsllvm:gfx";
+import { Vector2, Rectangle } from "@tsllvm/math/linear";
+import { Color, BLACK, WHITE, RAYWHITE, DARKGRAY, GRAY, LIGHTGRAY } from "@tsllvm/math/colors";
 import { wav } from "./wav.ts";
 
 // ------------------------------------------------------------------ sound

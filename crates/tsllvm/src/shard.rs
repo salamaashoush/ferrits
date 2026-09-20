@@ -7,18 +7,15 @@
 //! Measured on a twenty-file suite's module, 236 ms whole against 41 ms in
 //! eight pieces.
 //!
-//! Every pass has run by the time this sees anything, so the split is over
-//! text rather than over the program: escape analysis, the representation
-//! fixpoint and devirtualisation have all had the whole module already, which
-//! is what makes this different from compiling the files separately.
+//! Escape analysis, the representation fixpoint and devirtualisation have
+//! already seen the whole module. LLVM still needs small callee bodies before
+//! vectorization, so other pieces can import those as `available_externally`.
 //!
-//! **Nothing is ever copied into two pieces.** A definition lives in one and
-//! the others declare it. That is the whole correctness argument, and it is
-//! not a preference: `@vt.C` is compared by address, so two copies of one
-//! vtable answer `instanceof` differently depending on which piece built the
-//! object, and a `global` holding a program's own binding would simply be two
-//! variables. Being wrong the other way, a declaration nobody defines, is a
-//! link error.
+//! Each symbol has one emitted definition. An imported function body is only
+//! optimization information; LLVM never emits it. Globals are never copied:
+//! `@vt.C` is compared by address, and copying a mutable binding would create
+//! independent state. References from imported bodies promote their original
+//! definitions too, including dependencies originally confined to one piece.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -41,7 +38,8 @@ struct Item<'a> {
 /// keyed and cached in its own right: an edit that lands in one of them leaves
 /// the others alone.
 pub fn split(module: &str, n: usize) -> Vec<String> {
-    if n <= 1 {
+    // A blockaddress needs its block definition in the same LLVM module.
+    if n <= 1 || module.contains("blockaddress") {
         return vec![module.to_string()];
     }
     let mut preamble = String::new();
@@ -58,50 +56,127 @@ pub fn split(module: &str, n: usize) -> Vec<String> {
         it.chunk = (fnv(it.name) as usize) % n;
     }
 
-    let owner: HashMap<&str, usize> =
-        items.iter().map(|it| (it.name, it.chunk)).collect();
+    let indices: HashMap<_, _> = items.iter().enumerate().map(|(index, item)| (item.name, index)).collect();
+    let references: Vec<Vec<usize>> = items.iter().map(|item| {
+        let mut refs: Vec<_> = symbols(item.text).filter_map(|name| indices.get(name).copied()).collect();
+        refs.sort_unstable();
+        refs.dedup();
+        refs
+    }).collect();
+    let costs: Vec<_> = items.iter().map(|item| import_cost(item, &preamble)).collect();
+    let plans: Vec<_> = (0..n).map(|chunk| imports(chunk, &items, &references, &costs, &indices, &preamble)).collect();
     // Which symbols are read from a piece that does not define them. Those are
     // the ones that have to be visible to the linker; the rest stay internal,
     // where the backend can still delete what nothing calls.
     let mut escaping: HashSet<&str> = HashSet::default();
-    for it in &items {
-        for used in symbols(it.text) {
-            if owner.get(used).is_some_and(|c| *c != it.chunk) {
-                escaping.insert(used);
-            }
-        }
-    }
-    for used in symbols(&preamble) {
-        if owner.contains_key(used) {
-            escaping.insert(used);
-        }
+    for plan in &plans {
+        for &index in &plan.wanted { escaping.insert(items[index].name); }
     }
 
     let mut out = vec![preamble.clone(); n];
     for (k, piece) in out.iter_mut().enumerate() {
-        let mut wanted: HashSet<&str> = HashSet::default();
         for it in items.iter().filter(|it| it.chunk == k) {
             piece.push_str(&promote(it.text, escaping.contains(it.name)));
             piece.push('\n');
-            for used in symbols(it.text) {
-                wanted.insert(used);
-            }
         }
         // Everything this piece reads and another defines. Sorted, because two
         // runs of the compiler have to produce the same bytes.
-        let mut names: Vec<&str> = wanted
-            .iter()
-            .copied()
-            .filter(|u| owner.get(u).is_some_and(|c| *c != k))
-            .collect();
-        names.sort_unstable();
-        for name in names {
-            let it = items.iter().find(|it| it.name == name).expect("a named item");
-            piece.push_str(&declare(it));
+        let mut names: Vec<_> = plans[k].wanted.iter().copied().collect();
+        names.sort_unstable_by_key(|&index| items[index].name);
+        for index in names {
+            let it = &items[index];
+            if plans[k].bodies.contains(&index) {
+                let text = promote(it.text, true);
+                let signature = text.strip_prefix("define ").expect("function definition");
+                piece.push_str("define available_externally ");
+                piece.push_str(signature.strip_prefix("external ").unwrap_or(signature));
+            } else {
+                piece.push_str(&declare(it));
+            }
             piece.push('\n');
         }
     }
     out
+}
+
+struct Imports {
+    wanted: HashSet<usize>,
+    bodies: HashSet<usize>,
+}
+
+struct ImportCost {
+    instructions: usize,
+    always: bool,
+}
+
+fn import_cost(item: &Item, preamble: &str) -> Option<ImportCost> {
+    if !item.func { return None; }
+    let head = item.text.lines().next()?;
+    let attributes = |name: &str| {
+        head.split_whitespace().any(|word| word == name || word.starts_with('#')
+            && preamble.lines().any(|line| line.strip_prefix("attributes ").is_some_and(|group| {
+                group.strip_prefix(word).is_some_and(|rest| rest.starts_with(" = "))
+                    && group.split_whitespace().any(|attribute| attribute == name)
+            })))
+    };
+    if attributes("noinline") || attributes("optnone")
+        || head.split_whitespace().any(|word| matches!(word,
+            "available_externally" | "linkonce" | "weak" | "common" | "appending"
+            | "extern_weak" | "linkonce_odr" | "weak_odr" | "dllimport" | "dllexport"
+            | "prefix" | "prologue") || word.starts_with("comdat"))
+        || item.text.contains("indirectbr ")
+    { return None; }
+    let mut slots = HashSet::default();
+    for line in item.text.lines() {
+        if let Some((slot, rhs)) = line.trim().split_once(" = ")
+            && rhs.starts_with("alloca ")
+        { slots.insert(slot); }
+    }
+    // ThinLTO's import limit is 100 optimized instructions, with a 0.7
+    // transitive discount (LLVM FunctionImport.cpp). Our IR precedes mem2reg
+    // and cast folding, so their scaffolding does not consume that estimate.
+    // Byte caps below bound underestimates; LLVM still decides what to inline.
+    let instructions = item.text.lines().skip(1).filter(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.ends_with(':') || line == "}" { return false; }
+        let rhs = line.split_once(" = ").map_or(line, |(_, rhs)| rhs);
+        let op = rhs.split_whitespace().next().unwrap_or("");
+        if matches!(op, "alloca" | "sext" | "zext" | "trunc") { return false; }
+        if matches!(op, "load" | "store") && !rhs.contains("volatile") && !rhs.contains("atomic")
+            && let Some((_, address)) = rhs.split_once(", ptr ")
+            && slots.contains(address.split([',', ' ']).next().unwrap_or(""))
+        { return false; }
+        true
+    }).count();
+    Some(ImportCost { instructions, always: attributes("alwaysinline") })
+}
+
+fn imports(chunk: usize, items: &[Item], references: &[Vec<usize>], costs: &[Option<ImportCost>], indices: &HashMap<&str, usize>, preamble: &str) -> Imports {
+    const INSTRUCTIONS: usize = 100;
+    const FUNCTION_BYTES: usize = 16 * 1024;
+    const SHARD_BYTES: usize = 256 * 1024;
+    let mut result = Imports { wanted: HashSet::default(), bodies: HashSet::default() };
+    let mut work = std::collections::VecDeque::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.chunk == chunk { work.extend(references[index].iter().map(|&index| (index, INSTRUCTIONS))); }
+    }
+    work.extend(symbols(preamble).filter_map(|name| indices.get(name).map(|&index| (index, INSTRUCTIONS))));
+    let mut seen = vec![None; items.len()];
+    let mut bytes = 0;
+    while let Some((index, threshold)) = work.pop_front() {
+        let item = &items[index];
+        if item.chunk == chunk { continue; }
+        result.wanted.insert(index);
+        if seen[index].is_some_and(|previous| previous >= threshold) { continue; }
+        seen[index] = Some(threshold);
+        let Some(cost) = &costs[index] else { continue; };
+        if !cost.always && (cost.instructions > threshold || item.text.len() > FUNCTION_BYTES
+            || !result.bodies.contains(&index) && bytes + item.text.len() > SHARD_BYTES)
+        { continue; }
+        if result.bodies.insert(index) { bytes += item.text.len(); }
+        work.extend(references[index].iter().map(|&index| (index, threshold * 7 / 10)));
+    }
+    result
 }
 
 /// The module's top level, as the things it defines and everything else.
@@ -203,7 +278,7 @@ fn promote(text: &str, escapes: bool) -> String {
 fn declare(it: &Item) -> String {
     if it.func {
         let head = it.text.split('\n').next().unwrap_or("");
-        let sig = head.split_once('{').map_or(head, |(a, _)| a).trim_end();
+        let sig = head.rsplit_once('{').map_or(head, |(a, _)| a).trim_end();
         let sig = sig.split(" personality ").next().unwrap_or(sig).trim_end();
         let sig = sig
             .replacen("define internal ", "declare ", 1)
@@ -266,4 +341,114 @@ fn fnv(s: &str) -> u64 {
         h = h.wrapping_mul(0x100_0000_01b3);
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_function_signatures_survive_sharding() {
+        let text = "define private { i128, i64 } @Salama({ i64, i64 } %n) alwaysinline nounwind memory(none) {\nentry:\n  ret { i128, i64 } zeroinitializer\n}\n";
+        let item = Item { name: "Salama", text, chunk: 0, func: true };
+        assert_eq!(declare(&item), "declare { i128, i64 } @Salama({ i64, i64 } %n) alwaysinline nounwind memory(none)");
+    }
+
+    fn name(label: &str, chunk: usize) -> String {
+        (0..).map(|index| format!("Salama_{label}_{index}"))
+            .find(|name| fnv(name) as usize % 2 == chunk).unwrap()
+    }
+
+    fn function(name: &str, attributes: &str, instructions: &str) -> String {
+        format!("define internal i64 @{name}() {attributes} {{\nentry:\n{instructions}  ret i64 0\n}}\n")
+    }
+
+    #[test]
+    fn imports_transitive_bodies_and_promotes_their_private_dependencies() {
+        let caller = name("caller", 0);
+        let helper = name("helper", 1);
+        let leaf = name("leaf", 1);
+        let state = name("state", 1);
+        let identity = name("identity", 1);
+        let text = format!("@{state} = internal global i64 3\n@{identity} = private constant ptr @{leaf}\n{}{}{}",
+            function(&caller, "", &format!("  %value = call i64 @{helper}()\n")),
+            function(&helper, "", &format!("  %value = call i64 @{leaf}()\n  %identity = load ptr, ptr @{identity}\n  %same = icmp eq ptr %identity, @{leaf}\n")),
+            function(&leaf, "", &format!("  %value = load i64, ptr @{state}\n")));
+        let pieces = split(&text, 2);
+        assert_eq!(pieces.len(), 2);
+        for callee in [&helper, &leaf] {
+            assert!(pieces[0].contains(&format!("define available_externally i64 @{callee}()")));
+            assert!(pieces[1].contains(&format!("define i64 @{callee}()")));
+            assert_eq!(pieces.iter().map(|piece| piece.matches(&format!("define i64 @{callee}()")).count()).sum::<usize>(), 1);
+            assert!(!pieces[0].contains(&format!("declare i64 @{callee}()")));
+        }
+        assert!(pieces[0].contains(&format!("@{state} = external global i64")));
+        assert!(pieces[0].contains(&format!("@{identity} = external constant ptr")));
+        assert!(pieces[1].contains(&format!("@{state} = global i64 3")));
+        assert!(pieces[1].contains(&format!("@{identity} = constant ptr @{leaf}")));
+        assert!(!pieces[0].contains(&format!("@{identity} = constant ptr")));
+        assert_eq!(pieces, split(&text, 2));
+    }
+
+    #[test]
+    fn imports_are_bounded_and_alwaysinline_attributes_are_header_only() {
+        let caller = name("caller", 0);
+        let helper = name("helper", 1);
+        let leaf = name("leaf", 1);
+        let dependency = name("dependency", 1);
+        let ops = (0..80).map(|index| format!("  %v{index} = add i64 1, 2\n")).collect::<String>();
+        let text = format!("{}{}{}{}",
+            function(&caller, "", &format!("  %value = call i64 @{helper}()\n")),
+            function(&helper, "", &format!("  %value = call i64 @{leaf}()\n")),
+            function(&leaf, "", &format!("{ops}  %value = call i64 @{dependency}()\n")),
+            function(&dependency, "", ""));
+        let pieces = split(&text, 2);
+        assert!(pieces[0].contains(&format!("define available_externally i64 @{helper}()")));
+        assert!(pieces[0].contains(&format!("declare i64 @{leaf}()")));
+        assert!(!pieces[0].contains(&format!("@{dependency}")));
+
+        let large = (0..800).map(|index| format!("  %v{index} = add i64 1, 2\n")).collect::<String>();
+        let text = format!("{}{}{}{}attributes #7 = {{ alwaysinline nounwind }}\n",
+            function(&caller, "", &format!("  %value = call i64 @{helper}()\n")),
+            function(&helper, "#7", &format!("{large}  %value = call i64 @{leaf}()\n")),
+            function(&leaf, "noinline", &format!("  %value = call i64 @{dependency}()\n")),
+            function(&dependency, "", ""));
+        let pieces = split(&text, 2);
+        assert!(pieces[0].contains(&format!("define available_externally i64 @{helper}() #7")));
+        assert!(pieces[0].contains(&format!("declare i64 @{leaf}() noinline")));
+        assert!(!pieces[0].contains(&format!("@{dependency}")));
+
+        let text = function("Salama", "", "  ; alwaysinline\n");
+        let item = Item { name: "Salama", text: &text, chunk: 0, func: true };
+        assert!(!import_cost(&item, "").unwrap().always);
+    }
+
+    #[test]
+    fn rejects_unsupported_imports_and_keeps_block_addresses_together() {
+        for attributes in ["noinline", "optnone", "comdat($Salama)", "#4"] {
+            let text = function("Salama", attributes, "");
+            let item = Item { name: "Salama", text: &text, chunk: 0, func: true };
+            assert!(import_cost(&item, "attributes #4 = { noinline }\n").is_none());
+        }
+        for linkage in ["weak", "linkonce", "linkonce_odr", "available_externally"] {
+            let text = function("Salama", "", "").replacen("internal", linkage, 1);
+            let item = Item { name: "Salama", text: &text, chunk: 0, func: true };
+            assert!(import_cost(&item, "").is_none());
+        }
+        let text = "@Salama_block = internal global ptr blockaddress(@Salama, %entry)\ndefine internal void @Salama() {\nentry:\n  ret void\n}\n";
+        assert_eq!(split(text, 2), vec![text]);
+    }
+
+    #[test]
+    fn cast_and_stack_scaffolding_do_not_hide_small_callees() {
+        use std::fmt::Write;
+        let mut instructions = String::new();
+        for index in 0..100 {
+            writeln!(instructions, "  %slot{index} = alloca i64\n  store i64 1, ptr %slot{index}\n  %v{index} = load i64, ptr %slot{index}\n  %n{index} = trunc i64 %v{index} to i32\n  %w{index} = zext i32 %n{index} to i64").unwrap();
+        }
+        instructions.push_str("  %result = add i64 %w0, %w1\n");
+        let text = function("Salama", "", &instructions);
+        let item = Item { name: "Salama", text: &text, chunk: 0, func: true };
+        assert_eq!(import_cost(&item, "").unwrap().instructions, 2);
+    }
 }

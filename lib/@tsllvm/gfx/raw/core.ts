@@ -15,7 +15,8 @@
 import * as raw from "tsllvm:gfx/raw/core";
 import * as T from "./types";
 
-import { Color, Matrix, Vector2, Vector3 } from "../math";
+import { Matrix, Vector2, Vector3 } from "@tsllvm/math/linear";
+import { Color } from "@tsllvm/math/colors";
 import { AutomationEvent, AutomationEventList, Camera2D, Camera3D, FilePathList, Image, Ray, RenderTexture, Shader, Texture, VrDeviceInfo, VrStereoConfig } from "./types";
 
 const W0 = new Float64Array(80);

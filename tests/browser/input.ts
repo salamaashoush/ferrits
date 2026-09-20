@@ -7,7 +7,9 @@
 // click would arrive, and reads it back through `tsllvm:gfx` on the next
 // frame, so the wiring from the page's event to `CORE.Input` is what is held.
 
-import { window as win, draw, frame, mouse, Vector2, RAYWHITE } from "tsllvm:gfx";
+import { window as win, draw, frame, mouse } from "tsllvm:gfx";
+import { Vector2 } from "@tsllvm/math/linear";
+import { RAYWHITE } from "@tsllvm/math/colors";
 import { document, HTMLCanvasElement, MouseEvent } from "tsllvm:dom";
 
 let failures = 0;

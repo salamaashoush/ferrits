@@ -12,7 +12,8 @@
 import * as shapes from "./raw/shapes";
 import * as core from "./raw/core";
 import * as textmod from "./raw/text";
-import { Color, Rectangle, Vector2, BLACK } from "./math";
+import { Rectangle, Vector2 } from "@tsllvm/math/linear";
+import { Color, BLACK } from "@tsllvm/math/colors";
 import { Font } from "./assets";
 
 /// What an outline needs and a fill does not.

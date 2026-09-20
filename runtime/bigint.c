@@ -306,8 +306,7 @@ static TsBigInt *mag_mul(const uint32_t *a, int32_t an, const uint32_t *b, int32
   return from_mag(r, sign);
 }
 
-// Division, in three shapes: both sides in a machine word, a divisor of one
-// limb, and the general case.
+// Division uses machine widths where possible and limbs otherwise.
 //
 // The first two are worth having separately because they are nearly every
 // division a program does: `benchmarks/micro/bigint64.ts` spent 118 of its 163
@@ -332,12 +331,36 @@ static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t
   // fits a word, against the general path's normalisation, two estimated
   // digits and their corrections.
   unsigned __int128 wide;
-  if (mag_u128(a, an, &wide) && mag_u64(b, bn, &y)) {
+  bool fits_u128 = mag_u128(a, an, &wide);
+  if (fits_u128 && mag_u64(b, bn, &y)) {
     unsigned __int128 q = wide / y;
     if (quot) *quot = from_u128(q, qsign);
     if (rem) *rem = from_u128(wide - q * y, rsign);
     return;
   }
+#if defined(__x86_64__) && !defined(__arm64ec__)
+  unsigned __int128 divisor;
+  if (fits_u128 && bn > 2 && mag_u128(b, bn, &divisor)) {
+    unsigned leading = (unsigned)__builtin_clzll((uint64_t)(divisor >> 64));
+    uint64_t normalized = (uint64_t)(divisor >> (64 - leading));
+    uint64_t estimate, unused_remainder;
+    // The normalized divisor is >= 2^63, while high(wide >> 1) is < 2^63:
+    // divq cannot overflow. The scaled estimate minus one is never too large
+    // and needs at most one correction (compiler-builtins' asymmetric division).
+    __asm__("divq %[divisor]"
+            : "=a"(estimate), "=d"(unused_remainder)
+            : [divisor] "r"(normalized), "a"((uint64_t)(wide >> 1)),
+              "d"((uint64_t)(wide >> 65))
+            : "cc");
+    uint64_t q = estimate >> (63 - leading);
+    if (q != 0) q--;
+    unsigned __int128 r = wide - (unsigned __int128)q * divisor;
+    if (r >= divisor) { q++; r -= divisor; }
+    if (quot) *quot = from_u128(q, qsign);
+    if (rem) *rem = from_u128(r, rsign);
+    return;
+  }
+#endif
   // A divisor of one limb, whatever the dividend: the same digit-by-digit
   // division `ts_bigint_to_str` does against a power of ten, and O(limbs)
   // rather than O(bits times limbs).
@@ -378,8 +401,7 @@ static void mag_divmod(const uint32_t *a, int32_t an, const uint32_t *b, int32_t
   // above, so `v[n - 2]` is a limb that exists.
   int32_t n = bn;
   int32_t m = an - bn;
-  int shift = 0;
-  for (uint32_t top = b[n - 1]; (top & 0x80000000u) == 0; top <<= 1) shift++;
+  int shift = __builtin_clz(b[n - 1]);
   // Both are written in full before either is read, and a division of a
   // few limbs, which is every division a program's arithmetic makes, keeps
   // them in the frame: with the header they were three allocations and
@@ -1014,9 +1036,39 @@ TsString *ts_bigint_to_radix(TsBigInt *b, double radix) {
 
 double ts_bigint_to_f64(TsBigInt *b) {
   if (is_inline(b)) return (double)inline_value(b);
-  double v = 0;
-  for (int32_t i = b->nlimbs - 1; i >= 0; i--) v = v * 4294967296.0 + b->limbs[i];
-  return b->sign < 0 ? -v : v;
+  uint64_t word;
+  if (mag_u64(b->limbs, b->nlimbs, &word)) {
+    double value = (double)word;
+    return b->sign < 0 ? -value : value;
+  }
+  if (b->nlimbs > 32) return b->sign < 0 ? -HUGE_VAL : HUGE_VAL;
+  int bits = b->nlimbs * 32 - __builtin_clz(b->limbs[b->nlimbs - 1]);
+  int discarded = bits - 53;
+  int index = discarded / 32;
+  int offset = discarded % 32;
+  uint64_t significand = (uint64_t)b->limbs[index] >> offset;
+  significand |= (uint64_t)b->limbs[index + 1] << (32 - offset);
+  if (offset && index + 2 < b->nlimbs)
+    significand |= (uint64_t)b->limbs[index + 2] << (64 - offset);
+
+  // Round once, after retaining every discarded limb in the sticky bit.
+  int guard_index = (discarded - 1) / 32;
+  uint32_t guard = UINT32_C(1) << ((discarded - 1) % 32);
+  if (b->limbs[guard_index] & guard) {
+    uint32_t sticky = b->limbs[guard_index] & (guard - 1);
+    for (int i = 0; i < guard_index && !sticky; i++) sticky |= b->limbs[i];
+    if (sticky || (significand & 1)) significand++;
+  }
+  if (significand == (UINT64_C(1) << 53)) {
+    significand >>= 1;
+    bits++;
+  }
+  uint64_t result = ((uint64_t)(b->sign < 0) << 63)
+      | ((uint64_t)(bits + 1022) << 52)
+      | (significand & ((UINT64_C(1) << 52) - 1));
+  double value;
+  memcpy(&value, &result, sizeof value);
+  return value;
 }
 
 static uint64_t low_u64(TsBigInt *b) {

@@ -37,7 +37,7 @@
 // and its animation in another. A flat skeleton is the shape both halves agree
 // about, and for a creature made of segments it is also the natural one.
 
-import { Vector3, Vector4 } from "tsllvm:gfx";
+import { Vector3, Vector4 } from "@tsllvm/math/linear";
 
 /// One bone of the skeleton, in the model's own space.
 export interface RigBone {

@@ -5,11 +5,9 @@
 // puts the intermediates on the stack. `p = p.add(v.scale(dt))` is the same
 // code as writing `px += vx * dt` by hand.
 
-import {
-  window, draw, frame, setFps,
-  Vector2, Rectangle, Color,
-  RAYWHITE, BLACK, DARKBLUE,
-} from "tsllvm:gfx";
+import { window, draw, frame, setFps } from "tsllvm:gfx";
+import { Vector2, Rectangle } from "@tsllvm/math/linear";
+import { Color, RAYWHITE, BLACK, DARKBLUE } from "@tsllvm/math/colors";
 
 const W = 900;
 const H = 560;

@@ -33,6 +33,9 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::mir::*;
 use crate::ty::{Repr, Ty};
 
+#[cfg(test)]
+mod borrow_tests;
+
 /// Whether the runtime knows how to count a value of this type today.
 ///
 /// The analysis below does not consult this: it reasons about every counted
@@ -744,6 +747,11 @@ impl Slots {
         }
     }
 
+    pub(crate) fn with_mutable_fields(mut self, fields: HashSet<(String, u32)>) -> Self {
+        self.mutable_fields = fields;
+        self
+    }
+
     /// Whether a module-level binding still holds what it was given for the
     /// whole of the run.
     fn stable_global(&self, name: &str) -> bool {
@@ -1054,7 +1062,7 @@ pub(crate) fn clear_unreachable(body: &mut Body) {
 /// block on whichever of them has something to drop. That leaves the handler
 /// reached by an unwind edge from one and an ordinary branch from the other,
 /// which LLVM rejects: a `landingpad` block may be entered only by unwinding.
-fn split_shared_pads(body: &mut Body) {
+pub(crate) fn split_shared_pads(body: &mut Body) {
     let pads = crate::mir::pad_blocks(body);
     let plain = crate::mir::plain_branch_targets(body);
     for pad in pads {
@@ -1099,10 +1107,11 @@ fn mark_slot_borrows(body: &mut Body) {
     let mut seeds = Vec::new();
     for (b, blk) in body.blocks.iter().enumerate() {
         for (i, st) in blk.stmts.iter().enumerate() {
-            let StmtKind::Assign(Place::Local(x), RValue::Load(Place::Cell(slot))) = &st.kind else {
+            let StmtKind::Assign(Place::Local(x), rv) = &st.kind else {
                 continue;
             };
-            let Some(container) = body.locals[*slot as usize].borrows else { continue };
+            let Some(container) = load_container(body, rv) else { continue };
+            if *x == container { continue; }
             if counted(body, *x) && !body.locals[*x as usize].boxed {
                 seeds.push((b as BlockId, i, *x, container));
             }
@@ -1119,6 +1128,14 @@ fn mark_slot_borrows(body: &mut Body) {
                 body.locals[l as usize].borrows = Some(container);
             }
         }
+    }
+}
+
+fn load_container(body: &Body, rv: &RValue) -> Option<LocalId> {
+    match rv {
+        RValue::Load(Place::Cell(slot)) => body.locals[*slot as usize].borrows,
+        RValue::Load(Place::Index { base, .. }) if matches!(body.ty_of(*base).inner(), Ty::Array(_)) => Some(*base),
+        _ => None,
     }
 }
 
@@ -1161,7 +1178,9 @@ fn slot_borrow_group(
                 continue;
             }
             if writes_group {
-                let seed = bi as BlockId == b && i == at;
+                let seed = bi as BlockId == b && i == at
+                    || matches!(&st.kind, StmtKind::Assign(Place::Local(_), rv)
+                        if load_container(body, rv) == Some(container));
                 let ok = seed || matches!(&st.kind,
                     StmtKind::Assign(Place::Local(_), RValue::Use(o))
                         if o.local().is_some_and(|l| group.contains(&l) || null_only(body, l))
@@ -1178,6 +1197,13 @@ fn slot_borrow_group(
         if terminator_reads(&blk.term).iter().any(|l| group.contains(l)) {
             return None;
         }
+        if matches!(&blk.term,
+            Term::Call { dest: Some(Place::Local(l)), .. }
+            | Term::Await { dest: Some(Place::Local(l)), .. }
+                if group.contains(l))
+        {
+            return None;
+        }
     }
 
     // Every statement the value is held across: where the group is live after
@@ -1185,20 +1211,22 @@ fn slot_borrow_group(
     // container's own reload reachable from the seed, so reachability alone
     // would refuse every lookup in a loop over a module binding.
     for (bi, blk) in body.blocks.iter().enumerate() {
-        let mut live = live_out.get(&(bi as BlockId)).is_some_and(|s| group.iter().any(|g| s.contains(g)));
-        // A call that comes back may have done anything to the container; a
-        // runtime helper that only throws has not touched it.
-        if live
-            && let Term::Call { func, ret, .. } = &blk.term
-            && !(matches!(func, Callee::Runtime(_))
-                && matches!(body.blocks[*ret as usize].term, Term::Unreachable))
+        let mut live: HashSet<_> = live_out.get(&(bi as BlockId)).into_iter()
+            .flatten().copied().filter(|l| group.contains(l)).collect();
+        // An unwind successor may still read the element after a callback
+        // mutates its container, even when the normal successor is unreachable.
+        if !live.is_empty() && matches!(blk.term,
+            Term::Call { .. } | Term::Await { .. } | Term::Yield { .. } | Term::Park)
         {
             return None;
         }
         for st in blk.stmts.iter().rev() {
-            if live {
-                let unsafe_statement = (statement_calls(&st.kind) && !readonly_call(&st.kind))
+            if !live.is_empty() {
+                let allocation = matches!(&st.kind,
+                    StmtKind::Assign(_, RValue::New { ctor: false, args, .. }) if args.is_empty());
+                let unsafe_statement = (statement_calls(&st.kind) && !readonly_call(&st.kind) && !allocation)
                     || matches!(&st.kind, StmtKind::Assign(Place::Cell(_) | Place::Global(_), _))
+                    || stores_through_index(&st.kind)
                     || matches!(&st.kind, StmtKind::Assign(Place::Local(w), _) if *w == container)
                     || matches!(&st.kind, StmtKind::Dup(o) | StmtKind::Drop(o)
                         if o.local() == Some(container));
@@ -1207,12 +1235,8 @@ fn slot_borrow_group(
                 }
             }
             let (reads, write) = statement_effects(&st.kind);
-            if write.is_some_and(|w| group.contains(&w)) {
-                live = false;
-            }
-            if reads.iter().any(|l| group.contains(l)) {
-                live = true;
-            }
+            if let Some(w) = write { live.remove(&w); }
+            live.extend(reads.into_iter().filter(|l| group.contains(l)));
         }
     }
     Some(group)
@@ -1221,6 +1245,10 @@ fn slot_borrow_group(
 /// A local that only ever holds `undefined` or `null`, which is what the
 /// absent arm of a lookup moves into the result: nothing to count either way.
 fn null_only(body: &Body, l: LocalId) -> bool {
+    if body.params.contains(&l) || body.blocks.iter().any(|block| matches!(&block.term,
+        Term::Call { dest: Some(Place::Local(w)), .. }
+        | Term::Await { dest: Some(Place::Local(w)), .. } if *w == l))
+    { return false; }
     body.blocks.iter().flat_map(|blk| &blk.stmts).all(|st| match &st.kind {
         StmtKind::Assign(Place::Local(w), rv) if *w == l => {
             matches!(rv, RValue::Use(Operand::Const(Const::Undef | Const::Null)))
@@ -1985,6 +2013,10 @@ fn mark_frame_locals(body: &mut Body) {
         }
     }
 
+    for sources in &mut copies {
+        sources.sort_unstable();
+        sources.dedup();
+    }
     let mut changed = true;
     while changed {
         changed = false;
@@ -2690,7 +2722,7 @@ fn insert_edge_drops(
     }
 }
 
-fn redirect(t: &mut Term, from: BlockId, to: BlockId) {
+pub(crate) fn redirect(t: &mut Term, from: BlockId, to: BlockId) {
     let swap = |b: &mut BlockId| {
         if *b == from {
             *b = to;
@@ -2786,7 +2818,7 @@ fn seed_locals(body: &mut Body, report: &mut Report) {
 /// every class under it: a write under either name is a write to both, and
 /// the answer is filed under the whole hierarchy so a read through the base
 /// type sees a store through the subclass.
-fn mutable_fields(a: &crate::infer::Analysis, bodies: &[Body]) -> HashSet<(String, u32)> {
+pub(crate) fn mutable_fields(a: &crate::infer::Analysis, bodies: &[Body]) -> HashSet<(String, u32)> {
     let mut out: HashSet<(String, u32)> = HashSet::default();
     for body in bodies {
         let this = if body.name.ends_with(".ctor") { body.params.first().copied() } else { None };
@@ -3057,7 +3089,7 @@ fn leaves_contents_alone(k: &StmtKind, named: &impl Fn(LocalId) -> bool) -> bool
 /// Reachability from each of a block's successors rather than a dominator
 /// tree, because what is being asked is only whether a statement runs more
 /// than once and there are a handful of global assignments to ask it about.
-fn blocks_on_a_cycle(body: &Body) -> HashSet<BlockId> {
+pub(crate) fn blocks_on_a_cycle(body: &Body) -> HashSet<BlockId> {
     let mut out = HashSet::default();
     let n = body.blocks.len() as BlockId;
     for b in 0..n {
@@ -3675,14 +3707,36 @@ fn mark_global_borrows(body: &mut Body, slots: &Slots) {
 /// first `await`, and its parameters live in a frame with rules of their
 /// own.
 fn mark_frozen_field_borrows(body: &mut Body, slots: &Slots) {
-    if body.params.is_empty() || body.is_async || body.coroutine.is_some() {
+    // Constructor stores are exempt from whole-program mutation facts, but
+    // construction can still replace a field after an earlier read of it.
+    if body.name.ends_with(".ctor") || body.params.is_empty()
+        || body.is_async || body.is_generator || body.coroutine.is_some()
+    {
         return;
     }
     let written = written_locals(body);
-    let held: HashSet<LocalId> =
-        body.params.iter().copied().filter(|p| !written.contains(p)).collect();
+    let mut held: HashSet<LocalId> = body.params.iter().copied().filter(|p| {
+        let decl = &body.locals[*p as usize];
+        !written.contains(p) && !decl.boxed && !decl.cell
+    }).collect();
     if held.is_empty() {
         return;
+    }
+    let defs = copy_defs(body);
+    let uninitialised = uninitialised_reads(body);
+    loop {
+        let mut changed = false;
+        for (l, definitions) in defs.iter().enumerate() {
+            let l = l as LocalId;
+            let decl = &body.locals[l as usize];
+            if held.contains(&l) || body.params.contains(&l) || decl.boxed || decl.cell
+                || decl.on_stack || uninitialised.contains(&l)
+            { continue; }
+            if let [CopyDef::Copy(from)] = definitions.as_slice()
+                && held.contains(from)
+            { changed |= held.insert(l); }
+        }
+        if !changed { break; }
     }
     let eligible = |l: LocalId| -> bool {
         let d = &body.locals[l as usize];
@@ -3716,7 +3770,6 @@ fn mark_frozen_field_borrows(body: &mut Body, slots: &Slots) {
             frozen_loads[l as usize] > 0 && other_defs[l as usize] == 0 && eligible(l) && counted(body, l)
         })
         .collect();
-    let defs = copy_defs(body);
     let group = close_borrow_group(body, &defs, seeds, eligible);
     for l in group {
         body.locals[l as usize].borrowed = true;
@@ -3741,6 +3794,7 @@ fn copy_defs(body: &Body) -> Vec<Vec<CopyDef<'_>>> {
             let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
             defs[*l as usize].push(match rv {
                 RValue::Load(Place::Global(g)) => CopyDef::Global(g.as_str()),
+                RValue::Load(Place::Local(m)) => CopyDef::Copy(*m),
                 RValue::Use(Operand::Const(Const::Undef)) => CopyDef::Undef,
                 RValue::Use(o) => match o.place() {
                     Some(Place::Local(m)) => CopyDef::Copy(*m),

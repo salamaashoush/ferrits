@@ -7,7 +7,6 @@
   "exports": {
     ".": "./index.ts",
     "./raylib": "./raylib.ts",
-    "./math": "./math.ts",
     "./loop": "./loop.ts",
     "./gui": "./gui.ts"
   }

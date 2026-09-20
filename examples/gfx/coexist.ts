@@ -20,7 +20,9 @@
 //
 //     tsllvm run examples/gfx/coexist.ts
 
-import { window, draw, frame, Vector2, RAYWHITE, BLACK, DARKGRAY } from "tsllvm:gfx";
+import { window, draw, frame } from "tsllvm:gfx";
+import { Vector2 } from "@tsllvm/math/linear";
+import { RAYWHITE, BLACK, DARKGRAY } from "@tsllvm/math/colors";
 import { createServer } from "node:http";
 
 const server = createServer((_req, res) => {

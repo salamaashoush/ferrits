@@ -68,44 +68,16 @@ fn equals(body: &mut Body, a: Operand, value: i64, span: oxc_span::Span, out: &m
     temp(body, RValue::Use(Operand::Copy(Place::Local(l))), span, out)
 }
 
-fn convert(body: &mut Body, fact: Fact, span: oxc_span::Span, out: &mut Vec<Stmt>, block: &mut usize) -> RValue {
+fn convert(body: &mut Body, fact: Fact, span: oxc_span::Span, out: &mut Vec<Stmt>) -> RValue {
     match fact {
         Fact::Exact(v) => RValue::Use(v),
-        Fact::Truncated(BinOp::Rem, a, b, width) => {
-            let zero = equals(body, b.clone(), 0, span, out);
-            let negative = equals(body, b.clone(), -1, span, out);
-            let exceptional = temp(body, RValue::Binary(BinOp::Add, zero, negative), span, out);
-            let cond = body.new_local(Ty::Bool, Repr::Int, None);
-            out.push(Stmt::new(StmtKind::Assign(Place::Local(cond),
-                RValue::Binary(BinOp::Ne, exceptional, Operand::Const(Const::Int(0)))), span));
-            let result = temp(body, RValue::Use(Operand::Const(Const::Int(0))), span, out);
-            let remainder = body.new_block();
-            let continuation = body.new_block();
-            let term = std::mem::replace(&mut body.blocks[*block].term, Term::If {
-                cond: Operand::Copy(Place::Local(cond)), then: continuation, else_: remainder,
-            });
-            body.blocks[continuation as usize].term = term;
-            body.blocks[continuation as usize].span = body.blocks[*block].span;
-            body.blocks[*block].span = span;
-            body.blocks[*block].stmts = std::mem::take(out);
-            let word = |low| Box::new(IntegerExpr { width, op: IntegerOp::Words { low, high: None } });
-            body.blocks[remainder as usize].stmts.push(Stmt::new(StmtKind::Assign(
-                Place::Local(result.local().expect("remainder local")), RValue::Integer {
-                    expr: Box::new(IntegerExpr { width, op: IntegerOp::Binary(BinOp::Rem, word(0), word(1)) }),
-                    args: vec![a, b], signed: true,
-                }), span));
-            body.blocks[remainder as usize].term = Term::Goto(continuation);
-            body.blocks[remainder as usize].span = span;
-            *block = continuation as usize;
-            RValue::Use(result)
-        }
         Fact::Truncated(op, a, b, width) => {
             let zero = equals(body, b.clone(), 0, span, out);
-            let (divisor, flip) = if width == 32 {
+            let (divisor, flip) = if width == 32 || op == BinOp::Rem {
                 let negative = equals(body, b.clone(), -1, span, out);
-                let twice = temp(body, RValue::Binary(BinOp::Mul, negative, Operand::Const(Const::Int(2))), span, out);
-                let divisor = temp(body, RValue::Binary(BinOp::Add, b, twice.clone()), span, out);
-                (divisor, Some(twice))
+                let twice = temp(body, RValue::Binary(BinOp::Mul, negative.clone(), Operand::Const(Const::Int(2))), span, out);
+                let divisor = temp(body, RValue::Binary(BinOp::Add, b, twice), span, out);
+                (divisor, Some(negative))
             } else { (b, None) };
             let divisor = temp(body, RValue::Binary(BinOp::Add, divisor, zero.clone()), span, out);
             let word = |low| Box::new(IntegerExpr { width, op: IntegerOp::Words { low, high: None } });
@@ -113,9 +85,13 @@ fn convert(body: &mut Body, fact: Fact, span: oxc_span::Span, out: &mut Vec<Stmt
                 expr: Box::new(IntegerExpr { width, op: IntegerOp::Binary(op, word(0), word(1)) }),
                 args: vec![a, divisor], signed: true,
             }, span, out);
+            // Both exceptional divisors become one: its remainder is exactly
+            // the zero required by the integer consumer, without a branch.
+            if op == BinOp::Rem { return RValue::Use(quotient); }
             if op == BinOp::Div && let Some(flip) = flip {
-                let sign = temp(body, RValue::Binary(BinOp::Sub, Operand::Const(Const::Int(1)), flip), span, out);
-                quotient = temp(body, RValue::Binary(BinOp::Mul, quotient, sign), span, out);
+                let mask = temp(body, RValue::Binary(BinOp::Sub, Operand::Const(Const::Int(0)), flip), span, out);
+                quotient = temp(body, RValue::Binary(BinOp::BitXor, quotient, mask.clone()), span, out);
+                quotient = temp(body, RValue::Binary(BinOp::Sub, quotient, mask), span, out);
             }
             let present = temp(body, RValue::Binary(BinOp::Sub, Operand::Const(Const::Int(1)), zero), span, out);
             RValue::Binary(BinOp::Mul, quotient, present)
@@ -125,7 +101,7 @@ fn convert(body: &mut Body, fact: Fact, span: oxc_span::Span, out: &mut Vec<Stmt
 
 pub(super) fn run(body: &mut Body, returns: &storage::Returns) {
     let widths = storage::bounds(body, returns);
-    for mut index in 0..body.blocks.len() {
+    for index in 0..body.blocks.len() {
         let mut facts = HashMap::default();
         let mut out = Vec::new();
         for mut stmt in std::mem::take(&mut body.blocks[index].stmts) {
@@ -138,7 +114,7 @@ pub(super) fn run(body: &mut Body, returns: &storage::Returns) {
                     && let [arg] = args.as_slice()
                     && let Some(fact) = fact(arg, &facts)
                 {
-                    *rv = convert(body, fact, stmt.span, &mut out, &mut index);
+                    *rv = convert(body, fact, stmt.span, &mut out);
                 }
                 facts.retain(|key, fact| *key != *l && !fact.reads(*l));
                 if let Some(next) = next

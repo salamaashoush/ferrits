@@ -119,8 +119,11 @@ block so it stops being a terminator. It empties every block nothing reaches
 any more, so a stranded `Resume` does not ask for a landing pad value the
 function no longer has. And it gives a pad its own way in wherever an ordinary
 branch also reaches it, because LLVM requires that a `landingpad` block be
-entered only by unwinding. `crates/tsllvm/src/verify.rs` checks that last invariant after the
-pass. The result is that a function with nothing to lose emits exactly the IR
+entered only by unwinding. Nested `finally` bodies can already share a handler
+this way before counting, so the driver also splits those entrances before
+the first structural verification. Neither normalization prunes cleanup edges
+before their releases have been computed. `crates/tsllvm/src/verify.rs` checks
+the invariant before and after counting. The result is that a function with nothing to lose emits exactly the IR
 it emitted before unwinding existed, keeps `nounwind`, and keeps the
 optimisation that comes with it. Pads are numbered in `BTreeSet` order because
 a `HashSet` walks in an order that varies per process, and two pads in one

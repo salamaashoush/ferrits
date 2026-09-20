@@ -201,10 +201,13 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     let named = b.build_functions()?;
     let body = b.build_main()?;
     let mut all = named;
+    all.extend(b.build_classes()?);
     all.push(body);
     all.extend(std::mem::take(&mut b.extra));
-    crate::inline::run(&mut all);
+    let mutable_fields = rc::mutable_fields(analysis, &all);
+    crate::inline::run(&mut all, analysis);
     for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
+    crate::fold::globals(&mut all, &mut b.strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut all, &b.strings);
     for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
     let mut frames = std::mem::take(&mut b.frames);
@@ -212,8 +215,10 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
         coro::split(body, &mut frames);
         coro::seal(body);
         rc::clear_unreachable(body);
+        rc::split_shared_pads(body);
     }
-    let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &all);
+    let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &all)
+        .with_mutable_fields(mutable_fields);
     for body in &mut all {
         rc::hoist_stable_loads(body, &slots);
         rc::apply_frozen_facts(body, &slots);
@@ -413,12 +418,13 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         // Hoist invariant Number bounds before early vectorization obscures
         // the integer reductions. The default budget rejects moderate loops.
         program_flags.extend(["-mllvm".into(), "-unswitch-threshold=200".into()]);
+        // Vectorize the inputs without reassociating the floating accumulator.
+        program_flags.extend(["-mllvm".into(), "-force-ordered-reductions=true".into()]);
     }
     program_flags.extend(cflags_user.iter().cloned());
     asm_flags.extend(cflags_user.iter().cloned());
-    // The module in pieces, assembled at once. Everything before this has had
-    // the whole of it, so what is being divided is the backend's work and
-    // nothing else; `src/shard.rs` carries why nothing is ever copied.
+    // Import small callees for optimization while emitting each symbol once;
+    // splitting must not hide their bodies from pre-link vectorization.
     let chunks = shard::split(ir, shard_count(ir));
     let mut objects = program_objects(&dir, &chunks, &program_flags, tc);
     // The locale data this program reaches, sliced to it and compiled beside
@@ -1031,9 +1037,12 @@ fn build_via_mir(
     if let Some(e) = b.check_parallel(&bodies) {
         return Err(e);
     }
-    crate::inline::run(&mut bodies);
+    let mutable_fields = rc::mutable_fields(analysis, &bodies);
+    crate::inline::run(&mut bodies, analysis);
     for body in &mut bodies { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
+    crate::fold::globals(&mut bodies, &mut b.strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut bodies, &b.strings);
+    direct.resize(bodies.len(), 0);
     for body in &mut bodies { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
     // Before counting, because the spill of a live local into the frame is an
     // ordinary field store and the release pass has to see it as one. That is
@@ -1048,6 +1057,8 @@ fn build_via_mir(
         // After the split, so the blocks it made are sealed too.
         coro::seal(body);
         rc::clear_unreachable(body);
+        // Nested finally bodies can branch into a handler also reached by unwinding.
+        rc::split_shared_pads(body);
     }
     // What each container slot holds, so a store can release what it replaces.
     // Built after the split, because a coroutine frame grows a slot per local
@@ -1056,7 +1067,8 @@ fn build_via_mir(
         eprintln!("  coro: {} ms", tc.elapsed().as_millis());
     }
     let tr = std::time::Instant::now();
-    let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &bodies);
+    let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &bodies)
+        .with_mutable_fields(mutable_fields);
     for (i, body) in bodies.iter_mut().enumerate() {
         if let Err(problems) = verify::verify(body) {
             for p in &problems {

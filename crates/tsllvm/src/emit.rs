@@ -19,6 +19,8 @@ use crate::mir::*;
 use crate::rt;
 use crate::ty::{Repr, Ty};
 
+mod integer;
+
 /// The metadata nodes that are the same in every module, and the numbering the
 /// alias sets take around them.
 ///
@@ -137,6 +139,7 @@ pub struct Emitter<'a> {
     static_closures: BTreeSet<String>,
     /// Intrinsic declarations, deduplicated.
     intrinsics: BTreeSet<String>,
+    word_division_used: bool,
     /// Captured-environment layouts, in the order the builder assigned them.
     pub envs: Vec<Vec<EnvSlot>>,
     /// Coroutine frame layouts, in the order the builder assigned them.
@@ -370,6 +373,7 @@ impl<'a> Emitter<'a> {
             globals: String::new(),
             static_closures: BTreeSet::new(),
             intrinsics: BTreeSet::new(),
+            word_division_used: false,
             envs: Vec::new(),
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
@@ -676,10 +680,6 @@ impl<'a> Emitter<'a> {
             m.push_str(&str_index_thunk());
         }
 
-        for name in self.fn_thunks.clone() {
-            m.push_str(&self.fn_thunk(&name));
-        }
-
         for (sym, table) in self.witnesses.clone() {
             m.push_str(&self.witness_table(&sym, &table));
         }
@@ -687,7 +687,7 @@ impl<'a> Emitter<'a> {
             m.push_str(&self.view_function(view, &arms));
         }
 
-        // After the thunks and the witness tables, because writing a traversal
+        // After the witness tables, because writing a traversal
         // asks for the releases of whatever the layout holds and those are
         // collected the same way the rest are.
         let traces = self.trace_table();
@@ -804,6 +804,9 @@ impl<'a> Emitter<'a> {
             crate::infer::Infer::method_impls(a, class, m)
         };
         self.unwinding = crate::mir::unwinding_bodies(bodies, &seeds, &virt);
+        for name in self.fn_thunks.clone() {
+            m.push_str(&self.fn_thunk(&name));
+        }
         self.integer_returns = crate::integer::storage::returns(bodies);
         for b in bodies {
             let text = self.function(b);
@@ -1031,6 +1034,7 @@ impl<'a> Emitter<'a> {
         }
 
         m.push_str(&self.globals);
+        if self.word_division_used { m.push_str(integer::WORD_DIVISION); }
         m.push_str(&rt::declarations(&self.used_rt));
         for d in &self.intrinsics {
             let _ = writeln!(m, "{d}");
@@ -1413,8 +1417,16 @@ impl<'a> Emitter<'a> {
         if b.is_entry && self.a.target.wasm {
             return self.wasm_entry(&entry, &body, &attrs, eh);
         }
+        let range = self.integer_returns.get(&b.name)
+            .filter(|width| ret_ll == "i64" && b.ret.0.is_num() && !b.returns_bits
+                && width.bits > 0 && width.bits < 64)
+            .map(|width| {
+                let upper = 1i128 << (width.bits - u8::from(width.signed));
+                let lower = if width.signed { -upper } else { 0 };
+                format!("range(i64 {lower}, {upper}) ")
+            }).unwrap_or_default();
         format!(
-            "\ndefine {ret_ll} @{}({}) {attrs}{eh} {{\nentry:\n{entry}{body}}}\n",
+            "\ndefine {range}{ret_ll} @{}({}) {attrs}{eh} {{\nentry:\n{entry}{body}}}\n",
             b.name,
             params.join(", ")
         )
@@ -1792,14 +1804,18 @@ impl<'a> Emitter<'a> {
         }
         let ret = sig.call_result();
         let ret_outer = if ret.is_num() { "double" } else { ret.ll_ret() };
+        let sym = sig.ll_name.trim_start_matches('@').to_string();
+        let attrs = if self.unwinding.contains(&sym) {
+            self.unwind_attr_used = true;
+            "#1"
+        } else { "#0" };
         let mut b = String::new();
         let _ = writeln!(
             b,
-            "\ndefine internal {ret_outer} @ts.{name}.thunk({}) #0 {{\nentry:",
+            "\ndefine internal {ret_outer} @ts.{name}.thunk({}) {attrs} {{\nentry:",
             decls.join(", ")
         );
         b.push_str(&pre);
-        let sym = sig.ll_name.trim_start_matches('@').to_string();
         if ret == Ty::Void {
             let _ = writeln!(b, "  call void @{sym}({})", args.join(", "));
             let _ = writeln!(b, "  ret void");
@@ -5718,6 +5734,17 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{out} = {op} i{width} {a}, {b}"));
                 if op.starts_with("icmp ") { self.integer_resize(out, 1, width, false) } else { out }
             }
+            IntegerOp::UnsignedDivision { remainder, dividend, divisor } => {
+                let dividend = self.integer_expr(dividend, args);
+                let divisor = self.integer_expr(divisor, args);
+                let out = self.t();
+                let op = if *remainder { "urem" } else { "udiv" };
+                self.line(format!("{out} = {op} i{width} {dividend}, {divisor}"));
+                out
+            }
+            IntegerOp::WordDivision { signed, remainder, dividend, divisor } => {
+                self.word_division(*signed, *remainder, dividend, divisor, args)
+            }
             IntegerOp::Unary { negate, value } => {
                 let value = self.integer_expr(value, args);
                 let out = self.t();
@@ -6539,6 +6566,9 @@ impl<'a> Emitter<'a> {
                 if sll == ll {
                     return (t, ll.into());
                 }
+                if sll == "half" && self.a.target.wasm {
+                    return (self.widen_half(&t), ll.into());
+                }
                 // Which instruction widens the payload is the width's to say,
                 // and it used to be `zext` for everyone because a byte was the
                 // only width there was. A signed one has to sign-extend or
@@ -7290,6 +7320,48 @@ impl<'a> Emitter<'a> {
                 (t, ret_ll.into())
             }
         }
+    }
+
+    fn widen_half(&mut self, value: &str) -> String {
+        // Wasm's vector-half legalization can give __extendhfsf2 an i64
+        // argument where its ABI requires i32. Decode before vectorization.
+        let bits = self.t();
+        self.line(format!("{bits} = bitcast half {value} to i16"));
+        let word = self.t();
+        self.line(format!("{word} = zext i16 {bits} to i32"));
+        let sign = self.t();
+        self.line(format!("{sign} = and i32 {word}, 32768"));
+        let sign_bits = self.t();
+        self.line(format!("{sign_bits} = shl i32 {sign}, 16"));
+        let magnitude = self.t();
+        self.line(format!("{magnitude} = and i32 {word}, 32767"));
+        let shifted = self.t();
+        self.line(format!("{shifted} = shl i32 {magnitude}, 13"));
+        let normal = self.t();
+        self.line(format!("{normal} = add i32 {shifted}, 939524096"));
+        let exceptional = self.t();
+        self.line(format!("{exceptional} = or i32 {shifted}, 2139095040"));
+        let is_exceptional = self.t();
+        self.line(format!("{is_exceptional} = icmp uge i32 {magnitude}, 31744"));
+        let biased = self.t();
+        self.line(format!("{biased} = select i1 {is_exceptional}, i32 {exceptional}, i32 {normal}"));
+        let subnormal = self.t();
+        self.line(format!("{subnormal} = icmp ult i32 {magnitude}, 1024"));
+        let integer = self.t();
+        self.line(format!("{integer} = uitofp i32 {magnitude} to float"));
+        let scaled = self.t();
+        self.line(format!("{scaled} = fmul float {integer}, 0x3E70000000000000"));
+        let subnormal_bits = self.t();
+        self.line(format!("{subnormal_bits} = bitcast float {scaled} to i32"));
+        let unsigned = self.t();
+        self.line(format!("{unsigned} = select i1 {subnormal}, i32 {subnormal_bits}, i32 {biased}"));
+        let signed = self.t();
+        self.line(format!("{signed} = or i32 {unsigned}, {sign_bits}"));
+        let single = self.t();
+        self.line(format!("{single} = bitcast i32 {signed} to float"));
+        let result = self.t();
+        self.line(format!("{result} = fpext float {single} to double"));
+        result
     }
 
     /// Bridge the compiler's types to the runtime's. Booleans are the common

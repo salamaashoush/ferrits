@@ -7,6 +7,8 @@ pub mod storage;
 mod number;
 mod exact;
 mod float;
+mod returns;
+mod arguments;
 
 const SIGNED: u8 = 1;
 const UNSIGNED: u8 = 2;
@@ -94,12 +96,13 @@ fn local_kinds(body: &Body, returns: &HashMap<String, u8>) -> Vec<u8> {
     kinds.into_iter().map(normalise).collect()
 }
 
-pub fn run(bodies: &mut [Body], strings: &[String]) {
-    let numbers = storage::returns(bodies);
+pub fn run(bodies: &mut Vec<Body>, strings: &[String]) {
+    let mut numbers = storage::returns(bodies);
     for body in bodies.iter_mut() { exact::run(body, &numbers); }
     let mut returns: HashMap<String, u8> = bodies.iter().filter(|b| b.ret.0 == Ty::BigInt && !b.returns_bits)
         .map(|b| (b.name.clone(), UNBOUNDED)).collect();
     loop {
+        let pruned = wide::prune_branches(bodies, &returns, &numbers, strings);
         let mut next = returns.clone();
         for body in bodies.iter().filter(|b| returns.contains_key(&b.name)) {
             let kinds = local_kinds(body, &returns);
@@ -111,10 +114,18 @@ pub fn run(bodies: &mut [Body], strings: &[String]) {
             }
             next.insert(body.name.clone(), if result == 0 { UNBOUNDED } else { normalise(result) });
         }
-        if next == returns { break; }
+        for (name, kind) in wide::return_kinds(bodies, &returns, &numbers, strings) {
+            if next.contains_key(&name) { next.insert(name, kind); }
+        }
+        if next == returns && !pruned { break; }
         returns = next;
     }
-    wide::run(bodies, &returns, strings);
+    returns::run(bodies, &returns);
+    wide::run(bodies, &returns, &numbers, strings);
+    let callers = arguments::run(bodies, &mut returns, &mut numbers);
+    for index in callers {
+        wide::run(std::slice::from_mut(&mut bodies[index]), &returns, &numbers, strings);
+    }
     for body in bodies {
         number::run(body, &numbers);
         float::run(body, &numbers);

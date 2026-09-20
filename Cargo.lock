@@ -484,8 +484,6 @@ dependencies = [
 [[package]]
 name = "oxc_resolver"
 version = "11.24.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c7fd0839a5ecee17c0d2c88c8006e8ab4dff25d4a79e3a0bf7a9f0cce17f4e3"
 dependencies = [
  "compact_str",
  "dashmap",

@@ -257,6 +257,12 @@ fields go. `pane.r` was released once an iteration and again after the loop
 before that rule. What the escape analysis itself decides is in
 [optimisations.md](optimisations.md).
 
+Copy sites are deduplicated by source local when counting frame owners. Cloning
+a loop can assign the same owner to the same alias on two mutually exclusive
+paths; that is still one owner. Distinct sources retain the conservative
+multiple-owner rule. `frame_copy_lifetime.ts` checks heap payloads, repeated
+construction, reassignment and reads after caught exceptions.
+
 **An element read out of a container borrows the container's reference.**
 `const p = ps[i]` reads a pointer the array already holds; counting it costs an
 increment and a release per turn of the loop around it and buys nothing while
@@ -279,6 +285,15 @@ arguments and writes nothing a program can reach, so it can neither take the
 element away nor hold on to it. `m.get(keys[i])` was the shape that paid for
 that, an increment and a decrement of a string the array held, on every turn of
 `benchmarks/core/map_string_keys.ts`.
+
+Branching readers can use the slot-borrow proof below. Every load in a joined
+group must come from the same array, and backward liveness tracks each alias
+separately: overwriting one alias does not end another's lifetime. An index
+store, container reassignment, opaque call or suspension while any alias is
+live prevents borrowing. A call's unreachable normal successor is not evidence
+of safety, because a callback can mutate the array and throw into a handler
+that still reads the element. `array_branch_borrow.ts` covers branches,
+replacement, callbacks, escaping elements and mixed-source assignments.
 
 **A value read out of a slot and consumed where it was read borrows the
 container.** `m.get(k) as number` on a `Map<K, any>` loads the cell the table

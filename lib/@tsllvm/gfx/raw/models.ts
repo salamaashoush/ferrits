@@ -15,7 +15,8 @@
 import * as raw from "tsllvm:gfx/raw/models";
 import * as T from "./types";
 
-import { Color, Matrix, Rectangle, Vector2, Vector3 } from "../math";
+import { Matrix, Rectangle, Vector2, Vector3 } from "@tsllvm/math/linear";
+import { Color } from "@tsllvm/math/colors";
 import { BoneInfo, BoundingBox, Camera3D, Image, Material, MaterialMap, Mesh, Model, ModelAnimation, ModelSkeleton, Ray, RayCollision, Shader, Texture } from "./types";
 
 const W0 = new Float64Array(80);

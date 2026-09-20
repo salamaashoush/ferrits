@@ -36,7 +36,8 @@
 // happened before the next line runs.
 
 import * as raw from "./raw/gl";
-import { Color, Matrix, Rectangle, Vector2, Vector3 } from "./math";
+import { Matrix, Rectangle, Vector2, Vector3 } from "@tsllvm/math/linear";
+import { Color } from "@tsllvm/math/colors";
 import { Texture, Shader } from "./assets";
 
 /// What a run of vertices between `begin` and `end` is read as. rlgl keeps

@@ -1,6 +1,8 @@
 use super::*;
 use num_traits::ToPrimitive;
 
+mod range;
+
 const UNKNOWN: u16 = 129;
 #[derive(Clone, Copy)]
 struct Words {
@@ -183,8 +185,8 @@ fn bound(op: &Op, bounds: &[u16], nonnegative: &[bool]) -> u16 {
             match op {
                 BinOp::Add | BinOp::Sub => a.max(b) + 1,
                 BinOp::Mul => a + b - u16::from(nonnegative_operand),
-                BinOp::Div => a + 1,
-                BinOp::Rem => if a == 128 { UNKNOWN } else { a.min(b) },
+                BinOp::Div => a + u16::from(!nonnegative_operand),
+                BinOp::Rem => if a == 128 && !nonnegative_operand { UNKNOWN } else { a.min(b) },
                 _ => a.max(b),
             }
         }
@@ -192,7 +194,7 @@ fn bound(op: &Op, bounds: &[u16], nonnegative: &[bool]) -> u16 {
     result.min(UNKNOWN)
 }
 
-fn bounds(body: &Body, defs: &[Vec<RValue>], constants: &[Option<i64>], nonnegative: &[bool], returns: &HashMap<String, u8>, literals: &HashMap<u32, i128>) -> Vec<u16> {
+fn bounds(body: &Body, defs: &[Vec<RValue>], constants: &[Option<i64>], nonnegative: &[bool], returns: &HashMap<String, u8>, literals: &HashMap<u32, i128>, ranges: &[Option<range::Range>]) -> Vec<u16> {
     let mut bounds: Vec<u16> = body.locals.iter().map(|l| {
         if l.ty == Ty::BigInt && !l.boxed && !l.cell && l.borrows.is_none() { 0 } else { UNKNOWN }
     }).collect();
@@ -210,6 +212,7 @@ fn bounds(body: &Body, defs: &[Vec<RValue>], constants: &[Option<i64>], nonnegat
                         } else { UNKNOWN };
                     next[l] = next[l].max(bits);
                 }
+                if let Some(range) = ranges[l] { next[l] = next[l].min(range.bits()); }
             }
             if next == bounds { break; }
             bounds = next;
@@ -219,6 +222,23 @@ fn bounds(body: &Body, defs: &[Vec<RValue>], constants: &[Option<i64>], nonnegat
 }
 
 fn local(l: LocalId) -> Operand { Operand::Copy(Place::Local(l)) }
+
+fn recurrence(defs: &[Vec<RValue>], local: LocalId) -> bool {
+    let mut seen = vec![false; defs.len()];
+    let mut work = vec![local];
+    while let Some(at) = work.pop() {
+        if seen[at as usize] { continue; }
+        seen[at as usize] = true;
+        for rv in &defs[at as usize] {
+            for from in crate::rc::statement_effects(&StmtKind::Eval(rv.clone())).0 {
+                if from == local { return true; }
+                work.push(from);
+            }
+        }
+    }
+    false
+}
+
 fn int(v: i64) -> Operand { Operand::Const(Const::Int(v)) }
 fn assign(l: LocalId, rv: RValue, span: oxc_span::Span) -> Stmt {
     Stmt::new(StmtKind::Assign(Place::Local(l), rv), span)
@@ -308,6 +328,12 @@ fn compute(body: &mut Body, l: LocalId, op: &Op, raw: &[Option<Words>], span: ox
     let expr = match op {
         Op::Construct(..) | Op::Literal(_) => unreachable!(),
         Op::Copy(a) => words(*a),
+        Op::Binary(op @ (BinOp::Div | BinOp::Rem), a, b)
+            if raw[*a as usize].unwrap().unsigned && raw[*b as usize].unwrap().unsigned => {
+                Box::new(IntegerExpr { width: 128, op: IntegerOp::UnsignedDivision {
+                    remainder: *op == BinOp::Rem, dividend: words(*a), divisor: words(*b),
+                } })
+            }
         Op::Binary(op, a, b) => Box::new(IntegerExpr { width: 128, op: IntegerOp::Binary(*op, words(*a), words(*b)) }),
         Op::Shift(a, right) => Box::new(IntegerExpr { width: 128, op: if *right >= 0 {
             IntegerOp::ArithmeticShift { right: *right as u32, value: words(*a) }
@@ -315,6 +341,10 @@ fn compute(body: &mut Body, l: LocalId, op: &Op, raw: &[Option<Words>], span: ox
         Op::DynamicShift(a, b, right) => Box::new(IntegerExpr { width: 128,
             op: IntegerOp::DynamicShift { right: *right, value: words(*a), count: words(*b) } }),
     };
+    store_expression(body, dest, expr, args, out, span)
+}
+
+fn store_expression(body: &mut Body, dest: Words, expr: Box<IntegerExpr>, args: Vec<Operand>, mut out: Vec<Stmt>, span: oxc_span::Span) -> Vec<Stmt> {
     let lo = body.new_local(Ty::Num, Repr::Int, None);
     out.push(assign(lo, RValue::Integer { expr: Box::new(IntegerExpr { width: 64, op: IntegerOp::Truncate(expr.clone()) }), args: args.clone(), signed: false }, span));
     if let Some(hi) = dest.high {
@@ -326,24 +356,58 @@ fn compute(body: &mut Body, l: LocalId, op: &Op, raw: &[Option<Words>], span: ox
     out
 }
 
-fn division(body: &mut Body, l: LocalId, op: &Op, raw: &[Option<Words>], bits: &[u16], span: oxc_span::Span, ret: BlockId) -> BlockId {
+struct DivisionFacts<'a> {
+    raw: &'a [Option<Words>],
+    bits: &'a [u16],
+    constants: &'a [Option<i64>],
+    scalar: bool,
+    operands: Option<(range::Range, range::Range)>,
+}
+
+fn division(body: &mut Body, l: LocalId, op: &Op, facts: DivisionFacts<'_>, span: oxc_span::Span, ret: BlockId) -> BlockId {
+    let DivisionFacts { raw, bits, constants, scalar, operands } = facts;
     let wide = body.new_block();
     body.blocks[wide as usize].stmts = compute(body, l, op, raw, span);
     body.blocks[wide as usize].term = Term::Goto(ret);
     let Op::Binary(operator @ (BinOp::Div | BinOp::Rem), a, b) = op else { return wide };
-    if bits[*a as usize] > 64 || bits[*b as usize] > 64 { return wide; }
+    let unsigned = operands.is_some_and(|(a, b)| a.lo >= 0 && b.lo >= 0)
+        || (raw[*a as usize].unwrap().unsigned && raw[*b as usize].unwrap().unsigned);
+    let limit = if unsigned { 65 } else { 64 };
+    if scalar && bits[*a as usize] > limit && bits[*b as usize] <= limit && constants[*b as usize].is_none() {
+        let mut args = Vec::new();
+        let mut out = Vec::new();
+        let dividend = expression(body, raw[*a as usize].unwrap(), &mut args, &mut out, span);
+        let low = args.len();
+        args.push(local(raw[*b as usize].unwrap().low));
+        let divisor = Box::new(IntegerExpr { width: 64, op: IntegerOp::Words { low, high: None } });
+        let expr = Box::new(IntegerExpr { width: 128, op: IntegerOp::WordDivision {
+            signed: !unsigned, remainder: *operator == BinOp::Rem, dividend, divisor,
+        } });
+        body.blocks[wide as usize].stmts = store_expression(body, raw[l as usize].unwrap(), expr, args, out, span);
+        return wide;
+    }
+    if bits[*a as usize] > limit || bits[*b as usize] > limit { return wide; }
     let a = raw[*a as usize].expect("bounded dividend");
     let b = raw[*b as usize].expect("bounded divisor");
     let dest = raw[l as usize].expect("bounded result");
     let narrow = body.new_block();
     let value = body.new_local(Ty::Num, Repr::Int, None);
-    let mut stmts = vec![assign(value, RValue::Binary(*operator, local(a.low), local(b.low)), span)];
+    let operation = if unsigned {
+        let word = |low| Box::new(IntegerExpr { width: 64, op: IntegerOp::Words { low, high: None } });
+        RValue::Integer { expr: Box::new(IntegerExpr { width: 64, op: IntegerOp::UnsignedDivision {
+            remainder: *operator == BinOp::Rem, dividend: word(0), divisor: word(1),
+        } }), args: vec![local(a.low), local(b.low)], signed: false }
+    } else { RValue::Binary(*operator, local(a.low), local(b.low)) };
+    let mut stmts = vec![assign(value, operation, span)];
     if let Some(high) = dest.high {
-        stmts.push(assign(high, RValue::Binary(BinOp::Shr, local(value), int(63)), span));
+        let extension = if unsigned { RValue::Use(int(0)) }
+            else { RValue::Binary(BinOp::Shr, local(value), int(63)) };
+        stmts.push(assign(high, extension, span));
     }
     stmts.push(assign(dest.low, RValue::Use(local(value)), span));
     body.blocks[narrow as usize].stmts = stmts;
     body.blocks[narrow as usize].term = Term::Goto(ret);
+    if unsigned { return narrow; }
     let entry = body.new_block();
     let negation = body.new_local(Ty::Bool, Repr::Int, None);
     body.blocks[entry as usize].stmts = vec![assign(negation, RValue::Binary(BinOp::Eq, local(b.low), int(-1)), span)];
@@ -351,24 +415,36 @@ fn division(body: &mut Body, l: LocalId, op: &Op, raw: &[Option<Words>], bits: &
     entry
 }
 
-fn promote(body: &mut Body, returns: &HashMap<String, u8>, literals: &HashMap<u32, i128>) {
+fn promote(body: &mut Body, returns: &HashMap<String, u8>, numbers: &storage::Returns, literals: &HashMap<u32, i128>) {
+    if !body.locals.iter().any(|local| local.ty == Ty::BigInt) { return; }
     let mut needed = vec![false; body.locals.len()];
     for block in &body.blocks {
         for stmt in &block.stmts {
-            if let StmtKind::Assign(_, RValue::Call { func: Callee::Runtime(name @ ("ts_bigint_word" | "ts_bigint_cmp")), args }) = &stmt.kind {
+            if let StmtKind::Assign(_, RValue::Call { func: Callee::Runtime(name @ ("ts_bigint_word" | "ts_bigint_cmp" | "ts_bigint_to_f64")), args }) = &stmt.kind {
                 for arg in args.iter().take(if *name == "ts_bigint_cmp" { 2 } else { 1 }) {
                     if let Some(l) = arg.local() { needed[l as usize] = true; }
                 }
             }
         }
     }
-    if !needed.iter().any(|needed| *needed) { return; }
+    let cycles = crate::rc::blocks_on_a_cycle(body);
     let defs = definitions(body);
     let constants = constants(&defs, body, literals);
     let cached = cached_locals(body, &defs, literals);
-    let nonnegative = nonnegative(body, &defs, &constants, returns, literals);
-    let bits = bounds(body, &defs, &constants, &nonnegative, returns, literals);
+    let ranges = range::bounds(body, returns, numbers, literals);
+    let mut nonnegative = nonnegative(body, &defs, &constants, returns, literals);
+    for (positive, range) in nonnegative.iter_mut().zip(&ranges.locals) {
+        *positive |= range.is_some_and(|r| r.lo >= 0);
+    }
+    let bits = bounds(body, &defs, &constants, &nonnegative, returns, literals, &ranges.locals);
     let kinds = local_kinds(body, returns);
+    // A boxed return or store still benefits from native arithmetic; only the
+    // boundary needs materialization, not every intermediate operation.
+    for (local, definitions) in defs.iter().enumerate() {
+        needed[local] |= bits[local] < UNKNOWN && definitions.iter().any(|rv|
+            matches!(operation(rv, &constants, literals), Some(Op::Binary(..) | Op::Shift(..) | Op::DynamicShift(..))));
+    }
+    if !needed.iter().any(|needed| *needed) { return; }
     loop {
         let mut changed = false;
         for (l, defs) in defs.iter().enumerate() {
@@ -386,11 +462,12 @@ fn promote(body: &mut Body, returns: &HashMap<String, u8>, literals: &HashMap<u3
     }
     let raw: Vec<Option<Words>> = (0..bits.len()).map(|l| {
         // Keep persistent values at merges instead of allocating replacements.
-        let preserves_cache = cached[l] || !defs[l].iter().any(|rv| literal(rv, literals).is_some());
+        let preserves_cache = cached[l] || !defs[l].iter().any(|rv| literal(rv, literals).is_some())
+            || recurrence(&defs, l as LocalId);
         (needed[l] && bits[l] < UNKNOWN && preserves_cache).then(|| Words {
             low: body.new_local(Ty::Num, Repr::Int, None),
             high: (bits[l] > 64 && kinds[l] != UNSIGNED).then(|| body.new_local(Ty::Num, Repr::Int, None)),
-            unsigned: matches!(kinds[l], UNSIGNED | NONNEGATIVE),
+            unsigned: nonnegative[l],
         })
     }).collect();
     if raw.iter().all(Option::is_none) { return; }
@@ -412,6 +489,21 @@ fn promote(body: &mut Body, returns: &HashMap<String, u8>, literals: &HashMap<u3
                     }
                     let kind = if let RValue::Call { func, .. } = rv { call_kind(func, returns) } else { UNBOUNDED };
                     after = capture(*l, words, kind, stmt.span);
+                } else if let RValue::Call { func: Callee::Runtime("ts_bigint_to_f64"), args } = rv
+                    && let [Operand::Copy(Place::Local(from))] = args.as_slice()
+                    && bits[*from as usize] <= 64
+                    && let Some(words) = raw[*from as usize]
+                {
+                    let width = bits[*from as usize];
+                    let value = if width < 64 {
+                        let narrow = body.new_local(Ty::Num, Repr::Int, None);
+                        out.push(assign(narrow, RValue::Integer {
+                            expr: Box::new(IntegerExpr { width: u32::from(width), op: IntegerOp::Words { low: 0, high: None } }),
+                            args: vec![local(words.low)], signed: true,
+                        }, stmt.span));
+                        local(narrow)
+                    } else { local(words.low) };
+                    *rv = RValue::Cast { op: CastOp::IntToF64, val: value };
                 } else if let RValue::Call { func: Callee::Runtime("ts_bigint_word"), args } = rv
                     && let [Operand::Copy(Place::Local(from)), Operand::Const(Const::Int(word))] = args.as_slice()
                     && let Some(words) = raw[*from as usize]
@@ -436,7 +528,11 @@ fn promote(body: &mut Body, returns: &HashMap<String, u8>, literals: &HashMap<u3
             if let Some(op) = operation(&RValue::Call { func: func.clone(), args: args.clone() }, &constants, literals)
                 && inputs(&op).iter().all(|l| raw[*l as usize].is_some())
             {
-                let next = division(body, *l, &op, &raw, &bits, span, *ret);
+                // Inline assembly blocks LLVM loop vectorization. Preserve its
+                // wide operation when independent iterations may use SIMD.
+                let scalar = !cycles.contains(&(index as BlockId)) || recurrence(&defs, *l);
+                let facts = DivisionFacts { raw: &raw, bits: &bits, constants: &constants, scalar, operands: ranges.divisions[index] };
+                let next = division(body, *l, &op, facts, span, *ret);
                 if let Op::Binary(BinOp::Div | BinOp::Rem, _, divisor) = op {
                     let words = raw[divisor as usize].expect("bounded divisor");
                     let joined = body.new_local(Ty::Num, Repr::Int, None);
@@ -469,9 +565,56 @@ fn promote(body: &mut Body, returns: &HashMap<String, u8>, literals: &HashMap<u3
     }
 }
 
-pub(super) fn run(bodies: &mut [Body], returns: &HashMap<String, u8>, strings: &[String]) {
-    let literals: HashMap<_, _> = strings.iter().enumerate().filter_map(|(i, text)| {
+fn literal_values(strings: &[String]) -> HashMap<u32, i128> {
+    strings.iter().enumerate().filter_map(|(i, text)| {
         crate::fold::parse_bigint(text)?.to_i128().map(|n| (i as u32, n))
-    }).collect();
-    for body in bodies { promote(body, returns, &literals); }
+    }).collect()
+}
+
+pub(super) fn run(bodies: &mut [Body], returns: &HashMap<String, u8>, numbers: &storage::Returns, strings: &[String]) {
+    let literals = literal_values(strings);
+    for body in bodies { promote(body, returns, numbers, &literals); }
+}
+
+pub(super) fn prune_branches(bodies: &mut [Body], returns: &HashMap<String, u8>, numbers: &storage::Returns, strings: &[String]) -> bool {
+    let literals = literal_values(strings);
+    let mut changed = false;
+    for body in bodies.iter_mut().filter(|body| body.locals.iter().any(|local| local.ty == Ty::BigInt)) {
+        let ranges = range::bounds(body, returns, numbers, &literals);
+        let mut pruned = false;
+        for (block, successor) in body.blocks.iter_mut().zip(ranges.branches) {
+            if let Some(successor) = successor {
+                // Keep all condition producers: a proven result does not make a
+                // preceding arithmetic operation or call safe to discard.
+                block.term = Term::Goto(successor);
+                pruned = true;
+            }
+        }
+        if pruned { crate::rc::clear_unreachable(body); }
+        changed |= pruned;
+    }
+    changed
+}
+
+pub(super) fn return_kinds(bodies: &[Body], returns: &HashMap<String, u8>, numbers: &storage::Returns, strings: &[String]) -> HashMap<String, u8> {
+    let literals = literal_values(strings);
+    bodies.iter().filter(|body| body.ret.0 == Ty::BigInt && !body.returns_bits).filter_map(|body| {
+        let ranges = range::bounds(body, returns, numbers, &literals);
+        let mut returned: Option<range::Range> = None;
+        for block in &body.blocks {
+            if let Term::Return(value) = &block.term {
+                let local = value.as_ref()?.local()?;
+                let value = ranges.locals[local as usize]?;
+                returned = Some(returned.map_or(value, |old| range::Range {
+                    lo: old.lo.min(value.lo), hi: old.hi.max(value.hi),
+                }));
+            }
+        }
+        let value = returned?;
+        let kind = if value.lo >= 0 && value.hi <= i128::from(i64::MAX) { NONNEGATIVE }
+            else if value.lo >= i128::from(i64::MIN) && value.hi <= i128::from(i64::MAX) { SIGNED }
+            else if value.lo >= 0 && value.hi <= i128::from(u64::MAX) { UNSIGNED }
+            else { return None; };
+        Some((body.name.clone(), kind))
+    }).collect()
 }

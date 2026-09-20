@@ -75,29 +75,26 @@ fn qualified(surface: &str, name: &str) -> String {
 /// the `export` declarations of each entry point.
 fn packages(root: &Path) -> Vec<Row> {
     let mut out = Vec::new();
+    let resolver = tsllvm::loader::resolver(false);
     let scope = root.join("lib/@tsllvm");
     let Ok(entries) = std::fs::read_dir(&scope) else { return out };
     let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     for name in names {
         let dir = scope.join(&name);
-        let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else { continue };
-        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-        let exports: Vec<(String, String)> = match doc.get("exports") {
-            Some(serde_json::Value::String(f)) => vec![(".".to_string(), f.clone())],
-            Some(serde_json::Value::Object(map)) => {
-                map.iter().filter_map(|(k, v)| v.as_str().map(|f| (k.clone(), f.to_string()))).collect()
-            }
-            _ => Vec::new(),
-        };
-        for (sub, file) in exports {
+        let manifest = dir.join("package.json");
+        if !manifest.is_file() { continue; }
+        let exports: std::collections::BTreeSet<_> = api::libs::read_exports(&dir)
+            .into_iter().map(|(subpath, _)| subpath).collect();
+        for sub in exports {
             let specifier = if sub == "." {
                 format!("{}{name}", api::TSLLVM_NS)
             } else {
                 format!("{}{name}/{}", api::TSLLVM_NS, sub.trim_start_matches("./"))
             };
-            let path = dir.join(file.trim_start_matches("./"));
-            let Ok(source) = std::fs::read_to_string(&path) else { continue };
+            let package = api::libs::package_specifier(&specifier).expect("package namespace");
+            let Ok(resolved) = resolver.resolve_file(&manifest, &package) else { continue };
+            let Ok(source) = std::fs::read_to_string(resolved.path()) else { continue };
             for (export, kind) in exported_names(&source) {
                 out.push(Row {
                     realm: "tsllvm",
@@ -169,4 +166,65 @@ fn exported_names(source: &str) -> Vec<(String, String)> {
     out.sort();
     out.dedup();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(exports: &str) -> crate::proc::Scratch {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tsllvm-ledger-exports-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let scratch = crate::proc::Scratch { dir };
+        let package = scratch.dir.join("lib/@tsllvm/sample");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("package.json"), format!(
+            r#"{{"name":"@tsllvm/sample","exports":{exports}}}"#,
+        )).unwrap();
+        for (file, name) in [("native.ts", "native"), ("fallback.ts", "fallback"),
+            ("browser.ts", "browser"), ("types.d.ts", "types")]
+        {
+            std::fs::write(package.join(file), format!("export const {name} = 1;\n")).unwrap();
+        }
+        scratch
+    }
+
+    fn names(exports: &str) -> Vec<String> {
+        let fixture = fixture(exports);
+        packages(&fixture.dir).into_iter().map(|row| row.name).collect()
+    }
+
+    #[test]
+    fn conditional_exports_follow_manifest_order() {
+        assert_eq!(names(r#"{".":{"default":"./fallback.ts","tsllvm":"./native.ts"}}"#), ["fallback"]);
+        assert_eq!(names(r#"{".":{"tsllvm":"./native.ts","default":"./fallback.ts"}}"#), ["native"]);
+    }
+
+    #[test]
+    fn nested_conditions_and_invalid_array_targets_use_the_code_resolver() {
+        assert_eq!(names(r#"{"browser":"./browser.ts","node":{"tsllvm":"./native.ts","default":"./fallback.ts"}}"#), ["native"]);
+        assert_eq!(names(r#"{".":["../outside.ts","./native.ts"]}"#), ["native"]);
+    }
+
+    #[test]
+    fn types_are_ignored_and_null_conditions_block_exports() {
+        assert_eq!(names(r#"{".":{"types":"./types.d.ts","default":"./fallback.ts"}}"#), ["fallback"]);
+        assert!(names(r#"{".":{"tsllvm":null,"default":"./fallback.ts"}}"#).is_empty());
+        assert!(names(r#"{".":null}"#).is_empty());
+    }
+
+    #[test]
+    fn canonical_math_subpaths_replace_graphics_math() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let rows = packages(&root);
+        for (subpath, name) in [("", "integerSqrt"), ("/integer", "gcd"),
+            ("/linear", "Matrix"), ("/colors", "Color"), ("/fixed", "FixedFormat"),
+            ("/batch", "transformPoints3"), ("/geometry", "Bounds3")]
+        {
+            let group = format!("tsllvm:math{subpath}");
+            assert!(rows.iter().any(|row| row.group == group && row.name == name), "missing {group}.{name}");
+        }
+        assert!(!rows.iter().any(|row| row.group == "tsllvm:gfx/math"));
+    }
 }

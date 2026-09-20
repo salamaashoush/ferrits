@@ -1211,6 +1211,8 @@ pub struct IntegerExpr {
 pub enum IntegerOp {
     Words { low: usize, high: Option<usize> },
     Binary(BinOp, Box<IntegerExpr>, Box<IntegerExpr>),
+    UnsignedDivision { remainder: bool, dividend: Box<IntegerExpr>, divisor: Box<IntegerExpr> },
+    WordDivision { signed: bool, remainder: bool, dividend: Box<IntegerExpr>, divisor: Box<IntegerExpr> },
     Unary { negate: bool, value: Box<IntegerExpr> },
     Shift { right: i64, value: Box<IntegerExpr> },
     ArithmeticShift { right: u32, value: Box<IntegerExpr> },

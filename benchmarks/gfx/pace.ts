@@ -9,7 +9,9 @@
 //     tsllvm run benchmarks/gfx/pace.ts
 //     tsllvm run --target wasm32-browser benchmarks/gfx/pace.ts
 
-import { window, draw, frame, Vector2, RAYWHITE, DARKGRAY } from "tsllvm:gfx";
+import { window, draw, frame } from "tsllvm:gfx";
+import { Vector2 } from "@tsllvm/math/linear";
+import { RAYWHITE, DARKGRAY } from "@tsllvm/math/colors";
 
 let ticks = 0;
 const timer = setInterval(() => {

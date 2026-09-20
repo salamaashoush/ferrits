@@ -1,7 +1,7 @@
 // The maths, checked against what it should answer.
 //
-// `lib/@tsllvm/gfx/math.ts` is the one hand-written part of this binding that every
-// program touches and that no picture would obviously catch: a transposed
+// `lib/@tsllvm/math/` holds the shared math that every graphics program
+// touches and that no picture would obviously catch: a transposed
 // matrix still renders, just wrongly, and a quaternion multiply with two terms
 // swapped is a model that leans. It is a port of raymath rather than a binding
 // to it -- raymath is `static inline` in C, so there is nothing to call -- and
@@ -13,11 +13,8 @@
 //
 //     tsllvm run benchmarks/gfx/math.ts
 
-import {
-  Vector2, Vector3, Vector4, Matrix, Rectangle, Color,
-  clamp, lerp, normalize, remap, wrap, DEG2RAD, RAD2DEG,
-  RED, WHITE, BLACK,
-} from "tsllvm:gfx/math";
+import { Vector2, Vector3, Vector4, Matrix, Rectangle, clamp, lerp, normalize, remap, wrap, DEG2RAD, RAD2DEG } from "@tsllvm/math/linear";
+import { Color, RED, WHITE, BLACK } from "@tsllvm/math/colors";
 
 let failures = 0;
 

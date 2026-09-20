@@ -8,11 +8,9 @@
 //
 //     tsllvm run examples/gfx/todo.ts
 
-import {
-  window, draw, frame, gui, TextBuffer, input, Key, mouse,
-  Rectangle, Vector2, Color,
-  RAYWHITE, DARKGRAY, LIGHTGRAY, GRAY, RED, GREEN, SKYBLUE, WHITE, BLACK,
-} from "tsllvm:gfx";
+import { window, draw, frame, gui, TextBuffer, input, Key, mouse } from "tsllvm:gfx";
+import { Rectangle, Vector2 } from "@tsllvm/math/linear";
+import { Color, RAYWHITE, DARKGRAY, LIGHTGRAY, GRAY, RED, GREEN, SKYBLUE, WHITE, BLACK } from "@tsllvm/math/colors";
 
 // ------------------------------------------------------------------- model
 

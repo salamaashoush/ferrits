@@ -3395,66 +3395,64 @@ impl<'a> Infer<'a> {
                     ),
                 );
             }
-            // A length, which allocates a payload of its own, or a buffer,
-            // which is a view over somebody else's. The form that copies
-            // another array is the one left, and it is refused by name rather
-            // than accepted as one of these two.
-            match n.arguments.first().and_then(|a| a.as_expression()) {
-                Some(e) => {
-                    let got = self.tc_expr(e, None);
-                    match got.inner() {
-                        _ if self.a.is_array_buffer_like(&got) => {
-                            // The offset and the length, each optional and
-                            // each meaning something different when left off:
-                            // no offset is zero and no length is a view that
-                            // follows the buffer as it resizes.
-                            for i in 1..3 {
-                                let Some(a) = n.arguments.get(i).and_then(|a| a.as_expression())
-                                else {
-                                    continue;
-                                };
-                                let t = self.tc_expr(a, Some(&Ty::Num));
-                                self.check_assign(a.span(), &t, &Ty::Num);
-                            }
-                            if n.arguments.len() > 3 {
-                                self.err(
-                                    n.span,
-                                    format!(
-                                        "`new {}` over a buffer takes an offset and a length, and nothing after them",
-                                        p.name()
-                                    ),
-                                );
-                            }
+            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(e, None);
+                match got.inner() {
+                    _ if self.a.is_array_buffer_like(&got) => {
+                        // The offset and the length, each optional and
+                        // each meaning something different when left off:
+                        // no offset is zero and no length is a view that
+                        // follows the buffer as it resizes.
+                        for i in 1..3 {
+                            let Some(a) = n.arguments.get(i).and_then(|a| a.as_expression())
+                            else {
+                                continue;
+                            };
+                            let t = self.tc_expr(a, Some(&Ty::Num));
+                            self.check_assign(a.span(), &t, &Ty::Num);
                         }
-                        Ty::Num => {
-                            if n.arguments.len() > 1 {
-                                self.err(
-                                    n.span,
-                                    format!("`new {}` takes one argument with a length", p.name()),
-                                );
-                            }
+                        if n.arguments.len() > 3 {
+                            self.err(
+                                n.span,
+                                format!(
+                                    "`new {}` over a buffer takes an offset and a length, and nothing after them",
+                                    p.name()
+                                ),
+                            );
                         }
-                        // The values, converted at this width. node's third
-                        // form, and the one a program writes when it has the
-                        // numbers in hand.
-                        Ty::Array(elem) if (elem.is_num() && !p.is_big()) || (elem.inner() == &Ty::BigInt && p.is_big()) => {
-                            if n.arguments.len() > 1 {
-                                self.err(
-                                    n.span,
-                                    format!("`new {}` over an array takes the array alone", p.name()),
-                                );
-                            }
-                        }
-                        _ => self.err(
-                            e.span(),
-                            format!(
-                                "`new {}` takes a length, an `ArrayBuffer`, a `SharedArrayBuffer` or a `{}[]`; this is a {got}",
-                                p.name(), p.elem_ty()
-                            ),
-                        ),
                     }
+                    Ty::Num | Ty::Undef => {
+                        if n.arguments.len() > 1 {
+                            self.err(
+                                n.span,
+                                format!("`new {}` takes one argument with a length", p.name()),
+                            );
+                        }
+                    }
+                    // The values, converted at this width. node's third
+                    // form, and the one a program writes when it has the
+                    // numbers in hand.
+                    Ty::Array(elem) if (elem.is_num() && !p.is_big()) || (elem.inner() == &Ty::BigInt && p.is_big()) => {
+                        if n.arguments.len() > 1 {
+                            self.err(
+                                n.span,
+                                format!("`new {}` over an array takes the array alone", p.name()),
+                            );
+                        }
+                    }
+                    Ty::TypedArray(_) => {
+                        if n.arguments.len() > 1 {
+                            self.err(n.span, format!("`new {}` over a typed array takes the array alone", p.name()));
+                        }
+                    }
+                    _ => self.err(
+                        e.span(),
+                        format!(
+                            "`new {}` takes a length, an `ArrayBuffer`, a `SharedArrayBuffer`, a typed array or a `{}[]`; this is a {got}",
+                            p.name(), p.elem_ty()
+                        ),
+                    ),
                 }
-                None => self.err(n.span, format!("`new {}` needs a length or a buffer", p.name())),
             }
             return Ty::TypedArray(p);
         }

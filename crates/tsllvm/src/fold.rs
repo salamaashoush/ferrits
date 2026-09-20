@@ -3,6 +3,12 @@ use num_traits::{FromPrimitive, ToPrimitive};
 
 use crate::mir::*;
 
+mod globals;
+pub use globals::run as globals;
+
+#[cfg(test)]
+mod tests;
+
 const MAX_BITS: u64 = 1 << 20;
 
 #[derive(Clone, PartialEq)]
@@ -94,6 +100,24 @@ fn integer(expr: &IntegerExpr, args: &[u64]) -> Result<u128, Fact> {
                         .ok_or(Fact::Unknown)? as u128
                 }
                 _ => unreachable!(),
+            }
+        }
+        IntegerOp::UnsignedDivision { remainder, dividend, divisor } => {
+            let dividend = integer(dividend, args)?;
+            let divisor = integer(divisor, args)?;
+            if *remainder { dividend.checked_rem(divisor) } else { dividend.checked_div(divisor) }
+                .ok_or(Fact::Unknown)?
+        }
+        IntegerOp::WordDivision { signed, remainder, dividend, divisor } => {
+            let dividend = integer(dividend, args)?;
+            let divisor = integer(divisor, args)?;
+            if *signed {
+                let (dividend, divisor) = (dividend as i128, divisor as u64 as i64 as i128);
+                if *remainder { dividend.checked_rem(divisor) } else { dividend.checked_div(divisor) }
+                    .ok_or(Fact::Unknown)? as u128
+            } else {
+                if *remainder { dividend.checked_rem(divisor) } else { dividend.checked_div(divisor) }
+                    .ok_or(Fact::Unknown)?
             }
         }
         IntegerOp::Unary { negate, value } => {
@@ -272,6 +296,7 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
         }
         if !changed { break; }
     }
+    let mut pruned = false;
     for block in &mut body.blocks {
         for stmt in &mut block.stmts {
             if let StmtKind::Assign(_, rv) = &mut stmt.kind
@@ -286,7 +311,14 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
             }
             block.term = Term::Goto(*ret);
         }
+        if let Term::If { cond, then, else_ } = &block.term
+            && let Ok(Value::Bool(value)) = operand(cond, &facts, strings)
+        {
+            block.term = Term::Goto(if value { *then } else { *else_ });
+            pruned = true;
+        }
     }
+    if pruned { crate::rc::clear_unreachable(body); }
     loop {
         let mut read = vec![false; facts.len()];
         for block in &body.blocks {
