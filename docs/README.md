@@ -14,6 +14,10 @@ measurements that decided them.
   is the same data.
 - [ecmascript-progress.md](ecmascript-progress.md): cumulative edition gaps,
   executable evidence and verification still required.
+- [checkpoints/numeric-2026-09-20/README.md](checkpoints/numeric-2026-09-20/README.md):
+  numeric optimization evidence, toolchain provenance and remaining gaps.
+- [plans/graphics-foundation.md](plans/graphics-foundation.md): the next objective,
+  shared windowing followed by Dawn WebGPU and Skia Canvas 2D.
 
 ## Design
 

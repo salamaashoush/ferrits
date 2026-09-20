@@ -1,0 +1,109 @@
+{
+  "profile": "full",
+  "compiler": "d749b069dc9a5122",
+  "node": "v26.9.0",
+  "total": 3325,
+  "counts": {
+    "pass": 3281,
+    "skip": 42,
+    "fail": 2
+  },
+  "groups": [
+    {
+      "group": "conformance",
+      "pass": 587,
+      "fail": 2,
+      "skip": 1
+    },
+    {
+      "group": "types",
+      "pass": 487,
+      "fail": 0,
+      "skip": 0
+    },
+    {
+      "group": "rc",
+      "pass": 619,
+      "fail": 0,
+      "skip": 20
+    },
+    {
+      "group": "browser",
+      "pass": 438,
+      "fail": 0,
+      "skip": 1
+    },
+    {
+      "group": "abi",
+      "pass": 1,
+      "fail": 0,
+      "skip": 0
+    },
+    {
+      "group": "ir",
+      "pass": 43,
+      "fail": 0,
+      "skip": 0
+    },
+    {
+      "group": "unit",
+      "pass": 1,
+      "fail": 0,
+      "skip": 0
+    },
+    {
+      "group": "runtime",
+      "pass": 11,
+      "fail": 0,
+      "skip": 0
+    },
+    {
+      "group": "tsc",
+      "pass": 504,
+      "fail": 0,
+      "skip": 0
+    },
+    {
+      "group": "gfx",
+      "pass": 1,
+      "fail": 0,
+      "skip": 0
+    },
+    {
+      "group": "leaks",
+      "pass": 81,
+      "fail": 0,
+      "skip": 0
+    },
+    {
+      "group": "sanitize",
+      "pass": 508,
+      "fail": 0,
+      "skip": 20
+    }
+  ],
+  "failures": [
+    {
+      "group": "conformance",
+      "name": "tests/conformance/http_server_events.ts",
+      "reason": "Node 26.9 combines response chunks; tsllvm emits separate chunks. Handled separately."
+    },
+    {
+      "group": "conformance",
+      "name": "tests/extensions/http_server.ts",
+      "reason": "Node 26.9 combines response chunks; tsllvm emits separate chunks. Handled separately."
+    }
+  ],
+  "command": "cargo gate ready conformance types rc browser abi ir unit runtime tsc gfx leaks sanitize --no-build -j 32 --json target/gate/numeric-checkpoint.3E2vEt/final-ready.json",
+  "exit_code": 1,
+  "report": "target/gate/numeric-checkpoint.3E2vEt/final-ready.json",
+  "toolchain": "System Clang for native; configured wasi-sdk for browser. Not the optional private LLVM patch.",
+  "additional": {
+    "typed_array_fixture": "Approved tsc-diverges TS2769 directive; executable test body byte-identical. Final tsc, conformance, RC, sanitizer and browser checks pass.",
+    "resolver": "cargo test -p tsllvm --test resolver_targets: 2 passed, 46 Node differential cases and compiler rejection",
+    "ledger_unit": "cargo test -p gate ledger::table::tests: 4 passed; final workspace unit gate passed after the imports-array correction",
+    "clippy": "cargo clippy -p tsllvm -p gate --all-targets -- -D warnings: passed",
+    "ledger": "cargo gate ledger --check --no-build: 8550 rows agree",
+    "saladin": "python3 ts/ready.py --correctness-only: passed, target/ts/ready-4f2gnbdc"
+  }
+}
