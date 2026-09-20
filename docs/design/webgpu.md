@@ -9,10 +9,16 @@ presentation, device loss and uncaptured errors. `just check webgpu` counts
 the members and runs eleven typed fixtures and an example against a real
 device under `--rc-check`.
 
-What that does not establish: the CTS has not been run, browser execution is
-compiled rather than exercised, and one frame loop against
-[`benchmarks/webgpu/frames.c`](../../benchmarks/webgpu/frames.c) is not a
-statement about every workload.
+A page runs the same package over its own `navigator.gpu`:
+[tests/browser/webgpu.ts](../../tests/browser/webgpu.ts) computes, reads back,
+takes an uncaptured error and loses its device in headless Chromium under
+SwiftShader, which the browser group runs with `TSLLVM_WEBGPU_SOFTWARE=1`.
+A software adapter is a real implementation of the surface and not a hardware
+measurement.
+
+What that does not establish: the CTS has not been run, and one frame loop
+against [`benchmarks/webgpu/frames.c`](../../benchmarks/webgpu/frames.c) is
+not a statement about every workload.
 
 ## Version and evidence
 
@@ -84,10 +90,9 @@ The following typed fixtures passed on native Dawn hardware with `--rc-check`:
   instanced cubes with a depth attachment, four-sample multisampling resolved
   into the surface, a sampled texture and a camera written every frame.
 
-These are eleven passing fixtures and an example, not CTS results. Browser
-builds compile; a browser run is pending. Sanitizer coverage, cross-target
-differential behaviour and external image sources against real video frames
-remain verification work.
+These are eleven passing fixtures and an example, not CTS results. Sanitizer
+coverage, cross-target differential behaviour and external image sources
+against real video frames remain verification work.
 
 ## Countable interface ledger
 
