@@ -156,7 +156,8 @@ fn compile_all(ctx: &Ctx) -> Result<Objects, String> {
         .filter(|u| matches!(u.kind, "runtime" | "vendor" | "cxx"))
         .collect();
     let linkable = |u: &Unit| -> bool {
-        !(u.name.starts_with("gfx") || u.name.starts_with("window_") || u.name.starts_with("vendor/raylib/") || u.name.starts_with("vendor/raygui/"))
+        !(u.name.starts_with("gfx") || u.name.starts_with("window_") || u.name.starts_with("webgpu")
+            || u.name.starts_with("vendor/raylib/") || u.name.starts_with("vendor/raygui/"))
     };
     let results: Mutex<Vec<Option<Result<PathBuf, String>>>> = Mutex::new(std::iter::repeat_with(|| None).take(wanted.len()).collect());
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -254,6 +255,10 @@ fn test(ctx: &Ctx, src: &Path) -> Outcome {
     let mut cmd = command(prog);
     cmd.args(rest)
         .args(&objs.runtime_flags)
+        // The archive is the one a `--release` build links, so its members are
+        // bitcode; the link needs the same flag or the default linker answers
+        // `file format not recognized` for every test at once.
+        .arg("-flto")
         .args(WARNINGS)
         .args(&objs.plan_include)
         .arg(src)

@@ -125,6 +125,19 @@ TS_WEB_IMPORT("gpu_resolve_queries") void tsi_web_gpu_resolve_queries(int32_t en
     int32_t query, double first, double count, int32_t buffer, double offset, int32_t *error);
 TS_WEB_IMPORT("gpu_create_pipeline_layout") int32_t tsi_web_gpu_create_pipeline_layout(int32_t device,
     const char *label, int32_t label_length, const int32_t *layouts, int32_t count, double immediate_size, int32_t *error);
+TS_WEB_IMPORT("gpu_feature_names") int32_t tsi_web_gpu_feature_names(int32_t handle, int32_t wgsl, int32_t *error);
+TS_WEB_IMPORT("gpu_limit") double tsi_web_gpu_limit(int32_t handle, const char *name, int32_t length, int32_t *error);
+TS_WEB_IMPORT("gpu_adapter_number") double tsi_web_gpu_adapter_number(int32_t adapter, int32_t field, int32_t *error);
+TS_WEB_IMPORT("gpu_preferred_format") int32_t tsi_web_gpu_preferred_format(int32_t instance, int32_t *error);
+TS_WEB_IMPORT("gpu_shader_info") int32_t tsi_web_gpu_shader_info(int32_t shader, int32_t *error);
+TS_WEB_IMPORT("gpu_shader_message_count") double tsi_web_gpu_shader_message_count(int32_t info, int32_t *error);
+TS_WEB_IMPORT("gpu_shader_message") int32_t tsi_web_gpu_shader_message(int32_t info, double index,
+    double *numbers, int32_t *error);
+TS_WEB_IMPORT("gpu_render_pipeline_async") int32_t tsi_web_gpu_render_pipeline_async(int32_t device,
+    int32_t descriptor, int32_t *error);
+TS_WEB_IMPORT("gpu_compute_pipeline_async") int32_t tsi_web_gpu_compute_pipeline_async(int32_t device,
+    int32_t descriptor, int32_t *error);
+TS_WEB_IMPORT("gpu_pipeline_result") int32_t tsi_web_gpu_pipeline_result(int32_t result, int32_t *pipeline, int32_t *error);
 TS_WEB_IMPORT("gpu_canvas") int32_t tsi_web_gpu_canvas(int32_t window_owner, int32_t *error);
 TS_WEB_IMPORT("gpu_canvas_configure") void tsi_web_gpu_canvas_configure(int32_t canvas, int32_t descriptor, int32_t *error);
 TS_WEB_IMPORT("gpu_canvas_unconfigure") void tsi_web_gpu_canvas_unconfigure(int32_t canvas, int32_t *error);
