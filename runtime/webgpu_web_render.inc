@@ -134,6 +134,62 @@ static int32_t gpu_descriptor_constants(GpuDescriptorArena *arena, TsArray *name
 #define GPU_DESC_TEXT(arena, object, record, field) gpu_descriptor_text(arena, object, #field, (record)->field)
 #define GPU_DESC_OPTIONAL_TEXT(arena, object, record, field) gpu_descriptor_optional_text(arena, object, #field, (record)->field)
 
+// `createBindGroupLayout`, whose entries carry one resource each: `kind` says
+// which, exactly as the native side reads it.
+TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label, TsArray *entries) {
+  int32_t parent = gpu_handle(device, TSI_GPU_DEVICE);
+  GpuDescriptorArena arena = {0};
+  int32_t descriptor = gpu_descriptor_new(&arena, false);
+  gpu_descriptor_text(&arena, descriptor, "label", label);
+  int32_t list = gpu_descriptor_new(&arena, true);
+  if (gpu_descriptor_array(&arena, entries, TS_PTR)) {
+    for (int64_t i = 0; i < entries->len && !arena.error; i++) {
+      TsRecGPUBindGroupLayoutEntryRaw *source = ts_load_ptr(entries->data + i * TS_PTR);
+      if (!gpu_present(source)) {
+        gpu_descriptor_invalid(&arena, "GPU bind group layout entry is required");
+        break;
+      }
+      int32_t item = gpu_descriptor_new(&arena, false);
+      GPU_DESC_NUMBER(&arena, item, source, binding);
+      GPU_DESC_NUMBER(&arena, item, source, visibility);
+      int32_t resource = gpu_descriptor_new(&arena, false);
+      switch ((int)source->kind) {
+        case 0:
+          gpu_descriptor_text(&arena, resource, "type", source->bufferType);
+          gpu_descriptor_boolean(&arena, resource, "hasDynamicOffset", source->hasDynamicOffset);
+          gpu_descriptor_number(&arena, resource, "minBindingSize", source->minBindingSize);
+          gpu_descriptor_object(&arena, item, "buffer", resource);
+          break;
+        case 1:
+          gpu_descriptor_text(&arena, resource, "type", source->samplerType);
+          gpu_descriptor_object(&arena, item, "sampler", resource);
+          break;
+        case 2:
+          gpu_descriptor_text(&arena, resource, "sampleType", source->sampleType);
+          gpu_descriptor_text(&arena, resource, "viewDimension", source->viewDimension);
+          gpu_descriptor_boolean(&arena, resource, "multisampled", source->multisampled);
+          gpu_descriptor_object(&arena, item, "texture", resource);
+          break;
+        case 3:
+          gpu_descriptor_text(&arena, resource, "access", source->access);
+          gpu_descriptor_text(&arena, resource, "format", source->format);
+          gpu_descriptor_text(&arena, resource, "viewDimension", source->viewDimension);
+          gpu_descriptor_object(&arena, item, "storageTexture", resource);
+          break;
+        default:
+          gpu_descriptor_invalid(&arena, "Invalid WebGPU binding layout resource");
+          break;
+      }
+      gpu_descriptor_push(&arena, list, item);
+    }
+  }
+  gpu_descriptor_object(&arena, descriptor, "entries", list);
+  int32_t error = 0;
+  int32_t handle = arena.error ? 0 : tsi_web_gpu_create_bind_group_layout(parent, descriptor, &error);
+  gpu_descriptor_finish(&arena, error);
+  return gpu_wrap(tsi_js_wrap(handle), TSI_GPU_BIND_GROUP_LAYOUT, device);
+}
+
 static int32_t gpu_descriptor_vertex(GpuDescriptorArena *arena, TsRecGPUVertexStateRaw *vertex) {
   int32_t out = gpu_descriptor_new(arena, false);
   if (!gpu_present(vertex)) { gpu_descriptor_invalid(arena, "GPU vertex state is required"); return out; }

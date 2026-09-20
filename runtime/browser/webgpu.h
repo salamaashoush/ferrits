@@ -125,6 +125,9 @@ TS_WEB_IMPORT("gpu_resolve_queries") void tsi_web_gpu_resolve_queries(int32_t en
     int32_t query, double first, double count, int32_t buffer, double offset, int32_t *error);
 TS_WEB_IMPORT("gpu_create_pipeline_layout") int32_t tsi_web_gpu_create_pipeline_layout(int32_t device,
     const char *label, int32_t label_length, const int32_t *layouts, int32_t count, double immediate_size, int32_t *error);
+TS_WEB_IMPORT("gpu_device_lost") int32_t tsi_web_gpu_device_lost(int32_t device, int32_t *error);
+TS_WEB_IMPORT("gpu_device_lost_info") int32_t tsi_web_gpu_device_lost_info(int32_t info, int32_t *error);
+TS_WEB_IMPORT("gpu_create_bind_group_layout") int32_t tsi_web_gpu_create_bind_group_layout(int32_t device, int32_t descriptor, int32_t *error);
 TS_WEB_IMPORT("gpu_feature_names") int32_t tsi_web_gpu_feature_names(int32_t handle, int32_t wgsl, int32_t *error);
 TS_WEB_IMPORT("gpu_limit") double tsi_web_gpu_limit(int32_t handle, const char *name, int32_t length, int32_t *error);
 TS_WEB_IMPORT("gpu_adapter_number") double tsi_web_gpu_adapter_number(int32_t adapter, int32_t field, int32_t *error);

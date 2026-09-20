@@ -158,6 +158,72 @@ TsPromise *ts_gpu_compute_pipeline_async(TsGpuValue *device,
   return gpu_info_promise(promise, device, result_ops, TSI_GPU_COMPUTE_PIPELINE);
 }
 
+typedef struct {
+  TsPromise *input;
+  TsPromise *output;
+  TsGpuValue *device;
+} GpuLostPending;
+
+static void gpu_lost_done(void *context) {
+  GpuLostPending *pending = context;
+  if (tsi_promise_state(pending->input) == 2) {
+    // The page rejects nothing here, but a bridge that did would leave the
+    // promise pending rather than answering a loss that did not happen.
+    tsi_promise_reject_owned(pending->output, ts_promise_take_error(pending->input));
+    return;
+  }
+  uint64_t bits = ts_promise_take_value(pending->input);
+  TsJsValue *info = NULL;
+  memcpy(&info, &bits, sizeof(info));
+  int32_t error = 0;
+  int32_t length = tsi_web_gpu_device_lost_info(tsi_js_idx(info), &error);
+  if (error) {
+    void *failure = tsi_js_error(error);
+    ts_js_drop(info);
+    tsi_promise_reject_owned(pending->output, failure);
+    return;
+  }
+  TsArray *strings = tsi_js_str_array(length);
+  if (strings->len != 2) {
+    ts_array_drop(strings);
+    ts_js_drop(info);
+    tsi_promise_reject_owned(pending->output, tsi_error_named("TypeError", "invalid GPU device loss packet"));
+    return;
+  }
+  TsString *reason = ts_load_ptr(strings->data);
+  TsString *message = ts_load_ptr(strings->data + TS_PTR);
+  ts_str_dup(reason);
+  ts_str_dup(message);
+  TsRecGPUDeviceLostRaw *record = ts_alloc((int64_t)sizeof(*record));
+  *record = (TsRecGPUDeviceLostRaw){.message = message, .reason = reason};
+  ts_array_drop(strings);
+  ts_js_drop(info);
+  tsi_promise_settle_ptr(pending->output, record);
+}
+
+static void gpu_lost_drop(void *context) {
+  GpuLostPending *pending = context;
+  ts_promise_drop(pending->input);
+  ts_promise_drop(pending->output);
+  ts_gpu_drop(pending->device);
+  tsi_bump_free(pending, sizeof(*pending));
+}
+
+TsPromise *ts_gpu_device_lost(TsGpuValue *device, const TsElemOps *ops) {
+  int32_t error = 0;
+  int32_t promise = tsi_web_gpu_device_lost(gpu_handle(device, TSI_GPU_DEVICE), &error);
+  tsi_js_check(error);
+  TsPromise *input = tsi_js_promise(promise, TS_JSP_OBJ);
+  TsPromise *output = tsi_promise_for(ops);
+  GpuLostPending *pending = tsi_bump_k(sizeof(*pending), TS_K_MISC);
+  *pending = (GpuLostPending){.input = input, .output = output, .device = device};
+  ts_promise_dup(output);
+  ts_gpu_dup(device);
+  tsi_promise_handled(input);
+  tsi_promise_continue(input, gpu_lost_done, pending, gpu_lost_drop);
+  return output;
+}
+
 static int32_t gpu_capability_handle(TsGpuValue *value) {
   if (!gpu_present(value) || value->kind != TS_OBJ_GPU
       || (value->type != TSI_GPU_ADAPTER && value->type != TSI_GPU_DEVICE))

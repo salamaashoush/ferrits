@@ -1371,6 +1371,10 @@ class Host {
         }));
       },
       gpu_bind_group_layout: (pipeline, index) => this.hold(object(pipeline).getBindGroupLayout(index)),
+      gpu_device_lost: device => this.promise(object(device).lost, "obj"),
+      gpu_device_lost_info: info => this.giveStrings([object(info).reason, object(info).message]),
+      gpu_create_bind_group_layout: (device, descriptor) =>
+        this.hold(object(device).createBindGroupLayout(object(descriptor))),
       gpu_create_bind_group: (device, label, labelLength, layout, buffers, bindings, count) => {
         const view = this.view(), base = buffers >>> 0, metadata = bindings >>> 0;
         const entries = Array.from({ length: count }, (_, i) => {

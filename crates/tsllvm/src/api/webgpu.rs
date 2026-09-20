@@ -4,6 +4,10 @@ fn error_result(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Promise(Box::new(Ty::Opt(Box::new(record::ty(r, "GPUErrorResult")?), crate::ty::Nullish::NULL))))
 }
 
+fn device_lost(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Box::new(record::ty(r, "GPUDeviceLostRaw")?)))
+}
+
 fn compilation_messages(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Promise(Box::new(Ty::Array(Box::new(record::ty(r, "GPUCompilationMessageRaw")?)))))
 }
@@ -102,6 +106,9 @@ members! {
         fn createComputePipeline(GPUValue, Str, GPUValue, Str, Bool, [Str], (Prim<F64>), (Opt<GPUValue>)) -> GPUValue =
             Lower::Rt("ts_gpu_create_compute_pipeline", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
         fn getBindGroupLayout(GPUValue, Num) -> GPUValue = Lower::Rt("ts_gpu_bind_group_layout", &[At(0), At(1)]);
+        fn deviceLost(GPUValue) -> _ from device_lost = Lower::Rt("ts_gpu_device_lost", &[At(0), Ops]);
+        fn createBindGroupLayout(GPUValue, Str, [(Rec<GPUBindGroupLayoutEntryRaw>)]) -> GPUValue =
+            Lower::Rt("ts_gpu_create_bind_group_layout", &[At(0), At(1), At(2)]);
         fn createBindGroup(GPUValue, Str, GPUValue, [GPUValue], (Prim<F64>)) -> GPUValue =
             Lower::Rt("ts_gpu_create_bind_group", &[At(0), At(1), At(2), At(3), At(4)]);
         fn beginComputePass(GPUValue, Str, (Opt<(Rec<GPUTimestampWritesRaw>)>)) -> GPUValue = Lower::Rt("ts_gpu_begin_compute_pass", &[At(0), At(1), At(2)]);

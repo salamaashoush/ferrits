@@ -5,7 +5,9 @@ import type { GPUFeatureName, GPUPowerPreference, GPUBufferMapState, GPUErrorFil
   GPUPrimitiveTopology, GPUIndexFormat, GPUFrontFace, GPUCullMode, GPUBlendOperation,
   GPUBlendFactor, GPUStencilOperation, GPUVertexFormat, GPUVertexStepMode, GPULoadOp,
   GPUStoreOp, GPUQueryType, GPUCanvasAlphaMode, GPUCanvasToneMappingMode,
-  GPUCompilationMessageType, GPUPipelineErrorReason } from "./enums";
+  GPUCompilationMessageType, GPUPipelineErrorReason, GPUBufferBindingType,
+  GPUSamplerBindingType, GPUTextureSampleType, GPUStorageTextureAccess,
+  GPUDeviceLostReason } from "./enums";
 export * from "./enums";
 export type GPUAllowSharedBufferSource = ArrayBuffer | SharedArrayBuffer | ArrayBufferView;
 
@@ -58,6 +60,29 @@ export interface GPUCanvasConfiguration {
 // The window a context presents to: `@tsllvm/window`'s `Window` is one, and
 // the browser bridge resolves the same id to the canvas its host owns.
 export interface GPUCanvasTarget { readonly id: number; }
+export interface GPUBufferBindingLayout {
+  type?: GPUBufferBindingType; hasDynamicOffset?: boolean; minBindingSize?: number;
+}
+export interface GPUSamplerBindingLayout { type?: GPUSamplerBindingType; }
+export interface GPUTextureBindingLayout {
+  sampleType?: GPUTextureSampleType; viewDimension?: GPUTextureViewDimension; multisampled?: boolean;
+}
+export interface GPUStorageTextureBindingLayout {
+  access?: GPUStorageTextureAccess; format: GPUTextureFormat; viewDimension?: GPUTextureViewDimension;
+}
+export interface GPUExternalTextureBindingLayout {}
+export interface GPUBindGroupLayoutEntry {
+  binding: number;
+  visibility: number;
+  buffer?: GPUBufferBindingLayout;
+  sampler?: GPUSamplerBindingLayout;
+  texture?: GPUTextureBindingLayout;
+  storageTexture?: GPUStorageTextureBindingLayout;
+  externalTexture?: GPUExternalTextureBindingLayout;
+}
+export interface GPUBindGroupLayoutDescriptor extends GPUObjectDescriptorBase {
+  entries: GPUBindGroupLayoutEntry[];
+}
 export interface GPUPipelineLayoutDescriptor extends GPUObjectDescriptorBase {
   bindGroupLayouts: (GPUBindGroupLayout | null)[];
   immediateSize?: number;
@@ -539,6 +564,10 @@ export class GPUAdapter {
   }
 }
 
+export class GPUDeviceLostInfo {
+  constructor(readonly reason: GPUDeviceLostReason, readonly message: string) {}
+}
+
 export class GPUError {
   constructor(readonly message: string) {}
 }
@@ -604,6 +633,7 @@ export class GPUDevice extends GPUObject {
   readonly features: GPUSupportedFeatures;
   readonly limits: GPUSupportedLimits;
   readonly adapterInfo: GPUAdapterInfo;
+  private lostInfo: Promise<GPUDeviceLostInfo> | null = null;
 
   constructor(handle: GPUValue, label: string, queueLabel: string, adapterInfo: GPUAdapterInfo) {
     super(handle, label);
@@ -613,6 +643,17 @@ export class GPUDevice extends GPUObject {
     this.adapterInfo = adapterInfo;
   }
   destroy(): void { raw.destroy(this._handle); }
+  // One promise a device, which is what `[SameObject]` asks of it, and it
+  // settles rather than rejects: a destroyed device is a lost one with a
+  // reason of its own.
+  get lost(): Promise<GPUDeviceLostInfo> {
+    if (this.lostInfo === null) this.lostInfo = this.whenLost();
+    return this.lostInfo;
+  }
+  private async whenLost(): Promise<GPUDeviceLostInfo> {
+    const info = await raw.deviceLost(this._handle);
+    return new GPUDeviceLostInfo(info.reason as GPUDeviceLostReason, info.message);
+  }
   createRenderPipeline(descriptor: GPURenderPipelineDescriptor): GPURenderPipeline {
     const normalized = renderPipeline(descriptor);
     return new GPURenderPipeline(raw.createRenderPipeline(this._handle, normalized), normalized.label);
@@ -640,6 +681,38 @@ export class GPUDevice extends GPUObject {
       depthStencilFormat: optionalEnum(descriptor.depthStencilFormat), label,
       sampleCount: size32(descriptor.sampleCount ?? 1), stencilReadOnly: descriptor.stencilReadOnly ?? false,
     }), label);
+  }
+  createBindGroupLayout(descriptor: GPUBindGroupLayoutDescriptor): GPUBindGroupLayout {
+    const label = (descriptor.label ?? "").toWellFormed();
+    const entries: Parameters<typeof raw.createBindGroupLayout>[2] = [];
+    for (const entry of descriptor.entries) {
+      const binding = size32(entry.binding);
+      const visibility = size32(entry.visibility);
+      const buffer = entry.buffer, sampler = entry.sampler;
+      const texture = entry.texture, storage = entry.storageTexture;
+      // One resource a binding, which is what the specification says of the
+      // five and what the runtime's `kind` carries.
+      const given = Number(buffer !== undefined) + Number(sampler !== undefined)
+        + Number(texture !== undefined) + Number(storage !== undefined)
+        + Number(entry.externalTexture !== undefined);
+      if (given !== 1) throw new TypeError("A bind group layout entry names exactly one resource");
+      if (entry.externalTexture !== undefined)
+        throw new DOMException("External textures are not implemented", "NotSupportedError");
+      entries.push({
+        binding, visibility,
+        kind: buffer !== undefined ? 0 : sampler !== undefined ? 1 : texture !== undefined ? 2 : 3,
+        bufferType: buffer?.type ?? "uniform",
+        hasDynamicOffset: buffer?.hasDynamicOffset ?? false,
+        minBindingSize: size64(buffer?.minBindingSize ?? 0),
+        samplerType: sampler?.type ?? "filtering",
+        sampleType: texture?.sampleType ?? "float",
+        viewDimension: texture?.viewDimension ?? storage?.viewDimension ?? "2d",
+        multisampled: texture?.multisampled ?? false,
+        access: storage?.access ?? "write-only",
+        format: storage?.format ?? "rgba8unorm",
+      });
+    }
+    return new GPUBindGroupLayout(raw.createBindGroupLayout(this._handle, label, entries), label);
   }
   createPipelineLayout(descriptor: GPUPipelineLayoutDescriptor): GPUPipelineLayout {
     const label = (descriptor.label ?? "").toWellFormed();

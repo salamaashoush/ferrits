@@ -120,6 +120,16 @@ records! {
     GPURenderPassDepthStencilRaw { depthClearValue: Num, depthLoadOp: Str, depthReadOnly: Bool, depthStoreOp: Str, hasDepthClearValue: Bool, stencilClearValue: Num, stencilLoadOp: Str, stencilReadOnly: Bool, stencilStoreOp: Str, view: GPUValue }
     GPURenderPassDescriptorRaw { colorAttachments: [(Null<(Rec<GPURenderPassColorRaw>)>)], depthStencilAttachment: (Opt<(Rec<GPURenderPassDepthStencilRaw>)>), label: Str, maxDrawCount: Num, occlusionQuerySet: (Opt<GPUValue>), timestampWrites: (Opt<(Rec<GPUTimestampWritesRaw>)>) }
     GPURenderBundleEncoderDescriptorRaw { colorFormats: [(Null<Str>)], depthReadOnly: Bool, depthStencilFormat: Str, label: Str, sampleCount: Num, stencilReadOnly: Bool }
+    // One `GPUBindGroupLayoutEntry`, whose four resource dictionaries are
+    // flattened: a record has one shape, so `kind` says which of them the
+    // rest of the fields belong to rather than four optional records.
+    GPUDeviceLostRaw { reason: Str, message: Str }
+    GPUBindGroupLayoutEntryRaw {
+        binding: Num, visibility: Num, kind: Num,
+        bufferType: Str, hasDynamicOffset: Bool, minBindingSize: Num,
+        samplerType: Str, sampleType: Str, viewDimension: Str, multisampled: Bool,
+        access: Str, format: Str
+    }
     GPUComputePipelineDescriptorRaw { label: Str, layout: (Opt<GPUValue>), module: GPUValue, entryPoint: Str, hasEntryPoint: Bool, constantNames: [Str], constantValues: (Prim<F64>) }
     GPUCanvasConfigurationRaw { device: GPUValue, format: Str, usage: Num, viewFormats: [Str], colorSpace: Str, toneMappingMode: Str, alphaMode: Str }
     // The two the runtime answers with rather than reads, in the order the

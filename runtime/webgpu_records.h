@@ -111,6 +111,26 @@ typedef struct {
 } TsRecGPUColorTargetStateRaw;
 
 typedef struct {
+  TsString *message;
+  TsString *reason;
+} TsRecGPUDeviceLostRaw;
+
+typedef struct {
+  TsString *access;
+  double binding;
+  TsString *bufferType;
+  TsString *format;
+  bool hasDynamicOffset;
+  double kind;
+  double minBindingSize;
+  bool multisampled;
+  TsString *sampleType;
+  TsString *samplerType;
+  TsString *viewDimension;
+  double visibility;
+} TsRecGPUBindGroupLayoutEntryRaw;
+
+typedef struct {
   TsArray *constantNames;
   TsArray *constantValues;
   TsString *entryPoint;

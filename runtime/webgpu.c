@@ -69,7 +69,8 @@
   X(InstanceCreateSurface) X(SurfaceGetCapabilities) X(SurfaceConfigure) X(SurfaceUnconfigure) \
   X(SurfaceGetCurrentTexture) X(SurfacePresent) X(SurfaceRelease) X(SurfaceCapabilitiesFreeMembers) \
   X(TextureAddRef) X(DeviceCreateErrorTexture) X(DeviceGetLostFuture) X(InstanceWaitAny) X(DeviceTick) \
-  X(ShaderModuleGetCompilationInfo) X(DeviceCreateRenderPipelineAsync) X(DeviceCreateComputePipelineAsync)
+  X(ShaderModuleGetCompilationInfo) X(DeviceCreateRenderPipelineAsync) X(DeviceCreateComputePipelineAsync) \
+  X(DeviceCreateBindGroupLayout)
 
 static struct {
 #define GPU_MEMBER(name) WGPUProc##name name;
@@ -107,6 +108,30 @@ static void load_gpu(void) {
 typedef struct GpuPending GpuPending;
 typedef struct GpuRange GpuRange;
 typedef struct GpuCanvas GpuCanvas;
+// What a device answers `lost` with, filled by Dawn's callback whether the
+// program has asked for the promise yet or not: the loss is the device's and
+// happens once, and `ts_gpu_device_lost` may be called before or after it.
+typedef struct {
+  TsPromise *signal;
+  TsGpuValue *owner;
+  TsString *reason;
+  TsString *message;
+  // Dawn reports the loss from the instance's event queue, which outlives the
+  // device: releasing the device while the report is still coming left the
+  // callback reading freed memory. Two owners hold this, the device and
+  // Dawn's callback, and the last one to let go frees it.
+  int32_t refs;
+  bool lost;
+  // Whether the loss is being waited for by a reference on the instance's
+  // loop source. `destroy` is what takes it: a device that is going away
+  // reports the loss in a turn or two, while a device that may never be lost
+  // is not a reason to keep a program alive.
+  bool pumping;
+} GpuLost;
+
+static void gpu_lost_release(GpuLost *state);
+static void gpu_lost_pump(TsGpuValue *device, bool on);
+
 struct TsGpuValue {
   int32_t rc;
   int32_t kind;
@@ -115,6 +140,7 @@ struct TsGpuValue {
   TsGpuValue *instance;
   TsGpuValue *resource_device;
   GpuCanvas *canvas;
+  GpuLost *lost;
   bool destroyed;
   void (*cleanup)(TsGpuValue *);
   void (*destroy_notify)(TsGpuValue *);
@@ -258,7 +284,15 @@ void ts_gpu_drop(TsGpuValue *value) {
       gpu.InstanceRelease(value->handle.instance);
       break;
     case TSI_GPU_ADAPTER: gpu.AdapterRelease(value->handle.adapter); break;
-    case TSI_GPU_DEVICE: gpu.DeviceRelease(value->handle.device); break;
+    case TSI_GPU_DEVICE:
+      // The poll this device asked for goes back before the state does, or
+      // the loop keeps a reference to work nothing will report.
+      gpu_lost_pump(value, false);
+      if (value->lost) value->lost->owner = NULL;
+      gpu_lost_release(value->lost);
+      value->lost = NULL;
+      gpu.DeviceRelease(value->handle.device);
+      break;
     case TSI_GPU_QUEUE: gpu.QueueRelease(value->handle.queue); break;
     case TSI_GPU_BUFFER:
       if (value->buffer_previous) value->buffer_previous->buffer_next = value->buffer_next;
@@ -422,19 +456,114 @@ static void uncaptured_error(WGPUDevice const *device, WGPUErrorType type,
   fputc('\n', stderr);
 }
 
-static void device_ready(WGPURequestDeviceStatus status, WGPUDevice handle,
+static void gpu_lost_release(GpuLost *state) {
+  if (!state || --state->refs > 0) return;
+  ts_promise_drop(state->signal);
+  if (state->reason) ts_str_drop(state->reason);
+  if (state->message) ts_str_drop(state->message);
+  tsi_bump_free(state, sizeof(*state));
+}
+
+static void device_lost(WGPUDevice const *device, WGPUDeviceLostReason reason,
     WGPUStringView message, void *context, void *unused) {
+  (void)device;
   (void)unused;
+  GpuLost *state = context;
+  if (!state || state->lost) return;
+  state->lost = true;
+  const char *name = reason == WGPUDeviceLostReason_Destroyed ? "destroyed" : "unknown";
+  state->reason = ts_str_new_lit(name);
+  state->message = gpu_string(message);
+  tsi_promise_settle_void(state->signal);
+  // Whether or not a program asked for the promise: the poll this took was
+  // for the report, and the report has arrived.
+  if (state->owner) gpu_lost_pump(state->owner, false);
+  gpu_lost_release(state);
+}
+
+// The instance polls while a destroyed device has not reported its loss yet.
+static void gpu_lost_pump(TsGpuValue *device, bool on) {
+  GpuLost *state = device->lost;
+  if (!state || state->pumping == on) return;
+  TsGpuValue *instance = device->instance;
+  state->pumping = on;
+  if (on) {
+    if (instance->pending++ == 0) tsi_loop_source_ref(instance->source, 1);
+    tsi_loop_source_schedule(instance->source, 0);
+    return;
+  }
+  if (--instance->pending == 0) {
+    tsi_loop_source_ref(instance->source, 0);
+    tsi_loop_source_schedule(instance->source, -1);
+  }
+}
+
+static void device_ready(WGPURequestDeviceStatus status, WGPUDevice handle,
+    WGPUStringView message, void *context, void *state) {
   GpuPending *pending = context;
   if (status == WGPURequestDeviceStatus_Success && handle) {
     TsGpuValue *value = new_gpu(TSI_GPU_DEVICE, pending->owner);
     value->handle.device = handle;
+    value->lost = state;
+    if (state) ((GpuLost *)state)->owner = value;
     tsi_promise_settle_ptr(pending->promise, value);
   } else {
     if (handle) gpu.DeviceRelease(handle);
+    // Dawn completes a device-lost event for a request it refused too, so
+    // the callback's hold is the callback's to let go: this is the device's.
+    gpu_lost_release(state);
     reject_gpu(pending->promise, "OperationError", message);
   }
   finish_pending(pending);
+}
+
+typedef struct {
+  TsGpuValue *device;
+  TsPromise *out;
+  const TsElemOps *ops;
+} GpuLostWait;
+
+static void gpu_lost_settle(TsPromise *out, GpuLost *state) {
+  TsRecGPUDeviceLostRaw *record = ts_alloc(sizeof(*record));
+  ts_str_dup(state->reason);
+  ts_str_dup(state->message);
+  *record = (TsRecGPUDeviceLostRaw){.message = state->message, .reason = state->reason};
+  tsi_promise_settle_ptr(out, record);
+}
+
+static void gpu_lost_ready(void *context) {
+  GpuLostWait *wait = context;
+  if (wait->device->lost && wait->device->lost->lost) {
+    gpu_lost_settle(wait->out, wait->device->lost);
+    gpu_lost_pump(wait->device, false);
+  }
+}
+
+static void gpu_lost_drop(void *context) {
+  GpuLostWait *wait = context;
+  ts_promise_drop(wait->out);
+  ts_gpu_drop(wait->device);
+  tsi_bump_free(wait, sizeof(*wait));
+}
+
+// `GPUDevice.lost`, which the specification settles rather than rejects: a
+// destroyed device is a lost device with a reason of its own.
+TsPromise *ts_gpu_device_lost(TsGpuValue *device, const TsElemOps *ops) {
+  require_gpu(device, TSI_GPU_DEVICE);
+  TsPromise *out = tsi_promise_for(ops);
+  GpuLost *state = device->lost;
+  if (!state) return out;
+  if (state->lost) {
+    gpu_lost_settle(out, state);
+    return out;
+  }
+  GpuLostWait *wait = tsi_bump_k(sizeof(*wait), TS_K_MISC);
+  *wait = (GpuLostWait){.device = device, .out = out, .ops = ops};
+  ts_gpu_dup(device);
+  ts_promise_dup(out);
+  tsi_promise_handled(state->signal);
+  tsi_promise_continue(state->signal, gpu_lost_ready, wait, gpu_lost_drop);
+  return out;
 }
 
 static const struct {
@@ -593,10 +722,16 @@ TsPromise *ts_gpu_request_device(TsGpuValue *adapter, TsString *label,
   descriptor.requiredFeatures = required;
   descriptor.requiredLimits = &limits;
   descriptor.uncapturedErrorCallbackInfo.callback = uncaptured_error;
+  GpuLost *state = tsi_bump_k(sizeof(*state), TS_K_MISC);
+  *state = (GpuLost){.signal = tsi_promise_for_void(), .refs = 2};
+  descriptor.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowProcessEvents;
+  descriptor.deviceLostCallbackInfo.callback = device_lost;
+  descriptor.deviceLostCallbackInfo.userdata1 = state;
   WGPURequestDeviceCallbackInfo callback = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
   callback.mode = WGPUCallbackMode_AllowProcessEvents;
   callback.callback = device_ready;
   callback.userdata1 = pending_gpu(adapter, promise);
+  callback.userdata2 = state;
   gpu.AdapterRequestDevice(adapter->handle.adapter, &descriptor, callback);
   return promise;
 }
@@ -795,6 +930,9 @@ void ts_gpu_destroy(TsGpuValue *value) {
     }
     value->destroyed = true;
     gpu.DeviceDestroy(value->handle.device);
+    // Dawn reports the loss from its own event processing, so the instance
+    // polls until it has.
+    if (value->lost && !value->lost->lost) gpu_lost_pump(value, true);
     if (value->destroy_notify) value->destroy_notify(value);
     ts_gpu_drop(value);
   }
@@ -1399,6 +1537,80 @@ static WGPUBindGroupEntry gpu_binding(TsArray *resources, TsArray *bindings, int
   if (gpu_array_number(bindings, index * 5 + 4) != 0)
     entry.size = gpu_integer(gpu_array_number(bindings, index * 5 + 3));
   return entry;
+}
+
+// `createBindGroupLayout`, which is what a program writes instead of taking
+// `layout: "auto"`: a layout of its own is what lets one bind group serve two
+// pipelines and one pipeline layout serve a whole renderer.
+TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label, TsArray *entries) {
+  require_gpu(device, TSI_GPU_DEVICE);
+  if (!entries || (void *)entries == tsi_null || entries->len < 0 ||
+      entries->elem_size != (int64_t)sizeof(void *) ||
+      (uint64_t)entries->len > SIZE_MAX / sizeof(WGPUBindGroupLayoutEntry))
+    tsi_throw_named("TypeError", "Invalid WebGPU bind group layout entries");
+  size_t count = (size_t)entries->len;
+  // Converted before anything is allocated, so a refused enum leaks nothing.
+  for (size_t i = 0; i < count; i++) {
+    TsRecGPUBindGroupLayoutEntryRaw *source = ts_load_ptr(entries->data + i * sizeof(void *));
+    if (!source || (void *)source == tsi_null)
+      tsi_throw_named("TypeError", "WebGPU bind group layout entry is required");
+    (void)gpu_flags(source->binding);
+    (void)gpu_flags(source->visibility);
+    switch ((int)source->kind) {
+      case 0:
+        (void)tsi_gpu_buffer_binding_type(source->bufferType);
+        (void)gpu_integer(source->minBindingSize);
+        break;
+      case 1: (void)tsi_gpu_sampler_binding_type(source->samplerType); break;
+      case 2:
+        (void)tsi_gpu_texture_sample_type(source->sampleType);
+        (void)tsi_gpu_texture_view_dimension(source->viewDimension);
+        break;
+      case 3:
+        (void)tsi_gpu_storage_texture_access(source->access);
+        (void)tsi_gpu_texture_format(source->format);
+        (void)tsi_gpu_texture_view_dimension(source->viewDimension);
+        break;
+      default: tsi_throw_named("TypeError", "Invalid WebGPU binding layout resource");
+    }
+  }
+  WGPUBindGroupLayoutEntry *layout = count
+      ? tsi_xalloc_uninit_k(count * sizeof(*layout), TS_K_MISC) : NULL;
+  for (size_t i = 0; i < count; i++) {
+    TsRecGPUBindGroupLayoutEntryRaw *source = ts_load_ptr(entries->data + i * sizeof(void *));
+    WGPUBindGroupLayoutEntry item = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    item.binding = gpu_flags(source->binding);
+    item.visibility = gpu_flags(source->visibility);
+    switch ((int)source->kind) {
+      case 0:
+        item.buffer.type = tsi_gpu_buffer_binding_type(source->bufferType);
+        item.buffer.hasDynamicOffset = source->hasDynamicOffset;
+        item.buffer.minBindingSize = gpu_integer(source->minBindingSize);
+        break;
+      case 1: item.sampler.type = tsi_gpu_sampler_binding_type(source->samplerType); break;
+      case 2:
+        item.texture.sampleType = tsi_gpu_texture_sample_type(source->sampleType);
+        item.texture.viewDimension = tsi_gpu_texture_view_dimension(source->viewDimension);
+        item.texture.multisampled = source->multisampled;
+        break;
+      default:
+        item.storageTexture.access = tsi_gpu_storage_texture_access(source->access);
+        item.storageTexture.format = tsi_gpu_texture_format(source->format);
+        item.storageTexture.viewDimension = tsi_gpu_texture_view_dimension(source->viewDimension);
+        break;
+    }
+    layout[i] = item;
+  }
+  WGPUBindGroupLayoutDescriptor descriptor = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+  descriptor.label = gpu_label(label);
+  descriptor.entryCount = count;
+  descriptor.entries = layout;
+  WGPUBindGroupLayout handle = gpu.DeviceCreateBindGroupLayout(device->handle.device, &descriptor);
+  if (layout) { tsi_stat_release(count * sizeof(*layout)); free(layout); }
+  if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU bind group layout");
+  TsGpuValue *value = new_gpu(TSI_GPU_BIND_GROUP_LAYOUT, device);
+  value->handle.bind_group_layout = handle;
+  return value;
 }
 
 TsGpuValue *ts_gpu_create_bind_group(TsGpuValue *device, TsString *label,
