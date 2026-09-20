@@ -116,6 +116,10 @@ typedef struct {
   TsGpuValue *owner;
   TsString *reason;
   TsString *message;
+  // `onuncapturederror`, owned. Dawn reports an uncaptured error from inside
+  // `InstanceProcessEvents`, where a loop source may not call a program's
+  // code, so the report is deferred to a turn of the loop's own.
+  void *handler;
   // Dawn reports the loss from the instance's event queue, which outlives the
   // device: releasing the device while the report is still coming left the
   // callback reading freed memory. Two owners hold this, the device and
@@ -445,19 +449,66 @@ int32_t ts_gpu_adapter_fallback(TsGpuValue *adapter) {
   return fallback;
 }
 
+typedef struct {
+  GpuLost *state;
+  TsString *message;
+  double kind;
+} GpuUncaptured;
+
+static void gpu_uncaptured_deliver(void *context) {
+  GpuUncaptured *item = context;
+  void *handler = item->state->handler;
+  if (!handler) return;
+  TsClosureRef *closure = handler;
+  ((void (*)(void *, double, TsString *, int64_t))closure->code)(
+      closure->env, item->kind, item->message, 2);
+}
+
+static void gpu_uncaptured_drop(void *context) {
+  GpuUncaptured *item = context;
+  ts_str_drop(item->message);
+  gpu_lost_release(item->state);
+  tsi_bump_free(item, sizeof(*item));
+}
+
 static void uncaptured_error(WGPUDevice const *device, WGPUErrorType type,
     WGPUStringView message, void *context, void *unused) {
   (void)device;
-  (void)context;
   (void)unused;
+  GpuLost *state = context;
+  if (state && state->handler) {
+    GpuUncaptured *item = tsi_bump_k(sizeof(*item), TS_K_MISC);
+    *item = (GpuUncaptured){
+      .state = state, .message = gpu_string(message),
+      .kind = type == WGPUErrorType_Validation ? 1 : type == WGPUErrorType_OutOfMemory ? 2 : 3,
+    };
+    state->refs++;
+    tsi_defer(gpu_uncaptured_deliver, item, gpu_uncaptured_drop);
+    return;
+  }
+  // Node prints what nothing handled, which is what a page's console does.
   fprintf(stderr, "WebGPU uncaptured error (%u): ", (unsigned)type);
   if (message.data) fwrite(message.data, 1,
       message.length == WGPU_STRLEN ? strlen(message.data) : message.length, stderr);
   fputc('\n', stderr);
 }
 
+// The handler a device carries, which is `onuncapturederror` and whatever
+// `addEventListener` the package keeps behind it: one closure, replaced.
+void ts_gpu_on_uncaptured(TsGpuValue *device, void *handler) {
+  require_gpu(device, TSI_GPU_DEVICE);
+  GpuLost *state = device->lost;
+  if (!state) return;
+  if (handler == tsi_null) handler = NULL;
+  if (handler) ts_obj_dup(handler);
+  void *previous = state->handler;
+  state->handler = handler;
+  if (previous) ts_closure_drop(previous);
+}
+
 static void gpu_lost_release(GpuLost *state) {
   if (!state || --state->refs > 0) return;
+  if (state->handler) ts_closure_drop(state->handler);
   ts_promise_drop(state->signal);
   if (state->reason) ts_str_drop(state->reason);
   if (state->message) ts_str_drop(state->message);
@@ -721,9 +772,10 @@ TsPromise *ts_gpu_request_device(TsGpuValue *adapter, TsString *label,
   descriptor.requiredFeatureCount = count;
   descriptor.requiredFeatures = required;
   descriptor.requiredLimits = &limits;
-  descriptor.uncapturedErrorCallbackInfo.callback = uncaptured_error;
   GpuLost *state = tsi_bump_k(sizeof(*state), TS_K_MISC);
   *state = (GpuLost){.signal = tsi_promise_for_void(), .refs = 2};
+  descriptor.uncapturedErrorCallbackInfo.callback = uncaptured_error;
+  descriptor.uncapturedErrorCallbackInfo.userdata1 = state;
   descriptor.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowProcessEvents;
   descriptor.deviceLostCallbackInfo.callback = device_lost;
   descriptor.deviceLostCallbackInfo.userdata1 = state;

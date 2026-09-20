@@ -502,6 +502,51 @@ TsGpuValue *ts_gpu_bind_group_layout(TsGpuValue *pipeline, double index) {
   return gpu_wrap(tsi_js_wrap(handle), TSI_GPU_BIND_GROUP_LAYOUT, pipeline);
 }
 
+// `onuncapturederror` in a page: the listener is the host's, and it calls
+// back into the module rather than the module polling for an event. One
+// closure a device, replaced, and the device's handle is the key the host
+// hands back.
+typedef struct GpuWebHandler {
+  struct GpuWebHandler *next;
+  int32_t device;
+  void *closure;
+} GpuWebHandler;
+
+static GpuWebHandler *gpu_web_handlers;
+
+void ts_gpu_on_uncaptured(TsGpuValue *device, void *handler) {
+  int32_t id = gpu_handle(device, TSI_GPU_DEVICE);
+  if (handler == tsi_null) handler = NULL;
+  GpuWebHandler **at = &gpu_web_handlers;
+  while (*at && (*at)->device != id) at = &(*at)->next;
+  GpuWebHandler *entry = *at;
+  if (!entry) {
+    if (!handler) return;
+    entry = tsi_bump_k(sizeof(*entry), TS_K_MISC);
+    *entry = (GpuWebHandler){.next = gpu_web_handlers, .device = id};
+    gpu_web_handlers = entry;
+  }
+  if (handler) ts_obj_dup(handler);
+  void *previous = entry->closure;
+  entry->closure = handler;
+  if (previous) ts_closure_drop(previous);
+  int32_t error = 0;
+  tsi_web_gpu_on_uncaptured(id, handler ? 1 : 0, &error);
+  tsi_js_check(error);
+}
+
+TS_WEB_EXPORT("tsllvm_gpu_uncaptured")
+void tsi_web_gpu_uncaptured(int32_t device, double kind, int32_t length) {
+  TsString *message = tsi_js_string(length);
+  for (GpuWebHandler *entry = gpu_web_handlers; entry; entry = entry->next) {
+    if (entry->device != device || !entry->closure) continue;
+    TsClosureRef *closure = entry->closure;
+    ((void (*)(void *, double, TsString *, int64_t))closure->code)(closure->env, kind, message, 2);
+    break;
+  }
+  ts_str_drop(message);
+}
+
 TsGpuValue *ts_gpu_create_bind_group(TsGpuValue *device, TsString *label,
     TsGpuValue *layout, TsArray *buffers, TsArray *bindings) {
   int32_t device_handle = gpu_handle(device, TSI_GPU_DEVICE);

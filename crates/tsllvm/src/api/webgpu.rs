@@ -106,6 +106,8 @@ members! {
         fn createComputePipeline(GPUValue, Str, GPUValue, Str, Bool, [Str], (Prim<F64>), (Opt<GPUValue>)) -> GPUValue =
             Lower::Rt("ts_gpu_create_compute_pipeline", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
         fn getBindGroupLayout(GPUValue, Num) -> GPUValue = Lower::Rt("ts_gpu_bind_group_layout", &[At(0), At(1)]);
+        fn onUncapturedError(GPUValue, (Opt<(Fn(Num, Str) -> Void)>)) -> Void =
+            Lower::Rt("ts_gpu_on_uncaptured", &[At(0), At(1)]);
         fn deviceLost(GPUValue) -> _ from device_lost = Lower::Rt("ts_gpu_device_lost", &[At(0), Ops]);
         fn createBindGroupLayout(GPUValue, Str, [(Rec<GPUBindGroupLayoutEntryRaw>)]) -> GPUValue =
             Lower::Rt("ts_gpu_create_bind_group_layout", &[At(0), At(1), At(2)]);

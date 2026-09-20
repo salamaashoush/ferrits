@@ -564,6 +564,11 @@ export class GPUAdapter {
   }
 }
 
+export class GPUUncapturedErrorEvent {
+  readonly type: string = "uncapturederror";
+  constructor(readonly error: GPUError) {}
+}
+
 export class GPUDeviceLostInfo {
   constructor(readonly reason: GPUDeviceLostReason, readonly message: string) {}
 }
@@ -574,6 +579,12 @@ export class GPUError {
 export class GPUValidationError extends GPUError {}
 export class GPUOutOfMemoryError extends GPUError {}
 export class GPUInternalError extends GPUError {}
+
+function errorOf(kind: number, message: string): GPUError {
+  if (kind === 1) return new GPUValidationError(message);
+  if (kind === 2) return new GPUOutOfMemoryError(message);
+  return new GPUInternalError(message);
+}
 
 class GPUObject {
   private objectLabel: string;
@@ -634,6 +645,8 @@ export class GPUDevice extends GPUObject {
   readonly limits: GPUSupportedLimits;
   readonly adapterInfo: GPUAdapterInfo;
   private lostInfo: Promise<GPUDeviceLostInfo> | null = null;
+  private errorHandler: ((event: GPUUncapturedErrorEvent) => void) | null = null;
+  private readonly errorListeners: ((event: GPUUncapturedErrorEvent) => void)[] = [];
 
   constructor(handle: GPUValue, label: string, queueLabel: string, adapterInfo: GPUAdapterInfo) {
     super(handle, label);
@@ -814,9 +827,47 @@ export class GPUDevice extends GPUObject {
   async popErrorScope(): Promise<GPUError | null> {
     const error = await raw.popErrorScope(this._handle);
     if (error === null) return null;
-    if (error.kind === 1) return new GPUValidationError(error.message);
-    if (error.kind === 2) return new GPUOutOfMemoryError(error.message);
-    return new GPUInternalError(error.message);
+    return errorOf(error.kind, error.message);
+  }
+
+  // The device's own error surface. `onuncapturederror` is one handler and
+  // `addEventListener` is a list, which is what a page has; both go through
+  // the single closure the runtime keeps, because Dawn reports to one.
+  get onuncapturederror(): ((event: GPUUncapturedErrorEvent) => void) | null {
+    return this.errorHandler;
+  }
+  set onuncapturederror(handler: ((event: GPUUncapturedErrorEvent) => void) | null) {
+    this.errorHandler = handler;
+    this.listenForErrors();
+  }
+  addEventListener(type: "uncapturederror", listener: (event: GPUUncapturedErrorEvent) => void): void {
+    if (type !== "uncapturederror") return;
+    if (!this.errorListeners.includes(listener)) this.errorListeners.push(listener);
+    this.listenForErrors();
+  }
+  removeEventListener(type: "uncapturederror", listener: (event: GPUUncapturedErrorEvent) => void): void {
+    if (type !== "uncapturederror") return;
+    const at = this.errorListeners.indexOf(listener);
+    if (at >= 0) this.errorListeners.splice(at, 1);
+    this.listenForErrors();
+  }
+  dispatchEvent(event: GPUUncapturedErrorEvent): boolean {
+    this.deliverError(event);
+    return true;
+  }
+  private deliverError(event: GPUUncapturedErrorEvent): void {
+    const handler = this.errorHandler;
+    if (handler !== null) handler(event);
+    for (const listener of this.errorListeners.slice()) listener(event);
+  }
+  private listenForErrors(): void {
+    if (this.errorHandler === null && this.errorListeners.length === 0) {
+      raw.onUncapturedError(this._handle, undefined);
+      return;
+    }
+    raw.onUncapturedError(this._handle, (kind: number, message: string) => {
+      this.deliverError(new GPUUncapturedErrorEvent(errorOf(kind, message)));
+    });
   }
 }
 

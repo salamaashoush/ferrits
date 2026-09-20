@@ -1371,6 +1371,21 @@ class Host {
         }));
       },
       gpu_bind_group_layout: (pipeline, index) => this.hold(object(pipeline).getBindGroupLayout(index)),
+      gpu_on_uncaptured: (device, on) => {
+        const target = object(device);
+        const existing = this.gpuErrorListeners?.get(device);
+        if (existing) { target.removeEventListener("uncapturederror", existing); this.gpuErrorListeners.delete(device); }
+        if (!on) return;
+        const listener = event => {
+          const error = event.error;
+          const kind = error instanceof GPUValidationError ? 1
+            : error instanceof GPUOutOfMemoryError ? 2 : 3;
+          this.onStack(this.exports.tsllvm_gpu_uncaptured, [device, kind, this.give(error.message)]);
+        };
+        this.gpuErrorListeners ??= new Map();
+        this.gpuErrorListeners.set(device, listener);
+        target.addEventListener("uncapturederror", listener);
+      },
       gpu_device_lost: device => this.promise(object(device).lost, "obj"),
       gpu_device_lost_info: info => this.giveStrings([object(info).reason, object(info).message]),
       gpu_create_bind_group_layout: (device, descriptor) =>
