@@ -4715,7 +4715,36 @@ impl<'a> Infer<'a> {
         let keys = js_key_order(fields.iter().map(|field| field.name.clone()).collect());
         fields.sort_by(layout_cmp);
         let index = self.a.shapes.len() as u32;
+        // The key `intern_layout` would have used, so that a type literal
+        // spelling the record's fields is the record's layout rather than a
+        // second one: the two differ in the representation a `number` field
+        // carries, which a record pins to `Repr::F64` because the runtime
+        // writes a double, and two layouts that disagree about that are two
+        // ways to read one slot. The name stays the record's, so two records
+        // with one field list and different enumeration orders are still two
+        // types: the second finds this key taken and keeps its own shape.
+        let key: Vec<(String, Ty, bool)> =
+            fields.iter().map(|f| (f.name.clone(), f.ty.clone(), f.optional)).collect();
+        // A type literal that spelled these fields first is this record, and
+        // takes the record's representations with the name: what the runtime
+        // writes into the slot is what every reader of the layout has to
+        // agree about.
+        if let Some(&existing) = self.shape_intern.get(&key) {
+            let shape = &mut self.a.shapes[existing as usize];
+            if shape.name.is_none() && shape.brands.is_empty() && !shape.iface && !shape.null_proto {
+                shape.name = Some(name);
+                shape.fields = fields;
+                match merge_keys(&shape.keys, &keys) {
+                    Some(merged) => shape.keys = merged,
+                    None => shape.key_conflict = true,
+                }
+                return existing;
+            }
+            self.a.shapes.push(Shape { name: Some(name), fields, keys, ..Default::default() });
+            return index;
+        }
         self.a.shapes.push(Shape { name: Some(name), fields, keys, ..Default::default() });
+        self.shape_intern.insert(key, index);
         index
     }
 

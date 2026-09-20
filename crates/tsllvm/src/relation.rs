@@ -337,6 +337,21 @@ impl TypeRelation<'_> {
             // one is `tsc`'s `provides no match for the signature`, which is
             // the whole of what a brand is for.
             (Ty::Shape(a), Ty::Shape(b)) => self.widens(*a, *b) || self.views(got, *b, false),
+            // A runtime record is a layout carrying its own name, so that two
+            // records with one field list and different enumeration orders
+            // stay two types. An array of one is still the same bytes as an
+            // array of the structural type with those fields, and an array is
+            // invariant, so `cpus()` would not go into a
+            // `{ model: string, speed: number, ... }[]` without this. A brand
+            // on the target is the one thing a layout may not walk into.
+            (Ty::Array(a), Ty::Array(b)) => match (a.inner(), b.inner()) {
+                (Ty::Shape(x), Ty::Shape(y)) => {
+                    a.is_opt() == b.is_opt()
+                        && self.a.shapes[*y as usize].brands.is_empty()
+                        && self.same_layout(*x, *y, &mut Vec::new())
+                }
+                _ => false,
+            },
             // A class or a witness into a layout of data members: never a
             // prefix, a class keeping its methods in a table and a witness
             // its value behind one, so a view is the one way in.
@@ -751,9 +766,16 @@ impl TypeRelation<'_> {
             .zip(sb.fields.iter().cloned())
             .collect();
         seen.push(pair);
+        // A representation is a number's: `Repr` picks between an integer and
+        // a double and nothing else reads it, so two layouts whose string
+        // fields were interned under different ones are still the same bytes.
+        // `intern_layout` keys on the name, the type and whether the field is
+        // optional for the same reason, and a record interned under its own
+        // name pins every field to `Repr::F64` where a type literal does not.
+        let numeric = |f: &Field| matches!(f.ty.inner(), Ty::Num | Ty::NumSet(_));
         let same = pairs.iter().all(|(x, y)| {
             x.name == y.name
-                && x.repr == y.repr
+                && (x.repr == y.repr || !(numeric(x) || numeric(y)))
                 && match (x.ty.inner(), y.ty.inner()) {
                     (Ty::Shape(i) | Ty::Iface(i), Ty::Shape(j) | Ty::Iface(j)) => {
                         x.ty.is_opt() == y.ty.is_opt() && self.same_layout(*i, *j, seen)
