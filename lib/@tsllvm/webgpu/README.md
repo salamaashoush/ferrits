@@ -1,8 +1,11 @@
 # @tsllvm/webgpu
 
 WebGPU as the standard spells it, over Dawn on a desktop and over
-`navigator.gpu` in a page. The surface is the pinned `webgpu.idl`, which
-`just check webgpu` counts member by member; `docs/design/webgpu.md` says
+`navigator.gpu` in a page. The surface is the pinned `webgpu.idl`: `just
+check webgpu` turns it into a TypeScript program naming every member it
+declares and has the compiler check that against this package, so a member
+that is missing, a method that became a property and an enumeration value
+that drifted are each a diagnostic naming it. `docs/design/webgpu.md` says
 which members are refused by name and why.
 
 ```ts

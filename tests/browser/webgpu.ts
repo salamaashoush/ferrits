@@ -6,6 +6,7 @@
 // a skip, because a headless Chrome with no GPU is not a broken binding.
 
 import { gpu, GPUBufferUsage, GPUMapMode, GPUValidationError } from "tsllvm:webgpu";
+import { importExternalTexture, copyExternalImageToTexture } from "tsllvm:webgpu/browser";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);
@@ -15,6 +16,12 @@ function check(value: boolean, message: string): void {
 // namespaces as globals, answering the object the export answers.
 check(navigator.gpu === gpu, "the global and the export are the same GPU");
 check(GPUShaderStage.COMPUTE === 4, "a constant namespace is a global too");
+
+// The two members whose sources are a page's. A native build refuses to name
+// their handles, so the IDL check runs without them and this is where they
+// are held to existing; naming them is what a compile proves.
+const external = [importExternalTexture, copyExternalImageToTexture];
+check(external.length === 2, "the two external-image members are declared");
 
 const adapter = await gpu.requestAdapter();
 if (adapter === null) {

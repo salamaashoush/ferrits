@@ -168,7 +168,7 @@ misspelling cannot become prose that holds the file to nothing.
     performance   core instruction counts and native/Bun timing regression limits
     pg            what postgres refuses about a program, decided while compiling
     gfx           the pixel-free half of the graphics gate
-    webgpu        the WebGPU fixtures against a real device, under --rc-check
+    webgpu        the pinned WebGPU IDL against the package, and the device fixtures
     values        value-style code allocates nothing
     napi          a Node-API addon linked while compiling, byte-identical to node
     linux         the runtime compiled and run on linux in a container (ready only)

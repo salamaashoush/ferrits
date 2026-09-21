@@ -5,9 +5,10 @@ native Dawn and browser WebGPU bridges: buffers and mapping, textures,
 samplers, shaders and their diagnostics, explicit and automatic layouts, bind
 groups over every resource kind, render and compute pipelines both
 synchronous and asynchronous, passes, bundles, immediates, queries, canvas
-presentation, device loss and uncaptured errors. `just check webgpu` counts
-the members and runs eleven typed fixtures and an example against a real
-device under `--rc-check`.
+presentation, device loss and uncaptured errors. `just check webgpu` checks
+every member the IDL declares against the package with the compiler, and runs
+fifteen typed fixtures and an example against a real device under
+`--rc-check`.
 
 The names are globals as well as exports, so a program written for a page or
 for Deno compiles here unchanged:
@@ -105,19 +106,51 @@ The following typed fixtures passed on native Dawn hardware with `--rc-check`:
   instanced cubes with a depth attachment, four-sample multisampling resolved
   into the surface, a sampled texture and a camera written every frame.
 
-These are twelve passing fixtures and an example, not CTS results. Sanitizer
+These are fifteen passing fixtures and an example, not CTS results. Sanitizer
 coverage, cross-target differential behaviour and external image sources
 against real video frames remain verification work.
 
 ## Countable interface ledger
 
-The count is the gate's, not prose: `just check webgpu` reads the pinned
-`webgpu.idl` and holds every member it declares to appearing in the package or
-in the globals over it. **256 members, none named as unimplemented.**
+The count is the gate's, not prose, and so is the checking: `just check
+webgpu` reads the pinned `webgpu.idl` and writes a TypeScript program that
+names every member it declares, which the compiler then checks.
+**694 members across 139 declarations, two of them checked in a page.**
 
-A name is what a text comparison can be sure of, so the check answers whether
-a member exists rather than whether it behaves; the fixtures beside it are
-what hold behaviour, and the CTS is what would hold the rest.
+Reaching a member as a type rather than calling it is what makes that
+possible: `GPUDevice["createBuffer"]` needs no arguments and no device, so
+the whole standard is one file that compiles without a GPU. What each kind of
+member turns into:
+
+- An attribute or a dictionary member is an indexed access,
+  `GPUBuffer["mapState"]`, which fails where the package does not declare it
+  on that type.
+- An operation is that and an assertion that what it found is callable, so a
+  property standing where the standard declares a method is an error.
+- An enumeration is checked in both directions: every string the standard
+  declares is assignable to the package's union, and the union is assignable
+  back, so a value the package invented fails as loudly as one it dropped.
+- A flag constant is compared to the number the IDL gives it. These are the
+  one part that runs, and reading them opens nothing.
+- A `constructor` is an assertion that the exported class is newable.
+- `setlike<DOMString>` is `has` and `size`.
+
+This used to ask whether the member's name appeared anywhere in the package's
+source, which `gpu` satisfies by accident and a member on the wrong class
+satisfies on purpose. It counted 256 members because it read lines, and
+`copyBufferToBuffer` is six of them.
+
+Two members are not on the interface the standard puts them on, and the
+check names both rather than passing over them. Each is held to existing by
+[tests/browser/webgpu.ts](../../tests/browser/webgpu.ts), which imports it;
+the exception fails if the IDL stops declaring the member or that file stops
+naming it, so the list cannot become a place a gap hides.
+
+What the check still does not answer is a signature: argument types, arity
+and nullability are not compared to the IDL, and neither are extended
+attributes beyond the two the fixtures cover, `[EnforceRange]` in
+`ranges.ts` and `[SameObject]` in `lost.ts`. Behaviour is the fixtures, and
+the CTS is what would hold the rest.
 
 Two members take a source only a page has, an `HTMLVideoElement`, a
 `VideoFrame`, an `ImageBitmap` or a canvas: `importExternalTexture` and
