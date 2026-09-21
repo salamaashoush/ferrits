@@ -65,9 +65,14 @@ TsGpuValue *ts_gpu_create_bind_group(TsGpuValue *device, TsString *label,
     TsGpuValue *layout, TsArray *buffers, TsArray *bindings);
 TsGpuValue *ts_gpu_begin_compute_pass(TsGpuValue *encoder, TsString *label, TsRecGPUTimestampWritesRaw *timestamps);
 void ts_gpu_compute_pipeline(TsGpuValue *pass, TsGpuValue *pipeline);
+/// How many dynamic offsets a call carries before the copy Dawn reads from
+/// has to be allocated. Every binding layout in the fixtures and in the
+/// WebGPU samples names one or two.
+#define GPU_INLINE_OFFSETS 8
+
 void ts_gpu_compute_group(TsGpuValue *pass, double index, TsGpuValue *group,
-    TsArray *offsets, double start, double length);
-void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group, TsArray *offsets, double start, double length);
+    TsArray *offsets, double start, double length, int32_t given);
+void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group, TsArray *offsets, double start, double length, int32_t given);
 void ts_gpu_dispatch(TsGpuValue *pass, double x, double y, double z);
 void ts_gpu_dispatch_indirect(TsGpuValue *pass, TsGpuValue *buffer, double offset);
 void ts_gpu_compute_end(TsGpuValue *pass);
@@ -88,7 +93,7 @@ TsGpuValue *ts_gpu_begin_render_pass(TsGpuValue *encoder, TsRecGPURenderPassDesc
 TsGpuValue *ts_gpu_create_bundle_encoder(TsGpuValue *device, TsRecGPURenderBundleEncoderDescriptorRaw *descriptor);
 TsGpuValue *ts_gpu_finish_bundle(TsGpuValue *encoder, TsString *label);
 void ts_gpu_render_set_pipeline(TsGpuValue *encoder, TsGpuValue *pipeline);
-void ts_gpu_render_set_group(TsGpuValue *encoder, double index, TsGpuValue *group, TsArray *offsets, double start, double length);
+void ts_gpu_render_set_group(TsGpuValue *encoder, double index, TsGpuValue *group, TsArray *offsets, double start, double length, int32_t given);
 void ts_gpu_render_vertex(TsGpuValue *encoder, double slot, TsGpuValue *buffer, double offset, double size, int32_t given);
 void ts_gpu_render_index(TsGpuValue *encoder, TsGpuValue *buffer, TsString *format, double offset, double size, int32_t given);
 void ts_gpu_draw(TsGpuValue *encoder, double count, double instances, double first, double first_instance);

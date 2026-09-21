@@ -665,9 +665,16 @@ void ts_gpu_compute_pipeline(TsGpuValue *pass, TsGpuValue *pipeline) {
 }
 
 void ts_gpu_compute_group(TsGpuValue *pass, double index, TsGpuValue *group,
-    TsArray *offsets, double start, double length) {
+    TsArray *offsets, double start, double length, int32_t given) {
   int32_t pass_handle = gpu_handle(pass, TSI_GPU_COMPUTE_PASS);
   int32_t group_handle = !group || (void *)group == tsi_null ? 0 : gpu_handle(group, TSI_GPU_BIND_GROUP);
+  // The call named no offsets, so there is nothing to read a range out of.
+  if (!given) {
+    int32_t none = 0;
+    tsi_web_gpu_compute_group(pass_handle, index, group_handle, NULL, 0, 0, 0, &none);
+    tsi_js_check(none);
+    return;
+  }
   if (offsets->elem_size != (int64_t)sizeof(uint32_t) || offsets->len < 0 || offsets->len > INT32_MAX)
     tsi_throw_named("TypeError", "GPU dynamic offsets require a Uint32Array");
   tsi_view_validate(offsets);
@@ -677,10 +684,10 @@ void ts_gpu_compute_group(TsGpuValue *pass, double index, TsGpuValue *group,
   tsi_js_check(error);
 }
 
-void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group, TsArray *offsets, double start, double length) {
+void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group, TsArray *offsets, double start, double length, int32_t given) {
   if (encoder && (void *)encoder != tsi_null && encoder->kind == TS_OBJ_GPU && encoder->type == TSI_GPU_COMPUTE_PASS)
-    ts_gpu_compute_group(encoder, index, group, offsets, start, length);
-  else ts_gpu_render_set_group(encoder, index, group, offsets, start, length);
+    ts_gpu_compute_group(encoder, index, group, offsets, start, length, given);
+  else ts_gpu_render_set_group(encoder, index, group, offsets, start, length, given);
 }
 
 void ts_gpu_dispatch(TsGpuValue *pass, double x, double y, double z) {

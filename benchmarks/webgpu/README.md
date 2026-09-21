@@ -105,22 +105,58 @@ wire buffer and Dawn encodes them in the GPU process.
 | one dynamic offset per triangle | 66.14M | 82.44M |
 | the pass recorded into a bundle | 18.43M | 18.44M |
 
-Those were the first reading. Two things the profile then named took most of
-the gap away, and the row to compare against is still 57.74M:
+Those were the first reading. What the profile named, one thing at a time:
 
-| a bind group per triangle | instructions a frame |
-| --- | --- |
-| C and Dawn | 57.74M |
-| first reading | 74.51M |
-| `setBindGroup` allocating nothing where there are no offsets | 62.71M |
-| the mode read out of the loop, as the C reads an enumeration | 62.03M |
-| the receiver a pass rather than a pass-or-bundle union | 61.17M |
+| a bind group per triangle | instructions a frame | against C |
+| --- | --- | --- |
+| C and Dawn | 57.73M | |
+| first reading | 74.51M | +29.1% |
+| `setBindGroup` allocates nothing where there are no offsets | 62.71M | +8.6% |
+| the mode read out of the loop, as the C reads an enumeration | 62.03M | +7.4% |
+| the runtime checks no range where no offsets were given | 61.19M | +6.0% |
+| a `null` no longer ends a borrow | 60.25M | +4.4% |
+| the converting half of `setBindGroup` moved out of it | 59.43M | +2.9% |
+
+| all three settings | C and Dawn | this compiler | against C |
+| --- | --- | --- | --- |
+| a bind group per triangle | 57.73M | 59.43M | +2.9% |
+| one dynamic offset per triangle | 66.14M | 73.88M | +11.7% |
+| the pass recorded into a bundle | 18.43M | 18.44M | +0.1% |
+
+**A bundle costs what C costs.** The per-triangle work happens once while the
+bundle is recorded and the frame is one `executeBundles`, so what is left is
+the binding's cost per call and nothing else.
+
+**Four things were paying for it, and each was measured out.**
 
 `setBindGroup`'s `dynamicOffsets` defaulted to `[]`, so every call allocated
-an array and a `Uint32Array` over it. At twenty thousand calls a frame that
-was five per cent of the process's cycles in `malloc`, `calloc` and `free`,
-and the fix is a shared empty view: the runtime copies the offsets it is
-given and keeps nothing, so one of them serves every call.
+an array and a `Uint32Array` over it: five per cent of the process's cycles
+in `malloc`, `calloc` and `free`. The runtime copies the offsets it is handed
+and keeps nothing, so a shared empty view serves every call that names none,
+and a flag beside it says whether any were given, which is what lets the
+runtime skip reading a range out of an array that is not there.
+
+`x === null ? null : x.f` gave the local two definitions and
+`mark_frozen_field_borrows` refuses a definition it cannot account for, so
+every optional handle in the package was counted twice over: an increment, a
+branch and a call to the release helper per read. A `null` owns nothing, so
+it joins the borrow now, and `mark_held_field_borrows` asks the same question
+of an array element rather than only of a parameter.
+
+A method small enough to inline is worth more than the branch it saves.
+Adding the conversion to `setBindGroup` stopped LLVM inlining it and cost
+1.3M a frame, which moving that half into `_withOffsets` gave back.
+
+**What the remaining 1.7M a frame is**, at 85 instructions a triangle: the
+index bounds check, the `!` that asserts the element is there, the count on
+the bind group itself, and the receiver's kind check inside the runtime
+helper. Each is a thing the C does not do rather than a thing done slowly.
+
+**One dynamic offset a triangle is still 11.7 per cent above C**, which is
+the conversion: a `number[]` of offsets is range-checked and written into a
+`Uint32Array` per call, and that half is a call of its own. Handing the
+number array straight to the runtime through a `Custom` lowering would take
+both, and is not done.
 
 All three hold sixty frames a second at every setting: the frame time is
 16.67 ms on each, which is the display, and nothing dropped one.

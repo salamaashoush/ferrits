@@ -908,6 +908,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_frame_locals(body);
     mark_borrowed_params(body);
     mark_frozen_field_borrows(body, slots);
+    mark_held_field_borrows(body, slots);
     mark_global_borrows(body, slots);
     mark_env_borrows(body);
     mark_frozen_element_borrows(body, slots);
@@ -3755,7 +3756,12 @@ fn mark_frozen_field_borrows(body: &mut Body, slots: &Slots) {
         for st in &blk.stmts {
             let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
             match rv {
-                RValue::Use(Operand::Const(Const::Undef)) => {}
+                // Neither is a reference this has to account for: `null` owns
+                // nothing, so `x === null ? null : x.f` is the field's borrow
+                // on one arm and nothing on the other. Counting it as a
+                // definition of its own refused every optional handle in
+                // `lib/@tsllvm/webgpu`, which is where this shape is written.
+                RValue::Use(Operand::Const(Const::Undef | Const::Null)) => {}
                 RValue::Load(Place::Field { base, index, owner: FieldOwner::Class(c) })
                     if held.contains(base) && slots.frozen_field(c, *index) =>
                 {
@@ -3781,6 +3787,105 @@ fn mark_frozen_field_borrows(body: &mut Body, slots: &Slots) {
     }
 }
 
+/// A field read off a local that holds the object, where the field is one a
+/// constructor writes and nothing else does.
+///
+/// `mark_frozen_field_borrows` asks this of a parameter, which holds its
+/// object for the whole body and so needs nothing to keep it alive. This asks
+/// it of any other local that holds one: an element out of an array, which is
+/// what `xs[i].m()` reads a handle off twenty thousand times a frame in
+/// `benchmarks/webgpu/animometer.ts`. The object is counted there and the
+/// field was counted again on top of it, which is an increment, a call to the
+/// release helper and a branch per read of a reference the object already
+/// holds.
+///
+/// What keeps the object alive across the call is `borrows`: `through_borrows`
+/// extends an owner's live range to cover every read of what was borrowed out
+/// of it, so the object's release lands after the last use of the field
+/// rather than before it.
+///
+/// Every definition of the borrow has to be one of these loads. A local that
+/// is also assigned from anywhere else holds something this cannot account
+/// for, and `close_borrow_group` takes out whatever is stored rather than
+/// read.
+fn mark_held_field_borrows(body: &mut Body, slots: &Slots) {
+    // The same two guards the parameter form carries, for the same reasons: a
+    // constructor may replace a field after an earlier read of it, and a
+    // coroutine's locals cross a suspension this cannot reason about.
+    if body.name.ends_with(".ctor")
+        || body.is_async || body.is_generator || body.coroutine.is_some()
+    {
+        return;
+    }
+    let written = written_locals(body);
+    let holds = |body: &Body, l: LocalId| -> bool {
+        let d = &body.locals[l as usize];
+        counted(body, l) && !written.contains(&l) && !d.boxed && !d.cell && !d.on_stack
+    };
+    let eligible = |l: LocalId| -> bool {
+        let d = &body.locals[l as usize];
+        !d.borrowed && !d.boxed && !d.cell && !d.on_stack && !body.params.contains(&l)
+    };
+    // Every definition of each local: the frozen-field loads, by the local
+    // they read the field off, and everything else.
+    let mut base_of: Vec<Option<LocalId>> = vec![None; body.locals.len()];
+    let mut loads: Vec<u32> = vec![0; body.locals.len()];
+    let mut others: Vec<u32> = vec![0; body.locals.len()];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            match rv {
+                RValue::Use(Operand::Const(Const::Undef | Const::Null)) => {}
+                RValue::Load(Place::Field { base, index, owner: FieldOwner::Class(c) })
+                    if holds(body, *base) && slots.frozen_field(c, *index) =>
+                {
+                    loads[*l as usize] += 1;
+                    match base_of[*l as usize] {
+                        Some(b) if b != *base => others[*l as usize] += 1,
+                        _ => base_of[*l as usize] = Some(*base),
+                    }
+                }
+                _ => others[*l as usize] += 1,
+            }
+        }
+        if let Term::Call { dest: Some(Place::Local(l)), .. }
+        | Term::Await { dest: Some(Place::Local(l)), .. } = &blk.term
+        {
+            others[*l as usize] += 1;
+        }
+    }
+    let seeds: HashSet<LocalId> = (0..body.locals.len() as LocalId)
+        .filter(|&l| {
+            loads[l as usize] > 0 && others[l as usize] == 0 && eligible(l) && counted(body, l)
+        })
+        .collect();
+    if seeds.is_empty() {
+        return;
+    }
+    let group = {
+        let defs = copy_defs(body);
+        let group = close_borrow_group(body, &defs, seeds, eligible);
+        // A copy of the borrow borrows what the load did, so the owner is
+        // held over its reads as well.
+        group
+            .into_iter()
+            .filter_map(|l| {
+                let base = base_of[l as usize].or_else(|| {
+                    defs[l as usize].iter().find_map(|d| match d {
+                        CopyDef::Copy(m) => base_of[*m as usize],
+                        _ => None,
+                    })
+                })?;
+                Some((l, base))
+            })
+            .collect::<Vec<_>>()
+    };
+    for (l, base) in group {
+        body.locals[l as usize].borrowed = true;
+        body.locals[l as usize].borrows = Some(base);
+    }
+}
+
 /// What each local is assigned from, for the passes that follow a borrow
 /// through the copies of it: the global it reads, another local it copies,
 /// the null a counted local starts as, or something else.
@@ -3789,6 +3894,9 @@ enum CopyDef<'a> {
     Global(&'a str),
     Copy(LocalId),
     Undef,
+    /// A `null` literal, which owns nothing and so joins a borrow rather than
+    /// ending it.
+    Null,
     Other,
 }
 
@@ -3801,6 +3909,7 @@ fn copy_defs(body: &Body) -> Vec<Vec<CopyDef<'_>>> {
                 RValue::Load(Place::Global(g)) => CopyDef::Global(g.as_str()),
                 RValue::Load(Place::Local(m)) => CopyDef::Copy(*m),
                 RValue::Use(Operand::Const(Const::Undef)) => CopyDef::Undef,
+                RValue::Use(Operand::Const(Const::Null)) => CopyDef::Null,
                 RValue::Use(o) => match o.place() {
                     Some(Place::Local(m)) => CopyDef::Copy(*m),
                     _ => CopyDef::Other,
@@ -3842,7 +3951,7 @@ fn close_borrow_group(
                 continue;
             }
             let joins = defs[l as usize].iter().all(|d| match d {
-                CopyDef::Undef => true,
+                CopyDef::Undef | CopyDef::Null => true,
                 CopyDef::Copy(m) => group.contains(m),
                 _ => false,
             });

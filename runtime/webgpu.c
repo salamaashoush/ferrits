@@ -1785,13 +1785,19 @@ void ts_gpu_compute_pipeline(TsGpuValue *pass, TsGpuValue *pipeline) {
 }
 
 void ts_gpu_compute_group(TsGpuValue *pass, double index, TsGpuValue *group,
-    TsArray *offsets, double start, double length) {
+    TsArray *offsets, double start, double length, int32_t given) {
   require_gpu(pass, TSI_GPU_COMPUTE_PASS);
   WGPUBindGroup binding = NULL;
   uint32_t slot = gpu_flags(index);
   if (group && group != tsi_null) {
     require_gpu(group, TSI_GPU_BIND_GROUP);
     binding = group->handle.bind_group;
+  }
+  // The call named no offsets, so there is no array to read a range out of
+  // and none to check one against. Nearly every call is this one.
+  if (!given) {
+    gpu.ComputePassEncoderSetBindGroup(pass->handle.compute_pass, slot, binding, 0, NULL);
+    return;
   }
   uint64_t first = gpu_integer(start);
   uint32_t count = gpu_flags(length);
@@ -1802,16 +1808,18 @@ void ts_gpu_compute_group(TsGpuValue *pass, double index, TsGpuValue *group,
       (uint64_t)count > SIZE_MAX / sizeof(uint32_t))
     tsi_throw_named("RangeError", "WebGPU dynamic offset range is out of bounds");
   size_t bytes = (size_t)count * sizeof(uint32_t);
-  uint32_t *values = count ? tsi_xalloc_uninit_k(bytes, TS_K_MISC) : NULL;
+  uint32_t inline_values[GPU_INLINE_OFFSETS];
+  bool heap = count > GPU_INLINE_OFFSETS;
+  uint32_t *values = count ? (heap ? tsi_xalloc_uninit_k(bytes, TS_K_MISC) : inline_values) : NULL;
   if (count) memcpy(values, offsets->data + (size_t)first * sizeof(uint32_t), bytes);
   gpu.ComputePassEncoderSetBindGroup(pass->handle.compute_pass, slot, binding, count, values);
-  if (values) { tsi_stat_release(bytes); free(values); }
+  if (heap && values) { tsi_stat_release(bytes); free(values); }
 }
 
-void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group, TsArray *offsets, double start, double length) {
+void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group, TsArray *offsets, double start, double length, int32_t given) {
   if (encoder && encoder != tsi_null && encoder->kind == TS_OBJ_GPU && encoder->type == TSI_GPU_COMPUTE_PASS)
-    ts_gpu_compute_group(encoder, index, group, offsets, start, length);
-  else ts_gpu_render_set_group(encoder, index, group, offsets, start, length);
+    ts_gpu_compute_group(encoder, index, group, offsets, start, length, given);
+  else ts_gpu_render_set_group(encoder, index, group, offsets, start, length, given);
 }
 
 void ts_gpu_dispatch(TsGpuValue *pass, double x, double y, double z) {

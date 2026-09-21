@@ -465,9 +465,16 @@ void ts_gpu_render_set_pipeline(TsGpuValue *encoder, TsGpuValue *pipeline) {
 }
 
 void ts_gpu_render_set_group(TsGpuValue *encoder, double index, TsGpuValue *group,
-    TsArray *offsets, double start, double length) {
+    TsArray *offsets, double start, double length, int32_t given) {
   int32_t encoder_handle = gpu_render_handle(encoder);
   int32_t group_handle = gpu_present(group) ? gpu_handle(group, TSI_GPU_BIND_GROUP) : 0;
+  // The call named no offsets, so there is nothing to read a range out of.
+  if (!given) {
+    int32_t none = 0;
+    tsi_web_gpu_render_set_group(encoder_handle, index, group_handle, NULL, 0, 0, 0, &none);
+    tsi_js_check(none);
+    return;
+  }
   if (!gpu_present(offsets) || offsets->elem_size != (int64_t)sizeof(uint32_t)
       || offsets->len < 0 || offsets->len > INT32_MAX)
     tsi_throw_named("TypeError", "GPU dynamic offsets require a Uint32Array");
