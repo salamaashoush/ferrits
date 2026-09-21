@@ -1,0 +1,106 @@
+# Canvas 2D over Skia, on the device WebGPU already has
+
+The surface is the browser's `CanvasRenderingContext2D`, checked against the
+pinned `html.idl` the way `webgpu.idl` is checked. What draws it is Skia's
+Graphite backend running on **the same `WGPUDevice` the WebGPU surface
+created**, so a program has one adapter, one device, one queue and one
+swapchain however many APIs it draws with.
+
+Nothing here is built yet. What is established is that the architecture
+works, and the measurements below are from a probe that ran.
+
+## One device, and why that is the whole design
+
+Skia's Graphite backend takes a device rather than making one:
+
+```cpp
+skgpu::graphite::DawnBackendContext backend;
+backend.fInstance = wgpu::Instance(instance);
+backend.fDevice   = wgpu::Device(device);
+backend.fQueue    = wgpu::Queue(queue);
+auto context = skgpu::graphite::ContextFactory::MakeDawn(backend, options);
+```
+
+Those three handles are the ones `runtime/webgpu.c` already owns, and
+`DawnTextureInfo(WGPUTexture)` wraps the texture `GpuCanvas::current`
+already holds. So a 2D context is a Skia surface over the swapchain texture
+a WebGPU context acquired, and the two draw into one frame in the order the
+program calls them. A second device, a second swapchain or a second window
+would each be the duplication this avoids.
+
+**Chromium cannot do that and it is not a rule we have to inherit.**
+`HTMLCanvasElement::GetCanvasRenderingContextInternal` refuses a second
+context of a different type on one canvas, with the comment that the code
+depends on a context never going away; `getContext("webgpu")` after
+`getContext("2d")` is `null`. That is a lifetime constraint of the DOM, not
+of the GPU. Here both contexts name the same window and the same texture,
+and a HUD drawn in 2D over a scene drawn in WebGPU is one frame with no
+copy between them.
+
+## What the probe established
+
+An NVIDIA GeForce RTX 5090, driver 610.57.04, Skia at tip of tree, Dawn at
+`2f4b7a3`:
+
+- Graphite comes up on a device made through Dawn's C API, which is how the
+  runtime makes one: `graphite: context up, backend 0`.
+- Antialiased paths, circles and text render on the GPU and read back
+  correct pixels.
+- Fonts resolve through fontconfig: 601 families, `Liberation Sans` as the
+  default match. No font is bundled and none is hard coded.
+
+Two things the device has to be asked for, both found by running it rather
+than reading about it:
+
+**The instance must carry `WGPUInstanceFeatureName_TimedWaitAny`.** Graphite
+waits on futures with a timeout, and without the feature every pipeline
+creation fails with `Timeout waits are either not enabled or not supported`
+and the draw is dropped. `runtime/webgpu.c` creates the instance, so this is
+a change there rather than in the shim.
+
+**Readback is asynchronous or it does not happen.** `submit(SyncToCpu::kYes)`
+fails on Dawn, which has no synchronous buffer mapping:
+`Synchronous buffer mapping not supported in Dawn`. The working shape is
+`asyncRescaleAndReadPixels`, then `submit(SyncToCpu::kNo)`, then
+`checkAsyncWorkCompletion` and `wgpuInstanceProcessEvents` until the callback
+lands. That is the same loop `getMappedRange` already drives for buffers, so
+`getImageData` and `toDataURL` are a promise here the way everything else
+that touches the GPU is.
+
+## Skia is built beside Dawn, and links against it
+
+`~/Workspace/vendor/skia`, fetched with the repository's own
+`tools/git-sync-deps` rather than depot_tools, built with GN into
+`target/skia-graphite/`, which mirrors `target/dawn-linux.*`:
+
+```sh
+bin/gn gen target/skia-graphite --args='
+  is_official_build=true  is_component_build=false
+  skia_enable_ganesh=false  skia_enable_graphite=true  skia_use_dawn=true
+  skia_use_freetype=true  skia_use_harfbuzz=true  skia_use_fontconfig=true
+  skia_use_libpng_decode=true skia_use_libjpeg_turbo_decode=true skia_use_libwebp_decode=true
+'
+ninja -C target/skia-graphite skia
+```
+
+Skia pins its own Dawn, two days ahead of ours, and fetching it would put a
+second Dawn in the process: handles from one do not cross into the other.
+`third_party/externals/dawn` is therefore a symlink to
+`~/Workspace/vendor/dawn`, so Skia compiles against the headers of the
+library the runtime loads. GN still builds `libdawn_combined.a` from that
+tree and nothing links it: `libskia.a` is an archive, so what Dawn it reaches
+is decided when `libtsllvm_skia.so` is linked, and that is our shared
+`libwebgpu_dawn.so`. Every one of the 187 Dawn symbols `libskia.a` leaves
+undefined is a plain C procedure the shared library exports.
+
+## What is left
+
+- `runtime/skia.cc`, a shim exporting a `ts_skia_*` C ABI, linked into
+  `libtsllvm_skia.so` against `libskia.a` and the shared Dawn. Skia has no
+  stable C ABI of its own, which is the difference from Dawn and the reason
+  the shim exists rather than a proc table.
+- The instance feature above, in `runtime/webgpu.c`.
+- `crates/tsllvm/src/api/canvas.rs` and `lib/@tsllvm/canvas/`, declared
+  whole with every member, so one not built yet is a compile error naming it.
+- The `canvas` group in the gate, over `runtime/vendor/whatwg/html.idl` and
+  the `Probe` that `crates/gate/src/idl.rs` already takes.

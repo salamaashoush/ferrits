@@ -20,6 +20,8 @@ measurements that decided them.
   shared windowing followed by Dawn WebGPU and Skia Canvas 2D.
 - [WebGPU coverage](design/webgpu.md): the pinned API ledger, implemented
   transfer/compute paths, ownership and remaining browser-parity work.
+- [Canvas 2D](design/canvas.md): the browser's context over Skia Graphite,
+  on the device the WebGPU surface already made.
 
 ## Design
 
