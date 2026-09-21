@@ -227,6 +227,10 @@ export const GPUMapMode = { READ: 0x0001, WRITE: 0x0002 };
 export const GPUColorWrite = { RED: 1, GREEN: 2, BLUE: 4, ALPHA: 8, ALL: 15 };
 export const GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
 
+/// The offsets a `setBindGroup` with none hands the runtime, which copies
+/// what it is given and keeps nothing, so one empty view serves every call.
+const NO_DYNAMIC_OFFSETS = new Uint32Array(0);
+
 function size64(value: number): number {
   const result = Math.trunc(value);
   if (!Number.isFinite(result) || result < 0 || result >= 18446744073709551616)
@@ -689,16 +693,24 @@ class GPUBindingCommands extends GPUCommands {
       raw.setSharedImmediates(this._handle, at, source.storage, source.offset, source.bytes);
     else raw.setImmediates(this._handle, at, source.storage, source.offset, source.bytes);
   }
-  setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsets: number[] | Uint32Array = [],
+  setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsets?: number[] | Uint32Array,
     start: number = 0, length?: number): void {
+    const handle = bindGroup === null ? null : bindGroup._handle;
+    // Naming no offsets at all is what nearly every call does, and a default
+    // of `[]` allocated an array and a view over it on each one. Animometer
+    // is twenty thousand of these a frame, where the two allocations were
+    // five per cent of the process's cycles.
+    if (dynamicOffsets === undefined) {
+      raw.setBindGroup(this._handle, index, handle, NO_DYNAMIC_OFFSETS, 0, 0);
+      return;
+    }
     let offsets: Uint32Array;
     if (dynamicOffsets instanceof Uint32Array) offsets = dynamicOffsets;
     else {
       offsets = new Uint32Array(dynamicOffsets.length);
       for (let i = 0; i < dynamicOffsets.length; i++) offsets[i] = size32(dynamicOffsets[i]!);
     }
-    raw.setBindGroup(this._handle, index, bindGroup === null ? null : bindGroup._handle,
-      offsets, start, length ?? offsets.length);
+    raw.setBindGroup(this._handle, index, handle, offsets, start, length ?? offsets.length);
   }
 }
 

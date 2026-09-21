@@ -1,0 +1,244 @@
+<!doctype html>
+<!--
+  Animometer in a browser, which is the baseline `animometer.ts` is measured
+  against. The drawing code is `sample/animometer/main.ts` from
+  `webgpu/webgpu-samples` with three things taken out and nothing put in: the
+  settings UI, the perf overlay, and the resize handling a fixed canvas does
+  not need. What is left runs the same passes in the same order and reports
+  the same two averages, smoothed the same way.
+
+  `?triangles=20000&frames=300&mode=bindgroups` are the same three knobs
+  `TSLLVM_TRIANGLES`, `TSLLVM_FRAMES` and `TSLLVM_MODE` are on the other side.
+  When the run ends the page posts its answer back to the server that served
+  it, so nothing has to read the screen.
+-->
+<html>
+  <head><meta charset="utf-8"><title>animometer</title>
+  <style>body { margin: 0; background: #000 } canvas { width: 960px; height: 540px }</style></head>
+  <body>
+    <canvas width="960" height="540"></canvas>
+    <script type="module">
+      const params = new URLSearchParams(location.search);
+      const triangles = Number(params.get('triangles')) || 20000;
+      const frames = Number(params.get('frames')) || 300;
+      const mode = params.get('mode') || 'bindgroups';
+
+      const done = (result) => {
+        document.title = JSON.stringify(result);
+        fetch('/result', { method: 'POST', body: JSON.stringify(result) });
+      };
+
+      const adapter = await navigator.gpu?.requestAdapter();
+      const device = await adapter?.requestDevice();
+      if (!device) {
+        done({ error: 'no WebGPU device' });
+        throw new Error('no WebGPU device');
+      }
+      const info = adapter.info ?? {};
+
+      const canvas = document.querySelector('canvas');
+      const context = canvas.getContext('webgpu');
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      context.configure({ device, format, alphaMode: 'opaque' });
+
+      const timeBindGroupLayout = device.createBindGroupLayout({
+        entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX,
+          buffer: { type: 'uniform', minBindingSize: 4 } }],
+      });
+      const bindGroupLayout = device.createBindGroupLayout({
+        entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX,
+          buffer: { type: 'uniform', minBindingSize: 20 } }],
+      });
+      const dynamicBindGroupLayout = device.createBindGroupLayout({
+        entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX,
+          buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 20 } }],
+      });
+
+      const vec4Size = 16;
+      const shader = device.createShaderModule({ code: `
+struct Time { value : f32 }
+struct Uniforms {
+  scale : f32,
+  offsetX : f32,
+  offsetY : f32,
+  scalar : f32,
+  scalarOffset : f32,
+}
+
+@binding(0) @group(0) var<uniform> time : Time;
+@binding(0) @group(1) var<uniform> uniforms : Uniforms;
+
+struct VertexOutput {
+  @builtin(position) Position : vec4f,
+  @location(0) v_color : vec4f,
+}
+
+@vertex
+fn vert_main(
+  @location(0) position : vec4f,
+  @location(1) color : vec4f
+) -> VertexOutput {
+  var fade = (uniforms.scalarOffset + time.value * uniforms.scalar / 10.0) % 1.0;
+  if (fade < 0.5) {
+    fade = fade * 2.0;
+  } else {
+    fade = (1.0 - fade) * 2.0;
+  }
+  var xpos = position.x * uniforms.scale;
+  var ypos = position.y * uniforms.scale;
+  var angle = 3.14159 * 2.0 * fade;
+  var xrot = xpos * cos(angle) - ypos * sin(angle);
+  var yrot = xpos * sin(angle) + ypos * cos(angle);
+  xpos = xrot + uniforms.offsetX;
+  ypos = yrot + uniforms.offsetY;
+
+  var output : VertexOutput;
+  output.v_color = vec4(fade, 1.0 - fade, 0.0, 1.0) + color;
+  output.Position = vec4(xpos, ypos, 0.0, 1.0);
+  return output;
+}
+
+@fragment
+fn frag_main(@location(0) v_color : vec4f) -> @location(0) vec4f {
+  return v_color;
+}
+` });
+
+      const vertex = {
+        module: shader,
+        buffers: [{
+          arrayStride: 2 * vec4Size,
+          stepMode: 'vertex',
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: 'float32x4' },
+            { shaderLocation: 1, offset: vec4Size, format: 'float32x4' },
+          ],
+        }],
+      };
+      const fragment = { module: shader, targets: [{ format }] };
+      const primitive = { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'none' };
+
+      const pipeline = device.createRenderPipeline({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [timeBindGroupLayout, bindGroupLayout] }),
+        vertex, fragment, primitive,
+      });
+      const dynamicPipeline = device.createRenderPipeline({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [timeBindGroupLayout, dynamicBindGroupLayout] }),
+        vertex, fragment, primitive,
+      });
+
+      const vertexBuffer = device.createBuffer({
+        size: 2 * 3 * vec4Size,
+        usage: GPUBufferUsage.VERTEX,
+        mappedAtCreation: true,
+      });
+      new Float32Array(vertexBuffer.getMappedRange()).set([
+        0, 0.1, 0, 1, /**/ 1, 0, 0, 1,
+        -0.1, -0.1, 0, 1, /**/ 0, 1, 0, 1,
+        0.1, -0.1, 0, 1, /**/ 0, 0, 1, 1,
+      ]);
+      vertexBuffer.unmap();
+
+      const uniformBytes = 20;
+      const alignedUniformBytes = Math.ceil(uniformBytes / 256) * 256;
+      const alignedUniformFloats = alignedUniformBytes / 4;
+      const uniformBuffer = device.createBuffer({
+        size: Math.max(triangles, 1) * alignedUniformBytes + 4,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM,
+      });
+      const uniformBufferData = new Float32Array(triangles * alignedUniformFloats);
+      const bindGroups = new Array(triangles);
+      for (let i = 0; i < triangles; ++i) {
+        uniformBufferData[alignedUniformFloats * i + 0] = Math.random() * 0.2 + 0.2;
+        uniformBufferData[alignedUniformFloats * i + 1] = 0.9 * 2 * (Math.random() - 0.5);
+        uniformBufferData[alignedUniformFloats * i + 2] = 0.9 * 2 * (Math.random() - 0.5);
+        uniformBufferData[alignedUniformFloats * i + 3] = Math.random() * 1.5 + 0.5;
+        uniformBufferData[alignedUniformFloats * i + 4] = Math.random() * 10;
+        bindGroups[i] = device.createBindGroup({
+          layout: bindGroupLayout,
+          entries: [{ binding: 0,
+            resource: { buffer: uniformBuffer, offset: i * alignedUniformBytes, size: 24 } }],
+        });
+      }
+
+      const dynamicBindGroup = device.createBindGroup({
+        layout: dynamicBindGroupLayout,
+        entries: [{ binding: 0, resource: { buffer: uniformBuffer, offset: 0, size: 24 } }],
+      });
+      const timeOffset = triangles * alignedUniformBytes;
+      const timeBindGroup = device.createBindGroup({
+        layout: timeBindGroupLayout,
+        entries: [{ binding: 0, resource: { buffer: uniformBuffer, offset: timeOffset, size: 4 } }],
+      });
+
+      // The sample chunks this upload; one write is what the other side does
+      // and what every size measured here fits in.
+      device.queue.writeBuffer(uniformBuffer, 0, uniformBufferData);
+
+      function recordRenderPass(pass) {
+        pass.setPipeline(mode === 'dynamic' ? dynamicPipeline : pipeline);
+        pass.setVertexBuffer(0, vertexBuffer);
+        pass.setBindGroup(0, timeBindGroup);
+        const dynamicOffsets = [0];
+        for (let i = 0; i < triangles; ++i) {
+          if (mode === 'dynamic') {
+            dynamicOffsets[0] = i * alignedUniformBytes;
+            pass.setBindGroup(1, dynamicBindGroup, dynamicOffsets);
+          } else {
+            pass.setBindGroup(1, bindGroups[i]);
+          }
+          pass.draw(3);
+        }
+      }
+
+      let bundle = null;
+      if (mode === 'bundles') {
+        const encoder = device.createRenderBundleEncoder({ colorFormats: [format] });
+        recordRenderPass(encoder);
+        bundle = encoder.finish();
+      }
+
+      const uniformTime = new Float32Array([0]);
+      let jsTimeAvg = undefined;
+      let frameTimeAvg = undefined;
+      let previousTimestamp = undefined;
+      let startedAt = undefined;
+      let drawn = 0;
+
+      function frame(timestamp) {
+        if (startedAt === undefined) startedAt = timestamp;
+        const frameTime = previousTimestamp === undefined ? 0 : timestamp - previousTimestamp;
+        previousTimestamp = timestamp;
+
+        const start = performance.now();
+        uniformTime[0] = (timestamp - startedAt) / 1000;
+        device.queue.writeBuffer(uniformBuffer, timeOffset, uniformTime);
+
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{ view: context.getCurrentTexture().createView(),
+            clearValue: [0, 0, 0, 1], loadOp: 'clear', storeOp: 'store' }],
+        });
+        if (bundle !== null) pass.executeBundles([bundle]);
+        else recordRenderPass(pass);
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+        const jsTime = performance.now() - start;
+
+        if (frameTimeAvg === undefined) frameTimeAvg = frameTime;
+        if (jsTimeAvg === undefined) jsTimeAvg = jsTime;
+        const w = 0.2;
+        frameTimeAvg = (1 - w) * frameTimeAvg + w * frameTime;
+        jsTimeAvg = (1 - w) * jsTimeAvg + w * jsTime;
+
+        if (++drawn >= frames) {
+          done({ triangles, mode, frames: drawn, js: jsTimeAvg, frame: frameTimeAvg,
+                 adapter: `${info.vendor ?? ''} ${info.architecture ?? ''}`.trim() });
+          return;
+        }
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    </script>
+  </body>
+</html>

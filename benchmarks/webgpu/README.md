@@ -50,3 +50,94 @@ C. It was 206M until the gamepad subsystem stopped being part of opening one:
 SDL enumerates every device udev knows about when that subsystem starts, which
 is 173M instructions here and is what `new Window({ gamepads: true })` now asks
 for.
+
+# Animometer, against native Dawn and against Chrome
+
+`animometer.ts`, `animometer.c` and `animometer.html` are the same benchmark
+three ways: the WebGPU samples' `animometer`, which draws one triangle per
+bind group and is a draw-call benchmark rather than a pixel one. The
+TypeScript and the C draw into a native window through Dawn; the HTML is the
+sample's own drawing code with its settings UI and perf overlay taken out,
+and it posts its answer back to the server that served it.
+
+```sh
+export TSLLVM_DAWN_BUILD=/path/to/dawn/build
+export TSLLVM_DAWN_LIBRARY="$TSLLVM_DAWN_BUILD/src/dawn/native/libwebgpu_dawn.so"
+
+clang -std=c23 -O2 -g -Wall -Wextra -Wpedantic -Werror \
+  -I"$TSLLVM_DAWN_BUILD/gen/include" -Iruntime/vendor/sdl3/include \
+  benchmarks/webgpu/animometer.c \
+  -L"$TSLLVM_DAWN_BUILD/src/dawn/native" -Wl,-rpath,"$TSLLVM_DAWN_BUILD/src/dawn/native" \
+  -lwebgpu_dawn -lSDL3 -o /tmp/animometer-native
+
+TSLLVM_TRIANGLES=20000 TSLLVM_FRAMES=360 /tmp/animometer-native
+target/release/tsllvm build --release benchmarks/webgpu/animometer.ts -o /tmp/animometer-ts
+TSLLVM_TRIANGLES=20000 TSLLVM_FRAMES=360 /tmp/animometer-ts
+```
+
+**Measure the built binary, not `tsllvm run`.** A `run` compiles and links
+first, which is 42 billion instructions of compiler standing in front of a
+program whose frame costs 74 million.
+
+**Acquiring the texture is the wait and stays outside the clock.** FIFO
+presentation makes `getCurrentTexture` block until the display is ready, which
+is what `requestAnimationFrame` waits for in a page. Timing it puts a vertical
+blank inside the number and every size reads a flat 16.6 ms.
+
+## What it measured
+
+An NVIDIA GeForce RTX 5090 on driver 610.57.04, Wayland, one 60 Hz display,
+Chrome 153.0.8010.47, 20,000 triangles, which is 40,000 encoder calls a frame.
+Instructions and processor time are both the slope between 120 and 360 frames,
+so what a frame costs is separated from what starting costs. Chrome's figure
+is the whole process tree, because its renderer only writes commands into a
+wire buffer and Dawn encodes them in the GPU process.
+
+| processor ms a frame | C and Dawn | this compiler | Chrome |
+| --- | --- | --- | --- |
+| a bind group per triangle | 4.66 | 5.75 | 6.17 |
+| one dynamic offset per triangle | 4.96 | 5.89 | 6.50 |
+| the pass recorded into a bundle | 2.32 | 2.56 | 2.42 |
+
+| instructions a frame | C and Dawn | this compiler |
+| --- | --- | --- |
+| a bind group per triangle | 57.74M | 74.51M |
+| one dynamic offset per triangle | 66.14M | 82.44M |
+| the pass recorded into a bundle | 18.43M | 18.44M |
+
+Those were the first reading. Two things the profile then named took most of
+the gap away, and the row to compare against is still 57.74M:
+
+| a bind group per triangle | instructions a frame |
+| --- | --- |
+| C and Dawn | 57.74M |
+| first reading | 74.51M |
+| `setBindGroup` allocating nothing where there are no offsets | 62.71M |
+| the mode read out of the loop, as the C reads an enumeration | 62.03M |
+| the receiver a pass rather than a pass-or-bundle union | 61.17M |
+
+`setBindGroup`'s `dynamicOffsets` defaulted to `[]`, so every call allocated
+an array and a `Uint32Array` over it. At twenty thousand calls a frame that
+was five per cent of the process's cycles in `malloc`, `calloc` and `free`,
+and the fix is a shared empty view: the runtime copies the offsets it is
+given and keeps nothing, so one of them serves every call.
+
+All three hold sixty frames a second at every setting: the frame time is
+16.67 ms on each, which is the display, and nothing dropped one.
+
+**A bundle costs what C costs**, 18.44M against 18.43M, because the per-triangle
+work happens once while the bundle is recorded and the frame is one
+`executeBundles`. That is the whole of what the binding costs, stated the
+other way round: the gap is per call and nothing else.
+
+**A call costs about 840 instructions more than C's**, which over 20,000
+`setBindGroup` and `draw` pairs is the 29 per cent. It is the checked
+conversion of each argument from `double` and the receiver's kind check, the
+same two things `frames.ts` measured at seventy instructions for a bare
+`draw`.
+
+**Chrome's own "Avg Javascript" is not this number.** It reads 0.79 ms against
+our 5.75 because it measures writing 40,000 commands into a wire buffer and
+not encoding them; the encoding is in the GPU process, outside its clock. Read
+against the whole tree, which is the row above, Chrome costs more than either
+native side.
