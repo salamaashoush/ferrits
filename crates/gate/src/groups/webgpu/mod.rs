@@ -13,9 +13,8 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-mod idl;
-
 use crate::build::{self, RunSpec};
+use crate::idl;
 use crate::ctx::Ctx;
 use crate::program::{Program, ts_files};
 use crate::sched::{Check, Outcome};
@@ -177,7 +176,14 @@ fn coverage(ctx: &Ctx) -> Outcome {
     }
     let dir = ctx.scratch.dir("webgpu-idl");
     let file = dir.join("idl.ts");
-    if let Err(e) = std::fs::write(&file, idl.probe(ELSEWHERE, RENAMED)) {
+        let probe = idl::Probe {
+        module: "tsllvm:webgpu",
+        only: &[],
+        elsewhere: ELSEWHERE,
+        renamed: RENAMED,
+        done: "webgpu idl: ok",
+    };
+    if let Err(e) = std::fs::write(&file, idl.probe(&probe)) {
         return Outcome::Fail(format!("writing {}: {e}", file.display()));
     }
     let p = Program::load(&ctx.root, &file);

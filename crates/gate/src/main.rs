@@ -13,6 +13,7 @@ mod build;
 mod cache;
 mod ctx;
 mod groups;
+mod idl;
 mod ledger;
 mod oracle;
 mod proc;

@@ -60,6 +60,25 @@ pub struct Elsewhere {
     pub why: &'static str,
 }
 
+/// What a probe is written against.
+pub struct Probe<'a> {
+    /// The specifier the surface is imported from.
+    pub module: &'a str,
+    /// The blocks this surface owns, where the file holds more than one.
+    /// Empty means all of them.
+    pub only: &'a [&'a str],
+    pub elsewhere: &'a [Elsewhere],
+    pub renamed: &'a [Renamed],
+    /// What the generated program prints when it has checked everything.
+    pub done: &'a str,
+}
+
+impl Probe<'_> {
+    fn covers(&self, name: &str) -> bool {
+        self.only.is_empty() || self.only.contains(&name)
+    }
+}
+
 /// The TypeScript name standing for an IDL interface this package does not
 /// declare under that name.
 pub struct Renamed {
@@ -121,17 +140,24 @@ impl Idl {
         self.blocks.iter().map(|b| b.members.len()).sum()
     }
 
-    /// The TypeScript that names every member, for the compiler to check.
+    /// What a probe is written against: where the surface is imported from,
+    /// which of the IDL's blocks are this surface's, and the two lists of
+    /// what is not where the standard puts it.
     ///
-    /// Reaching a member as a type rather than calling it is what makes this
-    /// possible at all: `GPUDevice["createBuffer"]` needs no arguments and no
-    /// device, so the whole standard is one file that compiles without a GPU.
-    pub fn probe(&self, elsewhere: &[Elsewhere], renamed: &[Renamed]) -> String {
+    /// A standard whose file holds more than one surface needs `only`:
+    /// `html.idl` is the whole of HTML and the canvas is thirty of its
+    /// blocks, where `webgpu.idl` is nothing but WebGPU and names none.
+    pub fn probe(&self, into: &Probe<'_>) -> String {
+        let elsewhere = into.elsewhere;
+        let renamed = into.renamed;
         let mut types: BTreeSet<&str> = BTreeSet::new();
         let mut values: BTreeSet<&str> = BTreeSet::new();
         let mut body = String::new();
         let mut n = 0usize;
         for block in &self.blocks {
+            if !into.covers(&block.name) {
+                continue;
+            }
             let ts = renamed.iter().find(|r| r.owner == block.name).map(|r| r.ts);
             if ts.is_none() && block.kind != Kind::Namespace {
                 types.insert(&block.name);
@@ -217,16 +243,17 @@ impl Idl {
         for t in &types {
             let _ = writeln!(out, "  {t},");
         }
-        let _ = writeln!(out, "}} from \"tsllvm:webgpu\";");
+        let _ = writeln!(out, "}} from {:?};", into.module);
         if !values.is_empty() {
-            let _ = writeln!(out, "import {{ {} }} from \"tsllvm:webgpu\";", values.iter().copied().collect::<Vec<_>>().join(", "));
+            let _ = writeln!(out, "import {{ {} }} from {:?};",
+                values.iter().copied().collect::<Vec<_>>().join(", "), into.module);
         }
         out.push_str(
             "\nfunction fail(what: string): void {\n  \
              throw new Error(`${what} is not the value the pinned IDL gives it`);\n}\n",
         );
         out.push_str(&body);
-        out.push_str("\nconsole.log(\"webgpu idl: ok\");\n");
+        let _ = writeln!(out, "\nconsole.log({:?});", into.done);
         out
     }
 }
