@@ -93,12 +93,43 @@ is decided when `libtsllvm_skia.so` is linked, and that is our shared
 `libwebgpu_dawn.so`. Every one of the 187 Dawn symbols `libskia.a` leaves
 undefined is a plain C procedure the shared library exports.
 
+## The shim, and what it draws into
+
+`runtime/skia.cc` is the boundary, and it is shaped like a canvas rather
+than like Skia: the 2D context's state lives there beside `SkCanvas`,
+because a fill style that crossed the boundary on every call would cross it
+twenty thousand times a frame. Skia has no stable C ABI of its own, which is
+the difference from Dawn and the reason this is a shim rather than a table
+of procedures.
+
+```sh
+clang++ -std=c++20 -O2 -fPIC -shared runtime/skia.cc \
+  -I ~/Workspace/vendor/skia -I "$TSLLVM_DAWN_BUILD/gen/include" \
+  -I ~/Workspace/vendor/dawn/include \
+  -Wl,--whole-archive target/skia-graphite/libskia.a -Wl,--no-whole-archive \
+  -L "$TSLLVM_DAWN_BUILD/src/dawn/native" -lwebgpu_dawn \
+  -lfontconfig -lfreetype -o target/skia-shim/libtsllvm_skia.so
+```
+
+13.3 MB, loaded through `TSLLVM_SKIA_LIBRARY` the way Dawn is loaded through
+`TSLLVM_DAWN_LIBRARY`. A program that never draws in two dimensions never
+opens it.
+
+**What it draws into is the window's own swapchain texture.**
+`BackendTextures::MakeDawn(WGPUTexture)` reads the size and format off the
+texture `wgpuSurfaceGetCurrentTexture` handed out, `SkSurfaces::
+WrapBackendTexture` puts a canvas over it, and the frame is presented by the
+loop that owns the window. Nothing is copied and there is no second
+swapchain. A probe drew antialiased shapes, a rotated square through the
+transform stack, and two sizes of system-font text into an SDL3 window at
+sixty frames a second on the device the WebGPU surface made.
+
+One thing the probe did that the real thing must not: it wrapped the texture
+afresh every frame. A swapchain hands out the same few textures in rotation,
+so the wrap belongs in a small cache keyed on the texture.
+
 ## What is left
 
-- `runtime/skia.cc`, a shim exporting a `ts_skia_*` C ABI, linked into
-  `libtsllvm_skia.so` against `libskia.a` and the shared Dawn. Skia has no
-  stable C ABI of its own, which is the difference from Dawn and the reason
-  the shim exists rather than a proc table.
 - The instance feature above, in `runtime/webgpu.c`.
 - `crates/tsllvm/src/api/canvas.rs` and `lib/@tsllvm/canvas/`, declared
   whole with every member, so one not built yet is a compile error naming it.

@@ -15,6 +15,40 @@ Dawn on desktop, then browser-compatible Canvas 2D backed by Skia. These are
 the graphics foundation for the Saladin TypeScript rewrite, not game-specific
 helpers. Binding native entry points alone does not establish browser parity.
 
+## The objective is the browser's primitives, and raylib is on the way out
+
+Decided 2026-09-21, in that order and not before it: `tsllvm:gfx` stays
+supported and unchanged until Canvas 2D is complete enough to be measured
+against it. Nothing about raylib changes on the strength of a plan. What a program draws with here is what a page draws
+with: Canvas 2D, WebGPU, Web Audio, and the window and input events
+`tsllvm:window` already owns. `tsllvm:gfx` is raylib 6.1, rlgl and raygui
+bound whole, 946 members over nine files, and it carries a second GPU stack:
+raylib keeps its own OpenGL renderer where everything else here is Dawn.
+Two rasterisers, two font stacks and two GPU APIs in one runtime is the
+duplication this removes.
+
+What replaces each half, by where its members are today:
+
+| today | members | replaced by |
+| --- | --- | --- |
+| `shapes.rs`, `text.rs` | 156 | Canvas 2D over Skia Graphite |
+| `textures.rs` | 133 | Canvas 2D images, and WebGPU textures |
+| `models.rs`, `gl.rs` | 274 | WebGPU, with glTF as a library over it |
+| `core.rs` | 232 | `tsllvm:window`, which already owns the window |
+| `audio.rs` | 90 | Web Audio over the SDL3 device |
+| `gui.rs` | 61 | a widget library over Canvas 2D |
+
+Two of those have no browser primitive behind them and are libraries rather
+than surfaces: loading a glTF model, and raygui's controls. A page has
+neither, and neither is a reason to keep an OpenGL renderer.
+
+**Nothing is removed before its replacement is measured against it.** The
+order is Canvas 2D to completeness first, because it is what `shapes`,
+`text` and half of `textures` become. Then a graphics surface of this
+project's own over it, then Web Audio, then the examples move. Only then do
+`tsllvm:gfx` and rlgl go, and with them the only OpenGL in the runtime.
+Until that last step every raylib member keeps working.
+
 Current evidence: `target/window-native.erEWqn/ready.json` records 452 passes
 and one browser skip across ABI, runtime, workspace unit, graphics and browser
 checks. After adding raylib's explicit renderer lease,
