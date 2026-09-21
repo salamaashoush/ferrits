@@ -49,7 +49,9 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
         .into_iter()
         .map(|path| {
             let p = Program::load(&ctx.root, &path);
-            let windowed = p.name.contains("surface") || p.name.contains("cubes");
+            // A fixture that presents to a window needs one, which a
+            // machine running the gate over ssh has not got.
+            let windowed = ["surface", "cubes", "tetris"].iter().any(|n| p.name.contains(n));
             Check::new(GROUP, p.name.clone(), move |ctx| fixture(ctx, &p, windowed))
         })
         .collect();
@@ -224,6 +226,10 @@ fn fixture(ctx: &Ctx, p: &Program, windowed: bool) -> Outcome {
         ("TSLLVM_DAWN_LIBRARY".to_string(), dawn),
         ("TSLLVM_FRAMES".to_string(), "30".to_string()),
         ("TSLLVM_CUBES".to_string(), "2000".to_string()),
+        // Tetris plays itself here, and fast: thirty frames of a game nobody
+        // is at would otherwise be one piece falling half way.
+        ("TSLLVM_TETRIS_DEMO".to_string(), "1".to_string()),
+        ("TSLLVM_LEVEL".to_string(), "12".to_string()),
     ];
     let spec = RunSpec { env: &env, timeout: ctx.timeout, ..RunSpec::default() };
     let out = build::run(ctx, p, &built, &spec);
