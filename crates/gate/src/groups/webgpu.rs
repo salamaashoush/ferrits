@@ -59,10 +59,9 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
 
 /// What the package does not implement, and why. A member here is a sentence
 /// rather than a silence; everything else in the pinned IDL has to appear in
-/// the package's source.
-const UNIMPLEMENTED: &[(&str, &str)] = &[
-    ("gpu", "`navigator.gpu` is the page's global rather than this package's export"),
-];
+/// the package's source or in the globals over it. Empty at this revision:
+/// `NavigatorGPU.gpu` was the last one, and `navigator` is a global here now.
+const UNIMPLEMENTED: &[(&str, &str)] = &[];
 
 /// Every interface member the pinned `webgpu.idl` declares, against the
 /// package that implements it.
@@ -77,8 +76,17 @@ fn coverage(ctx: &Ctx) -> Outcome {
         return Outcome::Fail(format!("cannot read {}", idl.display()));
     };
     let mut package = String::new();
-    for name in ["index.ts", "browser.ts", "enums.ts"] {
-        let path = ctx.root.join("lib/@tsllvm/webgpu").join(name);
+    // The package and the globals over it: `navigator.gpu` is a `NavigatorGPU`
+    // in `lib/global/webgpu/`, which is the file the loader carries for a
+    // program that imports nothing.
+    let sources = [
+        "lib/@tsllvm/webgpu/index.ts",
+        "lib/@tsllvm/webgpu/browser.ts",
+        "lib/@tsllvm/webgpu/enums.ts",
+        "lib/global/webgpu/index.ts",
+    ];
+    for name in sources {
+        let path = ctx.root.join(name);
         match std::fs::read_to_string(&path) {
             Ok(source) => package.push_str(&source),
             Err(e) => return Outcome::Fail(format!("cannot read {}: {e}", path.display())),

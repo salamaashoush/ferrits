@@ -11,6 +11,11 @@ function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);
 }
 
+// The page's own spelling: no import, `navigator.gpu` and the constant
+// namespaces as globals, answering the object the export answers.
+check(navigator.gpu === gpu, "the global and the export are the same GPU");
+check(GPUShaderStage.COMPUTE === 4, "a constant namespace is a global too");
+
 const adapter = await gpu.requestAdapter();
 if (adapter === null) {
   console.log("webgpu page: unavailable");

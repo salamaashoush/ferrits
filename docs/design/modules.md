@@ -247,11 +247,15 @@ neither answers is refused with the list of what exists. `lib/node/` and
 `lib/global/` are not packages: `NODE_SOURCES` says which node modules are a
 file rather than a table, and it is asked before the table because
 `timers/promises` is in both and the table has no members for it.
-`GLOBAL_SOURCES` maps `Temporal` to its file, and a file whose unresolved
-references name that global, or one of the members in `GLOBAL_LIBRARY_MEMBERS`
-that a library defines on a surface the table laid out, gets the module as a
-dependency it did not write. A member's definition site, `X.prototype.m`, is
-never a reach for it, or the library would be its own dependency.
+`GLOBAL_SOURCES` maps `Temporal` and the WebGPU names to their files, and a
+file whose unresolved references name one of those globals, or one of the
+members in `GLOBAL_LIBRARY_MEMBERS` that a library defines on a surface the
+table laid out, gets the module as a dependency it did not write. A member's
+definition site, `X.prototype.m`, is never a reach for it, or the library
+would be its own dependency. What the name then means is what the file
+exports: a global whose file exports a binding of the global's own name *is*
+that binding, which is `navigator` and `GPUBufferUsage`, and one that does not
+is a namespace over the file's exports, which is `Temporal`.
 
 ### A branch the target cannot reach
 

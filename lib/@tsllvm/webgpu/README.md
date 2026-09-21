@@ -56,8 +56,23 @@ import { importExternalTexture } from "tsllvm:webgpu/browser";
 A native program that imports that specifier is told so while compiling; one
 that imports `tsllvm:webgpu` never mentions a document.
 
-**`navigator.gpu` is the page's.** The export `gpu` is this package's, and it
-is the same object either way.
+## The globals are the same objects
+
+Every name here is a global as well as an export, which is what a page and
+Deno both have: `navigator.gpu`, `GPUBufferUsage.STORAGE`, `GPUDevice` as a
+type and `GPUValidationError` after an `instanceof`. A program that imports
+nothing compiles and runs:
+
+```ts
+const adapter = await navigator.gpu.requestAdapter();
+const device = await adapter!.requestDevice();
+const buffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ });
+```
+
+`import { gpu }` and `navigator.gpu` answer one object rather than two, and a
+program that never writes one of these names never links the package. The
+navigator here is `NavigatorGPU`, whose one member is `gpu`; a page's own
+`Navigator` is `window.navigator` in `tsllvm:dom`.
 
 ## What it needs
 

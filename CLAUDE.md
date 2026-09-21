@@ -237,18 +237,31 @@ nothing under it, and `Intl` is the first with both.
 
 **A surface that is a global rather than a module** is a file under
 `lib/global/` and a row in `GLOBAL_SOURCES`, which maps the global's name to
-it. `Temporal` is the one: node has it as a global and no program imports it,
-so the loader adds the module to any file whose *unresolved* references name
-it, and `module_of`,
-`namespace_of` and `class_value` fall back to it through one `namespace_file`
-helper on each of the checker's and the builder's sides.
+it. `Temporal` is one and the WebGPU names are the rest, each of them a name
+the standard puts on the global object with no module to import it from. The
+loader adds the module to any file whose *unresolved* references name it, and
+`module_of`, `namespace_of` and `class_value` fall back to it through one
+`namespace_file` helper on each of the checker's and the builder's sides.
 
-It gets no specifier at all. `Temporal` is ECMAScript's name rather than this
+**A global is a namespace or a value, and which one is what its file
+exports.** `Temporal` is a namespace: `Temporal.Instant` is the module's
+export and the name itself is not a value. A file that exports a binding of
+the global's *own* name is the other shape, and the global is that binding, so
+`GPUBufferUsage.STORAGE` reads a property of an object, `x instanceof
+GPUValidationError` names a class and `const d: GPUDevice` names a type.
+`bind_globals` in `crates/tsllvm/src/infer/decl.rs` binds the export exactly
+as an `import` of the name would; nothing in the program wrote one, so the
+reference resolves to no symbol of its own and `Analysis::global_values` is
+where the exporting file's is.
+
+`Temporal` gets no specifier at all. It is ECMAScript's name rather than this
 project's, so a `tsllvm:temporal` would be claiming one of the standard's
 names under a prefix that means the opposite, and it would be a second spelling
 for a thing node has one of. The dependency is filed under a key no program can
 write, and a program that binds the name shadows the global as it does for
-every other global here.
+every other global here. WebGPU has both: the globals are the specification's
+names and `tsllvm:webgpu` is this project's package under them, one
+implementation with two spellings rather than two of anything.
 
 The library is the surface and the table is what has been decided and not
 built: `namespace_of` asks the module for a name first and falls through to

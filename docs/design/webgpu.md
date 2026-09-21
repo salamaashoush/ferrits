@@ -9,6 +9,12 @@ presentation, device loss and uncaptured errors. `just check webgpu` counts
 the members and runs eleven typed fixtures and an example against a real
 device under `--rc-check`.
 
+The names are globals as well as exports, so a program written for a page or
+for Deno compiles here unchanged:
+[tests/webgpu/globals.ts](../../tests/webgpu/globals.ts) imports nothing at
+all, and `deno run --unstable-webgpu` on that same file prints the same line
+(Deno 2.9.6).
+
 A page runs the same package over its own `navigator.gpu`:
 [tests/browser/webgpu.ts](../../tests/browser/webgpu.ts) computes, reads back,
 takes an uncaptured error and loses its device in headless Chromium under
@@ -86,6 +92,10 @@ The following typed fixtures passed on native Dawn hardware with `--rc-check`:
   immediate block, a shader reading it, and a source range that is refused.
 - [ranges.ts](../../tests/webgpu/ranges.ts): the edges of an enforced range,
   a NaN and an infinity among them, against a fraction that truncates.
+- [globals.ts](../../tests/webgpu/globals.ts): the same surface with nothing
+  imported, which is what a page's and Deno's programs write:
+  `navigator.gpu`, the five constant namespaces and every interface by its own
+  name, through to a dispatch and a lost device.
 - [timestamps.ts](../../tests/webgpu/timestamps.ts): a query set of
   timestamps, a pass that writes one at each end, the resolve into a buffer
   and a write index past the end of the set. Dawn quantises a timestamp to a
@@ -102,10 +112,8 @@ against real video frames remain verification work.
 ## Countable interface ledger
 
 The count is the gate's, not prose: `just check webgpu` reads the pinned
-`webgpu.idl` and holds every member it declares to appearing in the package.
-**330 members, one of them named as unimplemented.** That one is
-`NavigatorGPU.gpu`: `navigator` is the page's object rather than this
-package's, and the export `gpu` is what a program uses instead.
+`webgpu.idl` and holds every member it declares to appearing in the package or
+in the globals over it. **256 members, none named as unimplemented.**
 
 A name is what a text comparison can be sure of, so the check answers whether
 a member exists rather than whether it behaves; the fixtures beside it are
@@ -138,10 +146,49 @@ reports; `onuncapturederror` and `addEventListener` both reach the one
 handler the runtime keeps, and what nothing handles is printed the way a
 page's console prints it.
 
+## The globals, and what a global is
+
+The specification puts every one of these names on the global object and
+gives no module to import them from. `navigator.gpu.requestAdapter()` and
+`GPUBufferUsage.STORAGE` are what a program written for a page says, and Deno
+says the same: it installs the whole surface on its global scope, lazily, so
+that a program which never touches WebGPU does not pay for it
+(`runtime/js/98_global_scope_shared.js`). The same program has to compile
+here, so the names are globals here too.
+
+[lib/global/webgpu/index.ts](../../lib/global/webgpu/index.ts) is the file
+behind them, and its rows in `GLOBAL_SOURCES` are how the loader finds it: a
+name is a dependency of the file that leaves it unresolved, so a program that
+never writes `GPUBufferUsage` never links the package. That is the laziness
+Deno pays for at run time, decided while compiling instead.
+
+`tsllvm:webgpu` is the same surface under a specifier, for a program that
+would rather import than lean on a global, and the two spell one
+implementation: `import { gpu }` and `navigator.gpu` are the same object, not
+copies of it.
+
+**A global is a value or a namespace, and which one is what its file
+exports.** `Temporal` is a namespace: `Temporal.Instant` is the module's
+export and the name itself is not a value. These are the other shape. The
+file exports a binding of the global's own name, so the global *is* that
+binding: `GPUBufferUsage.STORAGE` reads a property of an object, `x
+instanceof GPUValidationError` names a class, and `const d: GPUDevice` names
+a type. `bind_globals` in `crates/tsllvm/src/infer/decl.rs` is where the two
+part company, and it binds the export exactly as an `import` of the name
+would: nothing in the program wrote one, so the reference resolves to no
+symbol of its own and `Analysis::global_values` is where the exporting file's
+is.
+
+`navigator` carries one member, which is `NavigatorGPU`, the mixin the
+specification defines. A page's own `Navigator`, with its user agent and its
+clipboard, is `window.navigator` in `tsllvm:dom` and is a different object;
+reading anything else off this one is an error naming what was asked for.
+
 ## Backend and ownership
 
 The source boundaries are
 [the TypeScript package](../../lib/@tsllvm/webgpu/index.ts),
+[the globals over it](../../lib/global/webgpu/index.ts),
 [compiler API table](../../crates/tsllvm/src/api/webgpu.rs),
 [shared C contract](../../runtime/webgpu.h),
 [native bridge](../../runtime/webgpu.c),

@@ -221,6 +221,16 @@ impl<'a> Infer<'a> {
         (v.kind == VariableDeclarationKind::Const).then_some(d)
     }
 
+    /// The binding an unresolved name reaches, where it is a global whose
+    /// library exports one of its own name. Nothing in this file declares it,
+    /// so the reference resolves to no symbol and the exporting file's is
+    /// what a read of it means.
+    pub(super) fn global_value(&self, name: &str) -> Option<SymbolId> {
+        let sym = *self.a.global_values.get(name)?;
+        let key = crate::api::global_library_key(name);
+        self.graph.unit(self.file).dep(&key).map(|_| sym)
+    }
+
     /// The file a namespace name reaches, whether the program imported it or
     /// named a global whose surface is a `lib/` module.
     ///
@@ -241,8 +251,9 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn sym_of(&self, id: &IdentifierReference<'a>) -> Option<SymbolId> {
-        let rid = id.reference_id.get()?;
-        let s = self.sem().scoping().get_reference(rid).symbol_id()?;
+        let resolved = id.reference_id.get()
+            .and_then(|rid| self.sem().scoping().get_reference(rid).symbol_id());
+        let Some(s) = resolved else { return self.global_value(id.name.as_str()) };
         let g = self.global_sym(s);
         // An imported binding and the binding it was exported from are one
         // variable, so a read here reaches the same slot the other file wrote.

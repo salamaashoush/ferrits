@@ -1663,6 +1663,18 @@ pub struct Analysis {
     /// `parse`, so the name a call site writes is not the key `fns` holds.
     pub fn_scope: Vec<HashMap<String, String>>,
     pub class_scope: Vec<HashMap<String, String>>,
+    /// The binding behind a global whose `lib/` file exports one of its own
+    /// name, by that name.
+    ///
+    /// `Temporal` is a namespace: `Temporal.Instant` is a member of the
+    /// module and the global itself is not a value. `navigator` and
+    /// `GPUBufferUsage` are the other shape, which is what the WebGPU
+    /// specification and every page have: the global *is* the object, and
+    /// `GPUBufferUsage.STORAGE` is a property read rather than an export
+    /// lookup. A file that names one has the module as a dependency it never
+    /// wrote, so the reference resolves to no symbol of its own and this is
+    /// where the exporting file's is.
+    pub global_values: HashMap<String, SymbolId>,
     /// Per file, what each exported name names once types are gone, which is
     /// what a namespace member access resolves against.
     pub exports: Vec<HashMap<String, ExportVal>>,

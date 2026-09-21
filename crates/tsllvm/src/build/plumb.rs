@@ -291,9 +291,19 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn sym_of_ref(&self, id: &IdentifierReference) -> Option<SymbolId> {
-        let s = self.sem().scoping().get_reference(id.reference_id()).symbol_id()?;
+        let resolved = id.reference_id.get()
+            .and_then(|rid| self.sem().scoping().get_reference(rid).symbol_id());
+        let Some(s) = resolved else { return self.global_value(id.name.as_str()) };
         let g = self.global_sym(s);
         Some(self.a.aliased(g))
+    }
+
+    /// The binding behind a global whose library exports one of its own name,
+    /// which the checker resolved the same way.
+    fn global_value(&self, name: &str) -> Option<SymbolId> {
+        let sym = *self.a.global_values.get(name)?;
+        let key = crate::api::global_library_key(name);
+        self.graph.unit(self.file).dep(&key).map(|_| sym)
     }
 
     /// Whether this write is the body half of an extension, which emits

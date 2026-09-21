@@ -5,6 +5,11 @@ function check(value: boolean, message: string): void {
 }
 
 async function main(): Promise<void> {
+  // The export and the global are one object rather than two that agree:
+  // every surface a device presents to has to come from the instance its
+  // adapter came from, so two would be a program that cannot present.
+  check(navigator.gpu === gpu, "the global and the export are the same GPU");
+
   const adapter = await gpu.requestAdapter();
   if (adapter === null) throw new Error("WebGPU adapter required");
 

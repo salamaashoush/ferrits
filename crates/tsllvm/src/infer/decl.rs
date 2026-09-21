@@ -76,6 +76,44 @@ impl<'a> Infer<'a> {
     /// so the two are one thing rather than two that have to agree.
     pub(super) fn collect_imports(&mut self, body: &'a [Statement<'a>]) {
         self.collect_imports_in(body);
+        self.bind_globals();
+    }
+
+    /// Binds the globals this file reaches whose library exports a binding of
+    /// the global's own name.
+    ///
+    /// The loader made each of those a dependency because the name is
+    /// unresolved here, and there is no `import` to hang the binding on. A
+    /// global that exports nothing under its name stays a namespace, which is
+    /// `Temporal`: `Temporal.Instant` is the module's export and the name
+    /// itself is not a value. One that does export it is the value, which is
+    /// what the WebGPU globals are, so `GPUBufferUsage.STORAGE` reads a
+    /// property of an object and `x instanceof GPUValidationError` names a
+    /// class.
+    fn bind_globals(&mut self) {
+        let globals: Vec<(String, FileId)> = self.graph.unit(self.file).deps.iter()
+            .filter_map(|(key, dep)| match (crate::api::global_library_named(key), dep) {
+                (Some(name), Dep::File(f)) => Some((name.to_string(), *f)),
+                _ => None,
+            })
+            .collect();
+        for (name, from) in globals {
+            let e = self.export_of(from, &name);
+            if e.is_empty() {
+                continue;
+            }
+            let file = self.file as usize;
+            if let Some(k) = &e.func {
+                self.a.fn_scope[file].insert(name.clone(), k.clone());
+            }
+            if let Some(g) = e.generic_fn.clone() {
+                self.generic_fns[file].insert(name.clone(), g);
+            }
+            self.bind_export_type(file, &name, &e);
+            if let Some(v) = e.var {
+                self.a.global_values.insert(name, v);
+            }
+        }
     }
 
     /// The same walk, and it goes into blocks.

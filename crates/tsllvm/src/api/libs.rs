@@ -43,11 +43,68 @@ pub static NODE_SOURCES: &[(&str, &str)] = &[
 
 /// The globals whose implementation is a file under `lib/global/`.
 ///
-/// `Temporal` is ECMAScript's, so it gets no specifier: a `tsllvm:temporal`
-/// would claim a name of the standard's under a prefix that means the
-/// opposite. A file naming the global gets the module as a dependency it
-/// did not write.
-pub static GLOBAL_SOURCES: &[(&str, &str)] = &[("Temporal", "lib/global/temporal/index.ts")];
+/// A file naming one of these gets the module as a dependency it did not
+/// write. What the name then means is what the file exports: a file that
+/// exports a binding of the global's own name makes the global that binding,
+/// which is `navigator` and every WebGPU constant namespace, and one that
+/// does not makes it a namespace over the file's exports, which is
+/// `Temporal`. `bind_globals` in `infer/decl.rs` is where the two part.
+///
+/// `Temporal` gets no specifier beside it: a `tsllvm:temporal` would claim a
+/// name of the standard's under a prefix that means the opposite. WebGPU has
+/// `tsllvm:webgpu` because the package is this project's and the globals are
+/// the specification's, and they are one implementation either way.
+pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
+    ("Temporal", "lib/global/temporal/index.ts"),
+    // WebGPU, whose every interface and constant namespace the specification
+    // puts on the global object and gives no module for. A page has them and
+    // so does Deno, which loads them on the first read for the cold start's
+    // sake; here the loader adds the file where one of the names is
+    // unresolved, so a program that never writes one never links the package.
+    // `tsllvm:webgpu` is the same objects under a specifier.
+    ("GPU", "lib/global/webgpu/index.ts"),
+    ("GPUAdapter", "lib/global/webgpu/index.ts"),
+    ("GPUAdapterInfo", "lib/global/webgpu/index.ts"),
+    ("GPUBindGroup", "lib/global/webgpu/index.ts"),
+    ("GPUBindGroupLayout", "lib/global/webgpu/index.ts"),
+    ("GPUBuffer", "lib/global/webgpu/index.ts"),
+    ("GPUBufferUsage", "lib/global/webgpu/index.ts"),
+    ("GPUCanvasContext", "lib/global/webgpu/index.ts"),
+    ("GPUColorWrite", "lib/global/webgpu/index.ts"),
+    ("GPUCommandBuffer", "lib/global/webgpu/index.ts"),
+    ("GPUCommandEncoder", "lib/global/webgpu/index.ts"),
+    ("GPUCompilationInfo", "lib/global/webgpu/index.ts"),
+    ("GPUCompilationMessage", "lib/global/webgpu/index.ts"),
+    ("GPUComputePassEncoder", "lib/global/webgpu/index.ts"),
+    ("GPUComputePipeline", "lib/global/webgpu/index.ts"),
+    ("GPUDevice", "lib/global/webgpu/index.ts"),
+    ("GPUDeviceLostInfo", "lib/global/webgpu/index.ts"),
+    ("GPUError", "lib/global/webgpu/index.ts"),
+    ("GPUExternalTexture", "lib/global/webgpu/index.ts"),
+    ("GPUInternalError", "lib/global/webgpu/index.ts"),
+    ("GPUMapMode", "lib/global/webgpu/index.ts"),
+    ("GPUOutOfMemoryError", "lib/global/webgpu/index.ts"),
+    ("GPUPipelineError", "lib/global/webgpu/index.ts"),
+    ("GPUPipelineLayout", "lib/global/webgpu/index.ts"),
+    ("GPUQuerySet", "lib/global/webgpu/index.ts"),
+    ("GPUQueue", "lib/global/webgpu/index.ts"),
+    ("GPURenderBundle", "lib/global/webgpu/index.ts"),
+    ("GPURenderBundleEncoder", "lib/global/webgpu/index.ts"),
+    ("GPURenderPassEncoder", "lib/global/webgpu/index.ts"),
+    ("GPURenderPipeline", "lib/global/webgpu/index.ts"),
+    ("GPUSampler", "lib/global/webgpu/index.ts"),
+    ("GPUShaderModule", "lib/global/webgpu/index.ts"),
+    ("GPUShaderStage", "lib/global/webgpu/index.ts"),
+    ("GPUSupportedFeatures", "lib/global/webgpu/index.ts"),
+    ("GPUSupportedLimits", "lib/global/webgpu/index.ts"),
+    ("GPUTexture", "lib/global/webgpu/index.ts"),
+    ("GPUTextureUsage", "lib/global/webgpu/index.ts"),
+    ("GPUTextureView", "lib/global/webgpu/index.ts"),
+    ("GPUUncapturedErrorEvent", "lib/global/webgpu/index.ts"),
+    ("GPUValidationError", "lib/global/webgpu/index.ts"),
+    ("WGSLLanguageFeatures", "lib/global/webgpu/index.ts"),
+    ("navigator", "lib/global/webgpu/index.ts"),
+];
 
 /// The prefix this project's own packages are spelled under.
 pub const PACKAGE_SCOPE: &str = "@tsllvm/";

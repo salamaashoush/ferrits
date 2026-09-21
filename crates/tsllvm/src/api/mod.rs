@@ -1951,7 +1951,16 @@ pub fn global_library_member(name: &str) -> Option<&'static str> {
 /// The dependency is real -- the module's body runs and its order matters --
 /// but the only way to reach it is by naming the global.
 pub fn global_library_key(name: &str) -> String {
-    format!("global:{name}")
+    format!("{GLOBAL_LIBRARY_PREFIX}{name}")
+}
+
+/// The prefix those keys carry, which is what a walk over a unit's
+/// dependencies reads to find them.
+pub const GLOBAL_LIBRARY_PREFIX: &str = "global:";
+
+/// The global a dependency key names, where the key is one of these.
+pub fn global_library_named(key: &str) -> Option<&str> {
+    key.strip_prefix(GLOBAL_LIBRARY_PREFIX)
 }
 
 /// Every name in this namespace, for the error that follows one that is not.
