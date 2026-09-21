@@ -176,6 +176,9 @@ TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label,
           gpu_descriptor_text(&arena, resource, "viewDimension", source->viewDimension);
           gpu_descriptor_object(&arena, item, "storageTexture", resource);
           break;
+        case 4:
+          gpu_descriptor_object(&arena, item, "externalTexture", resource);
+          break;
         default:
           gpu_descriptor_invalid(&arena, "Invalid WebGPU binding layout resource");
           break;

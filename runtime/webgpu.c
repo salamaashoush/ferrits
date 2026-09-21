@@ -1683,6 +1683,9 @@ TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label,
         (void)tsi_gpu_texture_format(source->format);
         (void)tsi_gpu_texture_view_dimension(source->viewDimension);
         break;
+      case 4:
+        tsi_throw_dom("NotSupportedError",
+            "A GPUExternalTexture binding needs a browser image source");
       default: tsi_throw_named("TypeError", "Invalid WebGPU binding layout resource");
     }
   }

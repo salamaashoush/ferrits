@@ -119,7 +119,7 @@ methods on `GPUDevice` and `GPUQueue`. A native program that imports that
 specifier is told which one it reached for; one that imports `tsllvm:webgpu`
 never mentions a document.
 
-Three things the surface declares and refuses by name rather than answering
+Four things the surface declares and refuses by name rather than answering
 approximately:
 
 - `GPUShaderModuleDescriptor.compilationHints`, which Dawn's C surface has
@@ -129,6 +129,9 @@ approximately:
 - A canvas configuration whose colour space is not `srgb` or whose tone
   mapping is not `standard`, which the pinned Dawn declines through
   `SurfaceColorManagement`.
+- A bind group layout entry naming an external texture, on a desktop: there
+  is no image source to import one from, so the layout would describe a
+  binding nothing could fill. A page lays one out and fills it.
 
 `GPUDevice.lost` settles rather than rejects and carries the reason Dawn
 reports; `onuncapturederror` and `addEventListener` both reach the one

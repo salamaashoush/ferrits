@@ -790,11 +790,10 @@ export class GPUDevice extends GPUObject {
         + Number(texture !== undefined) + Number(storage !== undefined)
         + Number(entry.externalTexture !== undefined);
       if (given !== 1) throw new TypeError("A bind group layout entry names exactly one resource");
-      if (entry.externalTexture !== undefined)
-        throw new DOMException("External textures are not implemented", "NotSupportedError");
       entries.push({
         binding, visibility,
-        kind: buffer !== undefined ? 0 : sampler !== undefined ? 1 : texture !== undefined ? 2 : 3,
+        kind: buffer !== undefined ? 0 : sampler !== undefined ? 1 : texture !== undefined ? 2
+          : storage !== undefined ? 3 : 4,
         bufferType: buffer?.type ?? "uniform",
         hasDynamicOffset: buffer?.hasDynamicOffset ?? false,
         minBindingSize: size64(buffer?.minBindingSize ?? 0),
