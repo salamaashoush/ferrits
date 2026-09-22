@@ -81,6 +81,7 @@ that touches the GPU is.
 ```sh
 bin/gn gen target/skia-graphite --args='
   is_official_build=true  is_component_build=false
+  cc="clang"  cxx="clang++"  skia_use_partition_alloc=false
   skia_enable_ganesh=false  skia_enable_graphite=true  skia_use_dawn=true
   skia_use_icu=true  skia_use_system_icu=true
   skia_use_dng_sdk=false  skia_use_piex=false
@@ -89,6 +90,15 @@ bin/gn gen target/skia-graphite --args='
 '
 ninja -C target/skia-graphite libskia.a libskshaper.a libskunicode_core.a libskunicode_icu.a
 ```
+
+**Skia is built by clang, not the system `cc`.** GN's default compiler is
+`cc`, which is GCC here, and GCC turns the `std::fminf` in `SkRect::Bounds`
+into a libm call per point: 65 instructions a point on every mesh's bounds,
+and the vertex writer beside it no better. Built by clang, the sprite frame
+went from 2.09M instructions to 1.70M and the whole overhead frame from 9.72M
+to 9.01M. Clang also turns on `partition_alloc`, including it as `malloc`,
+which inside a library the program loads would be a second allocator under
+every `free`; `skia_use_partition_alloc=false` keeps the system's.
 
 Skia pins its own Dawn, two days ahead of ours, and fetching it would put a
 second Dawn in the process: handles from one do not cross into the other.
