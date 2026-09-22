@@ -805,6 +805,19 @@ class CanvasContextState {
       dx: number, dy: number, dw: number, dh: number): void;
   drawImage(image: CanvasImageSource, a: number, b: number, c?: number, d?: number,
       e?: number, f?: number, g?: number, h?: number): void {
+    // A bitmap at a point, which is how a sprite is drawn: the source is the
+    // whole image at its own size, so there is nothing to clip, flip or
+    // scale, and the two coordinates are the only numbers that can be
+    // anything but finite.
+    if (c === undefined && image instanceof ImageBitmap) {
+      const bitmap = image._live();
+      const imageWidth = image.width, imageHeight = image.height;
+      if (imageWidth === 0 || imageHeight === 0) return;
+      if (!Number.isFinite(a) || !Number.isFinite(b)) return;
+      raw.drawImage(this._handle, bitmap, 0, 0, imageWidth, imageHeight,
+          a, b, imageWidth, imageHeight);
+      return;
+    }
     const width = sourceWidth(image), height = sourceHeight(image);
     let sx = 0, sy = 0, sw = width, sh = height;
     let dx = a, dy = b, dw = c ?? width, dh = d ?? height;
