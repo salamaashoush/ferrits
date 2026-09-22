@@ -169,6 +169,60 @@ Structural representations now become uniform before the inference fixpoint.
 `tests/conformance/structural_number_repr.ts` covers fractions, signed zero,
 exceptional values, aliases, generics and captured writes without any window API.
 
+## Decided 2026-09-22: raylib goes, and `tsllvm:gfx` is ours
+
+`tsllvm:gfx` stops being a binding. raylib, rlgl and raygui are removed with
+their generator, their eight `raw` tables, their C wrappers and the OpenGL
+renderer under them, and nothing keeps their names alive: no compatibility
+module, no `tsllvm:gfx/raylib`. What replaces them is a high-level API of this
+project's own for games and graphics programming. It stands only on the
+standard surfaces below it.
+
+- The platform is `tsllvm:window` for windows, input and frames, with the
+  standard Gamepad API over SDL3's gamepads, which a game needs and the
+  window layer does not deliver yet.
+- 2D is Canvas 2D over Skia Graphite. The overhead frame now costs what
+  raylib's does: 10.35M instructions against 10.32M, in
+  `benchmarks/canvas/README.md`.
+- 3D is WebGPU over Dawn, on the device the 2D canvases share, so a scene
+  and its HUD are one frame with no copy.
+- Sound is the Web Audio API. It does not exist here yet and is built as a
+  standard surface, its pinned IDL checked the way WebGPU's and Canvas 2D's
+  are, over an SDL3 device.
+- Geometry and maths are the Geometry Interfaces and `@tsllvm/math`.
+
+The high-level API is where the ergonomics live, and it is measured against
+the surfaces under it: a layer that costs more than the calls it makes is a
+regression, as the shaped raylib layer was held to its table.
+
+What it holds, and what each part stands on:
+
+| part | stands on | replaces |
+| --- | --- | --- |
+| window, frame loop, input, gamepads | `tsllvm:window`, Gamepad API | `core.rs` |
+| 2D drawing, sprites, text, render targets | Canvas 2D, `OffscreenCanvas` | `shapes.rs`, `text.rs`, half of `textures.rs` |
+| images: generation, processing, export | `ImageData`, raster canvases | the rest of `textures.rs` |
+| 3D: meshes, materials, lights, shadows, cameras, instancing | WebGPU | `models.rs`, `gl.rs` |
+| models: glTF 2.0 with skins and animations | WebGPU, `createImageBitmap` | raylib's model loaders |
+| sound: effects, streamed music, spatial audio | Web Audio | `audio.rs` |
+| immediate-mode widgets | Canvas 2D, text input from `tsllvm:window` | `gui.rs` |
+
+Order, each with its gate before the next depends on it:
+
+1. The platform half: the Gamepad API, and the frame, input state and
+   window of `tsllvm:gfx` over `tsllvm:window`.
+2. 2D over Canvas 2D, checked by the pixel goldens `golden.ts` holds raylib
+   to, ported, and by the overhead frame.
+3. 3D over WebGPU: the renderer, its materials and lights, glTF, skinning.
+   Pixel goldens read back from offscreen targets, so they run with no
+   display.
+4. Web Audio, to its pinned IDL, then sound over it.
+5. The widgets.
+6. The examples, benchmarks and goldens move; the browser target runs the
+   same programs over a page's own WebGPU, Canvas 2D and Web Audio.
+7. raylib, rlgl, raygui, `genshim.py` and every `ts_gfx_` helper are
+   deleted, and `just ready` passes without them.
+
 ## Constraints
 
 - One owner for windows, input, the event loop, native surfaces and teardown.
