@@ -2996,6 +2996,9 @@ impl<'a> Builder<'a> {
         let Expression::Identifier(id) = crate::loader::see_parens(e) else { return None };
         match self.sym_of_ref(id) {
             Some(sym) => self.a.namespaces.get(&sym).copied(),
+            // A global that is a class is a value, as the checker reads it.
+            None if self.a.class_scope.get(self.file as usize)
+                .is_some_and(|scope| scope.contains_key(id.name.as_str())) => None,
             None => crate::api::libs::global_source(id.name.as_str())
                 .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(&id.name)))
                 .or_else(|| crate::api::normalise(id.name.as_str()).map(Dep::Builtin)),

@@ -1080,6 +1080,11 @@ impl<'a> Infer<'a> {
                 // A global whose surface is a `lib/` module. The loader made
                 // it a dependency of this file because the name is written
                 // here, so the specifier is one this unit already resolved.
+                // A global that is a class of that module is a value and not
+                // a namespace: `DOMMatrix.fromMatrix` is the class's static,
+                // which `class_value` finds, rather than an export of that
+                // name.
+                name if self.class_key(name).is_some() => None,
                 name => crate::api::libs::global_source(name)
                     .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(name))),
             },
@@ -3138,6 +3143,19 @@ impl<'a> Infer<'a> {
                 // `any` reaches an indexed access as, and `unknown` is what
                 // `any` reads as here.
                 Ty::Unknown => Ty::Unknown,
+                // `(typeof C)["from"]`: a class's constructor, indexed by one
+                // of its statics, which is a method or a field of the class
+                // rather than of an instance.
+                Ty::Fn(sig) if sig.construct && let Ty::Class(class) = sig.ret.inner() => {
+                    if let Some(method) = me.a.static_method(class, name) {
+                        Ty::Fn(Box::new(method.as_value()))
+                    } else if let Some(field) = me.a.classes.get(class).and_then(|c| c.r#static(name)) {
+                        field.ty.clone()
+                    } else {
+                        me.err(span, format!("`typeof {class}` has no static `{name}`"));
+                        Ty::Never
+                    }
+                }
                 other => {
                     me.err(span, format!("`{}` cannot be indexed by a type", me.a.show(other)));
                     Ty::Never
