@@ -153,6 +153,32 @@ canvas.width = 16;
 check(ctx.fillStyle === "#000000", "a resize resets the state");
 check(pixel(ctx, 1, 1) === "0,0,0,0", "and the pixels");
 
+// Sprites and whole-pixel rectangles are held and drawn as one mesh; the
+// order the program drew them in is what the pixels have to show.
+const order = make(64, 64, false);
+const red = make(4, 4, true);
+red.fillStyle = "#f00";
+red.fillRect(0, 0, 4, 4);
+const redBitmap = red.canvas.transferToImageBitmap();
+order.fillStyle = "#00f";
+order.fillRect(0, 0, 8, 8);
+order.drawImage(redBitmap, 2, 2);
+order.fillRect(3, 3, 1, 1);
+order.drawImage(redBitmap, 20, 20, 8, 8);
+order.fillStyle = "rgba(0, 255, 0, 0.5)";
+order.fillRect(20, 20, 4, 4);
+order.fillRect(40.5, 40, 4, 4);
+check(pixel(order, 0, 0) === "0,0,255,255", "the first rectangle " + pixel(order, 0, 0));
+check(pixel(order, 2, 2) === "255,0,0,255", "the sprite over it " + pixel(order, 2, 2));
+check(pixel(order, 3, 3) === "0,0,255,255", "the rectangle after the sprite " + pixel(order, 3, 3));
+check(pixel(order, 27, 27) === "255,0,0,255", "the sprite scaled to eight " + pixel(order, 27, 27));
+check(pixel(order, 21, 21) === "127,128,0,255", "translucent green over it " + pixel(order, 21, 21));
+check(pixel(order, 42, 42) === "0,255,0,128", "a rectangle off the pixel grid " + pixel(order, 42, 42));
+const crowd = make(128, 128, false);
+for (let i = 0; i < 20000; i++) crowd.drawImage(redBitmap, i % 124, Math.floor(i / 124) % 124);
+check(pixel(crowd, 100, 100) === "255,0,0,255", "twenty thousand sprites, over a mesh's limit");
+check(pixel(crowd, 127, 127) === "0,0,0,0", "and none past where they were put");
+
 // The contexts a canvas does and does not answer.
 const other = new OffscreenCanvas(4, 4);
 check(other.getContext("webgl") === null, "no WebGL");

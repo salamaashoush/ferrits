@@ -41,6 +41,8 @@
 #include "include/core/SkPathBuilder.h"
 #include "include/core/SkPathUtils.h"
 #include "include/core/SkPixmap.h"
+#include "include/core/SkRSXform.h"
+#include "include/core/SkVertices.h"
 #include "include/core/SkRRect.h"
 #include "include/core/SkSamplingOptions.h"
 #include "include/core/SkTileMode.h"
@@ -93,6 +95,18 @@ struct TsSkiaContext {
   // configuration, so wrapping one is done once and looked up after: the
   // wrap allocates and the lookup does not.
   std::unordered_map<WGPUTexture, sk_sp<SkSurface>> wrapped;
+  // Surfaces holding sprites not yet drawn, which a flush draws first.
+  std::vector<TsSkiaSurface *> batched;
+  // Strings already shaped, keyed on the text and everything about the font
+  // and the context that shaping reads. Two generations: a lookup that hits
+  // the older one moves the entry forward, and a full newer generation
+  // becomes the older, so what a frame draws every frame stays.
+  struct Shaped {
+    sk_sp<SkTextBlob> blob;
+    SkScalar advance = 0;
+  };
+  std::unordered_map<std::string, Shaped> shaped;
+  std::unordered_map<std::string, Shaped> shapedBefore;
 };
 
 /// A decoded image, which is `ImageBitmap` and what `drawImage` draws.
@@ -108,6 +122,23 @@ struct TsSkiaImage {
   sk_sp<SkImage> raster;
   sk_sp<SkImage> uploaded;
   TsSkiaContext *uploadedFor = nullptr;
+};
+
+/// `drawImage` calls not yet drawn: one image, whole, under one paint, at
+/// positions and uniform scales. Drawn as one triangle mesh with the image
+/// as its shader, which Graphite makes one draw however many sprites it
+/// holds. A `drawImageRect` each was a draw, a clip visit, a paint key and a
+/// bind group each, 12,900 instructions a sprite against raylib's 800 for the
+/// same frame, and Graphite's `drawAtlas` turned out to be that loop inside.
+struct SpriteBatch {
+  // An image's sprites, or rectangles of one colour where `image` is null.
+  sk_sp<SkImage> image;
+  SkColor4f colour = SkColors::kTransparent;
+  SkSamplingOptions sampling;
+  float alpha = 1;
+  SkBlendMode blend = SkBlendMode::kSrcOver;
+  std::vector<SkRSXform> xforms;
+  std::vector<SkRect> rects;
 };
 
 // One canvas's drawing state, which is the 2D context's own. Skia keeps the
@@ -163,6 +194,7 @@ struct TsSkiaSurface {
   // sprite sheet drawn every frame is snapshotted and uploaded once.
   TsSkiaImage snapshot;
   uint32_t snapshotGeneration = 0;
+  SpriteBatch batch;
   // The family the program asked for, kept because the shaper's fallback is
   // looked up relative to it rather than to whatever the last run resolved
   // to.
@@ -309,7 +341,81 @@ TsSkiaSurface *ts_skia_surface_for_texture(TsSkiaContext *context, WGPUTexture t
   return new_surface(context, std::move(surface), width, height, false);
 }
 
+/// The sprites a surface is holding, drawn now. Every operation on a
+/// surface but `drawImage` comes here first, through `runtime/canvas.c`, so
+/// what the program drew stays in the order it drew it.
+void ts_skia_settle(TsSkiaSurface *s) {
+  if (!s || s->batch.xforms.empty()) return;
+  SpriteBatch &batch = s->batch;
+  SkPaint paint;
+  if (batch.image) {
+    paint.setAlphaf(batch.alpha);
+    paint.setShader(batch.image->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, batch.sampling));
+  } else {
+    paint.setColor4f(batch.colour);
+  }
+  paint.setBlendMode(batch.blend);
+  // Four corners and two triangles a sprite, in meshes of at most 16,383
+  // sprites, which is what a sixteen-bit index reaches.
+  const size_t count = batch.xforms.size();
+  const size_t most = 65535 / 4;
+  std::vector<SkPoint> positions;
+  std::vector<SkPoint> texs;
+  std::vector<uint16_t> indices;
+  for (size_t start = 0; start < count; start += most) {
+    const size_t end = std::min(count, start + most);
+    positions.clear();
+    texs.clear();
+    indices.clear();
+    for (size_t i = start; i < end; i++) {
+      const SkRSXform &x = batch.xforms[i];
+      const SkRect &r = batch.rects[i];
+      const SkScalar w = r.width() * x.fSCos, h = r.height() * x.fSCos;
+      const uint16_t at = static_cast<uint16_t>(positions.size());
+      positions.push_back({x.fTx, x.fTy});
+      positions.push_back({x.fTx + w, x.fTy});
+      positions.push_back({x.fTx + w, x.fTy + h});
+      positions.push_back({x.fTx, x.fTy + h});
+      texs.push_back({r.fLeft, r.fTop});
+      texs.push_back({r.fRight, r.fTop});
+      texs.push_back({r.fRight, r.fBottom});
+      texs.push_back({r.fLeft, r.fBottom});
+      const uint16_t quad[6] = {at, static_cast<uint16_t>(at + 1), static_cast<uint16_t>(at + 2),
+          at, static_cast<uint16_t>(at + 2), static_cast<uint16_t>(at + 3)};
+      indices.insert(indices.end(), quad, quad + 6);
+    }
+    sk_sp<SkVertices> mesh = SkVertices::MakeCopy(SkVertices::kTriangles_VertexMode,
+        static_cast<int>(positions.size()), positions.data(),
+        batch.image ? texs.data() : nullptr, nullptr,
+        static_cast<int>(indices.size()), indices.data());
+    s->canvas->drawVertices(mesh, SkBlendMode::kModulate, paint);
+  }
+  batch.xforms.clear();
+  batch.rects.clear();
+  batch.image = nullptr;
+  if (s->owner) {
+    std::vector<TsSkiaSurface *> &list = s->owner->batched;
+    for (size_t i = 0; i < list.size(); i++) {
+      if (list[i] == s) {
+        list[i] = list.back();
+        list.pop_back();
+        break;
+      }
+    }
+  }
+}
+
 void ts_skia_surface_free(TsSkiaSurface *surface) {
+  if (surface && surface->owner && !surface->batch.xforms.empty()) {
+    std::vector<TsSkiaSurface *> &list = surface->owner->batched;
+    for (size_t i = 0; i < list.size(); i++) {
+      if (list[i] == surface) {
+        list[i] = list.back();
+        list.pop_back();
+        break;
+      }
+    }
+  }
   delete surface;
 }
 
@@ -323,6 +429,7 @@ void ts_skia_surface_free(TsSkiaSurface *surface) {
 int32_t ts_skia_surface_retarget(TsSkiaContext *context, TsSkiaSurface *s, WGPUTexture texture,
     int32_t width, int32_t height) {
   if (!context || !s || !texture) return 0;
+  ts_skia_settle(s);
   sk_sp<SkSurface> surface;
   auto found = context->wrapped.find(texture);
   if (found != context->wrapped.end()) {
@@ -350,6 +457,7 @@ int32_t ts_skia_surface_retarget(TsSkiaContext *context, TsSkiaSurface *s, WGPUT
 /// the context's state for the caller to put back to its defaults.
 int32_t ts_skia_surface_resize(TsSkiaSurface *s, int32_t width, int32_t height) {
   if (!s || !s->owner || width <= 0 || height <= 0) return 0;
+  ts_skia_settle(s);
   const bool opaque = s->surface && s->surface->imageInfo().alphaType() == kOpaque_SkAlphaType;
   const SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
       opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
@@ -478,10 +586,47 @@ void ts_skia_set_smoothing(TsSkiaSurface *surface, int32_t enabled, int32_t qual
   }
 }
 
+static bool ordered_blend(SkBlendMode blend) {
+  return blend == SkBlendMode::kSrcOver || blend == SkBlendMode::kSrc
+      || blend == SkBlendMode::kPlus || blend == SkBlendMode::kDstOver;
+}
+
+/// `fillRect`. A rectangle on whole pixels under a transform that only moves
+/// by whole pixels covers every pixel it touches entirely, so drawn with or
+/// without antialiasing it is the same pixels: those join the context's
+/// batch, one draw for a frame of tiles, and every other rectangle is drawn
+/// as it comes.
 void ts_skia_fill_rect(TsSkiaSurface *surface, double x, double y, double w, double h) {
-  if (surface && surface->canvas) {
-    surface->canvas->drawRect(SkRect::MakeXYWH(x, y, w, h), surface->fill);
+  if (!surface || !surface->canvas) return;
+  const SkPaint &fill = surface->fill;
+  const SkBlendMode blend = fill.getBlendMode_or(SkBlendMode::kSrcOver);
+  const SkMatrix matrix = surface->canvas->getTotalMatrix();
+  const bool aligned = matrix.isTranslate()
+      && matrix.getTranslateX() == std::floor(matrix.getTranslateX())
+      && matrix.getTranslateY() == std::floor(matrix.getTranslateY())
+      && x == std::floor(x) && y == std::floor(y) && w == std::floor(w) && h == std::floor(h)
+      && std::fabs(x) < 1e6 && std::fabs(y) < 1e6 && std::fabs(w) < 1e6 && std::fabs(h) < 1e6;
+  if (!aligned || fill.getShader() || fill.getImageFilter() || fill.getMaskFilter()
+      || fill.getColorFilter() || !ordered_blend(blend) || !surface->owner) {
+    ts_skia_settle(surface);
+    surface->canvas->drawRect(SkRect::MakeXYWH(x, y, w, h), fill);
+    return;
   }
+  if (w == 0 || h == 0) return;
+  SpriteBatch &batch = surface->batch;
+  const SkColor4f colour = fill.getColor4f();
+  if (!batch.xforms.empty() && (batch.image || batch.colour != colour || batch.blend != blend)) {
+    ts_skia_settle(surface);
+  }
+  if (batch.xforms.empty()) {
+    batch.image = nullptr;
+    batch.colour = colour;
+    batch.blend = blend;
+    surface->owner->batched.push_back(surface);
+  }
+  const SkRect r = SkRect::MakeXYWH(x, y, w, h).makeSorted();
+  batch.xforms.push_back(SkRSXform::Make(1, 0, r.fLeft, r.fTop));
+  batch.rects.push_back(SkRect::MakeWH(r.width(), r.height()));
 }
 
 void ts_skia_stroke_rect(TsSkiaSurface *surface, double x, double y, double w, double h) {
@@ -601,7 +746,70 @@ static void text_features(const TsSkiaSurface *s, std::vector<SkShaper::Feature>
 }
 
 /// The string shaped, as a blob and the width it took.
+static sk_sp<SkTextBlob> shape_uncached(TsSkiaSurface *s, const char *text, size_t length,
+    SkScalar *advance);
+
+/// What shaping reads, as bytes: the face, the font's size and rendering
+/// settings, every text property of the context, and the text itself.
+static std::string shape_key(const TsSkiaSurface *s, const char *text, size_t length) {
+  struct Settings {
+    uint32_t face;
+    SkScalar size, scaleX, skewX, letterSpacing, wordSpacing;
+    int32_t direction, variantCaps;
+    uint8_t kerning, edging, hinting, subpixel, linear, embolden;
+  } settings;
+  memset(&settings, 0, sizeof settings);
+  const SkFont &font = s->font;
+  settings.face = font.getTypeface() ? font.getTypeface()->uniqueID() : 0;
+  settings.size = font.getSize();
+  settings.scaleX = font.getScaleX();
+  settings.skewX = font.getSkewX();
+  settings.letterSpacing = s->letterSpacing;
+  settings.wordSpacing = s->wordSpacing;
+  settings.direction = s->direction;
+  settings.variantCaps = s->variantCaps;
+  settings.kerning = s->kerning;
+  settings.edging = static_cast<uint8_t>(font.getEdging());
+  settings.hinting = static_cast<uint8_t>(font.getHinting());
+  settings.subpixel = font.isSubpixel();
+  settings.linear = font.isLinearMetrics();
+  settings.embolden = font.isEmbolden();
+  std::string key(reinterpret_cast<const char *>(&settings), sizeof settings);
+  key.append(s->lang.c_str(), s->lang.size());
+  key.push_back('\0');
+  key.append(text, length);
+  return key;
+}
+
+/// The string shaped, from the context's cache where it was shaped before.
 static sk_sp<SkTextBlob> shape_text(TsSkiaSurface *s, const char *text, size_t length,
+    SkScalar *advance) {
+  *advance = 0;
+  TsSkiaContext *owner = s->owner;
+  if (!owner || length == 0) return nullptr;
+  const std::string key = shape_key(s, text, length);
+  auto found = owner->shaped.find(key);
+  if (found != owner->shaped.end()) {
+    *advance = found->second.advance;
+    return found->second.blob;
+  }
+  auto before = owner->shapedBefore.find(key);
+  TsSkiaContext::Shaped shaped;
+  if (before != owner->shapedBefore.end()) {
+    shaped = before->second;
+  } else {
+    shaped.blob = shape_uncached(s, text, length, &shaped.advance);
+  }
+  if (owner->shaped.size() >= 2048) {
+    owner->shapedBefore = std::move(owner->shaped);
+    owner->shaped.clear();
+  }
+  owner->shaped.emplace(key, shaped);
+  *advance = shaped.advance;
+  return shaped.blob;
+}
+
+static sk_sp<SkTextBlob> shape_uncached(TsSkiaSurface *s, const char *text, size_t length,
     SkScalar *advance) {
     *advance = 0;
     TsSkiaContext *owner = s->owner;
@@ -1519,7 +1727,40 @@ static sk_sp<SkImage> image_for(TsSkiaSurface *s, TsSkiaImage *image);
 void ts_skia_draw_image(TsSkiaSurface *s, TsSkiaImage *image, double sx, double sy,
     double sw, double sh, double dx, double dy, double dw, double dh) {
   if (!s || !s->canvas || !image || !image->image || !s->owner) return;
-  draw_image_rect(s, image_for(s, image), sx, sy, sw, sh, dx, dy, dw, dh);
+  sk_sp<SkImage> drawn = image_for(s, image);
+  if (!drawn) return;
+  // What a batch may hold: the whole image, so that the source rectangle's
+  // strict clamp and the atlas's clamp are the same sampling; one scale on
+  // both axes, which is what an `SkRSXform` carries; no filter or shadow,
+  // which would apply to the batch as one layer rather than to each sprite;
+  // and a blend the hardware does in order, so that sprites in one draw
+  // overlap as they would have in two.
+  const SkBlendMode blend = s->fill.getBlendMode_or(SkBlendMode::kSrcOver);
+  const double scale = dw / sw;
+  const bool whole = sx == 0 && sy == 0 && sw == drawn->width() && sh == drawn->height();
+  const bool uniform = scale > 0 && std::fabs(dh / sh - scale) < 1e-9;
+  if (whole && uniform && ordered_blend(blend) && !s->fill.getImageFilter()) {
+    SpriteBatch &batch = s->batch;
+    if (!batch.xforms.empty() && (batch.image != drawn || !(batch.sampling == s->sampling)
+            || batch.alpha != s->alpha || batch.blend != blend)) {
+      // A colour batch has no image, so it never equals `drawn` and settles
+      // here too.
+      ts_skia_settle(s);
+    }
+    if (batch.xforms.empty()) {
+      batch.image = drawn;
+      batch.sampling = s->sampling;
+      batch.alpha = s->alpha;
+      batch.blend = blend;
+      s->owner->batched.push_back(s);
+    }
+    batch.xforms.push_back(SkRSXform::Make(static_cast<SkScalar>(scale), 0,
+        static_cast<SkScalar>(dx), static_cast<SkScalar>(dy)));
+    batch.rects.push_back(SkRect::MakeXYWH(sx, sy, sw, sh));
+    return;
+  }
+  ts_skia_settle(s);
+  draw_image_rect(s, drawn, sx, sy, sw, sh, dx, dy, dw, dh);
 }
 
 /// `drawImage` with the source rectangle and the destination the standard
@@ -1580,6 +1821,7 @@ void ts_skia_set_text_align(TsSkiaSurface *s, double align, double baseline) {
 /// about when the frame goes up.
 int32_t ts_skia_flush(TsSkiaContext *context) {
   if (!context) return 0;
+  while (!context->batched.empty()) ts_skia_settle(context->batched.back());
   std::unique_ptr<skgpu::graphite::Recording> recording = context->recorder->snap();
   if (!recording) return 0;
   skgpu::graphite::InsertRecordingInfo insert;

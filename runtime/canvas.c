@@ -41,6 +41,7 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(context_free, void, (TsSkiaContext *context)) \
   X(surface_for_texture, TsSkiaSurface *, (TsSkiaContext *c, void *texture, int32_t w, int32_t h)) \
   X(surface_free, void, (TsSkiaSurface *surface)) \
+  X(settle, void, (TsSkiaSurface *surface)) \
   X(surface_retarget, int32_t, (TsSkiaContext *c, TsSkiaSurface *s, void *texture, int32_t w, int32_t h)) \
   X(surface_resize, int32_t, (TsSkiaSurface *s, int32_t w, int32_t h)) \
   X(set_fill, void, (TsSkiaSurface *s, uint32_t colour)) \
@@ -278,7 +279,7 @@ TsSkiaValue *ts_canvas_surface(TsSkiaValue *context, TsGpuValue *texture,
 /// commits too: without it a program drawing offscreen and never reading
 /// back grew the recorder without bound. The first draw after a flush pays
 /// for scheduling it and every draw after that one pays a load and a branch.
-static TsSkiaSurface *drawing(TsSkiaValue *value) {
+static TsSkiaSurface *batching(TsSkiaValue *value) {
   TsSkiaValue *surface = require_skia(value, TSI_SKIA_SURFACE);
   TsSkiaValue *context = surface->parent;
   if (context && !context->dirty && context->flush) {
@@ -286,6 +287,15 @@ static TsSkiaSurface *drawing(TsSkiaValue *value) {
     tsi_loop_source_schedule(context->flush, 0);
   }
   return surface->handle.surface;
+}
+
+/// The same, with any sprites the surface is holding drawn first: every
+/// operation but `drawImage` comes through here, which is what keeps a batch
+/// of sprites in the order the program drew it among everything else.
+static TsSkiaSurface *drawing(TsSkiaValue *value) {
+  TsSkiaSurface *surface = batching(value);
+  skia.settle(surface);
+  return surface;
 }
 
 #define SURFACE(v) drawing(v)
@@ -342,7 +352,7 @@ void ts_canvas_clear(TsSkiaValue *s, double colour) {
 }
 
 void ts_canvas_fill_rect(TsSkiaValue *s, double x, double y, double w, double h) {
-  skia.fill_rect(SURFACE(s), x, y, w, h);
+  skia.fill_rect(batching(s), x, y, w, h);
 }
 
 void ts_canvas_stroke_rect(TsSkiaValue *s, double x, double y, double w, double h) {
@@ -747,7 +757,7 @@ void ts_canvas_draw_image(TsSkiaValue *s, TsSkiaValue *image,
     double sx, double sy, double sw, double sh,
     double dx, double dy, double dw, double dh) {
   require_skia(image, TSI_SKIA_IMAGE);
-  skia.draw_image(SURFACE(s), image->handle.image, sx, sy, sw, sh, dx, dy, dw, dh);
+  skia.draw_image(batching(s), image->handle.image, sx, sy, sw, sh, dx, dy, dw, dh);
 }
 
 void ts_canvas_put_pixels(TsSkiaValue *s, TsSkiaValue *image, double dx, double dy,

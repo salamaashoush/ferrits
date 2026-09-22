@@ -69,3 +69,48 @@ Tried and taken back: detaching the current path into the `SkPath` a
 `fill` draws, rather than copying it, which the C++ does. It cost more than
 it saved, because the builder then allocates its storage again on the next
 path where a copy leaves it in place: 54.1M against 53.4M.
+
+# The raylib frame, through Canvas 2D
+
+`overhead.ts` is `benchmarks/gfx/overhead_shaped.ts`'s frame drawn through
+Canvas 2D: 2,000 sprites, 500 circles, 300 rectangles and 100 labels into a
+320 by 240 window. It is the measurement `docs/plans/graphics-foundation.md`
+asks for before any of `tsllvm:gfx` is replaced, and it takes one argument
+naming the kind of draw to run alone.
+
+```sh
+target/release/tsllvm build --release benchmarks/canvas/overhead.ts -o /tmp/overhead-canvas
+target/release/tsllvm build --release benchmarks/gfx/overhead_shaped.ts -o /tmp/overhead-gfx
+for kind in all tex circle rect text empty; do
+  for f in 60 180; do perf stat -e instructions:u /tmp/overhead-canvas $kind $f; done
+done
+```
+
+Instructions a frame, the slope between 60 and 180 frames, the same machine:
+
+| a frame of | raylib | Canvas 2D, first | Canvas 2D, now |
+| --- | --- | --- | --- |
+| everything | 10.32M | 40.02M | 10.35M |
+| 2,000 sprites | 1.60M | 25.84M | 2.41M to 2.96M |
+| 500 circles | 7.03M | 6.05M | 6.06M |
+| 300 rectangles | 0.32M | 1.66M | 0.70M |
+| 100 labels | 1.76M | 5.72M | 2.08M |
+| the loop alone | 0.08M | 0.35M | 0.34M |
+
+**A sprite was a draw.** Graphite records each `drawImageRect` as a draw of
+its own, with a clip visit, a paint key and a bind group, which came to
+12,900 instructions a sprite where raylib batches its quads into one draw.
+`drawImage` of a whole image under one paint now joins a batch the surface
+holds, drawn as one triangle mesh with the image as its shader; every other
+operation on the surface draws the batch first, so the order is the
+program's. Graphite's own `drawAtlas` was tried first and is the per-sprite
+loop inside, 13.4M a frame.
+
+**A rectangle on whole pixels** joins the same kind of batch in its colour:
+under a transform that moves only by whole pixels it covers every pixel it
+touches, so it is the same pixels drawn with antialiasing or without. One
+off the grid is drawn as it comes.
+
+**A label was shaped every time.** The context now keeps the strings it has
+shaped, keyed on the text, the face and every property shaping reads, in two
+generations so that what a frame draws every frame is never evicted.
