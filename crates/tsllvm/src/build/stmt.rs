@@ -2236,6 +2236,13 @@ impl<'a> Builder<'a> {
         // see and change the state the expression read.
         let val = match &s.argument {
             None => None,
+            // `return log(x)` out of a void body: the call runs and the body
+            // answers nothing, which is what the checker let through.
+            Some(e) if self.body.ret.0 == Ty::Void && self.ret_slot.is_none() => {
+                let (rv, t, r) = self.expr(e)?;
+                let _ = self.into_temp(rv, t, r);
+                None
+            }
             Some(e) => {
                 let (ty, repr) = self.body.ret.clone();
                 self.json_answering = self.json_replacer_body;

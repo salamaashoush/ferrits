@@ -1418,8 +1418,12 @@ impl<'a> Infer<'a> {
                     (None, ref t) if voidable_ret(t) => {}
                     (None, t) => self.err(r.span, format!("expected a `{}` return value", self.a.show(&t))),
                     (Some(e), Ty::Void) => {
-                        self.tc_expr(e, None);
-                        if self.yield_ty.is_some() {
+                        let got = self.tc_expr(e, None);
+                        // `return log(x)` where `log` is itself void is a
+                        // statement and an exit, which `tsc` takes: the value
+                        // is `undefined` either way.
+                        if self.yield_ty.is_none() && matches!(got.inner(), Ty::Void | Ty::Undef) {
+                        } else if self.yield_ty.is_some() {
                             self.err(
                                 r.span,
                                 "a generator's `return` value needs the second type parameter of `Generator`, which nothing here carries",
