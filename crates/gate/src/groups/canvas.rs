@@ -45,7 +45,36 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     out.push(Check::new(GROUP, "every member of the pinned geometry IDL", |ctx| {
         coverage(ctx, &GEOMETRY)
     }));
+    let signal = Program::load(&ctx.root, &ctx.root.join(SIGNAL));
+    out.push(Check::new(GROUP, "a window dies of SIGTERM", move |ctx| dies_of_sigterm(ctx, &signal)));
     out
+}
+
+/// A program that opens a window and sends itself SIGTERM. Here rather than
+/// beside node's exit statuses because node has no window to open, and
+/// beside the canvas because this is the group that has a display.
+const SIGNAL: &str = "tests/window/signal.ts";
+
+/// The signal's default action, which is what node takes for one nothing
+/// asked to handle. A program that prints instead ran on after it.
+fn dies_of_sigterm(ctx: &Ctx, p: &Program) -> Outcome {
+    let built = match build::build(ctx, p, &[]) {
+        Ok(exe) => exe,
+        Err(e) => return Outcome::Fail(format!("compile: {}", build::head(&e, 2))),
+    };
+    if !presents() {
+        return Outcome::Skip("no display to open a window on".into());
+    }
+    let spec = RunSpec { timeout: ctx.timeout, ..RunSpec::default() };
+    let out = build::run(ctx, p, &built, &spec);
+    match out.signal {
+        Some(15) => Outcome::Pass("died of SIGTERM".into()),
+        _ => Outcome::Fail(format!(
+            "exit {}\n{}",
+            out.shell_status(),
+            build::head(&out.stdout_str(), 2)
+        )),
+    }
 }
 
 /// One pinned IDL file and the declarations of it one package answers for.

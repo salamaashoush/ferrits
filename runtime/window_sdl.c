@@ -53,6 +53,11 @@ bool tsi_window_init(void) {
   if (SDL_GetVersion() < SDL_VERSIONNUM(3, 4, 16))
     return SDL_SetError("windows require SDL 3.4.16 or newer");
   initializing = true;
+  // SDL turns SIGINT and SIGTERM into a quit event unless told not to, and a
+  // program that reads no events then runs on after either. node takes the
+  // default action for a signal nothing has asked to handle, which is to die
+  // of it, and `process.on` is where a program asks otherwise.
+  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
   bool ok = SDL_InitSubSystem(SDL_INIT_VIDEO);
   initializing = false;
   if (!ok) return false;
