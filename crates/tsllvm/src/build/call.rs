@@ -1315,6 +1315,12 @@ impl<'a> Builder<'a> {
         if want == ret {
             return Ok((rv, ret, repr));
         }
+        // An overload declared to answer `null` answers nothing a member of
+        // the sum could hold. The call still runs for what it does.
+        if want == Ty::Null {
+            let _ = self.into_temp(rv, ret, repr);
+            return Ok((RValue::Use(Operand::Const(Const::Null)), Ty::Null, Repr::Int));
+        }
         if matches!(ret.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))
             && matches!(want.inner(), Ty::Iface(_))
         {
@@ -3440,6 +3446,19 @@ impl<'a> Builder<'a> {
                 args.extend(self.args_for(c, &sig)?);
                 let member = VSlot::Method(prop);
                 let func = self.method_callee(name, &member, recv, &sig.ll_name);
+                // An overload the call matched may answer narrower than the
+                // implementation does, and the body built is the
+                // implementation's: its answer is read down to the overload's
+                // the way a call through an overload-set value is. Taken at
+                // the overload's word, a `B | null` came back as an `A`.
+                if self.a.narrow_call.contains_key(&(self.scope, c.node_id())) {
+                    let wide = sig.call_result();
+                    let wide_repr =
+                        if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
+                    let rv = self.call_with(func, args, wide.clone(), wide_repr);
+                    let (rv, t, r) = self.narrowed_call(c, rv, wide, wide_repr)?;
+                    return Ok(self.convert(rv, t, r, &ty, repr));
+                }
                 if let Some(rv) = self.call_into_frame(c, &func, &args)? {
                     return Ok((rv, ty, repr));
                 }

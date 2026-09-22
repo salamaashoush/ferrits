@@ -18,3 +18,14 @@ console.log(f(1), f(2), f(9));
 
 const obj = { a: 1, b: "x" };
 console.log(Object.keys(obj).length);
+
+// A string subject that was built rather than written: a switch compares by
+// content, as `===` does, and not by which allocation holds the characters.
+function kind(text: string): string {
+  switch (text.slice(0, text.indexOf("("))) {
+    case "rgb": case "rgba": return "rgb";
+    case "hsl": return "hsl";
+    default: return "other";
+  }
+}
+console.log(kind("rgb(1, 2, 3)"), kind("rgba(1, 2, 3, 4)"), kind("hsl(1 2 3)"), kind("x()"));

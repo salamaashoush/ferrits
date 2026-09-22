@@ -4616,7 +4616,21 @@ impl<'a> Infer<'a> {
                 // returns nothing and what a call to one answers is the state
                 // machine, exactly as for a free `function*`.
                 let out = self.inferred_call_result(&sg);
-                return self.tc_call_args_min(c, &sg.params, sg.min_args, out, &what);
+                let picked =
+                    self.matching_overload_set(c, &prop, &format!("{cls}.static.{prop}"));
+                let answered =
+                    self.tc_call_args_min(c, &sg.params, sg.min_args, out.clone(), &what);
+                // The overload the call matched answers, as an instance
+                // method's does, and the builder reads the implementation's
+                // answer down to it.
+                if let Some(picked) = picked {
+                    let narrow = overload_result(&sg, &picked);
+                    if narrow != out {
+                        self.record_narrow_result(c.node_id(), c.span, &out, &narrow);
+                        return narrow;
+                    }
+                }
+                return answered;
             }
             if let Some(g) = self.global_name(&m.object) {
                 // A static a program added, which is the instance case

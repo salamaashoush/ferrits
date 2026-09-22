@@ -8246,7 +8246,16 @@ impl<'a> Infer<'a> {
             // which calls the name accepts and the body is what runs. A class
             // with no body for the name at all is abstract in the usual way.
             let mut implemented: HashSet<String> = HashSet::default();
+            let mut implemented_static: HashSet<String> = HashSet::default();
             for el in &class.body.body {
+                if let ClassElement::MethodDefinition(m) = el
+                    && m.value.body.is_some()
+                    && m.r#static
+                    && let Some(n) = self.key_name(&m.key)
+                {
+                    implemented_static.insert(n);
+                    continue;
+                }
                 if let ClassElement::MethodDefinition(m) = el
                     && m.value.body.is_some()
                 {
@@ -8395,6 +8404,30 @@ impl<'a> Infer<'a> {
                                     inner: Vec::new(),
                                 },
                             );
+                            continue;
+                        }
+                        // An overload signature, recorded as a call shape
+                        // the static accepts and not registered: the
+                        // implementation is the one with a body to call, and
+                        // registering this would have replaced it.
+                        if f.body.is_none() && implemented_static.contains(&mname) {
+                            let params = self.param_types(&f.params);
+                            let ret = match &f.return_type {
+                                Some(a) => unwrap_async(self.resolve(&a.type_annotation), f.r#async),
+                                None => Ty::Void,
+                            };
+                            let over = Overload {
+                                predicate: self.predicate_of(f.return_type.as_deref(), &f.params),
+                                params,
+                                min_args: required_args(&f.params),
+                                rest: f.params.rest.is_some(),
+                                ret,
+                            };
+                            self.a
+                                .overloads
+                                .entry(format!("{name}.static.{mname}"))
+                                .or_default()
+                                .push(over);
                             continue;
                         }
                         let deferred = std::mem::take(&mut self.sig_deferred);

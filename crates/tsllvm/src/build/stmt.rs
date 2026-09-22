@@ -2187,6 +2187,11 @@ impl<'a> Builder<'a> {
             // never matched. What `===` asks of them is what is asked here.
             let same = if self.a.tagged_members(dty.inner()).is_some() {
                 self.sum_eq_call(subject.clone(), &dty, tv, &tt, false)
+            } else if dty.inner() == &Ty::Str && tt.inner() == &Ty::Str {
+                // Strings by content, as `===` compares them. Compared as
+                // pointers, only a subject that was itself a literal ever
+                // matched: `switch (s.slice(0, 3))` fell through every case.
+                self.rt_call("ts_str_eq", vec![subject.clone(), tv], Ty::Bool, Repr::Int)
             } else {
                 RValue::Binary(BinOp::Eq, subject.clone(), tv)
             };
