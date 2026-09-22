@@ -80,6 +80,8 @@ void ts_gpu_set_bind_group_numbers(TsGpuValue *encoder, double index, TsGpuValue
 const char *tsi_gpu_load(void);
 TsGpuValue *tsi_gpu_device_blocking(const char *label);
 TsGpuValue *tsi_gpu_parent(TsGpuValue *value);
+TsGpuValue *tsi_gpu_texture_device(TsGpuValue *texture);
+void ts_gpu_inject_validation_error(TsGpuValue *value, TsString *message);
 void tsi_gpu_device_parts(TsGpuValue *device, void **instance, void **handle, void **queue);
 
 /// The `WGPUTexture` behind a texture handle, for the canvas that draws into

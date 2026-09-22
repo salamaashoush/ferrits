@@ -1949,6 +1949,26 @@ TsGpuValue *tsi_gpu_device_blocking(const char *label) {
   return device;
 }
 
+/// The device a texture belongs to, counted. A swapchain's texture answers
+/// the device its surface was configured with.
+TsGpuValue *tsi_gpu_texture_device(TsGpuValue *texture) {
+  require_gpu(texture, TSI_GPU_TEXTURE);
+  TsGpuValue *device = gpu_device(texture);
+  if (device->destroyed) tsi_throw_dom("InvalidStateError", "The WebGPU device is destroyed");
+  ts_gpu_dup(device);
+  return device;
+}
+
+/// A validation error raised on the device a value belongs to, which is how
+/// a check the standard makes on the device timeline reports rather than
+/// throws: it reaches an error scope or the uncaptured-error handler.
+void ts_gpu_inject_validation_error(TsGpuValue *value, TsString *message) {
+  if (!value || value == tsi_null || value->kind != TS_OBJ_GPU)
+    tsi_throw_named("TypeError", "Invalid WebGPU receiver");
+  gpu.DeviceInjectError(gpu_device(value)->handle.device, WGPUErrorType_Validation,
+      (WGPUStringView){tsi_bytes(message), (size_t)message->len});
+}
+
 /// What a value was made from, counted: a device's is its adapter.
 TsGpuValue *tsi_gpu_parent(TsGpuValue *value) {
   if (!value || value == tsi_null || value->kind != TS_OBJ_GPU || !value->parent)

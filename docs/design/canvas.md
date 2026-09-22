@@ -345,6 +345,42 @@ build carries; `transferToImageBitmap` is a snapshot and a clear;
 `createImageBitmap` crops, resizes, flips and unpremultiplies by drawing
 into a raster surface, one routine for every option.
 
+## WebGPU and the 2D context, on one device or two
+
+The standard joins the two surfaces in four places, and all four are built:
+`copyExternalImageToTexture` from any 2D image, an `OffscreenCanvas` with a
+`webgpu` context, `drawImage` of one, and `transferToImageBitmap` and
+`convertToBlob` of one. `tests/canvas/interop.ts` runs every one of them
+twice, on the canvas's device and on one the program requested.
+
+**One Skia context a device, not one a thread.** A Graphite image belongs to
+the recorder that made it, so `canvas.c` keeps a context for every
+`GPUDevice` a canvas has touched. Every `TsSkiaImage` records the context
+that owns it. `image_on` answers an image for any context: itself where it is
+already there, its pixels read back once and uploaded once where it is not.
+A texture a program rendered is wrapped as an image on its own device's
+context with `SkImages::WrapTexture`, and drawing it into a canvas on that
+device copies nothing.
+
+**A copy into a texture is a draw on the destination's device.** Skia wraps
+the destination as a surface and draws the image into it under `kSrc`,
+flipped by the matrix, and unpremultiplied, which the standard's default
+asks for and a premultiplying renderer cannot write directly, by a runtime
+colour filter that divides by alpha. Where Skia does not render to the
+format, a mip level other than nought, or anything else the wrap refuses,
+the pixels are read in the destination's own texel layout and written with
+`writeTexture`: Skia's colour types cover nine of the thirteen formats, and
+the other four are read as four floats and narrowed in TypeScript.
+
+`canvasDevice()` answers the device the canvases share, beyond the standard
+and named so: a program that does its WebGPU work there meets its canvases
+without a copy.
+
+**Graphite has no copy on write.** Its `makeImageSnapshot` copies every
+time, and a surface read back while a legacy snapshot is cached makes Skia
+warn. Snapshots go through `SkSurfaces::AsImageCopy`, and `drawImage` of a
+2D canvas keeps its copy until the surface's generation moves.
+
 ## The geometry under it
 
 `getTransform` answers a `DOMMatrix`, which is the Geometry Interfaces'
@@ -415,5 +451,3 @@ pointing at freed memory.
   two typed arrays; indexing one is a compile error today. It is refused by
   name at run time until the compiler indexes the union.
 - A canvas in `display-p3` or of `float16` pixels, both refused by name.
-- `getContext("webgpu")` on an `OffscreenCanvas` answers `null`: a WebGPU
-  context over a texture the canvas owns is not built.

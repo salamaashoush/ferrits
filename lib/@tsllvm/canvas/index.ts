@@ -13,8 +13,8 @@
 // compiler checks it against this file.
 
 import * as raw from "tsllvm:canvas/raw";
-import { GPUAdapterInfo, GPUDevice, GPUTextureUsage, gpu, type GPUCanvasContext,
-  type GPUTexture } from "tsllvm:webgpu";
+import { GPUAdapterInfo, GPUCanvasContext, GPUDevice, GPUTextureUsage, gpu,
+  type GPUExternalImageCopy, type GPUQueue, type GPUTexture } from "tsllvm:webgpu";
 import type { Window } from "tsllvm:window";
 import { DOMMatrix, type DOMMatrix2DInit, type DOMPointInit } from "tsllvm:geometry";
 import { parseColour, serialiseColour } from "./colour.ts";
@@ -833,6 +833,14 @@ class CanvasContextState {
     if (sy + sh > height) { const cut = sy + sh - height; sh -= cut; dh -= cut * scaleY; }
     if (sw <= 0 || sh <= 0) return;
     if (image instanceof OffscreenCanvas) {
+      // A WebGPU canvas is its texture, drawn where it is on the device the
+      // two share; a 2D one is its surface, snapshotted once until it
+      // changes.
+      if (image._isWebGPU()) {
+        const texture = image._image();
+        if (texture !== null) raw.drawImage(this._handle, texture, sx, sy, sw, sh, dx, dy, dw, dh);
+        return;
+      }
       const from = image._surfaceOrNull();
       if (from === null) return;
       raw.drawCanvas(this._handle, from, sx, sy, sw, sh, dx, dy, dw, dh);
@@ -953,11 +961,72 @@ function sourceHeight(image: CanvasImageSource): number {
 /// An image handle for a source, a canvas's being what it holds now. Null
 /// for a canvas with no context, which is a transparent picture.
 function imageHandle(image: CanvasImageSource): SkiaValue | null {
-  if (image instanceof OffscreenCanvas) {
-    const surface = image._surfaceOrNull();
-    return surface === null ? null : raw.snapshot(surface);
-  }
+  if (image instanceof OffscreenCanvas) return image._image();
   return image._live();
+}
+
+/// The texel layout `imageRead` answers for each format a copy writes, and
+/// the bytes in one texel. The four formats with no layout of Skia's own are
+/// read as four floats and narrowed by `narrowTexels`.
+const COPY_LAYOUTS: Record<string, number[]> = {
+  "rgba8unorm": [0, 4], "rgba8unorm-srgb": [0, 4], "bgra8unorm": [1, 4],
+  "bgra8unorm-srgb": [1, 4], "rgba16float": [2, 8], "rgba32float": [3, 16],
+  "r8unorm": [4, 1], "rg8unorm": [5, 2], "rgb10a2unorm": [6, 4],
+};
+
+/// Four floats a texel narrowed to the one or two channels, in 16 or 32
+/// bits, that `r16float`, `rg16float`, `r32float` and `rg32float` hold.
+function narrowTexels(rgba: Uint8Array, format: string, count: number): Uint8Array {
+  const floats = new Float32Array(rgba.buffer, rgba.byteOffset, count * 4);
+  const channels = format.startsWith("rg") ? 2 : 1;
+  if (format.endsWith("32float")) {
+    const out = new Float32Array(count * channels);
+    for (let i = 0; i < count; i++) {
+      for (let c = 0; c < channels; c++) out[i * channels + c] = floats[i * 4 + c]!;
+    }
+    return new Uint8Array(out.buffer);
+  }
+  const out = new Float16Array(count * channels);
+  for (let i = 0; i < count; i++) {
+    for (let c = 0; c < channels; c++) out[i * channels + c] = floats[i * 4 + c]!;
+  }
+  return new Uint8Array(out.buffer);
+}
+
+/// `copyExternalImageToTexture` for any image the 2D context has.
+///
+/// On the destination's own device Skia draws the image into the texture,
+/// which is one pass on the GPU and nothing through memory. Where it cannot,
+/// a texture on a device no canvas draws on or a format Skia does not render
+/// to, the pixels are read in the destination's own texel layout and written
+/// with `writeTexture`, which is the same bytes by a slower road.
+function copyImage(handle: SkiaValue, queue: GPUQueue, copy: GPUExternalImageCopy): void {
+  const texture = copy.texture;
+  const flip = copy.flipY ? 1 : 0;
+  const premultiply = copy.premultipliedAlpha ? 1 : 0;
+  const p3 = copy.displayP3 ? 1 : 0;
+  if (copy.mipLevel === 0 && copy.z === 0
+      && raw.copyToTexture(handle, texture._handle, copy.sourceX, copy.sourceY, copy.width,
+        copy.height, copy.x, copy.y, flip, premultiply, p3) !== 0) {
+    return;
+  }
+  const format = texture.format;
+  const layout = COPY_LAYOUTS[format];
+  let bytes: Uint8Array;
+  let texel: number;
+  if (layout !== undefined) {
+    bytes = raw.imageRead(handle, copy.sourceX, copy.sourceY, copy.width, copy.height,
+      layout[0]!, premultiply, flip, p3);
+    texel = layout[1]!;
+  } else {
+    const rgba = raw.imageRead(handle, copy.sourceX, copy.sourceY, copy.width, copy.height,
+      3, premultiply, flip, p3);
+    bytes = narrowTexels(rgba, format, copy.width * copy.height);
+    texel = (format.startsWith("rg") ? 2 : 1) * (format.endsWith("32float") ? 4 : 2);
+  }
+  queue.writeTexture({ texture, mipLevel: copy.mipLevel, origin: { x: copy.x, y: copy.y, z: copy.z } },
+    bytes, { bytesPerRow: copy.width * texel, rowsPerImage: copy.height },
+    [copy.width, copy.height, 1]);
 }
 
 /// What the standard's `TextMetrics` carries, filled by one call rather than
@@ -1096,6 +1165,10 @@ export class ImageBitmap {
     if (handle === null) throw domError("InvalidStateError", "that ImageBitmap is closed");
     return handle;
   }
+
+  _copyExternalImage(queue: GPUQueue, copy: GPUExternalImageCopy): void {
+    copyImage(this._live(), queue, copy);
+  }
 }
 
 export interface ImageDataSettings {
@@ -1158,6 +1231,10 @@ export class ImageData {
     this.height = rows;
     this.data = widthOrData;
   }
+
+  _copyExternalImage(queue: GPUQueue, copy: GPUExternalImageCopy): void {
+    copyImage(raw.imagePixels(this.data, this.width, this.height), queue, copy);
+  }
 }
 
 export type ImageOrientation = "from-image" | "flipY";
@@ -1194,11 +1271,10 @@ export async function createImageBitmap(image: ImageBitmapSource,
   } else if (image instanceof ImageBitmap) {
     handle = image._live();
   } else if (image instanceof OffscreenCanvas) {
-    const surface = image._surfaceOrNull();
     if (image.width === 0 || image.height === 0) {
       throw domError("InvalidStateError", "that canvas has no pixels");
     }
-    handle = surface === null ? raw.snapshot(image._surface()) : raw.snapshot(surface);
+    handle = image._imageOrTransparent();
   } else {
     handle = raw.image(await image.bytes());
   }
@@ -1412,6 +1488,7 @@ export class OffscreenCanvas {
   private _height: number;
   private _2d: OffscreenCanvasRenderingContext2D | null = null;
   private _bitmap: ImageBitmapRenderingContext | null = null;
+  private _gpu: GPUCanvasContext<OffscreenCanvas> | null = null;
   private _surfaceHandle: SkiaValue | null = null;
   private _raster = false;
   private _opaque = false;
@@ -1440,12 +1517,22 @@ export class OffscreenCanvas {
     OffscreenCanvasRenderingContext2D | null;
   getContext(contextId: "bitmaprenderer", options?: ImageBitmapRenderingContextSettings | null):
     ImageBitmapRenderingContext | null;
-  getContext(contextId: "webgl" | "webgl2" | "webgpu", options?: null): null;
+  getContext(contextId: "webgpu", options?: null): GPUCanvasContext<OffscreenCanvas> | null;
+  getContext(contextId: "webgl" | "webgl2", options?: null): null;
   // The implementation takes the 2D settings, of which the bitmap
   // renderer's one member is a part.
   getContext(contextId: OffscreenRenderingContextId,
       options?: CanvasRenderingContext2DSettings | null):
-      OffscreenCanvasRenderingContext2D | ImageBitmapRenderingContext | null {
+      OffscreenCanvasRenderingContext2D | ImageBitmapRenderingContext
+      | GPUCanvasContext<OffscreenCanvas> | null {
+    if (contextId === "webgpu") {
+      if (this._2d !== null || this._bitmap !== null) return null;
+      if (this._gpu !== null) return this._gpu;
+      const made = new GPUCanvasContext<OffscreenCanvas>(null, this, this);
+      this._gpu = made;
+      return made;
+    }
+    if (this._gpu !== null) return null;
     if (contextId === "2d") {
       if (this._bitmap !== null) return null;
       if (this._2d !== null) return this._2d;
@@ -1463,18 +1550,25 @@ export class OffscreenCanvas {
       this._bitmap = new ImageBitmapRenderingContext(this);
       return this._bitmap;
     }
-    // Neither WebGL is built, which is the answer a browser without it
-    // gives; a WebGPU context over an offscreen texture is not built yet.
+    // Neither WebGL is built, which is the answer a browser without it gives.
     return null;
   }
 
   /// What the canvas holds, as an image, leaving the canvas transparent.
   transferToImageBitmap(): ImageBitmap {
-    if (this._2d === null && this._bitmap === null) {
+    if (this._2d === null && this._bitmap === null && this._gpu === null) {
       throw domError("InvalidStateError", "this canvas has no context to transfer from");
     }
     if (this._width === 0 || this._height === 0) {
       throw domError("InvalidStateError", "this canvas has no pixels");
+    }
+    const gpuContext = this._gpu;
+    if (gpuContext !== null) {
+      // The texture goes with the bitmap and the context makes another,
+      // which is how the standard empties a WebGPU canvas.
+      const taken = new ImageBitmap(this._imageOrTransparent());
+      gpuContext._expire();
+      return taken;
     }
     return new ImageBitmap(raw.transfer(this._surface()));
   }
@@ -1488,7 +1582,10 @@ export class OffscreenCanvas {
     const asked = (options?.type ?? "image/png").toLowerCase();
     const kind = ENCODINGS[asked];
     const type = kind === undefined ? "image/png" : asked;
-    const bytes = raw.encode(this._surface(), kind ?? 0, options?.quality ?? Number.NaN);
+    const quality = options?.quality ?? Number.NaN;
+    const bytes = this._gpu !== null
+      ? raw.encodeImage(this._imageOrTransparent(), kind ?? 0, quality)
+      : raw.encode(this._surface(), kind ?? 0, quality);
     return new Blob([bytes], { type });
   }
 
@@ -1520,6 +1617,32 @@ export class OffscreenCanvas {
   /// transparent picture, which drawing it can skip.
   _surfaceOrNull(): SkiaValue | null {
     return this._surfaceHandle;
+  }
+
+  _isWebGPU(): boolean { return this._gpu !== null; }
+
+  /// What the canvas holds now as an image, or null for a canvas nothing has
+  /// drawn into. A WebGPU canvas's is its current texture, read where it is.
+  _image(): SkiaValue | null {
+    const gpuContext = this._gpu;
+    if (gpuContext !== null) {
+      const texture = gpuContext._offscreenTexture();
+      return texture === null ? null : raw.textureImage(texture._handle, gpuContext._opaque() ? 1 : 0);
+    }
+    const surface = this._surfaceHandle;
+    return surface === null ? null : raw.snapshot(surface);
+  }
+
+  /// The same, with a canvas nothing has drawn into answering its
+  /// transparent black rather than null.
+  _imageOrTransparent(): SkiaValue {
+    const image = this._image();
+    if (image !== null) return image;
+    return raw.snapshot(this._surface());
+  }
+
+  _copyExternalImage(queue: GPUQueue, copy: GPUExternalImageCopy): void {
+    copyImage(this._imageOrTransparent(), queue, copy);
   }
 
   /// A new size is a new bitmap, transparent, and a context back at its
@@ -1576,6 +1699,17 @@ export class CanvasSurface {
   get width(): number { return this._width; }
   get height(): number { return this._height; }
 
+  /// The frame's texture, for WebGPU work of the program's own that draws
+  /// into the same frame the 2D context does. The 2D drawing reaches the
+  /// device at `present`, after whatever the program submitted before it, so
+  /// a scene rendered and submitted between `begin` and `present` is under
+  /// the 2D context's drawing rather than over it.
+  get texture(): GPUTexture {
+    const texture = this._texture;
+    if (texture === null) throw domError("InvalidStateError", "no frame has begun");
+    return texture;
+  }
+
   /// The canvas for this frame, and the same context object every time.
   ///
   /// A page's `getContext("2d")` answers one object for the life of the
@@ -1607,14 +1741,26 @@ export class CanvasSurface {
   resized(): void { raw.forgetTextures(this._skia); }
 }
 
+/// The device every canvas on this thread draws on.
+///
+/// Beyond the standard, and named so: a page's WebGPU and its canvases meet
+/// only through copies. Here they meet on one device where a program asks for
+/// this one, so a texture it renders is drawn by a 2D context without a
+/// copy, and a 2D image copied into one of its textures is one draw on the
+/// GPU. Any other device works too, through memory.
+export function canvasDevice(): GPUDevice {
+  const skia = raw.sharedContext();
+  return new GPUDevice(raw.contextDevice(skia), "canvas", "",
+    new GPUAdapterInfo(raw.contextAdapter(skia)));
+}
+
 /// The 2D context of a window, with the WebGPU surface under it configured
 /// to be drawn into rather than rendered to by a pipeline. The device is the
 /// one every canvas on this thread shares, so an `OffscreenCanvas` drawn
 /// into beforehand can be drawn into the window.
 export async function getContext(window: Window): Promise<CanvasSurface> {
   const skia = raw.sharedContext();
-  const device = new GPUDevice(raw.contextDevice(skia), "canvas", "",
-    new GPUAdapterInfo(raw.contextAdapter(skia)));
+  const device = canvasDevice();
   const context = gpu.getContext(window);
   context.configure({
     device,

@@ -140,8 +140,8 @@ source, which `gpu` satisfies by accident and a member on the wrong class
 satisfies on purpose. It counted 256 members because it read lines, and
 `copyBufferToBuffer` is six of them.
 
-Two members are not on the interface the standard puts them on, and the
-check names both rather than passing over them. Each is held to existing by
+One member is not on the interface the standard puts it on, and the check
+names it rather than passing over it. It is held to existing by
 [tests/browser/webgpu.ts](../../tests/browser/webgpu.ts), which imports it;
 the exception fails if the IDL stops declaring the member or that file stops
 naming it, so the list cannot become a place a gap hides.
@@ -152,13 +152,29 @@ attributes beyond the two the fixtures cover, `[EnforceRange]` in
 `ranges.ts` and `[SameObject]` in `lost.ts`. Behaviour is the fixtures, and
 the CTS is what would hold the rest.
 
-Two members take a source only a page has, an `HTMLVideoElement`, a
-`VideoFrame`, an `ImageBitmap` or a canvas: `importExternalTexture` and
-`copyExternalImageToTexture`. Their handles are `JsValue`s, which a native
-build refuses to name at all, so they are `tsllvm:webgpu/browser` rather than
-methods on `GPUDevice` and `GPUQueue`. A native program that imports that
-specifier is told which one it reached for; one that imports `tsllvm:webgpu`
-never mentions a document.
+`importExternalTexture` takes a video, which only a page has, and its handle
+is a `JsValue`, which a native build refuses to name at all, so it is in
+`tsllvm:webgpu/browser` rather than on `GPUDevice`. A native program that
+imports that specifier is told what it reached for; one that imports
+`tsllvm:webgpu` never mentions a document. The page's
+`copyExternalImageToTexture` over a page's images is there too.
+
+**`GPUQueue.copyExternalImageToTexture` is on the queue natively**, over
+`tsllvm:canvas`'s `ImageBitmap`, `ImageData` and `OffscreenCanvas`. The
+source type is a structural interface each of the three meets, with a
+method that makes the copy: the copy is Skia's, and a program that never
+draws in two dimensions never links it. The queue makes the standard's
+checks, a throw for a source rectangle outside the image and a validation
+error on the device, through `DeviceInjectError`, for a destination without
+`RENDER_ATTACHMENT` and `COPY_DST`, not 2D, multisampled or of a format the
+standard does not list. `docs/design/canvas.md` has how the copy is made.
+
+**A `GPUCanvasContext` has two backings**: a window's swapchain, and for
+`OffscreenCanvas.getContext("webgpu")` a texture of the canvas's size the
+context makes on the configured device, with `COPY_SRC` and
+`TEXTURE_BINDING` added so a 2D context can draw it. The class is generic
+over its `canvas`, so a window's context answers the window and an
+offscreen one the canvas, each by identity.
 
 Four things the surface declares and refuses by name rather than answering
 approximately:

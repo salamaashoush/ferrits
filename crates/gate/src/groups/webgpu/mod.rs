@@ -22,7 +22,7 @@ use crate::sched::{Check, Outcome};
 pub const GROUP: &str = "webgpu";
 
 /// The same package over the browser's own `navigator.gpu`, which is also
-/// where the two members a desktop cannot name are held to existing.
+/// where the member a desktop cannot name is held to existing.
 const PAGE: &str = "tests/browser/webgpu.ts";
 
 /// `TSLLVM_DAWN_LIBRARY`, or the name the loader falls back to if the linker
@@ -66,20 +66,16 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
 }
 
 /// A member the package puts somewhere other than on the interface that
-/// declares it, and where it is checked instead. Neither of these two takes
-/// an argument a desktop has: an `HTMLVideoElement` and an `ImageBitmap` are
-/// a page's, and their handles are `JsValue`s that a native build refuses to
-/// name at all. So they are free functions in `tsllvm:webgpu/browser`, and
-/// the page fixture is what holds them to existing.
+/// declares it, and where it is checked instead. `importExternalTexture`
+/// takes a video, which only a page has, and its handle is a `JsValue` that a
+/// native build refuses to name at all. So it is a free function in
+/// `tsllvm:webgpu/browser`, and the page fixture is what holds it to
+/// existing. `copyExternalImageToTexture` is on `GPUQueue`: a desktop has
+/// `tsllvm:canvas`'s images to copy.
 const ELSEWHERE: &[idl::Elsewhere] = &[
     idl::Elsewhere {
         owner: "GPUDevice",
         member: "importExternalTexture",
-        why: "a free function in `tsllvm:webgpu/browser`, named by the page fixture",
-    },
-    idl::Elsewhere {
-        owner: "GPUQueue",
-        member: "copyExternalImageToTexture",
         why: "a free function in `tsllvm:webgpu/browser`, named by the page fixture",
     },
 ];

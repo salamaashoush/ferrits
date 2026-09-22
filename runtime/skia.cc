@@ -55,6 +55,7 @@
 #include "include/effects/SkGradient.h"
 #include "include/effects/SkColorMatrix.h"
 #include "include/effects/SkImageFilters.h"
+#include "include/effects/SkRuntimeEffect.h"
 #include "modules/skshaper/include/SkShaper.h"
 #include "modules/skshaper/include/SkShaper_factory.h"
 #include "modules/skshaper/include/SkShaper_harfbuzz.h"
@@ -92,6 +93,21 @@ struct TsSkiaContext {
   // configuration, so wrapping one is done once and looked up after: the
   // wrap allocates and the lookup does not.
   std::unordered_map<WGPUTexture, sk_sp<SkSurface>> wrapped;
+};
+
+/// A decoded image, which is `ImageBitmap` and what `drawImage` draws.
+///
+/// What is decoded is raster, and what Graphite draws is a texture, so the
+/// upload is kept beside it: an image drawn every frame is uploaded once.
+struct TsSkiaImage {
+  sk_sp<SkImage> image;
+  // The context whose device holds `image`, or null for pixels in memory. A
+  // Graphite image can only be drawn through the recorder that made it, so
+  // one on another device is read back once and uploaded there.
+  TsSkiaContext *owner = nullptr;
+  sk_sp<SkImage> raster;
+  sk_sp<SkImage> uploaded;
+  TsSkiaContext *uploadedFor = nullptr;
 };
 
 // One canvas's drawing state, which is the 2D context's own. Skia keeps the
@@ -145,8 +161,8 @@ struct TsSkiaSurface {
   // The last snapshot another canvas drew this one through, and its upload.
   // A surface answers the same image until it is drawn into again, so a
   // sprite sheet drawn every frame is snapshotted and uploaded once.
-  sk_sp<SkImage> snapshot;
-  sk_sp<SkImage> snapshotOnDevice;
+  TsSkiaImage snapshot;
+  uint32_t snapshotGeneration = 0;
   // The family the program asked for, kept because the shaper's fallback is
   // looked up relative to it rather than to whatever the last run resolved
   // to.
@@ -167,14 +183,6 @@ struct TsSkiaPath {
   SkPathFillType fillType = SkPathFillType::kWinding;
 };
 
-/// A decoded image, which is `ImageBitmap` and what `drawImage` draws.
-///
-/// What is decoded is raster, and what Graphite draws is a texture, so the
-/// upload is kept beside it: an image drawn every frame is uploaded once.
-struct TsSkiaImage {
-  sk_sp<SkImage> image;
-  sk_sp<SkImage> uploaded;
-};
 
 /// A `CanvasGradient` or a `CanvasPattern`, which the standard lets a
 /// program keep and go on adding stops to after it has been used.
@@ -187,7 +195,10 @@ struct TsSkiaPaint {
   double geometry[6] = {0, 0, 0, 0, 0, 0};
   std::vector<SkColor4f> colours;
   std::vector<float> stops;
-  sk_sp<SkImage> image;
+  // A pattern's image, carried with where it lives so that a pattern made on
+  // one device can fill a canvas on another.
+  TsSkiaImage source;
+  TsSkiaContext *builtFor = nullptr;
   SkTileMode tileX = SkTileMode::kRepeat;
   SkTileMode tileY = SkTileMode::kRepeat;
   // `CanvasPattern.setTransform`, which maps the pattern's own space onto the
@@ -331,8 +342,7 @@ int32_t ts_skia_surface_retarget(TsSkiaContext *context, TsSkiaSurface *s, WGPUT
   s->canvas->setMatrix(matrix);
   s->width = width;
   s->height = height;
-  s->snapshot = nullptr;
-  s->snapshotOnDevice = nullptr;
+  s->snapshot = TsSkiaImage();
   return 1;
 }
 
@@ -352,8 +362,7 @@ int32_t ts_skia_surface_resize(TsSkiaSurface *s, int32_t width, int32_t height) 
   s->canvas = s->surface->getCanvas();
   s->width = width;
   s->height = height;
-  s->snapshot = nullptr;
-  s->snapshotOnDevice = nullptr;
+  s->snapshot = TsSkiaImage();
   s->path.reset();
   return 1;
 }
@@ -445,9 +454,9 @@ void ts_skia_clear_rect(TsSkiaSurface *surface, double x, double y, double w, do
 /// `imageSmoothingEnabled` and `imageSmoothingQuality`, as one call: off is
 /// nearest, and the three qualities are the sampling the standard's words
 /// describe.
-static sk_sp<SkShader> shader_of(skgpu::graphite::Recorder *recorder, TsSkiaPaint *paint,
+static sk_sp<SkShader> shader_of(TsSkiaContext *context, TsSkiaPaint *paint,
     const SkSamplingOptions &sampling);
-static skgpu::graphite::Recorder *recorder_for(TsSkiaSurface *s);
+static TsSkiaContext *context_for(TsSkiaSurface *s);
 
 void ts_skia_set_smoothing(TsSkiaSurface *surface, int32_t enabled, int32_t quality) {
   if (!surface) return;
@@ -461,11 +470,11 @@ void ts_skia_set_smoothing(TsSkiaSurface *surface, int32_t enabled, int32_t qual
     surface->sampling = SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone);
   }
   if (surface->fillPaint && surface->fillPaint->kind == 3) {
-    surface->fill.setShader(shader_of(recorder_for(surface), surface->fillPaint, surface->sampling));
+    surface->fill.setShader(shader_of(context_for(surface), surface->fillPaint, surface->sampling));
   }
   if (surface->strokePaint && surface->strokePaint->kind == 3) {
     surface->stroke.setShader(
-        shader_of(recorder_for(surface), surface->strokePaint, surface->sampling));
+        shader_of(context_for(surface), surface->strokePaint, surface->sampling));
   }
 }
 
@@ -1305,7 +1314,8 @@ TsSkiaPaint *ts_skia_paint_pattern(TsSkiaImage *image, int32_t repeat) {
   if (!image || !image->image) return nullptr;
   TsSkiaPaint *paint = new TsSkiaPaint();
   paint->kind = 3;
-  paint->image = image->image;
+  paint->source.image = image->image;
+  paint->source.owner = image->owner;
   // The standard's four repetitions, as two tile modes: `repeat-x` tiles
   // across and clamps down, and `no-repeat` clamps both ways.
   paint->tileX = (repeat == 2 || repeat == 3) ? SkTileMode::kDecal : SkTileMode::kRepeat;
@@ -1342,42 +1352,68 @@ void ts_skia_paint_stop(TsSkiaPaint *paint, double offset, uint32_t colour) {
 /// The shader a paint comes to, built on first use and kept until a stop
 /// moves. A gradient with no stops paints nothing, which is the standard's
 /// answer too.
-/// The image as the device holds it, uploaded on first use.
-///
-/// A raster image handed to a Graphite canvas is dropped with
-/// `Couldn't convert SkImage to a Graphite-backed representation`, so the
-/// conversion is here rather than being a warning the caller cannot act on.
-static const sk_sp<SkImage> &gpu_image(skgpu::graphite::Recorder *recorder,
-    TsSkiaImage *image) {
-  if (!image->uploaded && recorder && image->image) {
-    sk_sp<SkImage> texture = SkImages::TextureFromImage(recorder, image->image.get(), {});
-    image->uploaded = texture ? std::move(texture) : image->image;
+static bool read_back(TsSkiaContext *context, const SkImage *image, const SkSurface *surface,
+    const SkImageInfo &info, const SkIRect &rect, void *out, size_t rowBytes);
+
+/// The image's pixels in memory: the image itself where it is raster, and
+/// otherwise read back from its device once and kept.
+static sk_sp<SkImage> raster_of(TsSkiaImage *image) {
+  if (!image || !image->image) return nullptr;
+  if (!image->image->isTextureBacked()) return image->image;
+  if (image->raster) return image->raster;
+  if (!image->owner) return nullptr;
+  const SkImageInfo info = SkImageInfo::Make(image->image->width(), image->image->height(),
+      kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  SkBitmap bitmap;
+  if (!bitmap.tryAllocPixels(info)) return nullptr;
+  if (!read_back(image->owner, image->image.get(), nullptr, info, info.bounds(), bitmap.getPixels(),
+          bitmap.rowBytes())) {
+    return nullptr;
   }
-  return image->uploaded ? image->uploaded : image->image;
+  bitmap.setImmutable();
+  image->raster = bitmap.asImage();
+  return image->raster;
 }
 
-static sk_sp<SkShader> shader_of(skgpu::graphite::Recorder *recorder, TsSkiaPaint *paint,
+/// The image as a canvas drawing through `context` can use it, or in memory
+/// where `context` is null.
+///
+/// On the device that made it, the image is used as it is. Anywhere else it
+/// goes through memory once, and is uploaded to the device drawing it once:
+/// a raster image handed to a Graphite canvas is dropped with `Couldn't
+/// convert SkImage to a Graphite-backed representation`, and a Graphite image
+/// handed to another device's recorder is not a texture that device has.
+static sk_sp<SkImage> image_on(TsSkiaContext *context, TsSkiaImage *image) {
+  if (!image || !image->image) return nullptr;
+  if (!context) return raster_of(image);
+  if (image->image->isTextureBacked() && image->owner == context) return image->image;
+  if (image->uploaded && image->uploadedFor == context) return image->uploaded;
+  sk_sp<SkImage> base = raster_of(image);
+  if (!base) return nullptr;
+  sk_sp<SkImage> texture = SkImages::TextureFromImage(context->recorder.get(), base.get(), {});
+  image->uploaded = texture ? std::move(texture) : base;
+  image->uploadedFor = context;
+  return image->uploaded;
+}
+
+static sk_sp<SkShader> shader_of(TsSkiaContext *context, TsSkiaPaint *paint,
     const SkSamplingOptions &sampling) {
   if (!paint) return nullptr;
-  if (paint->kind == 3 && !recorder) {
-    // A canvas in memory samples the image where it is, and a pattern kept
-    // for both kinds of canvas builds for whichever drew with it last.
-    if (!paint->image || paint->image->isTextureBacked()) return nullptr;
-    return paint->image->makeShader(paint->tileX, paint->tileY, sampling, &paint->local);
-  }
-  if (paint->kind == 3 && paint->built && !(paint->builtSampling == sampling)) {
-    paint->built = nullptr;
-  }
-  if (paint->built) return paint->built;
   if (paint->kind == 3) {
-    if (!paint->image) return nullptr;
-    sk_sp<SkImage> on_device = recorder
-        ? SkImages::TextureFromImage(recorder, paint->image.get(), {}) : nullptr;
-    paint->built = (on_device ? on_device : paint->image)->makeShader(
-        paint->tileX, paint->tileY, sampling, &paint->local);
+    // A pattern's shader depends on where its image is and on the context's
+    // smoothing, so it is built again when either changes.
+    if (paint->built && (paint->builtFor != context || !(paint->builtSampling == sampling))) {
+      paint->built = nullptr;
+    }
+    if (paint->built) return paint->built;
+    sk_sp<SkImage> image = image_on(context, &paint->source);
+    if (!image) return nullptr;
+    paint->built = image->makeShader(paint->tileX, paint->tileY, sampling, &paint->local);
     paint->builtSampling = sampling;
+    paint->builtFor = context;
     return paint->built;
   }
+  if (paint->built) return paint->built;
   if (paint->colours.empty()) return nullptr;
   const SkGradient::Colors colours(
       SkSpan<const SkColor4f>(paint->colours.data(), paint->colours.size()),
@@ -1412,15 +1448,15 @@ static sk_sp<SkShader> shader_of(skgpu::graphite::Recorder *recorder, TsSkiaPain
   return paint->built;
 }
 
-/// The recorder a surface draws through, which a canvas in memory has none of.
-static skgpu::graphite::Recorder *recorder_for(TsSkiaSurface *s) {
-  return s->owner && !s->raster ? s->owner->recorder.get() : nullptr;
+/// The context a surface draws through, which a canvas in memory has none of.
+static TsSkiaContext *context_for(TsSkiaSurface *s) {
+  return s->raster ? nullptr : s->owner;
 }
 
 void ts_skia_set_fill_paint(TsSkiaSurface *s, TsSkiaPaint *paint) {
   if (!s) return;
   s->fillPaint = paint;
-  s->fill.setShader(shader_of(recorder_for(s), paint, s->sampling));
+  s->fill.setShader(shader_of(context_for(s), paint, s->sampling));
   // A shader paints its own colours, so what is left of the paint's colour
   // is the alpha, which is where `globalAlpha` still has to reach.
   s->fillColour = 0xff000000;
@@ -1430,7 +1466,7 @@ void ts_skia_set_fill_paint(TsSkiaSurface *s, TsSkiaPaint *paint) {
 void ts_skia_set_stroke_paint(TsSkiaSurface *s, TsSkiaPaint *paint) {
   if (!s) return;
   s->strokePaint = paint;
-  s->stroke.setShader(shader_of(recorder_for(s), paint, s->sampling));
+  s->stroke.setShader(shader_of(context_for(s), paint, s->sampling));
   s->strokeColour = 0xff000000;
   apply_alpha(s);
 }
@@ -1636,25 +1672,9 @@ int32_t ts_skia_read_pixels_f16(TsSkiaSurface *s, int32_t x, int32_t y, int32_t 
   return read_surface(s, x, y, width, height, kRGBA_F16_SkColorType, out);
 }
 
-/// An image as the canvas drawing it can use it: on the device for a canvas
-/// on the device, uploaded once and kept, and in memory for a canvas in
-/// memory, read back once and kept.
+/// An image as the canvas drawing it can use it.
 static sk_sp<SkImage> image_for(TsSkiaSurface *s, TsSkiaImage *image) {
-  if (!image || !image->image) return nullptr;
-  if (!s->raster) return gpu_image(s->owner ? s->owner->recorder.get() : nullptr, image);
-  if (!image->image->isTextureBacked()) return image->image;
-  if (image->uploaded && !image->uploaded->isTextureBacked()) return image->uploaded;
-  const SkImageInfo info = SkImageInfo::Make(image->image->width(), image->image->height(),
-      kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
-  SkBitmap bitmap;
-  if (!bitmap.tryAllocPixels(info)) return nullptr;
-  if (!read_back(s->owner, image->image.get(), nullptr, info, info.bounds(), bitmap.getPixels(),
-          bitmap.rowBytes())) {
-    return nullptr;
-  }
-  bitmap.setImmutable();
-  image->uploaded = bitmap.asImage();
-  return image->uploaded;
+  return image_on(context_for(s), image);
 }
 
 // ---- canvases off the screen ----------------------------------------
@@ -1679,15 +1699,28 @@ TsSkiaSurface *ts_skia_surface_offscreen(TsSkiaContext *context, int32_t width, 
   return new_surface(context, std::move(surface), width, height, raster != 0);
 }
 
+/// A copy of what a surface holds.
+///
+/// Graphite has no copy on write: its `makeImageSnapshot` always copies, and
+/// mixing it with the read-back path, which reads the surface in place, is
+/// what Skia warns about. So a surface on the device is copied through the
+/// explicit API, and the caller keeps the copy for as long as the surface's
+/// generation says nothing has been drawn into it since.
+static sk_sp<SkImage> copy_of(TsSkiaSurface *s) {
+  if (s->raster) return s->surface->makeImageSnapshot();
+  return SkSurfaces::AsImageCopy(s->surface);
+}
+
 /// What the canvas holds now, as an image that does not change when the
 /// canvas is drawn into again. `transferToImageBitmap` and `createImageBitmap`
 /// both answer one of these.
 TsSkiaImage *ts_skia_surface_snapshot(TsSkiaSurface *s) {
   if (!s || !s->surface) return nullptr;
-  sk_sp<SkImage> image = s->surface->makeImageSnapshot();
+  sk_sp<SkImage> image = copy_of(s);
   if (!image) return nullptr;
   TsSkiaImage *out = new TsSkiaImage();
   out->image = std::move(image);
+  out->owner = context_for(s);
   return out;
 }
 
@@ -1698,22 +1731,16 @@ TsSkiaImage *ts_skia_surface_snapshot(TsSkiaSurface *s) {
 void ts_skia_draw_surface(TsSkiaSurface *s, TsSkiaSurface *from, double sx, double sy,
     double sw, double sh, double dx, double dy, double dw, double dh) {
   if (!s || !s->canvas || !from || !from->surface) return;
-  sk_sp<SkImage> now = from->surface->makeImageSnapshot();
-  if (!now) return;
-  if (now != from->snapshot) {
-    from->snapshot = now;
-    from->snapshotOnDevice = nullptr;
+  const uint32_t generation = from->surface->generationID();
+  if (!from->snapshot.image || generation != from->snapshotGeneration) {
+    sk_sp<SkImage> now = copy_of(from);
+    if (!now) return;
+    from->snapshot = TsSkiaImage();
+    from->snapshot.image = std::move(now);
+    from->snapshot.owner = context_for(from);
+    from->snapshotGeneration = from->surface->generationID();
   }
-  if (s->raster == from->raster) {
-    draw_image_rect(s, from->snapshot, sx, sy, sw, sh, dx, dy, dw, dh);
-    return;
-  }
-  if (!from->snapshotOnDevice) {
-    TsSkiaImage held;
-    held.image = from->snapshot;
-    from->snapshotOnDevice = image_for(s, &held);
-  }
-  draw_image_rect(s, from->snapshotOnDevice, sx, sy, sw, sh, dx, dy, dw, dh);
+  draw_image_rect(s, image_for(s, &from->snapshot), sx, sy, sw, sh, dx, dy, dw, dh);
 }
 
 /// `transferToImageBitmap`: the pixels leave as an image and the canvas is
@@ -1744,20 +1771,10 @@ void ts_skia_surface_show(TsSkiaSurface *s, TsSkiaImage *image) {
       SkSamplingOptions(SkFilterMode::kLinear), &paint);
 }
 
-/// A file's bytes for what the canvas holds: `convertToBlob` and `toDataURL`.
-/// `type` is 0 for PNG, 1 for JPEG and 2 for WebP, and `quality` is the
-/// standard's nought to one, or NaN for the encoder's own default.
-void *ts_skia_surface_encode(TsSkiaSurface *s, int32_t type, double quality) {
-  if (!s || !s->surface) return nullptr;
-  const SkImageInfo info = SkImageInfo::Make(s->width, s->height, kRGBA_8888_SkColorType,
-      kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
-  SkBitmap bitmap;
-  if (!bitmap.tryAllocPixels(info)) return nullptr;
-  if (!read_surface(s, 0, 0, s->width, s->height, kRGBA_8888_SkColorType, bitmap.getPixels())) {
-    return nullptr;
-  }
-  SkPixmap pixels;
-  if (!bitmap.peekPixels(&pixels)) return nullptr;
+/// A PNG, JPEG or WebP file's bytes for pixels in memory. `type` is 0 for
+/// PNG, 1 for JPEG and 2 for WebP, and `quality` is the standard's nought to
+/// one, or NaN for the encoder's own default.
+static void *encode_pixels(const SkPixmap &pixels, int32_t type, double quality) {
   const bool given = !std::isnan(quality) && quality >= 0 && quality <= 1;
   sk_sp<SkData> data;
   if (type == 1) {
@@ -1777,6 +1794,33 @@ void *ts_skia_surface_encode(TsSkiaSurface *s, int32_t type, double quality) {
     data = SkPngEncoder::Encode(pixels, {});
   }
   return data ? data.release() : nullptr;
+}
+
+/// A file's bytes for what the canvas holds: `convertToBlob` and `toDataURL`.
+void *ts_skia_surface_encode(TsSkiaSurface *s, int32_t type, double quality) {
+  if (!s || !s->surface) return nullptr;
+  const SkImageInfo info = SkImageInfo::Make(s->width, s->height, kRGBA_8888_SkColorType,
+      kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  SkBitmap bitmap;
+  if (!bitmap.tryAllocPixels(info)) return nullptr;
+  if (!read_surface(s, 0, 0, s->width, s->height, kRGBA_8888_SkColorType, bitmap.getPixels())) {
+    return nullptr;
+  }
+  SkPixmap pixels;
+  if (!bitmap.peekPixels(&pixels)) return nullptr;
+  return encode_pixels(pixels, type, quality);
+}
+
+/// The same for an image: a WebGPU canvas's texture, which has no surface.
+void *ts_skia_image_encode(TsSkiaImage *image, int32_t type, double quality) {
+  sk_sp<SkImage> source = raster_of(image);
+  if (!source) return nullptr;
+  const SkImageInfo info = SkImageInfo::Make(source->width(), source->height(),
+      kRGBA_8888_SkColorType, kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  SkBitmap bitmap;
+  if (!bitmap.tryAllocPixels(info)) return nullptr;
+  if (!source->readPixels(nullptr, bitmap.pixmap(), 0, 0)) return nullptr;
+  return encode_pixels(bitmap.pixmap(), type, quality);
 }
 
 size_t ts_skia_data_size(void *data) {
@@ -1800,14 +1844,9 @@ TsSkiaImage *ts_skia_image_derive(TsSkiaContext *context, TsSkiaImage *image, do
     double sy, double sw, double sh, int32_t width, int32_t height, int32_t flip,
     int32_t quality, int32_t premultiply) {
   if (!image || !image->image || width <= 0 || height <= 0) return nullptr;
-  sk_sp<SkImage> source = image->image;
-  if (source->isTextureBacked()) {
-    TsSkiaSurface probe;
-    probe.owner = context;
-    probe.raster = true;
-    source = image_for(&probe, image);
-    if (!source) return nullptr;
-  }
+  (void)context;
+  sk_sp<SkImage> source = raster_of(image);
+  if (!source) return nullptr;
   const SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
       premultiply == 0 ? kUnpremul_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
   sk_sp<SkSurface> surface = SkSurfaces::Raster(info.makeAlphaType(kPremul_SkAlphaType));
@@ -1829,6 +1868,111 @@ TsSkiaImage *ts_skia_image_derive(TsSkiaContext *context, TsSkiaImage *image, do
   TsSkiaImage *out = new TsSkiaImage();
   out->image = surface->makeImageSnapshot();
   return out->image ? out : (delete out, nullptr);
+}
+
+// ---- WebGPU and the 2D context, on one device --------------------------
+//
+// A WebGPU texture is an image the 2D context can draw, and a 2D image is
+// what `copyExternalImageToTexture` puts into a WebGPU texture. Where the two
+// are on one device neither goes through memory: a texture is wrapped as an
+// image on that device's recorder, and a copy is Skia drawing into the
+// destination texture. Where they are not, the image is read back once.
+
+/// A WebGPU texture as an image the context can draw. `opaque` is a canvas
+/// configured with `alphaMode: "opaque"`, whose alpha the standard ignores.
+TsSkiaImage *ts_skia_image_from_texture(TsSkiaContext *context, WGPUTexture texture,
+    int32_t opaque) {
+  if (!context || !texture) return nullptr;
+  skgpu::graphite::BackendTexture backend = skgpu::graphite::BackendTextures::MakeDawn(texture);
+  sk_sp<SkImage> image = SkImages::WrapTexture(context->recorder.get(), backend,
+      opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB(),
+      skgpu::Origin::kTopLeft, SkImages::GenerateMipmapsFromBase::kNo);
+  if (!image) return nullptr;
+  TsSkiaImage *out = new TsSkiaImage();
+  out->image = std::move(image);
+  out->owner = context;
+  return out;
+}
+
+/// What a premultiplied colour's channels are unpremultiplied, written as
+/// though it were premultiplied: the destination of a copy the standard asks
+/// for unpremultiplied is a texture, and Skia renders premultiplied.
+static sk_sp<SkColorFilter> unpremultiply() {
+  static sk_sp<SkRuntimeEffect> effect = SkRuntimeEffect::MakeForColorFilter(SkString(
+      "half4 main(half4 c) { return c.a > 0 ? half4(c.rgb / c.a, c.a) : half4(0); }")).effect;
+  return effect ? effect->makeColorFilter(SkData::MakeEmpty()) : nullptr;
+}
+
+static sk_sp<SkColorSpace> space_of(int32_t displayP3) {
+  return displayP3 ? SkColorSpace::MakeRGB(SkNamedTransferFn::kSRGB, SkNamedGamut::kDisplayP3)
+                   : SkColorSpace::MakeSRGB();
+}
+
+/// `copyExternalImageToTexture` on the device: `(sx, sy, width, height)` of
+/// the image drawn at `(dx, dy)` of mip level 0 of `destination`, flipped and
+/// unpremultiplied as asked, replacing what was there.
+///
+/// Answers 0 where this path cannot do it, which is a texture format Skia
+/// does not render to: the caller then takes the copy through memory.
+int32_t ts_skia_copy_to_texture(TsSkiaContext *context, TsSkiaImage *image, WGPUTexture destination,
+    double sx, double sy, int32_t width, int32_t height, double dx, double dy, int32_t flip,
+    int32_t premultiply, int32_t displayP3) {
+  if (!context || !image || !destination || width <= 0 || height <= 0) return 0;
+  skgpu::graphite::BackendTexture backend = skgpu::graphite::BackendTextures::MakeDawn(destination);
+  sk_sp<SkSurface> surface = SkSurfaces::WrapBackendTexture(context->recorder.get(), backend,
+      space_of(displayP3), nullptr);
+  if (!surface) return 0;
+  sk_sp<SkImage> source = image_on(context, image);
+  if (!source) return 0;
+  SkCanvas *canvas = surface->getCanvas();
+  const SkRect target = SkRect::MakeXYWH(dx, dy, width, height);
+  canvas->clipRect(target);
+  if (flip) {
+    canvas->translate(0, static_cast<SkScalar>(2 * dy + height));
+    canvas->scale(1, -1);
+  }
+  SkPaint paint;
+  paint.setBlendMode(SkBlendMode::kSrc);
+  if (!premultiply && source->alphaType() != kOpaque_SkAlphaType) {
+    paint.setColorFilter(unpremultiply());
+  }
+  canvas->drawImageRect(source, SkRect::MakeXYWH(sx, sy, width, height), target,
+      SkSamplingOptions(SkFilterMode::kNearest), &paint, SkCanvas::kStrict_SrcRectConstraint);
+  surface.reset();
+  return ts_skia_flush(context);
+}
+
+/// Part of an image as pixels in memory, in the layout a texture of one of
+/// the formats `copyExternalImageToTexture` takes wants them: `type` is 0 for
+/// RGBA8, 1 BGRA8, 2 RGBA16F, 3 RGBA32F, 4 R8, 5 RG8 and 6 RGB10A2. The copy
+/// through memory, where the destination is on another device or in a format
+/// the device path does not render to.
+int32_t ts_skia_image_read(TsSkiaImage *image, double sx, double sy, int32_t width,
+    int32_t height, int32_t type, int32_t premultiply, int32_t flip, int32_t displayP3,
+    void *out, size_t rowBytes) {
+  static const SkColorType TYPES[] = {
+    kRGBA_8888_SkColorType, kBGRA_8888_SkColorType, kRGBA_F16_SkColorType,
+    kRGBA_F32_SkColorType, kR8_unorm_SkColorType, kR8G8_unorm_SkColorType,
+    kRGBA_1010102_SkColorType,
+  };
+  if (!image || !out || width <= 0 || height <= 0 || type < 0 || type > 6) return 0;
+  sk_sp<SkImage> source = raster_of(image);
+  if (!source) return 0;
+  const SkImageInfo info = SkImageInfo::Make(width, height, TYPES[type],
+      premultiply ? kPremul_SkAlphaType : kUnpremul_SkAlphaType, space_of(displayP3));
+  if (!source->readPixels(nullptr, info, out, rowBytes, static_cast<int>(sx), static_cast<int>(sy))) {
+    return 0;
+  }
+  if (flip) {
+    std::vector<uint8_t> row(rowBytes);
+    uint8_t *bytes = static_cast<uint8_t *>(out);
+    for (int32_t top = 0, bottom = height - 1; top < bottom; top++, bottom--) {
+      memcpy(row.data(), bytes + top * rowBytes, rowBytes);
+      memcpy(bytes + top * rowBytes, bytes + bottom * rowBytes, rowBytes);
+      memcpy(bytes + bottom * rowBytes, row.data(), rowBytes);
+    }
+  }
+  return 1;
 }
 
 }  // extern "C"

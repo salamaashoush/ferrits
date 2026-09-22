@@ -8,8 +8,16 @@
 
 import * as raw from "tsllvm:webgpu/raw";
 import { GPUExternalTexture, type GPUDevice, type GPUQueue, type GPUExtent3D,
-  type GPUExternalTextureDescriptor, type GPUCopyExternalImageSourceInfo,
+  type GPUExternalTextureDescriptor, type GPUImageSource, type GPUOrigin2D,
   type GPUCopyExternalImageDestInfo } from "./index";
+
+/// The page's half of `GPUCopyExternalImageSourceInfo`: its source is a
+/// page's image, video or canvas, by handle.
+export interface GPUCopyExternalPageImageSourceInfo {
+  source: GPUImageSource;
+  origin?: GPUOrigin2D;
+  flipY?: boolean;
+}
 
 function size32(value: number): number {
   const result = Math.trunc(value);
@@ -27,7 +35,7 @@ export function importExternalTexture(device: GPUDevice,
 }
 
 export function copyExternalImageToTexture(queue: GPUQueue,
-    source: GPUCopyExternalImageSourceInfo, destination: GPUCopyExternalImageDestInfo,
+    source: GPUCopyExternalPageImageSourceInfo, destination: GPUCopyExternalImageDestInfo,
     copySize: GPUExtent3D): void {
   let x = 0, y = 0;
   const origin = source.origin;

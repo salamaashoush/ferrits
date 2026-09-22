@@ -133,6 +133,13 @@ void ts_canvas_show(TsSkiaValue *surface, TsSkiaValue *image);
 void ts_canvas_draw_canvas(TsSkiaValue *surface, TsSkiaValue *from, double sx, double sy,
     double sw, double sh, double dx, double dy, double dw, double dh);
 TsArray *ts_canvas_encode(TsSkiaValue *surface, double type, double quality);
+TsArray *ts_canvas_encode_image(TsSkiaValue *image, double type, double quality);
+TsSkiaValue *ts_canvas_texture_image(TsGpuValue *texture, double opaque);
+double ts_canvas_copy_to_texture(TsSkiaValue *image, TsGpuValue *texture, double sx, double sy,
+    double width, double height, double dx, double dy, double flip, double premultiply,
+    double displayP3);
+TsArray *ts_canvas_image_read(TsSkiaValue *image, double sx, double sy, double width,
+    double height, double type, double premultiply, double flip, double displayP3);
 TsSkiaValue *ts_canvas_image_derive(TsSkiaValue *context, TsSkiaValue *image, TsArray *crop,
     double width, double height, double flip, double quality, double premultiply);
 

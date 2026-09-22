@@ -85,6 +85,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_gpu_compute_pipeline", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_gpu_compute_group", "void", &["ptr", "double", "ptr", "ptr", "double", "double", "i32"], Flag::LOOP),
     rt("ts_gpu_set_bind_group", "void", &["ptr", "double", "ptr", "ptr", "double", "double", "i32"], Flag::LOOP),
+    rt("ts_gpu_inject_validation_error", "void", &["ptr", "ptr"], Flag::LOOP),
     rt("ts_gpu_set_bind_group_numbers", "void", &["ptr", "double", "ptr", "ptr", "double", "double"], Flag::LOOP),
     rt("ts_gpu_dispatch", "void", &["ptr", "double", "double", "double"], Flag::LOOP),
     rt("ts_gpu_dispatch_indirect", "void", &["ptr", "ptr", "double"], Flag::LOOP),

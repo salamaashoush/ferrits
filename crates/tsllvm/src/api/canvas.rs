@@ -178,6 +178,18 @@ members! {
             Lower::Rt("ts_canvas_draw_canvas",
                 &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
         fn encode(SkiaValue, Num, Num) -> Bytes = Lower::Rt("ts_canvas_encode", &[At(0), At(1), At(2)]);
+        fn encodeImage(SkiaValue, Num, Num) -> Bytes =
+            Lower::Rt("ts_canvas_encode_image", &[At(0), At(1), At(2)]);
+        // A WebGPU texture as an image, a copy into one, and an image's
+        // pixels in a texel layout: where the 2D context and WebGPU meet.
+        fn textureImage(GPUValue, Num) -> SkiaValue =
+            Lower::Rt("ts_canvas_texture_image", &[At(0), At(1)]);
+        fn copyToTexture(SkiaValue, GPUValue, Num, Num, Num, Num, Num, Num, Num, Num, Num) -> Num =
+            Lower::Rt("ts_canvas_copy_to_texture",
+                &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9), At(10)]);
+        fn imageRead(SkiaValue, Num, Num, Num, Num, Num, Num, Num, Num) -> Bytes =
+            Lower::Rt("ts_canvas_image_read",
+                &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8)]);
         fn imageDerive(SkiaValue, SkiaValue, (Prim<F64>), Num, Num, Num, Num, Num) -> SkiaValue =
             Lower::Rt("ts_canvas_image_derive",
                 &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);

@@ -690,6 +690,17 @@ void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group,
   else ts_gpu_render_set_group(encoder, index, group, offsets, start, length, given);
 }
 
+/// A device-timeline validation error. A page's WebGPU has no way to raise
+/// one from outside the implementation, and the one caller, a native
+/// `copyExternalImageToTexture` over a `tsllvm:canvas` source, has no source
+/// a page can hold, so reaching this is a program built for the wrong target.
+_Noreturn void ts_gpu_inject_validation_error(TsGpuValue *value, TsString *message) {
+  (void)value;
+  (void)message;
+  tsi_throw_dom("NotSupportedError",
+      "a validation error cannot be raised on a page's WebGPU device from here");
+}
+
 /// `setBindGroup` handed a `number[]`: the page's `setBindGroup` takes the
 /// words, so they are converted here with the check every `unsigned long`
 /// gets, into a buffer the call reads from.

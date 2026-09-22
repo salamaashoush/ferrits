@@ -68,6 +68,9 @@ export interface GPUCanvasConfiguration {
 // The window a context presents to: `@tsllvm/window`'s `Window` is one, and
 // the browser bridge resolves the same id to the canvas its host owns.
 export interface GPUCanvasTarget { readonly id: number; }
+// A canvas that is not a window, whose context draws into a texture of the
+// canvas's size that the context makes: `tsllvm:canvas`'s `OffscreenCanvas`.
+export interface GPUOffscreenCanvasTarget { readonly width: number; readonly height: number; }
 export interface GPUBufferBindingLayout {
   type?: GPUBufferBindingType; hasDynamicOffset?: boolean; minBindingSize?: number;
 }
@@ -100,8 +103,28 @@ export interface GPUExternalTextureDescriptor extends GPUObjectDescriptorBase {
 }
 export interface GPUOrigin2DDict { x?: number; y?: number; }
 export type GPUOrigin2D = number[] | GPUOrigin2DDict;
+// An image a desktop program can copy into a texture: `tsllvm:canvas`'s
+// `ImageBitmap`, `ImageData` and `OffscreenCanvas` are each one, and each
+// knows where its pixels are. The copy is theirs to make because what makes
+// it is Skia, which a program that never draws in two dimensions never links.
+export interface GPUCopyExternalImageSource {
+  readonly width: number;
+  readonly height: number;
+  _copyExternalImage(queue: GPUQueue, copy: GPUExternalImageCopy): void;
+}
+// A copy the queue has checked, with every coordinate resolved.
+export interface GPUExternalImageCopy {
+  texture: GPUTexture;
+  sourceX: number; sourceY: number;
+  width: number; height: number;
+  x: number; y: number; z: number;
+  mipLevel: number;
+  flipY: boolean;
+  premultipliedAlpha: boolean;
+  displayP3: boolean;
+}
 export interface GPUCopyExternalImageSourceInfo {
-  source: GPUImageSource;
+  source: GPUCopyExternalImageSource;
   origin?: GPUOrigin2D;
   flipY?: boolean;
 }
@@ -405,6 +428,13 @@ function renderPass(descriptor: GPURenderPassDescriptor): RawPass {
     occlusionQuerySet: descriptor.occlusionQuerySet?._handle, timestampWrites: timestampWrites(descriptor.timestampWrites) };
 }
 
+// The formats the standard lets `copyExternalImageToTexture` write.
+const EXTERNAL_COPY_FORMATS: string[] = [
+  "r8unorm", "r16float", "r32float", "rg8unorm", "rg16float", "rg32float", "rgba8unorm",
+  "rgba8unorm-srgb", "bgra8unorm", "bgra8unorm-srgb", "rgb10a2unorm", "rgba16float",
+  "rgba32float",
+];
+
 function extent3D(value: GPUExtent3D): { width: number; height: number; depthOrArrayLayers: number } {
   if (Array.isArray(value)) {
     if (value.length < 1 || value.length > 3) throw new TypeError("GPUExtent3D needs one to three coordinates");
@@ -547,7 +577,7 @@ export class GPU {
   }
 
   getContext(target: GPUCanvasTarget): GPUCanvasContext {
-    return new GPUCanvasContext(raw.canvas(this.instance(), target.id), target);
+    return new GPUCanvasContext<GPUCanvasTarget>(raw.canvas(this.instance(), target.id), target, null);
   }
 }
 
@@ -1030,14 +1060,30 @@ export class GPUTexture extends GPUObject {
   }
   destroy(): void { raw.destroy(this._handle); }
 }
-export class GPUCanvasContext {
+// Generic over what `canvas` answers, so that each kind of context keeps its
+// canvas's own type: a window's context answers the window and an offscreen
+// canvas's answers the canvas, each the same object the program holds.
+export class GPUCanvasContext<C = GPUCanvasTarget> {
   private settings: GPUCanvasConfiguration | null = null;
   private texture: GPUTexture | null = null;
   private generation: number = -1;
+  // An offscreen canvas has no swapchain: the context makes a texture of the
+  // canvas's size and hands out that one until the canvas takes it away.
+  private readonly offscreen: GPUOffscreenCanvasTarget | null;
+  private textureWidth = 0;
+  private textureHeight = 0;
 
-  constructor(readonly _handle: GPUValue, readonly canvas: GPUCanvasTarget) {}
+  constructor(readonly _handle: GPUValue | null, readonly canvas: C,
+      offscreen: GPUOffscreenCanvasTarget | null = null) {
+    this.offscreen = offscreen;
+  }
 
   configure(configuration: GPUCanvasConfiguration): void {
+    const handle = this._handle;
+    if (handle === null) {
+      this.configureOffscreen(configuration);
+      return;
+    }
     const formats: GPUTextureFormat[] = [];
     const viewFormats: string[] = [];
     for (const format of configuration.viewFormats ?? []) { formats.push(format); viewFormats.push(format); }
@@ -1045,7 +1091,7 @@ export class GPUCanvasContext {
     const colorSpace = configuration.colorSpace ?? "srgb";
     const toneMappingMode = configuration.toneMapping?.mode ?? "standard";
     const alphaMode = configuration.alphaMode ?? "opaque";
-    raw.configureCanvas(this._handle, { device: configuration.device._handle,
+    raw.configureCanvas(handle, { device: configuration.device._handle,
       format: configuration.format, usage, viewFormats, colorSpace, toneMappingMode, alphaMode });
     this.settings = { device: configuration.device, format: configuration.format, usage,
       viewFormats: formats, colorSpace, toneMapping: { mode: toneMappingMode }, alphaMode };
@@ -1053,10 +1099,44 @@ export class GPUCanvasContext {
   }
 
   unconfigure(): void {
-    raw.unconfigureCanvas(this._handle);
+    const handle = this._handle;
+    if (handle !== null) raw.unconfigureCanvas(handle);
     this.settings = null;
     this.forget();
   }
+
+  /// The standard's checks for a canvas with no swapchain: the formats a
+  /// canvas takes, and the colour spaces this build draws in.
+  private configureOffscreen(configuration: GPUCanvasConfiguration): void {
+    const format = configuration.format;
+    if (format !== "bgra8unorm" && format !== "rgba8unorm" && format !== "rgba16float") {
+      throw new TypeError(format + " is not a canvas format");
+    }
+    const colorSpace = configuration.colorSpace ?? "srgb";
+    const toneMappingMode = configuration.toneMapping?.mode ?? "standard";
+    if (colorSpace !== "srgb" || toneMappingMode !== "standard") {
+      throw new TypeError("an offscreen canvas here is srgb with standard tone mapping");
+    }
+    const formats: GPUTextureFormat[] = [];
+    for (const view of configuration.viewFormats ?? []) formats.push(view);
+    const usage = size32(configuration.usage ?? GPUTextureUsage.RENDER_ATTACHMENT);
+    this.settings = { device: configuration.device, format, usage, viewFormats: formats,
+      colorSpace, toneMapping: { mode: toneMappingMode },
+      alphaMode: configuration.alphaMode ?? "opaque" };
+    this.forget();
+  }
+
+  /// The texture an offscreen canvas holds now, or null where nothing has
+  /// asked for one since the canvas last took it: what `drawImage` and
+  /// `transferToImageBitmap` read.
+  _offscreenTexture(): GPUTexture | null { return this.texture; }
+
+  /// Whether what the texture holds is opaque, which the standard says of
+  /// `alphaMode: "opaque"` whatever the alpha channel was written as.
+  _opaque(): boolean { return (this.settings?.alphaMode ?? "opaque") === "opaque"; }
+
+  /// The canvas took the texture: the next `getCurrentTexture` makes another.
+  _expire(): void { this.forget(); }
 
   getConfiguration(): GPUCanvasConfiguration | null { return this.settings; }
 
@@ -1064,14 +1144,40 @@ export class GPUCanvasContext {
   // counts that up, so a second call inside one frame is the same texture and
   // the first call after a present is a new one.
   getCurrentTexture(): GPUTexture {
+    const handle = this._handle;
+    const offscreen = this.offscreen;
+    if (handle === null || offscreen !== null) return this.offscreenTexture();
     const texture = this.texture;
-    if (texture !== null && raw.canvasGeneration(this._handle) === this.generation) return texture;
-    const acquired = new GPUTexture(raw.canvasTexture(this._handle), "");
+    if (texture !== null && raw.canvasGeneration(handle) === this.generation) return texture;
+    const acquired = new GPUTexture(raw.canvasTexture(handle), "");
     this.texture = acquired;
     // After the acquisition rather than before it: acquiring resizes, and a
     // resize expires the frame it was asked in.
-    this.generation = raw.canvasGeneration(this._handle);
+    this.generation = raw.canvasGeneration(handle);
     return acquired;
+  }
+
+  /// The canvas's texture, made to its size. The context adds the usages it
+  /// needs to be drawn by a 2D context and read back to the ones the program
+  /// configured.
+  private offscreenTexture(): GPUTexture {
+    const settings = this.settings;
+    const offscreen = this.offscreen;
+    if (settings === null || offscreen === null) {
+      throw new Error("InvalidStateError: the canvas context is not configured");
+    }
+    const width = Math.max(1, offscreen.width), height = Math.max(1, offscreen.height);
+    const current = this.texture;
+    if (current !== null && this.textureWidth === width && this.textureHeight === height) return current;
+    const made = settings.device.createTexture({
+      size: [width, height], format: settings.format, viewFormats: settings.viewFormats,
+      usage: (settings.usage ?? 0) | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC
+        | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.texture = made;
+    this.textureWidth = width;
+    this.textureHeight = height;
+    return made;
   }
 
   private forget(): void {
@@ -1220,6 +1326,58 @@ export class GPUQueue extends GPUObject {
     raw.submit(this._handle, handles);
   }
   onSubmittedWorkDone(): Promise<void> { return raw.onSubmittedWorkDone(this._handle); }
+
+  /// An image's pixels into a texture, which is where the 2D context and
+  /// WebGPU meet. The checks the standard makes of the source throw; the
+  /// ones it makes of the destination are validation errors on the device,
+  /// reported the way every other one is.
+  copyExternalImageToTexture(source: GPUCopyExternalImageSourceInfo,
+      destination: GPUCopyExternalImageDestInfo, copySize: GPUExtent3D): void {
+    let sourceX = 0, sourceY = 0;
+    const origin = source.origin;
+    if (origin !== undefined) {
+      if (Array.isArray(origin)) {
+        if (origin.length > 2) throw new TypeError("GPUOrigin2D needs at most two coordinates");
+        sourceX = size32(origin[0] ?? 0); sourceY = size32(origin[1] ?? 0);
+      } else { sourceX = size32(origin.x ?? 0); sourceY = size32(origin.y ?? 0); }
+    }
+    const size = extent3D(copySize);
+    const image = source.source;
+    if (sourceX + size.width > image.width || sourceY + size.height > image.height
+        || size.depthOrArrayLayers > 1) {
+      throw new Error("OperationError: the copy reaches outside the source image");
+    }
+    const target = textureCopy(destination);
+    const texture = destination.texture;
+    const refuse = (why: string): void => {
+      raw.injectValidationError(texture._handle, "copyExternalImageToTexture: " + why);
+    };
+    const usage = texture.usage;
+    if ((usage & GPUTextureUsage.RENDER_ATTACHMENT) === 0 || (usage & GPUTextureUsage.COPY_DST) === 0) {
+      return refuse("the destination needs RENDER_ATTACHMENT and COPY_DST usage");
+    }
+    if (texture.dimension !== "2d") return refuse("the destination is not a 2d texture");
+    if (texture.sampleCount !== 1) return refuse("the destination is multisampled");
+    if (target.aspect !== "all") return refuse("the destination aspect is not \"all\"");
+    if (!EXTERNAL_COPY_FORMATS.includes(texture.format)) {
+      return refuse(texture.format + " is not a format an external image is copied into");
+    }
+    const level = target.mipLevel;
+    if (level >= texture.mipLevelCount) return refuse("no such mip level");
+    const levelWidth = Math.max(1, texture.width >> level);
+    const levelHeight = Math.max(1, texture.height >> level);
+    if (target.originX + size.width > levelWidth || target.originY + size.height > levelHeight
+        || target.originZ + size.depthOrArrayLayers > texture.depthOrArrayLayers) {
+      return refuse("the copy reaches outside the destination");
+    }
+    if (size.width === 0 || size.height === 0 || size.depthOrArrayLayers === 0) return;
+    image._copyExternalImage(this, {
+      texture, sourceX, sourceY, width: size.width, height: size.height,
+      x: target.originX, y: target.originY, z: target.originZ, mipLevel: level,
+      flipY: source.flipY ?? false, premultipliedAlpha: destination.premultipliedAlpha ?? false,
+      displayP3: destination.colorSpace === "display-p3",
+    });
+  }
   writeBuffer(buffer: GPUBuffer, bufferOffset: number, data: GPUAllowSharedBufferSource,
     dataOffset: number = 0, size?: number): void {
     const destination = size64(bufferOffset);

@@ -121,10 +121,14 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(surface_show, void, (TsSkiaSurface *s, TsSkiaImage *image)) \
   X(draw_surface, void, (TsSkiaSurface *s, TsSkiaSurface *from, double sx, double sy, double sw, double sh, double dx, double dy, double dw, double dh)) \
   X(surface_encode, void *, (TsSkiaSurface *s, int32_t type, double quality)) \
+  X(image_encode, void *, (TsSkiaImage *image, int32_t type, double quality)) \
   X(data_size, size_t, (void *data)) \
   X(data_bytes, const uint8_t *, (void *data)) \
   X(data_free, void, (void *data)) \
-  X(image_derive, TsSkiaImage *, (TsSkiaContext *c, TsSkiaImage *image, double sx, double sy, double sw, double sh, int32_t w, int32_t h, int32_t flip, int32_t quality, int32_t premultiply))
+  X(image_derive, TsSkiaImage *, (TsSkiaContext *c, TsSkiaImage *image, double sx, double sy, double sw, double sh, int32_t w, int32_t h, int32_t flip, int32_t quality, int32_t premultiply)) \
+  X(image_from_texture, TsSkiaImage *, (TsSkiaContext *c, void *texture, int32_t opaque)) \
+  X(copy_to_texture, int32_t, (TsSkiaContext *c, TsSkiaImage *image, void *texture, double sx, double sy, int32_t w, int32_t h, double dx, double dy, int32_t flip, int32_t premultiply, int32_t p3)) \
+  X(image_read, int32_t, (TsSkiaImage *image, double sx, double sy, int32_t w, int32_t h, int32_t type, int32_t premultiply, int32_t flip, int32_t p3, void *out, size_t row_bytes))
 
 #define SKIA_MEMBER(name, ret, args) ret (*name) args;
 static struct {
@@ -174,9 +178,10 @@ struct TsSkiaValue {
   int32_t kind;
   TsiSkiaKind type;
   TsSkiaValue *parent;
-  // The device a context draws on, where this runtime made it rather than
-  // the program: the shared context holds it for as long as it lives.
+  // The device a context draws on, which the context holds for as long as
+  // it lives; and for an image over a WebGPU texture, that texture.
   TsGpuValue *device;
+  TsGpuValue *texture;
   // Whether anything was recorded since the recorder was last handed to the
   // device, and the end-of-turn source that hands it over.
   bool dirty;
@@ -197,6 +202,7 @@ static TsSkiaValue *new_skia(TsiSkiaKind type, TsSkiaValue *parent) {
   value->type = type;
   value->parent = parent;
   value->device = NULL;
+  value->texture = NULL;
   value->dirty = false;
   value->flush = NULL;
   if (parent) ts_skia_dup(parent);
@@ -226,6 +232,7 @@ void ts_skia_drop(TsSkiaValue *value) {
       break;
     case TSI_SKIA_IMAGE:
       if (value->handle.image) skia.image_free(value->handle.image);
+      if (value->texture) ts_gpu_drop(value->texture);
       break;
   }
   if (value->parent) ts_skia_drop(value->parent);
@@ -786,6 +793,48 @@ static double flush_at_turn_end(void *data) {
   return -1;
 }
 
+/// The context drawing on a device, made the first time the device is
+/// drawn on and kept for the life of the thread.
+///
+/// One a device because a Graphite image belongs to the recorder that made
+/// it: a WebGPU texture drawn by a 2D context, or a 2D image copied into a
+/// texture, costs nothing where the two are on the same device's context and
+/// a read back where they are not. The table holds the device, so a device a
+/// program has let go of stays alive while a canvas could still name it.
+typedef struct {
+  void *native;
+  TsSkiaValue *context;
+} DeviceContext;
+
+static _Thread_local DeviceContext *device_contexts;
+static _Thread_local size_t device_context_count;
+
+static TsSkiaValue *device_context(TsGpuValue *device) {
+  void *instance = NULL, *handle = NULL, *queue = NULL;
+  tsi_gpu_device_parts(device, &instance, &handle, &queue);
+  for (size_t i = 0; i < device_context_count; i++) {
+    if (device_contexts[i].native == handle) return device_contexts[i].context;
+  }
+  pthread_once(&skia_once, load_skia);
+  if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
+  TsSkiaContext *context = skia.context_new(instance, handle, queue);
+  if (!context) tsi_throw_dom("OperationError", "Skia could not use this WebGPU device");
+  TsSkiaValue *value = new_skia(TSI_SKIA_CONTEXT, NULL);
+  value->handle.context = context;
+  ts_gpu_dup(device);
+  value->device = device;
+  // Unreferenced, as a window's pending present is: work waiting to be
+  // handed over is not a reason to keep the loop alive.
+  value->flush = tsi_loop_source_new(flush_at_turn_end, NULL, value);
+  if (value->flush) tsi_loop_source_ref(value->flush, 0);
+  const size_t bytes = (device_context_count + 1) * sizeof *device_contexts;
+  DeviceContext *grown = realloc(device_contexts, bytes);
+  if (!grown) tsi_throw_dom("OperationError", "Out of memory for a canvas context");
+  device_contexts = grown;
+  device_contexts[device_context_count++] = (DeviceContext){handle, value};
+  return value;
+}
+
 TsSkiaValue *ts_canvas_shared_context(void) {
   if (shared_context) {
     ts_skia_dup(shared_context);
@@ -794,20 +843,8 @@ TsSkiaValue *ts_canvas_shared_context(void) {
   pthread_once(&skia_once, load_skia);
   if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
   TsGpuValue *device = tsi_gpu_device_blocking("canvas");
-  void *instance = NULL, *handle = NULL, *queue = NULL;
-  tsi_gpu_device_parts(device, &instance, &handle, &queue);
-  TsSkiaContext *context = skia.context_new(instance, handle, queue);
-  if (!context) {
-    ts_gpu_drop(device);
-    tsi_throw_dom("OperationError", "Skia could not use the WebGPU device it was given");
-  }
-  TsSkiaValue *value = new_skia(TSI_SKIA_CONTEXT, NULL);
-  value->handle.context = context;
-  value->device = device;
-  // Unreferenced, as a window's pending present is: work waiting to be
-  // handed over is not a reason to keep the loop alive.
-  value->flush = tsi_loop_source_new(flush_at_turn_end, NULL, value);
-  if (value->flush) tsi_loop_source_ref(value->flush, 0);
+  TsSkiaValue *value = device_context(device);
+  ts_gpu_drop(device);
   // The thread's reference, which is never given back: the context lives as
   // long as the thread that draws with it.
   shared_context = value;
@@ -867,15 +904,24 @@ void ts_canvas_draw_canvas(TsSkiaValue *s, TsSkiaValue *from, double sx, double 
   skia.draw_surface(SURFACE(s), SURFACE(from), sx, sy, sw, sh, dx, dy, dw, dh);
 }
 
-/// The canvas as a PNG, JPEG or WebP file's bytes.
-TsArray *ts_canvas_encode(TsSkiaValue *s, double type, double quality) {
-  void *data = skia.surface_encode(SURFACE(s), (int32_t)type, quality);
+static TsArray *encoded(void *data) {
   if (!data) tsi_throw_dom("EncodingError", "The canvas could not be encoded");
   const size_t size = skia.data_size(data);
   TsArray *out = ts_array_new(1, (int64_t)size, NULL);
   memcpy(out->data, skia.data_bytes(data), size);
   skia.data_free(data);
   return out;
+}
+
+/// The canvas as a PNG, JPEG or WebP file's bytes.
+TsArray *ts_canvas_encode(TsSkiaValue *s, double type, double quality) {
+  return encoded(skia.surface_encode(SURFACE(s), (int32_t)type, quality));
+}
+
+/// An image as a file's bytes, which is a WebGPU canvas's `convertToBlob`.
+TsArray *ts_canvas_encode_image(TsSkiaValue *image, double type, double quality) {
+  require_skia(image, TSI_SKIA_IMAGE);
+  return encoded(skia.image_encode(image->handle.image, (int32_t)type, quality));
 }
 
 double ts_canvas_read_pixels_f16(TsSkiaValue *s, double x, double y, double width,
@@ -902,4 +948,59 @@ TsSkiaValue *ts_canvas_image_derive(TsSkiaValue *context, TsSkiaValue *image, Ts
   return image_value(skia.image_derive(context->handle.context, image->handle.image, rect[0],
       rect[1], rect[2], rect[3], (int32_t)width, (int32_t)height, (int32_t)flip,
       (int32_t)quality, (int32_t)premultiply), "That image could not be cropped or resized");
+}
+
+// ---- WebGPU and the 2D context ---------------------------------------------
+
+/// A WebGPU texture as an image the 2D context draws, on the context of the
+/// texture's own device. The image holds the texture.
+TsSkiaValue *ts_canvas_texture_image(TsGpuValue *texture, double opaque) {
+  TsGpuValue *device = tsi_gpu_texture_device(texture);
+  TsSkiaValue *context = device_context(device);
+  ts_gpu_drop(device);
+  TsSkiaImage *image = skia.image_from_texture(context->handle.context,
+      tsi_gpu_texture_handle(texture), opaque != 0);
+  if (!image) {
+    tsi_throw_dom("InvalidStateError", "That texture cannot be read as an image");
+  }
+  TsSkiaValue *value = new_skia(TSI_SKIA_IMAGE, context);
+  value->handle.image = image;
+  ts_gpu_dup(texture);
+  value->texture = texture;
+  return value;
+}
+
+/// `copyExternalImageToTexture` on the destination's own device, where the
+/// format lets Skia render into it: 1 where it did, 0 where the caller has to
+/// take the copy through memory instead.
+double ts_canvas_copy_to_texture(TsSkiaValue *image, TsGpuValue *texture, double sx, double sy,
+    double width, double height, double dx, double dy, double flip, double premultiply,
+    double displayP3) {
+  require_skia(image, TSI_SKIA_IMAGE);
+  TsGpuValue *device = tsi_gpu_texture_device(texture);
+  TsSkiaValue *context = device_context(device);
+  ts_gpu_drop(device);
+  return skia.copy_to_texture(context->handle.context, image->handle.image,
+      tsi_gpu_texture_handle(texture), sx, sy, (int32_t)width, (int32_t)height, dx, dy,
+      flip != 0, premultiply != 0, displayP3 != 0);
+}
+
+/// Part of an image as bytes in one of the texel layouts a copy writes, for
+/// the copy through memory.
+TsArray *ts_canvas_image_read(TsSkiaValue *image, double sx, double sy, double width,
+    double height, double type, double premultiply, double flip, double displayP3) {
+  require_skia(image, TSI_SKIA_IMAGE);
+  static const int32_t BYTES[] = {4, 4, 8, 16, 1, 2, 4};
+  const int32_t kind = (int32_t)type;
+  if (kind < 0 || kind > 6 || !(width > 0) || !(height > 0)) {
+    tsi_throw_named("RangeError", "No such texel layout or an empty rectangle");
+  }
+  const size_t row = (size_t)width * (size_t)BYTES[kind];
+  TsArray *out = ts_array_new(1, (int64_t)(row * (size_t)height), NULL);
+  if (!skia.image_read(image->handle.image, sx, sy, (int32_t)width, (int32_t)height, kind,
+          premultiply != 0, flip != 0, displayP3 != 0, out->data, row)) {
+    ts_array_drop(out);
+    tsi_throw_dom("OperationError", "Those pixels could not be read");
+  }
+  return out;
 }
