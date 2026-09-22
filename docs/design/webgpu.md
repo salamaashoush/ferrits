@@ -297,6 +297,18 @@ drawing once per frame overwrote the texture it had not presented yet. Sixty
 draws answered thirty-one textures then and answer sixty now.
 [windowing.md](windowing.md) has the lease.
 
+**Dawn is built with one patch**, `runtime/vendor/dawn/patches/`. Dawn's
+Vulkan swapchain created a semaphore and a fence for every image it acquired
+and destroyed both a few frames later. On the NVIDIA driver each of those is
+several ioctls into the kernel's resource manager, about ten an acquisition,
+and a window clearing itself at sixty frames a second spent 22% of a core in
+the kernel doing it; `vkcube` in the same present mode spends nothing. The
+patch hands an image's acquire fence, once waited on and reset, to the next
+acquisition, and returns the acquire semaphore to a pool the queue keeps once
+the submit that waited on it has completed. The frame pacing Dawn does with
+the fence is unchanged. Five seconds of that window went from 1.12 seconds of
+kernel time to 0.02, and the Canvas 2D empty frame from 1.36 to 0.01.
+
 What is left is the CTS, a browser run of the fixtures rather than a browser
 build of them, external image sources exercised against real video frames,
 and the platforms above. A draw call through the binding costs seventy

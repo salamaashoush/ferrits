@@ -1,0 +1,183 @@
+diff --git i/src/dawn/native/vulkan/CommandRecordingContextVk.h w/src/dawn/native/vulkan/CommandRecordingContextVk.h
+index caa42db..3a408b0 100644
+--- i/src/dawn/native/vulkan/CommandRecordingContextVk.h
++++ w/src/dawn/native/vulkan/CommandRecordingContextVk.h
+@@ -54,6 +54,9 @@ struct CommandRecordingContext {
+     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+     std::vector<VkSemaphore> waitSemaphores = {};
+     std::vector<VkSemaphore> signalSemaphores = {};
++    // The members of `waitSemaphores` that came from Queue::GetUnusedSemaphore. They go back to
++    // the queue's pool once the submit waiting on them completes instead of being destroyed.
++    std::vector<VkSemaphore> reusableWaitSemaphores = {};
+ 
+     // The internal buffers used in the workaround of texture-to-texture copies with compressed
+     // formats.
+diff --git i/src/dawn/native/vulkan/QueueVk.cpp w/src/dawn/native/vulkan/QueueVk.cpp
+index 406e01d..84109f9 100644
+--- i/src/dawn/native/vulkan/QueueVk.cpp
++++ w/src/dawn/native/vulkan/QueueVk.cpp
+@@ -358,13 +358,22 @@ MaybeError Queue::SubmitPendingCommandsImpl() {
+ 
+     // Enqueue the semaphores before incrementing the serial, so that they can be deleted as
+     // soon as the current submission is finished.
++    const std::vector<VkSemaphore>& reusable = mRecordingContext.reusableWaitSemaphores;
+     for (VkSemaphore semaphore : mRecordingContext.waitSemaphores) {
+-        device->GetFencedDeleter()->DeleteWhenUnused(semaphore);
++        if (std::find(reusable.begin(), reusable.end(), semaphore) == reusable.end()) {
++            device->GetFencedDeleter()->DeleteWhenUnused(semaphore);
++        }
+     }
+     mFencesInFlight.Use([&](auto fencesInFlight) {
+         IncrementLastSubmittedCommandSerial();
+         fencesInFlight->emplace_back(fence, GetLastSubmittedCommandSerial());
+     });
++    // Creating and destroying a semaphore for every acquired swapchain image cost several driver
++    // calls a frame, which on some drivers are kernel round trips.
++    for (VkSemaphore semaphore : reusable) {
++        TrackSerialTask(QueuePriority::UserVisible, GetLastSubmittedCommandSerial(),
++                        [semaphore, this]() { mUnusedSemaphores->push_back(semaphore); });
++    }
+ 
+     for (auto texture : mRecordingContext.specialSyncTextures) {
+         DAWN_TRY(texture->OnAfterSubmit());
+@@ -401,6 +410,32 @@ MaybeError Queue::RecycleRecordingContext() {
+     return {};
+ }
+ 
++ResultOrError<VkSemaphore> Queue::GetUnusedSemaphore() {
++    std::optional<VkSemaphore> reused = mUnusedSemaphores.Use([&](auto unusedSemaphores) {
++        std::optional<VkSemaphore> semaphore;
++        if (!unusedSemaphores->empty()) {
++            semaphore = unusedSemaphores->back();
++            unusedSemaphores->pop_back();
++        }
++        return semaphore;
++    });
++    if (reused.has_value()) {
++        return *reused;
++    }
++
++    Device* device = ToBackend(GetDevice());
++    VkSemaphoreCreateInfo createInfo;
++    createInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
++    createInfo.pNext = nullptr;
++    createInfo.flags = 0;
++
++    VkSemaphore semaphore = VK_NULL_HANDLE;
++    DAWN_TRY(CheckVkSuccess(
++        device->fn.CreateSemaphore(device->GetVkDevice(), &createInfo, nullptr, &*semaphore),
++        "vkCreateSemaphore"));
++    return semaphore;
++}
++
+ ResultOrError<VkFence> Queue::GetUnusedFence() {
+     Device* device = ToBackend(GetDevice());
+     VkDevice vkDevice = device->GetVkDevice();
+@@ -479,6 +514,13 @@ void Queue::DestroyImpl(DestroyReason reason) {
+         unusedFences->clear();
+     });
+ 
++    mUnusedSemaphores.Use([&](auto unusedSemaphores) {
++        for (VkSemaphore semaphore : *unusedSemaphores) {
++            device->fn.DestroySemaphore(vkDevice, semaphore, nullptr);
++        }
++        unusedSemaphores->clear();
++    });
++
+     QueueBase::DestroyImpl(reason);
+ }
+ 
+diff --git i/src/dawn/native/vulkan/QueueVk.h w/src/dawn/native/vulkan/QueueVk.h
+index 8698d4a..3c97ce6 100644
+--- i/src/dawn/native/vulkan/QueueVk.h
++++ w/src/dawn/native/vulkan/QueueVk.h
+@@ -51,6 +51,11 @@ class Queue final : public QueueBase {
+     VkQueue GetVkQueue() const;
+ 
+     CommandRecordingContext* GetPendingRecordingContext(SubmitMode submitMode = SubmitMode::Normal);
++
++    // An unsignaled binary semaphore, from the pool when there is one. A semaphore added to the
++    // pending recording context's `reusableWaitSemaphores` as well as its `waitSemaphores` returns
++    // to the pool once the submit that waits on it has completed.
++    ResultOrError<VkSemaphore> GetUnusedSemaphore();
+     MaybeError SplitRecordingContext(CommandRecordingContext* recordingContext);
+ 
+     ResultOrError<ExecutionSerial> WaitForQueueSerialImpl(ExecutionSerial waitSerial,
+@@ -84,6 +89,8 @@ class Queue final : public QueueBase {
+     MutexProtected<std::deque<std::pair<VkFence, ExecutionSerial>>> mFencesInFlight;
+     // Fences in the unused list aren't reset yet.
+     MutexProtected<std::vector<VkFence>> mUnusedFences;
++    // Binary semaphores whose last wait has completed, so they are unsignaled.
++    MutexProtected<std::vector<VkSemaphore>> mUnusedSemaphores;
+ 
+     MaybeError PrepareRecordingContext();
+     ResultOrError<CommandPoolAndBuffer> BeginVkCommandBuffer();
+diff --git i/src/dawn/native/vulkan/SwapChainVk.cpp w/src/dawn/native/vulkan/SwapChainVk.cpp
+index 7090b4a..9c351fc 100644
+--- i/src/dawn/native/vulkan/SwapChainVk.cpp
++++ w/src/dawn/native/vulkan/SwapChainVk.cpp
+@@ -483,12 +483,21 @@ ResultOrError<SwapChainTextureInfo> SwapChain::GetCurrentTextureInternal(bool is
+     // We create one transiently instead of reusing one because if the application never does
+     // rendering with the images, the semaphore won't get waited on, and will be forbidden to be
+     // signaled again in future.
+-    UniqueVkHandle<VkSemaphore> acquireSemaphore;
+-    DAWN_TRY_ASSIGN(acquireSemaphore, CreateSemaphore(device));
++    //
++    // The queue's pool answers one it has seen waited on, which is unsignaled again. A semaphore
++    // that goes unused because the acquire fails is destroyed rather than pooled.
++    Queue* queue = ToBackend(device->GetQueue());
++    VkSemaphore pooledSemaphore = VK_NULL_HANDLE;
++    DAWN_TRY_ASSIGN(pooledSemaphore, queue->GetUnusedSemaphore());
++    UniqueVkHandle<VkSemaphore> acquireSemaphore(device, pooledSemaphore);
+ 
+-    // Likewise create a fence that will be signaled, so we can wait on it later for frame pacing.
++    // Likewise a fence that will be signaled, so we can wait on it later for frame pacing.
+     UniqueVkHandle<VkFence> acquireFence;
+-    DAWN_TRY_ASSIGN(acquireFence, CreateFence(device));
++    if (mSpareAcquireFence.Get() != VK_NULL_HANDLE) {
++        acquireFence = std::move(mSpareAcquireFence);
++    } else {
++        DAWN_TRY_ASSIGN(acquireFence, CreateFence(device));
++    }
+ 
+     VkResult result = VkResult::WrapUnsafe(device->fn.AcquireNextImageKHR(
+         device->GetVkDevice(), mSwapChain, std::numeric_limits<uint64_t>::max(),
+@@ -536,9 +545,10 @@ ResultOrError<SwapChainTextureInfo> SwapChain::GetCurrentTextureInternal(bool is
+ 
+     // Make any further rendering operations that might use the swapchain texture wait on the
+     // acquire to be finished.
+-    ToBackend(device->GetQueue())
+-        ->GetPendingRecordingContext()
+-        ->waitSemaphores.push_back(acquireSemaphore.Acquire());
++    CommandRecordingContext* recordingContext = queue->GetPendingRecordingContext();
++    VkSemaphore waited = acquireSemaphore.Acquire();
++    recordingContext->waitSemaphores.push_back(waited);
++    recordingContext->reusableWaitSemaphores.push_back(waited);
+ 
+     // Force some form of frame pacing by waiting on the CPU for the current texture to be done
+     // rendering. Otherwise we could be queuing more frames on the same texture without ever
+@@ -548,6 +558,10 @@ ResultOrError<SwapChainTextureInfo> SwapChain::GetCurrentTextureInternal(bool is
+             device->fn.WaitForFences(device->GetVkDevice(), 1,
+                                      &*lastImage.lastAcquireDoneFence.Get(), true, UINT64_MAX),
+             "SwapChain WaitForFences"));
++        DAWN_TRY(CheckVkSuccess(device->fn.ResetFences(device->GetVkDevice(), 1,
++                                                        &*lastImage.lastAcquireDoneFence.Get()),
++                                "SwapChain ResetFences"));
++        mSpareAcquireFence = std::move(lastImage.lastAcquireDoneFence);
+     }
+     lastImage.lastAcquireDoneFence = std::move(acquireFence);
+ 
+diff --git i/src/dawn/native/vulkan/SwapChainVk.h w/src/dawn/native/vulkan/SwapChainVk.h
+index 2c99dcb..dc64a85 100644
+--- i/src/dawn/native/vulkan/SwapChainVk.h
++++ w/src/dawn/native/vulkan/SwapChainVk.h
+@@ -98,6 +98,9 @@ class SwapChain : public SwapChainBase {
+     };
+     std::vector<PerImage> mImages;
+     uint32_t mLastImageIndex = 0;
++    // An image's previous acquire fence once it has been waited on and reset, handed to the next
++    // acquire rather than creating a fence for every frame.
++    UniqueVkHandle<VkFence> mSpareAcquireFence;
+ 
+     Ref<Texture> mBlitTexture;
+     Ref<Texture> mTexture;
