@@ -235,9 +235,9 @@ impl Idl {
             }
         }
         let mut out = String::from(
-            "// Generated from the pinned webgpu.idl by the gate's `webgpu` group.\n\
+            "// Generated from a pinned IDL by the gate.\n\
              // Every line names a member the standard declares. Do not edit: the\n\
-             // IDL is the source, and `cargo gate run webgpu` writes this again.\n\n",
+             // IDL is the source, and the gate writes this again.\n\n",
         );
         let _ = writeln!(out, "import type {{");
         for t in &types {
@@ -256,6 +256,41 @@ impl Idl {
         let _ = writeln!(out, "\nconsole.log({:?});", into.done);
         out
     }
+}
+
+fn clip(line: &str) -> String {
+    // An enumeration's diagnostic carries the whole union, which is a
+    // thousand characters of formats nobody is reading here.
+    match line.char_indices().nth(160) {
+        Some((at, _)) => format!("{}...", &line[..at]),
+        None => line.to_string(),
+    }
+}
+
+/// The compiler's diagnostics with the generated file's name taken off them.
+/// What a reader needs is the member, and the path is a scratch directory
+/// with a process number in it.
+pub fn diagnostics(text: &str, errors: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut left = errors;
+    for line in text.lines() {
+        match line.split_once(": error: ") {
+            Some((_, message)) => {
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
+                out.push(format!("  {}", clip(message)));
+            }
+            // The source line the compiler echoes under a diagnostic, which
+            // is the probe's own and names the member.
+            None if left < errors && !line.trim().is_empty() => {
+                out.push(format!("  {}", clip(line.trim())));
+            }
+            None => {}
+        }
+    }
+    out.join("\n")
 }
 
 /// Everything outside a string, with `//` to the end of its line removed.
@@ -419,6 +454,27 @@ fn member(text: &str) -> Result<Option<Member>, String> {
     if text.starts_with("constructor(") {
         return Ok(Some(Member::Constructor));
     }
+    // HTML's own shapes, which `webgpu.idl` has none of. A stringifier is
+    // `toString`, an iterable is `Symbol.iterator`, and neither is a member a
+    // name reaches; an unnamed getter is `x[i]`.
+    let text = text.strip_prefix("stringifier").map(str::trim).unwrap_or(&text).to_string();
+    let text = text.strip_prefix("inherit ").unwrap_or(&text).to_string();
+    if text.is_empty() || ["iterable<", "async iterable<", "async_iterable<", "maplike<", "readonly maplike<"]
+        .iter()
+        .any(|p| text.starts_with(p))
+    {
+        return Ok(None);
+    }
+    let text = match ["getter ", "setter ", "deleter "].iter().find_map(|p| text.strip_prefix(p)) {
+        Some(rest) => {
+            let open = matching(rest).ok_or_else(|| format!("a special operation with no arguments: {text}"))?;
+            if last_word(&rest[..open]).is_none() || rest[..open].trim_end().ends_with(')') {
+                return Ok(None);
+            }
+            rest.to_string()
+        }
+        None => text,
+    };
     let bare = text.strip_prefix("readonly ").unwrap_or(&text);
     let bare = bare.strip_prefix("static ").unwrap_or(bare);
     if bare.starts_with("setlike<") {

@@ -93,41 +93,6 @@ const RENAMED: &[idl::Renamed] = &[
     idl::Renamed { owner: "WorkerNavigator", ts: "(typeof navigator)" },
 ];
 
-fn clip(line: &str) -> String {
-    // An enumeration's diagnostic carries the whole union, which is a
-    // thousand characters of formats nobody is reading here.
-    match line.char_indices().nth(160) {
-        Some((at, _)) => format!("{}...", &line[..at]),
-        None => line.to_string(),
-    }
-}
-
-/// The compiler's diagnostics with the generated file's name taken off them.
-/// What a reader needs is the member, and the path is a scratch directory
-/// with a process number in it.
-fn diagnostics(text: &str, errors: usize) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut left = errors;
-    for line in text.lines() {
-        match line.split_once(": error: ") {
-            Some((_, message)) => {
-                if left == 0 {
-                    break;
-                }
-                left -= 1;
-                out.push(format!("  {}", clip(message)));
-            }
-            // The source line the compiler echoes under a diagnostic, which
-            // is the probe's own and names the member.
-            None if left < errors && !line.trim().is_empty() => {
-                out.push(format!("  {}", clip(line.trim())));
-            }
-            None => {}
-        }
-    }
-    out.join("\n")
-}
-
 /// Every member the pinned `webgpu.idl` declares, checked by the compiler.
 ///
 /// The IDL is turned into a TypeScript program that names each member as a
@@ -192,7 +157,7 @@ fn coverage(ctx: &Ctx) -> Outcome {
         Err(e) => {
             return Outcome::Fail(format!(
                 "the package does not carry every member the pinned IDL declares:\n{}",
-                diagnostics(&e, 6)
+                idl::diagnostics(&e, 6)
             ));
         }
     };
