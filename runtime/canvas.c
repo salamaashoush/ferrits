@@ -28,6 +28,8 @@
 typedef struct TsSkiaContext TsSkiaContext;
 typedef struct TsSkiaSurface TsSkiaSurface;
 typedef struct TsSkiaPath TsSkiaPath;
+typedef struct TsSkiaPaint TsSkiaPaint;
+typedef struct TsSkiaImage TsSkiaImage;
 
 #define SKIA_PROCS(X) \
   X(context_new, TsSkiaContext *, (void *instance, void *device, void *queue)) \
@@ -75,7 +77,32 @@ typedef struct TsSkiaPath TsSkiaPath;
   X(set_alpha, void, (TsSkiaSurface *s, double alpha)) \
   X(set_text_align, void, (TsSkiaSurface *s, double align, double baseline)) \
   X(stroke_text, void, (TsSkiaSurface *s, const char *t, size_t n, double x, double y)) \
-  X(text_metrics, void, (TsSkiaSurface *s, const char *t, size_t n, double *out))
+  X(text_metrics, void, (TsSkiaSurface *s, const char *t, size_t n, double *out)) \
+  X(transform, void, (TsSkiaSurface *s, double a, double b, double c, double d, double e, double f)) \
+  X(set_transform, void, (TsSkiaSurface *s, double a, double b, double c, double d, double e, double f)) \
+  X(reset_transform, void, (TsSkiaSurface *s)) \
+  X(get_transform, void, (TsSkiaSurface *s, double *out)) \
+  X(set_line_dash, void, (TsSkiaSurface *s, const double *segments, size_t n, double offset)) \
+  X(set_composite, void, (TsSkiaSurface *s, int32_t mode)) \
+  X(set_shadow, void, (TsSkiaSurface *s, uint32_t colour, double blur, double x, double y)) \
+  X(reset, void, (TsSkiaSurface *s)) \
+  X(set_filter, void, (TsSkiaSurface *s, const double *functions, size_t n)) \
+  X(clear_rect, void, (TsSkiaSurface *s, double x, double y, double w, double h)) \
+  X(set_smoothing, void, (TsSkiaSurface *s, int32_t enabled, int32_t quality)) \
+  X(paint_gradient, TsSkiaPaint *, (int32_t kind, const double *geometry, size_t n)) \
+  X(paint_pattern, TsSkiaPaint *, (TsSkiaImage *image, int32_t repeat)) \
+  X(paint_free, void, (TsSkiaPaint *paint)) \
+  X(paint_stop, void, (TsSkiaPaint *paint, double offset, uint32_t colour)) \
+  X(set_fill_paint, void, (TsSkiaSurface *s, TsSkiaPaint *paint)) \
+  X(set_stroke_paint, void, (TsSkiaSurface *s, TsSkiaPaint *paint)) \
+  X(image_decode, TsSkiaImage *, (const uint8_t *bytes, size_t n)) \
+  X(image_pixels, TsSkiaImage *, (const uint8_t *bytes, size_t n, int32_t w, int32_t h)) \
+  X(image_free, void, (TsSkiaImage *image)) \
+  X(image_width, int32_t, (TsSkiaImage *image)) \
+  X(image_height, int32_t, (TsSkiaImage *image)) \
+  X(draw_image, void, (TsSkiaSurface *s, TsSkiaImage *i, double sx, double sy, double sw, double sh, double dx, double dy, double dw, double dh)) \
+  X(put_pixels, void, (TsSkiaSurface *s, TsSkiaImage *i, double dx, double dy, double sx, double sy, double sw, double sh)) \
+  X(read_pixels, int32_t, (TsSkiaSurface *s, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out))
 
 #define SKIA_MEMBER(name, ret, args) ret (*name) args;
 static struct {
@@ -115,6 +142,8 @@ struct TsSkiaValue {
     TsSkiaContext *context;
     TsSkiaSurface *surface;
     TsSkiaPath *path;
+    TsSkiaPaint *paint;
+    TsSkiaImage *image;
   } handle;
 };
 
@@ -143,6 +172,12 @@ void ts_skia_drop(TsSkiaValue *value) {
       break;
     case TSI_SKIA_PATH:
       if (value->handle.path) skia.path_free(value->handle.path);
+      break;
+    case TSI_SKIA_PAINT:
+      if (value->handle.paint) skia.paint_free(value->handle.paint);
+      break;
+    case TSI_SKIA_IMAGE:
+      if (value->handle.image) skia.image_free(value->handle.image);
       break;
   }
   if (value->parent) ts_skia_drop(value->parent);
@@ -388,4 +423,222 @@ void ts_canvas_forget_textures(TsSkiaValue *context) {
 void ts_canvas_flush(TsSkiaValue *context) {
   require_skia(context, TSI_SKIA_CONTEXT);
   skia.flush(context->handle.context);
+}
+
+// ---- the transform, the effects, and the state behind them -------------
+
+void ts_canvas_transform(TsSkiaValue *s, double a, double b, double c, double d,
+    double e, double f) {
+  skia.transform(SURFACE(s), a, b, c, d, e, f);
+}
+
+void ts_canvas_set_transform(TsSkiaValue *s, double a, double b, double c, double d,
+    double e, double f) {
+  skia.set_transform(SURFACE(s), a, b, c, d, e, f);
+}
+
+void ts_canvas_reset_transform(TsSkiaValue *s) { skia.reset_transform(SURFACE(s)); }
+
+void ts_canvas_get_transform(TsSkiaValue *s, TsArray *out) {
+  if (!out || out->elem_size != (int64_t)sizeof(double) || out->len < 6) {
+    tsi_throw_named("TypeError", "A transform wants a Float64Array of six");
+  }
+  tsi_view_validate(out);
+  double matrix[6] = {0};
+  skia.get_transform(SURFACE(s), matrix);
+  memcpy(out->data, matrix, sizeof matrix);
+}
+
+/// The dash pattern, read out of the caller's array.
+///
+/// The list arrives with an even count, because `getLineDash` answers the
+/// doubled list the standard says it answers and the doubling belongs
+/// wherever that answer is kept.
+void ts_canvas_set_line_dash(TsSkiaValue *s, TsArray *segments, double offset) {
+  if (!segments || (void *)segments == tsi_null) {
+    skia.set_line_dash(SURFACE(s), NULL, 0, offset);
+    return;
+  }
+  if (segments->elem_size != (int64_t)sizeof(double)) {
+    tsi_throw_named("TypeError", "A dash pattern wants a Float64Array");
+  }
+  tsi_view_validate(segments);
+  // Copied rather than cast: a view's bytes carry no alignment of their own,
+  // which is why the metrics go out through `memcpy` too. A pattern longer
+  // than the eight a dashed line usually has takes the heap.
+  const size_t count = (size_t)segments->len;
+  double inline_dash[8];
+  double *dash = count <= 8 ? inline_dash : tsi_xalloc_k(count * sizeof(double), TS_K_MISC);
+  memcpy(dash, segments->data, count * sizeof(double));
+  skia.set_line_dash(SURFACE(s), dash, count, offset);
+  if (dash != inline_dash) {
+    tsi_stat_release(count * sizeof(double));
+    free(dash);
+  }
+}
+
+void ts_canvas_set_composite(TsSkiaValue *s, double mode) {
+  skia.set_composite(SURFACE(s), (int32_t)mode);
+}
+
+void ts_canvas_set_shadow(TsSkiaValue *s, double colour, double blur, double x, double y) {
+  skia.set_shadow(SURFACE(s), (uint32_t)colour, blur, x, y);
+}
+
+void ts_canvas_reset(TsSkiaValue *s) { skia.reset(SURFACE(s)); }
+
+/// `filter`, as five numbers a function rather than as the string a program
+/// wrote: the CSS grammar is read in TypeScript, where the rest of the
+/// colour and font grammars are read.
+void ts_canvas_set_filter(TsSkiaValue *s, TsArray *functions) {
+  if (!functions || (void *)functions == tsi_null || functions->len == 0) {
+    skia.set_filter(SURFACE(s), NULL, 0);
+    return;
+  }
+  if (functions->elem_size != (int64_t)sizeof(double)) {
+    tsi_throw_named("TypeError", "A filter wants a Float64Array");
+  }
+  tsi_view_validate(functions);
+  // Copied rather than cast, a view's bytes carrying no alignment of their
+  // own. Eight functions is more than any `filter` string has.
+  const size_t count = (size_t)functions->len;
+  double inline_chain[40];
+  double *chain = count <= 40 ? inline_chain : tsi_xalloc_k(count * sizeof(double), TS_K_MISC);
+  memcpy(chain, functions->data, count * sizeof(double));
+  skia.set_filter(SURFACE(s), chain, count);
+  if (chain != inline_chain) {
+    tsi_stat_release(count * sizeof(double));
+    free(chain);
+  }
+}
+
+void ts_canvas_clear_rect(TsSkiaValue *s, double x, double y, double w, double h) {
+  skia.clear_rect(SURFACE(s), x, y, w, h);
+}
+
+void ts_canvas_set_smoothing(TsSkiaValue *s, double enabled, double quality) {
+  skia.set_smoothing(SURFACE(s), (int32_t)enabled, (int32_t)quality);
+}
+
+// ---- gradients, patterns and images ------------------------------------
+
+/// A gradient, which is a description rather than a shader: the standard
+/// lets a program add a stop after it has drawn with one.
+TsSkiaValue *ts_canvas_gradient(double kind, TsArray *geometry) {
+  pthread_once(&skia_once, load_skia);
+  if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
+  if (!geometry || geometry->elem_size != (int64_t)sizeof(double)) {
+    tsi_throw_named("TypeError", "A gradient wants a Float64Array of its geometry");
+  }
+  tsi_view_validate(geometry);
+  double numbers[6] = {0};
+  const size_t count = (size_t)geometry->len < 6 ? (size_t)geometry->len : 6;
+  memcpy(numbers, geometry->data, count * sizeof(double));
+  TsSkiaPaint *paint = skia.paint_gradient((int32_t)kind, numbers, count);
+  if (!paint) tsi_throw_dom("OperationError", "Skia could not make this gradient");
+  TsSkiaValue *value = new_skia(TSI_SKIA_PAINT, NULL);
+  value->handle.paint = paint;
+  return value;
+}
+
+void ts_canvas_add_stop(TsSkiaValue *paint, double offset, double colour) {
+  require_skia(paint, TSI_SKIA_PAINT);
+  skia.paint_stop(paint->handle.paint, offset, (uint32_t)colour);
+}
+
+/// A pattern holds the image it repeats, which is what `parent` is for: the
+/// image outlives every pattern made from it.
+TsSkiaValue *ts_canvas_pattern(TsSkiaValue *image, double repeat) {
+  require_skia(image, TSI_SKIA_IMAGE);
+  TsSkiaPaint *paint = skia.paint_pattern(image->handle.image, (int32_t)repeat);
+  if (!paint) tsi_throw_dom("OperationError", "Skia could not make this pattern");
+  TsSkiaValue *value = new_skia(TSI_SKIA_PAINT, image);
+  value->handle.paint = paint;
+  return value;
+}
+
+static TsSkiaPaint *paint_or_null(TsSkiaValue *value) {
+  if (!value || (void *)value == tsi_null) return NULL;
+  return require_skia(value, TSI_SKIA_PAINT)->handle.paint;
+}
+
+void ts_canvas_set_fill_paint(TsSkiaValue *s, TsSkiaValue *paint) {
+  skia.set_fill_paint(SURFACE(s), paint_or_null(paint));
+}
+
+void ts_canvas_set_stroke_paint(TsSkiaValue *s, TsSkiaValue *paint) {
+  skia.set_stroke_paint(SURFACE(s), paint_or_null(paint));
+}
+
+/// An image decoded from the bytes of a file, which is PNG, JPEG or WebP
+/// here: what Skia was built with decoders for.
+TsSkiaValue *ts_canvas_image(TsArray *bytes) {
+  pthread_once(&skia_once, load_skia);
+  if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
+  if (!bytes || bytes->elem_size != 1) {
+    tsi_throw_named("TypeError", "An image wants the file's bytes as a Uint8Array");
+  }
+  tsi_view_validate(bytes);
+  TsSkiaImage *image = skia.image_decode((const uint8_t *)bytes->data, (size_t)bytes->len);
+  if (!image) {
+    tsi_throw_dom("InvalidStateError", "These bytes are not an image this build can decode");
+  }
+  TsSkiaValue *value = new_skia(TSI_SKIA_IMAGE, NULL);
+  value->handle.image = image;
+  return value;
+}
+
+/// An image over pixels a program already holds, which is `ImageData`.
+TsSkiaValue *ts_canvas_image_pixels(TsArray *bytes, double width, double height) {
+  pthread_once(&skia_once, load_skia);
+  if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
+  if (!bytes || bytes->elem_size != 1) {
+    tsi_throw_named("TypeError", "Pixels want a Uint8ClampedArray");
+  }
+  tsi_view_validate(bytes);
+  TsSkiaImage *image = skia.image_pixels((const uint8_t *)bytes->data, (size_t)bytes->len,
+      (int32_t)width, (int32_t)height);
+  if (!image) tsi_throw_named("TypeError", "These pixels do not fill that rectangle");
+  TsSkiaValue *value = new_skia(TSI_SKIA_IMAGE, NULL);
+  value->handle.image = image;
+  return value;
+}
+
+double ts_canvas_image_width(TsSkiaValue *image) {
+  require_skia(image, TSI_SKIA_IMAGE);
+  return skia.image_width(image->handle.image);
+}
+
+double ts_canvas_image_height(TsSkiaValue *image) {
+  require_skia(image, TSI_SKIA_IMAGE);
+  return skia.image_height(image->handle.image);
+}
+
+void ts_canvas_draw_image(TsSkiaValue *s, TsSkiaValue *image,
+    double sx, double sy, double sw, double sh,
+    double dx, double dy, double dw, double dh) {
+  require_skia(image, TSI_SKIA_IMAGE);
+  skia.draw_image(SURFACE(s), image->handle.image, sx, sy, sw, sh, dx, dy, dw, dh);
+}
+
+void ts_canvas_put_pixels(TsSkiaValue *s, TsSkiaValue *image, double dx, double dy,
+    double sx, double sy, double sw, double sh) {
+  require_skia(image, TSI_SKIA_IMAGE);
+  skia.put_pixels(SURFACE(s), image->handle.image, dx, dy, sx, sy, sw, sh);
+}
+
+/// `getImageData`, which waits: the read is queued on the device and the
+/// loop is pumped until it lands. A frame that calls this stalls, the same
+/// way a page's does.
+double ts_canvas_read_pixels(TsSkiaValue *s, double x, double y, double width, double height,
+    TsArray *out) {
+  if (!out || out->elem_size != 1) {
+    tsi_throw_named("TypeError", "Reading pixels wants a Uint8ClampedArray");
+  }
+  tsi_view_validate(out);
+  const int32_t w = (int32_t)width, h = (int32_t)height;
+  if (w <= 0 || h <= 0 || out->len < (int64_t)w * h * 4) {
+    tsi_throw_named("TypeError", "That array does not hold this rectangle's pixels");
+  }
+  return skia.read_pixels(SURFACE(s), (int32_t)x, (int32_t)y, w, h, (uint8_t *)out->data);
 }

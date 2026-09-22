@@ -6,10 +6,10 @@ Graphite backend running on **the same `WGPUDevice` the WebGPU surface
 created**, so a program has one adapter, one device, one queue and one
 swapchain however many APIs it draws with.
 
-Part of it is built: paths, styles, transforms and text draw on the GPU from
-TypeScript today, and `tests/canvas/` holds them. Images, gradients,
-patterns, shadows and the compositing modes are not. The measurements below
-are from programs that ran.
+Most of it is built: paths, styles, transforms, text, gradients, patterns,
+images, `ImageData` and the compositing modes all draw on the GPU from
+TypeScript today, and `tests/canvas/` holds them. What is left is named
+under **What is left** below. The measurements are from programs that ran.
 
 ## One device, and why that is the whole design
 
@@ -161,10 +161,75 @@ A whole turn is two half turns: Skia's `arcTo` takes a sweep under three
 hundred and sixty degrees, so `arc(x, y, r, 0, 2 * Math.PI)` drew nothing
 until it was split. `tests/canvas/paths.ts` is what found that.
 
+## Gradients, patterns and images
+
+**A gradient is a description, not a shader.** The standard lets a program
+add a stop to a gradient it has already drawn with, so `TsSkiaPaint` holds
+the colours and their offsets and builds the `SkShader` when the paint is
+used. `addColorStop` throws the built one away; a page that adds every stop
+before it draws pays for one build.
+
+`createRadialGradient` is the two-point conical shader rather than the
+radial one, because the standard's radial gradient is two circles and
+Skia's radial takes a single centre. `createConicGradient` is the sweep
+shader under a rotation, the standard's angle being measured from the
+positive x axis where Skia's sweep starts at zero degrees.
+
+**A raster image has to reach the device before it can be drawn.** A decoded
+image and an `ImageData` are both raster, and handing one to a Graphite
+canvas produces `Couldn't convert SkImage to a Graphite-backed
+representation` and a dropped draw rather than an error. So
+`SkImages::TextureFromImage` runs on first use and the upload is kept beside
+the image: one upload however many frames draw it.
+
+**`getImageData` waits, because the standard says it answers.** Dawn cannot
+map a buffer synchronously, so the read is queued with
+`asyncRescaleAndReadPixels`, the recording is submitted, and the instance is
+pumped until the callback lands. That blocks the thread; a page's
+`getImageData` blocks too, and it is the reason a frame loop should not call
+it. `putImageData` needs none of that: it is `SkBlendMode::kSrc` under a
+reset matrix and a clip, which is the standard's rule that it ignores the
+transform, the clip, the alpha and the compositing mode.
+
+**`clearRect` clears rather than fills.** The standard makes those pixels
+transparent black, ignoring the compositing mode and the shadow and
+respecting the transform and the clip, which is `SkBlendMode::kClear` and
+not a fill with a transparent colour: under `lighter` a transparent fill
+does nothing at all. `tests/canvas/paint.ts` reads the alpha back.
+
+**`globalAlpha` is worked out from the colours, not from the paints.** Skia
+has one alpha per paint, so scaling the paint's own would compound and
+setting the alpha twice would darken twice. The surface keeps both colours
+as the program set them and recomputes.
+
+## Two counting bugs the fixtures found
+
+Both are in the compiler rather than in this surface, and both are the kind
+`--rc-check` exists for. `docs/design/refcount.md` is the pass.
+
+**A frame object cannot be a sum's payload.** A sum is a tagged pointer, so
+`SumNew` over a class instance takes the pointer and its drop frees what it
+points at. The escape analysis had put `new CanvasGradient(...)` in the
+frame, having seen nothing keep it, and the sum's release then freed the
+frame. `mark_frame_locals` now takes any local reaching a `SumNew` to the
+heap, and rewrites the allocation as well as the local, because `emit` reads
+the rvalue.
+
+**A re-tag stored into a container keeps what it names.** `this._fillPaint =
+value`, where the parameter is one union and the field another, lowers to
+`SumRetag`, which rewrites a pointer's low bits and answers the same
+allocation. `retained_locals` did not count that as a keep, so the parameter
+was borrowed and no reference was taken; the caller's release left the field
+pointing at freed memory.
+
 ## What is left
 
-- The instance feature above, in `runtime/webgpu.c`.
-- `crates/tsllvm/src/api/canvas.rs` and `lib/@tsllvm/canvas/`, declared
-  whole with every member, so one not built yet is a compile error naming it.
-- The `canvas` group in the gate, over `runtime/vendor/whatwg/html.idl` and
-  the `Probe` that `crates/gate/src/idl.rs` already takes.
+- `filter`, which is the CSS filter grammar over `SkImageFilters`.
+- `letterSpacing`, `wordSpacing`, `direction`, `fontKerning` and
+  `fontStretch`, which want a shaper rather than `SkFont`.
+- `DOMMatrix` as the geometry standard's global, with `DOMPoint`, `DOMRect`
+  and `DOMQuad` beside it. The 2D half of it is exported from
+  `tsllvm:canvas` until then, which is what `getTransform` answers.
+- The `canvas` group in the gate reading `runtime/vendor/whatwg/html.idl`
+  through the `Probe` that `crates/gate/src/idl.rs` already takes. It goes
+  on when the list above is short enough to pass it.

@@ -23,18 +23,31 @@
 
 #include <webgpu/webgpu_cpp.h>
 
+#include "include/codec/SkCodec.h"
+#include "include/core/SkBlendMode.h"
 #include "include/core/SkCanvas.h"
+#include "include/core/SkColorFilter.h"
 #include "include/core/SkColorSpace.h"
+#include "include/core/SkData.h"
 #include "include/core/SkFont.h"
 #include "include/core/SkFontMetrics.h"
 #include "include/core/SkFontMgr.h"
+#include "include/core/SkImage.h"
+#include "include/core/SkMatrix.h"
 #include "include/core/SkPaint.h"
 #include "include/core/SkPathBuilder.h"
 #include "include/core/SkPathUtils.h"
+#include "include/core/SkPixmap.h"
 #include "include/core/SkRRect.h"
+#include "include/core/SkSamplingOptions.h"
+#include "include/core/SkTileMode.h"
 #include "include/core/SkTextBlob.h"
 #include "include/core/SkSurface.h"
 #include "include/core/SkTypeface.h"
+#include "include/effects/SkDashPathEffect.h"
+#include "include/effects/SkGradient.h"
+#include "include/effects/SkColorMatrix.h"
+#include "include/effects/SkImageFilters.h"
 #include "include/gpu/graphite/BackendTexture.h"
 #include "include/gpu/graphite/Context.h"
 #include "include/gpu/graphite/ContextOptions.h"
@@ -42,6 +55,7 @@
 #include "include/gpu/graphite/Recording.h"
 #include "include/gpu/graphite/Surface.h"
 #include "include/gpu/graphite/dawn/DawnBackendContext.h"
+#include "include/gpu/graphite/Image.h"
 #include "include/gpu/graphite/dawn/DawnGraphiteTypes.h"
 #include "include/ports/SkFontMgr_fontconfig.h"
 #include "include/ports/SkFontScanner_FreeType.h"
@@ -72,6 +86,20 @@ struct TsSkiaSurface {
   SkPaint fill;
   SkPaint stroke;
   SkFont font;
+  // The two colours as the program set them, before `globalAlpha`. Skia
+  // has one alpha per paint, so scaling the paint's own would compound:
+  // setting the alpha twice would darken twice.
+  uint32_t fillColour = 0xff000000;
+  uint32_t strokeColour = 0xff000000;
+  // What `shadowColor` and its three numbers come to, kept because the
+  // filter has to be rebuilt whenever any one of them moves.
+  uint32_t shadowColour = 0;
+  float shadowBlur = 0;
+  float shadowX = 0;
+  float shadowY = 0;
+  // `filter`, as the chain its functions came to. The shadow wraps this, so
+  // both are rebuilt together.
+  sk_sp<SkImageFilter> filter;
   // The context's current path, which `beginPath` empties and every
   // `moveTo` and `lineTo` adds to. A `Path2D` is one of these on its own.
   SkPathBuilder path;
@@ -81,6 +109,9 @@ struct TsSkiaSurface {
   int textAlign = 0;
   int textBaseline = 3;
   float alpha = 1;
+  // How an image is sampled when it is not drawn at its own size, which the
+  // standard keeps as a flag and a word rather than as a filter.
+  SkSamplingOptions sampling{SkFilterMode::kLinear, SkMipmapMode::kNone};
   int width = 0;
   int height = 0;
 };
@@ -89,6 +120,32 @@ struct TsSkiaSurface {
 struct TsSkiaPath {
   SkPathBuilder builder;
   SkPathFillType fillType = SkPathFillType::kWinding;
+};
+
+/// A decoded image, which is `ImageBitmap` and what `drawImage` draws.
+///
+/// What is decoded is raster, and what Graphite draws is a texture, so the
+/// upload is kept beside it: an image drawn every frame is uploaded once.
+struct TsSkiaImage {
+  sk_sp<SkImage> image;
+  sk_sp<SkImage> uploaded;
+};
+
+/// A `CanvasGradient` or a `CanvasPattern`, which the standard lets a
+/// program keep and go on adding stops to after it has been used.
+///
+/// So what is held is the description rather than the shader: `addColorStop`
+/// throws the built shader away and the next draw builds it again. A page
+/// that adds every stop before it draws pays for one build.
+struct TsSkiaPaint {
+  int kind = 0;  // 0 linear, 1 radial, 2 conic, 3 pattern
+  double geometry[6] = {0, 0, 0, 0, 0, 0};
+  std::vector<SkColor4f> colours;
+  std::vector<float> stops;
+  sk_sp<SkImage> image;
+  SkTileMode tileX = SkTileMode::kRepeat;
+  SkTileMode tileY = SkTileMode::kRepeat;
+  sk_sp<SkShader> built;
 };
 
 /// The one device this process has, handed to Skia rather than made again.
@@ -177,14 +234,31 @@ void ts_skia_surface_free(TsSkiaSurface *surface) {
   delete surface;
 }
 
+/// The alpha both paints end up with, which is the colour's own multiplied
+/// by `globalAlpha`. Worked out from the stored colours rather than from the
+/// paints, so that setting the alpha twice does not darken twice.
+static void apply_alpha(TsSkiaSurface *s) {
+  s->fill.setAlphaf(SkColorGetA(s->fillColour) / 255.0f * s->alpha);
+  s->stroke.setAlphaf(SkColorGetA(s->strokeColour) / 255.0f * s->alpha);
+}
+
 void ts_skia_set_fill(TsSkiaSurface *surface, uint32_t colour) {
-  if (surface) surface->fill.setColor(colour);
+  if (!surface) return;
+  surface->fillColour = colour;
+  surface->fill.setColor(colour);
+  // A colour replaces whatever gradient or pattern was there, which is what
+  // assigning a string to `fillStyle` means.
+  surface->fill.setShader(nullptr);
+  apply_alpha(surface);
 }
 
 void ts_skia_set_stroke(TsSkiaSurface *surface, uint32_t colour, double width) {
   if (!surface) return;
+  surface->strokeColour = colour;
   surface->stroke.setColor(colour);
+  surface->stroke.setShader(nullptr);
   surface->stroke.setStrokeWidth(static_cast<SkScalar>(width));
+  apply_alpha(surface);
 }
 
 void ts_skia_set_font(TsSkiaSurface *surface, const char *family, size_t length, double size) {
@@ -198,6 +272,35 @@ void ts_skia_set_font(TsSkiaSurface *surface, const char *family, size_t length,
 
 void ts_skia_clear(TsSkiaSurface *surface, uint32_t colour) {
   if (surface && surface->canvas) surface->canvas->clear(colour);
+}
+
+/// `clearRect` over part of the canvas, which the standard makes the pixels
+/// transparent black rather than a draw: the compositing mode and the shadow
+/// are ignored, and the transform and the clip are not. Filling with a
+/// transparent colour is not the same thing, and under `lighter` it does
+/// nothing at all.
+void ts_skia_clear_rect(TsSkiaSurface *surface, double x, double y, double w, double h) {
+  if (!surface || !surface->canvas) return;
+  SkPaint paint;
+  paint.setBlendMode(SkBlendMode::kClear);
+  paint.setAntiAlias(false);
+  surface->canvas->drawRect(SkRect::MakeXYWH(x, y, w, h), paint);
+}
+
+/// `imageSmoothingEnabled` and `imageSmoothingQuality`, as one call: off is
+/// nearest, and the three qualities are the sampling the standard's words
+/// describe.
+void ts_skia_set_smoothing(TsSkiaSurface *surface, int32_t enabled, int32_t quality) {
+  if (!surface) return;
+  if (!enabled) {
+    surface->sampling = SkSamplingOptions(SkFilterMode::kNearest, SkMipmapMode::kNone);
+  } else if (quality >= 2) {
+    surface->sampling = SkSamplingOptions(SkCubicResampler::Mitchell());
+  } else if (quality == 1) {
+    surface->sampling = SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear);
+  } else {
+    surface->sampling = SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone);
+  }
 }
 
 void ts_skia_fill_rect(TsSkiaSurface *surface, double x, double y, double w, double h) {
@@ -488,6 +591,433 @@ int32_t ts_skia_point_in_stroke(TsSkiaSurface *s, TsSkiaPath *p, double x, doubl
   return outline.contains(static_cast<SkScalar>(x), static_cast<SkScalar>(y));
 }
 
+// ---- the transform ---------------------------------------------------
+//
+// Canvas names the six numbers of a 2D affine in column order, `a` to `f`,
+// and Skia's `SkMatrix` is the same six in a different arrangement. The
+// translation between the two lives here so that no caller has to know it.
+
+static SkMatrix matrix_of(double a, double b, double c, double d, double e, double f) {
+  return SkMatrix::MakeAll(
+      static_cast<SkScalar>(a), static_cast<SkScalar>(c), static_cast<SkScalar>(e),
+      static_cast<SkScalar>(b), static_cast<SkScalar>(d), static_cast<SkScalar>(f),
+      0, 0, 1);
+}
+
+void ts_skia_transform(TsSkiaSurface *s, double a, double b, double c, double d,
+    double e, double f) {
+  if (s && s->canvas) s->canvas->concat(matrix_of(a, b, c, d, e, f));
+}
+
+void ts_skia_set_transform(TsSkiaSurface *s, double a, double b, double c, double d,
+    double e, double f) {
+  if (!s || !s->canvas) return;
+  s->canvas->resetMatrix();
+  s->canvas->concat(matrix_of(a, b, c, d, e, f));
+}
+
+void ts_skia_reset_transform(TsSkiaSurface *s) {
+  if (s && s->canvas) s->canvas->resetMatrix();
+}
+
+/// The current transform, in the order `DOMMatrix` reads it.
+void ts_skia_get_transform(TsSkiaSurface *s, double *out) {
+  if (!s || !s->canvas || !out) return;
+  const SkMatrix m = s->canvas->getTotalMatrix();
+  out[0] = m.getScaleX();
+  out[1] = m.getSkewY();
+  out[2] = m.getSkewX();
+  out[3] = m.getScaleY();
+  out[4] = m.getTranslateX();
+  out[5] = m.getTranslateY();
+}
+
+// ---- dashes, compositing and shadows ---------------------------------
+
+/// The dash pattern, which the standard keeps on the context and Skia keeps
+/// on the paint. An empty list is a solid line, which is a null effect
+/// rather than an effect with nothing in it.
+///
+/// The caller has already made the count even, because `getLineDash` has to
+/// answer the doubled list the standard says it answers.
+void ts_skia_set_line_dash(TsSkiaSurface *s, const double *segments, size_t count,
+    double offset) {
+  if (!s) return;
+  if (!segments || count < 2) {
+    s->stroke.setPathEffect(nullptr);
+    return;
+  }
+  std::vector<SkScalar> intervals(count);
+  for (size_t i = 0; i < count; i++) intervals[i] = static_cast<SkScalar>(segments[i]);
+  s->stroke.setPathEffect(SkDashPathEffect::Make(
+      SkSpan<const SkScalar>(intervals.data(), intervals.size()),
+      static_cast<SkScalar>(offset)));
+}
+
+/// `globalCompositeOperation`, which is a blend mode with two names.
+///
+/// The caller passes the index of the standard's own list, so the mapping
+/// from a name to a mode is written once, in the enumeration below and in
+/// the table beside it in TypeScript.
+static const SkBlendMode COMPOSITE[] = {
+  SkBlendMode::kSrcOver, SkBlendMode::kSrcIn, SkBlendMode::kSrcOut,
+  SkBlendMode::kSrcATop, SkBlendMode::kDstOver, SkBlendMode::kDstIn,
+  SkBlendMode::kDstOut, SkBlendMode::kDstATop, SkBlendMode::kPlus,
+  SkBlendMode::kSrc, SkBlendMode::kXor, SkBlendMode::kMultiply,
+  SkBlendMode::kScreen, SkBlendMode::kOverlay, SkBlendMode::kDarken,
+  SkBlendMode::kLighten, SkBlendMode::kColorDodge, SkBlendMode::kColorBurn,
+  SkBlendMode::kHardLight, SkBlendMode::kSoftLight, SkBlendMode::kDifference,
+  SkBlendMode::kExclusion, SkBlendMode::kHue, SkBlendMode::kSaturation,
+  SkBlendMode::kColor, SkBlendMode::kLuminosity,
+};
+
+void ts_skia_set_composite(TsSkiaSurface *s, int32_t mode) {
+  if (!s) return;
+  const size_t count = sizeof COMPOSITE / sizeof COMPOSITE[0];
+  const SkBlendMode blend = (mode >= 0 && static_cast<size_t>(mode) < count)
+      ? COMPOSITE[mode] : SkBlendMode::kSrcOver;
+  s->fill.setBlendMode(blend);
+  s->stroke.setBlendMode(blend);
+}
+
+/// The drop shadow both paints carry.
+///
+/// `shadowBlur` is a diameter in the standard's terms and Skia wants the
+/// Gaussian's own deviation, which is half of it. A shadow with no colour
+/// and no offset and no blur is no filter at all rather than a filter that
+/// draws nothing, because the filter costs an offscreen pass either way.
+static void apply_shadow(TsSkiaSurface *s) {
+  const bool none = SkColorGetA(s->shadowColour) == 0
+      || (s->shadowBlur == 0 && s->shadowX == 0 && s->shadowY == 0);
+  // `filter` runs first and the shadow is cast from what it produced, which
+  // is the order the standard describes and the order the two compose in.
+  sk_sp<SkImageFilter> chain = s->filter;
+  if (!none) {
+    const SkScalar sigma = s->shadowBlur / 2;
+    chain = SkImageFilters::DropShadow(
+        s->shadowX, s->shadowY, sigma, sigma, s->shadowColour, std::move(chain));
+  }
+  s->fill.setImageFilter(chain);
+  s->stroke.setImageFilter(chain);
+}
+
+// ---- `filter` --------------------------------------------------------
+//
+// The CSS filter functions, parsed on the TypeScript side into five numbers
+// each and built into a chain here: a function is a kind and up to four
+// arguments, and a chain of them is one `SkImageFilter` wrapping the next.
+// Parsing a string here would put the CSS grammar in C++ for no reason; what
+// crosses is numbers, which is what crosses for a colour too.
+
+/// The colour matrices the filter functions come to, each written as the
+/// standard writes it: `filter-effects-1` gives the twenty numbers and the
+/// interpolation between identity and full effect.
+static sk_sp<SkColorFilter> colour_function(int kind, float amount) {
+  float m[20] = {
+    1, 0, 0, 0, 0,
+    0, 1, 0, 0, 0,
+    0, 0, 1, 0, 0,
+    0, 0, 0, 1, 0,
+  };
+  const float a = amount;
+  switch (kind) {
+    case 1: {  // brightness
+      m[0] = m[6] = m[12] = a;
+      break;
+    }
+    case 2: {  // contrast
+      const float intercept = -(0.5f * a) + 0.5f;
+      m[0] = m[6] = m[12] = a;
+      m[4] = m[9] = m[14] = intercept;
+      break;
+    }
+    case 4: {  // grayscale, which is the luminance matrix mixed in by `a`
+      const float k = 1 - a;
+      m[0] = 0.2126f + 0.7874f * k; m[1] = 0.7152f - 0.7152f * k; m[2] = 0.0722f - 0.0722f * k;
+      m[5] = 0.2126f - 0.2126f * k; m[6] = 0.7152f + 0.2848f * k; m[7] = 0.0722f - 0.0722f * k;
+      m[10] = 0.2126f - 0.2126f * k; m[11] = 0.7152f - 0.7152f * k; m[12] = 0.0722f + 0.9278f * k;
+      break;
+    }
+    case 5: {  // hue-rotate, `a` in radians
+      const float c = std::cos(a), s = std::sin(a);
+      m[0] = 0.213f + c * 0.787f - s * 0.213f;
+      m[1] = 0.715f - c * 0.715f - s * 0.715f;
+      m[2] = 0.072f - c * 0.072f + s * 0.928f;
+      m[5] = 0.213f - c * 0.213f + s * 0.143f;
+      m[6] = 0.715f + c * 0.285f + s * 0.140f;
+      m[7] = 0.072f - c * 0.072f - s * 0.283f;
+      m[10] = 0.213f - c * 0.213f - s * 0.787f;
+      m[11] = 0.715f - c * 0.715f + s * 0.715f;
+      m[12] = 0.072f + c * 0.928f + s * 0.072f;
+      break;
+    }
+    case 6: {  // invert
+      m[0] = m[6] = m[12] = 1 - 2 * a;
+      m[4] = m[9] = m[14] = a;
+      break;
+    }
+    case 7: {  // opacity
+      m[18] = a;
+      break;
+    }
+    case 8: {  // saturate
+      SkColorMatrix saturation;
+      saturation.setSaturation(a);
+      return SkColorFilters::Matrix(saturation);
+    }
+    case 9: {  // sepia
+      const float k = 1 - a;
+      m[0] = 0.393f + 0.607f * k; m[1] = 0.769f - 0.769f * k; m[2] = 0.189f - 0.189f * k;
+      m[5] = 0.349f - 0.349f * k; m[6] = 0.686f + 0.314f * k; m[7] = 0.168f - 0.168f * k;
+      m[10] = 0.272f - 0.272f * k; m[11] = 0.534f - 0.534f * k; m[12] = 0.131f + 0.869f * k;
+      break;
+    }
+    default:
+      return nullptr;
+  }
+  return SkColorFilters::Matrix(m);
+}
+
+/// The chain `filter` came to, five numbers a function: the kind and up to
+/// four arguments. An empty list is no filter, which is `none`.
+void ts_skia_set_filter(TsSkiaSurface *s, const double *functions, size_t count) {
+  if (!s) return;
+  sk_sp<SkImageFilter> chain;
+  for (size_t i = 0; i + 4 < count; i += 5) {
+    const int kind = static_cast<int>(functions[i]);
+    const float a = static_cast<float>(functions[i + 1]);
+    if (kind == 0) {
+      chain = SkImageFilters::Blur(a, a, std::move(chain));
+    } else if (kind == 3) {
+      chain = SkImageFilters::DropShadow(a, static_cast<float>(functions[i + 2]),
+          static_cast<float>(functions[i + 3]), static_cast<float>(functions[i + 3]),
+          static_cast<uint32_t>(functions[i + 4]), std::move(chain));
+    } else if (sk_sp<SkColorFilter> colour = colour_function(kind, a)) {
+      chain = SkImageFilters::ColorFilter(std::move(colour), std::move(chain));
+    }
+  }
+  s->filter = std::move(chain);
+  apply_shadow(s);
+}
+
+void ts_skia_set_shadow(TsSkiaSurface *s, uint32_t colour, double blur, double x, double y) {
+  if (!s) return;
+  s->shadowColour = colour;
+  s->shadowBlur = static_cast<float>(blur < 0 ? 0 : blur);
+  s->shadowX = static_cast<float>(x);
+  s->shadowY = static_cast<float>(y);
+  apply_shadow(s);
+}
+
+/// `reset()`: the drawing state, the path and the pixels, all as they were.
+void ts_skia_reset(TsSkiaSurface *s) {
+  if (!s || !s->canvas) return;
+  s->canvas->restoreToCount(1);
+  s->canvas->resetMatrix();
+  s->canvas->clear(SK_ColorTRANSPARENT);
+  s->path = SkPathBuilder();
+  s->fill = SkPaint();
+  s->stroke = SkPaint();
+  s->sampling = SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone);
+  s->stroke.setStyle(SkPaint::kStroke_Style);
+  s->fill.setAntiAlias(true);
+  s->stroke.setAntiAlias(true);
+  s->fillColour = 0xff000000;
+  s->strokeColour = 0xff000000;
+  s->shadowColour = 0;
+  s->shadowBlur = s->shadowX = s->shadowY = 0;
+  s->filter = nullptr;
+  s->alpha = 1;
+  s->textAlign = 0;
+  s->textBaseline = 3;
+  apply_alpha(s);
+}
+
+// ---- gradients and patterns ------------------------------------------
+
+TsSkiaPaint *ts_skia_paint_gradient(int32_t kind, const double *geometry, size_t count) {
+  TsSkiaPaint *paint = new TsSkiaPaint();
+  paint->kind = kind;
+  for (size_t i = 0; i < count && i < 6; i++) paint->geometry[i] = geometry[i];
+  return paint;
+}
+
+TsSkiaPaint *ts_skia_paint_pattern(TsSkiaImage *image, int32_t repeat) {
+  if (!image || !image->image) return nullptr;
+  TsSkiaPaint *paint = new TsSkiaPaint();
+  paint->kind = 3;
+  paint->image = image->image;
+  // The standard's four repetitions, as two tile modes: `repeat-x` tiles
+  // across and clamps down, and `no-repeat` clamps both ways.
+  paint->tileX = (repeat == 2 || repeat == 3) ? SkTileMode::kDecal : SkTileMode::kRepeat;
+  paint->tileY = (repeat == 1 || repeat == 3) ? SkTileMode::kDecal : SkTileMode::kRepeat;
+  return paint;
+}
+
+void ts_skia_paint_free(TsSkiaPaint *paint) {
+  delete paint;
+}
+
+void ts_skia_paint_stop(TsSkiaPaint *paint, double offset, uint32_t colour) {
+  if (!paint) return;
+  const float at = static_cast<float>(offset < 0 ? 0 : (offset > 1 ? 1 : offset));
+  // The standard keeps the stops sorted by offset, and ties keep the order
+  // they were added in, which is what the upper bound below gives.
+  size_t at_index = paint->stops.size();
+  while (at_index > 0 && paint->stops[at_index - 1] > at) at_index--;
+  paint->stops.insert(paint->stops.begin() + at_index, at);
+  paint->colours.insert(paint->colours.begin() + at_index, SkColor4f::FromColor(colour));
+  paint->built = nullptr;
+}
+
+/// The shader a paint comes to, built on first use and kept until a stop
+/// moves. A gradient with no stops paints nothing, which is the standard's
+/// answer too.
+/// The image as the device holds it, uploaded on first use.
+///
+/// A raster image handed to a Graphite canvas is dropped with
+/// `Couldn't convert SkImage to a Graphite-backed representation`, so the
+/// conversion is here rather than being a warning the caller cannot act on.
+static const sk_sp<SkImage> &gpu_image(skgpu::graphite::Recorder *recorder,
+    TsSkiaImage *image) {
+  if (!image->uploaded && recorder && image->image) {
+    sk_sp<SkImage> texture = SkImages::TextureFromImage(recorder, image->image.get(), {});
+    image->uploaded = texture ? std::move(texture) : image->image;
+  }
+  return image->uploaded ? image->uploaded : image->image;
+}
+
+static sk_sp<SkShader> shader_of(skgpu::graphite::Recorder *recorder, TsSkiaPaint *paint) {
+  if (!paint) return nullptr;
+  if (paint->built) return paint->built;
+  if (paint->kind == 3) {
+    if (!paint->image) return nullptr;
+    sk_sp<SkImage> on_device = recorder
+        ? SkImages::TextureFromImage(recorder, paint->image.get(), {}) : nullptr;
+    paint->built = (on_device ? on_device : paint->image)->makeShader(
+        paint->tileX, paint->tileY,
+        SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone));
+    return paint->built;
+  }
+  if (paint->colours.empty()) return nullptr;
+  const SkGradient::Colors colours(
+      SkSpan<const SkColor4f>(paint->colours.data(), paint->colours.size()),
+      SkSpan<const float>(paint->stops.data(), paint->stops.size()),
+      SkTileMode::kClamp);
+  const SkGradient gradient(colours, SkGradient::Interpolation());
+  const double *g = paint->geometry;
+  if (paint->kind == 0) {
+    const SkPoint points[2] = {
+      SkPoint::Make(static_cast<SkScalar>(g[0]), static_cast<SkScalar>(g[1])),
+      SkPoint::Make(static_cast<SkScalar>(g[2]), static_cast<SkScalar>(g[3])),
+    };
+    paint->built = SkShaders::LinearGradient(points, gradient);
+  } else if (paint->kind == 1) {
+    // Canvas radial gradients are two circles, which is the conical shader
+    // rather than the radial one: the radial takes a single centre.
+    paint->built = SkShaders::TwoPointConicalGradient(
+        SkPoint::Make(static_cast<SkScalar>(g[0]), static_cast<SkScalar>(g[1])),
+        static_cast<SkScalar>(g[2]),
+        SkPoint::Make(static_cast<SkScalar>(g[3]), static_cast<SkScalar>(g[4])),
+        static_cast<SkScalar>(g[5]), gradient);
+  } else {
+    // `createConicGradient` gives an angle in radians from the positive x
+    // axis, which is where Skia's sweep starts as well.
+    const SkScalar degrees = static_cast<SkScalar>(g[0] * 180.0 / M_PI);
+    const SkMatrix spin = SkMatrix::RotateDeg(degrees,
+        SkPoint::Make(static_cast<SkScalar>(g[1]), static_cast<SkScalar>(g[2])));
+    paint->built = SkShaders::SweepGradient(
+        SkPoint::Make(static_cast<SkScalar>(g[1]), static_cast<SkScalar>(g[2])),
+        gradient, &spin);
+  }
+  return paint->built;
+}
+
+void ts_skia_set_fill_paint(TsSkiaSurface *s, TsSkiaPaint *paint) {
+  if (!s) return;
+  s->fill.setShader(shader_of(s->owner ? s->owner->recorder.get() : nullptr, paint));
+  // A shader paints its own colours, so what is left of the paint's colour
+  // is the alpha, which is where `globalAlpha` still has to reach.
+  s->fillColour = 0xff000000;
+  apply_alpha(s);
+}
+
+void ts_skia_set_stroke_paint(TsSkiaSurface *s, TsSkiaPaint *paint) {
+  if (!s) return;
+  s->stroke.setShader(shader_of(s->owner ? s->owner->recorder.get() : nullptr, paint));
+  s->strokeColour = 0xff000000;
+  apply_alpha(s);
+}
+
+// ---- images ----------------------------------------------------------
+
+TsSkiaImage *ts_skia_image_decode(const uint8_t *bytes, size_t count) {
+  if (!bytes || !count) return nullptr;
+  sk_sp<SkData> data = SkData::MakeWithCopy(bytes, count);
+  sk_sp<SkImage> image = SkImages::DeferredFromEncodedData(std::move(data));
+  if (!image) return nullptr;
+  TsSkiaImage *held = new TsSkiaImage();
+  held->image = std::move(image);
+  return held;
+}
+
+/// An image over pixels a program already has, which is what `ImageData`
+/// is: unpremultiplied, eight bits a channel, in the order the standard
+/// says.
+TsSkiaImage *ts_skia_image_pixels(const uint8_t *bytes, size_t count, int32_t width,
+    int32_t height) {
+  if (!bytes || width <= 0 || height <= 0) return nullptr;
+  const SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
+      kUnpremul_SkAlphaType);
+  if (count < info.computeMinByteSize()) return nullptr;
+  sk_sp<SkData> data = SkData::MakeWithCopy(bytes, info.computeMinByteSize());
+  sk_sp<SkImage> image = SkImages::RasterFromData(info, std::move(data), info.minRowBytes());
+  if (!image) return nullptr;
+  TsSkiaImage *held = new TsSkiaImage();
+  held->image = std::move(image);
+  return held;
+}
+
+void ts_skia_image_free(TsSkiaImage *image) {
+  delete image;
+}
+
+int32_t ts_skia_image_width(TsSkiaImage *image) {
+  return image && image->image ? image->image->width() : 0;
+}
+
+int32_t ts_skia_image_height(TsSkiaImage *image) {
+  return image && image->image ? image->image->height() : 0;
+}
+
+void ts_skia_draw_image(TsSkiaSurface *s, TsSkiaImage *image, double sx, double sy,
+    double sw, double sh, double dx, double dy, double dw, double dh) {
+  if (!s || !s->canvas || !image || !image->image || !s->owner) return;
+  const SkRect source = SkRect::MakeXYWH(sx, sy, sw, sh);
+  const SkRect destination = SkRect::MakeXYWH(dx, dy, dw, dh);
+  SkPaint paint;
+  paint.setAlphaf(s->alpha);
+  paint.setBlendMode(s->fill.getBlendMode_or(SkBlendMode::kSrcOver));
+  paint.setImageFilter(s->fill.refImageFilter());
+  s->canvas->drawImageRect(gpu_image(s->owner->recorder.get(), image), source, destination,
+      s->sampling, &paint, SkCanvas::kStrict_SrcRectConstraint);
+}
+
+/// `putImageData`, which the standard takes outside the drawing state: no
+/// transform, no clip, no alpha and no compositing, the pixels simply
+/// replacing what was there.
+void ts_skia_put_pixels(TsSkiaSurface *s, TsSkiaImage *image, double dx, double dy,
+    double sx, double sy, double sw, double sh) {
+  if (!s || !s->canvas || !image || !image->image || !s->owner) return;
+  SkAutoCanvasRestore restore(s->canvas, true);
+  s->canvas->resetMatrix();
+  s->canvas->clipRect(SkRect::MakeXYWH(dx + sx, dy + sy, sw, sh), false);
+  SkPaint paint;
+  paint.setBlendMode(SkBlendMode::kSrc);
+  s->canvas->drawImage(gpu_image(s->owner->recorder.get(), image),
+      static_cast<SkScalar>(dx), static_cast<SkScalar>(dy), SkSamplingOptions(), &paint);
+}
+
 // ---- the rest of the paint's state -----------------------------------
 
 void ts_skia_set_line_style(TsSkiaSurface *s, int32_t cap, int32_t join, double miter) {
@@ -502,8 +1032,7 @@ void ts_skia_set_line_style(TsSkiaSurface *s, int32_t cap, int32_t join, double 
 void ts_skia_set_alpha(TsSkiaSurface *s, double alpha) {
   if (!s) return;
   s->alpha = static_cast<float>(alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha));
-  s->fill.setAlphaf(SkColorGetA(s->fill.getColor()) / 255.0f * s->alpha);
-  s->stroke.setAlphaf(SkColorGetA(s->stroke.getColor()) / 255.0f * s->alpha);
+  apply_alpha(s);
 }
 
 void ts_skia_set_text_align(TsSkiaSurface *s, double align, double baseline) {
@@ -525,6 +1054,53 @@ int32_t ts_skia_flush(TsSkiaContext *context) {
   // Never `SyncToCpu::kYes`: Dawn cannot map a buffer synchronously, and the
   // loop that owns the frame is the one that pumps the instance.
   context->context->submit(skgpu::graphite::SyncToCpu::kNo);
+  return 1;
+}
+
+/// `getImageData`, which the standard makes synchronous and Dawn cannot.
+///
+/// So the wait is here: the read is queued, the recording is submitted, and
+/// the instance is pumped until the callback has fired. That blocks the
+/// thread, which is what a page's `getImageData` does too, and it is the
+/// reason a frame loop should not call it.
+struct ReadState {
+  bool done = false;
+  std::unique_ptr<const SkImage::AsyncReadResult> result;
+};
+
+static void read_done(SkImage::ReadPixelsContext context,
+    std::unique_ptr<const SkImage::AsyncReadResult> result) {
+  ReadState *state = static_cast<ReadState *>(context);
+  state->result = std::move(result);
+  state->done = true;
+}
+
+int32_t ts_skia_read_pixels(TsSkiaSurface *s, int32_t x, int32_t y, int32_t width,
+    int32_t height, uint8_t *out) {
+  if (!s || !s->surface || !s->owner || !out || width <= 0 || height <= 0) return 0;
+  TsSkiaContext *context = s->owner;
+  // Whatever is recorded and not yet run has to run first, or the read sees
+  // the frame before this one.
+  ts_skia_flush(context);
+  const SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
+      kUnpremul_SkAlphaType);
+  ReadState state;
+  context->context->asyncRescaleAndReadPixels(s->surface.get(), info,
+      SkIRect::MakeXYWH(x, y, width, height), SkImage::RescaleGamma::kSrc,
+      SkImage::RescaleMode::kNearest, read_done, &state);
+  context->context->submit(skgpu::graphite::SyncToCpu::kNo);
+  while (!state.done) {
+    context->context->checkAsyncWorkCompletion();
+    if (state.done) break;
+    context->instance.ProcessEvents();
+  }
+  if (!state.result || state.result->count() != 1) return 0;
+  const size_t row = static_cast<size_t>(width) * 4;
+  const uint8_t *from = static_cast<const uint8_t *>(state.result->data(0));
+  const size_t stride = state.result->rowBytes(0);
+  for (int line = 0; line < height; line++) {
+    memcpy(out + static_cast<size_t>(line) * row, from + static_cast<size_t>(line) * stride, row);
+  }
   return 1;
 }
 

@@ -91,5 +91,63 @@ members! {
             Lower::Rt("ts_canvas_stroke_text", &[At(0), At(1), At(2), At(3)]);
         fn textMetrics(SkiaValue, Str, (Prim<F64>)) -> Void =
             Lower::Rt("ts_canvas_text_metrics", &[At(0), At(1), At(2)]);
+        // The transform, which the standard names as six numbers in column
+        // order and Skia arranges differently. The translation is the shim's.
+        fn transform(SkiaValue, Num, Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_transform",
+                &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+        fn setTransform(SkiaValue, Num, Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_set_transform",
+                &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+        fn resetTransform(SkiaValue) -> Void =
+            Lower::Rt("ts_canvas_reset_transform", &[At(0)]);
+        fn getTransform(SkiaValue, (Prim<F64>)) -> Void =
+            Lower::Rt("ts_canvas_get_transform", &[At(0), At(1)]);
+
+        fn setLineDash(SkiaValue, (Null<(Prim<F64>)>), Num) -> Void =
+            Lower::Rt("ts_canvas_set_line_dash", &[At(0), At(1), At(2)]);
+        fn setComposite(SkiaValue, Num) -> Void =
+            Lower::Rt("ts_canvas_set_composite", &[At(0), At(1)]);
+        fn setShadow(SkiaValue, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_set_shadow", &[At(0), At(1), At(2), At(3), At(4)]);
+        fn reset(SkiaValue) -> Void = Lower::Rt("ts_canvas_reset", &[At(0)]);
+        fn setFilter(SkiaValue, (Null<(Prim<F64>)>)) -> Void =
+            Lower::Rt("ts_canvas_set_filter", &[At(0), At(1)]);
+        fn clearRect(SkiaValue, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_clear_rect", &[At(0), At(1), At(2), At(3), At(4)]);
+        fn setSmoothing(SkiaValue, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_set_smoothing", &[At(0), At(1), At(2)]);
+
+        // A gradient and a pattern are both a paint, which is a description
+        // rather than a shader: the standard lets a stop be added after the
+        // gradient has drawn, so the shader is built when it is used.
+        fn gradient(Num, (Prim<F64>)) -> SkiaValue =
+            Lower::Rt("ts_canvas_gradient", &[At(0), At(1)]);
+        fn addStop(SkiaValue, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_add_stop", &[At(0), At(1), At(2)]);
+        fn pattern(SkiaValue, Num) -> SkiaValue =
+            Lower::Rt("ts_canvas_pattern", &[At(0), At(1)]);
+        fn setFillPaint(SkiaValue, (Null<SkiaValue>)) -> Void =
+            Lower::Rt("ts_canvas_set_fill_paint", &[At(0), At(1)]);
+        fn setStrokePaint(SkiaValue, (Null<SkiaValue>)) -> Void =
+            Lower::Rt("ts_canvas_set_stroke_paint", &[At(0), At(1)]);
+
+        // Images, and the pixels behind `ImageData`. Reading them back is
+        // one call that waits, because the standard's `getImageData` is
+        // synchronous and Dawn's mapping is not.
+        fn image((Prim<U8>)) -> SkiaValue = Lower::Rt("ts_canvas_image", &[At(0)]);
+        fn imagePixels((Prim<U8C>), Num, Num) -> SkiaValue =
+            Lower::Rt("ts_canvas_image_pixels", &[At(0), At(1), At(2)]);
+        fn imageWidth(SkiaValue) -> Num = Lower::Rt("ts_canvas_image_width", &[At(0)]);
+        fn imageHeight(SkiaValue) -> Num = Lower::Rt("ts_canvas_image_height", &[At(0)]);
+        fn drawImage(SkiaValue, SkiaValue, Num, Num, Num, Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_draw_image",
+                &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
+        fn putPixels(SkiaValue, SkiaValue, Num, Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_put_pixels",
+                &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
+        fn readPixels(SkiaValue, Num, Num, Num, Num, (Prim<U8C>)) -> Num =
+            Lower::Rt("ts_canvas_read_pixels",
+                &[At(0), At(1), At(2), At(3), At(4), At(5)]);
     }
 }

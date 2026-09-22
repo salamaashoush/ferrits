@@ -12,6 +12,8 @@ typedef enum {
   TSI_SKIA_CONTEXT,
   TSI_SKIA_SURFACE,
   TSI_SKIA_PATH,
+  TSI_SKIA_PAINT,
+  TSI_SKIA_IMAGE,
 } TsiSkiaKind;
 
 extern const TsElemOps ts_elem_skia;
@@ -73,5 +75,38 @@ void ts_canvas_set_alpha(TsSkiaValue *surface, double alpha);
 void ts_canvas_set_text_align(TsSkiaValue *surface, double align, double baseline);
 void ts_canvas_stroke_text(TsSkiaValue *surface, TsString *text, double x, double y);
 void ts_canvas_text_metrics(TsSkiaValue *surface, TsString *text, TsArray *out);
+
+void ts_canvas_transform(TsSkiaValue *surface, double a, double b, double c, double d,
+    double e, double f);
+void ts_canvas_set_transform(TsSkiaValue *surface, double a, double b, double c, double d,
+    double e, double f);
+void ts_canvas_reset_transform(TsSkiaValue *surface);
+void ts_canvas_get_transform(TsSkiaValue *surface, TsArray *out);
+void ts_canvas_set_line_dash(TsSkiaValue *surface, TsArray *segments, double offset);
+void ts_canvas_set_composite(TsSkiaValue *surface, double mode);
+void ts_canvas_set_shadow(TsSkiaValue *surface, double colour, double blur,
+    double x, double y);
+void ts_canvas_reset(TsSkiaValue *surface);
+void ts_canvas_set_filter(TsSkiaValue *surface, TsArray *functions);
+void ts_canvas_clear_rect(TsSkiaValue *surface, double x, double y, double w, double h);
+void ts_canvas_set_smoothing(TsSkiaValue *surface, double enabled, double quality);
+
+TsSkiaValue *ts_canvas_gradient(double kind, TsArray *geometry);
+void ts_canvas_add_stop(TsSkiaValue *paint, double offset, double colour);
+TsSkiaValue *ts_canvas_pattern(TsSkiaValue *image, double repeat);
+void ts_canvas_set_fill_paint(TsSkiaValue *surface, TsSkiaValue *paint);
+void ts_canvas_set_stroke_paint(TsSkiaValue *surface, TsSkiaValue *paint);
+
+TsSkiaValue *ts_canvas_image(TsArray *bytes);
+TsSkiaValue *ts_canvas_image_pixels(TsArray *bytes, double width, double height);
+double ts_canvas_image_width(TsSkiaValue *image);
+double ts_canvas_image_height(TsSkiaValue *image);
+void ts_canvas_draw_image(TsSkiaValue *surface, TsSkiaValue *image,
+    double sx, double sy, double sw, double sh,
+    double dx, double dy, double dw, double dh);
+void ts_canvas_put_pixels(TsSkiaValue *surface, TsSkiaValue *image, double dx, double dy,
+    double sx, double sy, double sw, double sh);
+double ts_canvas_read_pixels(TsSkiaValue *surface, double x, double y, double width,
+    double height, TsArray *out);
 
 #endif

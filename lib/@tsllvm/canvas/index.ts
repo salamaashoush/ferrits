@@ -87,9 +87,30 @@ export class CanvasRenderingContext2D {
   private _align: CanvasTextAlign = "start";
   private _baseline: CanvasTextBaseline = "alphabetic";
   private _metrics = new Float64Array(7);
+  private _matrix = new Float64Array(6);
+  private _fillPaint: CanvasGradient | CanvasPattern | null = null;
+  private _strokePaint: CanvasGradient | CanvasPattern | null = null;
+  private _dash = new Float64Array(0);
+  private _dashOffset = 0;
+  private _composite: GlobalCompositeOperation = "source-over";
+  private _shadowColour = 0;
+  private _shadowBlur = 0;
+  private _shadowX = 0;
+  private _shadowY = 0;
+  private _smoothing = true;
+  private _quality: ImageSmoothingQuality = "low";
+  private _filter = "none";
   _handle: SkiaValue;
 
-  constructor(handle: SkiaValue) { this._handle = handle; }
+  /// The defaults go onto the canvas rather than only into the fields.
+  /// Skia's own are not the standard's: a fresh `SkFont` is sixteen pixels
+  /// of the platform's default family where the standard says ten, so a
+  /// program that never assigns `font` used to read one size and draw
+  /// another.
+  constructor(handle: SkiaValue) {
+    this._handle = handle;
+    this._retarget(handle);
+  }
 
   /// The same context over the next frame's canvas.
   ///
@@ -106,22 +127,49 @@ export class CanvasRenderingContext2D {
     raw.setTextAlign(handle, ALIGN[this._align] ?? 0, BASELINE[this._baseline] ?? 3);
     const font = parseFont(this._font);
     raw.setFont(handle, font.family, font.size);
+    raw.setComposite(handle, COMPOSITE[this._composite] ?? 0);
+    raw.setShadow(handle, this._shadowColour, this._shadowBlur, this._shadowX, this._shadowY);
+    if (this._dash.length > 0) raw.setLineDash(handle, this._dash, this._dashOffset);
+    raw.setSmoothing(handle, this._smoothing ? 1 : 0, QUALITY[this._quality] ?? 0);
+    if (this._filter !== "none") raw.setFilter(handle, parseFilter(this._filter));
+    if (this._fillPaint !== null) raw.setFillPaint(handle, this._fillPaint._handle);
+    if (this._strokePaint !== null) raw.setStrokePaint(handle, this._strokePaint._handle);
   }
 
-  get fillStyle(): string { return "#" + (this._fill & 0xffffff).toString(16).padStart(6, "0"); }
-  set fillStyle(value: string) {
-    const parsed = colour(value);
-    if (parsed < 0) return;
-    this._fill = parsed;
-    raw.setFill(this._handle, parsed);
+  get fillStyle(): string | CanvasGradient | CanvasPattern {
+    if (this._fillPaint !== null) return this._fillPaint;
+    return "#" + (this._fill & 0xffffff).toString(16).padStart(6, "0");
+  }
+  set fillStyle(value: string | CanvasGradient | CanvasPattern) {
+    if (typeof value === "string") {
+      const parsed = colour(value);
+      // What the standard says of a value it cannot parse: the style stays
+      // as it was, gradient and all.
+      if (parsed < 0) return;
+      this._fillPaint = null;
+      this._fill = parsed;
+      raw.setFill(this._handle, parsed);
+      return;
+    }
+    this._fillPaint = value;
+    raw.setFillPaint(this._handle, value._handle);
   }
 
-  get strokeStyle(): string { return "#" + (this._stroke & 0xffffff).toString(16).padStart(6, "0"); }
-  set strokeStyle(value: string) {
-    const parsed = colour(value);
-    if (parsed < 0) return;
-    this._stroke = parsed;
-    raw.setStroke(this._handle, parsed, this._lineWidth);
+  get strokeStyle(): string | CanvasGradient | CanvasPattern {
+    if (this._strokePaint !== null) return this._strokePaint;
+    return "#" + (this._stroke & 0xffffff).toString(16).padStart(6, "0");
+  }
+  set strokeStyle(value: string | CanvasGradient | CanvasPattern) {
+    if (typeof value === "string") {
+      const parsed = colour(value);
+      if (parsed < 0) return;
+      this._strokePaint = null;
+      this._stroke = parsed;
+      raw.setStroke(this._handle, parsed, this._lineWidth);
+      return;
+    }
+    this._strokePaint = value;
+    raw.setStrokePaint(this._handle, value._handle);
   }
 
   get lineWidth(): number { return this._lineWidth; }
@@ -139,14 +187,7 @@ export class CanvasRenderingContext2D {
   }
 
   clearRect(x: number, y: number, width: number, height: number): void {
-    // Only the whole canvas for now, which is what a frame loop asks for.
-    if (x === 0 && y === 0) raw.clear(this._handle, 0x00000000);
-    else {
-      const was = this._fill;
-      raw.setFill(this._handle, 0x00000000);
-      raw.fillRect(this._handle, x, y, width, height);
-      raw.setFill(this._handle, was);
-    }
+    raw.clearRect(this._handle, x, y, width, height);
   }
 
   fillRect(x: number, y: number, width: number, height: number): void {
@@ -297,6 +338,224 @@ export class CanvasRenderingContext2D {
     return raw.pointInStroke(this._handle, null, pathOrX, xOrY) !== 0;
   }
 
+  // ---- the transform ---------------------------------------------------
+
+  transform(a: number, b: number, c: number, d: number, e: number, f: number): void {
+    raw.transform(this._handle, a, b, c, d, e, f);
+  }
+
+  setTransform(a: number | DOMMatrix = 1, b: number = 0, c: number = 0, d: number = 1,
+      e: number = 0, f: number = 0): void {
+    if (typeof a === "number") raw.setTransform(this._handle, a, b, c, d, e, f);
+    else raw.setTransform(this._handle, a.a, a.b, a.c, a.d, a.e, a.f);
+  }
+
+  resetTransform(): void { raw.resetTransform(this._handle); }
+
+  getTransform(): DOMMatrix {
+    raw.getTransform(this._handle, this._matrix);
+    const m = this._matrix;
+    return new DOMMatrix([m[0]!, m[1]!, m[2]!, m[3]!, m[4]!, m[5]!]);
+  }
+
+  // ---- dashes, compositing and shadows ---------------------------------
+
+  /// The dash pattern, which the standard doubles when it is given an odd
+  /// number of segments: `[5]` means five on and five off.
+  setLineDash(segments: number[]): void {
+    const odd = segments.length % 2 === 1;
+    const out = new Float64Array(odd ? segments.length * 2 : segments.length);
+    for (let i = 0; i < out.length; i++) {
+      const value = segments[i % segments.length]!;
+      // A negative or infinite segment leaves the pattern alone, rather than
+      // drawing something the standard does not describe.
+      if (!(value >= 0) || !Number.isFinite(value)) return;
+      out[i] = value;
+    }
+    this._dash = out;
+    raw.setLineDash(this._handle, out.length > 0 ? out : null, this._dashOffset);
+  }
+
+  getLineDash(): number[] {
+    const out: number[] = [];
+    for (let i = 0; i < this._dash.length; i++) out.push(this._dash[i]!);
+    return out;
+  }
+
+  get lineDashOffset(): number { return this._dashOffset; }
+  set lineDashOffset(value: number) {
+    if (!Number.isFinite(value)) return;
+    this._dashOffset = value;
+    raw.setLineDash(this._handle, this._dash.length > 0 ? this._dash : null, value);
+  }
+
+  get globalCompositeOperation(): GlobalCompositeOperation { return this._composite; }
+  set globalCompositeOperation(value: GlobalCompositeOperation) {
+    const mode = COMPOSITE[value];
+    if (mode === undefined) return;
+    this._composite = value;
+    raw.setComposite(this._handle, mode);
+  }
+
+  get shadowColor(): string {
+    return "#" + (this._shadowColour & 0xffffff).toString(16).padStart(6, "0");
+  }
+  set shadowColor(value: string) {
+    const parsed = colour(value);
+    if (parsed < 0) return;
+    this._shadowColour = parsed;
+    this._shadow();
+  }
+
+  get shadowBlur(): number { return this._shadowBlur; }
+  set shadowBlur(value: number) {
+    if (!(value >= 0) || !Number.isFinite(value)) return;
+    this._shadowBlur = value;
+    this._shadow();
+  }
+
+  get shadowOffsetX(): number { return this._shadowX; }
+  set shadowOffsetX(value: number) {
+    if (!Number.isFinite(value)) return;
+    this._shadowX = value;
+    this._shadow();
+  }
+
+  get shadowOffsetY(): number { return this._shadowY; }
+  set shadowOffsetY(value: number) {
+    if (!Number.isFinite(value)) return;
+    this._shadowY = value;
+    this._shadow();
+  }
+
+  private _shadow(): void {
+    raw.setShadow(this._handle, this._shadowColour, this._shadowBlur, this._shadowX,
+      this._shadowY);
+  }
+
+  /// Everything back as it started: the pixels, the state and the path.
+  reset(): void {
+    raw.reset(this._handle);
+    this._fill = 0xff000000;
+    this._stroke = 0xff000000;
+    this._lineWidth = 1;
+    this._font = "10px sans-serif";
+    this._lineCap = "butt";
+    this._lineJoin = "miter";
+    this._miterLimit = 10;
+    this._alpha = 1;
+    this._align = "start";
+    this._baseline = "alphabetic";
+    this._fillPaint = null;
+    this._strokePaint = null;
+    this._dash = new Float64Array(0);
+    this._dashOffset = 0;
+    this._composite = "source-over";
+    this._shadowColour = 0;
+    this._shadowBlur = 0;
+    this._shadowX = 0;
+    this._shadowY = 0;
+    this._smoothing = true;
+    this._quality = "low";
+    this._filter = "none";
+    // The defaults go back onto the canvas as well as into the fields, the
+    // same way a new context puts them there.
+    this._retarget(this._handle);
+  }
+
+  get filter(): string { return this._filter; }
+  set filter(value: string) {
+    const chain = parseFilter(value);
+    // What the standard says of a filter it cannot parse: the value is left
+    // as it was, which an empty chain from a non-empty string means here.
+    if (chain.length === 0 && value.trim().toLowerCase() !== "none") return;
+    this._filter = value;
+    raw.setFilter(this._handle, chain.length > 0 ? chain : null);
+  }
+
+  get imageSmoothingEnabled(): boolean { return this._smoothing; }
+  set imageSmoothingEnabled(value: boolean) {
+    this._smoothing = value;
+    raw.setSmoothing(this._handle, value ? 1 : 0, QUALITY[this._quality] ?? 0);
+  }
+
+  get imageSmoothingQuality(): ImageSmoothingQuality { return this._quality; }
+  set imageSmoothingQuality(value: ImageSmoothingQuality) {
+    const level = QUALITY[value];
+    if (level === undefined) return;
+    this._quality = value;
+    raw.setSmoothing(this._handle, this._smoothing ? 1 : 0, level);
+  }
+
+  /// Never, here: the device is the program's own and nothing takes it away.
+  isContextLost(): boolean { return false; }
+
+  // ---- gradients and patterns ------------------------------------------
+
+  createLinearGradient(x0: number, y0: number, x1: number, y1: number): CanvasGradient {
+    return new CanvasGradient(raw.gradient(0, new Float64Array([x0, y0, x1, y1])));
+  }
+
+  createRadialGradient(x0: number, y0: number, r0: number, x1: number, y1: number,
+      r1: number): CanvasGradient {
+    if (r0 < 0 || r1 < 0) throw new Error("IndexSizeError: a gradient radius is negative");
+    return new CanvasGradient(raw.gradient(1, new Float64Array([x0, y0, r0, x1, y1, r1])));
+  }
+
+  createConicGradient(startAngle: number, x: number, y: number): CanvasGradient {
+    return new CanvasGradient(raw.gradient(2, new Float64Array([startAngle, x, y])));
+  }
+
+  createPattern(image: ImageBitmap, repetition: string): CanvasPattern | null {
+    const mode = REPEAT[repetition === "" ? "repeat" : repetition];
+    if (mode === undefined) throw new Error("SyntaxError: " + repetition + " is not a repetition");
+    return new CanvasPattern(raw.pattern(image._handle, mode));
+  }
+
+  // ---- images and their pixels -----------------------------------------
+
+  drawImage(image: ImageBitmap, a: number, b: number, c?: number, d?: number,
+      e?: number, f?: number, g?: number, h?: number): void {
+    const sourceWidth = image.width, sourceHeight = image.height;
+    if (e === undefined) {
+      // Three arguments place it, five scale it; either way the whole image
+      // is the source.
+      const dw = c === undefined ? sourceWidth : c;
+      const dh = d === undefined ? sourceHeight : d;
+      raw.drawImage(this._handle, image._handle, 0, 0, sourceWidth, sourceHeight, a, b, dw, dh);
+      return;
+    }
+    raw.drawImage(this._handle, image._handle, a, b, c ?? 0, d ?? 0, e, f ?? 0, g ?? 0, h ?? 0);
+  }
+
+  createImageData(widthOrData: number | ImageData, height?: number): ImageData {
+    if (typeof widthOrData === "number") return new ImageData(widthOrData, height ?? 0);
+    return new ImageData(widthOrData.width, widthOrData.height);
+  }
+
+  /// The pixels under a rectangle, which waits for the device.
+  ///
+  /// The standard makes this synchronous and Dawn cannot map a buffer
+  /// synchronously, so the runtime queues the read and pumps until it lands.
+  /// A frame loop that calls this stalls, in a browser as much as here.
+  getImageData(sx: number, sy: number, sw: number, sh: number): ImageData {
+    if (sw === 0 || sh === 0) throw new Error("IndexSizeError: that rectangle is empty");
+    const width = Math.abs(sw), height = Math.abs(sh);
+    const data = new ImageData(width, height);
+    const x = sw < 0 ? sx + sw : sx;
+    const y = sh < 0 ? sy + sh : sy;
+    if (raw.readPixels(this._handle, x, y, width, height, data.data) === 0) {
+      throw new Error("OperationError: the device could not read those pixels back");
+    }
+    return data;
+  }
+
+  putImageData(data: ImageData, dx: number, dy: number, dirtyX: number = 0, dirtyY: number = 0,
+      dirtyWidth: number = data.width, dirtyHeight: number = data.height): void {
+    const image = raw.imagePixels(data.data, data.width, data.height);
+    raw.putPixels(this._handle, image, dx, dy, dirtyX, dirtyY, dirtyWidth, dirtyHeight);
+  }
+
   // Beyond the standard, and named so: these are one call where the path
   // members are four, and a frame that draws thousands of them notices.
   fillCircle(x: number, y: number, radius: number): void {
@@ -363,6 +622,254 @@ export class Path2D {
   closePath(): void { raw.closePath(null, this._handle); }
   addPath(path: Path2D): void { raw.addPath(null, this._handle, path._handle); }
 }
+
+/// A gradient, which the standard lets a program keep and go on adding
+/// stops to after it has drawn with it: the shader is built on use and
+/// thrown away again by every `addColorStop`.
+export class CanvasGradient {
+  constructor(readonly _handle: SkiaValue) {}
+
+  addColorStop(offset: number, value: string): void {
+    if (!(offset >= 0) || !(offset <= 1)) {
+      throw new Error("IndexSizeError: a colour stop sits between 0 and 1");
+    }
+    const parsed = colour(value);
+    if (parsed < 0) throw new Error("SyntaxError: " + value + " is not a colour");
+    raw.addStop(this._handle, offset, parsed);
+  }
+}
+
+/// An image repeated across whatever it fills.
+export class CanvasPattern {
+  constructor(readonly _handle: SkiaValue) {}
+}
+
+/// A decoded image, which `drawImage` draws and `createPattern` repeats.
+export class ImageBitmap {
+  constructor(readonly _handle: SkiaValue) {}
+  get width(): number { return raw.imageWidth(this._handle); }
+  get height(): number { return raw.imageHeight(this._handle); }
+  /// Nothing to release: the image is counted like every other handle and
+  /// goes when the last reference does. The member is here because the
+  /// standard has it and a program written for a browser calls it.
+  close(): void {}
+}
+
+/// Pixels a program owns, in the standard's order and unpremultiplied.
+export class ImageData {
+  readonly data: Uint8ClampedArray;
+  readonly width: number;
+  readonly height: number;
+  readonly colorSpace: PredefinedColorSpace = "srgb";
+
+  constructor(widthOrData: number | Uint8ClampedArray, widthOrHeight: number, height?: number) {
+    if (typeof widthOrData === "number") {
+      if (widthOrData <= 0 || widthOrHeight <= 0) {
+        throw new Error("IndexSizeError: an ImageData has a positive size");
+      }
+      this.width = widthOrData;
+      this.height = widthOrHeight;
+      this.data = new Uint8ClampedArray(widthOrData * widthOrHeight * 4);
+      return;
+    }
+    if (widthOrHeight <= 0) throw new Error("IndexSizeError: an ImageData has a positive width");
+    const rows = height === undefined ? widthOrData.length / 4 / widthOrHeight : height;
+    if (!Number.isInteger(rows) || rows <= 0 || widthOrData.length !== widthOrHeight * rows * 4) {
+      throw new Error("InvalidStateError: those bytes do not fill that rectangle");
+    }
+    this.width = widthOrHeight;
+    this.height = rows;
+    this.data = widthOrData;
+  }
+}
+
+/// A 2D affine, which is what `getTransform` answers and `setTransform`
+/// also takes. Only the 2D half is here, because only the 2D half is what a
+/// canvas has: the other ten numbers of a `DOMMatrix` describe a projection
+/// no member of this surface can produce.
+export class DOMMatrix {
+  a = 1; b = 0; c = 0; d = 1; e = 0; f = 0;
+
+  constructor(init?: number[]) {
+    if (init !== undefined && init.length >= 6) {
+      this.a = init[0]!; this.b = init[1]!; this.c = init[2]!;
+      this.d = init[3]!; this.e = init[4]!; this.f = init[5]!;
+    }
+  }
+
+  get m11(): number { return this.a; }
+  get m12(): number { return this.b; }
+  get m21(): number { return this.c; }
+  get m22(): number { return this.d; }
+  get m41(): number { return this.e; }
+  get m42(): number { return this.f; }
+  get is2D(): boolean { return true; }
+  get isIdentity(): boolean {
+    return this.a === 1 && this.b === 0 && this.c === 0 && this.d === 1
+      && this.e === 0 && this.f === 0;
+  }
+
+  multiply(other: DOMMatrix): DOMMatrix {
+    return new DOMMatrix([
+      this.a * other.a + this.c * other.b,
+      this.b * other.a + this.d * other.b,
+      this.a * other.c + this.c * other.d,
+      this.b * other.c + this.d * other.d,
+      this.a * other.e + this.c * other.f + this.e,
+      this.b * other.e + this.d * other.f + this.f,
+    ]);
+  }
+
+  translate(x: number, y: number): DOMMatrix {
+    return this.multiply(new DOMMatrix([1, 0, 0, 1, x, y]));
+  }
+
+  scale(x: number, y: number = x): DOMMatrix {
+    return this.multiply(new DOMMatrix([x, 0, 0, y, 0, 0]));
+  }
+
+  rotate(degrees: number): DOMMatrix {
+    const r = degrees * Math.PI / 180;
+    const cos = Math.cos(r), sin = Math.sin(r);
+    return this.multiply(new DOMMatrix([cos, sin, -sin, cos, 0, 0]));
+  }
+
+  /// The matrix that undoes this one, or one of `NaN` where there is none,
+  /// which is what the standard answers for a singular transform.
+  inverse(): DOMMatrix {
+    const det = this.a * this.d - this.b * this.c;
+    if (det === 0) return new DOMMatrix([NaN, NaN, NaN, NaN, NaN, NaN]);
+    return new DOMMatrix([
+      this.d / det, -this.b / det, -this.c / det, this.a / det,
+      (this.c * this.f - this.d * this.e) / det,
+      (this.b * this.e - this.a * this.f) / det,
+    ]);
+  }
+
+  toString(): string {
+    return "matrix(" + this.a + ", " + this.b + ", " + this.c + ", " + this.d
+      + ", " + this.e + ", " + this.f + ")";
+  }
+}
+
+/// A decoded image, from the bytes of a file or from pixels a program made.
+/// PNG, JPEG and WebP are what this build decodes.
+export async function createImageBitmap(source: Blob | ImageData): Promise<ImageBitmap> {
+  if (source instanceof ImageData) {
+    return new ImageBitmap(raw.imagePixels(source.data, source.width, source.height));
+  }
+  return new ImageBitmap(raw.image(await source.bytes()));
+}
+
+/// The CSS filter functions, as the five numbers each that cross to the
+/// shim: a kind and up to four arguments. `none` and anything unparseable
+/// answer an empty list, which is what the standard says of a filter it
+/// cannot read.
+///
+/// The grammar is read here rather than in C++ because the colour and the
+/// font grammars are read here, and because what should cross a boundary
+/// twenty thousand times a frame is numbers.
+function parseFilter(value: string): Float64Array {
+  const text = value.trim().toLowerCase();
+  if (text === "" || text === "none") return EMPTY_FILTER;
+  const out: number[] = [];
+  let at = 0;
+  while (at < text.length) {
+    const open = text.indexOf("(", at);
+    if (open < 0) break;
+    const close = text.indexOf(")", open);
+    if (close < 0) return EMPTY_FILTER;
+    const name = text.slice(at, open).trim();
+    const args = text.slice(open + 1, close).trim();
+    const kind = FILTERS[name];
+    if (kind === undefined) return EMPTY_FILTER;
+    if (kind === 3) {
+      // drop-shadow takes two lengths, an optional third, and a colour.
+      const parts = args.split(" ").filter(p => p !== "");
+      const dx = length(parts[0] ?? "0");
+      const dy = length(parts[1] ?? "0");
+      const blur = parts.length > 2 ? length(parts[2]!) : 0;
+      const tint = parts.length > 3 ? colour(parts.slice(3).join(" ")) : 0xff000000;
+      out.push(3, dx, dy, blur / 2, tint < 0 ? 0xff000000 : tint);
+    } else if (kind === 0) {
+      out.push(0, length(args), 0, 0, 0);
+    } else if (kind === 5) {
+      out.push(5, angle(args), 0, 0, 0);
+    } else {
+      out.push(kind, amount(args, kind), 0, 0, 0);
+    }
+    at = close + 1;
+  }
+  if (out.length === 0) return EMPTY_FILTER;
+  return new Float64Array(out);
+}
+
+const EMPTY_FILTER = new Float64Array(0);
+
+const FILTERS: Record<string, number> = {
+  blur: 0, brightness: 1, contrast: 2, "drop-shadow": 3, grayscale: 4,
+  "hue-rotate": 5, invert: 6, opacity: 7, saturate: 8, sepia: 9,
+};
+
+/// A CSS length in pixels. Only `px` has a meaning on a canvas, there being
+/// no element to inherit a font size from, so a bare number is pixels too.
+function length(text: string): number {
+  const n = Number.parseFloat(text);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/// A CSS angle, in radians. The four units the grammar has, because
+/// `hue-rotate(0.5turn)` is as ordinary as `hue-rotate(180deg)`.
+function angle(text: string): number {
+  const n = Number.parseFloat(text);
+  if (!Number.isFinite(n)) return 0;
+  if (text.endsWith("rad")) return n;
+  if (text.endsWith("grad")) return n * Math.PI / 200;
+  if (text.endsWith("turn")) return n * Math.PI * 2;
+  return n * Math.PI / 180;
+}
+
+/// A number or a percentage. An argument the standard lets a program leave
+/// out means full effect, which is one for every function that takes one.
+/// The four that interpolate towards a fixed result clamp there; the three
+/// that scale a channel do not, `brightness(2)` being twice as bright.
+function amount(text: string, kind: number): number {
+  if (text === "") return 1;
+  const n = Number.parseFloat(text);
+  if (!Number.isFinite(n)) return 1;
+  const value = text.endsWith("%") ? n / 100 : n;
+  const interpolates = kind === 4 || kind === 6 || kind === 7 || kind === 9;
+  if (interpolates) return Math.max(0, Math.min(1, value));
+  return Math.max(0, value);
+}
+
+export type PredefinedColorSpace = "srgb" | "display-p3";
+
+export type ImageSmoothingQuality = "low" | "medium" | "high";
+
+const QUALITY: Record<string, number> = { low: 0, medium: 1, high: 2 };
+
+export type GlobalCompositeOperation = "source-over" | "source-in" | "source-out"
+  | "source-atop" | "destination-over" | "destination-in" | "destination-out"
+  | "destination-atop" | "lighter" | "copy" | "xor" | "multiply" | "screen"
+  | "overlay" | "darken" | "lighten" | "color-dodge" | "color-burn" | "hard-light"
+  | "soft-light" | "difference" | "exclusion" | "hue" | "saturation" | "color"
+  | "luminosity";
+
+/// The standard's own order, which is the order `COMPOSITE` in
+/// `runtime/skia.cc` reads: the two are one list and it is spelled twice.
+const COMPOSITE: Record<string, number> = {
+  "source-over": 0, "source-in": 1, "source-out": 2, "source-atop": 3,
+  "destination-over": 4, "destination-in": 5, "destination-out": 6,
+  "destination-atop": 7, lighter: 8, copy: 9, xor: 10, multiply: 11,
+  screen: 12, overlay: 13, darken: 14, lighten: 15, "color-dodge": 16,
+  "color-burn": 17, "hard-light": 18, "soft-light": 19, difference: 20,
+  exclusion: 21, hue: 22, saturation: 23, color: 24, luminosity: 25,
+};
+
+const REPEAT: Record<string, number> = {
+  repeat: 0, "repeat-x": 1, "repeat-y": 2, "no-repeat": 3,
+};
 
 const ALIGN: Record<string, number> = { start: 0, left: 0, end: 1, right: 1, center: 2 };
 const BASELINE: Record<string, number> = {
