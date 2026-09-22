@@ -62,7 +62,6 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(rotate, void, (TsSkiaSurface *s, double radians)) \
   X(scale, void, (TsSkiaSurface *s, double x, double y)) \
   X(flush, int32_t, (TsSkiaContext *context)) \
-  X(forget_textures, void, (TsSkiaContext *context)) \
   X(path_new, TsSkiaPath *, (void)) \
   X(path_free, void, (TsSkiaPath *path)) \
   X(begin_path, void, (TsSkiaSurface *s)) \
@@ -542,11 +541,6 @@ void ts_canvas_text_metrics(TsSkiaValue *s, TsString *text, TsArray *out) {
   double metrics[12] = {0};
   skia.text_metrics(SURFACE(s), tsi_bytes(text), (size_t)text->len, metrics);
   memcpy(out->data, metrics, sizeof metrics);
-}
-
-void ts_canvas_forget_textures(TsSkiaValue *context) {
-  require_skia(context, TSI_SKIA_CONTEXT);
-  skia.forget_textures(context->handle.context);
 }
 
 /// Everything drawn since the last one, handed to the device. The frame is

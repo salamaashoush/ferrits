@@ -42,7 +42,6 @@ members! {
         fn scale(SkiaValue, Num, Num) -> Void =
             Lower::Rt("ts_canvas_scale", &[At(0), At(1), At(2)]);
         fn flush(SkiaValue) -> Void = Lower::Rt("ts_canvas_flush", &[At(0)]);
-        fn forgetTextures(SkiaValue) -> Void = Lower::Rt("ts_canvas_forget_textures", &[At(0)]);
 
         // The path half. Every one takes the canvas and a path that may be
         // absent: the standard's members come in pairs, one using the

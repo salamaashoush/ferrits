@@ -29,7 +29,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_canvas_rotate", "void", &["ptr", "double"], Flag::LOOP),
     rt("ts_canvas_scale", "void", &["ptr", "double", "double"], Flag::LOOP),
     rt("ts_canvas_flush", "void", &["ptr"], Flag::LOOP),
-    rt("ts_canvas_forget_textures", "void", &["ptr"], Flag::LOOP),
     rt("ts_canvas_path", "ptr", &[], Flag::NONE),
     rt("ts_canvas_begin_path", "void", &["ptr"], Flag::LOOP),
     rt("ts_canvas_move_to", "void", &["ptr", "ptr", "double", "double"], Flag::LOOP),

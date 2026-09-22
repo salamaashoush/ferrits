@@ -91,10 +91,6 @@ struct TsSkiaContext {
   // from HarfBuzz. Built once, the shaper being stateless between calls.
   sk_sp<SkUnicode> unicode;
   std::unique_ptr<SkShaper> shaper;
-  // A swapchain hands out the same two or three textures for the life of a
-  // configuration, so wrapping one is done once and looked up after: the
-  // wrap allocates and the lookup does not.
-  std::unordered_map<WGPUTexture, sk_sp<SkSurface>> wrapped;
   // Surfaces holding sprites not yet drawn, which a flush draws first.
   std::vector<TsSkiaSurface *> batched;
   // Strings already shaped, keyed on the text and everything about the font
@@ -288,12 +284,6 @@ void ts_skia_context_free(TsSkiaContext *context) {
   delete context;
 }
 
-/// Every wrapped texture let go, which is what a resize means: the swapchain
-/// made new ones and the old handles name nothing.
-void ts_skia_forget_textures(TsSkiaContext *context) {
-  if (context) context->wrapped.clear();
-}
-
 static TsSkiaSurface *new_surface(TsSkiaContext *context, sk_sp<SkSurface> surface,
     int32_t width, int32_t height, bool raster) {
   TsSkiaSurface *out = new TsSkiaSurface();
@@ -313,31 +303,29 @@ static TsSkiaSurface *new_surface(TsSkiaContext *context, sk_sp<SkSurface> surfa
   return out;
 }
 
+/// A surface over a frame's texture, wrapped for that frame and let go at
+/// the next. The texture carries its own size and format, so the wrap reads
+/// them rather than being told them twice and disagreeing.
+///
+/// Not kept across frames: Dawn answers a new `WGPUTexture` for every
+/// acquisition even where the image under it is one it handed out before, so
+/// a cache keyed on the handle grew by a surface a frame. Graphite flushes
+/// every surface its recorder tracks, and the frame cost 370,000 instructions
+/// at the hundredth frame and 1,140,000 at the thousandth, holding every
+/// texture the swapchain had ever handed out.
+static sk_sp<SkSurface> wrap_frame(TsSkiaContext *context, WGPUTexture texture) {
+  skgpu::graphite::BackendTexture backend = skgpu::graphite::BackendTextures::MakeDawn(texture);
+  return SkSurfaces::WrapBackendTexture(
+      context->recorder.get(), backend, SkColorSpace::MakeSRGB(), nullptr);
+}
+
 /// A surface over the texture the swapchain handed out. Nothing is copied:
 /// what Skia draws into is what the window presents.
 TsSkiaSurface *ts_skia_surface_for_texture(TsSkiaContext *context, WGPUTexture texture,
     int32_t width, int32_t height) {
-  if (!context || !texture) {
-    return nullptr;
-  }
-  // Wrapped once a texture rather than once a frame. A swapchain rotates
-  // through the same handles, so this is a lookup after the first frame and
-  // an allocation only when the surface is reconfigured.
-  sk_sp<SkSurface> surface;
-  auto found = context->wrapped.find(texture);
-  if (found != context->wrapped.end()) {
-    surface = found->second;
-  } else {
-    // The texture carries its own size and format, so the wrap reads them
-    // rather than being told them twice and disagreeing.
-    skgpu::graphite::BackendTexture backend = skgpu::graphite::BackendTextures::MakeDawn(texture);
-    surface = SkSurfaces::WrapBackendTexture(
-        context->recorder.get(), backend, SkColorSpace::MakeSRGB(), nullptr);
-    if (!surface) {
-      return nullptr;
-    }
-    context->wrapped.emplace(texture, surface);
-  }
+  if (!context || !texture) return nullptr;
+  sk_sp<SkSurface> surface = wrap_frame(context, texture);
+  if (!surface) return nullptr;
   return new_surface(context, std::move(surface), width, height, false);
 }
 
@@ -430,17 +418,8 @@ int32_t ts_skia_surface_retarget(TsSkiaContext *context, TsSkiaSurface *s, WGPUT
     int32_t width, int32_t height) {
   if (!context || !s || !texture) return 0;
   ts_skia_settle(s);
-  sk_sp<SkSurface> surface;
-  auto found = context->wrapped.find(texture);
-  if (found != context->wrapped.end()) {
-    surface = found->second;
-  } else {
-    skgpu::graphite::BackendTexture backend = skgpu::graphite::BackendTextures::MakeDawn(texture);
-    surface = SkSurfaces::WrapBackendTexture(
-        context->recorder.get(), backend, SkColorSpace::MakeSRGB(), nullptr);
-    if (!surface) return 0;
-    context->wrapped.emplace(texture, surface);
-  }
+  sk_sp<SkSurface> surface = wrap_frame(context, texture);
+  if (!surface) return 0;
   const SkMatrix matrix = s->canvas ? s->canvas->getTotalMatrix() : SkMatrix::I();
   if (s->canvas) s->canvas->restoreToCount(1);
   s->surface = std::move(surface);

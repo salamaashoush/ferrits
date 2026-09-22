@@ -1736,9 +1736,6 @@ export class CanvasSurface {
     this._texture = null;
   }
 
-  /// Every wrapped texture let go, which a resize needs: the swapchain made
-  /// new ones and the cached wraps name nothing.
-  resized(): void { raw.forgetTextures(this._skia); }
 }
 
 /// The device every canvas on this thread draws on.

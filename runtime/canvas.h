@@ -46,7 +46,6 @@ void ts_canvas_translate(TsSkiaValue *surface, double x, double y);
 void ts_canvas_rotate(TsSkiaValue *surface, double radians);
 void ts_canvas_scale(TsSkiaValue *surface, double x, double y);
 void ts_canvas_flush(TsSkiaValue *context);
-void ts_canvas_forget_textures(TsSkiaValue *context);
 
 TsSkiaValue *ts_canvas_path(void);
 void ts_canvas_begin_path(TsSkiaValue *surface);

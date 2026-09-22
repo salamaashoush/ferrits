@@ -184,10 +184,13 @@ writing the state back onto it. A page's context keeps its `fillStyle`
 across frames and so does this one; a fresh context a frame would silently
 reset to black.
 
-**The wrap is cached on the texture.** A swapchain hands out the same two or
-three textures for the life of a configuration, so `SkSurfaces::
-WrapBackendTexture` is called once for each rather than once a frame.
-`resized()` empties that cache, which is what a reconfigured swapchain needs.
+**The wrap is made each frame.** Dawn answers a new `WGPUTexture` for every
+acquisition even where the image under it is one it handed out before, so a
+wrap cached on the handle grew by one surface a frame, kept every texture the
+swapchain had handed out alive, and made Graphite flush all of them every
+frame: 370,000 instructions at the hundredth frame and 1,140,000 at the
+thousandth. One `SkSurfaces::WrapBackendTexture` a frame, let go at the next,
+is a flat 257,000.
 
 **A path member takes the canvas and a path, either of which may be absent.**
 The standard's members come in pairs, one on the context using its own path
