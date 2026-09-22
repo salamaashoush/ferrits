@@ -602,6 +602,22 @@ impl TypeRelation<'_> {
         let Some(sh) = self.a.shapes.get(i as usize) else {
             return false;
         };
+        // A type whose members are all optional is `tsc`'s weak type, and a
+        // primitive sharing none of its names is not one of it: TS2559. Taken
+        // as one, `number | DOMPointInit` held its number as a witness of the
+        // interface and the module did not assemble.
+        let primitive = matches!(
+            got.inner().widen_lits(),
+            Ty::Num | Ty::Str | Ty::Bool | Ty::BigInt | Ty::Symbol
+        );
+        if !narrowing
+            && primitive
+            && !sh.fields.is_empty()
+            && sh.fields.iter().all(|f| f.ty.is_opt())
+            && !sh.fields.iter().any(|f| self.declares(got, &f.name))
+        {
+            return false;
+        }
         sh.fields.clone().iter().all(|f| {
             let Ty::Fn(_) = f.ty.inner() else {
                 // A data member is read and written through the witness's
