@@ -210,11 +210,27 @@ static TsSkiaValue *new_skia(TsiSkiaKind type, TsSkiaValue *parent) {
 }
 
 void ts_skia_dup(TsSkiaValue *value) {
-  if (value && (void *)value != tsi_null) value->rc++;
+  if (!value || (void *)value == tsi_null) return;
+#ifdef TS_RC_CHECK
+  if (value->rc <= 0 || value->kind != TS_OBJ_SKIA) rc_fail("invalid canvas dup", value);
+#endif
+  value->rc++;
 }
 
+// Split so the count that does not reach zero inlines into the caller, as
+// `ts_gpu_drop` is.
+__attribute__((noinline)) static void skia_free(TsSkiaValue *value);
+
 void ts_skia_drop(TsSkiaValue *value) {
-  if (!value || (void *)value == tsi_null || --value->rc > 0) return;
+  if (!value || (void *)value == tsi_null) return;
+#ifdef TS_RC_CHECK
+  if (value->rc <= 0 || value->kind != TS_OBJ_SKIA) rc_fail("invalid canvas drop", value);
+#endif
+  if (--value->rc > 0) return;
+  skia_free(value);
+}
+
+__attribute__((noinline)) static void skia_free(TsSkiaValue *value) {
   switch (value->type) {
     case TSI_SKIA_CONTEXT:
       if (value->flush) tsi_loop_source_remove(value->flush);
@@ -402,6 +418,13 @@ static TsSkiaSurface *surface_or_null(TsSkiaValue *value) {
   return require_skia(value, TSI_SKIA_SURFACE)->handle.surface;
 }
 
+/// The same for a member that draws or clips, which has to come after the
+/// sprites the surface is holding the way every other draw does.
+static TsSkiaSurface *drawing_or_null(TsSkiaValue *value) {
+  if (!value || (void *)value == tsi_null) return NULL;
+  return drawing(value);
+}
+
 TsSkiaValue *ts_canvas_path(void) {
   pthread_once(&skia_once, load_skia);
   if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
@@ -492,15 +515,15 @@ TsSkiaValue *ts_canvas_path_from(TsString *svg, TsSkiaValue *other) {
 }
 
 void ts_canvas_fill_path(TsSkiaValue *s, TsSkiaValue *p, int32_t evenOdd) {
-  skia.fill_path(surface_or_null(s), path_of(p), evenOdd);
+  skia.fill_path(drawing_or_null(s), path_of(p), evenOdd);
 }
 
 void ts_canvas_stroke_path(TsSkiaValue *s, TsSkiaValue *p) {
-  skia.stroke_path(surface_or_null(s), path_of(p));
+  skia.stroke_path(drawing_or_null(s), path_of(p));
 }
 
 void ts_canvas_clip_path(TsSkiaValue *s, TsSkiaValue *p, int32_t evenOdd) {
-  skia.clip_path(surface_or_null(s), path_of(p), evenOdd);
+  skia.clip_path(drawing_or_null(s), path_of(p), evenOdd);
 }
 
 double ts_canvas_point_in_path(TsSkiaValue *s, TsSkiaValue *p, double x, double y,

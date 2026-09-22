@@ -174,6 +174,56 @@ check(pixel(order, 3, 3) === "0,0,255,255", "the rectangle after the sprite " + 
 check(pixel(order, 27, 27) === "255,0,0,255", "the sprite scaled to eight " + pixel(order, 27, 27));
 check(pixel(order, 21, 21) === "127,128,0,255", "translucent green over it " + pixel(order, 21, 21));
 check(pixel(order, 42, 42) === "0,255,0,128", "a rectangle off the pixel grid " + pixel(order, 42, 42));
+
+// A path filled, stroked or clipped after a sprite, with nothing between to
+// set the context's state, still comes after it.
+const after = make(64, 16, false);
+const box = new Path2D();
+box.rect(0, 0, 4, 4);
+after.fillStyle = "#00f";
+after.strokeStyle = "#00f";
+after.lineWidth = 2;
+after.drawImage(redBitmap, 0, 0);
+after.fill(box);
+after.drawImage(redBitmap, 10, 0);
+after.strokeRect(10, 0, 4, 4);
+after.drawImage(redBitmap, 20, 0);
+const line = new Path2D();
+line.moveTo(20, 2);
+line.lineTo(24, 2);
+after.stroke(line);
+after.drawImage(redBitmap, 30, 0);
+const corner = new Path2D();
+corner.rect(30, 0, 2, 2);
+after.clip(corner);
+after.drawImage(redBitmap, 30, 0);
+check(pixel(after, 1, 1) === "0,0,255,255", "a path filled after a sprite " + pixel(after, 1, 1));
+check(pixel(after, 10, 1) === "0,0,255,255", "a rectangle stroked after one " + pixel(after, 10, 1));
+check(pixel(after, 21, 2) === "0,0,255,255", "a path stroked after one " + pixel(after, 21, 2));
+check(pixel(after, 33, 3) === "255,0,0,255", "a clip set after one " + pixel(after, 33, 3));
+
+// Parts of a sheet. Unsmoothed, a part scaled either way reads only its own
+// texels; smoothed, the sampling is clamped to the part, so its edge does
+// not take in the neighbour's colour.
+const sheet = make(8, 4, true);
+sheet.fillStyle = "#f00";
+sheet.fillRect(0, 0, 4, 4);
+sheet.fillStyle = "#00f";
+sheet.fillRect(4, 0, 4, 4);
+const sheetBitmap = sheet.canvas.transferToImageBitmap();
+const parts = make(64, 16, false);
+parts.imageSmoothingEnabled = false;
+parts.drawImage(sheetBitmap, 4, 0, 4, 4, 0, 0, 16, 16);
+parts.drawImage(sheetBitmap, 0, 0, 4, 4, 16, 0, 12, 8);
+check(pixel(parts, 0, 0) === "0,0,255,255" && pixel(parts, 15, 15) === "0,0,255,255",
+  "an unsmoothed part scaled by four " + pixel(parts, 15, 15));
+check(pixel(parts, 16, 0) === "255,0,0,255" && pixel(parts, 27, 7) === "255,0,0,255",
+  "and one scaled by three and two " + pixel(parts, 27, 7));
+check(pixel(parts, 28, 0) === "0,0,0,0" && pixel(parts, 16, 8) === "0,0,0,0",
+  "and nothing past it " + pixel(parts, 28, 0));
+parts.imageSmoothingEnabled = true;
+parts.drawImage(sheetBitmap, 0, 0, 4, 4, 32, 0, 16, 16);
+check(pixel(parts, 47, 8) === "255,0,0,255", "a smoothed part's edge " + pixel(parts, 47, 8));
 const crowd = make(128, 128, false);
 for (let i = 0; i < 20000; i++) crowd.drawImage(redBitmap, i % 124, Math.floor(i / 124) % 124);
 check(pixel(crowd, 100, 100) === "255,0,0,255", "twenty thousand sprites, over a mesh's limit");

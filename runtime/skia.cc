@@ -120,21 +120,48 @@ struct TsSkiaImage {
   TsSkiaContext *uploadedFor = nullptr;
 };
 
-/// `drawImage` calls not yet drawn: one image, whole, under one paint, at
-/// positions and uniform scales. Drawn as one triangle mesh with the image
-/// as its shader, which Graphite makes one draw however many sprites it
-/// holds. A `drawImageRect` each was a draw, a clip visit, a paint key and a
-/// bind group each, 12,900 instructions a sprite against raylib's 800 for the
-/// same frame, and Graphite's `drawAtlas` turned out to be that loop inside.
+/// The sprites one mesh holds, which is what a sixteen-bit index reaches.
+static constexpr size_t kMeshQuads = 65535 / 4;
+
+/// `drawImage` calls not yet drawn: one image, whole, at positions and
+/// uniform scales. Drawn as one triangle mesh with the image as its shader,
+/// which Graphite makes one draw however many sprites it holds. A
+/// `drawImageRect` each was a draw, a clip visit, a paint key and a bind
+/// group each, 12,900 instructions a sprite against raylib's 800 for the same
+/// frame, and Graphite's `drawAtlas` turned out to be that loop inside.
+///
+/// The batch keeps none of the context's state. Every call that changes the
+/// alpha, compositing, smoothing, filter, transform, clip or fill draws the
+/// batch first (`drawing` in `runtime/canvas.c`), so what the batch was
+/// opened under is the surface's own for as long as it is open, and a sprite
+/// joining it compares the image and nothing else.
 struct SpriteBatch {
-  // An image's sprites, or rectangles of one colour where `image` is null.
+  // An image's sprites, or rectangles in the fill colour where `image` is
+  // null.
   sk_sp<SkImage> image;
-  SkColor4f colour = SkColors::kTransparent;
-  SkSamplingOptions sampling;
-  float alpha = 1;
-  SkBlendMode blend = SkBlendMode::kSrcOver;
-  std::vector<SkRSXform> xforms;
-  std::vector<SkRect> rects;
+  bool open = false;
+  size_t count = 0;
+  size_t capacity = 0;
+  // Four corners a sprite, and the point of the image each samples.
+  std::unique_ptr<SkPoint[]> positions;
+  std::unique_ptr<SkPoint[]> texs;
+
+  /// Room for one more sprite, and where its corners go.
+  size_t add() {
+    if (count == capacity) {
+      const size_t grown = capacity ? capacity * 2 : 256;
+      std::unique_ptr<SkPoint[]> p(new SkPoint[grown * 4]);
+      std::unique_ptr<SkPoint[]> t(new SkPoint[grown * 4]);
+      if (count) {
+        std::memcpy(p.get(), positions.get(), count * 4 * sizeof(SkPoint));
+        std::memcpy(t.get(), texs.get(), count * 4 * sizeof(SkPoint));
+      }
+      positions = std::move(p);
+      texs = std::move(t);
+      capacity = grown;
+    }
+    return 4 * count++;
+  }
 };
 
 // One canvas's drawing state, which is the 2D context's own. Skia keeps the
@@ -329,57 +356,50 @@ TsSkiaSurface *ts_skia_surface_for_texture(TsSkiaContext *context, WGPUTexture t
   return new_surface(context, std::move(surface), width, height, false);
 }
 
-/// The sprites a surface is holding, drawn now. Every operation on a
-/// surface but `drawImage` comes here first, through `runtime/canvas.c`, so
-/// what the program drew stays in the order it drew it.
+/// The corners of every quad a mesh can hold, two triangles each, which is
+/// the same for every batch and so built once.
+static const uint16_t *quad_indices() {
+  static const std::vector<uint16_t> indices = [] {
+    std::vector<uint16_t> out;
+    out.reserve(kMeshQuads * 6);
+    for (size_t i = 0; i < kMeshQuads; i++) {
+      const uint16_t at = static_cast<uint16_t>(i * 4);
+      const uint16_t quad[6] = {at, static_cast<uint16_t>(at + 1), static_cast<uint16_t>(at + 2),
+          at, static_cast<uint16_t>(at + 2), static_cast<uint16_t>(at + 3)};
+      out.insert(out.end(), quad, quad + 6);
+    }
+    return out;
+  }();
+  return indices.data();
+}
+
+/// The sprites a surface is holding, drawn now, under the surface's state,
+/// which is the state they were drawn under. Every operation on a surface
+/// but `drawImage` and `fillRect` comes here first, through
+/// `runtime/canvas.c`, so what the program drew stays in the order it drew
+/// it.
 void ts_skia_settle(TsSkiaSurface *s) {
-  if (!s || s->batch.xforms.empty()) return;
+  if (!s || !s->batch.open) return;
   SpriteBatch &batch = s->batch;
   SkPaint paint;
   if (batch.image) {
-    paint.setAlphaf(batch.alpha);
-    paint.setShader(batch.image->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, batch.sampling));
+    paint.setAlphaf(s->alpha);
+    paint.setShader(batch.image->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, s->sampling));
   } else {
-    paint.setColor4f(batch.colour);
+    paint.setColor4f(s->fill.getColor4f());
   }
-  paint.setBlendMode(batch.blend);
-  // Four corners and two triangles a sprite, in meshes of at most 16,383
-  // sprites, which is what a sixteen-bit index reaches.
-  const size_t count = batch.xforms.size();
-  const size_t most = 65535 / 4;
-  std::vector<SkPoint> positions;
-  std::vector<SkPoint> texs;
-  std::vector<uint16_t> indices;
-  for (size_t start = 0; start < count; start += most) {
-    const size_t end = std::min(count, start + most);
-    positions.clear();
-    texs.clear();
-    indices.clear();
-    for (size_t i = start; i < end; i++) {
-      const SkRSXform &x = batch.xforms[i];
-      const SkRect &r = batch.rects[i];
-      const SkScalar w = r.width() * x.fSCos, h = r.height() * x.fSCos;
-      const uint16_t at = static_cast<uint16_t>(positions.size());
-      positions.push_back({x.fTx, x.fTy});
-      positions.push_back({x.fTx + w, x.fTy});
-      positions.push_back({x.fTx + w, x.fTy + h});
-      positions.push_back({x.fTx, x.fTy + h});
-      texs.push_back({r.fLeft, r.fTop});
-      texs.push_back({r.fRight, r.fTop});
-      texs.push_back({r.fRight, r.fBottom});
-      texs.push_back({r.fLeft, r.fBottom});
-      const uint16_t quad[6] = {at, static_cast<uint16_t>(at + 1), static_cast<uint16_t>(at + 2),
-          at, static_cast<uint16_t>(at + 2), static_cast<uint16_t>(at + 3)};
-      indices.insert(indices.end(), quad, quad + 6);
-    }
+  paint.setBlendMode(s->fill.getBlendMode_or(SkBlendMode::kSrcOver));
+  const uint16_t *indices = quad_indices();
+  for (size_t start = 0; start < batch.count; start += kMeshQuads) {
+    const size_t quads = std::min(batch.count - start, kMeshQuads);
     sk_sp<SkVertices> mesh = SkVertices::MakeCopy(SkVertices::kTriangles_VertexMode,
-        static_cast<int>(positions.size()), positions.data(),
-        batch.image ? texs.data() : nullptr, nullptr,
-        static_cast<int>(indices.size()), indices.data());
+        static_cast<int>(quads * 4), batch.positions.get() + start * 4,
+        batch.image ? batch.texs.get() + start * 4 : nullptr, nullptr,
+        static_cast<int>(quads * 6), indices);
     s->canvas->drawVertices(mesh, SkBlendMode::kModulate, paint);
   }
-  batch.xforms.clear();
-  batch.rects.clear();
+  batch.count = 0;
+  batch.open = false;
   batch.image = nullptr;
   if (s->owner) {
     std::vector<TsSkiaSurface *> &list = s->owner->batched;
@@ -394,7 +414,7 @@ void ts_skia_settle(TsSkiaSurface *s) {
 }
 
 void ts_skia_surface_free(TsSkiaSurface *surface) {
-  if (surface && surface->owner && !surface->batch.xforms.empty()) {
+  if (surface && surface->owner && surface->batch.open) {
     std::vector<TsSkiaSurface *> &list = surface->owner->batched;
     for (size_t i = 0; i < list.size(); i++) {
       if (list[i] == surface) {
@@ -541,6 +561,17 @@ void ts_skia_clear_rect(TsSkiaSurface *surface, double x, double y, double w, do
 /// `imageSmoothingEnabled` and `imageSmoothingQuality`, as one call: off is
 /// nearest, and the three qualities are the sampling the standard's words
 /// describe.
+/// What `image_on` answers where that is already on hand, borrowed rather
+/// than counted, or null where it would have to read back or upload first.
+/// `owner` is set only for an image on a device, so an image whose owner is
+/// the context drawing it is on that context's device, and a null context
+/// with a null owner is memory drawn into memory.
+static SkImage *resident(TsSkiaContext *context, const TsSkiaImage *image) {
+  if (image->owner == context) return image->image.get();
+  if (context && image->uploadedFor == context) return image->uploaded.get();
+  return nullptr;
+}
+
 static sk_sp<SkShader> shader_of(TsSkiaContext *context, TsSkiaPaint *paint,
     const SkSamplingOptions &sampling);
 static TsSkiaContext *context_for(TsSkiaSurface *s);
@@ -593,19 +624,18 @@ void ts_skia_fill_rect(TsSkiaSurface *surface, double x, double y, double w, dou
   }
   if (w == 0 || h == 0) return;
   SpriteBatch &batch = surface->batch;
-  const SkColor4f colour = fill.getColor4f();
-  if (!batch.xforms.empty() && (batch.image || batch.colour != colour || batch.blend != blend)) {
-    ts_skia_settle(surface);
-  }
-  if (batch.xforms.empty()) {
-    batch.image = nullptr;
-    batch.colour = colour;
-    batch.blend = blend;
+  if (batch.open && batch.image) ts_skia_settle(surface);
+  if (!batch.open) {
+    batch.open = true;
     surface->owner->batched.push_back(surface);
   }
   const SkRect r = SkRect::MakeXYWH(x, y, w, h).makeSorted();
-  batch.xforms.push_back(SkRSXform::Make(1, 0, r.fLeft, r.fTop));
-  batch.rects.push_back(SkRect::MakeWH(r.width(), r.height()));
+  const size_t at = batch.add();
+  SkPoint *p = batch.positions.get() + at;
+  p[0] = {r.fLeft, r.fTop};
+  p[1] = {r.fRight, r.fTop};
+  p[2] = {r.fRight, r.fBottom};
+  p[3] = {r.fLeft, r.fBottom};
 }
 
 void ts_skia_stroke_rect(TsSkiaSurface *surface, double x, double y, double w, double h) {
@@ -1573,7 +1603,7 @@ static sk_sp<SkImage> raster_of(TsSkiaImage *image) {
 static sk_sp<SkImage> image_on(TsSkiaContext *context, TsSkiaImage *image) {
   if (!image || !image->image) return nullptr;
   if (!context) return raster_of(image);
-  if (image->image->isTextureBacked() && image->owner == context) return image->image;
+  if (image->owner == context) return image->image;
   if (image->uploaded && image->uploadedFor == context) return image->uploaded;
   sk_sp<SkImage> base = raster_of(image);
   if (!base) return nullptr;
@@ -1706,40 +1736,54 @@ static sk_sp<SkImage> image_for(TsSkiaSurface *s, TsSkiaImage *image);
 void ts_skia_draw_image(TsSkiaSurface *s, TsSkiaImage *image, double sx, double sy,
     double sw, double sh, double dx, double dy, double dw, double dh) {
   if (!s || !s->canvas || !image || !image->image || !s->owner) return;
-  sk_sp<SkImage> drawn = image_for(s, image);
-  if (!drawn) return;
-  // What a batch may hold: the whole image, so that the source rectangle's
-  // strict clamp and the atlas's clamp are the same sampling; one scale on
-  // both axes, which is what an `SkRSXform` carries; no filter or shadow,
-  // which would apply to the batch as one layer rather than to each sprite;
-  // and a blend the hardware does in order, so that sprites in one draw
-  // overlap as they would have in two.
+  TsSkiaContext *context = context_for(s);
+  sk_sp<SkImage> held;
+  SkImage *drawn = resident(context, image);
+  if (!drawn) {
+    held = image_on(context, image);
+    drawn = held.get();
+    if (!drawn) return;
+  }
+  // What a batch may hold: the whole image, whose edge the mesh's clamp
+  // samples as the standard's clamp to the source rectangle does; or a part
+  // of it on whole texels under nearest-neighbour sampling, which reads
+  // nothing past the part's edge either way and is a sprite sheet drawn
+  // with smoothing off. No filter or shadow, which would apply to the batch
+  // as one layer rather than to each sprite; and a blend the hardware does
+  // in order, so that sprites in one draw overlap as they would have in two.
   const SkBlendMode blend = s->fill.getBlendMode_or(SkBlendMode::kSrcOver);
-  const double scale = dw / sw;
   const bool whole = sx == 0 && sy == 0 && sw == drawn->width() && sh == drawn->height();
-  const bool uniform = scale > 0 && std::fabs(dh / sh - scale) < 1e-9;
-  if (whole && uniform && ordered_blend(blend) && !s->fill.getImageFilter()) {
+  const SkSamplingOptions &sampling = s->sampling;
+  const bool part = !sampling.useCubic && sampling.filter == SkFilterMode::kNearest
+      && sampling.mipmap == SkMipmapMode::kNone && sx == std::floor(sx) && sy == std::floor(sy)
+      && sw == std::floor(sw) && sh == std::floor(sh);
+  if ((whole || part) && ordered_blend(blend) && !s->fill.getImageFilter()) {
     SpriteBatch &batch = s->batch;
-    if (!batch.xforms.empty() && (batch.image != drawn || !(batch.sampling == s->sampling)
-            || batch.alpha != s->alpha || batch.blend != blend)) {
-      // A colour batch has no image, so it never equals `drawn` and settles
-      // here too.
-      ts_skia_settle(s);
-    }
-    if (batch.xforms.empty()) {
-      batch.image = drawn;
-      batch.sampling = s->sampling;
-      batch.alpha = s->alpha;
-      batch.blend = blend;
+    if (batch.open && batch.image.get() != drawn) ts_skia_settle(s);
+    if (!batch.open) {
+      batch.open = true;
+      batch.image = held ? std::move(held) : sk_ref_sp(drawn);
       s->owner->batched.push_back(s);
     }
-    batch.xforms.push_back(SkRSXform::Make(static_cast<SkScalar>(scale), 0,
-        static_cast<SkScalar>(dx), static_cast<SkScalar>(dy)));
-    batch.rects.push_back(SkRect::MakeXYWH(sx, sy, sw, sh));
+    const size_t at = batch.add();
+    const float left = static_cast<float>(dx), top = static_cast<float>(dy);
+    const float right = static_cast<float>(dx + dw), bottom = static_cast<float>(dy + dh);
+    SkPoint *p = batch.positions.get() + at;
+    p[0] = {left, top};
+    p[1] = {right, top};
+    p[2] = {right, bottom};
+    p[3] = {left, bottom};
+    const float u0 = static_cast<float>(sx), v0 = static_cast<float>(sy);
+    const float u1 = static_cast<float>(sx + sw), v1 = static_cast<float>(sy + sh);
+    SkPoint *t = batch.texs.get() + at;
+    t[0] = {u0, v0};
+    t[1] = {u1, v0};
+    t[2] = {u1, v1};
+    t[3] = {u0, v1};
     return;
   }
   ts_skia_settle(s);
-  draw_image_rect(s, drawn, sx, sy, sw, sh, dx, dy, dw, dh);
+  draw_image_rect(s, held ? held : sk_ref_sp(drawn), sx, sy, sw, sh, dx, dy, dw, dh);
 }
 
 /// `drawImage` with the source rectangle and the destination the standard
