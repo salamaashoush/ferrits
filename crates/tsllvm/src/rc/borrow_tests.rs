@@ -84,3 +84,83 @@ fn duplicate_copy_sites_still_name_one_frame_owner() {
         }
     }
 }
+
+/// A parameter holding an object, the local its first field is read into, and
+/// a boolean to answer with.
+fn field_fixture() -> (Body, LocalId, LocalId, LocalId) {
+    let mut body = Body::new("field_region".into(), (Ty::Bool, Repr::Int));
+    body.new_block();
+    let object = body.new_local(Ty::Class("Salama".into()), Repr::F64, None);
+    body.params.push(object);
+    let handle = body.new_local(Ty::Str, Repr::F64, None);
+    let answer = body.new_local(Ty::Bool, Repr::Int, None);
+    body.blocks[0].stmts.push(assign(handle, RValue::Load(Place::Field {
+        base: object, index: 0, owner: FieldOwner::Class("Salama".into()),
+    })));
+    (body, object, handle, answer)
+}
+
+fn is_null(answer: LocalId, handle: LocalId) -> Stmt {
+    assign(answer, RValue::Binary(BinOp::Eq, read(handle), Operand::Const(Const::Null)))
+}
+
+#[test]
+fn a_field_only_compared_is_borrowed_across_branches() {
+    let (mut body, object, handle, answer) = field_fixture();
+    let condition = body.new_local(Ty::Bool, Repr::Int, None);
+    body.params.push(condition);
+    for _ in 0..3 { body.new_block(); }
+    body.blocks[0].term = Term::If { cond: read(condition), then: 1, else_: 2 };
+    body.blocks[1].stmts.push(is_null(answer, handle));
+    body.blocks[1].term = Term::Goto(3);
+    body.blocks[2].stmts.push(assign(answer, RValue::Binary(BinOp::Ne, read(handle),
+        Operand::Const(Const::Null))));
+    body.blocks[2].term = Term::Goto(3);
+    body.blocks[3].term = Term::Return(Some(read(answer)));
+    mark_field_region_borrows(&mut body);
+    assert!(body.locals[handle as usize].borrowed);
+    assert_eq!(body.locals[handle as usize].borrows, Some(object));
+}
+
+#[test]
+fn a_call_while_the_field_is_live_ends_the_borrow() {
+    let (mut body, object, handle, answer) = field_fixture();
+    body.blocks[0].stmts.push(Stmt::new(StmtKind::Eval(RValue::Call {
+        func: Callee::Static("close".into()), args: vec![read(object)],
+    }), oxc_span::Span::default()));
+    body.blocks[0].stmts.push(is_null(answer, handle));
+    body.blocks[0].term = Term::Return(Some(read(answer)));
+    mark_field_region_borrows(&mut body);
+    assert!(!body.locals[handle as usize].borrowed);
+}
+
+#[test]
+fn a_field_store_while_the_field_is_live_ends_the_borrow() {
+    let (mut body, object, handle, answer) = field_fixture();
+    body.blocks[0].stmts.push(Stmt::new(StmtKind::Assign(
+        Place::Field { base: object, index: 0, owner: FieldOwner::Class("Salama".into()) },
+        RValue::Use(Operand::Const(Const::Null)),
+    ), oxc_span::Span::default()));
+    body.blocks[0].stmts.push(is_null(answer, handle));
+    body.blocks[0].term = Term::Return(Some(read(answer)));
+    mark_field_region_borrows(&mut body);
+    assert!(!body.locals[handle as usize].borrowed);
+}
+
+#[test]
+fn a_field_handed_to_a_call_or_returned_is_not_borrowed() {
+    let (mut body, _, handle, _) = field_fixture();
+    body.blocks[0].term = Term::Return(Some(read(handle)));
+    mark_field_region_borrows(&mut body);
+    assert!(!body.locals[handle as usize].borrowed);
+
+    let (mut body, _, handle, _) = field_fixture();
+    let after = body.new_block();
+    body.blocks[0].term = Term::Call {
+        func: Callee::Runtime("ts_canvas_draw_image"), args: vec![read(handle)],
+        dest: None, ret: after, unwind: None,
+    };
+    body.blocks[after as usize].term = Term::Return(None);
+    mark_field_region_borrows(&mut body);
+    assert!(!body.locals[handle as usize].borrowed);
+}

@@ -915,6 +915,7 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
     mark_element_borrows(body);
     mark_slot_borrows(body);
     mark_sum_borrows(body);
+    mark_field_region_borrows(body);
     let mut report = Report { dups: 0, drops: 0, cancelled: 0 };
     // A body that owns nothing counted usually has nothing to do, and skipping
     // it is most of what makes this pass cheap. It is not enough on its own: a
@@ -3946,6 +3947,248 @@ fn mark_held_field_borrows(body: &mut Body, slots: &Slots) {
     for (l, base) in group {
         body.locals[l as usize].borrowed = true;
         body.locals[l as usize].borrows = Some(base);
+    }
+}
+
+/// A local read out of a class field the program writes after construction,
+/// borrowed from the object for as long as nothing could write that field.
+///
+/// `mark_frozen_field_borrows` and `mark_held_field_borrows` need a field no
+/// method writes, because their borrow lasts as long as the object does. A
+/// field `close()` clears, as `ImageBitmap`'s handle is, can still be read
+/// without a reference where the value is dead before anything could replace
+/// it: wherever it is live there is no call but a lookup, no store into a
+/// field of any object, and no assignment to the local holding the object.
+/// `drawImage` asked whether that handle was null, and the question cost an
+/// increment and a release per sprite.
+///
+/// The object has to outlive the value too. A local that counts it is held
+/// over the value's reads by `borrows`; a parameter the body never assigns,
+/// or a narrowing of one, is the caller's for the whole call. An object held
+/// any other way, an element borrowed out of an array for a stretch of its
+/// own, is refused rather than reasoned about, which is why this runs after
+/// every other borrow has been decided.
+fn mark_field_region_borrows(body: &mut Body) {
+    if body.name.ends_with(".ctor")
+        || body.is_async || body.is_generator || body.coroutine.is_some()
+    {
+        return;
+    }
+    let written = written_locals(body);
+    let eligible = |l: LocalId| -> bool {
+        let d = &body.locals[l as usize];
+        !d.borrowed && !d.boxed && !d.cell && !d.on_stack && !body.params.contains(&l)
+            && counted(body, l)
+    };
+    // The one object every definition of a seed reads its field off.
+    let mut base_of: Vec<Option<LocalId>> = vec![None; body.locals.len()];
+    let mut others: Vec<u32> = vec![0; body.locals.len()];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            match rv {
+                RValue::Use(Operand::Const(Const::Undef | Const::Null)) => {}
+                RValue::Load(Place::Field { base, owner: FieldOwner::Class(_), .. }) => {
+                    match base_of[*l as usize] {
+                        Some(b) if b != *base => others[*l as usize] += 1,
+                        _ => base_of[*l as usize] = Some(*base),
+                    }
+                }
+                _ => others[*l as usize] += 1,
+            }
+        }
+        if let Some(l) = terminator_writes(&blk.term) {
+            others[l as usize] += 1;
+        }
+    }
+    let defs = copy_defs(body);
+    let live_out = live_out_sets(body);
+    let mut taken: HashSet<LocalId> = HashSet::default();
+    let mut marked: Vec<(LocalId, LocalId)> = Vec::new();
+    for seed in 0..body.locals.len() as LocalId {
+        let Some(base) = base_of[seed as usize] else { continue };
+        if others[seed as usize] != 0 || !eligible(seed) || taken.contains(&seed)
+            || !holds_the_object(body, base, &written)
+        {
+            continue;
+        }
+        // Every name the value is copied into, where that name holds nothing
+        // else.
+        let mut group: HashSet<LocalId> = HashSet::default();
+        group.insert(seed);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (l, ds) in defs.iter().enumerate() {
+                let l = l as LocalId;
+                if group.contains(&l) || taken.contains(&l) || !eligible(l) {
+                    continue;
+                }
+                let mut copies = false;
+                let only = ds.iter().all(|d| match d {
+                    CopyDef::Copy(m) if group.contains(m) => {
+                        copies = true;
+                        true
+                    }
+                    CopyDef::Undef | CopyDef::Null => true,
+                    _ => false,
+                });
+                if only && copies {
+                    group.insert(l);
+                    changed = true;
+                }
+            }
+        }
+        if !field_region_holds(body, &group, base, &live_out) {
+            continue;
+        }
+        for &l in &group {
+            taken.insert(l);
+            marked.push((l, base));
+        }
+    }
+    for (l, base) in marked {
+        body.locals[l as usize].borrowed = true;
+        body.locals[l as usize].borrows = Some(base);
+    }
+}
+
+/// Whether the object in `base` stays alive over any stretch in which the body
+/// does not assign `base`: a local counting it, a parameter the body never
+/// assigns, or a chain of narrowings and copies of one, which is what
+/// `mark_sum_borrows` borrows for the whole call.
+fn holds_the_object(body: &Body, base: LocalId, written: &HashSet<LocalId>) -> bool {
+    let d = &body.locals[base as usize];
+    if d.boxed || d.cell || d.on_stack {
+        return false;
+    }
+    let param = |l: LocalId| {
+        let d = &body.locals[l as usize];
+        body.params.contains(&l) && !written.contains(&l) && !d.boxed && !d.cell
+    };
+    if param(base) || (!d.borrowed && counted(body, base)) {
+        return true;
+    }
+    let Some(root) = d.borrows else { return false };
+    if !param(root) {
+        return false;
+    }
+    let mut seen: HashSet<LocalId> = HashSet::default();
+    let mut todo = vec![base];
+    while let Some(l) = todo.pop() {
+        if l == root || !seen.insert(l) {
+            continue;
+        }
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let StmtKind::Assign(Place::Local(t), rv) = &st.kind else { continue };
+                if *t != l {
+                    continue;
+                }
+                match rv {
+                    RValue::Use(Operand::Const(Const::Undef)) => {}
+                    RValue::SumGet { value: o, .. } | RValue::SumRetag { value: o, .. }
+                    | RValue::Use(o) => match o.place() {
+                        Some(Place::Local(from)) => todo.push(*from),
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+            }
+            if terminator_writes(&blk.term) == Some(l) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether nothing that could replace a field runs anywhere a member of
+/// `group` is live, and every read of one keeps nothing.
+fn field_region_holds(
+    body: &Body,
+    group: &HashSet<LocalId>,
+    base: LocalId,
+    live_out: &HashMap<BlockId, HashSet<LocalId>>,
+) -> bool {
+    let in_group = |l: &LocalId| group.contains(l);
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        let mut live: HashSet<LocalId> =
+            live_out.get(&(bi as BlockId)).cloned().unwrap_or_default();
+        let ends = terminator_reads(&blk.term);
+        let read = ends.iter().any(in_group);
+        match &blk.term {
+            // A branch on the value keeps nothing. A call may write the
+            // field whether it is handed the value or the value is live
+            // across it, and a return or a throw keeps what it names.
+            Term::Goto(_) | Term::If { .. } | Term::Switch { .. } | Term::Unreachable
+            | Term::Resume | Term::Park => {}
+            Term::Return(_) | Term::Throw { .. } => {
+                if read {
+                    return false;
+                }
+            }
+            Term::Call { .. } | Term::Await { .. } | Term::Yield { .. } => {
+                if read || live.iter().any(in_group) {
+                    return false;
+                }
+            }
+        }
+        if let Some(w) = terminator_writes(&blk.term) {
+            live.remove(&w);
+        }
+        live.extend(ends);
+        for st in blk.stmts.iter().rev() {
+            let (reads, writes) = statement_effects(&st.kind);
+            if live.iter().any(in_group) && replaces_a_field(&st.kind, base) {
+                return false;
+            }
+            if reads.iter().any(in_group) && !field_borrow_use_is_safe(&st.kind, group) {
+                return false;
+            }
+            if let Some(w) = writes {
+                live.remove(&w);
+            }
+            live.extend(reads);
+        }
+    }
+    true
+}
+
+/// A statement that could write a field of the object a borrow was read off,
+/// or let the object go: a call that is not a lookup, a store into any
+/// field, and an assignment to the local holding the object.
+fn replaces_a_field(k: &StmtKind, base: LocalId) -> bool {
+    if statement_calls(k) && !readonly_call(k) {
+        return true;
+    }
+    match k {
+        StmtKind::Assign(Place::Field { .. }, _) => true,
+        StmtKind::Assign(Place::Local(w), _) => *w == base,
+        StmtKind::Assign(_, RValue::NapiCall(_) | RValue::NapiNew(_))
+        | StmtKind::Eval(RValue::NapiCall(_) | RValue::NapiNew(_)) => true,
+        _ => false,
+    }
+}
+
+/// The reads a field borrow may be put to: a copy into another name for the
+/// same borrow, and the questions that keep nothing. A field of the value,
+/// its class, its tag, its length, a comparison, and a lookup.
+fn field_borrow_use_is_safe(k: &StmtKind, group: &HashSet<LocalId>) -> bool {
+    let member = |o: &Operand| o.local().is_some_and(|l| group.contains(&l));
+    match k {
+        StmtKind::Assign(Place::Local(q), RValue::Use(o)) if member(o) => group.contains(q),
+        StmtKind::Assign(Place::Local(_), rv) => match rv {
+            RValue::Load(Place::Field { base, .. }) => group.contains(base),
+            RValue::IsInstance { .. } | RValue::UnionTag { .. } | RValue::SumTag(_)
+            | RValue::Len(_) => true,
+            RValue::Binary(op, _, _) => matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ),
+            _ => readonly_call(k),
+        },
+        _ => readonly_call(k),
     }
 }
 
