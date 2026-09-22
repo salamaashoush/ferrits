@@ -710,6 +710,11 @@ pub enum Ty {
     /// these, exactly as a `Texture` is a class holding raylib's handle.
     JsValue,
     GpuValue,
+    /// Skia's, and the same shape as `GpuValue`: one opaque counted handle
+    /// for every kind of thing the shim holds, the kind being a field of the
+    /// C struct rather than a type here. A canvas, a path and a gradient are
+    /// one type to this compiler and three to `runtime/canvas.c`.
+    SkiaValue,
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -1913,6 +1918,7 @@ impl Ty {
             | Ty::MessageChannel(..)
             | Ty::JsValue
             | Ty::GpuValue
+            | Ty::SkiaValue
             | Ty::Blob
             | Ty::File
             | Ty::WebSocket
@@ -2184,6 +2190,7 @@ impl std::fmt::Display for Ty {
             Ty::EventSource => f.write_str("EventSource"),
             Ty::JsValue => f.write_str("JsValue"),
             Ty::GpuValue => f.write_str("GPUValue"),
+            Ty::SkiaValue => f.write_str("SkiaValue"),
             Ty::Blob => f.write_str("Blob"),
             Ty::File => f.write_str("File"),
             Ty::Timeout => f.write_str("Timeout"),
@@ -2620,6 +2627,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::EventTarget, Some("EventTarget.prototype"), ("ts_target_dup", "ts_target_drop"), "@ts_elem_target"),
     b(Ty::JsValue, Some("JsValue.prototype"), ("ts_js_dup", "ts_js_drop"), "@ts_elem_js"),
     b(Ty::GpuValue, None, ("ts_gpu_dup", "ts_gpu_drop"), "@ts_elem_gpu"),
+    b(Ty::SkiaValue, None, ("ts_skia_dup", "ts_skia_drop"), "@ts_elem_skia"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     // The same object and the same pair: a file is a blob with two more
     // fields, and what tells them apart is the surface.

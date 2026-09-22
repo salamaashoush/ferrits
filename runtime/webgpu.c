@@ -16,7 +16,7 @@
 #include <string.h>
 
 #define GPU_PROCS(X) \
-  X(CreateInstance) X(InstanceRelease) X(InstanceProcessEvents) \
+  X(CreateInstance) X(HasInstanceFeature) X(InstanceRelease) X(InstanceProcessEvents) \
   X(InstanceRequestAdapter) X(AdapterRelease) X(AdapterGetInfo) \
   X(AdapterInfoFreeMembers) X(AdapterHasFeature) X(AdapterRequestDevice) X(DeviceRelease) \
   X(DeviceDestroy) X(DeviceGetQueue) X(DeviceCreateBuffer) \
@@ -352,6 +352,21 @@ TsGpuValue *ts_gpu_instance(void) {
   pthread_once(&gpu_once, load_gpu);
   if (gpu_load_error) tsi_throw_dom("NotSupportedError", gpu_load_error);
   WGPUInstanceDescriptor descriptor = WGPU_INSTANCE_DESCRIPTOR_INIT;
+  // Waiting on a future with a timeout is a feature an instance asks for,
+  // and Skia's Graphite backend waits that way: without it every pipeline it
+  // creates fails with `Timeout waits are either not enabled or not
+  // supported` and the draw is dropped rather than refused. Asked for only
+  // where the implementation has it, because a required feature it has not
+  // got is an instance that does not come back at all.
+  //
+  // Nothing in WebGPU's own surface reaches it. It is here because the
+  // instance is made once, before anything knows whether this program will
+  // draw in two dimensions.
+  WGPUInstanceFeatureName timed = WGPUInstanceFeatureName_TimedWaitAny;
+  if (gpu.HasInstanceFeature(timed)) {
+    descriptor.requiredFeatureCount = 1;
+    descriptor.requiredFeatures = &timed;
+  }
   WGPUInstance handle = gpu.CreateInstance(&descriptor);
   if (!handle) tsi_throw_dom("OperationError", "Dawn could not create a WebGPU instance");
   TsGpuValue *value = new_gpu(TSI_GPU_INSTANCE, NULL);
@@ -1820,6 +1835,26 @@ void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group,
   if (encoder && encoder != tsi_null && encoder->kind == TS_OBJ_GPU && encoder->type == TSI_GPU_COMPUTE_PASS)
     ts_gpu_compute_group(encoder, index, group, offsets, start, length, given);
   else ts_gpu_render_set_group(encoder, index, group, offsets, start, length, given);
+}
+
+/// The three native handles Skia's Graphite backend is built from. Reading
+/// them here rather than letting `runtime/canvas.c` see this struct is what
+/// keeps the layout of a `TsGpuValue` one file's business.
+void tsi_gpu_device_parts(TsGpuValue *device, void **instance, void **handle, void **queue) {
+  require_gpu(device, TSI_GPU_DEVICE);
+  if (device->destroyed) tsi_throw_dom("InvalidStateError", "The WebGPU device is destroyed");
+  *instance = device->instance ? device->instance->handle.instance : NULL;
+  *handle = device->handle.device;
+  // The queue Dawn answers is the device's own and is not a new one, so it
+  // is released again here: Skia keeps its own reference.
+  WGPUQueue owned = gpu.DeviceGetQueue(device->handle.device);
+  *queue = owned;
+  if (owned) gpu.QueueRelease(owned);
+}
+
+void *tsi_gpu_texture_handle(TsGpuValue *texture) {
+  require_gpu(texture, TSI_GPU_TEXTURE);
+  return texture->handle.texture;
 }
 
 void ts_gpu_dispatch(TsGpuValue *pass, double x, double y, double z) {

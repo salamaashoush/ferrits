@@ -73,6 +73,15 @@ void ts_gpu_compute_pipeline(TsGpuValue *pass, TsGpuValue *pipeline);
 void ts_gpu_compute_group(TsGpuValue *pass, double index, TsGpuValue *group,
     TsArray *offsets, double start, double length, int32_t given);
 void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group, TsArray *offsets, double start, double length, int32_t given);
+/// The three native handles Skia's Graphite backend is built from, read off
+/// the device a program already has. Internal: nothing in the API table
+/// names it, and `runtime/canvas.c` is the only caller.
+void tsi_gpu_device_parts(TsGpuValue *device, void **instance, void **handle, void **queue);
+
+/// The `WGPUTexture` behind a texture handle, for the canvas that draws into
+/// the one the swapchain handed out.
+void *tsi_gpu_texture_handle(TsGpuValue *texture);
+
 void ts_gpu_dispatch(TsGpuValue *pass, double x, double y, double z);
 void ts_gpu_dispatch_indirect(TsGpuValue *pass, TsGpuValue *buffer, double offset);
 void ts_gpu_compute_end(TsGpuValue *pass);

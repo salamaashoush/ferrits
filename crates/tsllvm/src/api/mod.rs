@@ -595,6 +595,7 @@ macro_rules! t {
     ($r:expr, EventSource) => { Ty::EventSource };
     ($r:expr, JsValue) => { Ty::JsValue };
     ($r:expr, GPUValue) => { Ty::GpuValue };
+    ($r:expr, SkiaValue) => { Ty::SkiaValue };
     ($r:expr, Blob) => { Ty::Blob };
     ($r:expr, File) => { Ty::File };
     ($r:expr, Timeout) => { Ty::Timeout };
@@ -1030,6 +1031,7 @@ pub static MODULES: &[&str] = &[
     "tsllvm:pty",
     "tsllvm:window/raw",
     "tsllvm:webgpu/raw",
+    "tsllvm:canvas/raw",
     // postgres, over the protocol rather than over libpq. Not `node:` because
     // node has no such module and `sql` is nobody's name to take: a program
     // with a `./sql.ts` beside it keeps it.

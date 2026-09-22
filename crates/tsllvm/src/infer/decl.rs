@@ -5473,6 +5473,10 @@ impl<'a> Infer<'a> {
                 // those classes names it too.
                 "JsValue" => return Ty::JsValue,
                 "GPUValue" => return Ty::GpuValue,
+                // The same, for what `runtime/canvas.c` holds: a program
+                // reaching past `lib/@tsllvm/canvas/` names the handle the
+                // way that package names it.
+                "SkiaValue" => return Ty::SkiaValue,
                 "Blob" => return Ty::Blob,
                 // A blob with a name and a modification time, which is what
                 // `formData` hands back and what a program writing one out

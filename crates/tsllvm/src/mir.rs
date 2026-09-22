@@ -1741,6 +1741,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::EventSource
         | Ty::JsValue
         | Ty::GpuValue
+        | Ty::SkiaValue
         | Ty::Blob
         | Ty::File
         | Ty::Timeout
