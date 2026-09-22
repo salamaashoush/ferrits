@@ -30,9 +30,15 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        // A counter as well as the clock: these tests run as threads of one
+        // process, and under the gate's load two of them read the same
+        // nanosecond and the second `create_dir` answered `File exists`.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("tsllvm-window-{}-{stamp}", std::process::id()));
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("tsllvm-window-{}-{stamp}-{n}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
