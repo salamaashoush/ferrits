@@ -302,6 +302,62 @@ void ts_skia_surface_free(TsSkiaSurface *surface) {
   delete surface;
 }
 
+/// The same canvas over the next frame's texture.
+///
+/// A context outlives its frames and keeps its state, which lives here
+/// beside the canvas, so a frame is the drawing surface swapped under it and
+/// nothing else: no state crosses again. The transform carries over, as a
+/// page's does from one frame to the next; the clip and the save stack
+/// belong to the canvas that was drawn into and go with it.
+int32_t ts_skia_surface_retarget(TsSkiaContext *context, TsSkiaSurface *s, WGPUTexture texture,
+    int32_t width, int32_t height) {
+  if (!context || !s || !texture) return 0;
+  sk_sp<SkSurface> surface;
+  auto found = context->wrapped.find(texture);
+  if (found != context->wrapped.end()) {
+    surface = found->second;
+  } else {
+    skgpu::graphite::BackendTexture backend = skgpu::graphite::BackendTextures::MakeDawn(texture);
+    surface = SkSurfaces::WrapBackendTexture(
+        context->recorder.get(), backend, SkColorSpace::MakeSRGB(), nullptr);
+    if (!surface) return 0;
+    context->wrapped.emplace(texture, surface);
+  }
+  const SkMatrix matrix = s->canvas ? s->canvas->getTotalMatrix() : SkMatrix::I();
+  if (s->canvas) s->canvas->restoreToCount(1);
+  s->surface = std::move(surface);
+  s->canvas = s->surface->getCanvas();
+  s->canvas->restoreToCount(1);
+  s->canvas->setMatrix(matrix);
+  s->width = width;
+  s->height = height;
+  s->snapshot = nullptr;
+  s->snapshotOnDevice = nullptr;
+  return 1;
+}
+
+/// An offscreen canvas's new size, which is a new bitmap, transparent, with
+/// the context's state for the caller to put back to its defaults.
+int32_t ts_skia_surface_resize(TsSkiaSurface *s, int32_t width, int32_t height) {
+  if (!s || !s->owner || width <= 0 || height <= 0) return 0;
+  const bool opaque = s->surface && s->surface->imageInfo().alphaType() == kOpaque_SkAlphaType;
+  const SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
+      opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  sk_sp<SkSurface> surface = s->raster
+      ? SkSurfaces::Raster(info)
+      : SkSurfaces::RenderTarget(s->owner->recorder.get(), info);
+  if (!surface) return 0;
+  surface->getCanvas()->clear(opaque ? SK_ColorBLACK : SK_ColorTRANSPARENT);
+  s->surface = std::move(surface);
+  s->canvas = s->surface->getCanvas();
+  s->width = width;
+  s->height = height;
+  s->snapshot = nullptr;
+  s->snapshotOnDevice = nullptr;
+  s->path.reset();
+  return 1;
+}
+
 /// The alpha both paints end up with, which is the colour's own multiplied
 /// by `globalAlpha`. Worked out from the stored colours rather than from the
 /// paints, so that setting the alpha twice does not darken twice.
@@ -1216,7 +1272,7 @@ void ts_skia_reset(TsSkiaSurface *s) {
   s->canvas->restoreToCount(1);
   s->canvas->resetMatrix();
   s->canvas->clear(SK_ColorTRANSPARENT);
-  s->path = SkPathBuilder();
+  s->path.reset();
   s->fill = SkPaint();
   s->stroke = SkPaint();
   s->fillPaint = nullptr;

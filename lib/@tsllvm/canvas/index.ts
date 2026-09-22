@@ -170,6 +170,12 @@ class CanvasContextState {
   // again, which a draw loop does every frame, parses nothing.
   private _fillSource = "#000000";
   private _strokeSource = "#000000";
+  // Strings already parsed into colours. A frame that cycles through a
+  // palette sets the same handful of strings thousands of times, and a
+  // parse is a lower-casing and a walk over every character; Chromium keeps
+  // the same cache on its context. Emptied rather than evicted when full,
+  // which a palette never makes it.
+  private readonly _colours = new Map<string, number>();
   private _lineWidth = 1;
   private _font: Font = parseFont(DEFAULT_FONT, 10)!;
   private _lineCap: CanvasLineCap = "butt";
@@ -201,7 +207,10 @@ class CanvasContextState {
   private _rendering: CanvasTextRendering = "auto";
   private _lang = "inherit";
   private readonly _settings: CanvasRenderingContext2DSettings;
-  _handle: SkiaValue;
+  // Never reassigned: a new frame or a new size swaps the surface under this
+  // handle in the shim, so a draw borrows it rather than counting it, which
+  // was an increment and a release on every call.
+  readonly _handle: SkiaValue;
 
   /// The defaults go onto the canvas rather than only into the fields.
   /// Skia's own are not the standard's: a fresh `SkFont` is sixteen pixels
@@ -211,18 +220,15 @@ class CanvasContextState {
   constructor(handle: SkiaValue, settings: CanvasRenderingContext2DSettings) {
     this._handle = handle;
     this._settings = settings;
-    this._retarget(handle);
+    this._push();
   }
 
-  /// The same context over another surface: the next frame's, or a resized
-  /// canvas's.
-  ///
-  /// A page's context outlives its frames and keeps its state, so this one
-  /// does too: the handle is replaced and every property is written onto the
-  /// new surface, rather than the program getting a fresh context whose fill
-  /// style has silently gone back to black.
-  _retarget(handle: SkiaValue): void {
-    this._handle = handle;
+  /// Every property written onto the surface, which is the context's state
+  /// on the shim's side. Once when the context is made and again when it
+  /// goes back to its defaults: a page's context keeps its state across
+  /// frames, and so does the shim's, the frame being swapped under it.
+  private _push(): void {
+    const handle = this._handle;
     raw.setFill(handle, this._fill);
     raw.setStroke(handle, this._stroke, this._lineWidth);
     raw.setLineStyle(handle, CAP[this._lineCap] ?? 0, JOIN[this._lineJoin] ?? 0, this._miterLimit);
@@ -240,9 +246,9 @@ class CanvasContextState {
     if (this._strokePaint !== null) raw.setStrokePaint(handle, this._strokePaint._handle);
   }
 
-  /// Every property back to its default, onto whichever surface the context
-  /// now draws into. `reset()` and a resized canvas both come here.
-  _defaults(handle: SkiaValue): void {
+  /// Every property back to its default. `reset()` and a resized canvas
+  /// both come here.
+  _defaults(): void {
     this._fill = 0xff000000;
     this._stroke = 0xff000000;
     this._fillSource = "#000000";
@@ -275,7 +281,7 @@ class CanvasContextState {
     this._stretch = "normal";
     this._rendering = "auto";
     this._lang = "inherit";
-    this._retarget(handle);
+    this._push();
   }
 
   getContextAttributes(): CanvasRenderingContext2DSettings {
@@ -295,7 +301,7 @@ class CanvasContextState {
   set fillStyle(value: string | CanvasGradient | CanvasPattern) {
     if (typeof value === "string") {
       if (this._fillPaint === null && value === this._fillSource) return;
-      const parsed = parseColour(value);
+      const parsed = this._colour(value);
       // What the standard says of a value it cannot parse: the style stays
       // as it was, gradient and all.
       if (parsed < 0) return;
@@ -316,7 +322,7 @@ class CanvasContextState {
   set strokeStyle(value: string | CanvasGradient | CanvasPattern) {
     if (typeof value === "string") {
       if (this._strokePaint === null && value === this._strokeSource) return;
-      const parsed = parseColour(value);
+      const parsed = this._colour(value);
       if (parsed < 0) return;
       this._strokePaint = null;
       this._strokeSource = value;
@@ -326,6 +332,15 @@ class CanvasContextState {
     }
     this._strokePaint = value;
     raw.setStrokePaint(this._handle, value._handle);
+  }
+
+  private _colour(value: string): number {
+    const known = this._colours.get(value);
+    if (known !== undefined) return known;
+    const parsed = parseColour(value);
+    if (this._colours.size >= 64) this._colours.clear();
+    this._colours.set(value, parsed);
+    return parsed;
   }
 
   createLinearGradient(x0: number, y0: number, x1: number, y1: number): CanvasGradient {
@@ -602,7 +617,7 @@ class CanvasContextState {
   /// Everything back as it started: the pixels, the state and the path.
   reset(): void {
     raw.reset(this._handle);
-    this._defaults(this._handle);
+    this._defaults();
   }
 
   /// Never, here: the device is the program's own and nothing takes it away.
@@ -1584,10 +1599,10 @@ export class OffscreenCanvas {
   /// A new size is a new bitmap, transparent, and a context back at its
   /// defaults, which is what the standard makes of setting either dimension.
   private _resized(): void {
-    if (this._surfaceHandle === null) return;
-    this._surfaceHandle = null;
-    const surface = this._surface();
-    if (this._2d !== null) this._2d._defaults(surface);
+    const surface = this._surfaceHandle;
+    if (surface === null) return;
+    raw.resize(surface, Math.max(1, this._width), Math.max(1, this._height));
+    if (this._2d !== null) this._2d._defaults();
   }
 }
 
@@ -1643,11 +1658,17 @@ export class CanvasSurface {
   begin(width: number, height: number): CanvasRenderingContext2D {
     this._width = width;
     this._height = height;
-    this._texture = this._context.getCurrentTexture();
-    const surface = raw.surface(this._skia, this._texture._handle, width, height);
-    if (this._2d === null) this._2d = new CanvasRenderingContext2D(surface, this);
-    else this._2d._retarget(surface);
-    return this._2d;
+    const texture = this._context.getCurrentTexture();
+    this._texture = texture;
+    const context = this._2d;
+    if (context !== null) {
+      raw.retarget(this._skia, context._handle, texture._handle, width, height);
+      return context;
+    }
+    const made = new CanvasRenderingContext2D(
+      raw.surface(this._skia, texture._handle, width, height), this);
+    this._2d = made;
+    return made;
   }
 
   present(): void {

@@ -14,6 +14,7 @@
 
 #include "canvas.h"
 
+#include "async.h"
 #include "except.h"
 #include "rt.h"
 #include "text.h"
@@ -40,6 +41,8 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(context_free, void, (TsSkiaContext *context)) \
   X(surface_for_texture, TsSkiaSurface *, (TsSkiaContext *c, void *texture, int32_t w, int32_t h)) \
   X(surface_free, void, (TsSkiaSurface *surface)) \
+  X(surface_retarget, int32_t, (TsSkiaContext *c, TsSkiaSurface *s, void *texture, int32_t w, int32_t h)) \
+  X(surface_resize, int32_t, (TsSkiaSurface *s, int32_t w, int32_t h)) \
   X(set_fill, void, (TsSkiaSurface *s, uint32_t colour)) \
   X(set_stroke, void, (TsSkiaSurface *s, uint32_t colour, double width)) \
   X(set_font, void, (TsSkiaSurface *s, const char *family, size_t length, double size, int32_t stretch, int32_t weight, int32_t slant)) \
@@ -174,6 +177,10 @@ struct TsSkiaValue {
   // The device a context draws on, where this runtime made it rather than
   // the program: the shared context holds it for as long as it lives.
   TsGpuValue *device;
+  // Whether anything was recorded since the recorder was last handed to the
+  // device, and the end-of-turn source that hands it over.
+  bool dirty;
+  TsiLoopSource *flush;
   union {
     TsSkiaContext *context;
     TsSkiaSurface *surface;
@@ -190,6 +197,8 @@ static TsSkiaValue *new_skia(TsiSkiaKind type, TsSkiaValue *parent) {
   value->type = type;
   value->parent = parent;
   value->device = NULL;
+  value->dirty = false;
+  value->flush = NULL;
   if (parent) ts_skia_dup(parent);
   return value;
 }
@@ -202,6 +211,7 @@ void ts_skia_drop(TsSkiaValue *value) {
   if (!value || (void *)value == tsi_null || --value->rc > 0) return;
   switch (value->type) {
     case TSI_SKIA_CONTEXT:
+      if (value->flush) tsi_loop_source_remove(value->flush);
       if (value->handle.context) skia.context_free(value->handle.context);
       if (value->device) ts_gpu_drop(value->device);
       break;
@@ -252,7 +262,45 @@ TsSkiaValue *ts_canvas_surface(TsSkiaValue *context, TsGpuValue *texture,
   return value;
 }
 
-#define SURFACE(v) (require_skia((v), TSI_SKIA_SURFACE)->handle.surface)
+/// The surface a draw goes to, with its context marked as having work to
+/// hand to the device.
+///
+/// A window's frame is handed over when it is presented. A canvas with no
+/// window has no present, so what it records is handed over at the end of
+/// the turn that recorded it, which is when a page's `OffscreenCanvas`
+/// commits too: without it a program drawing offscreen and never reading
+/// back grew the recorder without bound. The first draw after a flush pays
+/// for scheduling it and every draw after that one pays a load and a branch.
+static TsSkiaSurface *drawing(TsSkiaValue *value) {
+  TsSkiaValue *surface = require_skia(value, TSI_SKIA_SURFACE);
+  TsSkiaValue *context = surface->parent;
+  if (context && !context->dirty && context->flush) {
+    context->dirty = true;
+    tsi_loop_source_schedule(context->flush, 0);
+  }
+  return surface->handle.surface;
+}
+
+#define SURFACE(v) drawing(v)
+
+/// The context's surface pointed at the next frame's texture. The handle
+/// the program holds stays the one it has always held.
+void ts_canvas_retarget(TsSkiaValue *context, TsSkiaValue *surface, TsGpuValue *texture,
+    double width, double height) {
+  require_skia(context, TSI_SKIA_CONTEXT);
+  TsSkiaSurface *s = require_skia(surface, TSI_SKIA_SURFACE)->handle.surface;
+  if (!skia.surface_retarget(context->handle.context, s, tsi_gpu_texture_handle(texture),
+          (int32_t)width, (int32_t)height)) {
+    tsi_throw_dom("OperationError", "Skia could not draw into this texture");
+  }
+}
+
+void ts_canvas_resize(TsSkiaValue *surface, double width, double height) {
+  TsSkiaSurface *s = require_skia(surface, TSI_SKIA_SURFACE)->handle.surface;
+  if (!skia.surface_resize(s, (int32_t)width, (int32_t)height)) {
+    tsi_throw_dom("OperationError", "Skia could not make a canvas of that size");
+  }
+}
 
 void ts_canvas_set_fill(TsSkiaValue *s, double colour) {
   skia.set_fill(SURFACE(s), (uint32_t)colour);
@@ -488,6 +536,7 @@ void ts_canvas_forget_textures(TsSkiaValue *context) {
 /// presented by whatever owns the window, which is the WebGPU surface.
 void ts_canvas_flush(TsSkiaValue *context) {
   require_skia(context, TSI_SKIA_CONTEXT);
+  context->dirty = false;
   skia.flush(context->handle.context);
 }
 
@@ -728,6 +777,15 @@ double ts_canvas_read_pixels(TsSkiaValue *s, double x, double y, double width, d
 /// and a worker drawing into its own `OffscreenCanvas` is the ordinary case.
 static _Thread_local TsSkiaValue *shared_context;
 
+static double flush_at_turn_end(void *data) {
+  TsSkiaValue *context = data;
+  if (context->dirty) {
+    context->dirty = false;
+    skia.flush(context->handle.context);
+  }
+  return -1;
+}
+
 TsSkiaValue *ts_canvas_shared_context(void) {
   if (shared_context) {
     ts_skia_dup(shared_context);
@@ -746,6 +804,10 @@ TsSkiaValue *ts_canvas_shared_context(void) {
   TsSkiaValue *value = new_skia(TSI_SKIA_CONTEXT, NULL);
   value->handle.context = context;
   value->device = device;
+  // Unreferenced, as a window's pending present is: work waiting to be
+  // handed over is not a reason to keep the loop alive.
+  value->flush = tsi_loop_source_new(flush_at_turn_end, NULL, value);
+  if (value->flush) tsi_loop_source_ref(value->flush, 0);
   // The thread's reference, which is never given back: the context lives as
   // long as the thread that draws with it.
   shared_context = value;

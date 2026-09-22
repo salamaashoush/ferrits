@@ -5,7 +5,7 @@
 // the same bytes go out again through `putImageData`.
 
 import { Window } from "tsllvm:window";
-import { getContext, ImageData, DOMMatrix, createImageBitmap } from "tsllvm:canvas";
+import { getContext, ImageData, DOMMatrix, createImageBitmap, OffscreenCanvas } from "tsllvm:canvas";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);
@@ -252,6 +252,21 @@ ctx.lang = "";
 const identity = new DOMMatrix();
 check(identity.isIdentity, "a new matrix is the identity");
 check(identity.translate(5, 0).e === 5, "and translating moves it");
+
+// A canvas with no window drawn into the window's: the two are on one
+// device, which is the only way a Graphite image can cross between them.
+const sprite = new OffscreenCanvas(4, 4);
+const spriteContext = sprite.getContext("2d");
+if (spriteContext === null) throw new Error("no offscreen context");
+spriteContext.fillStyle = "#00ff00";
+spriteContext.fillRect(0, 0, 4, 4);
+ctx.setTransform(1, 0, 0, 1, 0, 0);
+ctx.globalCompositeOperation = "source-over";
+ctx.globalAlpha = 1;
+ctx.drawImage(sprite, 380, 280);
+const drawn = ctx.getImageData(381, 281, 1, 1).data;
+check(drawn[1] === 255 && drawn[0] === 0 && drawn[2] === 0,
+  "an offscreen canvas draws into the window: " + drawn.join(","));
 
 surface.present();
 console.log("canvas paint: ok");

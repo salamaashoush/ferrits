@@ -168,6 +168,9 @@ members! {
         fn contextAdapter(SkiaValue) -> GPUValue = Lower::Rt("ts_canvas_context_adapter", &[At(0)]);
         fn offscreen(SkiaValue, Num, Num, Bool, Bool) -> SkiaValue =
             Lower::Rt("ts_canvas_offscreen", &[At(0), At(1), At(2), At(3), At(4)]);
+        fn retarget(SkiaValue, SkiaValue, GPUValue, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_retarget", &[At(0), At(1), At(2), At(3), At(4)]);
+        fn resize(SkiaValue, Num, Num) -> Void = Lower::Rt("ts_canvas_resize", &[At(0), At(1), At(2)]);
         fn snapshot(SkiaValue) -> SkiaValue = Lower::Rt("ts_canvas_snapshot", &[At(0)]);
         fn transfer(SkiaValue) -> SkiaValue = Lower::Rt("ts_canvas_transfer", &[At(0)]);
         fn show(SkiaValue, (Null<SkiaValue>)) -> Void = Lower::Rt("ts_canvas_show", &[At(0), At(1)]);

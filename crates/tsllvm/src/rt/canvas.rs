@@ -99,6 +99,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_canvas_context_device", "ptr", &["ptr"], Flag::NONE),
     rt("ts_canvas_context_adapter", "ptr", &["ptr"], Flag::NONE),
     rt("ts_canvas_offscreen", "ptr", &["ptr", "double", "double", "i32", "i32"], Flag::LOOP),
+    rt("ts_canvas_retarget", "void", &["ptr", "ptr", "ptr", "double", "double"], Flag::LOOP),
+    rt("ts_canvas_resize", "void", &["ptr", "double", "double"], Flag::LOOP),
     rt("ts_canvas_snapshot", "ptr", &["ptr"], Flag::LOOP),
     rt("ts_canvas_transfer", "ptr", &["ptr"], Flag::LOOP),
     rt("ts_canvas_show", "void", &["ptr", "ptr"], Flag::LOOP),

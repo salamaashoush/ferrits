@@ -124,6 +124,9 @@ TsGpuValue *ts_canvas_context_device(TsSkiaValue *context);
 TsGpuValue *ts_canvas_context_adapter(TsSkiaValue *context);
 TsSkiaValue *ts_canvas_offscreen(TsSkiaValue *context, double width, double height,
     int32_t raster, int32_t opaque);
+void ts_canvas_retarget(TsSkiaValue *context, TsSkiaValue *surface, TsGpuValue *texture,
+    double width, double height);
+void ts_canvas_resize(TsSkiaValue *surface, double width, double height);
 TsSkiaValue *ts_canvas_snapshot(TsSkiaValue *surface);
 TsSkiaValue *ts_canvas_transfer(TsSkiaValue *surface);
 void ts_canvas_show(TsSkiaValue *surface, TsSkiaValue *image);

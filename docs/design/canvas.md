@@ -324,6 +324,22 @@ through the queue. The two kinds draw into each other, the source's
 snapshot uploaded or read back once and kept beside it until the source is
 drawn into again, so a sprite sheet drawn every frame costs one upload.
 
+**A canvas with no window commits at the end of the turn.** A window's
+frame reaches the device when it is presented; an `OffscreenCanvas` has no
+present, and a program drawing into one without reading back grew
+Graphite's recorder without bound. The first draw after a flush schedules
+an unreferenced loop source for the end of the turn, which is when a page's
+`OffscreenCanvas` commits too, and every later draw pays a load and a
+branch.
+
+**The context's state lives in the shim and stays there.** One
+`TsSkiaSurface` serves a context for its life: a window's next frame and an
+offscreen canvas's new size are swapped under it, so the handle the
+TypeScript holds is `readonly` and every draw borrows it rather than
+counting it. `benchmarks/canvas/README.md` has what that and the colour
+cache were worth against the same frame in C++: +4.4% instructions a frame
+from +14.6%.
+
 `convertToBlob` encodes PNG, JPEG and WebP, the three encoders the Skia
 build carries; `transferToImageBitmap` is a snapshot and a clear;
 `createImageBitmap` crops, resizes, flips and unpremultiplies by drawing
