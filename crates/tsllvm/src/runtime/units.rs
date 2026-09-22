@@ -74,6 +74,7 @@ pub fn runtime_units(
     sanitize: bool,
     sanitize_flags: &[&str],
     fips_module: bool,
+    canvas: bool,
     tc: &Toolchain,
 ) -> Vec<Unit> {
     let sources = locate_runtime();
@@ -229,6 +230,17 @@ pub fn runtime_units(
         // under ours.
         "-w".into(),
     ];
+    // A program that draws on a canvas publishes ICU's own API, because
+    // `libtsllvm_skia.so` carries no ICU and names twenty-five of these
+    // symbols. `U_STATIC_IMPLEMENTATION` empties `U_EXPORT`, which under
+    // `-fvisibility=hidden` leaves nothing for `--export-dynamic-symbol` to
+    // take, and `platform.h` takes a predefined `U_EXPORT` in preference to
+    // deriving one. So the public surface keeps default visibility and
+    // everything else stays hidden, rather than the whole library being
+    // opened up.
+    if canvas {
+        icu_flags.push("-DU_EXPORT=__attribute__((visibility(\"default\")))".into());
+    }
     // ICU knows Linux, Darwin, Windows and Emscripten and reaches for what
     // each has; WASI is none of them, so it is told what wasi-libc has not.
     // No `mmap`, which is how the data package would be opened from a file

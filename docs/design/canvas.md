@@ -79,10 +79,12 @@ that touches the GPU is.
 bin/gn gen target/skia-graphite --args='
   is_official_build=true  is_component_build=false
   skia_enable_ganesh=false  skia_enable_graphite=true  skia_use_dawn=true
+  skia_use_icu=true  skia_use_system_icu=true
+  skia_use_dng_sdk=false  skia_use_piex=false
   skia_use_freetype=true  skia_use_harfbuzz=true  skia_use_fontconfig=true
   skia_use_libpng_decode=true skia_use_libjpeg_turbo_decode=true skia_use_libwebp_decode=true
 '
-ninja -C target/skia-graphite skia
+ninja -C target/skia-graphite libskia.a libskshaper.a libskunicode_core.a libskunicode_icu.a
 ```
 
 Skia pins its own Dawn, two days ahead of ours, and fetching it would put a
@@ -108,14 +110,46 @@ of procedures.
 clang++ -std=c++20 -O2 -fPIC -shared runtime/skia.cc \
   -I ~/Workspace/vendor/skia -I "$TSLLVM_DAWN_BUILD/gen/include" \
   -I ~/Workspace/vendor/dawn/include \
-  -Wl,--whole-archive target/skia-graphite/libskia.a -Wl,--no-whole-archive \
+  -ffunction-sections -fdata-sections \
+  -Wl,--start-group target/skia-graphite/libskia.a \
+    target/skia-graphite/libskshaper.a \
+    target/skia-graphite/libskunicode_icu.a \
+    target/skia-graphite/libskunicode_core.a -Wl,--end-group \
   -L "$TSLLVM_DAWN_BUILD/src/dawn/native" -lwebgpu_dawn \
-  -lfontconfig -lfreetype -o target/skia-shim/libtsllvm_skia.so
+  -lfontconfig -lfreetype \
+  -Wl,--gc-sections -Wl,--version-script=skia.map \
+  -o target/skia-shim/libtsllvm_skia.so
 ```
 
-13.3 MB, loaded through `TSLLVM_SKIA_LIBRARY` the way Dawn is loaded through
-`TSLLVM_DAWN_LIBRARY`. A program that never draws in two dimensions never
-opens it.
+with `skia.map` naming the only surface anything outside reaches:
+
+```
+{ global: ts_skia_*; local: *; };
+```
+
+10.2 MB, loaded through `TSLLVM_SKIA_LIBRARY` the way Dawn is loaded
+through `TSLLVM_DAWN_LIBRARY`. A program that never draws in two dimensions
+never opens it.
+
+**`--whole-archive` was 17.8 MB of that.** It takes every object in the
+archive whether or not anything reaches it, which is the opposite of what a
+static archive is for: 7.6 MB, 42%, was code no `ts_skia_*` entry point can
+call. The version script is what makes the dead-stripping work, there being
+no other roots in a shared library, and `--start-group` is what replaces it
+safely: `libskunicode_icu.a` names `libskunicode_core.a`, an archive is
+scanned once in order, and `--whole-archive` had been papering over that.
+
+Turning the raw-camera decoders off is the other 0.9 MB. `skia_use_dng_sdk`
+and `skia_use_piex` are on by default and a canvas decodes no DNG.
+
+`tests/canvas/decode.ts` is what holds this: the image codecs register
+through a static initialiser, which is the first thing `--gc-sections`
+takes, and a dropped PNG decoder links cleanly and then answers nothing.
+
+`libskshaper.a` carries HarfBuzz inside it, so passing `libharfbuzz.a`
+beside it is a thousand duplicate symbols rather than a missing one. There
+is no ICU archive to pass: `skia_use_system_icu` left those thirty-two
+symbols undefined on purpose, and the program supplies them.
 
 **What it draws into is the window's own swapchain texture.**
 `BackendTextures::MakeDawn(WGPUTexture)` reads the size and format off the
@@ -214,18 +248,47 @@ script asking for the same family on every code point and every frame.
 runs, so a measure is the width the string actually takes rather than the
 width of the boxes.
 
-**Shaping and bidi are not built, and that is what is still wrong.** Text
-goes through `SkFont::unicharToGlyph`, which is a cmap read a code point:
-there are no ligatures, no kerning from the font's own tables, no Arabic
-joining forms, no Indic reordering, and no bidirectional reordering, so
-`שלום` draws reversed. The fix is HarfBuzz through `SkShaper` with
-`SkUnicode` under it, and the Skia build here has `skia_use_harfbuzz = true`
-with `skia_use_icu = false`, which is why only the primitive shaper is
-built. Turning ICU on puts a second copy of it in the binary beside the one
-`docs/design/intl.md` already slices per program, which is the decision to
-take before the text properties that depend on shaping go in:
-`letterSpacing`, `wordSpacing`, `direction`, `lang`, `fontKerning`,
-`fontVariantCaps` and `textRendering`.
+**Text is shaped, through HarfBuzz over this program's own ICU.** It used
+to go through `SkFont::unicharToGlyph`, which is a cmap read a code point:
+no ligatures, no kerning from the font's tables, no Arabic joining forms, no
+Indic reordering and no bidirectional reordering, so `שלום` drew reversed
+and `مرحبا` drew as five isolated letters backwards. `SkShaper` with
+`SkUnicode` under it fixes all of it, and it is also where font fallback
+comes from now, the run iterator asking the font manager for a family that
+has each character: the hand-rolled cache that answered that is gone, one
+mechanism rather than two.
+
+**The ICU under it is this program's, not a second copy.** Skia is built
+`skia_use_icu = true` with `skia_use_system_icu = true`, which leaves the
+thirty-two `ubidi`, `ubrk`, `uloc`, `uscript`, `u_` and `utext` symbols
+`SkUnicode` calls undefined in `libtsllvm_skia.so`. The program publishes
+them: `canvas_link` in `crates/tsllvm/src/driver.rs` names them to
+`--undefined` so the archive members are taken, and to
+`--export-dynamic-symbol` so `dlopen` can see them. ICU is compiled
+`-fvisibility=hidden` with `U_STATIC_IMPLEMENTATION`, which empties
+`U_EXPORT` and leaves nothing to export, so a program that draws in two
+dimensions compiles it with `-DU_EXPORT=__attribute__((visibility("default")))`
+instead: the public surface is visible and the rest stays hidden.
+
+The trigger is `@ts_canvas_context` rather than drawing a string, because
+the shim is opened `RTLD_NOW`: every symbol it names resolves then. So
+`Surfaces::shaping` in `crates/tsllvm/src/icu.rs` is a canvas the way
+`segmenter` is `Intl.Segmenter`, and it carries `brkitr/` for the same
+reason.
+
+What that costs, `--release` on this machine:
+
+```
+console.log("hello world")                576,912
+a window and a WebGPU adapter           1,183,888
+a canvas, drawing nothing               7,450,928
+tests/canvas/paint.ts                   7,573,872
+Intl.Segmenter over Japanese            6,426,160
+```
+
+A canvas pays about what a `Segmenter` pays, and for the same data: both are
+break iterators over ICU. `libtsllvm_skia.so` is 17.8 MB with the shaper in
+it, against 13.4 MB without, and carries no ICU at all.
 
 ## Two counting bugs the fixtures found
 
@@ -249,9 +312,6 @@ pointing at freed memory.
 
 ## What is left
 
-- `letterSpacing`, `wordSpacing`, `direction`, `lang`, `fontKerning`,
-  `fontVariantCaps` and `textRendering`, which want the shaper above.
-- `fontStretch`, which is a `SkFontStyle` width and wants no shaper.
 - `canvas` and `drawFocusIfNeeded`, which name an element there is none of
   here: a canvas is a window.
 - `DOMMatrix` as the geometry standard's global, with `DOMPoint`, `DOMRect`

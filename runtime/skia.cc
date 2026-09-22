@@ -48,6 +48,12 @@
 #include "include/effects/SkGradient.h"
 #include "include/effects/SkColorMatrix.h"
 #include "include/effects/SkImageFilters.h"
+#include "modules/skshaper/include/SkShaper.h"
+#include "modules/skshaper/include/SkShaper_factory.h"
+#include "modules/skshaper/include/SkShaper_harfbuzz.h"
+#include "modules/skshaper/include/SkShaper_skunicode.h"
+#include "modules/skunicode/include/SkUnicode.h"
+#include "modules/skunicode/include/SkUnicode_icu.h"
 #include "include/gpu/graphite/BackendTexture.h"
 #include "include/gpu/graphite/Context.h"
 #include "include/gpu/graphite/ContextOptions.h"
@@ -69,10 +75,11 @@ struct TsSkiaContext {
   std::unique_ptr<skgpu::graphite::Recorder> recorder;
   sk_sp<SkFontMgr> fonts;
   wgpu::Instance instance;
-  // The family that has a character the chosen one does not, looked up once
-  // each: a run of Arabic asks for the same answer on every code point and
-  // on every frame, and `matchFamilyStyleCharacter` reads fontconfig.
-  std::unordered_map<uint32_t, sk_sp<SkTypeface>> fallbacks;
+  // Shaping, which is HarfBuzz over ICU: the bidi runs, the script runs and
+  // the breaks come from `SkUnicode`, and the glyphs and their positions
+  // from HarfBuzz. Built once, the shaper being stateless between calls.
+  sk_sp<SkUnicode> unicode;
+  std::unique_ptr<SkShaper> shaper;
   // A swapchain hands out the same two or three textures for the life of a
   // configuration, so wrapping one is done once and looked up after: the
   // wrap allocates and the lookup does not.
@@ -118,9 +125,18 @@ struct TsSkiaSurface {
   SkSamplingOptions sampling{SkFilterMode::kLinear, SkMipmapMode::kNone};
   int width = 0;
   int height = 0;
-  // The family the program asked for, kept because a fallback is looked up
-  // relative to it rather than to whatever the last run resolved to.
+  // The family the program asked for, kept because the shaper's fallback is
+  // looked up relative to it rather than to whatever the last run resolved
+  // to.
   SkString family;
+  // The rest of what the standard keeps on the context about text, all of
+  // which reaches the shaper rather than the paint.
+  float letterSpacing = 0;
+  float wordSpacing = 0;
+  int direction = 0;      // 0 left to right, 1 right to left
+  bool kerning = true;
+  int variantCaps = 0;
+  SkString lang;
 };
 
 /// A path a program built and kept, which is `Path2D`.
@@ -179,6 +195,16 @@ TsSkiaContext *ts_skia_context_new(WGPUInstance instance, WGPUDevice device, WGP
   // The platform's fonts, which is fontconfig here and is what makes a
   // family name mean the same thing it means to every other program.
   out->fonts = SkFontMgr_New_FontConfig(nullptr, SkFontScanner_Make_FreeType());
+  // HarfBuzz over ICU, and the primitive shaper where ICU is not there. The
+  // primitive one still falls back a family, so a build without unicode
+  // draws every script and reorders none of them.
+  out->unicode = SkUnicodes::ICU::Make();
+  if (out->unicode) {
+    out->shaper = SkShapers::HB::ShapeThenWrap(out->unicode, out->fonts);
+  }
+  if (!out->shaper) {
+    out->shaper = SkShapers::Primitive::Factory()->makeShaper(out->fonts);
+  }
   return out;
 }
 
@@ -268,11 +294,20 @@ void ts_skia_set_stroke(TsSkiaSurface *surface, uint32_t colour, double width) {
   apply_alpha(surface);
 }
 
-void ts_skia_set_font(TsSkiaSurface *surface, const char *family, size_t length, double size) {
+/// The family and its size, and the width `fontStretch` asks for.
+///
+/// The stretch is a property of the face rather than of the drawing, so it
+/// is part of the match: a family with no condensed face is matched to the
+/// nearest it has, which is what the standard says of it too.
+void ts_skia_set_font(TsSkiaSurface *surface, const char *family, size_t length, double size,
+    int32_t stretch) {
   if (!surface || !surface->owner || !surface->owner->fonts) return;
   SkString name(family, length);
+  const SkFontStyle::Width width = static_cast<SkFontStyle::Width>(
+      stretch >= 1 && stretch <= 9 ? stretch : SkFontStyle::kNormal_Width);
+  const SkFontStyle style(SkFontStyle::kNormal_Weight, width, SkFontStyle::kUpright_Slant);
   sk_sp<SkTypeface> face = surface->owner->fonts->matchFamilyStyle(
-      length ? name.c_str() : nullptr, SkFontStyle());
+      length ? name.c_str() : nullptr, style);
   if (face) surface->font.setTypeface(face);
   surface->font.setSize(static_cast<SkScalar>(size));
   surface->family = name;
@@ -336,145 +371,180 @@ void ts_skia_fill_round_rect(TsSkiaSurface *surface, double x, double y, double 
   }
 }
 
-// ---- font fallback ---------------------------------------------------
+// ---- text ------------------------------------------------------------
 //
-// A family that has no glyph for a character draws a box, which is what
-// Arabic and Devanagari did here: the platform's default match is a Latin
-// face and nothing looked further. A browser splits the string into runs and
-// asks the font manager for a family that has each character, which is what
-// this does. Shaping is a separate thing and is not done: `docs/design/
-// canvas.md` says which scripts that still leaves wrong.
+// Shaped rather than mapped. `SkFont::unicharToGlyph` is a cmap read a code
+// point, which has no ligatures, no kerning from the font's own tables, no
+// Arabic joining forms, no Indic reordering and no bidirectional reordering,
+// so Hebrew drew reversed. What replaces it is `SkShaper` over HarfBuzz with
+// `SkUnicode` under it, which is also where font fallback comes from: the
+// run iterator asks the font manager for a family that has each character
+// rather than this file keeping a cache of its own.
+//
+// `docs/design/canvas.md` has where the ICU under that comes from, which is
+// this program's own rather than a second copy in the shim.
 
-/// One code point of UTF-8, and the index moved past it. A malformed byte is
-/// U+FFFD and one byte, so a bad string draws a box rather than running off
-/// the end.
-static uint32_t next_code_point(const char *text, size_t length, size_t *at) {
-  const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
-  const unsigned char first = p[*at];
-  size_t extra = 0;
-  uint32_t out = 0;
-  if (first < 0x80) {
-    *at += 1;
-    return first;
-  } else if ((first & 0xE0) == 0xC0) {
-    extra = 1; out = first & 0x1Fu;
-  } else if ((first & 0xF0) == 0xE0) {
-    extra = 2; out = first & 0x0Fu;
-  } else if ((first & 0xF8) == 0xF0) {
-    extra = 3; out = first & 0x07u;
-  } else {
-    *at += 1;
-    return 0xFFFD;
-  }
-  if (*at + extra >= length) {
-    *at += 1;
-    return 0xFFFD;
-  }
-  for (size_t i = 1; i <= extra; i++) {
-    const unsigned char b = p[*at + i];
-    if ((b & 0xC0) != 0x80) {
-      *at += 1;
-      return 0xFFFD;
+/// The glyphs a shaped string came to, and how far it advanced.
+///
+/// One line: `fillText` does not wrap, so the width is unbounded and every
+/// run lands on the same baseline. The pen carries across runs, which is
+/// what makes a bidi-reordered string come out in visual order.
+class BlobHandler final : public SkShaper::RunHandler {
+public:
+    void beginLine() override { fPen = {0, 0}; }
+    void runInfo(const RunInfo &) override {}
+    void commitRunInfo() override {}
+
+    Buffer runBuffer(const RunInfo &info) override {
+        const auto &run = fBuilder.allocRunPos(info.fFont, SkToInt(info.glyphCount));
+        fClusters.resize(info.glyphCount);
+        fRunStart = fGlyphs;
+        fGlyphs += info.glyphCount;
+        fPositions = run.points();
+        return {run.glyphs, run.points(), nullptr, fClusters.data(), fPen};
     }
-    out = (out << 6) | (b & 0x3Fu);
-  }
-  *at += extra + 1;
-  return out;
-}
 
-/// A stretch of the string one face can draw.
-struct TextRun {
-  size_t offset = 0;
-  size_t length = 0;
-  SkFont font;
+    /// The pen moves by the run's advance, plus whatever the context asks to
+    /// add between glyphs and after spaces.
+    ///
+    /// `letterSpacing` is the shaper's own `tracking`, which takes part in
+    /// the shaping; `wordSpacing` is not something HarfBuzz knows about, so
+    /// it is added here to every glyph whose cluster starts at a space.
+    void commitRunBuffer(const RunInfo &info) override {
+        if (fWordSpacing != 0 && fPositions && fText) {
+            SkScalar shift = 0;
+            for (size_t i = 0; i < info.glyphCount; i++) {
+                fPositions[i].fX += shift;
+                const uint32_t at = fClusters[i];
+                if (at < fTextLength && fText[at] == ' ') shift += fWordSpacing;
+            }
+            fPen.fX += shift;
+        }
+        fPen += info.fAdvance;
+        (void)fRunStart;
+    }
+
+    void commitLine() override {}
+
+    void setWordSpacing(SkScalar spacing, const char *text, size_t length) {
+        fWordSpacing = spacing;
+        fText = text;
+        fTextLength = length;
+    }
+
+    sk_sp<SkTextBlob> blob() { return fBuilder.make(); }
+    SkScalar advance() const { return fPen.fX; }
+
+private:
+    SkTextBlobBuilder fBuilder;
+    std::vector<uint32_t> fClusters;
+    SkPoint fPen{0, 0};
+    SkPoint *fPositions = nullptr;
+    size_t fGlyphs = 0;
+    size_t fRunStart = 0;
+    SkScalar fWordSpacing = 0;
+    const char *fText = nullptr;
+    size_t fTextLength = 0;
 };
 
-/// The face that has this character, or nothing where the chosen one does.
-static sk_sp<SkTypeface> face_for(TsSkiaSurface *s, uint32_t code) {
-  TsSkiaContext *owner = s->owner;
-  if (!owner || !owner->fonts) return nullptr;
-  auto found = owner->fallbacks.find(code);
-  if (found != owner->fallbacks.end()) return found->second;
-  sk_sp<SkTypeface> face = owner->fonts->matchFamilyStyleCharacter(
-      s->family.isEmpty() ? nullptr : s->family.c_str(), SkFontStyle(), nullptr, 0,
-      static_cast<SkUnichar>(code));
-  owner->fallbacks.emplace(code, face);
-  return face;
-}
-
-/// The string split into runs, each with the face that can draw it.
+/// The OpenType features the context's text properties come to.
 ///
-/// A string the chosen face covers is one run and costs one lookup a code
-/// point, which is a cmap read and no allocation.
-static void text_runs(TsSkiaSurface *s, const char *text, size_t length,
-    std::vector<TextRun> &out) {
-  size_t at = 0;
-  while (at < length) {
-    const size_t start = at;
-    const uint32_t code = next_code_point(text, length, &at);
-    // A space joins whichever run it is in rather than starting one of its
-    // own: every face can advance it, and a run break at every word would
-    // undo the point of grouping.
-    const bool covered = code == ' '
-        || s->font.unicharToGlyph(static_cast<SkUnichar>(code)) != 0;
-    sk_sp<SkTypeface> face = covered ? s->font.refTypeface() : face_for(s, code);
-    // A character no family has draws the chosen face's own box, which is
-    // what a browser shows too.
-    if (!face) face = s->font.refTypeface();
-    if (!out.empty() && out.back().font.getTypeface() == face.get()) {
-      out.back().length = at - out.back().offset;
-      continue;
+/// `fontKerning: "none"` is `kern` off, and the caps values are the
+/// features the CSS Fonts specification maps each of them to.
+static void text_features(const TsSkiaSurface *s, std::vector<SkShaper::Feature> &out,
+    size_t length) {
+    const auto add = [&](const char *tag, uint32_t value) {
+        out.push_back({SkSetFourByteTag(tag[0], tag[1], tag[2], tag[3]), value, 0, length});
+    };
+    if (!s->kerning) add("kern", 0);
+    switch (s->variantCaps) {
+        case 1: add("smcp", 1); break;                     // small-caps
+        case 2: add("c2sc", 1); add("smcp", 1); break;     // all-small-caps
+        case 3: add("pcap", 1); break;                     // petite-caps
+        case 4: add("c2pc", 1); add("pcap", 1); break;     // all-petite-caps
+        case 5: add("unic", 1); break;                     // unicase
+        case 6: add("titl", 1); break;                     // titling-caps
+        default: break;
     }
-    TextRun run;
-    run.offset = start;
-    run.length = at - start;
-    run.font = s->font;
-    run.font.setTypeface(std::move(face));
-    out.push_back(std::move(run));
-  }
 }
 
-/// What the whole string measures, across every run it takes.
-static SkScalar runs_width(const std::vector<TextRun> &runs, const char *text) {
-  SkScalar total = 0;
-  for (const TextRun &run : runs) {
-    total += run.font.measureText(text + run.offset, run.length, SkTextEncoding::kUTF8);
-  }
-  return total;
+/// The string shaped, as a blob and the width it took.
+static sk_sp<SkTextBlob> shape_text(TsSkiaSurface *s, const char *text, size_t length,
+    SkScalar *advance) {
+    *advance = 0;
+    TsSkiaContext *owner = s->owner;
+    if (!owner || !owner->shaper || length == 0) return nullptr;
+
+    std::unique_ptr<SkShaper::FontRunIterator> fonts =
+        SkShaper::MakeFontMgrRunIterator(text, length, s->font, owner->fonts);
+    if (!fonts) return nullptr;
+    const uint8_t level = s->direction == 1 ? 1 : 0;
+    std::unique_ptr<SkShaper::BiDiRunIterator> bidi =
+        owner->unicode ? SkShapers::unicode::BidiRunIterator(owner->unicode, text, length, level)
+                       : SkShaper::MakeBiDiRunIterator(text, length, level);
+    std::unique_ptr<SkShaper::ScriptRunIterator> script =
+        SkShapers::HB::ScriptRunIterator(text, length);
+    // `lang` is one language for the whole string where the program named
+    // one, and the host's otherwise.
+    std::unique_ptr<SkShaper::LanguageRunIterator> language;
+    if (s->lang.isEmpty()) {
+        language = SkShaper::MakeStdLanguageRunIterator(text, length);
+    } else {
+        language = std::make_unique<SkShaper::TrivialLanguageRunIterator>(s->lang.c_str(), length);
+    }
+    if (!bidi || !script || !language) return nullptr;
+
+    std::vector<SkShaper::Feature> features;
+    text_features(s, features, length);
+
+    SkShaper::Options options;
+    options.width = std::numeric_limits<float>::max();
+    // `letterSpacing` is a length and the shaper wants a fraction of the em,
+    // which is what makes it scale with the font the way the standard says.
+    const SkScalar size = s->font.getSize();
+    options.tracking = size > 0 ? s->letterSpacing / size : 0;
+
+    BlobHandler handler;
+    handler.setWordSpacing(s->wordSpacing, text, length);
+    owner->shaper->shape(SkSpan<const char>(text, length), *fonts, *bidi, *script, *language,
+        SkSpan<const SkShaper::Feature>(features.data(), features.size()), options, &handler);
+    *advance = handler.advance();
+    return handler.blob();
 }
+
 
 /// Where the string sits relative to the point, which the standard keeps on
-/// the context as `textAlign` and `textBaseline` and Skia does not keep at
-/// all: the offsets are worked out here from the same metrics `measureText`
-/// answers with.
-static void place_text(TsSkiaSurface *s, SkScalar width, double *x, double *y) {
-  switch (s->textAlign) {
-    case 1: *x -= width; break;          // right, and `end` in a left-to-right run
-    case 2: *x -= width / 2; break;      // centre
-    default: break;                      // left, and `start`
-  }
-  SkFontMetrics metrics;
-  s->font.getMetrics(&metrics);
-  switch (s->textBaseline) {
-    case 0: *y -= metrics.fAscent; break;                        // top
-    case 1: *y -= (metrics.fAscent + metrics.fDescent) / 2; break;  // middle
-    case 2: *y -= metrics.fDescent; break;                       // bottom
-    default: break;                                              // alphabetic
-  }
+/// the context as `textAlign` and `textBaseline` and Skia keeps nowhere.
+///
+/// `start` and `end` follow `direction`, which is what makes a right to left
+/// paragraph align the way the standard says rather than the way a
+/// left to right one does.
+static void place_text(const TsSkiaSurface *s, SkScalar width, double *x, double *y) {
+    int align = s->textAlign;
+    if (align == 3) align = s->direction == 1 ? 1 : 0;   // start
+    if (align == 4) align = s->direction == 1 ? 0 : 1;   // end
+    switch (align) {
+        case 1: *x -= width; break;      // right
+        case 2: *x -= width / 2; break;  // centre
+        default: break;                  // left
+    }
+    SkFontMetrics metrics;
+    s->font.getMetrics(&metrics);
+    switch (s->textBaseline) {
+        case 0: *y -= metrics.fAscent; break;                           // top
+        case 1: *y -= (metrics.fAscent + metrics.fDescent) / 2; break;  // middle
+        case 2: *y -= metrics.fDescent; break;                          // bottom
+        default: break;                                                 // alphabetic
+    }
 }
 
-/// The string drawn run by run, each with the face that can draw it.
-static void draw_text(TsSkiaSurface *s, const char *text, size_t length,
-    double x, double y, const SkPaint &paint) {
-  std::vector<TextRun> runs;
-  text_runs(s, text, length, runs);
-  place_text(s, runs_width(runs, text), &x, &y);
-  SkScalar pen = static_cast<SkScalar>(x);
-  for (const TextRun &run : runs) {
-    s->canvas->drawSimpleText(text + run.offset, run.length, SkTextEncoding::kUTF8,
-        pen, static_cast<SkScalar>(y), run.font, paint);
-    pen += run.font.measureText(text + run.offset, run.length, SkTextEncoding::kUTF8);
-  }
+static void draw_text(TsSkiaSurface *s, const char *text, size_t length, double x, double y,
+    const SkPaint &paint) {
+    SkScalar advance = 0;
+    sk_sp<SkTextBlob> blob = shape_text(s, text, length, &advance);
+    if (!blob) return;
+    place_text(s, advance, &x, &y);
+    s->canvas->drawTextBlob(blob, static_cast<SkScalar>(x), static_cast<SkScalar>(y), paint);
 }
 
 void ts_skia_fill_text(TsSkiaSurface *surface, const char *text, size_t length,
@@ -494,23 +564,12 @@ void ts_skia_stroke_text(TsSkiaSurface *surface, const char *text, size_t length
 void ts_skia_text_metrics(TsSkiaSurface *surface, const char *text, size_t length,
     double *out) {
   if (!surface || !out) return;
-  // Across every run, which is what the string actually takes: a measure of
-  // the chosen face alone answers zero for a script it cannot draw.
-  std::vector<TextRun> runs;
-  text_runs(surface, text, length, runs);
-  SkRect bounds = SkRect::MakeEmpty();
-  SkScalar pen = 0;
-  for (const TextRun &run : runs) {
-    SkRect part;
-    const SkScalar advance = run.font.measureText(text + run.offset, run.length,
-        SkTextEncoding::kUTF8, &part, &surface->fill);
-    part.offset(pen, 0);
-    bounds.join(part);
-    pen += advance;
-  }
-  out[0] = pen;
+  SkScalar advance = 0;
+  sk_sp<SkTextBlob> blob = shape_text(surface, text, length, &advance);
+  const SkRect bounds = blob ? blob->bounds() : SkRect::MakeEmpty();
   SkFontMetrics metrics;
   surface->font.getMetrics(&metrics);
+  out[0] = advance;
   out[1] = -bounds.fLeft;                 // actualBoundingBoxLeft
   out[2] = bounds.fRight;                 // actualBoundingBoxRight
   out[3] = -metrics.fAscent;              // fontBoundingBoxAscent
@@ -521,9 +580,55 @@ void ts_skia_text_metrics(TsSkiaSurface *surface, const char *text, size_t lengt
 
 double ts_skia_measure_text(TsSkiaSurface *surface, const char *text, size_t length) {
   if (!surface) return 0;
-  std::vector<TextRun> runs;
-  text_runs(surface, text, length, runs);
-  return runs_width(runs, text);
+  SkScalar advance = 0;
+  shape_text(surface, text, length, &advance);
+  return advance;
+}
+
+/// The rest of what the standard keeps about text, as one crossing: a page
+/// sets these far more often than it draws, and six calls would be six.
+void ts_skia_set_text_style(TsSkiaSurface *s, double letterSpacing, double wordSpacing,
+    int32_t direction, int32_t kerning, int32_t variantCaps, int32_t rendering) {
+  if (!s) return;
+  s->letterSpacing = static_cast<float>(letterSpacing);
+  s->wordSpacing = static_cast<float>(wordSpacing);
+  s->direction = direction;
+  s->kerning = kerning != 0;
+  s->variantCaps = variantCaps;
+  // `textRendering`, which is the only one of these the font carries rather
+  // than the shaper: what the standard asks for is a hint about what to
+  // trade, and hinting and linear metrics are what there is to trade.
+  switch (rendering) {
+    case 1:  // optimizeSpeed
+      s->font.setHinting(SkFontHinting::kNone);
+      s->font.setEdging(SkFont::Edging::kAlias);
+      s->font.setSubpixel(false);
+      s->font.setLinearMetrics(false);
+      break;
+    case 2:  // optimizeLegibility
+      s->font.setHinting(SkFontHinting::kFull);
+      s->font.setEdging(SkFont::Edging::kAntiAlias);
+      s->font.setSubpixel(true);
+      s->font.setLinearMetrics(false);
+      break;
+    case 3:  // geometricPrecision
+      s->font.setHinting(SkFontHinting::kNone);
+      s->font.setEdging(SkFont::Edging::kAntiAlias);
+      s->font.setSubpixel(true);
+      s->font.setLinearMetrics(true);
+      break;
+    default:  // auto
+      s->font.setHinting(SkFontHinting::kNormal);
+      s->font.setEdging(SkFont::Edging::kAntiAlias);
+      s->font.setSubpixel(true);
+      s->font.setLinearMetrics(false);
+      break;
+  }
+}
+
+/// `lang`, which the shaper reads to pick between a script's variants.
+void ts_skia_set_lang(TsSkiaSurface *s, const char *tag, size_t length) {
+  if (s) s->lang = SkString(tag, length);
 }
 
 void ts_skia_save(TsSkiaSurface *surface) {

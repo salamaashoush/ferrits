@@ -75,6 +75,18 @@ function parseFont(value: string): { size: number; family: string } {
   return { size: Number.isFinite(size) ? size : 16, family };
 }
 
+/// A CSS length in pixels, which is what every one of the text properties
+/// takes. A value the grammar does not allow leaves the property alone,
+/// which is what `NaN` says to the caller.
+function cssLength(value: string): number {
+  const text = value.trim().toLowerCase();
+  if (text === "normal") return 0;
+  const n = Number.parseFloat(text);
+  if (!Number.isFinite(n)) return Number.NaN;
+  if (text.endsWith("em")) return Number.NaN;  // needs the font, which is not read yet
+  return n;
+}
+
 export class CanvasRenderingContext2D {
   private _fill = 0xff000000;
   private _stroke = 0xff000000;
@@ -100,6 +112,14 @@ export class CanvasRenderingContext2D {
   private _smoothing = true;
   private _quality: ImageSmoothingQuality = "low";
   private _filter = "none";
+  private _letterSpacing = "0px";
+  private _wordSpacing = "0px";
+  private _direction: CanvasDirection = "inherit";
+  private _kerning: CanvasFontKerning = "auto";
+  private _caps: CanvasFontVariantCaps = "normal";
+  private _stretch: CanvasFontStretch = "normal";
+  private _rendering: CanvasTextRendering = "auto";
+  private _lang = "";
   _handle: SkiaValue;
 
   /// The defaults go onto the canvas rather than only into the fields.
@@ -126,7 +146,9 @@ export class CanvasRenderingContext2D {
     raw.setAlpha(handle, this._alpha);
     raw.setTextAlign(handle, ALIGN[this._align] ?? 0, BASELINE[this._baseline] ?? 3);
     const font = parseFont(this._font);
-    raw.setFont(handle, font.family, font.size);
+    raw.setFont(handle, font.family, font.size, STRETCH[this._stretch] ?? 5);
+    this._textStyle();
+    if (this._lang !== "") raw.setLang(handle, this._lang);
     raw.setComposite(handle, COMPOSITE[this._composite] ?? 0);
     raw.setShadow(handle, this._shadowColour, this._shadowBlur, this._shadowX, this._shadowY);
     if (this._dash.length > 0) raw.setLineDash(handle, this._dash, this._dashOffset);
@@ -183,7 +205,7 @@ export class CanvasRenderingContext2D {
   set font(value: string) {
     const parsed = parseFont(value);
     this._font = value;
-    raw.setFont(this._handle, parsed.family, parsed.size);
+    raw.setFont(this._handle, parsed.family, parsed.size, STRETCH[this._stretch] ?? 5);
   }
 
   clearRect(x: number, y: number, width: number, height: number): void {
@@ -458,6 +480,14 @@ export class CanvasRenderingContext2D {
     this._smoothing = true;
     this._quality = "low";
     this._filter = "none";
+    this._letterSpacing = "0px";
+    this._wordSpacing = "0px";
+    this._direction = "inherit";
+    this._kerning = "auto";
+    this._caps = "normal";
+    this._stretch = "normal";
+    this._rendering = "auto";
+    this._lang = "";
     // The defaults go back onto the canvas as well as into the fields, the
     // same way a new context puts them there.
     this._retarget(this._handle);
@@ -471,6 +501,75 @@ export class CanvasRenderingContext2D {
     if (chain.length === 0 && value.trim().toLowerCase() !== "none") return;
     this._filter = value;
     raw.setFilter(this._handle, chain.length > 0 ? chain : null);
+  }
+
+  /// The six text properties the shaper reads, as one crossing: a page sets
+  /// these far more often than it draws.
+  private _textStyle(): void {
+    raw.setTextStyle(this._handle,
+      cssLength(this._letterSpacing) || 0,
+      cssLength(this._wordSpacing) || 0,
+      this._direction === "rtl" ? 1 : 0,
+      this._kerning === "none" ? 0 : 1,
+      CAPS[this._caps] ?? 0,
+      RENDERING[this._rendering] ?? 0);
+  }
+
+  get letterSpacing(): string { return this._letterSpacing; }
+  set letterSpacing(value: string) {
+    if (Number.isNaN(cssLength(value))) return;
+    this._letterSpacing = value;
+    this._textStyle();
+  }
+
+  get wordSpacing(): string { return this._wordSpacing; }
+  set wordSpacing(value: string) {
+    if (Number.isNaN(cssLength(value))) return;
+    this._wordSpacing = value;
+    this._textStyle();
+  }
+
+  get direction(): CanvasDirection { return this._direction; }
+  set direction(value: CanvasDirection) {
+    this._direction = value;
+    this._textStyle();
+  }
+
+  get fontKerning(): CanvasFontKerning { return this._kerning; }
+  set fontKerning(value: CanvasFontKerning) {
+    this._kerning = value;
+    this._textStyle();
+  }
+
+  get fontVariantCaps(): CanvasFontVariantCaps { return this._caps; }
+  set fontVariantCaps(value: CanvasFontVariantCaps) {
+    if (CAPS[value] === undefined) return;
+    this._caps = value;
+    this._textStyle();
+  }
+
+  get textRendering(): CanvasTextRendering { return this._rendering; }
+  set textRendering(value: CanvasTextRendering) {
+    if (RENDERING[value] === undefined) return;
+    this._rendering = value;
+    this._textStyle();
+  }
+
+  /// A property of the face rather than of the drawing, so it goes through
+  /// the font match rather than through the shaper.
+  get fontStretch(): CanvasFontStretch { return this._stretch; }
+  set fontStretch(value: CanvasFontStretch) {
+    const width = STRETCH[value];
+    if (width === undefined) return;
+    this._stretch = value;
+    const parsed = parseFont(this._font);
+    raw.setFont(this._handle, parsed.family, parsed.size, width);
+  }
+
+  get lang(): string { return this._lang; }
+  set lang(value: string) {
+    this._lang = value;
+    raw.setLang(this._handle, value);
   }
 
   get imageSmoothingEnabled(): boolean { return this._smoothing; }
@@ -842,6 +941,34 @@ function amount(text: string, kind: number): number {
   if (interpolates) return Math.max(0, Math.min(1, value));
   return Math.max(0, value);
 }
+
+export type CanvasDirection = "ltr" | "rtl" | "inherit";
+export type CanvasFontKerning = "auto" | "normal" | "none";
+export type CanvasFontVariantCaps = "normal" | "small-caps" | "all-small-caps"
+  | "petite-caps" | "all-petite-caps" | "unicase" | "titling-caps";
+export type CanvasFontStretch = "ultra-condensed" | "extra-condensed" | "condensed"
+  | "semi-condensed" | "normal" | "semi-expanded" | "expanded" | "extra-expanded"
+  | "ultra-expanded";
+export type CanvasTextRendering = "auto" | "optimizeSpeed" | "optimizeLegibility"
+  | "geometricPrecision";
+
+/// The features each caps value maps to, which `runtime/skia.cc` turns into
+/// the OpenType tags the CSS Fonts specification names for them.
+const CAPS: Record<string, number> = {
+  normal: 0, "small-caps": 1, "all-small-caps": 2, "petite-caps": 3,
+  "all-petite-caps": 4, unicase: 5, "titling-caps": 6,
+};
+
+const RENDERING: Record<string, number> = {
+  auto: 0, optimizeSpeed: 1, optimizeLegibility: 2, geometricPrecision: 3,
+};
+
+/// CSS's nine widths, which are `SkFontStyle`'s nine.
+const STRETCH: Record<string, number> = {
+  "ultra-condensed": 1, "extra-condensed": 2, condensed: 3, "semi-condensed": 4,
+  normal: 5, "semi-expanded": 6, expanded: 7, "extra-expanded": 8,
+  "ultra-expanded": 9,
+};
 
 export type PredefinedColorSpace = "srgb" | "display-p3";
 

@@ -95,7 +95,7 @@ pub fn plan(defines: &[&str]) -> Plan {
     let tc = Toolchain::select(None);
     let mut cflags = base_cflags("-O2");
     cflags.extend(defines.iter().map(|d| (*d).to_string()));
-    let units = runtime_units(&cflags, "-O2", false, &[], false, &tc)
+    let units = runtime_units(&cflags, "-O2", false, &[], false, false, &tc)
         .into_iter()
         .map(|u| Unit { kind: u.kind(), src: u.src, name: u.name, flags: u.flags, cxx: u.cxx })
         .collect();
@@ -135,7 +135,7 @@ fn archive() -> PathBuf {
     let tc = Toolchain::select(None);
     let mut cflags = base_cflags("-O3");
     cflags.push("-flto".into());
-    let mut objects = runtime_objects(&cflags, "-O3", false, &[], false, &tc);
+    let mut objects = runtime_objects(&cflags, "-O3", false, &[], false, false, &tc);
     objects.remove(0)
 }
 

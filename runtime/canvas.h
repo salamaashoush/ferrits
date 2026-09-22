@@ -27,7 +27,10 @@ TsSkiaValue *ts_canvas_surface(TsSkiaValue *context, TsGpuValue *texture,
     double width, double height);
 void ts_canvas_set_fill(TsSkiaValue *surface, double colour);
 void ts_canvas_set_stroke(TsSkiaValue *surface, double colour, double width);
-void ts_canvas_set_font(TsSkiaValue *surface, TsString *family, double size);
+void ts_canvas_set_font(TsSkiaValue *surface, TsString *family, double size, double stretch);
+void ts_canvas_set_text_style(TsSkiaValue *surface, double letterSpacing, double wordSpacing,
+    double direction, double kerning, double variantCaps, double rendering);
+void ts_canvas_set_lang(TsSkiaValue *surface, TsString *tag);
 void ts_canvas_clear(TsSkiaValue *surface, double colour);
 void ts_canvas_fill_rect(TsSkiaValue *surface, double x, double y, double w, double h);
 void ts_canvas_stroke_rect(TsSkiaValue *surface, double x, double y, double w, double h);

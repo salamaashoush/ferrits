@@ -16,8 +16,12 @@ members! {
         fn setFill(SkiaValue, Num) -> Void = Lower::Rt("ts_canvas_set_fill", &[At(0), At(1)]);
         fn setStroke(SkiaValue, Num, Num) -> Void =
             Lower::Rt("ts_canvas_set_stroke", &[At(0), At(1), At(2)]);
-        fn setFont(SkiaValue, Str, Num) -> Void =
-            Lower::Rt("ts_canvas_set_font", &[At(0), At(1), At(2)]);
+        fn setFont(SkiaValue, Str, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_set_font", &[At(0), At(1), At(2), At(3)]);
+        fn setTextStyle(SkiaValue, Num, Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_set_text_style",
+                &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+        fn setLang(SkiaValue, Str) -> Void = Lower::Rt("ts_canvas_set_lang", &[At(0), At(1)]);
         fn clear(SkiaValue, Num) -> Void = Lower::Rt("ts_canvas_clear", &[At(0), At(1)]);
         fn fillRect(SkiaValue, Num, Num, Num, Num) -> Void =
             Lower::Rt("ts_canvas_fill_rect", &[At(0), At(1), At(2), At(3), At(4)]);

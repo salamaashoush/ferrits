@@ -22,6 +22,7 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -39,7 +40,9 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(surface_free, void, (TsSkiaSurface *surface)) \
   X(set_fill, void, (TsSkiaSurface *s, uint32_t colour)) \
   X(set_stroke, void, (TsSkiaSurface *s, uint32_t colour, double width)) \
-  X(set_font, void, (TsSkiaSurface *s, const char *family, size_t length, double size)) \
+  X(set_font, void, (TsSkiaSurface *s, const char *family, size_t length, double size, int32_t stretch)) \
+  X(set_text_style, void, (TsSkiaSurface *s, double letter, double word, int32_t dir, int32_t kern, int32_t caps, int32_t render)) \
+  X(set_lang, void, (TsSkiaSurface *s, const char *tag, size_t length)) \
   X(clear, void, (TsSkiaSurface *s, uint32_t colour)) \
   X(fill_rect, void, (TsSkiaSurface *s, double x, double y, double w, double h)) \
   X(stroke_rect, void, (TsSkiaSurface *s, double x, double y, double w, double h)) \
@@ -112,13 +115,22 @@ static struct {
 
 static pthread_once_t skia_once = PTHREAD_ONCE_INIT;
 static const char *skia_load_error;
+/// `dlerror`'s answer, copied: it is valid only until the next call, and the
+/// message is read when a program reaches a canvas rather than here.
+static char skia_dlerror[512];
 
 static void load_skia(void) {
   const char *path = getenv("TSLLVM_SKIA_LIBRARY");
   void *library = dlopen(path && *path ? path : "libtsllvm_skia.so", RTLD_NOW | RTLD_LOCAL);
   if (!library) {
-    skia_load_error =
-        "Cannot load Skia; set TSLLVM_SKIA_LIBRARY to the built libtsllvm_skia.so";
+    // What the loader said, rather than a guess at it: the shim names the
+    // ICU symbols this program publishes, so an unresolved one is the
+    // interesting half of the message and used to be thrown away.
+    const char *why = dlerror();
+    snprintf(skia_dlerror, sizeof skia_dlerror,
+        "Cannot load Skia: %s; set TSLLVM_SKIA_LIBRARY to the built libtsllvm_skia.so",
+        why ? why : "no such file");
+    skia_load_error = skia_dlerror;
     return;
   }
 #define SKIA_LOAD(name, ret, args) do { \
@@ -239,10 +251,22 @@ void ts_canvas_set_stroke(TsSkiaValue *s, double colour, double width) {
   skia.set_stroke(SURFACE(s), (uint32_t)colour, width);
 }
 
-void ts_canvas_set_font(TsSkiaValue *s, TsString *family, double size) {
+void ts_canvas_set_font(TsSkiaValue *s, TsString *family, double size, double stretch) {
   const char *text = family ? tsi_bytes(family) : "";
   size_t length = family ? (size_t)family->len : 0;
-  skia.set_font(SURFACE(s), text, length, size);
+  skia.set_font(SURFACE(s), text, length, size, (int32_t)stretch);
+}
+
+void ts_canvas_set_text_style(TsSkiaValue *s, double letterSpacing, double wordSpacing,
+    double direction, double kerning, double variantCaps, double rendering) {
+  skia.set_text_style(SURFACE(s), letterSpacing, wordSpacing, (int32_t)direction,
+      (int32_t)kerning, (int32_t)variantCaps, (int32_t)rendering);
+}
+
+void ts_canvas_set_lang(TsSkiaValue *s, TsString *tag) {
+  const char *text = tag ? tsi_bytes(tag) : "";
+  size_t length = tag ? (size_t)tag->len : 0;
+  skia.set_lang(SURFACE(s), text, length);
 }
 
 void ts_canvas_clear(TsSkiaValue *s, double colour) {

@@ -388,7 +388,8 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // above. In the key as everything else here is: a flag set is an
     // archive of its own.
     cflags.extend(cflags_user.iter().cloned());
-    let runtime = runtime_objects(&cflags, opt, sanitize, sanitize_flags, opts.fips_module, tc);
+    let runtime =
+        runtime_objects(&cflags, opt, sanitize, sanitize_flags, opts.fips_module, draws_2d(ir), tc);
 
     // Everything that reaches the program's own module, which is the key of
     // the object cache as well as the command that fills it.
@@ -486,6 +487,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         // for `napi_*` and the whole surface was left out, so `swc` failed to
         // link against a runtime that defines every symbol it imports.
         .args(&module.napi)
+        .args(canvas_link(ir))
         .args(&runtime)
         .arg("-lm")
         // The display and the driver, for a program that reached `tsllvm:gfx`.
@@ -1286,6 +1288,69 @@ fn gl_libraries(ir: &str) -> Vec<String> {
         vec!["-lGL".to_string(), "-lSDL3".to_string()]
     }
 }
+
+/// Whether this program can open the Skia shim, which is what makes ICU its
+/// business: the shim is opened with `RTLD_NOW`, so every symbol it names
+/// resolves then rather than when a string is first drawn.
+fn draws_2d(ir: &str) -> bool {
+    ir.contains("@ts_canvas_context")
+}
+
+/// The export list a program that draws in two dimensions needs.
+///
+/// `libtsllvm_skia.so` carries no ICU of its own: `skia_use_system_icu` left
+/// the twenty-four `ubidi`, `ubrk`, `uloc`, `uscript` and `utext` symbols
+/// `SkUnicode` calls undefined, so there is one ICU 78.3 in the process and
+/// it is the one this program already carries, sliced to what it reaches.
+/// The shim is opened with `RTLD_NOW`, so they have to be published before
+/// `dlopen` rather than when a string is first drawn.
+///
+/// Named prefixes rather than `-rdynamic`, for the reason `napi_link` gives:
+/// the whole program in `.dynsym` costs more and publishes everything else
+/// besides.
+fn canvas_link(ir: &str) -> Vec<String> {
+    if !draws_2d(ir) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = ["u_*", "ubidi_*", "ubrk_*", "uloc_*", "uscript_*", "utext_*"]
+        .iter()
+        .map(|p| format!("-Wl,--export-dynamic-symbol={p}"))
+        .collect();
+    // Published is not linked. The runtime is one archive and a member is
+    // taken only for a symbol already undefined; a program that draws text
+    // has none of these undefined, calling them through the shim rather than
+    // itself, so without this the export list names symbols the binary does
+    // not have and `dlopen` answers `undefined symbol: ubidi_setPara_78`.
+    for symbol in SKIA_ICU {
+        out.push(format!("-Wl,--undefined={symbol}"));
+    }
+    out
+}
+
+/// Every ICU symbol `libtsllvm_skia.so` leaves undefined.
+///
+/// Read off the shim rather than reasoned about. A Skia upgrade that reaches
+/// one more of ICU is caught by the `canvas` group, which runs a program
+/// that opens the shim: the miss is `dlopen` answering `undefined symbol:`
+/// and naming it, rather than anything silent.
+///
+/// ```sh
+/// nm --undefined-only libtsllvm_skia.so | awk '{print $2}' | grep _78$ | sort -u
+/// ```
+///
+/// The suffix is ICU's version, spelled out here the way `icudt78l` is
+/// spelled out across the rest of this compiler.
+pub const SKIA_ICU: &[&str] = &[
+    "ubidi_close_78", "ubidi_getDirection_78", "ubidi_getLength_78", "ubidi_getLevelAt_78",
+    "ubidi_openSized_78", "ubidi_reorderVisual_78", "ubidi_setPara_78", "ubrk_clone_78",
+    "ubrk_close_78", "ubrk_current_78", "ubrk_first_78", "ubrk_following_78",
+    "ubrk_getLocaleByType_78", "ubrk_getRuleStatus_78", "ubrk_next_78", "ubrk_open_78",
+    "ubrk_preceding_78", "ubrk_setText_78", "ubrk_setUText_78", "u_errorName_78",
+    "u_getIntPropertyValue_78", "u_hasBinaryProperty_78", "u_iscntrl_78", "u_isspace_78",
+    "u_isWhitespace_78", "uloc_forLanguageTag_78", "uloc_getDefault_78",
+    "uscript_getScript_78", "u_strToUpper_78", "utext_close_78", "utext_openUChars_78",
+    "utext_openUTF8_78",
+];
 
 /// The linker flags a program that imports a Node-API addon needs.
 ///

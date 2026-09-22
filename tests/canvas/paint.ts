@@ -201,10 +201,53 @@ const meem = ctx.measureText("\u0645").width;
 check(alef > 0 && meem > 0, "an Arabic character has a width");
 check(Math.abs(alef - meem) > 0.5, "and two of them differ, so a face was found");
 
-// A run of one script and a run of another measure to the whole.
-const mixed = ctx.measureText("A\u0645").width;
-const latin = ctx.measureText("A").width;
-check(Math.abs(mixed - (latin + meem)) < 0.5, "runs add up to the string");
+// Shaping, not mapping. Arabic joins, so the five letters of مرحبا take
+// less room shaped than the same five measured one at a time: a cmap read a
+// code point cannot produce that and neither can a fallback on its own.
+const word = "\u0645\u0631\u062D\u0628\u0627";
+let apart = 0;
+for (const letter of word) apart += ctx.measureText(letter).width;
+const joined = ctx.measureText(word).width;
+check(joined > 0 && apart > 0, "both measure to something");
+check(joined < apart, "the joined form is narrower than the letters apart");
+
+// `letterSpacing` is the shaper's own tracking, so it is on the measure as
+// well as on the drawing.
+const plain = ctx.measureText("spacing").width;
+ctx.letterSpacing = "10px";
+check(ctx.letterSpacing === "10px", "letterSpacing reads back");
+const spaced = ctx.measureText("spacing").width;
+check(spaced > plain + 50, "and seven letters carry six gaps of ten");
+ctx.letterSpacing = "0px";
+check(Math.abs(ctx.measureText("spacing").width - plain) < 0.5, "and it comes off again");
+
+// `wordSpacing` is added after every space rather than between glyphs.
+const sentence = "one two three";
+const tight = ctx.measureText(sentence).width;
+ctx.wordSpacing = "20px";
+const loose = ctx.measureText(sentence).width;
+check(loose > tight + 30, "two spaces carry twenty each");
+ctx.wordSpacing = "0px";
+
+// The rest of the text properties, which the shaper reads.
+ctx.direction = "rtl";
+check(ctx.direction === "rtl", "direction reads back");
+ctx.direction = "inherit";
+ctx.fontKerning = "none";
+check(ctx.fontKerning === "none", "fontKerning reads back");
+ctx.fontKerning = "auto";
+ctx.fontVariantCaps = "small-caps";
+check(ctx.fontVariantCaps === "small-caps", "fontVariantCaps reads back");
+ctx.fontVariantCaps = "normal";
+ctx.textRendering = "geometricPrecision";
+check(ctx.textRendering === "geometricPrecision", "textRendering reads back");
+ctx.textRendering = "auto";
+ctx.fontStretch = "condensed";
+check(ctx.fontStretch === "condensed", "fontStretch reads back");
+ctx.fontStretch = "normal";
+ctx.lang = "ar";
+check(ctx.lang === "ar", "lang reads back");
+ctx.lang = "";
 
 const identity = new DOMMatrix();
 check(identity.isIdentity, "a new matrix is the identity");

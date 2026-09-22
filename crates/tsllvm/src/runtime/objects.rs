@@ -161,9 +161,10 @@ pub fn runtime_objects(
     sanitize: bool,
     sanitize_flags: &[&str],
     fips_module: bool,
+    canvas: bool,
     tc: &Toolchain,
 ) -> Vec<PathBuf> {
-    let units = runtime_units(cflags, opt_level, sanitize, sanitize_flags, fips_module, tc);
+    let units = runtime_units(cflags, opt_level, sanitize, sanitize_flags, fips_module, canvas, tc);
     // Two caches, split by whether anyone here edits the source.
     //
     // `ada.cpp` is 4.7 seconds of a 5.3 second build and it has not changed

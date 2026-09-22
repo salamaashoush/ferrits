@@ -630,7 +630,7 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     if surfaces.collator || surfaces.supported {
         dirs.push("coll/");
     }
-    if surfaces.segmenter {
+    if surfaces.segmenter || surfaces.shaping {
         dirs.push("brkitr/");
     }
     if surfaces.zone && !surfaces.datetime {
@@ -794,6 +794,15 @@ pub struct Surfaces {
     /// ends in the zone's English name. It reads the zone tables and one
     /// locale's names for them, and none of what formatting a date reaches.
     pub zone: bool,
+    /// Canvas 2D's text, which is not an `Intl` surface and reaches the
+    /// package all the same: Skia shapes through HarfBuzz and asks
+    /// `SkUnicode` for the bidi runs and the breaks, which are ICU's `ubidi`
+    /// and `ubrk`.
+    ///
+    /// The trigger is making the context rather than drawing a string,
+    /// because the shim is opened with `RTLD_NOW`: every symbol it names has
+    /// to resolve then, whether or not the program goes on to draw text.
+    pub shaping: bool,
 }
 
 impl Surfaces {
@@ -818,6 +827,7 @@ impl Surfaces {
                 || has("@ts_intl_supported_values"),
             normalize: has("@ts_str_normalize"),
             zone: has("@ts_intl_zone"),
+            shaping: has("@ts_canvas_context"),
         }
     }
 
@@ -835,6 +845,7 @@ impl Surfaces {
             || self.locale
             || self.normalize
             || self.zone
+            || self.shaping
     }
 }
 
