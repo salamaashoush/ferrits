@@ -469,6 +469,37 @@ node, and nothing in `benchmarks/run.sh` moved because none of its loops stores
 a counted value in the hot path. The store hand-over above is what has been
 recovered of that since.
 
+## A sum is a tagged pointer, and both halves of that had a bug
+
+A union whose members are all pointers is one pointer with the tag in its low
+three bits, which is why `SumGet` is a mask and `SumRetag` is two masks and a
+select. Nothing is boxed, so the sum's release is the payload's, and two
+consequences of that were each wrong in a different pass.
+
+**A frame object cannot become a sum's payload.** Passing a class instance
+where a union is wanted lowers to `SumNew` over the pointer, and the sum's
+release frees what it points at. The escape analysis put the instance in the
+frame, having read the callee and found nothing that keeps it, which is true
+of the *reference* and says nothing about the tagged copy of it. Releasing the
+sum then freed the caller's frame: `--rc-check` answered `dup of an object
+with a corrupt kind` and a build without it corrupted the heap quietly.
+`mark_frame_locals` now takes to the heap every local that reaches a `SumNew`,
+and everything it was copied from, and rewrites `on_stack` in the allocating
+rvalue as well as on the local, `emit` reading the rvalue.
+
+**A re-tag stored into a container keeps what it names.** `this.f = v`, where
+`v` is one union and the field another, is `SumRetag` straight into a field,
+and the result is the same allocation under different numbering. Neither
+`retained_locals` nor `stored_operand` knew that: the parameter was borrowed
+because nothing appeared to keep it, and the store took no reference, so the
+caller's release left the field pointing at freed memory. Both read it now,
+and a re-tag into a *local* is still a view, which `mark_sum_borrows` answers.
+
+Both were found by `lib/@tsllvm/canvas/`, whose `fillStyle` is
+`string | CanvasGradient | CanvasPattern` and is the first surface in the tree
+to store one union into a field of another. `tests/canvas/paint.ts` is the
+fixture; neither shape existed in `tests/` before.
+
 ## A throw releases what the frames it passes through were holding
 
 Unwinding is table driven, the way clang, gcc, rustc and swiftc do it: `invoke`

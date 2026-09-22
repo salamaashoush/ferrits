@@ -1900,7 +1900,8 @@ fn retained_locals(body: &Body, borrowing: &HashSet<LocalId>) -> HashSet<LocalId
         for st in &b.stmts {
             match &st.kind {
                 StmtKind::Assign(place, rv) => {
-                    if let (Place::Local(w), RValue::Use(_)) = (place, rv)
+                    if let (Place::Local(w), RValue::Use(_) | RValue::SumRetag { .. }) =
+                        (place, rv)
                         && borrowing.contains(w)
                     {
                         continue;
@@ -1909,6 +1910,15 @@ fn retained_locals(body: &Body, borrowing: &HashSet<LocalId>) -> HashSet<LocalId
                     // What is stored *into* one is.
                     match rv {
                         RValue::Use(o) => match (place, o.local()) {
+                            (Place::Local(w), Some(from)) => copies.push((*w, from)),
+                            _ => note(o, &mut retained),
+                        },
+                        // A re-tag rewrites a pointer's low bits and answers
+                        // the same allocation, so storing one into a container
+                        // keeps what the operand named. Into a local it is a
+                        // view of the same value, which `mark_sum_borrows`
+                        // answers and which this follows as a copy.
+                        RValue::SumRetag { value: o, .. } => match (place, o.local()) {
                             (Place::Local(w), Some(from)) => copies.push((*w, from)),
                             _ => note(o, &mut retained),
                         },
@@ -2023,6 +2033,31 @@ fn mark_frame_locals(body: &mut Body) {
         sources.sort_unstable();
         sources.dedup();
     }
+
+    // A frame object cannot be a sum's payload. The box takes the pointer and
+    // its drop releases what it points at, which for an object in the frame
+    // means freeing the frame: `--rc-check` answers `dup of an object with a
+    // corrupt kind` and a build without it corrupts the heap quietly. So
+    // whatever reaches a `SumNew` is on the heap, and so is the local the
+    // allocation was assigned to, which is a copy or two back.
+    let mut boxed: Vec<LocalId> = Vec::new();
+    for b in &body.blocks {
+        for st in &b.stmts {
+            let StmtKind::Assign(_, RValue::SumNew { value, .. }) = &st.kind else { continue };
+            if let Some(Place::Local(l)) = value.place() {
+                boxed.push(*l);
+            }
+        }
+    }
+    while let Some(l) = boxed.pop() {
+        let i = l as usize;
+        if heap[i] {
+            continue;
+        }
+        heap[i] = true;
+        boxed.extend(copies[i].iter().copied());
+    }
+
     let mut changed = true;
     while changed {
         changed = false;
@@ -2057,6 +2092,28 @@ fn mark_frame_locals(body: &mut Body) {
             changed = true;
         }
     }
+    // An allocation the frame can no longer hold takes the heap in the rvalue
+    // as well, because that is what `emit` reads: leaving `stack new` there
+    // would put the object in the frame and count it as though it were not.
+    let demoted: Vec<LocalId> =
+        (0..n).filter(|&i| owns[i] && heap[i]).map(|i| i as LocalId).collect();
+    if !demoted.is_empty() {
+        for b in &mut body.blocks {
+            for st in &mut b.stmts {
+                let StmtKind::Assign(Place::Local(l), rv) = &mut st.kind else { continue };
+                if !demoted.contains(l) {
+                    continue;
+                }
+                match rv {
+                    RValue::New { on_stack, .. }
+                    | RValue::Array { on_stack, .. }
+                    | RValue::Object { on_stack, .. } => *on_stack = false,
+                    _ => {}
+                }
+            }
+        }
+    }
+
     for i in 0..n {
         if !assigned[i] || heap[i] || body.locals[i].boxed {
             continue;
@@ -2610,6 +2667,12 @@ fn stored_operand(rv: &RValue) -> Option<Operand> {
     match rv {
         RValue::Use(o) => o.place().map(|_| o.clone()),
         RValue::Load(p @ Place::Local(_)) => Some(Operand::Copy(p.clone())),
+        // A re-tag rewrites the low bits of a pointer and hands back the same
+        // allocation, so what a container ends up holding is the value the
+        // operand named. Without this, `this.f = v` where `v` is one union and
+        // the field is another stored a reference nothing had taken, and the
+        // caller's release left the field pointing at freed memory.
+        RValue::SumRetag { value, .. } => value.place().map(|_| value.clone()),
         _ => None,
     }
 }
