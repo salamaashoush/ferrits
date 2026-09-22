@@ -167,7 +167,18 @@ pub fn run(ctx: &Ctx, program: &Program, art: &Artifact, spec: &RunSpec<'_>) -> 
     // the `rc` group compared a run cached before an edit against one made
     // after it: 220 lines against 225, reported as the counting disagreeing
     // with itself.
-    let inputs: Vec<u64> = spec.args.iter().map(|a| input_stamp(Path::new(a))).collect();
+    //
+    // A variable naming a file is the same, and the one that mattered is a
+    // library the program loads: `TSLLVM_DAWN_LIBRARY` rebuilt with a change
+    // to how it presents answered every WebGPU and canvas fixture from runs
+    // made against the library it replaced.
+    let inputs: Vec<u64> = spec
+        .args
+        .iter()
+        .map(String::as_str)
+        .chain(spec.env.iter().map(|(_, v)| v.as_str()))
+        .map(|a| input_stamp(Path::new(a)))
+        .collect();
     let key = Key::of(&("run", ctx.execution_context, art.hash, spec.args, &inputs, spec.stdin, spec.env, spec.cwd.map(Path::to_path_buf), spec.launcher));
     if ctx.use_cache
         && let Some(bytes) = ctx.cache.get("run", key)
