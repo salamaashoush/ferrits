@@ -6,8 +6,10 @@ Graphite backend running on **the same `WGPUDevice` the WebGPU surface
 created**, so a program has one adapter, one device, one queue and one
 swapchain however many APIs it draws with.
 
-Nothing here is built yet. What is established is that the architecture
-works, and the measurements below are from a probe that ran.
+Part of it is built: paths, styles, transforms and text draw on the GPU from
+TypeScript today, and `tests/canvas/` holds them. Images, gradients,
+patterns, shadows and the compositing modes are not. The measurements below
+are from programs that ran.
 
 ## One device, and why that is the whole design
 
@@ -127,6 +129,37 @@ sixty frames a second on the device the WebGPU surface made.
 One thing the probe did that the real thing must not: it wrapped the texture
 afresh every frame. A swapchain hands out the same few textures in rotation,
 so the wrap belongs in a small cache keyed on the texture.
+
+## The surface, and what holds it
+
+`tsllvm:canvas` is the TypeScript, `crates/tsllvm/src/api/canvas.rs` the
+table under it, and `runtime/canvas.c` the counted handles: a context, a
+canvas over a swapchain texture, and a `Path2D`. One opaque `SkiaValue`
+carries all three, the kind being a field of the C struct, which is what
+`GpuValue` already does for WebGPU's two dozen object kinds.
+
+Three things are worth stating because they are what make it behave like a
+page's canvas rather than like a drawing library.
+
+**One context for the life of the canvas.** `begin()` answers the same
+`CanvasRenderingContext2D` every frame and points it at the frame's surface,
+writing the state back onto it. A page's context keeps its `fillStyle`
+across frames and so does this one; a fresh context a frame would silently
+reset to black.
+
+**The wrap is cached on the texture.** A swapchain hands out the same two or
+three textures for the life of a configuration, so `SkSurfaces::
+WrapBackendTexture` is called once for each rather than once a frame.
+`resized()` empties that cache, which is what a reconfigured swapchain needs.
+
+**A path member takes the canvas and a path, either of which may be absent.**
+The standard's members come in pairs, one on the context using its own path
+and one taking a `Path2D`; both are one call here with the handle there or
+not, rather than two tables of the same thing.
+
+A whole turn is two half turns: Skia's `arcTo` takes a sweep under three
+hundred and sixty degrees, so `arc(x, y, r, 0, 2 * Math.PI)` drew nothing
+until it was split. `tests/canvas/paths.ts` is what found that.
 
 ## What is left
 

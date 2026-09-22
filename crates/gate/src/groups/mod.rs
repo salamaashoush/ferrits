@@ -3,6 +3,7 @@
 //! which.
 
 pub mod browser;
+pub mod canvas;
 pub mod conformance;
 pub mod ir;
 pub mod leaks;

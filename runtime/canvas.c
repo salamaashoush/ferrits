@@ -17,6 +17,7 @@
 #include "except.h"
 #include "rt.h"
 #include "text.h"
+#include "arraybuffer.h"
 #include "webgpu.h"
 
 #include <dlfcn.h>
@@ -26,6 +27,7 @@
 
 typedef struct TsSkiaContext TsSkiaContext;
 typedef struct TsSkiaSurface TsSkiaSurface;
+typedef struct TsSkiaPath TsSkiaPath;
 
 #define SKIA_PROCS(X) \
   X(context_new, TsSkiaContext *, (void *instance, void *device, void *queue)) \
@@ -48,7 +50,32 @@ typedef struct TsSkiaSurface TsSkiaSurface;
   X(translate, void, (TsSkiaSurface *s, double x, double y)) \
   X(rotate, void, (TsSkiaSurface *s, double radians)) \
   X(scale, void, (TsSkiaSurface *s, double x, double y)) \
-  X(flush, int32_t, (TsSkiaContext *context))
+  X(flush, int32_t, (TsSkiaContext *context)) \
+  X(forget_textures, void, (TsSkiaContext *context)) \
+  X(path_new, TsSkiaPath *, (void)) \
+  X(path_free, void, (TsSkiaPath *path)) \
+  X(begin_path, void, (TsSkiaSurface *s)) \
+  X(move_to, void, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y)) \
+  X(line_to, void, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y)) \
+  X(quad_to, void, (TsSkiaSurface *s, TsSkiaPath *p, double cx, double cy, double x, double y)) \
+  X(cubic_to, void, (TsSkiaSurface *s, TsSkiaPath *p, double c1x, double c1y, double c2x, double c2y, double x, double y)) \
+  X(arc_to, void, (TsSkiaSurface *s, TsSkiaPath *p, double x1, double y1, double x2, double y2, double r)) \
+  X(arc, void, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y, double r, double a, double b, int32_t ccw)) \
+  X(ellipse, void, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y, double rx, double ry, double rot, double a, double b, int32_t ccw)) \
+  X(path_rect, void, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y, double w, double h)) \
+  X(path_round_rect, void, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y, double w, double h, double r)) \
+  X(close_path, void, (TsSkiaSurface *s, TsSkiaPath *p)) \
+  X(add_path, void, (TsSkiaSurface *s, TsSkiaPath *p, TsSkiaPath *other)) \
+  X(fill_path, void, (TsSkiaSurface *s, TsSkiaPath *p, int32_t evenOdd)) \
+  X(stroke_path, void, (TsSkiaSurface *s, TsSkiaPath *p)) \
+  X(clip_path, void, (TsSkiaSurface *s, TsSkiaPath *p, int32_t evenOdd)) \
+  X(point_in_path, int32_t, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y, int32_t evenOdd)) \
+  X(point_in_stroke, int32_t, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y)) \
+  X(set_line_style, void, (TsSkiaSurface *s, int32_t cap, int32_t join, double miter)) \
+  X(set_alpha, void, (TsSkiaSurface *s, double alpha)) \
+  X(set_text_align, void, (TsSkiaSurface *s, double align, double baseline)) \
+  X(stroke_text, void, (TsSkiaSurface *s, const char *t, size_t n, double x, double y)) \
+  X(text_metrics, void, (TsSkiaSurface *s, const char *t, size_t n, double *out))
 
 #define SKIA_MEMBER(name, ret, args) ret (*name) args;
 static struct {
@@ -87,6 +114,7 @@ struct TsSkiaValue {
   union {
     TsSkiaContext *context;
     TsSkiaSurface *surface;
+    TsSkiaPath *path;
   } handle;
 };
 
@@ -112,6 +140,9 @@ void ts_skia_drop(TsSkiaValue *value) {
       break;
     case TSI_SKIA_SURFACE:
       if (value->handle.surface) skia.surface_free(value->handle.surface);
+      break;
+    case TSI_SKIA_PATH:
+      if (value->handle.path) skia.path_free(value->handle.path);
       break;
   }
   if (value->parent) ts_skia_drop(value->parent);
@@ -214,6 +245,143 @@ void ts_canvas_restore(TsSkiaValue *s) { skia.restore(SURFACE(s)); }
 void ts_canvas_translate(TsSkiaValue *s, double x, double y) { skia.translate(SURFACE(s), x, y); }
 void ts_canvas_rotate(TsSkiaValue *s, double radians) { skia.rotate(SURFACE(s), radians); }
 void ts_canvas_scale(TsSkiaValue *s, double x, double y) { skia.scale(SURFACE(s), x, y); }
+
+// ---- paths -------------------------------------------------------------
+//
+// Every one of these takes the canvas and a path, and the path may be
+// absent: the standard's members come in pairs, one on the context using its
+// own path and one taking a `Path2D`, and both are this call with the second
+// handle null or not.
+
+static TsSkiaPath *path_of(TsSkiaValue *path) {
+  if (!path || (void *)path == tsi_null) return NULL;
+  return require_skia(path, TSI_SKIA_PATH)->handle.path;
+}
+
+/// The canvas a path member was called on, where there is one. A `Path2D`
+/// builds without a canvas, so the two handles are each optional and one of
+/// them has to be there: the shim answers nothing if neither is.
+static TsSkiaSurface *surface_or_null(TsSkiaValue *value) {
+  if (!value || (void *)value == tsi_null) return NULL;
+  return require_skia(value, TSI_SKIA_SURFACE)->handle.surface;
+}
+
+TsSkiaValue *ts_canvas_path(void) {
+  pthread_once(&skia_once, load_skia);
+  if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
+  TsSkiaPath *path = skia.path_new();
+  if (!path) tsi_throw_dom("OperationError", "Skia could not make a path");
+  TsSkiaValue *value = new_skia(TSI_SKIA_PATH, NULL);
+  value->handle.path = path;
+  return value;
+}
+
+void ts_canvas_begin_path(TsSkiaValue *s) { skia.begin_path(SURFACE(s)); }
+
+void ts_canvas_move_to(TsSkiaValue *s, TsSkiaValue *p, double x, double y) {
+  skia.move_to(surface_or_null(s), path_of(p), x, y);
+}
+
+void ts_canvas_line_to(TsSkiaValue *s, TsSkiaValue *p, double x, double y) {
+  skia.line_to(surface_or_null(s), path_of(p), x, y);
+}
+
+void ts_canvas_quad_to(TsSkiaValue *s, TsSkiaValue *p, double cx, double cy, double x, double y) {
+  skia.quad_to(surface_or_null(s), path_of(p), cx, cy, x, y);
+}
+
+void ts_canvas_cubic_to(TsSkiaValue *s, TsSkiaValue *p, double c1x, double c1y,
+    double c2x, double c2y, double x, double y) {
+  skia.cubic_to(surface_or_null(s), path_of(p), c1x, c1y, c2x, c2y, x, y);
+}
+
+void ts_canvas_arc_to(TsSkiaValue *s, TsSkiaValue *p, double x1, double y1,
+    double x2, double y2, double radius) {
+  skia.arc_to(surface_or_null(s), path_of(p), x1, y1, x2, y2, radius);
+}
+
+void ts_canvas_arc(TsSkiaValue *s, TsSkiaValue *p, double x, double y, double radius,
+    double start, double end, int32_t counter) {
+  skia.arc(surface_or_null(s), path_of(p), x, y, radius, start, end, counter);
+}
+
+void ts_canvas_ellipse(TsSkiaValue *s, TsSkiaValue *p, double x, double y,
+    double rx, double ry, double rotation, double start, double end, int32_t counter) {
+  skia.ellipse(surface_or_null(s), path_of(p), x, y, rx, ry, rotation, start, end, counter);
+}
+
+void ts_canvas_path_rect(TsSkiaValue *s, TsSkiaValue *p, double x, double y, double w, double h) {
+  skia.path_rect(surface_or_null(s), path_of(p), x, y, w, h);
+}
+
+void ts_canvas_path_round_rect(TsSkiaValue *s, TsSkiaValue *p, double x, double y,
+    double w, double h, double radius) {
+  skia.path_round_rect(surface_or_null(s), path_of(p), x, y, w, h, radius);
+}
+
+void ts_canvas_close_path(TsSkiaValue *s, TsSkiaValue *p) {
+  skia.close_path(surface_or_null(s), path_of(p));
+}
+
+void ts_canvas_add_path(TsSkiaValue *s, TsSkiaValue *p, TsSkiaValue *other) {
+  skia.add_path(surface_or_null(s), path_of(p), path_of(other));
+}
+
+void ts_canvas_fill_path(TsSkiaValue *s, TsSkiaValue *p, int32_t evenOdd) {
+  skia.fill_path(surface_or_null(s), path_of(p), evenOdd);
+}
+
+void ts_canvas_stroke_path(TsSkiaValue *s, TsSkiaValue *p) {
+  skia.stroke_path(surface_or_null(s), path_of(p));
+}
+
+void ts_canvas_clip_path(TsSkiaValue *s, TsSkiaValue *p, int32_t evenOdd) {
+  skia.clip_path(surface_or_null(s), path_of(p), evenOdd);
+}
+
+double ts_canvas_point_in_path(TsSkiaValue *s, TsSkiaValue *p, double x, double y,
+    int32_t evenOdd) {
+  return skia.point_in_path(surface_or_null(s), path_of(p), x, y, evenOdd);
+}
+
+double ts_canvas_point_in_stroke(TsSkiaValue *s, TsSkiaValue *p, double x, double y) {
+  return skia.point_in_stroke(surface_or_null(s), path_of(p), x, y);
+}
+
+void ts_canvas_set_line_style(TsSkiaValue *s, double cap, double join, double miter) {
+  skia.set_line_style(SURFACE(s), (int32_t)cap, (int32_t)join, miter);
+}
+
+void ts_canvas_set_alpha(TsSkiaValue *s, double alpha) { skia.set_alpha(SURFACE(s), alpha); }
+
+void ts_canvas_set_text_align(TsSkiaValue *s, double align, double baseline) {
+  skia.set_text_align(SURFACE(s), align, baseline);
+}
+
+void ts_canvas_stroke_text(TsSkiaValue *s, TsString *text, double x, double y) {
+  if (!text) return;
+  skia.stroke_text(SURFACE(s), tsi_bytes(text), (size_t)text->len, x, y);
+}
+
+/// The seven numbers `TextMetrics` carries, written into an array the caller
+/// owns: one crossing rather than nine.
+void ts_canvas_text_metrics(TsSkiaValue *s, TsString *text, TsArray *out) {
+  if (!text || !out || out->elem_size != (int64_t)sizeof(double) || out->len < 7) {
+    tsi_throw_named("TypeError", "Text metrics want a Float64Array of seven");
+  }
+  tsi_view_validate(out);
+  // Through `memcpy` rather than a cast: a view's bytes carry no alignment
+  // of their own, and the seven numbers are copied into the caller's array
+  // the same way every other view is written.
+  double metrics[7] = {0};
+  skia.text_metrics(SURFACE(s), tsi_bytes(text), (size_t)text->len, metrics);
+  memcpy(out->data, metrics, sizeof metrics);
+}
+
+void ts_canvas_forget_textures(TsSkiaValue *context) {
+  require_skia(context, TSI_SKIA_CONTEXT);
+  skia.forget_textures(context->handle.context);
+}
 
 /// Everything drawn since the last one, handed to the device. The frame is
 /// presented by whatever owns the window, which is the WebGPU surface.

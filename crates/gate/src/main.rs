@@ -57,6 +57,7 @@ const GROUPS: &[Group] = &[
     Group { name: "performance", doc: "core patterns against fixed instruction and native/Bun timing baselines", in_check: false, build: bench::checks },
     Group { name: "pg", doc: "what postgres refuses about a program, decided while compiling", in_check: true, build: groups::scripts::pg },
     Group { name: "gfx", doc: "the pixel-free half of the graphics gate", in_check: true, build: groups::scripts::gfx },
+    Group { name: "canvas", doc: "Canvas 2D over Skia on the WebGPU device, under --rc-check", in_check: true, build: groups::canvas::checks },
     Group { name: "webgpu", doc: "the pinned WebGPU IDL against the package, and the fixtures against a device", in_check: true, build: groups::webgpu::checks },
     Group { name: "values", doc: "value-style code allocates nothing", in_check: true, build: groups::scripts::values },
     Group { name: "napi", doc: "a Node-API addon linked while compiling, byte-identical to node", in_check: true, build: groups::scripts::napi },
