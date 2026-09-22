@@ -550,17 +550,50 @@ void ts_skia_clear(TsSkiaSurface *surface, uint32_t colour) {
 /// are ignored, and the transform and the clip are not. Filling with a
 /// transparent colour is not the same thing, and under `lighter` it does
 /// nothing at all.
+/// The canvas's transform where it only scales and moves, read off the 4x4
+/// the canvas keeps. `getTotalMatrix` copied that into a 3x3 whose type was
+/// then worked out again on every call, and on a frame of rectangles that
+/// was two hundred instructions a rectangle.
+static bool scales_and_moves(const SkCanvas *canvas, SkScalar *sx, SkScalar *sy, SkScalar *tx,
+    SkScalar *ty) {
+  const SkM44 m = canvas->getLocalToDevice();
+  if (m.rc(0, 1) != 0 || m.rc(1, 0) != 0 || m.rc(3, 0) != 0 || m.rc(3, 1) != 0
+      || m.rc(3, 3) != 1) {
+    return false;
+  }
+  *sx = m.rc(0, 0);
+  *sy = m.rc(1, 1);
+  *tx = m.rc(0, 3);
+  *ty = m.rc(1, 3);
+  return true;
+}
+
+/// Whether a rectangle covers every pixel of the surface. Drawn, it then
+/// paints what a flood of the same paint does under any clip and any blend,
+/// since both are clipped alike and no pixel is partly covered; and a flood
+/// is what Graphite turns into the render pass's clear rather than a draw, or
+/// into a discard of everything already recorded under it.
+static bool covers_surface(const TsSkiaSurface *surface, double x, double y, double w, double h) {
+  SkScalar sx, sy, tx, ty;
+  if (!scales_and_moves(surface->canvas, &sx, &sy, &tx, &ty)) return false;
+  const SkRect device = SkRect::MakeLTRB(x * sx + tx, y * sy + ty, (x + w) * sx + tx,
+      (y + h) * sy + ty).makeSorted();
+  return device.contains(SkRect::Make(surface->canvas->getBaseLayerSize()));
+}
+
 void ts_skia_clear_rect(TsSkiaSurface *surface, double x, double y, double w, double h) {
   if (!surface || !surface->canvas) return;
   SkPaint paint;
   paint.setBlendMode(SkBlendMode::kClear);
   paint.setAntiAlias(false);
+  if (covers_surface(surface, x, y, w, h)) {
+    ts_skia_settle(surface);
+    surface->canvas->drawPaint(paint);
+    return;
+  }
   surface->canvas->drawRect(SkRect::MakeXYWH(x, y, w, h), paint);
 }
 
-/// `imageSmoothingEnabled` and `imageSmoothingQuality`, as one call: off is
-/// nearest, and the three qualities are the sampling the standard's words
-/// describe.
 /// What `image_on` answers where that is already on hand, borrowed rather
 /// than counted, or null where it would have to read back or upload first.
 /// `owner` is set only for an image on a device, so an image whose owner is
@@ -571,6 +604,10 @@ static SkImage *resident(TsSkiaContext *context, const TsSkiaImage *image) {
   if (context && image->uploadedFor == context) return image->uploaded.get();
   return nullptr;
 }
+
+/// `imageSmoothingEnabled` and `imageSmoothingQuality`, as one call: off is
+/// nearest, and the three qualities are the sampling the standard's words
+/// describe.
 
 static sk_sp<SkShader> shader_of(TsSkiaContext *context, TsSkiaPaint *paint,
     const SkSamplingOptions &sampling);
@@ -610,10 +647,19 @@ void ts_skia_fill_rect(TsSkiaSurface *surface, double x, double y, double w, dou
   if (!surface || !surface->canvas) return;
   const SkPaint &fill = surface->fill;
   const SkBlendMode blend = fill.getBlendMode_or(SkBlendMode::kSrcOver);
-  const SkMatrix matrix = surface->canvas->getTotalMatrix();
-  const bool aligned = matrix.isTranslate()
-      && matrix.getTranslateX() == std::floor(matrix.getTranslateX())
-      && matrix.getTranslateY() == std::floor(matrix.getTranslateY())
+  SkScalar sx, sy, tx, ty;
+  const bool axis = scales_and_moves(surface->canvas, &sx, &sy, &tx, &ty);
+  if (axis && !fill.getImageFilter() && !fill.getMaskFilter()) {
+    const SkRect device = SkRect::MakeLTRB(x * sx + tx, y * sy + ty, (x + w) * sx + tx,
+        (y + h) * sy + ty).makeSorted();
+    if (device.contains(SkRect::Make(surface->canvas->getBaseLayerSize()))) {
+      ts_skia_settle(surface);
+      surface->canvas->drawPaint(fill);
+      return;
+    }
+  }
+  const bool aligned = axis && sx == 1 && sy == 1
+      && tx == std::floor(tx) && ty == std::floor(ty)
       && x == std::floor(x) && y == std::floor(y) && w == std::floor(w) && h == std::floor(h)
       && std::fabs(x) < 1e6 && std::fabs(y) < 1e6 && std::fabs(w) < 1e6 && std::fabs(h) < 1e6;
   if (!aligned || fill.getShader() || fill.getImageFilter() || fill.getMaskFilter()

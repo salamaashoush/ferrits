@@ -202,6 +202,31 @@ check(pixel(after, 10, 1) === "0,0,255,255", "a rectangle stroked after one " + 
 check(pixel(after, 21, 2) === "0,0,255,255", "a path stroked after one " + pixel(after, 21, 2));
 check(pixel(after, 33, 3) === "255,0,0,255", "a clip set after one " + pixel(after, 33, 3));
 
+// A rectangle over the whole canvas becomes a clear where it can, and it is
+// the same pixels either way: under a clip it fills the clip, under a blend
+// it blends, and a clear under a scale clears what the scale makes of it.
+const whole = make(8, 8, false);
+whole.fillStyle = "#f00";
+whole.fillRect(0, 0, 8, 8);
+whole.save();
+const left = new Path2D();
+left.rect(0, 0, 4, 8);
+whole.clip(left);
+whole.fillStyle = "#00f";
+whole.fillRect(-10, -10, 100, 100);
+whole.restore();
+check(pixel(whole, 1, 1) === "0,0,255,255" && pixel(whole, 6, 1) === "255,0,0,255",
+  "a covering fill under a clip " + pixel(whole, 1, 1) + " " + pixel(whole, 6, 1));
+whole.globalCompositeOperation = "multiply";
+whole.fillStyle = "#808080";
+whole.fillRect(0, 0, 8, 8);
+whole.globalCompositeOperation = "source-over";
+check(pixel(whole, 1, 1) === "0,0,128,255" && pixel(whole, 6, 1) === "128,0,0,255",
+  "a covering fill under multiply " + pixel(whole, 1, 1) + " " + pixel(whole, 6, 1));
+whole.scale(2, 2);
+whole.clearRect(0, 0, 4, 4);
+check(pixel(whole, 7, 7) === "0,0,0,0", "a scaled clear over the whole canvas " + pixel(whole, 7, 7));
+
 // Parts of a sheet. Unsmoothed, a part scaled either way reads only its own
 // texels; smoothed, the sampling is clamped to the part, so its edge does
 // not take in the neighbour's colour.
