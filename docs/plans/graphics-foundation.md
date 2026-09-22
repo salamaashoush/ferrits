@@ -209,10 +209,12 @@ What it holds, and what each part stands on:
 
 Order, each with its gate before the next depends on it:
 
-1. The platform half: the Gamepad API, and the frame, input state and
-   window of `tsllvm:gfx` over `tsllvm:window`.
-2. 2D over Canvas 2D, checked by the pixel goldens `golden.ts` holds raylib
-   to, ported, and by the overhead frame.
+1. 2D over Canvas 2D, faster than raylib on every kind of 2D work, then the
+   frame, input state and window of `tsllvm:gfx` over `tsllvm:window`,
+   checked by the pixel goldens `golden.ts` holds raylib to, ported, and by
+   the overhead frame through the new API.
+2. The Gamepad API, and user classes extending `Event` and `EventTarget`,
+   which the Gamepad API's event and every Web Audio node need.
 3. 3D over WebGPU: the renderer, its materials and lights, glTF, skinning.
    Pixel goldens read back from offscreen targets, so they run with no
    display.
@@ -222,6 +224,30 @@ Order, each with its gate before the next depends on it:
    same programs over a page's own WebGPU, Canvas 2D and Web Audio.
 7. raylib, rlgl, raygui, `genshim.py` and every `ts_gfx_` helper are
    deleted, and `just ready` passes without them.
+
+**Switching has to be earned, measured.** Said 2026-09-22: raylib is not
+removed until the new API is better and faster, and a replacement that is
+only as good does not justify the switch. Step 7 therefore waits on two
+gates, and both are measured rather than argued:
+
+- *Faster*, per kind of work and not only in total: sprites, shapes,
+  rectangles, text, the empty frame, 3D meshes and instanced draws, and
+  sound's cost a second of audio. Each is a benchmark pair, the same work
+  through raylib and through the new API, compared on instructions retired
+  and on frame time, CPU and GPU, on this machine; the new side has to come
+  out ahead on each, and a kind where it does not is work to do rather than
+  a number to explain.
+- *Better*: every capability raylib gives a program has a counterpart, and
+  the new API adds what raylib's design cannot: one device shared by 2D, 3D
+  and compute, WebGPU's pipelines and compute shaders, Canvas 2D's text
+  shaping and compositing, Web Audio's graph, and the same program running
+  in a page.
+
+The first reading, `benchmarks/canvas/README.md`: the whole overhead frame
+is at parity, 10.35M instructions against raylib's 10.32M, and circles are
+ahead, 6.06M against 7.03M; sprites (2.41M to 2.96M against 1.60M),
+rectangles (0.70M against 0.32M), text (2.08M against 1.76M) and the empty
+frame (0.34M against 0.08M) are not yet.
 
 ## Constraints
 
