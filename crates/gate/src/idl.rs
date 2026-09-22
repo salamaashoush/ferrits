@@ -30,6 +30,9 @@ pub enum Member {
     Attribute(String),
     /// `GPUBuffer createBuffer(GPUBufferDescriptor descriptor);`
     Operation(String),
+    /// `static DOMPoint fromPoint(optional DOMPointInit other = {});`, which
+    /// is on the constructor rather than on an instance.
+    Static(String),
     /// `const GPUFlagsConstant STORAGE = 0x0080;`
     Const(String, u64),
     /// A dictionary's member.
@@ -189,6 +192,17 @@ impl Idl {
                             "const c{n}: M{n} extends (...a: never[]) => unknown ? true : false = true;"
                         );
                     }
+                    Member::Static(name) => {
+                        if skip(name) {
+                            continue;
+                        }
+                        values.insert(&block.name);
+                        let _ = writeln!(body, "type M{n} = (typeof {owner})[\"{name}\"];");
+                        let _ = writeln!(
+                            body,
+                            "const c{n}: M{n} extends (...a: never[]) => unknown ? true : false = true;"
+                        );
+                    }
                     Member::Const(name, value) => {
                         values.insert(&block.name);
                         let _ = writeln!(
@@ -239,8 +253,10 @@ impl Idl {
              // Every line names a member the standard declares. Do not edit: the\n\
              // IDL is the source, and the gate writes this again.\n\n",
         );
+        // A name imported as a value is a type as well, and importing it twice
+        // is a redeclaration `tsc` and the binder both refuse.
         let _ = writeln!(out, "import type {{");
-        for t in &types {
+        for t in types.iter().filter(|t| !values.contains(*t)) {
             let _ = writeln!(out, "  {t},");
         }
         let _ = writeln!(out, "}} from {:?};", into.module);
@@ -426,6 +442,7 @@ fn members(body: &str) -> Result<Vec<Member>, String> {
                 if let Some(m) = member(&squeeze(&current))? {
                     let name = match &m {
                         Member::Attribute(n) | Member::Operation(n) | Member::Field(n) => n.clone(),
+                        Member::Static(n) => format!("static {n}"),
                         Member::Const(n, _) => n.clone(),
                         Member::Setlike => "setlike".into(),
                         Member::Constructor => "constructor".into(),
@@ -476,6 +493,13 @@ fn member(text: &str) -> Result<Option<Member>, String> {
         None => text,
     };
     let bare = text.strip_prefix("readonly ").unwrap_or(&text);
+    if let Some(rest) = bare.strip_prefix("static ")
+        && rest.ends_with(')')
+    {
+        let open = matching(rest).ok_or_else(|| format!("a static operation with no arguments: {text}"))?;
+        let name = last_word(&rest[..open]).ok_or_else(|| format!("a static operation with no name: {text}"))?;
+        return Ok(Some(Member::Static(name)));
+    }
     let bare = bare.strip_prefix("static ").unwrap_or(bare);
     if bare.starts_with("setlike<") {
         return Ok(Some(Member::Setlike));

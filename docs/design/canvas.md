@@ -345,6 +345,18 @@ build carries; `transferToImageBitmap` is a snapshot and a clear;
 `createImageBitmap` crops, resizes, flips and unpremultiplies by drawing
 into a raster surface, one routine for every option.
 
+## The geometry under it
+
+`getTransform` answers a `DOMMatrix`, which is the Geometry Interfaces'
+rather than a canvas's: `lib/@tsllvm/geometry/` is the whole of
+`runtime/vendor/w3c/geometry.idl`, pinned from webref, and the eight
+interfaces are globals through `lib/global/geometry/` the way the WebGPU
+names are. A matrix is sixteen numbers in the standard's column-major
+order, with a flag for whether it is 2D that only a new matrix clears. A
+transform list in a string, `new DOMMatrix("rotate(45deg)")`, is read the
+way a page reads one, lengths in `px` and relative ones refused.
+`just check canvas` holds all 160 members of the IDL's 13 declarations.
+
 ## What the strings mean
 
 **A colour is the whole of CSS Color 4.** `lib/@tsllvm/canvas/colour.ts`
@@ -405,6 +417,3 @@ pointing at freed memory.
 - A canvas in `display-p3` or of `float16` pixels, both refused by name.
 - `getContext("webgpu")` on an `OffscreenCanvas` answers `null`: a WebGPU
   context over a texture the canvas owns is not built.
-- `DOMMatrix` as the geometry standard's global, with `DOMPoint`, `DOMRect`
-  and `DOMQuad` beside it. The 2D half of it is exported from
-  `tsllvm:canvas` until then, which is what `getTransform` answers.

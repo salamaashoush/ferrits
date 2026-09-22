@@ -16,6 +16,7 @@ import * as raw from "tsllvm:canvas/raw";
 import { GPUAdapterInfo, GPUDevice, GPUTextureUsage, gpu, type GPUCanvasContext,
   type GPUTexture } from "tsllvm:webgpu";
 import type { Window } from "tsllvm:window";
+import { DOMMatrix, type DOMMatrix2DInit, type DOMPointInit } from "tsllvm:geometry";
 import { parseColour, serialiseColour } from "./colour.ts";
 import { parseFont, type Font } from "./font.ts";
 
@@ -49,12 +50,10 @@ function enforceRange(value: number, what: string): number {
   return n;
 }
 
-/// `DOMMatrix2DInit`, which the transform members, `Path2D.addPath` and
-/// `CanvasPattern.setTransform` take.
-export interface DOMMatrix2DInit {
-  a?: number; b?: number; c?: number; d?: number; e?: number; f?: number;
-  m11?: number; m12?: number; m21?: number; m22?: number; m41?: number; m42?: number;
-}
+// The geometry the 2D context takes and answers is the Geometry Interfaces',
+// and is exported from here as well for a program that imports it with the
+// rest of the canvas.
+export { DOMMatrix, type DOMMatrix2DInit, type DOMPointInit };
 
 /// The six numbers a `DOMMatrix2DInit` comes to, in the standard's order,
 /// with the check that `a` and `m11` and the rest agree where both are given.
@@ -77,10 +76,6 @@ function matrixOf(init: DOMMatrix2DInit): Float64Array {
 function finiteMatrix(m: Float64Array): boolean {
   for (let i = 0; i < 6; i++) if (!Number.isFinite(m[i]!)) return false;
   return true;
-}
-
-export interface DOMPointInit {
-  x?: number; y?: number; z?: number; w?: number;
 }
 
 /// `roundRect`'s radii, resolved the way the standard resolves them: one to
@@ -1162,75 +1157,6 @@ export class ImageData {
     this.width = w;
     this.height = rows;
     this.data = widthOrData;
-  }
-}
-
-/// A 2D affine, which is what `getTransform` answers. Only the 2D half is
-/// here, because only the 2D half is what a canvas has: the other ten
-/// numbers of a `DOMMatrix` describe a projection no member of this surface
-/// can produce.
-export class DOMMatrix {
-  a = 1; b = 0; c = 0; d = 1; e = 0; f = 0;
-
-  constructor(init?: number[]) {
-    if (init !== undefined && init.length >= 6) {
-      this.a = init[0]!; this.b = init[1]!; this.c = init[2]!;
-      this.d = init[3]!; this.e = init[4]!; this.f = init[5]!;
-    }
-  }
-
-  get m11(): number { return this.a; }
-  get m12(): number { return this.b; }
-  get m21(): number { return this.c; }
-  get m22(): number { return this.d; }
-  get m41(): number { return this.e; }
-  get m42(): number { return this.f; }
-  get is2D(): boolean { return true; }
-  get isIdentity(): boolean {
-    return this.a === 1 && this.b === 0 && this.c === 0 && this.d === 1
-      && this.e === 0 && this.f === 0;
-  }
-
-  multiply(other: DOMMatrix): DOMMatrix {
-    return new DOMMatrix([
-      this.a * other.a + this.c * other.b,
-      this.b * other.a + this.d * other.b,
-      this.a * other.c + this.c * other.d,
-      this.b * other.c + this.d * other.d,
-      this.a * other.e + this.c * other.f + this.e,
-      this.b * other.e + this.d * other.f + this.f,
-    ]);
-  }
-
-  translate(x: number, y: number): DOMMatrix {
-    return this.multiply(new DOMMatrix([1, 0, 0, 1, x, y]));
-  }
-
-  scale(x: number, y: number = x): DOMMatrix {
-    return this.multiply(new DOMMatrix([x, 0, 0, y, 0, 0]));
-  }
-
-  rotate(degrees: number): DOMMatrix {
-    const r = degrees * Math.PI / 180;
-    const cos = Math.cos(r), sin = Math.sin(r);
-    return this.multiply(new DOMMatrix([cos, sin, -sin, cos, 0, 0]));
-  }
-
-  /// The matrix that undoes this one, or one of `NaN` where there is none,
-  /// which is what the standard answers for a singular transform.
-  inverse(): DOMMatrix {
-    const det = this.a * this.d - this.b * this.c;
-    if (det === 0) return new DOMMatrix([NaN, NaN, NaN, NaN, NaN, NaN]);
-    return new DOMMatrix([
-      this.d / det, -this.b / det, -this.c / det, this.a / det,
-      (this.c * this.f - this.d * this.e) / det,
-      (this.b * this.e - this.a * this.f) / det,
-    ]);
-  }
-
-  toString(): string {
-    return "matrix(" + this.a + ", " + this.b + ", " + this.c + ", " + this.d
-      + ", " + this.e + ", " + this.f + ")";
   }
 }
 

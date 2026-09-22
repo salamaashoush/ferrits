@@ -39,9 +39,40 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
             Check::new(GROUP, p.name.clone(), move |ctx| fixture(ctx, &p, windowed))
         })
         .collect();
-    out.push(Check::new(GROUP, "every member of the pinned IDL", coverage));
+    out.push(Check::new(GROUP, "every member of the pinned IDL", |ctx| {
+        coverage(ctx, &HTML)
+    }));
+    out.push(Check::new(GROUP, "every member of the pinned geometry IDL", |ctx| {
+        coverage(ctx, &GEOMETRY)
+    }));
     out
 }
+
+/// One pinned IDL file and the declarations of it one package answers for.
+struct Standard {
+    path: &'static str,
+    module: &'static str,
+    owned: &'static [&'static str],
+    scratch: &'static str,
+    done: &'static str,
+}
+
+const HTML: Standard = Standard {
+    path: "runtime/vendor/whatwg/html.idl",
+    module: "tsllvm:canvas",
+    owned: OWNED,
+    scratch: "canvas-idl",
+    done: "canvas idl: ok",
+};
+
+/// The Geometry Interfaces, every declaration of which is `tsllvm:geometry`'s.
+const GEOMETRY: Standard = Standard {
+    path: "runtime/vendor/w3c/geometry.idl",
+    module: "tsllvm:geometry",
+    owned: &[],
+    scratch: "geometry-idl",
+    done: "geometry idl: ok",
+};
 
 /// The declarations of `html.idl` that are this surface. The file is the
 /// whole of HTML, so the list is what separates a canvas from a document.
@@ -82,10 +113,10 @@ const OWNED: &[&str] = &[
     "CanvasTextRendering",
 ];
 
-/// Every member of the 2D surface the pinned `html.idl` declares, checked by
-/// the compiler the way the `webgpu` group checks `webgpu.idl`.
-fn coverage(ctx: &Ctx) -> Outcome {
-    let path = ctx.root.join("runtime/vendor/whatwg/html.idl");
+/// Every member of a surface a pinned IDL declares, checked by the compiler
+/// the way the `webgpu` group checks `webgpu.idl`.
+fn coverage(ctx: &Ctx, standard: &Standard) -> Outcome {
+    let path = ctx.root.join(standard.path);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Outcome::Fail(format!("cannot read {}", path.display()));
     };
@@ -93,19 +124,19 @@ fn coverage(ctx: &Ctx) -> Outcome {
         Ok(idl) => idl,
         Err(e) => return Outcome::Fail(format!("reading the pinned IDL: {e}")),
     };
-    for name in OWNED {
+    for name in standard.owned {
         if !idl.blocks.iter().any(|b| b.name == *name) {
             return Outcome::Fail(format!("the pinned IDL no longer declares `{name}`"));
         }
     }
-    let dir = ctx.scratch.dir("canvas-idl");
+    let dir = ctx.scratch.dir(standard.scratch);
     let file = dir.join("idl.ts");
     let probe = idl::Probe {
-        module: "tsllvm:canvas",
-        only: OWNED,
+        module: standard.module,
+        only: standard.owned,
         elsewhere: &[],
         renamed: &[],
-        done: "canvas idl: ok",
+        done: standard.done,
     };
     if let Err(e) = std::fs::write(&file, idl.probe(&probe)) {
         return Outcome::Fail(format!("writing {}: {e}", file.display()));
@@ -125,8 +156,10 @@ fn coverage(ctx: &Ctx) -> Outcome {
     if !out.ok() {
         return Outcome::Fail(format!("exit {}\n{}", out.shell_status(), build::head(&out.stdout_str(), 4)));
     }
-    let members: usize = idl.blocks.iter().filter(|b| OWNED.contains(&b.name.as_str())).map(|b| b.members.len()).sum();
-    Outcome::Pass(format!("{members} members of {} declarations", OWNED.len()))
+    let owned = |name: &str| standard.owned.is_empty() || standard.owned.contains(&name);
+    let blocks = idl.blocks.iter().filter(|b| owned(&b.name));
+    let (members, declarations) = blocks.fold((0, 0), |(m, d), b| (m + b.members.len(), d + 1));
+    Outcome::Pass(format!("{members} members of {declarations} declarations"))
 }
 
 fn fixture(ctx: &Ctx, p: &Program, windowed: bool) -> Outcome {

@@ -1,0 +1,10 @@
+{
+  "name": "@tsllvm/geometry",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The Geometry Interfaces: DOMPoint, DOMRect, DOMQuad and DOMMatrix.",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  }
+}

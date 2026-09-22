@@ -104,6 +104,17 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("GPUValidationError", "lib/global/webgpu/index.ts"),
     ("WGSLLanguageFeatures", "lib/global/webgpu/index.ts"),
     ("navigator", "lib/global/webgpu/index.ts"),
+    // The Geometry Interfaces, which a page has as globals and which the 2D
+    // context's `getTransform` answers one of. `tsllvm:geometry` is the same
+    // classes under a specifier.
+    ("DOMMatrix", "lib/global/geometry/index.ts"),
+    ("DOMMatrixReadOnly", "lib/global/geometry/index.ts"),
+    ("DOMPoint", "lib/global/geometry/index.ts"),
+    ("DOMPointReadOnly", "lib/global/geometry/index.ts"),
+    ("DOMQuad", "lib/global/geometry/index.ts"),
+    ("DOMRect", "lib/global/geometry/index.ts"),
+    ("DOMRectList", "lib/global/geometry/index.ts"),
+    ("DOMRectReadOnly", "lib/global/geometry/index.ts"),
 ];
 
 /// The prefix this project's own packages are spelled under.
