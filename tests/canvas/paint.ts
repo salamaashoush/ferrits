@@ -192,6 +192,20 @@ ctx.fillStyle = "rgb(30, 90, 180)";
 ctx.fillRect(280, 110, 24, 24);
 ctx.filter = "none";
 
+// Font fallback: a family the platform picked for Latin has no Arabic, and
+// without a second family every one of those characters is the same missing
+// glyph and so the same width. Two that differ prove a face was found.
+ctx.font = "32px sans-serif";
+const alef = ctx.measureText("\u0627").width;
+const meem = ctx.measureText("\u0645").width;
+check(alef > 0 && meem > 0, "an Arabic character has a width");
+check(Math.abs(alef - meem) > 0.5, "and two of them differ, so a face was found");
+
+// A run of one script and a run of another measure to the whole.
+const mixed = ctx.measureText("A\u0645").width;
+const latin = ctx.measureText("A").width;
+check(Math.abs(mixed - (latin + meem)) < 0.5, "runs add up to the string");
+
 const identity = new DOMMatrix();
 check(identity.isIdentity, "a new matrix is the identity");
 check(identity.translate(5, 0).e === 5, "and translating moves it");

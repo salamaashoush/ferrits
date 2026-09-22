@@ -69,6 +69,10 @@ struct TsSkiaContext {
   std::unique_ptr<skgpu::graphite::Recorder> recorder;
   sk_sp<SkFontMgr> fonts;
   wgpu::Instance instance;
+  // The family that has a character the chosen one does not, looked up once
+  // each: a run of Arabic asks for the same answer on every code point and
+  // on every frame, and `matchFamilyStyleCharacter` reads fontconfig.
+  std::unordered_map<uint32_t, sk_sp<SkTypeface>> fallbacks;
   // A swapchain hands out the same two or three textures for the life of a
   // configuration, so wrapping one is done once and looked up after: the
   // wrap allocates and the lookup does not.
@@ -114,6 +118,9 @@ struct TsSkiaSurface {
   SkSamplingOptions sampling{SkFilterMode::kLinear, SkMipmapMode::kNone};
   int width = 0;
   int height = 0;
+  // The family the program asked for, kept because a fallback is looked up
+  // relative to it rather than to whatever the last run resolved to.
+  SkString family;
 };
 
 /// A path a program built and kept, which is `Path2D`.
@@ -268,6 +275,7 @@ void ts_skia_set_font(TsSkiaSurface *surface, const char *family, size_t length,
       length ? name.c_str() : nullptr, SkFontStyle());
   if (face) surface->font.setTypeface(face);
   surface->font.setSize(static_cast<SkScalar>(size));
+  surface->family = name;
 }
 
 void ts_skia_clear(TsSkiaSurface *surface, uint32_t colour) {
@@ -328,13 +336,118 @@ void ts_skia_fill_round_rect(TsSkiaSurface *surface, double x, double y, double 
   }
 }
 
+// ---- font fallback ---------------------------------------------------
+//
+// A family that has no glyph for a character draws a box, which is what
+// Arabic and Devanagari did here: the platform's default match is a Latin
+// face and nothing looked further. A browser splits the string into runs and
+// asks the font manager for a family that has each character, which is what
+// this does. Shaping is a separate thing and is not done: `docs/design/
+// canvas.md` says which scripts that still leaves wrong.
+
+/// One code point of UTF-8, and the index moved past it. A malformed byte is
+/// U+FFFD and one byte, so a bad string draws a box rather than running off
+/// the end.
+static uint32_t next_code_point(const char *text, size_t length, size_t *at) {
+  const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
+  const unsigned char first = p[*at];
+  size_t extra = 0;
+  uint32_t out = 0;
+  if (first < 0x80) {
+    *at += 1;
+    return first;
+  } else if ((first & 0xE0) == 0xC0) {
+    extra = 1; out = first & 0x1Fu;
+  } else if ((first & 0xF0) == 0xE0) {
+    extra = 2; out = first & 0x0Fu;
+  } else if ((first & 0xF8) == 0xF0) {
+    extra = 3; out = first & 0x07u;
+  } else {
+    *at += 1;
+    return 0xFFFD;
+  }
+  if (*at + extra >= length) {
+    *at += 1;
+    return 0xFFFD;
+  }
+  for (size_t i = 1; i <= extra; i++) {
+    const unsigned char b = p[*at + i];
+    if ((b & 0xC0) != 0x80) {
+      *at += 1;
+      return 0xFFFD;
+    }
+    out = (out << 6) | (b & 0x3Fu);
+  }
+  *at += extra + 1;
+  return out;
+}
+
+/// A stretch of the string one face can draw.
+struct TextRun {
+  size_t offset = 0;
+  size_t length = 0;
+  SkFont font;
+};
+
+/// The face that has this character, or nothing where the chosen one does.
+static sk_sp<SkTypeface> face_for(TsSkiaSurface *s, uint32_t code) {
+  TsSkiaContext *owner = s->owner;
+  if (!owner || !owner->fonts) return nullptr;
+  auto found = owner->fallbacks.find(code);
+  if (found != owner->fallbacks.end()) return found->second;
+  sk_sp<SkTypeface> face = owner->fonts->matchFamilyStyleCharacter(
+      s->family.isEmpty() ? nullptr : s->family.c_str(), SkFontStyle(), nullptr, 0,
+      static_cast<SkUnichar>(code));
+  owner->fallbacks.emplace(code, face);
+  return face;
+}
+
+/// The string split into runs, each with the face that can draw it.
+///
+/// A string the chosen face covers is one run and costs one lookup a code
+/// point, which is a cmap read and no allocation.
+static void text_runs(TsSkiaSurface *s, const char *text, size_t length,
+    std::vector<TextRun> &out) {
+  size_t at = 0;
+  while (at < length) {
+    const size_t start = at;
+    const uint32_t code = next_code_point(text, length, &at);
+    // A space joins whichever run it is in rather than starting one of its
+    // own: every face can advance it, and a run break at every word would
+    // undo the point of grouping.
+    const bool covered = code == ' '
+        || s->font.unicharToGlyph(static_cast<SkUnichar>(code)) != 0;
+    sk_sp<SkTypeface> face = covered ? s->font.refTypeface() : face_for(s, code);
+    // A character no family has draws the chosen face's own box, which is
+    // what a browser shows too.
+    if (!face) face = s->font.refTypeface();
+    if (!out.empty() && out.back().font.getTypeface() == face.get()) {
+      out.back().length = at - out.back().offset;
+      continue;
+    }
+    TextRun run;
+    run.offset = start;
+    run.length = at - start;
+    run.font = s->font;
+    run.font.setTypeface(std::move(face));
+    out.push_back(std::move(run));
+  }
+}
+
+/// What the whole string measures, across every run it takes.
+static SkScalar runs_width(const std::vector<TextRun> &runs, const char *text) {
+  SkScalar total = 0;
+  for (const TextRun &run : runs) {
+    total += run.font.measureText(text + run.offset, run.length, SkTextEncoding::kUTF8);
+  }
+  return total;
+}
+
 /// Where the string sits relative to the point, which the standard keeps on
 /// the context as `textAlign` and `textBaseline` and Skia does not keep at
 /// all: the offsets are worked out here from the same metrics `measureText`
 /// answers with.
-static void place_text(TsSkiaSurface *s, const char *text, size_t length,
-    double *x, double *y) {
-  const SkScalar width = s->font.measureText(text, length, SkTextEncoding::kUTF8);
+static void place_text(TsSkiaSurface *s, SkScalar width, double *x, double *y) {
   switch (s->textAlign) {
     case 1: *x -= width; break;          // right, and `end` in a left-to-right run
     case 2: *x -= width / 2; break;      // centre
@@ -350,20 +463,30 @@ static void place_text(TsSkiaSurface *s, const char *text, size_t length,
   }
 }
 
+/// The string drawn run by run, each with the face that can draw it.
+static void draw_text(TsSkiaSurface *s, const char *text, size_t length,
+    double x, double y, const SkPaint &paint) {
+  std::vector<TextRun> runs;
+  text_runs(s, text, length, runs);
+  place_text(s, runs_width(runs, text), &x, &y);
+  SkScalar pen = static_cast<SkScalar>(x);
+  for (const TextRun &run : runs) {
+    s->canvas->drawSimpleText(text + run.offset, run.length, SkTextEncoding::kUTF8,
+        pen, static_cast<SkScalar>(y), run.font, paint);
+    pen += run.font.measureText(text + run.offset, run.length, SkTextEncoding::kUTF8);
+  }
+}
+
 void ts_skia_fill_text(TsSkiaSurface *surface, const char *text, size_t length,
     double x, double y) {
   if (!surface || !surface->canvas) return;
-  place_text(surface, text, length, &x, &y);
-  surface->canvas->drawSimpleText(text, length, SkTextEncoding::kUTF8,
-      static_cast<SkScalar>(x), static_cast<SkScalar>(y), surface->font, surface->fill);
+  draw_text(surface, text, length, x, y, surface->fill);
 }
 
 void ts_skia_stroke_text(TsSkiaSurface *surface, const char *text, size_t length,
     double x, double y) {
   if (!surface || !surface->canvas) return;
-  place_text(surface, text, length, &x, &y);
-  surface->canvas->drawSimpleText(text, length, SkTextEncoding::kUTF8,
-      static_cast<SkScalar>(x), static_cast<SkScalar>(y), surface->font, surface->stroke);
+  draw_text(surface, text, length, x, y, surface->stroke);
 }
 
 /// The metrics `TextMetrics` carries, written into the caller's array in the
@@ -371,9 +494,21 @@ void ts_skia_stroke_text(TsSkiaSurface *surface, const char *text, size_t length
 void ts_skia_text_metrics(TsSkiaSurface *surface, const char *text, size_t length,
     double *out) {
   if (!surface || !out) return;
-  SkRect bounds;
-  out[0] = surface->font.measureText(text, length, SkTextEncoding::kUTF8,
-      &bounds, &surface->fill);
+  // Across every run, which is what the string actually takes: a measure of
+  // the chosen face alone answers zero for a script it cannot draw.
+  std::vector<TextRun> runs;
+  text_runs(surface, text, length, runs);
+  SkRect bounds = SkRect::MakeEmpty();
+  SkScalar pen = 0;
+  for (const TextRun &run : runs) {
+    SkRect part;
+    const SkScalar advance = run.font.measureText(text + run.offset, run.length,
+        SkTextEncoding::kUTF8, &part, &surface->fill);
+    part.offset(pen, 0);
+    bounds.join(part);
+    pen += advance;
+  }
+  out[0] = pen;
   SkFontMetrics metrics;
   surface->font.getMetrics(&metrics);
   out[1] = -bounds.fLeft;                 // actualBoundingBoxLeft
@@ -386,7 +521,9 @@ void ts_skia_text_metrics(TsSkiaSurface *surface, const char *text, size_t lengt
 
 double ts_skia_measure_text(TsSkiaSurface *surface, const char *text, size_t length) {
   if (!surface) return 0;
-  return surface->font.measureText(text, length, SkTextEncoding::kUTF8);
+  std::vector<TextRun> runs;
+  text_runs(surface, text, length, runs);
+  return runs_width(runs, text);
 }
 
 void ts_skia_save(TsSkiaSurface *surface) {

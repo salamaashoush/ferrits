@@ -202,6 +202,31 @@ has one alpha per paint, so scaling the paint's own would compound and
 setting the alpha twice would darken twice. The surface keeps both colours
 as the program set them and recomputes.
 
+## Text: fallback is built, shaping is not
+
+**A family with no glyph for a character drew a box.** The platform's match
+for `sans-serif` is a Latin face, and nothing looked further, so Arabic and
+Devanagari were rows of tofu. The string is split into runs now, one per
+face, and `matchFamilyStyleCharacter` answers which family has a character
+the chosen one lacks; the answer is cached on the context, a run of one
+script asking for the same family on every code point and every frame.
+`fillText`, `strokeText`, `measureText` and `TextMetrics` all go through the
+runs, so a measure is the width the string actually takes rather than the
+width of the boxes.
+
+**Shaping and bidi are not built, and that is what is still wrong.** Text
+goes through `SkFont::unicharToGlyph`, which is a cmap read a code point:
+there are no ligatures, no kerning from the font's own tables, no Arabic
+joining forms, no Indic reordering, and no bidirectional reordering, so
+`שלום` draws reversed. The fix is HarfBuzz through `SkShaper` with
+`SkUnicode` under it, and the Skia build here has `skia_use_harfbuzz = true`
+with `skia_use_icu = false`, which is why only the primitive shaper is
+built. Turning ICU on puts a second copy of it in the binary beside the one
+`docs/design/intl.md` already slices per program, which is the decision to
+take before the text properties that depend on shaping go in:
+`letterSpacing`, `wordSpacing`, `direction`, `lang`, `fontKerning`,
+`fontVariantCaps` and `textRendering`.
+
 ## Two counting bugs the fixtures found
 
 Both are in the compiler rather than in this surface, and both are the kind
@@ -224,9 +249,11 @@ pointing at freed memory.
 
 ## What is left
 
-- `filter`, which is the CSS filter grammar over `SkImageFilters`.
-- `letterSpacing`, `wordSpacing`, `direction`, `fontKerning` and
-  `fontStretch`, which want a shaper rather than `SkFont`.
+- `letterSpacing`, `wordSpacing`, `direction`, `lang`, `fontKerning`,
+  `fontVariantCaps` and `textRendering`, which want the shaper above.
+- `fontStretch`, which is a `SkFontStyle` width and wants no shaper.
+- `canvas` and `drawFocusIfNeeded`, which name an element there is none of
+  here: a canvas is a window.
 - `DOMMatrix` as the geometry standard's global, with `DOMPoint`, `DOMRect`
   and `DOMQuad` beside it. The 2D half of it is exported from
   `tsllvm:canvas` until then, which is what `getTransform` answers.
