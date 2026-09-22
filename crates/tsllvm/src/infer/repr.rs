@@ -649,9 +649,10 @@ impl<'a> Infer<'a> {
                     // 0.25. A method reading the same field was right, which is
                     // what made it look like a getter problem rather than a
                     // pass that was never run.
+                    let prefix = if m.kind == MethodDefinitionKind::Get { "$get" } else { "$set" };
                     let prev = self
                         .cur_fn
-                        .replace(FnKey::Method(cname.clone(), format!("$acc.{pname}")));
+                        .replace(FnKey::Method(cname.clone(), format!("{prefix}.{pname}")));
                     self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     if let Some(b) = &f.body {
                         for st in &b.statements {
@@ -825,13 +826,18 @@ impl<'a> Infer<'a> {
                 self.a.fns.get_mut(&n).and_then(|f| f.param_repr.get_mut(i))
             }
             Some(FnKey::Method(c, m)) => {
-                let key = m.strip_prefix("$acc.").map(str::to_string);
-                match key {
+                let getter = m.strip_prefix("$get.").map(str::to_string);
+                let setter = m.strip_prefix("$set.").map(str::to_string);
+                match getter.or(setter.clone()) {
                     Some(pk) => self
                         .a
                         .classes
                         .get_mut(&c)
-                        .and_then(|ci| ci.getters.get_mut(&pk))
+                        .and_then(|ci| if setter.is_some() {
+                            ci.setters.get_mut(&pk)
+                        } else {
+                            ci.getters.get_mut(&pk)
+                        })
                         .and_then(|f| f.param_repr.get_mut(i)),
                     None => self
                         .a
@@ -868,10 +874,12 @@ impl<'a> Infer<'a> {
                 None => return,
             },
             Some(FnKey::Method(c, m)) => {
-                let key = m.strip_prefix("$acc.").map(str::to_string);
-                let found = match &key {
-                    Some(p) => self.a.classes.get_mut(&c).and_then(|ci| ci.getters.get_mut(p)),
-                    None => self.a.classes.get_mut(&c).and_then(|ci| ci.methods.get_mut(&m)),
+                let getter = m.strip_prefix("$get.").map(str::to_string);
+                let setter = m.strip_prefix("$set.").map(str::to_string);
+                let found = match (&getter, &setter) {
+                    (Some(p), _) => self.a.classes.get_mut(&c).and_then(|ci| ci.getters.get_mut(p)),
+                    (_, Some(p)) => self.a.classes.get_mut(&c).and_then(|ci| ci.setters.get_mut(p)),
+                    _ => self.a.classes.get_mut(&c).and_then(|ci| ci.methods.get_mut(&m)),
                 };
                 match found {
                     Some(f) => (&f.ret, &mut f.ret_repr),

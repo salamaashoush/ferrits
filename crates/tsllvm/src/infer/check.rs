@@ -897,9 +897,16 @@ impl<'a> Infer<'a> {
                         return;
                     };
                     self.bind_params(&f.params, &sig.params);
+                    // A getter and a setter of one name are two functions
+                    // with two signatures, so they are two keys: one of them
+                    // answers the property's type and the other answers
+                    // nothing, and sharing a key gave a setter the getter's
+                    // return type. `tsc` accepts a bare `return` in a setter
+                    // and this refused it.
+                    let prefix = if m.kind == MethodDefinitionKind::Get { "$get" } else { "$set" };
                     let prev = self
                         .cur_fn
-                        .replace(FnKey::Method(cname, format!("$acc.{pname}")));
+                        .replace(FnKey::Method(cname, format!("{prefix}.{pname}")));
                     if let Some(b) = &f.body {
                         self.tc_seq(&b.statements);
                     }
@@ -1958,11 +1965,15 @@ impl<'a> Infer<'a> {
             Some(FnKey::Free(n)) => self.a.fns.get(n).map(|f| f.ret.clone()).unwrap_or(Ty::Void),
             Some(FnKey::Method(c, m)) => {
                 let ci = self.a.classes.get(c);
-                if let Some(p) = m.strip_prefix("$acc.") {
+                if let Some(p) = m.strip_prefix("$get.") {
                     return ci
                         .and_then(|ci| ci.getters.get(p))
                         .map(|s| s.ret.clone())
                         .unwrap_or(Ty::Void);
+                }
+                // A setter answers nothing, whatever the property's type is.
+                if m.starts_with("$set.") {
+                    return Ty::Void;
                 }
                 ci.and_then(|c| c.methods.get(m))
                     .map(|s| s.ret.clone())
