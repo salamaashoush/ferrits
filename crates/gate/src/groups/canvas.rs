@@ -1,8 +1,9 @@
 //! Canvas 2D against a real device, through Skia on the WebGPU device.
 //!
 //! Three things a machine may not have, and each is a skip with its reason
-//! rather than a failure: Dawn, the Skia shim built beside it, and a window
-//! system to present to. `docs/design/canvas.md` has the two build commands.
+//! rather than a failure: Dawn, the Skia shim built beside it, and, for a
+//! fixture that opens a window, a window system to present to.
+//! `docs/design/canvas.md` has the two build commands.
 //!
 //! What runs, runs under `--rc-check`: a context, a canvas over a swapchain
 //! texture and a kept path are three counted handles with a parent between
@@ -12,6 +13,7 @@ use std::path::PathBuf;
 
 use crate::build::{self, RunSpec};
 use crate::ctx::Ctx;
+use crate::idl;
 use crate::program::{Program, ts_files};
 use crate::sched::{Check, Outcome};
 
@@ -26,16 +28,108 @@ fn presents() -> bool {
 }
 
 pub fn checks(ctx: &Ctx) -> Vec<Check> {
-    ts_files(&ctx.root.join("tests/canvas"))
+    let mut out: Vec<Check> = ts_files(&ctx.root.join("tests/canvas"))
         .into_iter()
         .map(|path| {
+            // A fixture that opens a window needs a display; one drawing
+            // only into an `OffscreenCanvas` needs a device and nothing else.
+            let windowed = std::fs::read_to_string(&path)
+                .is_ok_and(|text| text.contains("tsllvm:window"));
             let p = Program::load(&ctx.root, &path);
-            Check::new(GROUP, p.name.clone(), move |ctx| fixture(ctx, &p))
+            Check::new(GROUP, p.name.clone(), move |ctx| fixture(ctx, &p, windowed))
         })
-        .collect()
+        .collect();
+    out.push(Check::new(GROUP, "every member of the pinned IDL", coverage));
+    out
 }
 
-fn fixture(ctx: &Ctx, p: &Program) -> Outcome {
+/// The declarations of `html.idl` that are this surface. The file is the
+/// whole of HTML, so the list is what separates a canvas from a document.
+const OWNED: &[&str] = &[
+    "CanvasRenderingContext2D",
+    "CanvasRenderingContext2DSettings",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2D",
+    "OffscreenRenderingContextId",
+    "ImageBitmapRenderingContext",
+    "ImageBitmapRenderingContextSettings",
+    "ImageEncodeOptions",
+    "CanvasGradient",
+    "CanvasPattern",
+    "TextMetrics",
+    "Path2D",
+    "ImageData",
+    "ImageDataSettings",
+    "ImageDataPixelFormat",
+    "ImageBitmap",
+    "ImageBitmapOptions",
+    "ImageOrientation",
+    "PremultiplyAlpha",
+    "ColorSpaceConversion",
+    "ResizeQuality",
+    "PredefinedColorSpace",
+    "CanvasColorType",
+    "CanvasFillRule",
+    "ImageSmoothingQuality",
+    "CanvasLineCap",
+    "CanvasLineJoin",
+    "CanvasTextAlign",
+    "CanvasTextBaseline",
+    "CanvasDirection",
+    "CanvasFontKerning",
+    "CanvasFontStretch",
+    "CanvasFontVariantCaps",
+    "CanvasTextRendering",
+];
+
+/// Every member of the 2D surface the pinned `html.idl` declares, checked by
+/// the compiler the way the `webgpu` group checks `webgpu.idl`.
+fn coverage(ctx: &Ctx) -> Outcome {
+    let path = ctx.root.join("runtime/vendor/whatwg/html.idl");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Outcome::Fail(format!("cannot read {}", path.display()));
+    };
+    let idl = match idl::Idl::parse(&text) {
+        Ok(idl) => idl,
+        Err(e) => return Outcome::Fail(format!("reading the pinned IDL: {e}")),
+    };
+    for name in OWNED {
+        if !idl.blocks.iter().any(|b| b.name == *name) {
+            return Outcome::Fail(format!("the pinned IDL no longer declares `{name}`"));
+        }
+    }
+    let dir = ctx.scratch.dir("canvas-idl");
+    let file = dir.join("idl.ts");
+    let probe = idl::Probe {
+        module: "tsllvm:canvas",
+        only: OWNED,
+        elsewhere: &[],
+        renamed: &[],
+        done: "canvas idl: ok",
+    };
+    if let Err(e) = std::fs::write(&file, idl.probe(&probe)) {
+        return Outcome::Fail(format!("writing {}: {e}", file.display()));
+    }
+    let p = Program::load(&ctx.root, &file);
+    let built = match build::build(ctx, &p, &[]) {
+        Ok(exe) => exe,
+        Err(e) => {
+            return Outcome::Fail(format!(
+                "the package does not carry every member the pinned IDL declares:\n{}",
+                idl::diagnostics(&e, 6)
+            ));
+        }
+    };
+    let spec = RunSpec { timeout: ctx.timeout, ..RunSpec::default() };
+    let out = build::run(ctx, &p, &built, &spec);
+    if !out.ok() {
+        return Outcome::Fail(format!("exit {}\n{}", out.shell_status(), build::head(&out.stdout_str(), 4)));
+    }
+    let members: usize = idl.blocks.iter().filter(|b| OWNED.contains(&b.name.as_str())).map(|b| b.members.len()).sum();
+    Outcome::Pass(format!("{members} members of {} declarations", OWNED.len()))
+}
+
+fn fixture(ctx: &Ctx, p: &Program, windowed: bool) -> Outcome {
     let built = match build::build(ctx, p, &["--rc-check"]) {
         Ok(exe) => exe,
         Err(e) => return Outcome::Fail(format!("compile: {}", build::head(&e, 2))),
@@ -46,7 +140,7 @@ fn fixture(ctx: &Ctx, p: &Program) -> Outcome {
     let Some(skia) = library("TSLLVM_SKIA_LIBRARY") else {
         return Outcome::Skip("no Skia: set TSLLVM_SKIA_LIBRARY to libtsllvm_skia.so".into());
     };
-    if !presents() {
+    if windowed && !presents() {
         return Outcome::Skip("no display for a canvas to present to".into());
     }
     let env = vec![

@@ -18,9 +18,11 @@
 #include "rt.h"
 #include "text.h"
 #include "arraybuffer.h"
+#include "collections.h"
 #include "webgpu.h"
 
 #include <dlfcn.h>
+#include <stdbool.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +42,7 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(surface_free, void, (TsSkiaSurface *surface)) \
   X(set_fill, void, (TsSkiaSurface *s, uint32_t colour)) \
   X(set_stroke, void, (TsSkiaSurface *s, uint32_t colour, double width)) \
-  X(set_font, void, (TsSkiaSurface *s, const char *family, size_t length, double size, int32_t stretch)) \
+  X(set_font, void, (TsSkiaSurface *s, const char *family, size_t length, double size, int32_t stretch, int32_t weight, int32_t slant)) \
   X(set_text_style, void, (TsSkiaSurface *s, double letter, double word, int32_t dir, int32_t kern, int32_t caps, int32_t render)) \
   X(set_lang, void, (TsSkiaSurface *s, const char *tag, size_t length)) \
   X(clear, void, (TsSkiaSurface *s, uint32_t colour)) \
@@ -48,7 +50,7 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(stroke_rect, void, (TsSkiaSurface *s, double x, double y, double w, double h)) \
   X(fill_circle, void, (TsSkiaSurface *s, double x, double y, double radius)) \
   X(fill_round_rect, void, (TsSkiaSurface *s, double x, double y, double w, double h, double r)) \
-  X(fill_text, void, (TsSkiaSurface *s, const char *t, size_t n, double x, double y)) \
+  X(fill_text, void, (TsSkiaSurface *s, const char *t, size_t n, double x, double y, double maxWidth)) \
   X(measure_text, double, (TsSkiaSurface *s, const char *t, size_t n)) \
   X(save, void, (TsSkiaSurface *s)) \
   X(restore, void, (TsSkiaSurface *s)) \
@@ -68,9 +70,11 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(arc, void, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y, double r, double a, double b, int32_t ccw)) \
   X(ellipse, void, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y, double rx, double ry, double rot, double a, double b, int32_t ccw)) \
   X(path_rect, void, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y, double w, double h)) \
-  X(path_round_rect, void, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y, double w, double h, double r)) \
+  X(path_round_rect, void, (TsSkiaSurface *s, TsSkiaPath *p, double x, double y, double w, double h, const double *radii)) \
   X(close_path, void, (TsSkiaSurface *s, TsSkiaPath *p)) \
-  X(add_path, void, (TsSkiaSurface *s, TsSkiaPath *p, TsSkiaPath *other)) \
+  X(add_path, void, (TsSkiaSurface *s, TsSkiaPath *p, TsSkiaPath *other, const double *matrix)) \
+  X(path_from_svg, TsSkiaPath *, (const char *text, size_t length)) \
+  X(path_copy, TsSkiaPath *, (TsSkiaPath *other)) \
   X(fill_path, void, (TsSkiaSurface *s, TsSkiaPath *p, int32_t evenOdd)) \
   X(stroke_path, void, (TsSkiaSurface *s, TsSkiaPath *p)) \
   X(clip_path, void, (TsSkiaSurface *s, TsSkiaPath *p, int32_t evenOdd)) \
@@ -79,7 +83,7 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(set_line_style, void, (TsSkiaSurface *s, int32_t cap, int32_t join, double miter)) \
   X(set_alpha, void, (TsSkiaSurface *s, double alpha)) \
   X(set_text_align, void, (TsSkiaSurface *s, double align, double baseline)) \
-  X(stroke_text, void, (TsSkiaSurface *s, const char *t, size_t n, double x, double y)) \
+  X(stroke_text, void, (TsSkiaSurface *s, const char *t, size_t n, double x, double y, double maxWidth)) \
   X(text_metrics, void, (TsSkiaSurface *s, const char *t, size_t n, double *out)) \
   X(transform, void, (TsSkiaSurface *s, double a, double b, double c, double d, double e, double f)) \
   X(set_transform, void, (TsSkiaSurface *s, double a, double b, double c, double d, double e, double f)) \
@@ -95,6 +99,7 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(paint_gradient, TsSkiaPaint *, (int32_t kind, const double *geometry, size_t n)) \
   X(paint_pattern, TsSkiaPaint *, (TsSkiaImage *image, int32_t repeat)) \
   X(paint_free, void, (TsSkiaPaint *paint)) \
+  X(paint_transform, void, (TsSkiaPaint *paint, const double *matrix)) \
   X(paint_stop, void, (TsSkiaPaint *paint, double offset, uint32_t colour)) \
   X(set_fill_paint, void, (TsSkiaSurface *s, TsSkiaPaint *paint)) \
   X(set_stroke_paint, void, (TsSkiaSurface *s, TsSkiaPaint *paint)) \
@@ -105,7 +110,18 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(image_height, int32_t, (TsSkiaImage *image)) \
   X(draw_image, void, (TsSkiaSurface *s, TsSkiaImage *i, double sx, double sy, double sw, double sh, double dx, double dy, double dw, double dh)) \
   X(put_pixels, void, (TsSkiaSurface *s, TsSkiaImage *i, double dx, double dy, double sx, double sy, double sw, double sh)) \
-  X(read_pixels, int32_t, (TsSkiaSurface *s, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out))
+  X(read_pixels, int32_t, (TsSkiaSurface *s, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out)) \
+  X(read_pixels_f16, int32_t, (TsSkiaSurface *s, int32_t x, int32_t y, int32_t w, int32_t h, void *out)) \
+  X(surface_offscreen, TsSkiaSurface *, (TsSkiaContext *c, int32_t w, int32_t h, int32_t raster, int32_t opaque)) \
+  X(surface_snapshot, TsSkiaImage *, (TsSkiaSurface *s)) \
+  X(surface_transfer, TsSkiaImage *, (TsSkiaSurface *s)) \
+  X(surface_show, void, (TsSkiaSurface *s, TsSkiaImage *image)) \
+  X(draw_surface, void, (TsSkiaSurface *s, TsSkiaSurface *from, double sx, double sy, double sw, double sh, double dx, double dy, double dw, double dh)) \
+  X(surface_encode, void *, (TsSkiaSurface *s, int32_t type, double quality)) \
+  X(data_size, size_t, (void *data)) \
+  X(data_bytes, const uint8_t *, (void *data)) \
+  X(data_free, void, (void *data)) \
+  X(image_derive, TsSkiaImage *, (TsSkiaContext *c, TsSkiaImage *image, double sx, double sy, double sw, double sh, int32_t w, int32_t h, int32_t flip, int32_t quality, int32_t premultiply))
 
 #define SKIA_MEMBER(name, ret, args) ret (*name) args;
 static struct {
@@ -120,6 +136,11 @@ static const char *skia_load_error;
 static char skia_dlerror[512];
 
 static void load_skia(void) {
+  const char *dawn = tsi_gpu_load();
+  if (dawn) {
+    skia_load_error = dawn;
+    return;
+  }
   const char *path = getenv("TSLLVM_SKIA_LIBRARY");
   void *library = dlopen(path && *path ? path : "libtsllvm_skia.so", RTLD_NOW | RTLD_LOCAL);
   if (!library) {
@@ -150,6 +171,9 @@ struct TsSkiaValue {
   int32_t kind;
   TsiSkiaKind type;
   TsSkiaValue *parent;
+  // The device a context draws on, where this runtime made it rather than
+  // the program: the shared context holds it for as long as it lives.
+  TsGpuValue *device;
   union {
     TsSkiaContext *context;
     TsSkiaSurface *surface;
@@ -165,6 +189,7 @@ static TsSkiaValue *new_skia(TsiSkiaKind type, TsSkiaValue *parent) {
   value->kind = TS_OBJ_SKIA;
   value->type = type;
   value->parent = parent;
+  value->device = NULL;
   if (parent) ts_skia_dup(parent);
   return value;
 }
@@ -178,6 +203,7 @@ void ts_skia_drop(TsSkiaValue *value) {
   switch (value->type) {
     case TSI_SKIA_CONTEXT:
       if (value->handle.context) skia.context_free(value->handle.context);
+      if (value->device) ts_gpu_drop(value->device);
       break;
     case TSI_SKIA_SURFACE:
       if (value->handle.surface) skia.surface_free(value->handle.surface);
@@ -203,21 +229,6 @@ static TsSkiaValue *require_skia(TsSkiaValue *value, TsiSkiaKind type) {
   if (!value || (void *)value == tsi_null || value->kind != TS_OBJ_SKIA || value->type != type) {
     tsi_throw_named("TypeError", "Expected a canvas of this kind");
   }
-  return value;
-}
-
-/// Skia's context, on the device the WebGPU surface already made. What is
-/// passed is a `GPUDevice` rather than anything of this file's, because
-/// there is one device and the program already has it.
-TsSkiaValue *ts_canvas_context(TsGpuValue *device) {
-  pthread_once(&skia_once, load_skia);
-  if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
-  void *instance = NULL, *handle = NULL, *queue = NULL;
-  tsi_gpu_device_parts(device, &instance, &handle, &queue);
-  TsSkiaContext *context = skia.context_new(instance, handle, queue);
-  if (!context) tsi_throw_dom("OperationError", "Skia could not use this WebGPU device");
-  TsSkiaValue *value = new_skia(TSI_SKIA_CONTEXT, NULL);
-  value->handle.context = context;
   return value;
 }
 
@@ -251,10 +262,12 @@ void ts_canvas_set_stroke(TsSkiaValue *s, double colour, double width) {
   skia.set_stroke(SURFACE(s), (uint32_t)colour, width);
 }
 
-void ts_canvas_set_font(TsSkiaValue *s, TsString *family, double size, double stretch) {
+void ts_canvas_set_font(TsSkiaValue *s, TsString *family, double size, double stretch,
+    double weight, double slant) {
   const char *text = family ? tsi_bytes(family) : "";
   size_t length = family ? (size_t)family->len : 0;
-  skia.set_font(SURFACE(s), text, length, size, (int32_t)stretch);
+  skia.set_font(SURFACE(s), text, length, size, (int32_t)stretch, (int32_t)weight,
+      (int32_t)slant);
 }
 
 void ts_canvas_set_text_style(TsSkiaValue *s, double letterSpacing, double wordSpacing,
@@ -289,9 +302,9 @@ void ts_canvas_fill_round_rect(TsSkiaValue *s, double x, double y, double w, dou
   skia.fill_round_rect(SURFACE(s), x, y, w, h, r);
 }
 
-void ts_canvas_fill_text(TsSkiaValue *s, TsString *text, double x, double y) {
+void ts_canvas_fill_text(TsSkiaValue *s, TsString *text, double x, double y, double maxWidth) {
   if (!text) return;
-  skia.fill_text(SURFACE(s), tsi_bytes(text), (size_t)text->len, x, y);
+  skia.fill_text(SURFACE(s), tsi_bytes(text), (size_t)text->len, x, y, maxWidth);
 }
 
 double ts_canvas_measure_text(TsSkiaValue *s, TsString *text) {
@@ -373,17 +386,45 @@ void ts_canvas_path_rect(TsSkiaValue *s, TsSkiaValue *p, double x, double y, dou
   skia.path_rect(surface_or_null(s), path_of(p), x, y, w, h);
 }
 
+/// Six or eight numbers out of a `Float64Array`, copied because a view's
+/// bytes carry no alignment of their own.
+static void numbers_of(TsArray *from, double *out, int64_t count, const char *what) {
+  if (!from || from->elem_size != (int64_t)sizeof(double) || from->len < count) {
+    tsi_throw_named("TypeError", what);
+  }
+  tsi_view_validate(from);
+  memcpy(out, from->data, (size_t)count * sizeof(double));
+}
+
 void ts_canvas_path_round_rect(TsSkiaValue *s, TsSkiaValue *p, double x, double y,
-    double w, double h, double radius) {
-  skia.path_round_rect(surface_or_null(s), path_of(p), x, y, w, h, radius);
+    double w, double h, TsArray *radii) {
+  double corners[8];
+  numbers_of(radii, corners, 8, "A rounded rectangle wants a Float64Array of eight radii");
+  skia.path_round_rect(surface_or_null(s), path_of(p), x, y, w, h, corners);
 }
 
 void ts_canvas_close_path(TsSkiaValue *s, TsSkiaValue *p) {
   skia.close_path(surface_or_null(s), path_of(p));
 }
 
-void ts_canvas_add_path(TsSkiaValue *s, TsSkiaValue *p, TsSkiaValue *other) {
-  skia.add_path(surface_or_null(s), path_of(p), path_of(other));
+void ts_canvas_add_path(TsSkiaValue *s, TsSkiaValue *p, TsSkiaValue *other, TsArray *matrix) {
+  double m[6];
+  const bool given = matrix && (void *)matrix != tsi_null;
+  if (given) numbers_of(matrix, m, 6, "A transform wants a Float64Array of six");
+  skia.add_path(surface_or_null(s), path_of(p), path_of(other), given ? m : NULL);
+}
+
+/// `new Path2D(d)` and `new Path2D(path)`: from SVG path data, or a copy.
+TsSkiaValue *ts_canvas_path_from(TsString *svg, TsSkiaValue *other) {
+  pthread_once(&skia_once, load_skia);
+  if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
+  TsSkiaPath *path = svg && (void *)svg != tsi_null
+      ? skia.path_from_svg(tsi_bytes(svg), (size_t)svg->len)
+      : skia.path_copy(path_of(other));
+  if (!path) tsi_throw_dom("OperationError", "Skia could not make a path");
+  TsSkiaValue *value = new_skia(TSI_SKIA_PATH, NULL);
+  value->handle.path = path;
+  return value;
 }
 
 void ts_canvas_fill_path(TsSkiaValue *s, TsSkiaValue *p, int32_t evenOdd) {
@@ -417,22 +458,23 @@ void ts_canvas_set_text_align(TsSkiaValue *s, double align, double baseline) {
   skia.set_text_align(SURFACE(s), align, baseline);
 }
 
-void ts_canvas_stroke_text(TsSkiaValue *s, TsString *text, double x, double y) {
+void ts_canvas_stroke_text(TsSkiaValue *s, TsString *text, double x, double y,
+    double maxWidth) {
   if (!text) return;
-  skia.stroke_text(SURFACE(s), tsi_bytes(text), (size_t)text->len, x, y);
+  skia.stroke_text(SURFACE(s), tsi_bytes(text), (size_t)text->len, x, y, maxWidth);
 }
 
 /// The seven numbers `TextMetrics` carries, written into an array the caller
 /// owns: one crossing rather than nine.
 void ts_canvas_text_metrics(TsSkiaValue *s, TsString *text, TsArray *out) {
-  if (!text || !out || out->elem_size != (int64_t)sizeof(double) || out->len < 7) {
-    tsi_throw_named("TypeError", "Text metrics want a Float64Array of seven");
+  if (!text || !out || out->elem_size != (int64_t)sizeof(double) || out->len < 12) {
+    tsi_throw_named("TypeError", "Text metrics want a Float64Array of twelve");
   }
   tsi_view_validate(out);
   // Through `memcpy` rather than a cast: a view's bytes carry no alignment
-  // of their own, and the seven numbers are copied into the caller's array
+  // of their own, and the twelve numbers are copied into the caller's array
   // the same way every other view is written.
-  double metrics[7] = {0};
+  double metrics[12] = {0};
   skia.text_metrics(SURFACE(s), tsi_bytes(text), (size_t)text->len, metrics);
   memcpy(out->data, metrics, sizeof metrics);
 }
@@ -581,6 +623,13 @@ TsSkiaValue *ts_canvas_pattern(TsSkiaValue *image, double repeat) {
   return value;
 }
 
+void ts_canvas_pattern_transform(TsSkiaValue *paint, TsArray *matrix) {
+  require_skia(paint, TSI_SKIA_PAINT);
+  double m[6];
+  numbers_of(matrix, m, 6, "A transform wants a Float64Array of six");
+  skia.paint_transform(paint->handle.paint, m);
+}
+
 static TsSkiaPaint *paint_or_null(TsSkiaValue *value) {
   if (!value || (void *)value == tsi_null) return NULL;
   return require_skia(value, TSI_SKIA_PAINT)->handle.paint;
@@ -665,4 +714,130 @@ double ts_canvas_read_pixels(TsSkiaValue *s, double x, double y, double width, d
     tsi_throw_named("TypeError", "That array does not hold this rectangle's pixels");
   }
   return skia.read_pixels(SURFACE(s), (int32_t)x, (int32_t)y, w, h, (uint8_t *)out->data);
+}
+
+// ---- the shared context, and canvases off the screen ---------------------
+
+/// The one Skia context this thread draws with, on a device this runtime
+/// made. `new OffscreenCanvas(w, h).getContext("2d")` answers on the spot,
+/// so the device is made the first time one is asked for, and every canvas
+/// after it, a window's included, is on the same one: an image one canvas
+/// made can only be drawn by another on the device that made it.
+///
+/// One a thread, because a Graphite recorder is not shared between threads
+/// and a worker drawing into its own `OffscreenCanvas` is the ordinary case.
+static _Thread_local TsSkiaValue *shared_context;
+
+TsSkiaValue *ts_canvas_shared_context(void) {
+  if (shared_context) {
+    ts_skia_dup(shared_context);
+    return shared_context;
+  }
+  pthread_once(&skia_once, load_skia);
+  if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
+  TsGpuValue *device = tsi_gpu_device_blocking("canvas");
+  void *instance = NULL, *handle = NULL, *queue = NULL;
+  tsi_gpu_device_parts(device, &instance, &handle, &queue);
+  TsSkiaContext *context = skia.context_new(instance, handle, queue);
+  if (!context) {
+    ts_gpu_drop(device);
+    tsi_throw_dom("OperationError", "Skia could not use the WebGPU device it was given");
+  }
+  TsSkiaValue *value = new_skia(TSI_SKIA_CONTEXT, NULL);
+  value->handle.context = context;
+  value->device = device;
+  // The thread's reference, which is never given back: the context lives as
+  // long as the thread that draws with it.
+  shared_context = value;
+  ts_skia_dup(value);
+  return value;
+}
+
+/// The device under a context this runtime made, which a window's surface
+/// is configured with so that it and every offscreen canvas share it.
+TsGpuValue *ts_canvas_context_device(TsSkiaValue *context) {
+  require_skia(context, TSI_SKIA_CONTEXT);
+  if (!context->device) tsi_throw_dom("InvalidStateError", "This canvas context has no device of its own");
+  ts_gpu_dup(context->device);
+  return context->device;
+}
+
+TsGpuValue *ts_canvas_context_adapter(TsSkiaValue *context) {
+  require_skia(context, TSI_SKIA_CONTEXT);
+  if (!context->device) tsi_throw_dom("InvalidStateError", "This canvas context has no device of its own");
+  return tsi_gpu_parent(context->device);
+}
+
+TsSkiaValue *ts_canvas_offscreen(TsSkiaValue *context, double width, double height,
+    int32_t raster, int32_t opaque) {
+  require_skia(context, TSI_SKIA_CONTEXT);
+  TsSkiaSurface *surface = skia.surface_offscreen(context->handle.context, (int32_t)width,
+      (int32_t)height, raster, opaque);
+  if (!surface) tsi_throw_dom("OperationError", "Skia could not make a canvas of that size");
+  TsSkiaValue *value = new_skia(TSI_SKIA_SURFACE, context);
+  value->handle.surface = surface;
+  return value;
+}
+
+static TsSkiaValue *image_value(TsSkiaImage *image, const char *why) {
+  if (!image) tsi_throw_dom("InvalidStateError", why);
+  TsSkiaValue *value = new_skia(TSI_SKIA_IMAGE, NULL);
+  value->handle.image = image;
+  return value;
+}
+
+TsSkiaValue *ts_canvas_snapshot(TsSkiaValue *s) {
+  return image_value(skia.surface_snapshot(SURFACE(s)), "This canvas has no pixels to take");
+}
+
+TsSkiaValue *ts_canvas_transfer(TsSkiaValue *s) {
+  return image_value(skia.surface_transfer(SURFACE(s)), "This canvas has no pixels to transfer");
+}
+
+void ts_canvas_show(TsSkiaValue *s, TsSkiaValue *image) {
+  TsSkiaImage *shown = NULL;
+  if (image && (void *)image != tsi_null) shown = require_skia(image, TSI_SKIA_IMAGE)->handle.image;
+  skia.surface_show(SURFACE(s), shown);
+}
+
+void ts_canvas_draw_canvas(TsSkiaValue *s, TsSkiaValue *from, double sx, double sy,
+    double sw, double sh, double dx, double dy, double dw, double dh) {
+  skia.draw_surface(SURFACE(s), SURFACE(from), sx, sy, sw, sh, dx, dy, dw, dh);
+}
+
+/// The canvas as a PNG, JPEG or WebP file's bytes.
+TsArray *ts_canvas_encode(TsSkiaValue *s, double type, double quality) {
+  void *data = skia.surface_encode(SURFACE(s), (int32_t)type, quality);
+  if (!data) tsi_throw_dom("EncodingError", "The canvas could not be encoded");
+  const size_t size = skia.data_size(data);
+  TsArray *out = ts_array_new(1, (int64_t)size, NULL);
+  memcpy(out->data, skia.data_bytes(data), size);
+  skia.data_free(data);
+  return out;
+}
+
+double ts_canvas_read_pixels_f16(TsSkiaValue *s, double x, double y, double width,
+    double height, TsArray *out) {
+  if (!out || out->elem_size != 2) {
+    tsi_throw_named("TypeError", "Reading half floats wants a Float16Array");
+  }
+  tsi_view_validate(out);
+  const int32_t w = (int32_t)width, h = (int32_t)height;
+  if (w <= 0 || h <= 0 || out->len < (int64_t)w * h * 4) {
+    tsi_throw_named("TypeError", "That array does not hold this rectangle's pixels");
+  }
+  return skia.read_pixels_f16(SURFACE(s), (int32_t)x, (int32_t)y, w, h, (void *)out->data);
+}
+
+/// `createImageBitmap`'s options applied: the source rectangle, the size it
+/// is drawn at, the flip and the resampling.
+TsSkiaValue *ts_canvas_image_derive(TsSkiaValue *context, TsSkiaValue *image, TsArray *crop,
+    double width, double height, double flip, double quality, double premultiply) {
+  require_skia(context, TSI_SKIA_CONTEXT);
+  require_skia(image, TSI_SKIA_IMAGE);
+  double rect[4];
+  numbers_of(crop, rect, 4, "A crop wants a Float64Array of four");
+  return image_value(skia.image_derive(context->handle.context, image->handle.image, rect[0],
+      rect[1], rect[2], rect[3], (int32_t)width, (int32_t)height, (int32_t)flip,
+      (int32_t)quality, (int32_t)premultiply), "That image could not be cropped or resized");
 }

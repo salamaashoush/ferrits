@@ -1,104 +1,184 @@
 // Canvas 2D, as the standard spells it, over Skia Graphite.
 //
-// What draws is the device the WebGPU surface already made, and what is drawn
-// into is the texture that surface acquired: `getContext(window)` below
-// configures the window's WebGPU context and hands its device to Skia, so a
-// program has one adapter, one device and one swapchain however many APIs it
-// draws with. `docs/design/canvas.md` is why that is the whole design.
+// Every canvas on a thread draws through one Skia context on one device:
+// `OffscreenCanvas` makes the device the first time it is asked for one, and
+// `getContext(window)` configures the window's WebGPU surface on the same
+// device, so an image one canvas made can be drawn by any other and a program
+// has one adapter, one device and one queue however many canvases it draws
+// into. `docs/design/canvas.md` is why that is the whole design.
 //
-// The surface here is the part that is built. A member of
-// `CanvasRenderingContext2D` that is not on this class yet is an error
-// naming it, which is the same answer the compiler gives for a member of any
-// other surface it has not reached.
+// The pinned `html.idl` is what this is held to: the gate's `canvas` group
+// writes a program naming every member the standard declares for the 2D
+// context, `OffscreenCanvas`, `ImageData`, `ImageBitmap` and the rest, and the
+// compiler checks it against this file.
 
 import * as raw from "tsllvm:canvas/raw";
-import { gpu, GPUTextureUsage, type GPUCanvasContext, type GPUDevice,
+import { GPUAdapterInfo, GPUDevice, GPUTextureUsage, gpu, type GPUCanvasContext,
   type GPUTexture } from "tsllvm:webgpu";
 import type { Window } from "tsllvm:window";
+import { parseColour, serialiseColour } from "./colour.ts";
+import { parseFont, type Font } from "./font.ts";
 
-/// A CSS colour as the number Skia holds, which is `AARRGGBB`.
-///
-/// The standard's `fillStyle` is a string, and a string is what a program
-/// writes; parsing it here rather than in the shim keeps one spelling of the
-/// rules and keeps the boundary numeric.
-function colour(value: string): number {
-  const text = value.trim().toLowerCase();
-  if (text.startsWith("#")) {
-    const hex = text.slice(1);
-    if (hex.length === 3 || hex.length === 4) {
-      let out = hex.length === 4 ? Number.parseInt(hex[3]!.repeat(2), 16) : 255;
-      out = (out * 0x1000000)
-        + Number.parseInt(hex[0]!.repeat(2), 16) * 0x10000
-        + Number.parseInt(hex[1]!.repeat(2), 16) * 0x100
-        + Number.parseInt(hex[2]!.repeat(2), 16);
-      return out;
-    }
-    if (hex.length === 6 || hex.length === 8) {
-      const alpha = hex.length === 8 ? Number.parseInt(hex.slice(6, 8), 16) : 255;
-      return alpha * 0x1000000 + Number.parseInt(hex.slice(0, 6), 16);
-    }
-  }
-  const call = text.match(/^rgba?\(([^)]*)\)$/);
-  if (call !== null) {
-    const parts = call[1]!.split(",").map(p => Number.parseFloat(p.trim()));
-    const r = Math.max(0, Math.min(255, Math.round(parts[0] ?? 0)));
-    const g = Math.max(0, Math.min(255, Math.round(parts[1] ?? 0)));
-    const b = Math.max(0, Math.min(255, Math.round(parts[2] ?? 0)));
-    const a = Math.max(0, Math.min(255, Math.round((parts[3] ?? 1) * 255)));
-    return a * 0x1000000 + r * 0x10000 + g * 0x100 + b;
-  }
-  const named = NAMED[text];
-  if (named !== undefined) return named;
-  // What the standard says of a value it cannot parse: the style is left as
-  // it was, which the caller does by keeping the old number.
-  return -1;
-}
+/// The default `font`, which every context starts with and `reset()` and a
+/// resize go back to.
+const DEFAULT_FONT = "10px sans-serif";
 
-const NAMED: Record<string, number> = {
-  black: 0xff000000, white: 0xffffffff, red: 0xffff0000, green: 0xff008000,
-  blue: 0xff0000ff, yellow: 0xffffff00, cyan: 0xff00ffff, magenta: 0xffff00ff,
-  gray: 0xff808080, grey: 0xff808080, orange: 0xffffa500, purple: 0xff800080,
-  transparent: 0x00000000,
-};
-
-/// The font shorthand's size and family, which is as much of it as this
-/// reads today: `"32px Inter"` is thirty-two pixels of Inter.
-function parseFont(value: string): { size: number; family: string } {
-  // Read rather than matched: a group with a count in it needs a
-  // backtracking stack, which this compiler's regular expressions do not
-  // have, and the shorthand is simple enough to walk.
-  const at = value.indexOf("px");
-  if (at < 0) return { size: 16, family: "" };
-  const words = value.slice(0, at).trim().split(" ");
-  const size = Number.parseFloat(words[words.length - 1] ?? "");
-  const family = value.slice(at + 2).trim();
-  return { size: Number.isFinite(size) ? size : 16, family };
-}
-
-/// A CSS length in pixels, which is what every one of the text properties
-/// takes. A value the grammar does not allow leaves the property alone,
-/// which is what `NaN` says to the caller.
-function cssLength(value: string): number {
+/// A CSS length in pixels, which is what `letterSpacing` and `wordSpacing`
+/// take. A value the grammar does not allow leaves the property alone, which
+/// is what `NaN` says to the caller.
+function cssLength(value: string, base: number): number {
   const text = value.trim().toLowerCase();
   if (text === "normal") return 0;
   const n = Number.parseFloat(text);
   if (!Number.isFinite(n)) return Number.NaN;
-  if (text.endsWith("em")) return Number.NaN;  // needs the font, which is not read yet
+  if (text.endsWith("px") || text === "0") return n;
+  if (text.endsWith("rem") || text.endsWith("em")) return n * base;
+  if (text.endsWith("pt")) return n * 4 / 3;
+  return Number.NaN;
+}
+
+function domError(name: string, message: string): Error {
+  return new Error(name + ": " + message);
+}
+
+/// `[EnforceRange] unsigned long long`, which a width and a height are.
+function enforceRange(value: number, what: string): number {
+  if (!Number.isFinite(value)) throw new TypeError(what + " is not a finite number");
+  const n = Math.trunc(value);
+  if (n < 0 || n > Number.MAX_SAFE_INTEGER) throw new TypeError(what + " is out of range");
   return n;
 }
 
-export class CanvasRenderingContext2D {
+/// `DOMMatrix2DInit`, which the transform members, `Path2D.addPath` and
+/// `CanvasPattern.setTransform` take.
+export interface DOMMatrix2DInit {
+  a?: number; b?: number; c?: number; d?: number; e?: number; f?: number;
+  m11?: number; m12?: number; m21?: number; m22?: number; m41?: number; m42?: number;
+}
+
+/// The six numbers a `DOMMatrix2DInit` comes to, in the standard's order,
+/// with the check that `a` and `m11` and the rest agree where both are given.
+function matrixOf(init: DOMMatrix2DInit): Float64Array {
+  const pick = (short: number | undefined, long: number | undefined, fallback: number,
+      name: string): number => {
+    if (short !== undefined && long !== undefined && short !== long
+        && !(Number.isNaN(short) && Number.isNaN(long))) {
+      throw new TypeError("DOMMatrix2DInit gives " + name + " two different values");
+    }
+    return short ?? long ?? fallback;
+  };
+  return new Float64Array([
+    pick(init.a, init.m11, 1, "a"), pick(init.b, init.m12, 0, "b"),
+    pick(init.c, init.m21, 0, "c"), pick(init.d, init.m22, 1, "d"),
+    pick(init.e, init.m41, 0, "e"), pick(init.f, init.m42, 0, "f"),
+  ]);
+}
+
+function finiteMatrix(m: Float64Array): boolean {
+  for (let i = 0; i < 6; i++) if (!Number.isFinite(m[i]!)) return false;
+  return true;
+}
+
+export interface DOMPointInit {
+  x?: number; y?: number; z?: number; w?: number;
+}
+
+/// `roundRect`'s radii, resolved the way the standard resolves them: one to
+/// four of them, each a number or a point, spread over the four corners and
+/// written as eight numbers, an x and a y a corner from the upper left
+/// clockwise. Null where one is not finite, which draws nothing.
+function radiiOf(radii: number | DOMPointInit | (number | DOMPointInit)[]): Float64Array | null {
+  const list: (number | DOMPointInit)[] = [];
+  if (Array.isArray(radii)) {
+    for (const r of radii) list.push(r);
+  } else {
+    list.push(radii);
+  }
+  if (list.length < 1 || list.length > 4) {
+    throw new RangeError("roundRect takes one to four radii, not " + list.length);
+  }
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const r of list) {
+    let x: number, y: number;
+    if (typeof r === "number") {
+      x = r;
+      y = r;
+    } else {
+      x = r.x ?? 0;
+      y = r.y ?? 0;
+    }
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    if (x < 0 || y < 0) throw new RangeError("a roundRect radius is negative");
+    xs.push(x);
+    ys.push(y);
+  }
+  // One radius is every corner; two are the diagonals; three are the upper
+  // left, the pair across, and the lower right.
+  const order: number[] = list.length === 1 ? [0, 0, 0, 0]
+    : list.length === 2 ? [0, 1, 0, 1]
+    : list.length === 3 ? [0, 1, 2, 1]
+    : [0, 1, 2, 3];
+  const out = new Float64Array(8);
+  for (let corner = 0; corner < 4; corner++) {
+    out[corner * 2] = xs[order[corner]!]!;
+    out[corner * 2 + 1] = ys[order[corner]!]!;
+  }
+  return out;
+}
+
+export interface CanvasRenderingContext2DSettings {
+  alpha?: boolean;
+  desynchronized?: boolean;
+  colorSpace?: PredefinedColorSpace;
+  colorType?: CanvasColorType;
+  willReadFrequently?: boolean;
+}
+
+/// The settings a context was made with, every one of them filled in, which
+/// is what `getContextAttributes` answers.
+function settledSettings(given: CanvasRenderingContext2DSettings | null | undefined):
+    CanvasRenderingContext2DSettings {
+  const settings: CanvasRenderingContext2DSettings = {
+    alpha: given?.alpha ?? true,
+    desynchronized: given?.desynchronized ?? false,
+    colorSpace: given?.colorSpace ?? "srgb",
+    colorType: given?.colorType ?? "unorm8",
+    willReadFrequently: given?.willReadFrequently ?? false,
+  };
+  // The two this build draws in one way only are refused by name rather than
+  // drawn in the other: a wide-gamut canvas drawn as sRGB would be a
+  // different picture with no error to say so.
+  if (settings.colorSpace !== "srgb") {
+    throw domError("NotSupportedError",
+      "a canvas in " + settings.colorSpace + " is not built; this build draws in srgb");
+  }
+  if (settings.colorType !== "unorm8") {
+    throw domError("NotSupportedError",
+      "a canvas of " + settings.colorType + " pixels is not built; this build draws in unorm8");
+  }
+  return settings;
+}
+
+/// The 2D drawing state and every member the standard gives a context, which
+/// `CanvasRenderingContext2D` and `OffscreenCanvasRenderingContext2D` both
+/// are: the two differ only in what `canvas` answers.
+class CanvasContextState {
   private _fill = 0xff000000;
   private _stroke = 0xff000000;
+  // The last string each style was set from, so that setting the same one
+  // again, which a draw loop does every frame, parses nothing.
+  private _fillSource = "#000000";
+  private _strokeSource = "#000000";
   private _lineWidth = 1;
-  private _font = "10px sans-serif";
+  private _font: Font = parseFont(DEFAULT_FONT, 10)!;
   private _lineCap: CanvasLineCap = "butt";
   private _lineJoin: CanvasLineJoin = "miter";
   private _miterLimit = 10;
   private _alpha = 1;
   private _align: CanvasTextAlign = "start";
   private _baseline: CanvasTextBaseline = "alphabetic";
-  private _metrics = new Float64Array(7);
+  private _metrics = new Float64Array(12);
   private _matrix = new Float64Array(6);
   private _fillPaint: CanvasGradient | CanvasPattern | null = null;
   private _strokePaint: CanvasGradient | CanvasPattern | null = null;
@@ -119,7 +199,8 @@ export class CanvasRenderingContext2D {
   private _caps: CanvasFontVariantCaps = "normal";
   private _stretch: CanvasFontStretch = "normal";
   private _rendering: CanvasTextRendering = "auto";
-  private _lang = "";
+  private _lang = "inherit";
+  private readonly _settings: CanvasRenderingContext2DSettings;
   _handle: SkiaValue;
 
   /// The defaults go onto the canvas rather than only into the fields.
@@ -127,16 +208,18 @@ export class CanvasRenderingContext2D {
   /// of the platform's default family where the standard says ten, so a
   /// program that never assigns `font` used to read one size and draw
   /// another.
-  constructor(handle: SkiaValue) {
+  constructor(handle: SkiaValue, settings: CanvasRenderingContext2DSettings) {
     this._handle = handle;
+    this._settings = settings;
     this._retarget(handle);
   }
 
-  /// The same context over the next frame's canvas.
+  /// The same context over another surface: the next frame's, or a resized
+  /// canvas's.
   ///
   /// A page's context outlives its frames and keeps its state, so this one
   /// does too: the handle is replaced and every property is written onto the
-  /// new canvas, rather than the program getting a fresh context whose fill
+  /// new surface, rather than the program getting a fresh context whose fill
   /// style has silently gone back to black.
   _retarget(handle: SkiaValue): void {
     this._handle = handle;
@@ -144,11 +227,10 @@ export class CanvasRenderingContext2D {
     raw.setStroke(handle, this._stroke, this._lineWidth);
     raw.setLineStyle(handle, CAP[this._lineCap] ?? 0, JOIN[this._lineJoin] ?? 0, this._miterLimit);
     raw.setAlpha(handle, this._alpha);
-    raw.setTextAlign(handle, ALIGN[this._align] ?? 0, BASELINE[this._baseline] ?? 3);
-    const font = parseFont(this._font);
-    raw.setFont(handle, font.family, font.size, STRETCH[this._stretch] ?? 5);
+    raw.setTextAlign(handle, ALIGN[this._align] ?? 3, BASELINE[this._baseline] ?? 3);
+    this._applyFont();
     this._textStyle();
-    if (this._lang !== "") raw.setLang(handle, this._lang);
+    if (this._lang !== "inherit") raw.setLang(handle, this._lang);
     raw.setComposite(handle, COMPOSITE[this._composite] ?? 0);
     raw.setShadow(handle, this._shadowColour, this._shadowBlur, this._shadowX, this._shadowY);
     if (this._dash.length > 0) raw.setLineDash(handle, this._dash, this._dashOffset);
@@ -158,17 +240,67 @@ export class CanvasRenderingContext2D {
     if (this._strokePaint !== null) raw.setStrokePaint(handle, this._strokePaint._handle);
   }
 
+  /// Every property back to its default, onto whichever surface the context
+  /// now draws into. `reset()` and a resized canvas both come here.
+  _defaults(handle: SkiaValue): void {
+    this._fill = 0xff000000;
+    this._stroke = 0xff000000;
+    this._fillSource = "#000000";
+    this._strokeSource = "#000000";
+    this._lineWidth = 1;
+    this._font = parseFont(DEFAULT_FONT, 10)!;
+    this._lineCap = "butt";
+    this._lineJoin = "miter";
+    this._miterLimit = 10;
+    this._alpha = 1;
+    this._align = "start";
+    this._baseline = "alphabetic";
+    this._fillPaint = null;
+    this._strokePaint = null;
+    this._dash = new Float64Array(0);
+    this._dashOffset = 0;
+    this._composite = "source-over";
+    this._shadowColour = 0;
+    this._shadowBlur = 0;
+    this._shadowX = 0;
+    this._shadowY = 0;
+    this._smoothing = true;
+    this._quality = "low";
+    this._filter = "none";
+    this._letterSpacing = "0px";
+    this._wordSpacing = "0px";
+    this._direction = "inherit";
+    this._kerning = "auto";
+    this._caps = "normal";
+    this._stretch = "normal";
+    this._rendering = "auto";
+    this._lang = "inherit";
+    this._retarget(handle);
+  }
+
+  getContextAttributes(): CanvasRenderingContext2DSettings {
+    return {
+      alpha: this._settings.alpha, desynchronized: this._settings.desynchronized,
+      colorSpace: this._settings.colorSpace, colorType: this._settings.colorType,
+      willReadFrequently: this._settings.willReadFrequently,
+    };
+  }
+
+  // ---- styles -----------------------------------------------------------
+
   get fillStyle(): string | CanvasGradient | CanvasPattern {
     if (this._fillPaint !== null) return this._fillPaint;
-    return "#" + (this._fill & 0xffffff).toString(16).padStart(6, "0");
+    return serialiseColour(this._fill);
   }
   set fillStyle(value: string | CanvasGradient | CanvasPattern) {
     if (typeof value === "string") {
-      const parsed = colour(value);
+      if (this._fillPaint === null && value === this._fillSource) return;
+      const parsed = parseColour(value);
       // What the standard says of a value it cannot parse: the style stays
       // as it was, gradient and all.
       if (parsed < 0) return;
       this._fillPaint = null;
+      this._fillSource = value;
       this._fill = parsed;
       raw.setFill(this._handle, parsed);
       return;
@@ -179,13 +311,15 @@ export class CanvasRenderingContext2D {
 
   get strokeStyle(): string | CanvasGradient | CanvasPattern {
     if (this._strokePaint !== null) return this._strokePaint;
-    return "#" + (this._stroke & 0xffffff).toString(16).padStart(6, "0");
+    return serialiseColour(this._stroke);
   }
   set strokeStyle(value: string | CanvasGradient | CanvasPattern) {
     if (typeof value === "string") {
-      const parsed = colour(value);
+      if (this._strokePaint === null && value === this._strokeSource) return;
+      const parsed = parseColour(value);
       if (parsed < 0) return;
       this._strokePaint = null;
+      this._strokeSource = value;
       this._stroke = parsed;
       raw.setStroke(this._handle, parsed, this._lineWidth);
       return;
@@ -194,6 +328,34 @@ export class CanvasRenderingContext2D {
     raw.setStrokePaint(this._handle, value._handle);
   }
 
+  createLinearGradient(x0: number, y0: number, x1: number, y1: number): CanvasGradient {
+    return new CanvasGradient(raw.gradient(0, new Float64Array([x0, y0, x1, y1])));
+  }
+
+  createRadialGradient(x0: number, y0: number, r0: number, x1: number, y1: number,
+      r1: number): CanvasGradient {
+    if (r0 < 0 || r1 < 0) throw domError("IndexSizeError", "a gradient radius is negative");
+    return new CanvasGradient(raw.gradient(1, new Float64Array([x0, y0, r0, x1, y1, r1])));
+  }
+
+  createConicGradient(startAngle: number, x: number, y: number): CanvasGradient {
+    return new CanvasGradient(raw.gradient(2, new Float64Array([startAngle, x, y])));
+  }
+
+  /// A pattern over an image, which for a canvas is the canvas as it is now:
+  /// drawing into it afterwards changes nothing the pattern shows.
+  createPattern(image: CanvasImageSource, repetition: string | null): CanvasPattern | null {
+    const mode = REPEAT[repetition === null || repetition === "" ? "repeat" : repetition];
+    if (mode === undefined) {
+      throw domError("SyntaxError", String(repetition) + " is not a repetition");
+    }
+    const handle = imageHandle(image);
+    if (handle === null) return null;
+    return new CanvasPattern(raw.pattern(handle, mode));
+  }
+
+  // ---- line styles ------------------------------------------------------
+
   get lineWidth(): number { return this._lineWidth; }
   set lineWidth(value: number) {
     if (!(value > 0) || !Number.isFinite(value)) return;
@@ -201,199 +363,38 @@ export class CanvasRenderingContext2D {
     raw.setStroke(this._handle, this._stroke, value);
   }
 
-  get font(): string { return this._font; }
-  set font(value: string) {
-    const parsed = parseFont(value);
-    this._font = value;
-    raw.setFont(this._handle, parsed.family, parsed.size, STRETCH[this._stretch] ?? 5);
-  }
-
-  clearRect(x: number, y: number, width: number, height: number): void {
-    raw.clearRect(this._handle, x, y, width, height);
-  }
-
-  fillRect(x: number, y: number, width: number, height: number): void {
-    raw.fillRect(this._handle, x, y, width, height);
-  }
-
-  strokeRect(x: number, y: number, width: number, height: number): void {
-    raw.strokeRect(this._handle, x, y, width, height);
-  }
-
-  fillText(text: string, x: number, y: number): void {
-    raw.fillText(this._handle, text, x, y);
-  }
-
-  measureText(text: string): TextMetrics {
-    raw.textMetrics(this._handle, text, this._metrics);
-    // A copy, because the next call writes the same array and a program may
-    // keep what it measured.
-    return new TextMetrics(this._metrics.slice());
-  }
-
-  save(): void { raw.save(this._handle); }
-  restore(): void { raw.restore(this._handle); }
-  translate(x: number, y: number): void { raw.translate(this._handle, x, y); }
-  rotate(angle: number): void { raw.rotate(this._handle, angle); }
-  scale(x: number, y: number): void { raw.scale(this._handle, x, y); }
-
-  strokeText(text: string, x: number, y: number): void {
-    raw.strokeText(this._handle, text, x, y);
-  }
-
-  get globalAlpha(): number { return this._alpha; }
-  set globalAlpha(value: number) {
-    if (value >= 0 && value <= 1) {
-      this._alpha = value;
-      raw.setAlpha(this._handle, value);
-    }
-  }
-
   get lineCap(): CanvasLineCap { return this._lineCap; }
   set lineCap(value: CanvasLineCap) {
+    if (CAP[value] === undefined) return;
     this._lineCap = value;
     raw.setLineStyle(this._handle, CAP[value] ?? 0, JOIN[this._lineJoin] ?? 0, this._miterLimit);
   }
 
   get lineJoin(): CanvasLineJoin { return this._lineJoin; }
   set lineJoin(value: CanvasLineJoin) {
+    if (JOIN[value] === undefined) return;
     this._lineJoin = value;
     raw.setLineStyle(this._handle, CAP[this._lineCap] ?? 0, JOIN[value] ?? 0, this._miterLimit);
   }
 
   get miterLimit(): number { return this._miterLimit; }
   set miterLimit(value: number) {
-    if (value > 0) {
-      this._miterLimit = value;
-      raw.setLineStyle(this._handle, CAP[this._lineCap] ?? 0, JOIN[this._lineJoin] ?? 0, value);
-    }
+    if (!(value > 0) || !Number.isFinite(value)) return;
+    this._miterLimit = value;
+    raw.setLineStyle(this._handle, CAP[this._lineCap] ?? 0, JOIN[this._lineJoin] ?? 0, value);
   }
-
-  get textAlign(): CanvasTextAlign { return this._align; }
-  set textAlign(value: CanvasTextAlign) {
-    this._align = value;
-    raw.setTextAlign(this._handle, ALIGN[value] ?? 0, BASELINE[this._baseline] ?? 3);
-  }
-
-  get textBaseline(): CanvasTextBaseline { return this._baseline; }
-  set textBaseline(value: CanvasTextBaseline) {
-    this._baseline = value;
-    raw.setTextAlign(this._handle, ALIGN[this._align] ?? 0, BASELINE[value] ?? 3);
-  }
-
-  // ---- paths ----------------------------------------------------------
-
-  beginPath(): void { raw.beginPath(this._handle); }
-  moveTo(x: number, y: number): void { raw.moveTo(this._handle, null, x, y); }
-  lineTo(x: number, y: number): void { raw.lineTo(this._handle, null, x, y); }
-
-  quadraticCurveTo(cx: number, cy: number, x: number, y: number): void {
-    raw.quadTo(this._handle, null, cx, cy, x, y);
-  }
-
-  bezierCurveTo(c1x: number, c1y: number, c2x: number, c2y: number, x: number, y: number): void {
-    raw.cubicTo(this._handle, null, c1x, c1y, c2x, c2y, x, y);
-  }
-
-  arcTo(x1: number, y1: number, x2: number, y2: number, radius: number): void {
-    raw.arcTo(this._handle, null, x1, y1, x2, y2, radius);
-  }
-
-  arc(x: number, y: number, radius: number, start: number, end: number,
-      counterclockwise: boolean = false): void {
-    raw.arc(this._handle, null, x, y, radius, start, end, counterclockwise);
-  }
-
-  ellipse(x: number, y: number, radiusX: number, radiusY: number, rotation: number,
-      start: number, end: number, counterclockwise: boolean = false): void {
-    raw.ellipse(this._handle, null, x, y, radiusX, radiusY, rotation, start, end,
-      counterclockwise);
-  }
-
-  rect(x: number, y: number, width: number, height: number): void {
-    raw.pathRect(this._handle, null, x, y, width, height);
-  }
-
-  roundRect(x: number, y: number, width: number, height: number, radii: number = 0): void {
-    raw.pathRoundRect(this._handle, null, x, y, width, height, radii);
-  }
-
-  closePath(): void { raw.closePath(this._handle, null); }
-
-  fill(pathOrRule?: Path2D | CanvasFillRule, rule?: CanvasFillRule): void {
-    if (pathOrRule instanceof Path2D) {
-      raw.fillPath(this._handle, pathOrRule._handle, rule === "evenodd");
-    } else {
-      raw.fillPath(this._handle, null, pathOrRule === "evenodd");
-    }
-  }
-
-  stroke(path?: Path2D): void {
-    raw.strokePath(this._handle, path === undefined ? null : path._handle);
-  }
-
-  clip(pathOrRule?: Path2D | CanvasFillRule, rule?: CanvasFillRule): void {
-    if (pathOrRule instanceof Path2D) {
-      raw.clipPath(this._handle, pathOrRule._handle, rule === "evenodd");
-    } else {
-      raw.clipPath(this._handle, null, pathOrRule === "evenodd");
-    }
-  }
-
-  isPointInPath(path: Path2D, x: number, y: number, rule?: CanvasFillRule): boolean;
-  isPointInPath(x: number, y: number, rule?: CanvasFillRule): boolean;
-  isPointInPath(pathOrX: Path2D | number, xOrY: number, yOrRule?: number | CanvasFillRule,
-      rule?: CanvasFillRule): boolean {
-    if (pathOrX instanceof Path2D) {
-      const y = typeof yOrRule === "number" ? yOrRule : 0;
-      return raw.pointInPath(this._handle, pathOrX._handle, xOrY, y, rule === "evenodd") !== 0;
-    }
-    return raw.pointInPath(this._handle, null, pathOrX, xOrY, yOrRule === "evenodd") !== 0;
-  }
-
-  isPointInStroke(path: Path2D, x: number, y: number): boolean;
-  isPointInStroke(x: number, y: number): boolean;
-  isPointInStroke(pathOrX: Path2D | number, xOrY: number, y?: number): boolean {
-    if (pathOrX instanceof Path2D) {
-      return raw.pointInStroke(this._handle, pathOrX._handle, xOrY, y ?? 0) !== 0;
-    }
-    return raw.pointInStroke(this._handle, null, pathOrX, xOrY) !== 0;
-  }
-
-  // ---- the transform ---------------------------------------------------
-
-  transform(a: number, b: number, c: number, d: number, e: number, f: number): void {
-    raw.transform(this._handle, a, b, c, d, e, f);
-  }
-
-  setTransform(a: number | DOMMatrix = 1, b: number = 0, c: number = 0, d: number = 1,
-      e: number = 0, f: number = 0): void {
-    if (typeof a === "number") raw.setTransform(this._handle, a, b, c, d, e, f);
-    else raw.setTransform(this._handle, a.a, a.b, a.c, a.d, a.e, a.f);
-  }
-
-  resetTransform(): void { raw.resetTransform(this._handle); }
-
-  getTransform(): DOMMatrix {
-    raw.getTransform(this._handle, this._matrix);
-    const m = this._matrix;
-    return new DOMMatrix([m[0]!, m[1]!, m[2]!, m[3]!, m[4]!, m[5]!]);
-  }
-
-  // ---- dashes, compositing and shadows ---------------------------------
 
   /// The dash pattern, which the standard doubles when it is given an odd
   /// number of segments: `[5]` means five on and five off.
   setLineDash(segments: number[]): void {
-    const odd = segments.length % 2 === 1;
-    const out = new Float64Array(odd ? segments.length * 2 : segments.length);
-    for (let i = 0; i < out.length; i++) {
-      const value = segments[i % segments.length]!;
+    for (const value of segments) {
       // A negative or infinite segment leaves the pattern alone, rather than
       // drawing something the standard does not describe.
       if (!(value >= 0) || !Number.isFinite(value)) return;
-      out[i] = value;
     }
+    const odd = segments.length % 2 === 1;
+    const out = new Float64Array(odd ? segments.length * 2 : segments.length);
+    for (let i = 0; i < out.length; i++) out[i] = segments[i % segments.length]!;
     this._dash = out;
     raw.setLineDash(this._handle, out.length > 0 ? out : null, this._dashOffset);
   }
@@ -411,6 +412,122 @@ export class CanvasRenderingContext2D {
     raw.setLineDash(this._handle, this._dash.length > 0 ? this._dash : null, value);
   }
 
+  // ---- text styles ------------------------------------------------------
+
+  get font(): string { return this._font.text; }
+  set font(value: string) {
+    const parsed = parseFont(value, 10);
+    if (parsed === null) return;
+    this._font = parsed;
+    // The shorthand sets the variant and the stretch it names, and resets
+    // the ones it leaves out, which is what a CSS shorthand does.
+    this._caps = parsed.smallCaps ? "small-caps" : "normal";
+    this._stretch = parsed.stretch as CanvasFontStretch;
+    this._applyFont();
+    this._textStyle();
+  }
+
+  private _applyFont(): void {
+    const f = this._font;
+    raw.setFont(this._handle, f.families, f.size, STRETCH[this._stretch] ?? 5, f.weight, f.slant);
+  }
+
+  /// The six text properties the shaper reads, as one crossing: a page sets
+  /// these far more often than it draws.
+  private _textStyle(): void {
+    const size = this._font.size;
+    raw.setTextStyle(this._handle,
+      cssLength(this._letterSpacing, size) || 0,
+      cssLength(this._wordSpacing, size) || 0,
+      this._direction === "rtl" ? 1 : 0,
+      this._kerning === "none" ? 0 : 1,
+      CAPS[this._caps] ?? 0,
+      RENDERING[this._rendering] ?? 0);
+  }
+
+  get textAlign(): CanvasTextAlign { return this._align; }
+  set textAlign(value: CanvasTextAlign) {
+    if (ALIGN[value] === undefined) return;
+    this._align = value;
+    raw.setTextAlign(this._handle, ALIGN[value] ?? 3, BASELINE[this._baseline] ?? 3);
+  }
+
+  get textBaseline(): CanvasTextBaseline { return this._baseline; }
+  set textBaseline(value: CanvasTextBaseline) {
+    if (BASELINE[value] === undefined) return;
+    this._baseline = value;
+    raw.setTextAlign(this._handle, ALIGN[this._align] ?? 3, BASELINE[value] ?? 3);
+  }
+
+  get letterSpacing(): string { return this._letterSpacing; }
+  set letterSpacing(value: string) {
+    if (Number.isNaN(cssLength(value, this._font.size))) return;
+    this._letterSpacing = value;
+    this._textStyle();
+  }
+
+  get wordSpacing(): string { return this._wordSpacing; }
+  set wordSpacing(value: string) {
+    if (Number.isNaN(cssLength(value, this._font.size))) return;
+    this._wordSpacing = value;
+    this._textStyle();
+  }
+
+  get direction(): CanvasDirection { return this._direction; }
+  set direction(value: CanvasDirection) {
+    if (value !== "ltr" && value !== "rtl" && value !== "inherit") return;
+    this._direction = value;
+    this._textStyle();
+  }
+
+  get fontKerning(): CanvasFontKerning { return this._kerning; }
+  set fontKerning(value: CanvasFontKerning) {
+    if (value !== "auto" && value !== "normal" && value !== "none") return;
+    this._kerning = value;
+    this._textStyle();
+  }
+
+  get fontVariantCaps(): CanvasFontVariantCaps { return this._caps; }
+  set fontVariantCaps(value: CanvasFontVariantCaps) {
+    if (CAPS[value] === undefined) return;
+    this._caps = value;
+    this._textStyle();
+  }
+
+  get textRendering(): CanvasTextRendering { return this._rendering; }
+  set textRendering(value: CanvasTextRendering) {
+    if (RENDERING[value] === undefined) return;
+    this._rendering = value;
+    this._textStyle();
+  }
+
+  /// A property of the face rather than of the drawing, so it goes through
+  /// the font match rather than through the shaper.
+  get fontStretch(): CanvasFontStretch { return this._stretch; }
+  set fontStretch(value: CanvasFontStretch) {
+    if (STRETCH[value] === undefined) return;
+    this._stretch = value;
+    this._applyFont();
+  }
+
+  /// `inherit` means the language of the document, which a canvas with no
+  /// document takes to be the host's.
+  get lang(): string { return this._lang; }
+  set lang(value: string) {
+    this._lang = value;
+    raw.setLang(this._handle, value === "inherit" ? "" : value);
+  }
+
+  // ---- compositing, shadows, filters and smoothing -----------------------
+
+  get globalAlpha(): number { return this._alpha; }
+  set globalAlpha(value: number) {
+    if (value >= 0 && value <= 1) {
+      this._alpha = value;
+      raw.setAlpha(this._handle, value);
+    }
+  }
+
   get globalCompositeOperation(): GlobalCompositeOperation { return this._composite; }
   set globalCompositeOperation(value: GlobalCompositeOperation) {
     const mode = COMPOSITE[value];
@@ -419,11 +536,9 @@ export class CanvasRenderingContext2D {
     raw.setComposite(this._handle, mode);
   }
 
-  get shadowColor(): string {
-    return "#" + (this._shadowColour & 0xffffff).toString(16).padStart(6, "0");
-  }
+  get shadowColor(): string { return serialiseColour(this._shadowColour); }
   set shadowColor(value: string) {
-    const parsed = colour(value);
+    const parsed = parseColour(value);
     if (parsed < 0) return;
     this._shadowColour = parsed;
     this._shadow();
@@ -455,44 +570,6 @@ export class CanvasRenderingContext2D {
       this._shadowY);
   }
 
-  /// Everything back as it started: the pixels, the state and the path.
-  reset(): void {
-    raw.reset(this._handle);
-    this._fill = 0xff000000;
-    this._stroke = 0xff000000;
-    this._lineWidth = 1;
-    this._font = "10px sans-serif";
-    this._lineCap = "butt";
-    this._lineJoin = "miter";
-    this._miterLimit = 10;
-    this._alpha = 1;
-    this._align = "start";
-    this._baseline = "alphabetic";
-    this._fillPaint = null;
-    this._strokePaint = null;
-    this._dash = new Float64Array(0);
-    this._dashOffset = 0;
-    this._composite = "source-over";
-    this._shadowColour = 0;
-    this._shadowBlur = 0;
-    this._shadowX = 0;
-    this._shadowY = 0;
-    this._smoothing = true;
-    this._quality = "low";
-    this._filter = "none";
-    this._letterSpacing = "0px";
-    this._wordSpacing = "0px";
-    this._direction = "inherit";
-    this._kerning = "auto";
-    this._caps = "normal";
-    this._stretch = "normal";
-    this._rendering = "auto";
-    this._lang = "";
-    // The defaults go back onto the canvas as well as into the fields, the
-    // same way a new context puts them there.
-    this._retarget(this._handle);
-  }
-
   get filter(): string { return this._filter; }
   set filter(value: string) {
     const chain = parseFilter(value);
@@ -501,75 +578,6 @@ export class CanvasRenderingContext2D {
     if (chain.length === 0 && value.trim().toLowerCase() !== "none") return;
     this._filter = value;
     raw.setFilter(this._handle, chain.length > 0 ? chain : null);
-  }
-
-  /// The six text properties the shaper reads, as one crossing: a page sets
-  /// these far more often than it draws.
-  private _textStyle(): void {
-    raw.setTextStyle(this._handle,
-      cssLength(this._letterSpacing) || 0,
-      cssLength(this._wordSpacing) || 0,
-      this._direction === "rtl" ? 1 : 0,
-      this._kerning === "none" ? 0 : 1,
-      CAPS[this._caps] ?? 0,
-      RENDERING[this._rendering] ?? 0);
-  }
-
-  get letterSpacing(): string { return this._letterSpacing; }
-  set letterSpacing(value: string) {
-    if (Number.isNaN(cssLength(value))) return;
-    this._letterSpacing = value;
-    this._textStyle();
-  }
-
-  get wordSpacing(): string { return this._wordSpacing; }
-  set wordSpacing(value: string) {
-    if (Number.isNaN(cssLength(value))) return;
-    this._wordSpacing = value;
-    this._textStyle();
-  }
-
-  get direction(): CanvasDirection { return this._direction; }
-  set direction(value: CanvasDirection) {
-    this._direction = value;
-    this._textStyle();
-  }
-
-  get fontKerning(): CanvasFontKerning { return this._kerning; }
-  set fontKerning(value: CanvasFontKerning) {
-    this._kerning = value;
-    this._textStyle();
-  }
-
-  get fontVariantCaps(): CanvasFontVariantCaps { return this._caps; }
-  set fontVariantCaps(value: CanvasFontVariantCaps) {
-    if (CAPS[value] === undefined) return;
-    this._caps = value;
-    this._textStyle();
-  }
-
-  get textRendering(): CanvasTextRendering { return this._rendering; }
-  set textRendering(value: CanvasTextRendering) {
-    if (RENDERING[value] === undefined) return;
-    this._rendering = value;
-    this._textStyle();
-  }
-
-  /// A property of the face rather than of the drawing, so it goes through
-  /// the font match rather than through the shaper.
-  get fontStretch(): CanvasFontStretch { return this._stretch; }
-  set fontStretch(value: CanvasFontStretch) {
-    const width = STRETCH[value];
-    if (width === undefined) return;
-    this._stretch = value;
-    const parsed = parseFont(this._font);
-    raw.setFont(this._handle, parsed.family, parsed.size, width);
-  }
-
-  get lang(): string { return this._lang; }
-  set lang(value: string) {
-    this._lang = value;
-    raw.setLang(this._handle, value);
   }
 
   get imageSmoothingEnabled(): boolean { return this._smoothing; }
@@ -586,49 +594,252 @@ export class CanvasRenderingContext2D {
     raw.setSmoothing(this._handle, this._smoothing ? 1 : 0, level);
   }
 
+  // ---- state --------------------------------------------------------------
+
+  save(): void { raw.save(this._handle); }
+  restore(): void { raw.restore(this._handle); }
+
+  /// Everything back as it started: the pixels, the state and the path.
+  reset(): void {
+    raw.reset(this._handle);
+    this._defaults(this._handle);
+  }
+
   /// Never, here: the device is the program's own and nothing takes it away.
   isContextLost(): boolean { return false; }
 
-  // ---- gradients and patterns ------------------------------------------
+  // ---- the transform ------------------------------------------------------
 
-  createLinearGradient(x0: number, y0: number, x1: number, y1: number): CanvasGradient {
-    return new CanvasGradient(raw.gradient(0, new Float64Array([x0, y0, x1, y1])));
+  scale(x: number, y: number): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    raw.scale(this._handle, x, y);
   }
 
-  createRadialGradient(x0: number, y0: number, r0: number, x1: number, y1: number,
-      r1: number): CanvasGradient {
-    if (r0 < 0 || r1 < 0) throw new Error("IndexSizeError: a gradient radius is negative");
-    return new CanvasGradient(raw.gradient(1, new Float64Array([x0, y0, r0, x1, y1, r1])));
+  rotate(angle: number): void {
+    if (!Number.isFinite(angle)) return;
+    raw.rotate(this._handle, angle);
   }
 
-  createConicGradient(startAngle: number, x: number, y: number): CanvasGradient {
-    return new CanvasGradient(raw.gradient(2, new Float64Array([startAngle, x, y])));
+  translate(x: number, y: number): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    raw.translate(this._handle, x, y);
   }
 
-  createPattern(image: ImageBitmap, repetition: string): CanvasPattern | null {
-    const mode = REPEAT[repetition === "" ? "repeat" : repetition];
-    if (mode === undefined) throw new Error("SyntaxError: " + repetition + " is not a repetition");
-    return new CanvasPattern(raw.pattern(image._handle, mode));
-  }
-
-  // ---- images and their pixels -----------------------------------------
-
-  drawImage(image: ImageBitmap, a: number, b: number, c?: number, d?: number,
-      e?: number, f?: number, g?: number, h?: number): void {
-    const sourceWidth = image.width, sourceHeight = image.height;
-    if (e === undefined) {
-      // Three arguments place it, five scale it; either way the whole image
-      // is the source.
-      const dw = c === undefined ? sourceWidth : c;
-      const dh = d === undefined ? sourceHeight : d;
-      raw.drawImage(this._handle, image._handle, 0, 0, sourceWidth, sourceHeight, a, b, dw, dh);
+  transform(a: number, b: number, c: number, d: number, e: number, f: number): void {
+    if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c)
+        || !Number.isFinite(d) || !Number.isFinite(e) || !Number.isFinite(f)) {
       return;
     }
-    raw.drawImage(this._handle, image._handle, a, b, c ?? 0, d ?? 0, e, f ?? 0, g ?? 0, h ?? 0);
+    raw.transform(this._handle, a, b, c, d, e, f);
   }
 
-  createImageData(widthOrData: number | ImageData, height?: number): ImageData {
-    if (typeof widthOrData === "number") return new ImageData(widthOrData, height ?? 0);
+  getTransform(): DOMMatrix {
+    raw.getTransform(this._handle, this._matrix);
+    const m = this._matrix;
+    return new DOMMatrix([m[0]!, m[1]!, m[2]!, m[3]!, m[4]!, m[5]!]);
+  }
+
+  setTransform(a: number, b: number, c: number, d: number, e: number, f: number): void;
+  setTransform(transform?: DOMMatrix2DInit): void;
+  setTransform(a: number | DOMMatrix2DInit = {}, b: number = 0, c: number = 0, d: number = 1,
+      e: number = 0, f: number = 0): void {
+    if (typeof a === "number") {
+      if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c)
+          || !Number.isFinite(d) || !Number.isFinite(e) || !Number.isFinite(f)) {
+        return;
+      }
+      raw.setTransform(this._handle, a, b, c, d, e, f);
+      return;
+    }
+    const m = matrixOf(a);
+    if (!finiteMatrix(m)) return;
+    raw.setTransform(this._handle, m[0]!, m[1]!, m[2]!, m[3]!, m[4]!, m[5]!);
+  }
+
+  resetTransform(): void { raw.resetTransform(this._handle); }
+
+  // ---- rectangles ---------------------------------------------------------
+
+  clearRect(x: number, y: number, width: number, height: number): void {
+    raw.clearRect(this._handle, x, y, width, height);
+  }
+
+  fillRect(x: number, y: number, width: number, height: number): void {
+    raw.fillRect(this._handle, x, y, width, height);
+  }
+
+  strokeRect(x: number, y: number, width: number, height: number): void {
+    raw.strokeRect(this._handle, x, y, width, height);
+  }
+
+  // ---- paths ----------------------------------------------------------------
+
+  beginPath(): void { raw.beginPath(this._handle); }
+  closePath(): void { raw.closePath(this._handle, null); }
+  moveTo(x: number, y: number): void { raw.moveTo(this._handle, null, x, y); }
+  lineTo(x: number, y: number): void { raw.lineTo(this._handle, null, x, y); }
+
+  quadraticCurveTo(cx: number, cy: number, x: number, y: number): void {
+    raw.quadTo(this._handle, null, cx, cy, x, y);
+  }
+
+  bezierCurveTo(c1x: number, c1y: number, c2x: number, c2y: number, x: number, y: number): void {
+    raw.cubicTo(this._handle, null, c1x, c1y, c2x, c2y, x, y);
+  }
+
+  arcTo(x1: number, y1: number, x2: number, y2: number, radius: number): void {
+    if (radius < 0) throw domError("IndexSizeError", "an arcTo radius is negative");
+    raw.arcTo(this._handle, null, x1, y1, x2, y2, radius);
+  }
+
+  rect(x: number, y: number, width: number, height: number): void {
+    raw.pathRect(this._handle, null, x, y, width, height);
+  }
+
+  roundRect(x: number, y: number, width: number, height: number,
+      radii: number | DOMPointInit | (number | DOMPointInit)[] = 0): void {
+    const resolved = radiiOf(radii);
+    if (resolved === null) return;
+    raw.pathRoundRect(this._handle, null, x, y, width, height, resolved);
+  }
+
+  arc(x: number, y: number, radius: number, start: number, end: number,
+      counterclockwise: boolean = false): void {
+    if (radius < 0) throw domError("IndexSizeError", "an arc radius is negative");
+    raw.arc(this._handle, null, x, y, radius, start, end, counterclockwise);
+  }
+
+  ellipse(x: number, y: number, radiusX: number, radiusY: number, rotation: number,
+      start: number, end: number, counterclockwise: boolean = false): void {
+    if (radiusX < 0 || radiusY < 0) throw domError("IndexSizeError", "an ellipse radius is negative");
+    raw.ellipse(this._handle, null, x, y, radiusX, radiusY, rotation, start, end,
+      counterclockwise);
+  }
+
+  fill(path: Path2D, fillRule?: CanvasFillRule): void;
+  fill(fillRule?: CanvasFillRule): void;
+  fill(pathOrRule?: Path2D | CanvasFillRule, rule?: CanvasFillRule): void {
+    if (pathOrRule instanceof Path2D) {
+      raw.fillPath(this._handle, pathOrRule._handle, rule === "evenodd");
+    } else {
+      raw.fillPath(this._handle, null, pathOrRule === "evenodd");
+    }
+  }
+
+  stroke(path?: Path2D): void {
+    raw.strokePath(this._handle, path === undefined ? null : path._handle);
+  }
+
+  clip(path: Path2D, fillRule?: CanvasFillRule): void;
+  clip(fillRule?: CanvasFillRule): void;
+  clip(pathOrRule?: Path2D | CanvasFillRule, rule?: CanvasFillRule): void {
+    if (pathOrRule instanceof Path2D) {
+      raw.clipPath(this._handle, pathOrRule._handle, rule === "evenodd");
+    } else {
+      raw.clipPath(this._handle, null, pathOrRule === "evenodd");
+    }
+  }
+
+  isPointInPath(path: Path2D, x: number, y: number, fillRule?: CanvasFillRule): boolean;
+  isPointInPath(x: number, y: number, fillRule?: CanvasFillRule): boolean;
+  isPointInPath(pathOrX: Path2D | number, xOrY: number, yOrRule?: number | CanvasFillRule,
+      rule?: CanvasFillRule): boolean {
+    if (pathOrX instanceof Path2D) {
+      const y = typeof yOrRule === "number" ? yOrRule : 0;
+      return raw.pointInPath(this._handle, pathOrX._handle, xOrY, y, rule === "evenodd") !== 0;
+    }
+    return raw.pointInPath(this._handle, null, pathOrX, xOrY, yOrRule === "evenodd") !== 0;
+  }
+
+  isPointInStroke(path: Path2D, x: number, y: number): boolean;
+  isPointInStroke(x: number, y: number): boolean;
+  isPointInStroke(pathOrX: Path2D | number, xOrY: number, y?: number): boolean {
+    if (pathOrX instanceof Path2D) {
+      return raw.pointInStroke(this._handle, pathOrX._handle, xOrY, y ?? 0) !== 0;
+    }
+    return raw.pointInStroke(this._handle, null, pathOrX, xOrY) !== 0;
+  }
+
+  /// Nothing to draw, ever: the ring is drawn round an element that has the
+  /// focus and is a child of the canvas, and a canvas here has no children.
+  /// The parameter is `never` because there is no element a program here
+  /// could pass.
+  drawFocusIfNeeded(element: never): void;
+  drawFocusIfNeeded(path: Path2D, element: never): void;
+  drawFocusIfNeeded(_pathOrElement: Path2D, _element?: never): void {}
+
+  // ---- text -----------------------------------------------------------------
+
+  fillText(text: string, x: number, y: number, maxWidth?: number): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    raw.fillText(this._handle, text, x, y, maxWidth ?? Number.NaN);
+  }
+
+  strokeText(text: string, x: number, y: number, maxWidth?: number): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    raw.strokeText(this._handle, text, x, y, maxWidth ?? Number.NaN);
+  }
+
+  measureText(text: string): TextMetrics {
+    raw.textMetrics(this._handle, text, this._metrics);
+    // A copy, because the next call writes the same array and a program may
+    // keep what it measured.
+    return new TextMetrics(this._metrics.slice());
+  }
+
+  // ---- images and their pixels --------------------------------------------
+
+  drawImage(image: CanvasImageSource, dx: number, dy: number): void;
+  drawImage(image: CanvasImageSource, dx: number, dy: number, dw: number, dh: number): void;
+  drawImage(image: CanvasImageSource, sx: number, sy: number, sw: number, sh: number,
+      dx: number, dy: number, dw: number, dh: number): void;
+  drawImage(image: CanvasImageSource, a: number, b: number, c?: number, d?: number,
+      e?: number, f?: number, g?: number, h?: number): void {
+    const width = sourceWidth(image), height = sourceHeight(image);
+    let sx = 0, sy = 0, sw = width, sh = height;
+    let dx = a, dy = b, dw = c ?? width, dh = d ?? height;
+    if (e !== undefined) {
+      sx = a; sy = b; sw = c ?? 0; sh = d ?? 0;
+      dx = e; dy = f ?? 0; dw = g ?? 0; dh = h ?? 0;
+    }
+    if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sw)
+        || !Number.isFinite(sh) || !Number.isFinite(dx) || !Number.isFinite(dy)
+        || !Number.isFinite(dw) || !Number.isFinite(dh)) {
+      return;
+    }
+    // A negative size is the same rectangle measured the other way.
+    if (sw < 0) { sx += sw; sw = -sw; }
+    if (sh < 0) { sy += sh; sh = -sh; }
+    if (dw < 0) { dx += dw; dw = -dw; }
+    if (dh < 0) { dy += dh; dh = -dh; }
+    if (sw === 0 || sh === 0 || dw === 0 || dh === 0) return;
+    // A source rectangle reaching past the image is clipped to it, and the
+    // destination shrinks in proportion, which is the standard's rule and
+    // what keeps the edge pixels from being stretched over the gap.
+    const scaleX = dw / sw, scaleY = dh / sh;
+    if (sx < 0) { dx -= sx * scaleX; dw += sx * scaleX; sw += sx; sx = 0; }
+    if (sy < 0) { dy -= sy * scaleY; dh += sy * scaleY; sh += sy; sy = 0; }
+    if (sx + sw > width) { const cut = sx + sw - width; sw -= cut; dw -= cut * scaleX; }
+    if (sy + sh > height) { const cut = sy + sh - height; sh -= cut; dh -= cut * scaleY; }
+    if (sw <= 0 || sh <= 0) return;
+    if (image instanceof OffscreenCanvas) {
+      const from = image._surfaceOrNull();
+      if (from === null) return;
+      raw.drawCanvas(this._handle, from, sx, sy, sw, sh, dx, dy, dw, dh);
+      return;
+    }
+    raw.drawImage(this._handle, image._live(), sx, sy, sw, sh, dx, dy, dw, dh);
+  }
+
+  createImageData(sw: number, sh: number, settings?: ImageDataSettings): ImageData;
+  createImageData(imageData: ImageData): ImageData;
+  createImageData(widthOrData: number | ImageData, height?: number,
+      settings?: ImageDataSettings): ImageData {
+    if (typeof widthOrData === "number") {
+      const w = Math.abs(Math.trunc(widthOrData)), h = Math.abs(Math.trunc(height ?? 0));
+      if (w === 0 || h === 0) throw domError("IndexSizeError", "an ImageData has a positive size");
+      return new ImageData(w, h, settings);
+    }
     return new ImageData(widthOrData.width, widthOrData.height);
   }
 
@@ -636,23 +847,40 @@ export class CanvasRenderingContext2D {
   ///
   /// The standard makes this synchronous and Dawn cannot map a buffer
   /// synchronously, so the runtime queues the read and pumps until it lands.
-  /// A frame loop that calls this stalls, in a browser as much as here.
-  getImageData(sx: number, sy: number, sw: number, sh: number): ImageData {
-    if (sw === 0 || sh === 0) throw new Error("IndexSizeError: that rectangle is empty");
+  /// A frame loop that calls this stalls, in a browser as much as here; a
+  /// context made with `willReadFrequently` keeps its pixels in memory and
+  /// reads them where they are.
+  getImageData(sx: number, sy: number, sw: number, sh: number,
+      settings?: ImageDataSettings): ImageData {
+    sx = Math.trunc(sx); sy = Math.trunc(sy); sw = Math.trunc(sw); sh = Math.trunc(sh);
+    if (sw === 0 || sh === 0) throw domError("IndexSizeError", "that rectangle is empty");
     const width = Math.abs(sw), height = Math.abs(sh);
-    const data = new ImageData(width, height);
+    const data = new ImageData(width, height, settings);
     const x = sw < 0 ? sx + sw : sx;
     const y = sh < 0 ? sy + sh : sy;
     if (raw.readPixels(this._handle, x, y, width, height, data.data) === 0) {
-      throw new Error("OperationError: the device could not read those pixels back");
+      throw domError("OperationError", "the device could not read those pixels back");
     }
     return data;
   }
 
+  putImageData(imageData: ImageData, dx: number, dy: number): void;
+  putImageData(imageData: ImageData, dx: number, dy: number, dirtyX: number, dirtyY: number,
+      dirtyWidth: number, dirtyHeight: number): void;
   putImageData(data: ImageData, dx: number, dy: number, dirtyX: number = 0, dirtyY: number = 0,
       dirtyWidth: number = data.width, dirtyHeight: number = data.height): void {
+    dx = Math.trunc(dx); dy = Math.trunc(dy);
+    let x = Math.trunc(dirtyX), y = Math.trunc(dirtyY);
+    let w = Math.trunc(dirtyWidth), h = Math.trunc(dirtyHeight);
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > data.width) w = data.width - x;
+    if (y + h > data.height) h = data.height - y;
+    if (w <= 0 || h <= 0) return;
     const image = raw.imagePixels(data.data, data.width, data.height);
-    raw.putPixels(this._handle, image, dx, dy, dirtyX, dirtyY, dirtyWidth, dirtyHeight);
+    raw.putPixels(this._handle, image, dx, dy, x, y, w, h);
   }
 
   // Beyond the standard, and named so: these are one call where the path
@@ -666,9 +894,65 @@ export class CanvasRenderingContext2D {
   }
 }
 
+/// A window's 2D context. `canvas` is the surface the window draws through,
+/// which is what stands where a page has its `<canvas>` element.
+export class CanvasRenderingContext2D extends CanvasContextState {
+  private readonly _canvas: CanvasSurface;
+
+  constructor(handle: SkiaValue, canvas: CanvasSurface) {
+    super(handle, settledSettings(null));
+    this._canvas = canvas;
+  }
+
+  get canvas(): CanvasSurface { return this._canvas; }
+}
+
+/// The 2D context of an `OffscreenCanvas`.
+export class OffscreenCanvasRenderingContext2D extends CanvasContextState {
+  private readonly _canvas: OffscreenCanvas;
+
+  constructor(handle: SkiaValue, canvas: OffscreenCanvas,
+      settings: CanvasRenderingContext2DSettings) {
+    super(handle, settings);
+    this._canvas = canvas;
+  }
+
+  get canvas(): OffscreenCanvas { return this._canvas; }
+}
+
+/// What `drawImage` and `createPattern` take: a decoded image, or another
+/// canvas as it is at the moment of the call.
+export type CanvasImageSource = ImageBitmap | OffscreenCanvas;
+
+function sourceWidth(image: CanvasImageSource): number {
+  if (image instanceof OffscreenCanvas) {
+    if (image.width === 0) throw domError("InvalidStateError", "that canvas has no width");
+    return image.width;
+  }
+  return image._live() === null ? 0 : image.width;
+}
+
+function sourceHeight(image: CanvasImageSource): number {
+  if (image instanceof OffscreenCanvas) {
+    if (image.height === 0) throw domError("InvalidStateError", "that canvas has no height");
+    return image.height;
+  }
+  return image.height;
+}
+
+/// An image handle for a source, a canvas's being what it holds now. Null
+/// for a canvas with no context, which is a transparent picture.
+function imageHandle(image: CanvasImageSource): SkiaValue | null {
+  if (image instanceof OffscreenCanvas) {
+    const surface = image._surfaceOrNull();
+    return surface === null ? null : raw.snapshot(surface);
+  }
+  return image._live();
+}
+
 /// What the standard's `TextMetrics` carries, filled by one call rather than
-/// by nine: the shim writes the seven numbers into this array and the
-/// getters read them, so asking for every one of them costs one crossing.
+/// by twelve: the shim writes the numbers into this array and the getters
+/// read them, so asking for every one of them costs one crossing.
 export class TextMetrics {
   constructor(private readonly _m: Float64Array) {}
   get width(): number { return this._m[0]!; }
@@ -678,20 +962,38 @@ export class TextMetrics {
   get fontBoundingBoxDescent(): number { return this._m[4]!; }
   get actualBoundingBoxAscent(): number { return this._m[5]!; }
   get actualBoundingBoxDescent(): number { return this._m[6]!; }
+  get emHeightAscent(): number { return this._m[7]!; }
+  get emHeightDescent(): number { return this._m[8]!; }
+  get hangingBaseline(): number { return this._m[9]!; }
+  get alphabeticBaseline(): number { return this._m[10]!; }
+  get ideographicBaseline(): number { return this._m[11]!; }
 }
 
 export type CanvasFillRule = "nonzero" | "evenodd";
 export type CanvasLineCap = "butt" | "round" | "square";
-export type CanvasLineJoin = "miter" | "round" | "bevel";
+export type CanvasLineJoin = "round" | "bevel" | "miter";
 export type CanvasTextAlign = "start" | "end" | "left" | "right" | "center";
 export type CanvasTextBaseline = "top" | "hanging" | "middle" | "alphabetic"
   | "ideographic" | "bottom";
 
 /// A path a program builds and keeps, which every path member also accepts
-/// in place of the context's own.
+/// in place of the context's own. From nothing, from SVG path data, or as a
+/// copy of another.
 export class Path2D {
-  constructor(readonly _handle: SkiaValue = raw.path()) {}
+  readonly _handle: SkiaValue;
 
+  constructor(path?: Path2D | string) {
+    if (path === undefined) this._handle = raw.path();
+    else if (typeof path === "string") this._handle = raw.pathFrom(path, null);
+    else this._handle = raw.pathFrom(null, path._handle);
+  }
+
+  addPath(path: Path2D, transform?: DOMMatrix2DInit): void {
+    raw.addPath(null, this._handle, path._handle,
+      transform === undefined ? null : matrixOf(transform));
+  }
+
+  closePath(): void { raw.closePath(null, this._handle); }
   moveTo(x: number, y: number): void { raw.moveTo(null, this._handle, x, y); }
   lineTo(x: number, y: number): void { raw.lineTo(null, this._handle, x, y); }
   quadraticCurveTo(cx: number, cy: number, x: number, y: number): void {
@@ -701,25 +1003,29 @@ export class Path2D {
     raw.cubicTo(null, this._handle, c1x, c1y, c2x, c2y, x, y);
   }
   arcTo(x1: number, y1: number, x2: number, y2: number, radius: number): void {
+    if (radius < 0) throw domError("IndexSizeError", "an arcTo radius is negative");
     raw.arcTo(null, this._handle, x1, y1, x2, y2, radius);
-  }
-  arc(x: number, y: number, radius: number, start: number, end: number,
-      counterclockwise: boolean = false): void {
-    raw.arc(null, this._handle, x, y, radius, start, end, counterclockwise);
-  }
-  ellipse(x: number, y: number, radiusX: number, radiusY: number, rotation: number,
-      start: number, end: number, counterclockwise: boolean = false): void {
-    raw.ellipse(null, this._handle, x, y, radiusX, radiusY, rotation, start, end,
-      counterclockwise);
   }
   rect(x: number, y: number, width: number, height: number): void {
     raw.pathRect(null, this._handle, x, y, width, height);
   }
-  roundRect(x: number, y: number, width: number, height: number, radii: number = 0): void {
-    raw.pathRoundRect(null, this._handle, x, y, width, height, radii);
+  roundRect(x: number, y: number, width: number, height: number,
+      radii: number | DOMPointInit | (number | DOMPointInit)[] = 0): void {
+    const resolved = radiiOf(radii);
+    if (resolved === null) return;
+    raw.pathRoundRect(null, this._handle, x, y, width, height, resolved);
   }
-  closePath(): void { raw.closePath(null, this._handle); }
-  addPath(path: Path2D): void { raw.addPath(null, this._handle, path._handle); }
+  arc(x: number, y: number, radius: number, start: number, end: number,
+      counterclockwise: boolean = false): void {
+    if (radius < 0) throw domError("IndexSizeError", "an arc radius is negative");
+    raw.arc(null, this._handle, x, y, radius, start, end, counterclockwise);
+  }
+  ellipse(x: number, y: number, radiusX: number, radiusY: number, rotation: number,
+      start: number, end: number, counterclockwise: boolean = false): void {
+    if (radiusX < 0 || radiusY < 0) throw domError("IndexSizeError", "an ellipse radius is negative");
+    raw.ellipse(null, this._handle, x, y, radiusX, radiusY, rotation, start, end,
+      counterclockwise);
+  }
 }
 
 /// A gradient, which the standard lets a program keep and go on adding
@@ -728,12 +1034,12 @@ export class Path2D {
 export class CanvasGradient {
   constructor(readonly _handle: SkiaValue) {}
 
-  addColorStop(offset: number, value: string): void {
+  addColorStop(offset: number, color: string): void {
     if (!(offset >= 0) || !(offset <= 1)) {
-      throw new Error("IndexSizeError: a colour stop sits between 0 and 1");
+      throw domError("IndexSizeError", "a colour stop sits between 0 and 1");
     }
-    const parsed = colour(value);
-    if (parsed < 0) throw new Error("SyntaxError: " + value + " is not a colour");
+    const parsed = parseColour(color);
+    if (parsed < 0) throw domError("SyntaxError", color + " is not a colour");
     raw.addStop(this._handle, offset, parsed);
   }
 }
@@ -741,17 +1047,68 @@ export class CanvasGradient {
 /// An image repeated across whatever it fills.
 export class CanvasPattern {
   constructor(readonly _handle: SkiaValue) {}
+
+  /// The pattern's own space onto the canvas's, before the canvas's
+  /// transform applies.
+  setTransform(transform: DOMMatrix2DInit = {}): void {
+    const m = matrixOf(transform);
+    if (!finiteMatrix(m)) return;
+    raw.patternTransform(this._handle, m);
+  }
 }
 
 /// A decoded image, which `drawImage` draws and `createPattern` repeats.
 export class ImageBitmap {
-  constructor(readonly _handle: SkiaValue) {}
-  get width(): number { return raw.imageWidth(this._handle); }
-  get height(): number { return raw.imageHeight(this._handle); }
-  /// Nothing to release: the image is counted like every other handle and
-  /// goes when the last reference does. The member is here because the
-  /// standard has it and a program written for a browser calls it.
-  close(): void {}
+  private _handle: SkiaValue | null;
+  private _width: number;
+  private _height: number;
+
+  constructor(handle: SkiaValue) {
+    this._handle = handle;
+    this._width = raw.imageWidth(handle);
+    this._height = raw.imageHeight(handle);
+  }
+
+  get width(): number { return this._width; }
+  get height(): number { return this._height; }
+
+  /// The pixels let go now rather than when the last reference goes, and
+  /// the bitmap is detached: its size reads as nought and drawing it is an
+  /// `InvalidStateError`, which is what the standard makes of a closed one.
+  close(): void {
+    this._handle = null;
+    this._width = 0;
+    this._height = 0;
+  }
+
+  _live(): SkiaValue {
+    const handle = this._handle;
+    if (handle === null) throw domError("InvalidStateError", "that ImageBitmap is closed");
+    return handle;
+  }
+}
+
+export interface ImageDataSettings {
+  colorSpace?: PredefinedColorSpace;
+  pixelFormat?: ImageDataPixelFormat;
+}
+
+export type ImageDataPixelFormat = "rgba-unorm8" | "rgba-float16";
+
+/// Settings an `ImageData` is made with, refused by name where this build
+/// cannot hold what they ask for.
+function checkImageSettings(settings: ImageDataSettings | undefined): PredefinedColorSpace {
+  const space = settings?.colorSpace ?? "srgb";
+  if (space !== "srgb") {
+    throw domError("NotSupportedError",
+      "ImageData in " + space + " is not built; this build reads and writes srgb");
+  }
+  if ((settings?.pixelFormat ?? "rgba-unorm8") !== "rgba-unorm8") {
+    throw domError("NotSupportedError",
+      "ImageData with pixelFormat rgba-float16 is not built: its data is a union of two "
+      + "typed arrays, which this compiler does not index yet");
+  }
+  return space;
 }
 
 /// Pixels a program owns, in the standard's order and unpremultiplied.
@@ -759,33 +1116,44 @@ export class ImageData {
   readonly data: Uint8ClampedArray;
   readonly width: number;
   readonly height: number;
-  readonly colorSpace: PredefinedColorSpace = "srgb";
+  readonly pixelFormat: ImageDataPixelFormat = "rgba-unorm8";
+  readonly colorSpace: PredefinedColorSpace;
 
-  constructor(widthOrData: number | Uint8ClampedArray, widthOrHeight: number, height?: number) {
+  constructor(sw: number, sh: number, settings?: ImageDataSettings);
+  constructor(data: Uint8ClampedArray, sw: number, sh?: number, settings?: ImageDataSettings);
+  constructor(widthOrData: number | Uint8ClampedArray, widthOrHeight: number,
+      heightOrSettings?: number | ImageDataSettings, settings?: ImageDataSettings) {
     if (typeof widthOrData === "number") {
-      if (widthOrData <= 0 || widthOrHeight <= 0) {
-        throw new Error("IndexSizeError: an ImageData has a positive size");
-      }
-      this.width = widthOrData;
-      this.height = widthOrHeight;
-      this.data = new Uint8ClampedArray(widthOrData * widthOrHeight * 4);
+      const given = typeof heightOrSettings === "number" ? undefined : heightOrSettings;
+      this.colorSpace = checkImageSettings(given);
+      const w = Math.trunc(widthOrData), h = Math.trunc(widthOrHeight);
+      if (w <= 0 || h <= 0) throw domError("IndexSizeError", "an ImageData has a positive size");
+      this.width = w;
+      this.height = h;
+      this.data = new Uint8ClampedArray(w * h * 4);
       return;
     }
-    if (widthOrHeight <= 0) throw new Error("IndexSizeError: an ImageData has a positive width");
-    const rows = height === undefined ? widthOrData.length / 4 / widthOrHeight : height;
-    if (!Number.isInteger(rows) || rows <= 0 || widthOrData.length !== widthOrHeight * rows * 4) {
-      throw new Error("InvalidStateError: those bytes do not fill that rectangle");
+    this.colorSpace = checkImageSettings(settings);
+    const w = Math.trunc(widthOrHeight);
+    if (w <= 0) throw domError("IndexSizeError", "an ImageData has a positive width");
+    if (widthOrData.length === 0 || widthOrData.length % 4 !== 0) {
+      throw domError("InvalidStateError", "those bytes are not whole pixels");
     }
-    this.width = widthOrHeight;
+    const given = typeof heightOrSettings === "number" ? heightOrSettings : undefined;
+    const rows = given === undefined ? widthOrData.length / 4 / w : Math.trunc(given);
+    if (!Number.isInteger(rows) || rows <= 0 || widthOrData.length !== w * rows * 4) {
+      throw domError("IndexSizeError", "those bytes do not fill that rectangle");
+    }
+    this.width = w;
     this.height = rows;
     this.data = widthOrData;
   }
 }
 
-/// A 2D affine, which is what `getTransform` answers and `setTransform`
-/// also takes. Only the 2D half is here, because only the 2D half is what a
-/// canvas has: the other ten numbers of a `DOMMatrix` describe a projection
-/// no member of this surface can produce.
+/// A 2D affine, which is what `getTransform` answers. Only the 2D half is
+/// here, because only the 2D half is what a canvas has: the other ten
+/// numbers of a `DOMMatrix` describe a projection no member of this surface
+/// can produce.
 export class DOMMatrix {
   a = 1; b = 0; c = 0; d = 1; e = 0; f = 0;
 
@@ -851,13 +1219,76 @@ export class DOMMatrix {
   }
 }
 
-/// A decoded image, from the bytes of a file or from pixels a program made.
-/// PNG, JPEG and WebP are what this build decodes.
-export async function createImageBitmap(source: Blob | ImageData): Promise<ImageBitmap> {
-  if (source instanceof ImageData) {
-    return new ImageBitmap(raw.imagePixels(source.data, source.width, source.height));
+export type ImageOrientation = "from-image" | "flipY";
+export type PremultiplyAlpha = "none" | "premultiply" | "default";
+export type ColorSpaceConversion = "none" | "default";
+export type ResizeQuality = "pixelated" | "low" | "medium" | "high";
+
+export interface ImageBitmapOptions {
+  imageOrientation?: ImageOrientation;
+  premultiplyAlpha?: PremultiplyAlpha;
+  colorSpaceConversion?: ColorSpaceConversion;
+  resizeWidth?: number;
+  resizeHeight?: number;
+  resizeQuality?: ResizeQuality;
+}
+
+export type ImageBitmapSource = CanvasImageSource | Blob | ImageData;
+
+const RESIZE: Record<string, number> = { pixelated: 0, low: 1, medium: 2, high: 3 };
+
+/// A decoded image, from the bytes of a file, from pixels a program made, or
+/// from another image or canvas, cropped, resized and flipped as the options
+/// say. PNG, JPEG and WebP are what this build decodes.
+export async function createImageBitmap(image: ImageBitmapSource,
+    options?: ImageBitmapOptions): Promise<ImageBitmap>;
+export async function createImageBitmap(image: ImageBitmapSource, sx: number, sy: number,
+    sw: number, sh: number, options?: ImageBitmapOptions): Promise<ImageBitmap>;
+export async function createImageBitmap(image: ImageBitmapSource,
+    sxOrOptions?: number | ImageBitmapOptions, sy?: number, sw?: number, sh?: number,
+    options?: ImageBitmapOptions): Promise<ImageBitmap> {
+  let handle: SkiaValue;
+  if (image instanceof ImageData) {
+    handle = raw.imagePixels(image.data, image.width, image.height);
+  } else if (image instanceof ImageBitmap) {
+    handle = image._live();
+  } else if (image instanceof OffscreenCanvas) {
+    const surface = image._surfaceOrNull();
+    if (image.width === 0 || image.height === 0) {
+      throw domError("InvalidStateError", "that canvas has no pixels");
+    }
+    handle = surface === null ? raw.snapshot(image._surface()) : raw.snapshot(surface);
+  } else {
+    handle = raw.image(await image.bytes());
   }
-  return new ImageBitmap(raw.image(await source.bytes()));
+  const width = raw.imageWidth(handle), height = raw.imageHeight(handle);
+  let cropX = 0, cropY = 0, cropW = width, cropH = height;
+  let settings = options;
+  if (typeof sxOrOptions === "number") {
+    if (sw === 0 || sh === 0) throw new RangeError("a crop of no width or height");
+    cropX = sxOrOptions; cropY = sy ?? 0; cropW = sw ?? 0; cropH = sh ?? 0;
+    if (cropW < 0) { cropX += cropW; cropW = -cropW; }
+    if (cropH < 0) { cropY += cropH; cropH = -cropH; }
+  } else {
+    settings = sxOrOptions;
+  }
+  if (settings?.resizeWidth === 0 || settings?.resizeHeight === 0) {
+    throw domError("InvalidStateError", "a resize to no width or height");
+  }
+  // One of the two sizes given keeps the crop's proportions for the other.
+  let outW = settings?.resizeWidth ?? 0, outH = settings?.resizeHeight ?? 0;
+  if (outW === 0 && outH === 0) { outW = cropW; outH = cropH; }
+  else if (outW === 0) outW = Math.ceil(cropW * outH / cropH);
+  else if (outH === 0) outH = Math.ceil(cropH * outW / cropW);
+  const flip = settings?.imageOrientation === "flipY";
+  const premultiply = settings?.premultiplyAlpha === "none" ? 0 : 1;
+  const untouched = cropX === 0 && cropY === 0 && cropW === width && cropH === height
+    && outW === width && outH === height && !flip && premultiply === 1;
+  if (untouched) return new ImageBitmap(handle);
+  const derived = raw.imageDerive(raw.sharedContext(), handle,
+    new Float64Array([cropX, cropY, cropW, cropH]), outW, outH, flip ? 1 : 0,
+    RESIZE[settings?.resizeQuality ?? "low"] ?? 1, premultiply);
+  return new ImageBitmap(derived);
 }
 
 /// The CSS filter functions, as the five numbers each that cross to the
@@ -876,7 +1307,14 @@ function parseFilter(value: string): Float64Array {
   while (at < text.length) {
     const open = text.indexOf("(", at);
     if (open < 0) break;
-    const close = text.indexOf(")", open);
+    // A drop shadow's colour may be a function of its own, so the argument
+    // list ends at the bracket that closes this one.
+    let depth = 0, close = -1;
+    for (let i = open; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      if (c === 40) depth++;
+      else if (c === 41 && --depth === 0) { close = i; break; }
+    }
     if (close < 0) return EMPTY_FILTER;
     const name = text.slice(at, open).trim();
     const args = text.slice(open + 1, close).trim();
@@ -887,8 +1325,10 @@ function parseFilter(value: string): Float64Array {
       const parts = args.split(" ").filter(p => p !== "");
       const dx = length(parts[0] ?? "0");
       const dy = length(parts[1] ?? "0");
-      const blur = parts.length > 2 ? length(parts[2]!) : 0;
-      const tint = parts.length > 3 ? colour(parts.slice(3).join(" ")) : 0xff000000;
+      const blurGiven = parts.length > 2 && !Number.isNaN(Number.parseFloat(parts[2]!));
+      const blur = blurGiven ? length(parts[2]!) : 0;
+      const colourText = parts.slice(blurGiven ? 3 : 2).join(" ");
+      const tint = colourText === "" ? 0xff000000 : parseColour(colourText);
       out.push(3, dx, dy, blur / 2, tint < 0 ? 0xff000000 : tint);
     } else if (kind === 0) {
       out.push(0, length(args), 0, 0, 0);
@@ -922,7 +1362,7 @@ function length(text: string): number {
 function angle(text: string): number {
   const n = Number.parseFloat(text);
   if (!Number.isFinite(n)) return 0;
-  if (text.endsWith("rad")) return n;
+  if (text.endsWith("rad") && !text.endsWith("grad")) return n;
   if (text.endsWith("grad")) return n * Math.PI / 200;
   if (text.endsWith("turn")) return n * Math.PI * 2;
   return n * Math.PI / 180;
@@ -970,7 +1410,8 @@ const STRETCH: Record<string, number> = {
   "ultra-expanded": 9,
 };
 
-export type PredefinedColorSpace = "srgb" | "display-p3";
+export type PredefinedColorSpace = "srgb" | "srgb-linear" | "display-p3" | "display-p3-linear";
+export type CanvasColorType = "unorm8" | "float16";
 
 export type ImageSmoothingQuality = "low" | "medium" | "high";
 
@@ -998,12 +1439,174 @@ const REPEAT: Record<string, number> = {
   repeat: 0, "repeat-x": 1, "repeat-y": 2, "no-repeat": 3,
 };
 
-const ALIGN: Record<string, number> = { start: 0, left: 0, end: 1, right: 1, center: 2 };
+/// `place_text` in the shim reads these: left, right and centre are fixed,
+/// and start and end follow `direction`.
+const ALIGN: Record<string, number> = { left: 0, right: 1, center: 2, start: 3, end: 4 };
 const BASELINE: Record<string, number> = {
-  top: 0, hanging: 0, middle: 1, bottom: 2, ideographic: 2, alphabetic: 3,
+  top: 0, middle: 1, bottom: 2, alphabetic: 3, hanging: 4, ideographic: 5,
 };
 const CAP: Record<string, number> = { butt: 0, round: 1, square: 2 };
 const JOIN: Record<string, number> = { miter: 0, round: 1, bevel: 2 };
+
+// ---- canvases ------------------------------------------------------------
+
+export type OffscreenRenderingContextId = "2d" | "bitmaprenderer" | "webgl" | "webgl2" | "webgpu";
+
+export interface ImageEncodeOptions {
+  type?: string;
+  quality?: number;
+}
+
+export interface ImageBitmapRenderingContextSettings {
+  alpha?: boolean;
+}
+
+const ENCODINGS: Record<string, number> = { "image/png": 0, "image/jpeg": 1, "image/webp": 2 };
+
+/// A canvas a program makes rather than a window: drawn into through its 2D
+/// context and read back as pixels, as an image or as a file, on the same
+/// device every other canvas on this thread draws on.
+export class OffscreenCanvas {
+  private _width: number;
+  private _height: number;
+  private _2d: OffscreenCanvasRenderingContext2D | null = null;
+  private _bitmap: ImageBitmapRenderingContext | null = null;
+  private _surfaceHandle: SkiaValue | null = null;
+  private _raster = false;
+  private _opaque = false;
+  private readonly _events = new EventTarget();
+  oncontextlost: ((event: Event) => void) | null = null;
+  oncontextrestored: ((event: Event) => void) | null = null;
+
+  constructor(width: number, height: number) {
+    this._width = enforceRange(width, "width");
+    this._height = enforceRange(height, "height");
+  }
+
+  get width(): number { return this._width; }
+  set width(value: number) {
+    this._width = enforceRange(value, "width");
+    this._resized();
+  }
+
+  get height(): number { return this._height; }
+  set height(value: number) {
+    this._height = enforceRange(value, "height");
+    this._resized();
+  }
+
+  getContext(contextId: "2d", options?: CanvasRenderingContext2DSettings | null):
+    OffscreenCanvasRenderingContext2D | null;
+  getContext(contextId: "bitmaprenderer", options?: ImageBitmapRenderingContextSettings | null):
+    ImageBitmapRenderingContext | null;
+  getContext(contextId: "webgl" | "webgl2" | "webgpu", options?: null): null;
+  // The implementation takes the 2D settings, of which the bitmap
+  // renderer's one member is a part.
+  getContext(contextId: OffscreenRenderingContextId,
+      options?: CanvasRenderingContext2DSettings | null):
+      OffscreenCanvasRenderingContext2D | ImageBitmapRenderingContext | null {
+    if (contextId === "2d") {
+      if (this._bitmap !== null) return null;
+      if (this._2d !== null) return this._2d;
+      const settings = settledSettings(options);
+      this._raster = settings.willReadFrequently === true;
+      this._opaque = settings.alpha === false;
+      this._2d = new OffscreenCanvasRenderingContext2D(this._surface(), this, settings);
+      return this._2d;
+    }
+    if (contextId === "bitmaprenderer") {
+      if (this._2d !== null) return null;
+      if (this._bitmap !== null) return this._bitmap;
+      this._raster = true;
+      this._opaque = options?.alpha === false;
+      this._bitmap = new ImageBitmapRenderingContext(this);
+      return this._bitmap;
+    }
+    // Neither WebGL is built, which is the answer a browser without it
+    // gives; a WebGPU context over an offscreen texture is not built yet.
+    return null;
+  }
+
+  /// What the canvas holds, as an image, leaving the canvas transparent.
+  transferToImageBitmap(): ImageBitmap {
+    if (this._2d === null && this._bitmap === null) {
+      throw domError("InvalidStateError", "this canvas has no context to transfer from");
+    }
+    if (this._width === 0 || this._height === 0) {
+      throw domError("InvalidStateError", "this canvas has no pixels");
+    }
+    return new ImageBitmap(raw.transfer(this._surface()));
+  }
+
+  /// The canvas as a file: PNG unless `type` names JPEG or WebP, which are
+  /// the other two this build encodes, and PNG for a type it does not.
+  async convertToBlob(options?: ImageEncodeOptions): Promise<Blob> {
+    if (this._width === 0 || this._height === 0) {
+      throw domError("IndexSizeError", "a canvas with no pixels has no file");
+    }
+    const asked = (options?.type ?? "image/png").toLowerCase();
+    const kind = ENCODINGS[asked];
+    const type = kind === undefined ? "image/png" : asked;
+    const bytes = raw.encode(this._surface(), kind ?? 0, options?.quality ?? Number.NaN);
+    return new Blob([bytes], { type });
+  }
+
+  addEventListener(type: string, listener: (event: Event) => void): void {
+    this._events.addEventListener(type, listener);
+  }
+
+  removeEventListener(type: string, listener: (event: Event) => void): void {
+    this._events.removeEventListener(type, listener);
+  }
+
+  dispatchEvent(event: Event): boolean {
+    return this._events.dispatchEvent(event);
+  }
+
+  /// The surface, made the first time something needs it. A canvas of no
+  /// width or height still gets one pixel to draw into, which nothing reads:
+  /// every member that would read it refuses a canvas that size first.
+  _surface(): SkiaValue {
+    const existing = this._surfaceHandle;
+    if (existing !== null) return existing;
+    const made = raw.offscreen(raw.sharedContext(), Math.max(1, this._width),
+      Math.max(1, this._height), this._raster, this._opaque);
+    this._surfaceHandle = made;
+    return made;
+  }
+
+  /// The surface where there is one: a canvas nothing has drawn into is a
+  /// transparent picture, which drawing it can skip.
+  _surfaceOrNull(): SkiaValue | null {
+    return this._surfaceHandle;
+  }
+
+  /// A new size is a new bitmap, transparent, and a context back at its
+  /// defaults, which is what the standard makes of setting either dimension.
+  private _resized(): void {
+    if (this._surfaceHandle === null) return;
+    this._surfaceHandle = null;
+    const surface = this._surface();
+    if (this._2d !== null) this._2d._defaults(surface);
+  }
+}
+
+/// A canvas's `bitmaprenderer` context, which shows one image at a time and
+/// takes it over: the bitmap it is given is closed.
+export class ImageBitmapRenderingContext {
+  constructor(private readonly _canvas: OffscreenCanvas) {}
+
+  get canvas(): OffscreenCanvas { return this._canvas; }
+
+  transferFromImageBitmap(bitmap: ImageBitmap | null): void {
+    if (bitmap === null) {
+      raw.show(this._canvas._surface(), null);
+      return;
+    }
+    raw.show(this._canvas._surface(), bitmap._live());
+    bitmap.close();
+  }
+}
 
 /// A window's 2D context, and the WebGPU context under it.
 ///
@@ -1014,13 +1617,23 @@ export class CanvasSurface {
   private _context: GPUCanvasContext;
   private _texture: GPUTexture | null = null;
   private _2d: CanvasRenderingContext2D | null = null;
+  private _width = 0;
+  private _height = 0;
+  /// The device every canvas on this thread draws on, which a program may
+  /// use for WebGPU work of its own beside the 2D drawing.
+  readonly device: GPUDevice;
 
-  constructor(context: GPUCanvasContext, device: GPUDevice) {
+  constructor(context: GPUCanvasContext, device: GPUDevice, skia: SkiaValue) {
     this._context = context;
-    this._skia = raw.context(device._handle);
+    this.device = device;
+    this._skia = skia;
   }
 
   get fontFamilies(): number { return raw.families(this._skia); }
+
+  /// The size the last frame was begun at, in pixels.
+  get width(): number { return this._width; }
+  get height(): number { return this._height; }
 
   /// The canvas for this frame, and the same context object every time.
   ///
@@ -1028,9 +1641,11 @@ export class CanvasSurface {
   /// canvas and its state survives every frame, so the context here is made
   /// once and pointed at the frame's own surface.
   begin(width: number, height: number): CanvasRenderingContext2D {
+    this._width = width;
+    this._height = height;
     this._texture = this._context.getCurrentTexture();
     const surface = raw.surface(this._skia, this._texture._handle, width, height);
-    if (this._2d === null) this._2d = new CanvasRenderingContext2D(surface);
+    if (this._2d === null) this._2d = new CanvasRenderingContext2D(surface, this);
     else this._2d._retarget(surface);
     return this._2d;
   }
@@ -1046,11 +1661,13 @@ export class CanvasSurface {
 }
 
 /// The 2D context of a window, with the WebGPU surface under it configured
-/// to be drawn into rather than rendered to by a pipeline.
+/// to be drawn into rather than rendered to by a pipeline. The device is the
+/// one every canvas on this thread shares, so an `OffscreenCanvas` drawn
+/// into beforehand can be drawn into the window.
 export async function getContext(window: Window): Promise<CanvasSurface> {
-  const adapter = await gpu.requestAdapter();
-  if (adapter === null) throw new Error("no WebGPU adapter, and Canvas 2D draws through one");
-  const device = await adapter.requestDevice({ label: "canvas" });
+  const skia = raw.sharedContext();
+  const device = new GPUDevice(raw.contextDevice(skia), "canvas", "",
+    new GPUAdapterInfo(raw.contextAdapter(skia)));
   const context = gpu.getContext(window);
   context.configure({
     device,
@@ -1060,5 +1677,5 @@ export async function getContext(window: Window): Promise<CanvasSurface> {
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     alphaMode: "opaque",
   });
-  return new CanvasSurface(context, device);
+  return new CanvasSurface(context, device, skia);
 }

@@ -1,4 +1,5 @@
 #include "webgpu.h"
+#include "collections.h"
 
 #if !defined(TS_BROWSER) && !defined(__wasi__)
 
@@ -346,6 +347,14 @@ static double poll_gpu(void *context) {
   double delay = instance->pending ? 1 : -1;
   ts_gpu_drop(instance);
   return delay;
+}
+
+/// Dawn loaded, or why it could not be. The Skia shim names Dawn's library
+/// as a dependency without a path to it, so loading Dawn first, from where
+/// `TSLLVM_DAWN_LIBRARY` says it is, is what lets the shim's load find it.
+const char *tsi_gpu_load(void) {
+  pthread_once(&gpu_once, load_gpu);
+  return gpu_load_error;
 }
 
 TsGpuValue *ts_gpu_instance(void) {
@@ -1840,6 +1849,56 @@ void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group,
 /// The three native handles Skia's Graphite backend is built from. Reading
 /// them here rather than letting `runtime/canvas.c` see this struct is what
 /// keeps the layout of a `TsGpuValue` one file's business.
+/// A device now, for a caller the standard makes synchronous.
+///
+/// `new OffscreenCanvas(w, h).getContext("2d")` answers a context on the
+/// spot and has to draw on something, so this is the ordinary adapter and
+/// device requests with the instance pumped until each has landed, the way
+/// `getImageData` waits on a read. Nothing about the device differs from one
+/// a program asked for: it is lost, labelled and released the same way.
+TsGpuValue *tsi_gpu_device_blocking(const char *label) {
+  TsGpuValue *instance = ts_gpu_instance();
+  TsString *empty = gpu_string((WGPUStringView){"", 0});
+  TsString *core = gpu_string((WGPUStringView){"core", WGPU_STRLEN});
+  TsPromise *asked = ts_gpu_request_adapter(instance, empty, 0, core, &ts_elem_gpu);
+  ts_str_drop(core);
+  while (!ts_promise_settled(asked)) gpu.InstanceProcessEvents(instance->handle.instance);
+  TsGpuValue *adapter = tsi_promise_state(asked) == 1
+      ? (TsGpuValue *)(uintptr_t)ts_promise_take_value(asked) : NULL;
+  ts_promise_drop(asked);
+  if (!adapter || (void *)adapter == tsi_null) {
+    ts_str_drop(empty);
+    ts_gpu_drop(instance);
+    tsi_throw_dom("NotSupportedError", "No WebGPU adapter, and a canvas draws through one");
+  }
+  TsArray *names = ts_array_new(sizeof(TsString *), 0, &ts_elem_str);
+  TsArray *features = ts_array_new(sizeof(TsString *), 0, &ts_elem_str);
+  TsArray *values = ts_array_new(sizeof(double), 0, NULL);
+  TsString *name = gpu_string((WGPUStringView){label, WGPU_STRLEN});
+  TsPromise *made = ts_gpu_request_device(adapter, name, features, names, values, empty);
+  ts_str_drop(name);
+  ts_array_drop(names);
+  ts_array_drop(features);
+  ts_array_drop(values);
+  ts_str_drop(empty);
+  while (!ts_promise_settled(made)) gpu.InstanceProcessEvents(instance->handle.instance);
+  TsGpuValue *device = tsi_promise_state(made) == 1
+      ? (TsGpuValue *)(uintptr_t)ts_promise_take_value(made) : NULL;
+  ts_promise_drop(made);
+  ts_gpu_drop(adapter);
+  ts_gpu_drop(instance);
+  if (!device) tsi_throw_dom("OperationError", "WebGPU could not make a device for a canvas");
+  return device;
+}
+
+/// What a value was made from, counted: a device's is its adapter.
+TsGpuValue *tsi_gpu_parent(TsGpuValue *value) {
+  if (!value || value == tsi_null || value->kind != TS_OBJ_GPU || !value->parent)
+    tsi_throw_named("TypeError", "This WebGPU value has no parent");
+  ts_gpu_dup(value->parent);
+  return value->parent;
+}
+
 void tsi_gpu_device_parts(TsGpuValue *device, void **instance, void **handle, void **queue) {
   require_gpu(device, TSI_GPU_DEVICE);
   if (device->destroyed) tsi_throw_dom("InvalidStateError", "The WebGPU device is destroyed");

@@ -76,6 +76,9 @@ void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group,
 /// The three native handles Skia's Graphite backend is built from, read off
 /// the device a program already has. Internal: nothing in the API table
 /// names it, and `runtime/canvas.c` is the only caller.
+const char *tsi_gpu_load(void);
+TsGpuValue *tsi_gpu_device_blocking(const char *label);
+TsGpuValue *tsi_gpu_parent(TsGpuValue *value);
 void tsi_gpu_device_parts(TsGpuValue *device, void **instance, void **handle, void **queue);
 
 /// The `WGPUTexture` behind a texture handle, for the canvas that draws into

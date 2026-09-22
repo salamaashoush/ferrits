@@ -1291,9 +1291,11 @@ fn gl_libraries(ir: &str) -> Vec<String> {
 
 /// Whether this program can open the Skia shim, which is what makes ICU its
 /// business: the shim is opened with `RTLD_NOW`, so every symbol it names
-/// resolves then rather than when a string is first drawn.
+/// resolves then rather than when a string is first drawn. Every
+/// `ts_canvas_` helper can be the first to open it: a `Path2D` or an
+/// `OffscreenCanvas` needs no window.
 fn draws_2d(ir: &str) -> bool {
-    ir.contains("@ts_canvas_context")
+    ir.contains("@ts_canvas_")
 }
 
 /// The export list a program that draws in two dimensions needs.

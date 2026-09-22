@@ -7,9 +7,12 @@ created**, so a program has one adapter, one device, one queue and one
 swapchain however many APIs it draws with.
 
 Most of it is built: paths, styles, transforms, text, gradients, patterns,
-images, `ImageData` and the compositing modes all draw on the GPU from
-TypeScript today, and `tests/canvas/` holds them. What is left is named
-under **What is left** below. The measurements are from programs that ran.
+images, `ImageData`, the compositing modes and `OffscreenCanvas` all draw on
+the GPU from TypeScript today, and `tests/canvas/` holds them. `just check
+canvas` checks every member the pinned `html.idl` declares for the 2D
+surface against the package: **278 members across 34 declarations**. What
+is left is named under **What is left** below. The measurements are from
+programs that ran.
 
 ## One device, and why that is the whole design
 
@@ -290,6 +293,72 @@ A canvas pays about what a `Segmenter` pays, and for the same data: both are
 break iterators over ICU. `libtsllvm_skia.so` is 17.8 MB with the shaper in
 it, against 13.4 MB without, and carries no ICU at all.
 
+## One context a thread, and canvases with no window
+
+**The device is made the first time a canvas asks for one.** `new
+OffscreenCanvas(w, h).getContext("2d")` answers on the spot, so there is no
+`await` to hang a device request on. `tsi_gpu_device_blocking` in
+`runtime/webgpu.c` is the ordinary adapter and device requests with the
+instance pumped until each lands, which is the wait `getImageData` already
+makes. `ts_canvas_shared_context` keeps the Skia context over that device in
+a thread-local, and `getContext(window)` configures the window's surface on
+the same device rather than making its own. That is what lets an
+`OffscreenCanvas` be drawn into the window: a Graphite image belongs to the
+recorder that made it, and two devices would be two recorders.
+
+One a thread, because a recorder is not shared between threads and a worker
+drawing into its own `OffscreenCanvas` is the ordinary case.
+
+**Dawn is loaded before the shim.** The shim names `libwebgpu_dawn.so` with
+no path to it and was only ever found because a window had loaded Dawn
+first. A `Path2D` or an `OffscreenCanvas` can be the first thing a program
+touches, so `load_skia` loads Dawn through `tsi_gpu_load` before opening
+the shim. For the same reason the ICU export in `driver.rs` and the break
+data in `icu.rs` are keyed on any `ts_canvas_` helper rather than on the
+window's.
+
+**`willReadFrequently` is a canvas in memory.** The standard's hint is
+exactly the choice between `SkSurfaces::RenderTarget` and
+`SkSurfaces::Raster`: a canvas read back every frame should not round-trip
+through the queue. The two kinds draw into each other, the source's
+snapshot uploaded or read back once and kept beside it until the source is
+drawn into again, so a sprite sheet drawn every frame costs one upload.
+
+`convertToBlob` encodes PNG, JPEG and WebP, the three encoders the Skia
+build carries; `transferToImageBitmap` is a snapshot and a clear;
+`createImageBitmap` crops, resizes, flips and unpremultiplies by drawing
+into a raster surface, one routine for every option.
+
+## What the strings mean
+
+**A colour is the whole of CSS Color 4.** `lib/@tsllvm/canvas/colour.ts`
+reads the 148 named colours, the four hex forms, `rgb()`, `hsl()` and
+`hwb()` in both syntaxes, `lab()`, `lch()`, `oklab()`, `oklch()` and
+`color()` over the nine predefined spaces, with the matrices CSS Color 4's
+own sample code carries. It used to know thirteen names and silently kept
+the old colour for `cornflowerblue`. A colour outside sRGB is clipped into
+it, the canvas being sRGB, and reads back as `#rrggbb` or `rgba(...)`, which
+is the standard's serialisation. Setting the same string twice parses it
+once.
+
+**A font is the shorthand, weight and slant included.** `font.ts` reads
+style, small caps, weight, stretch, the size in any of CSS's units and the
+family list, and reads back with the size in pixels and the line height
+gone. The shim tries each family in the list in order: fontconfig answers
+nothing for a family it does not have, which is what lets the next be
+tried. `bold` used to draw regular.
+
+## Three compiler bugs this surface found
+
+`switch` over a string compared pointers, so only a literal subject ever
+matched a case; `colour.ts` dispatching on a sliced function name fell
+through every case. A method overload narrower than its implementation read
+the implementation's sum as the member, which `getContext("2d")` answering
+`OffscreenCanvasRenderingContext2D | null` out of a three-way union needed.
+Static overload signatures replaced the member rather than joining an
+overload set. `tests/conformance/control_flow.ts` and
+`overload_union_narrowing.ts` hold all three.
+
 ## Two counting bugs the fixtures found
 
 Both are in the compiler rather than in this surface, and both are the kind
@@ -312,11 +381,14 @@ pointing at freed memory.
 
 ## What is left
 
-- `canvas` and `drawFocusIfNeeded`, which name an element there is none of
-  here: a canvas is a window.
+- `drawFocusIfNeeded` is declared and draws nothing, correctly: its
+  parameter is `never`, there being no element a program here could pass.
+- `ImageData` with `pixelFormat: "rgba-float16"`, whose `data` is a union of
+  two typed arrays; indexing one is a compile error today. It is refused by
+  name at run time until the compiler indexes the union.
+- A canvas in `display-p3` or of `float16` pixels, both refused by name.
+- `getContext("webgpu")` on an `OffscreenCanvas` answers `null`: a WebGPU
+  context over a texture the canvas owns is not built.
 - `DOMMatrix` as the geometry standard's global, with `DOMPoint`, `DOMRect`
   and `DOMQuad` beside it. The 2D half of it is exported from
   `tsllvm:canvas` until then, which is what `getTransform` answers.
-- The `canvas` group in the gate reading `runtime/vendor/whatwg/html.idl`
-  through the `Probe` that `crates/gate/src/idl.rs` already takes. It goes
-  on when the list above is short enough to pass it.

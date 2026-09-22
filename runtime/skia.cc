@@ -19,11 +19,14 @@
 #include <cmath>
 #include <memory>
 #include <unordered_map>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include <webgpu/webgpu_cpp.h>
 
 #include "include/codec/SkCodec.h"
+#include "include/core/SkBitmap.h"
 #include "include/core/SkBlendMode.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColorFilter.h"
@@ -44,6 +47,10 @@
 #include "include/core/SkTextBlob.h"
 #include "include/core/SkSurface.h"
 #include "include/core/SkTypeface.h"
+#include "include/encode/SkJpegEncoder.h"
+#include "include/encode/SkPngEncoder.h"
+#include "include/encode/SkWebpEncoder.h"
+#include "include/utils/SkParsePath.h"
 #include "include/effects/SkDashPathEffect.h"
 #include "include/effects/SkGradient.h"
 #include "include/effects/SkColorMatrix.h"
@@ -69,6 +76,7 @@
 extern "C" {
 
 struct TsSkiaSurface;
+struct TsSkiaPaint;
 
 struct TsSkiaContext {
   std::unique_ptr<skgpu::graphite::Context> context;
@@ -125,6 +133,20 @@ struct TsSkiaSurface {
   SkSamplingOptions sampling{SkFilterMode::kLinear, SkMipmapMode::kNone};
   int width = 0;
   int height = 0;
+  // Pixels in memory rather than on the device, which is what
+  // `willReadFrequently` asks for: every read is a copy rather than a
+  // round trip through the queue.
+  bool raster = false;
+  // The gradient or pattern each paint was given, held by the program's own
+  // context for as long as it is the style: a pattern's shader depends on
+  // the smoothing, which can change after the pattern was set.
+  TsSkiaPaint *fillPaint = nullptr;
+  TsSkiaPaint *strokePaint = nullptr;
+  // The last snapshot another canvas drew this one through, and its upload.
+  // A surface answers the same image until it is drawn into again, so a
+  // sprite sheet drawn every frame is snapshotted and uploaded once.
+  sk_sp<SkImage> snapshot;
+  sk_sp<SkImage> snapshotOnDevice;
   // The family the program asked for, kept because the shaper's fallback is
   // looked up relative to it rather than to whatever the last run resolved
   // to.
@@ -168,7 +190,14 @@ struct TsSkiaPaint {
   sk_sp<SkImage> image;
   SkTileMode tileX = SkTileMode::kRepeat;
   SkTileMode tileY = SkTileMode::kRepeat;
+  // `CanvasPattern.setTransform`, which maps the pattern's own space onto the
+  // canvas's before the canvas's transform does.
+  SkMatrix local = SkMatrix::I();
   sk_sp<SkShader> built;
+  // A pattern samples its image the way the context drawing with it says,
+  // `imageSmoothingEnabled` and its quality, so the shader is built for one
+  // sampling and built again for another.
+  SkSamplingOptions builtSampling;
 };
 
 /// The one device this process has, handed to Skia rather than made again.
@@ -222,6 +251,25 @@ void ts_skia_forget_textures(TsSkiaContext *context) {
   if (context) context->wrapped.clear();
 }
 
+static TsSkiaSurface *new_surface(TsSkiaContext *context, sk_sp<SkSurface> surface,
+    int32_t width, int32_t height, bool raster) {
+  TsSkiaSurface *out = new TsSkiaSurface();
+  out->owner = context;
+  out->surface = std::move(surface);
+  out->canvas = out->surface->getCanvas();
+  out->width = width;
+  out->height = height;
+  out->raster = raster;
+  out->fill.setAntiAlias(true);
+  out->stroke.setAntiAlias(true);
+  out->stroke.setStyle(SkPaint::kStroke_Style);
+  if (context->fonts) {
+    out->font = SkFont(context->fonts->matchFamilyStyle(nullptr, SkFontStyle()), 16);
+    out->font.setEdging(SkFont::Edging::kAntiAlias);
+  }
+  return out;
+}
+
 /// A surface over the texture the swapchain handed out. Nothing is copied:
 /// what Skia draws into is what the window presents.
 TsSkiaSurface *ts_skia_surface_for_texture(TsSkiaContext *context, WGPUTexture texture,
@@ -247,20 +295,7 @@ TsSkiaSurface *ts_skia_surface_for_texture(TsSkiaContext *context, WGPUTexture t
     }
     context->wrapped.emplace(texture, surface);
   }
-  TsSkiaSurface *out = new TsSkiaSurface();
-  out->owner = context;
-  out->surface = std::move(surface);
-  out->canvas = out->surface->getCanvas();
-  out->width = width;
-  out->height = height;
-  out->fill.setAntiAlias(true);
-  out->stroke.setAntiAlias(true);
-  out->stroke.setStyle(SkPaint::kStroke_Style);
-  if (context->fonts) {
-    out->font = SkFont(context->fonts->matchFamilyStyle(nullptr, SkFontStyle()), 16);
-    out->font.setEdging(SkFont::Edging::kAntiAlias);
-  }
-  return out;
+  return new_surface(context, std::move(surface), width, height, false);
 }
 
 void ts_skia_surface_free(TsSkiaSurface *surface) {
@@ -277,6 +312,7 @@ static void apply_alpha(TsSkiaSurface *s) {
 
 void ts_skia_set_fill(TsSkiaSurface *surface, uint32_t colour) {
   if (!surface) return;
+  surface->fillPaint = nullptr;
   surface->fillColour = colour;
   surface->fill.setColor(colour);
   // A colour replaces whatever gradient or pattern was there, which is what
@@ -287,6 +323,7 @@ void ts_skia_set_fill(TsSkiaSurface *surface, uint32_t colour) {
 
 void ts_skia_set_stroke(TsSkiaSurface *surface, uint32_t colour, double width) {
   if (!surface) return;
+  surface->strokePaint = nullptr;
   surface->strokeColour = colour;
   surface->stroke.setColor(colour);
   surface->stroke.setShader(nullptr);
@@ -299,18 +336,37 @@ void ts_skia_set_stroke(TsSkiaSurface *surface, uint32_t colour, double width) {
 /// The stretch is a property of the face rather than of the drawing, so it
 /// is part of the match: a family with no condensed face is matched to the
 /// nearest it has, which is what the standard says of it too.
+///
+/// `family` is the shorthand's list, one name a line and in the order the
+/// program wrote them, and the first the platform has is the one used: a
+/// fontconfig match for a name it does not have answers nothing rather than
+/// a substitute, which is what lets the next name in the list be tried.
+/// `weight` is CSS's one to a thousand and `slant` is upright, italic or
+/// oblique, both part of the match as the width is.
 void ts_skia_set_font(TsSkiaSurface *surface, const char *family, size_t length, double size,
-    int32_t stretch) {
+    int32_t stretch, int32_t weight, int32_t slant) {
   if (!surface || !surface->owner || !surface->owner->fonts) return;
-  SkString name(family, length);
   const SkFontStyle::Width width = static_cast<SkFontStyle::Width>(
       stretch >= 1 && stretch <= 9 ? stretch : SkFontStyle::kNormal_Width);
-  const SkFontStyle style(SkFontStyle::kNormal_Weight, width, SkFontStyle::kUpright_Slant);
-  sk_sp<SkTypeface> face = surface->owner->fonts->matchFamilyStyle(
-      length ? name.c_str() : nullptr, style);
+  const SkFontStyle style(weight >= 1 && weight <= 1000 ? weight : SkFontStyle::kNormal_Weight,
+      width, slant == 1 ? SkFontStyle::kItalic_Slant
+          : slant == 2 ? SkFontStyle::kOblique_Slant : SkFontStyle::kUpright_Slant);
+  sk_sp<SkTypeface> face;
+  SkString chosen;
+  size_t at = 0;
+  while (at < length && !face) {
+    size_t end = at;
+    while (end < length && family[end] != '\n') end++;
+    SkString name(family + at, end - at);
+    if (chosen.isEmpty()) chosen = name;
+    if (!name.isEmpty()) face = surface->owner->fonts->matchFamilyStyle(name.c_str(), style);
+    if (face) chosen = name;
+    at = end + 1;
+  }
+  if (!face) face = surface->owner->fonts->matchFamilyStyle(nullptr, style);
   if (face) surface->font.setTypeface(face);
   surface->font.setSize(static_cast<SkScalar>(size));
-  surface->family = name;
+  surface->family = chosen;
 }
 
 void ts_skia_clear(TsSkiaSurface *surface, uint32_t colour) {
@@ -333,6 +389,10 @@ void ts_skia_clear_rect(TsSkiaSurface *surface, double x, double y, double w, do
 /// `imageSmoothingEnabled` and `imageSmoothingQuality`, as one call: off is
 /// nearest, and the three qualities are the sampling the standard's words
 /// describe.
+static sk_sp<SkShader> shader_of(skgpu::graphite::Recorder *recorder, TsSkiaPaint *paint,
+    const SkSamplingOptions &sampling);
+static skgpu::graphite::Recorder *recorder_for(TsSkiaSurface *s);
+
 void ts_skia_set_smoothing(TsSkiaSurface *surface, int32_t enabled, int32_t quality) {
   if (!surface) return;
   if (!enabled) {
@@ -343,6 +403,13 @@ void ts_skia_set_smoothing(TsSkiaSurface *surface, int32_t enabled, int32_t qual
     surface->sampling = SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear);
   } else {
     surface->sampling = SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone);
+  }
+  if (surface->fillPaint && surface->fillPaint->kind == 3) {
+    surface->fill.setShader(shader_of(recorder_for(surface), surface->fillPaint, surface->sampling));
+  }
+  if (surface->strokePaint && surface->strokePaint->kind == 3) {
+    surface->stroke.setShader(
+        shader_of(recorder_for(surface), surface->strokePaint, surface->sampling));
   }
 }
 
@@ -534,33 +601,57 @@ static void place_text(const TsSkiaSurface *s, SkScalar width, double *x, double
         case 0: *y -= metrics.fAscent; break;                           // top
         case 1: *y -= (metrics.fAscent + metrics.fDescent) / 2; break;  // middle
         case 2: *y -= metrics.fDescent; break;                          // bottom
+        case 4: *y -= 0.8 * metrics.fAscent; break;                     // hanging
+        case 5: *y -= metrics.fDescent; break;                          // ideographic
         default: break;                                                 // alphabetic
     }
 }
 
+/// `maxWidth` is NaN where the program gave none. A string wider than it is
+/// squeezed horizontally about the point it is placed at, which is what the
+/// standard asks for where a narrower face is not to hand; a `maxWidth` that
+/// is not positive draws nothing at all.
 static void draw_text(TsSkiaSurface *s, const char *text, size_t length, double x, double y,
-    const SkPaint &paint) {
+    double maxWidth, const SkPaint &paint) {
+    if (!std::isnan(maxWidth) && !(maxWidth > 0)) return;
     SkScalar advance = 0;
     sk_sp<SkTextBlob> blob = shape_text(s, text, length, &advance);
     if (!blob) return;
+    if (!std::isnan(maxWidth) && advance > maxWidth) {
+        double left = 0, top = y;
+        place_text(s, static_cast<SkScalar>(maxWidth), &left, &top);
+        SkAutoCanvasRestore restore(s->canvas, true);
+        s->canvas->translate(static_cast<SkScalar>(x + left), static_cast<SkScalar>(top));
+        s->canvas->scale(static_cast<SkScalar>(maxWidth / advance), 1);
+        s->canvas->drawTextBlob(blob, 0, 0, paint);
+        return;
+    }
     place_text(s, advance, &x, &y);
     s->canvas->drawTextBlob(blob, static_cast<SkScalar>(x), static_cast<SkScalar>(y), paint);
 }
 
 void ts_skia_fill_text(TsSkiaSurface *surface, const char *text, size_t length,
-    double x, double y) {
+    double x, double y, double maxWidth) {
   if (!surface || !surface->canvas) return;
-  draw_text(surface, text, length, x, y, surface->fill);
+  draw_text(surface, text, length, x, y, maxWidth, surface->fill);
 }
 
 void ts_skia_stroke_text(TsSkiaSurface *surface, const char *text, size_t length,
-    double x, double y) {
+    double x, double y, double maxWidth) {
   if (!surface || !surface->canvas) return;
-  draw_text(surface, text, length, x, y, surface->stroke);
+  draw_text(surface, text, length, x, y, maxWidth, surface->stroke);
 }
 
 /// The metrics `TextMetrics` carries, written into the caller's array in the
-/// order the standard lists them: one call rather than nine.
+/// order the standard lists them: one call rather than twelve.
+///
+/// Every one is a distance from the point `fillText` would be given, so each
+/// depends on `textAlign` and `textBaseline` the way the standard says: the
+/// placement `fillText` applies is worked out once at the origin and every
+/// edge is measured from there. The em box is the ascent and descent scaled
+/// to add up to the font's size, and the hanging baseline sits at eighty per
+/// cent of the ascent, which are the readings Chromium takes for a face whose
+/// tables carry neither.
 void ts_skia_text_metrics(TsSkiaSurface *surface, const char *text, size_t length,
     double *out) {
   if (!surface || !out) return;
@@ -569,13 +660,27 @@ void ts_skia_text_metrics(TsSkiaSurface *surface, const char *text, size_t lengt
   const SkRect bounds = blob ? blob->bounds() : SkRect::MakeEmpty();
   SkFontMetrics metrics;
   surface->font.getMetrics(&metrics);
+  double dx = 0, dy = 0;
+  place_text(surface, advance, &dx, &dy);
+  // `dy` moved the alphabetic baseline to where the chosen one is, so in the
+  // alphabetic frame the chosen baseline sits at `-dy`, y growing down.
+  const double base = -dy;
+  const double ascent = metrics.fAscent, descent = metrics.fDescent;
+  const double em = surface->font.getSize();
+  const double span = descent - ascent;
+  const double emAscent = span > 0 ? -ascent * em / span : em;
   out[0] = advance;
-  out[1] = -bounds.fLeft;                 // actualBoundingBoxLeft
-  out[2] = bounds.fRight;                 // actualBoundingBoxRight
-  out[3] = -metrics.fAscent;              // fontBoundingBoxAscent
-  out[4] = metrics.fDescent;              // fontBoundingBoxDescent
-  out[5] = -bounds.fTop;                  // actualBoundingBoxAscent
-  out[6] = bounds.fBottom;                // actualBoundingBoxDescent
+  out[1] = -(bounds.fLeft + dx);          // actualBoundingBoxLeft
+  out[2] = bounds.fRight + dx;            // actualBoundingBoxRight
+  out[3] = base - ascent;                 // fontBoundingBoxAscent
+  out[4] = descent - base;                // fontBoundingBoxDescent
+  out[5] = base - bounds.fTop;            // actualBoundingBoxAscent
+  out[6] = bounds.fBottom - base;         // actualBoundingBoxDescent
+  out[7] = base + emAscent;               // emHeightAscent
+  out[8] = (em - emAscent) - base;        // emHeightDescent
+  out[9] = base - 0.8 * ascent;           // hangingBaseline
+  out[10] = base;                         // alphabeticBaseline
+  out[11] = base - descent;               // ideographicBaseline
 }
 
 double ts_skia_measure_text(TsSkiaSurface *surface, const char *text, size_t length) {
@@ -779,13 +884,36 @@ void ts_skia_path_rect(TsSkiaSurface *s, TsSkiaPath *p, double x, double y, doub
   if (b) b->addRect(SkRect::MakeXYWH(x, y, w, h));
 }
 
+/// `roundRect`, with the four corners' radii as the standard resolves them:
+/// eight numbers, an x and a y a corner, from the upper left clockwise.
+///
+/// A negative width or height mirrors the rectangle, and the corners go with
+/// it: the radius the program gave the upper left belongs to whichever corner
+/// is drawn there. Radii that overlap are scaled down together, which is
+/// `SkRRect`'s rule and the standard's both. The subpath the rectangle leaves
+/// behind starts at `(x, y)`, which is where the next `lineTo` goes from.
 void ts_skia_path_round_rect(TsSkiaSurface *s, TsSkiaPath *p, double x, double y,
-    double w, double h, double radius) {
+    double w, double h, const double *radii) {
   SkPathBuilder *b = builder_of(s, p);
-  if (b) {
-    b->addRRect(SkRRect::MakeRectXY(SkRect::MakeXYWH(x, y, w, h),
-        static_cast<SkScalar>(radius), static_cast<SkScalar>(radius)));
+  if (!b || !radii) return;
+  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) return;
+  SkVector corners[4];
+  for (int i = 0; i < 4; i++) {
+    corners[i] = SkVector::Make(static_cast<SkScalar>(radii[i * 2]),
+        static_cast<SkScalar>(radii[i * 2 + 1]));
   }
+  if (w < 0) {
+    std::swap(corners[0], corners[1]);
+    std::swap(corners[2], corners[3]);
+  }
+  if (h < 0) {
+    std::swap(corners[0], corners[3]);
+    std::swap(corners[1], corners[2]);
+  }
+  SkRRect rrect;
+  rrect.setRectRadii(SkRect::MakeXYWH(x, y, w, h).makeSorted(), corners);
+  b->addRRect(rrect);
+  b->moveTo(static_cast<SkScalar>(x), static_cast<SkScalar>(y));
 }
 
 void ts_skia_close_path(TsSkiaSurface *s, TsSkiaPath *p) {
@@ -793,9 +921,40 @@ void ts_skia_close_path(TsSkiaSurface *s, TsSkiaPath *p) {
   if (b && !b->isEmpty()) b->close();
 }
 
-void ts_skia_add_path(TsSkiaSurface *s, TsSkiaPath *p, TsSkiaPath *other) {
+/// `addPath`, under the matrix the program gave with it, which is six
+/// numbers in the standard's order and the identity where it gave none.
+void ts_skia_add_path(TsSkiaSurface *s, TsSkiaPath *p, TsSkiaPath *other, const double *m) {
   SkPathBuilder *b = builder_of(s, p);
-  if (b && other) b->addPath(other->builder.snapshot());
+  if (!b || !other) return;
+  SkPath path = other->builder.snapshot();
+  if (m) {
+    for (int i = 0; i < 6; i++) if (!std::isfinite(m[i])) return;
+    path = path.makeTransform(SkMatrix::MakeAll(
+        static_cast<SkScalar>(m[0]), static_cast<SkScalar>(m[2]), static_cast<SkScalar>(m[4]),
+        static_cast<SkScalar>(m[1]), static_cast<SkScalar>(m[3]), static_cast<SkScalar>(m[5]),
+        0, 0, 1));
+  }
+  b->addPath(path);
+}
+
+/// `new Path2D(d)`, from SVG path data. What the standard asks of a string
+/// with an error in it is the path up to the error; Skia's parser gives the
+/// whole path or none, so a string it refuses is an empty path, which is
+/// what a string that fails at its first command comes to as well.
+TsSkiaPath *ts_skia_path_from_svg(const char *text, size_t length) {
+  TsSkiaPath *out = new TsSkiaPath();
+  std::string source(text ? text : "", length);
+  if (std::optional<SkPath> parsed = SkParsePath::FromSVGString(source.c_str())) {
+    out->builder = SkPathBuilder(*parsed);
+  }
+  return out;
+}
+
+/// `new Path2D(other)`, which is a copy: the two go on separately.
+TsSkiaPath *ts_skia_path_copy(TsSkiaPath *other) {
+  TsSkiaPath *out = new TsSkiaPath();
+  if (other) out->builder = SkPathBuilder(other->builder.snapshot());
+  return out;
 }
 
 /// A fill rule is a property of the path rather than of the paint, which is
@@ -1060,6 +1219,8 @@ void ts_skia_reset(TsSkiaSurface *s) {
   s->path = SkPathBuilder();
   s->fill = SkPaint();
   s->stroke = SkPaint();
+  s->fillPaint = nullptr;
+  s->strokePaint = nullptr;
   s->sampling = SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone);
   s->stroke.setStyle(SkPaint::kStroke_Style);
   s->fill.setAntiAlias(true);
@@ -1100,6 +1261,16 @@ void ts_skia_paint_free(TsSkiaPaint *paint) {
   delete paint;
 }
 
+void ts_skia_paint_transform(TsSkiaPaint *paint, const double *m) {
+  if (!paint || !m) return;
+  for (int i = 0; i < 6; i++) if (!std::isfinite(m[i])) return;
+  paint->local = SkMatrix::MakeAll(
+      static_cast<SkScalar>(m[0]), static_cast<SkScalar>(m[2]), static_cast<SkScalar>(m[4]),
+      static_cast<SkScalar>(m[1]), static_cast<SkScalar>(m[3]), static_cast<SkScalar>(m[5]),
+      0, 0, 1);
+  paint->built = nullptr;
+}
+
 void ts_skia_paint_stop(TsSkiaPaint *paint, double offset, uint32_t colour) {
   if (!paint) return;
   const float at = static_cast<float>(offset < 0 ? 0 : (offset > 1 ? 1 : offset));
@@ -1129,16 +1300,26 @@ static const sk_sp<SkImage> &gpu_image(skgpu::graphite::Recorder *recorder,
   return image->uploaded ? image->uploaded : image->image;
 }
 
-static sk_sp<SkShader> shader_of(skgpu::graphite::Recorder *recorder, TsSkiaPaint *paint) {
+static sk_sp<SkShader> shader_of(skgpu::graphite::Recorder *recorder, TsSkiaPaint *paint,
+    const SkSamplingOptions &sampling) {
   if (!paint) return nullptr;
+  if (paint->kind == 3 && !recorder) {
+    // A canvas in memory samples the image where it is, and a pattern kept
+    // for both kinds of canvas builds for whichever drew with it last.
+    if (!paint->image || paint->image->isTextureBacked()) return nullptr;
+    return paint->image->makeShader(paint->tileX, paint->tileY, sampling, &paint->local);
+  }
+  if (paint->kind == 3 && paint->built && !(paint->builtSampling == sampling)) {
+    paint->built = nullptr;
+  }
   if (paint->built) return paint->built;
   if (paint->kind == 3) {
     if (!paint->image) return nullptr;
     sk_sp<SkImage> on_device = recorder
         ? SkImages::TextureFromImage(recorder, paint->image.get(), {}) : nullptr;
     paint->built = (on_device ? on_device : paint->image)->makeShader(
-        paint->tileX, paint->tileY,
-        SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone));
+        paint->tileX, paint->tileY, sampling, &paint->local);
+    paint->builtSampling = sampling;
     return paint->built;
   }
   if (paint->colours.empty()) return nullptr;
@@ -1175,9 +1356,15 @@ static sk_sp<SkShader> shader_of(skgpu::graphite::Recorder *recorder, TsSkiaPain
   return paint->built;
 }
 
+/// The recorder a surface draws through, which a canvas in memory has none of.
+static skgpu::graphite::Recorder *recorder_for(TsSkiaSurface *s) {
+  return s->owner && !s->raster ? s->owner->recorder.get() : nullptr;
+}
+
 void ts_skia_set_fill_paint(TsSkiaSurface *s, TsSkiaPaint *paint) {
   if (!s) return;
-  s->fill.setShader(shader_of(s->owner ? s->owner->recorder.get() : nullptr, paint));
+  s->fillPaint = paint;
+  s->fill.setShader(shader_of(recorder_for(s), paint, s->sampling));
   // A shader paints its own colours, so what is left of the paint's colour
   // is the alpha, which is where `globalAlpha` still has to reach.
   s->fillColour = 0xff000000;
@@ -1186,7 +1373,8 @@ void ts_skia_set_fill_paint(TsSkiaSurface *s, TsSkiaPaint *paint) {
 
 void ts_skia_set_stroke_paint(TsSkiaSurface *s, TsSkiaPaint *paint) {
   if (!s) return;
-  s->stroke.setShader(shader_of(s->owner ? s->owner->recorder.get() : nullptr, paint));
+  s->strokePaint = paint;
+  s->stroke.setShader(shader_of(recorder_for(s), paint, s->sampling));
   s->strokeColour = 0xff000000;
   apply_alpha(s);
 }
@@ -1232,17 +1420,29 @@ int32_t ts_skia_image_height(TsSkiaImage *image) {
   return image && image->image ? image->image->height() : 0;
 }
 
+static void draw_image_rect(TsSkiaSurface *s, const sk_sp<SkImage> &image, double sx,
+    double sy, double sw, double sh, double dx, double dy, double dw, double dh);
+static sk_sp<SkImage> image_for(TsSkiaSurface *s, TsSkiaImage *image);
+
 void ts_skia_draw_image(TsSkiaSurface *s, TsSkiaImage *image, double sx, double sy,
     double sw, double sh, double dx, double dy, double dw, double dh) {
   if (!s || !s->canvas || !image || !image->image || !s->owner) return;
+  draw_image_rect(s, image_for(s, image), sx, sy, sw, sh, dx, dy, dw, dh);
+}
+
+/// `drawImage` with the source rectangle and the destination the standard
+/// resolved, under the context's alpha, compositing and filter.
+static void draw_image_rect(TsSkiaSurface *s, const sk_sp<SkImage> &image, double sx,
+    double sy, double sw, double sh, double dx, double dy, double dw, double dh) {
+  if (!image) return;
   const SkRect source = SkRect::MakeXYWH(sx, sy, sw, sh);
   const SkRect destination = SkRect::MakeXYWH(dx, dy, dw, dh);
   SkPaint paint;
   paint.setAlphaf(s->alpha);
   paint.setBlendMode(s->fill.getBlendMode_or(SkBlendMode::kSrcOver));
   paint.setImageFilter(s->fill.refImageFilter());
-  s->canvas->drawImageRect(gpu_image(s->owner->recorder.get(), image), source, destination,
-      s->sampling, &paint, SkCanvas::kStrict_SrcRectConstraint);
+  s->canvas->drawImageRect(image, source, destination, s->sampling, &paint,
+      SkCanvas::kStrict_SrcRectConstraint);
 }
 
 /// `putImageData`, which the standard takes outside the drawing state: no
@@ -1256,7 +1456,7 @@ void ts_skia_put_pixels(TsSkiaSurface *s, TsSkiaImage *image, double dx, double 
   s->canvas->clipRect(SkRect::MakeXYWH(dx + sx, dy + sy, sw, sh), false);
   SkPaint paint;
   paint.setBlendMode(SkBlendMode::kSrc);
-  s->canvas->drawImage(gpu_image(s->owner->recorder.get(), image),
+  s->canvas->drawImage(image_for(s, image),
       static_cast<SkScalar>(dx), static_cast<SkScalar>(dy), SkSamplingOptions(), &paint);
 }
 
@@ -1317,33 +1517,262 @@ static void read_done(SkImage::ReadPixelsContext context,
   state->done = true;
 }
 
-int32_t ts_skia_read_pixels(TsSkiaSurface *s, int32_t x, int32_t y, int32_t width,
-    int32_t height, uint8_t *out) {
-  if (!s || !s->surface || !s->owner || !out || width <= 0 || height <= 0) return 0;
-  TsSkiaContext *context = s->owner;
+/// The pixels of an image or a surface on the device, into memory the caller
+/// owns: queued, submitted, and the instance pumped until the callback has
+/// fired. `info` names the format the caller wants them in.
+/// One of `image` and `surface` is the source and the other is null.
+static bool read_back(TsSkiaContext *context, const SkImage *image, const SkSurface *surface,
+    const SkImageInfo &info, const SkIRect &rect, void *out, size_t rowBytes) {
+  if (!context || (!image && !surface)) return false;
   // Whatever is recorded and not yet run has to run first, or the read sees
   // the frame before this one.
   ts_skia_flush(context);
-  const SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
-      kUnpremul_SkAlphaType);
   ReadState state;
-  context->context->asyncRescaleAndReadPixels(s->surface.get(), info,
-      SkIRect::MakeXYWH(x, y, width, height), SkImage::RescaleGamma::kSrc,
-      SkImage::RescaleMode::kNearest, read_done, &state);
+  if (image) {
+    context->context->asyncRescaleAndReadPixels(image, info, rect, SkImage::RescaleGamma::kSrc,
+        SkImage::RescaleMode::kNearest, read_done, &state);
+  } else {
+    context->context->asyncRescaleAndReadPixels(surface, info, rect, SkImage::RescaleGamma::kSrc,
+        SkImage::RescaleMode::kNearest, read_done, &state);
+  }
   context->context->submit(skgpu::graphite::SyncToCpu::kNo);
   while (!state.done) {
     context->context->checkAsyncWorkCompletion();
     if (state.done) break;
     context->instance.ProcessEvents();
   }
-  if (!state.result || state.result->count() != 1) return 0;
-  const size_t row = static_cast<size_t>(width) * 4;
+  if (!state.result || state.result->count() != 1) return false;
+  const size_t row = info.minRowBytes();
   const uint8_t *from = static_cast<const uint8_t *>(state.result->data(0));
   const size_t stride = state.result->rowBytes(0);
-  for (int line = 0; line < height; line++) {
-    memcpy(out + static_cast<size_t>(line) * row, from + static_cast<size_t>(line) * stride, row);
+  uint8_t *to = static_cast<uint8_t *>(out);
+  for (int line = 0; line < info.height(); line++) {
+    memcpy(to + static_cast<size_t>(line) * rowBytes, from + static_cast<size_t>(line) * stride, row);
   }
-  return 1;
+  return true;
+}
+
+/// `getImageData`'s pixels, as eight bits a channel or as half floats. A
+/// canvas in memory is read where it is; one on the device waits for it.
+static bool read_surface(TsSkiaSurface *s, int32_t x, int32_t y, int32_t width, int32_t height,
+    SkColorType type, void *out) {
+  if (!s || !s->surface || !out || width <= 0 || height <= 0) return false;
+  const SkImageInfo info = SkImageInfo::Make(width, height, type, kUnpremul_SkAlphaType,
+      SkColorSpace::MakeSRGB());
+  if (s->raster) {
+    // Outside the canvas is transparent black, which is what a read that
+    // starts off the edge answers and `readPixels` leaves untouched.
+    memset(out, 0, info.computeMinByteSize());
+    s->surface->readPixels(info, out, info.minRowBytes(), x, y);
+    return true;
+  }
+  return read_back(s->owner, nullptr, s->surface.get(), info, SkIRect::MakeXYWH(x, y, width, height), out,
+      info.minRowBytes());
+}
+
+int32_t ts_skia_read_pixels(TsSkiaSurface *s, int32_t x, int32_t y, int32_t width,
+    int32_t height, uint8_t *out) {
+  return read_surface(s, x, y, width, height, kRGBA_8888_SkColorType, out);
+}
+
+int32_t ts_skia_read_pixels_f16(TsSkiaSurface *s, int32_t x, int32_t y, int32_t width,
+    int32_t height, void *out) {
+  return read_surface(s, x, y, width, height, kRGBA_F16_SkColorType, out);
+}
+
+/// An image as the canvas drawing it can use it: on the device for a canvas
+/// on the device, uploaded once and kept, and in memory for a canvas in
+/// memory, read back once and kept.
+static sk_sp<SkImage> image_for(TsSkiaSurface *s, TsSkiaImage *image) {
+  if (!image || !image->image) return nullptr;
+  if (!s->raster) return gpu_image(s->owner ? s->owner->recorder.get() : nullptr, image);
+  if (!image->image->isTextureBacked()) return image->image;
+  if (image->uploaded && !image->uploaded->isTextureBacked()) return image->uploaded;
+  const SkImageInfo info = SkImageInfo::Make(image->image->width(), image->image->height(),
+      kRGBA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  SkBitmap bitmap;
+  if (!bitmap.tryAllocPixels(info)) return nullptr;
+  if (!read_back(s->owner, image->image.get(), nullptr, info, info.bounds(), bitmap.getPixels(),
+          bitmap.rowBytes())) {
+    return nullptr;
+  }
+  bitmap.setImmutable();
+  image->uploaded = bitmap.asImage();
+  return image->uploaded;
+}
+
+// ---- canvases off the screen ----------------------------------------
+//
+// `OffscreenCanvas`: a surface of its own rather than a swapchain's texture,
+// drawn through the same recorder as every other canvas on this device so
+// that one can be drawn into another in the order the program asked.
+
+/// A canvas the program made, on the device or, where `willReadFrequently`
+/// asked for it, in memory. `opaque` is `alpha: false`, whose pixels start
+/// opaque black rather than transparent.
+TsSkiaSurface *ts_skia_surface_offscreen(TsSkiaContext *context, int32_t width, int32_t height,
+    int32_t raster, int32_t opaque) {
+  if (!context || width <= 0 || height <= 0) return nullptr;
+  const SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
+      opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  sk_sp<SkSurface> surface = raster
+      ? SkSurfaces::Raster(info)
+      : SkSurfaces::RenderTarget(context->recorder.get(), info);
+  if (!surface) return nullptr;
+  surface->getCanvas()->clear(opaque ? SK_ColorBLACK : SK_ColorTRANSPARENT);
+  return new_surface(context, std::move(surface), width, height, raster != 0);
+}
+
+/// What the canvas holds now, as an image that does not change when the
+/// canvas is drawn into again. `transferToImageBitmap` and `createImageBitmap`
+/// both answer one of these.
+TsSkiaImage *ts_skia_surface_snapshot(TsSkiaSurface *s) {
+  if (!s || !s->surface) return nullptr;
+  sk_sp<SkImage> image = s->surface->makeImageSnapshot();
+  if (!image) return nullptr;
+  TsSkiaImage *out = new TsSkiaImage();
+  out->image = std::move(image);
+  return out;
+}
+
+/// One canvas drawn into another. The source's snapshot is kept beside it,
+/// and a surface answers the same snapshot until it is drawn into again, so
+/// a canvas used as a sprite sheet is snapshotted and uploaded once however
+/// many frames draw it.
+void ts_skia_draw_surface(TsSkiaSurface *s, TsSkiaSurface *from, double sx, double sy,
+    double sw, double sh, double dx, double dy, double dw, double dh) {
+  if (!s || !s->canvas || !from || !from->surface) return;
+  sk_sp<SkImage> now = from->surface->makeImageSnapshot();
+  if (!now) return;
+  if (now != from->snapshot) {
+    from->snapshot = now;
+    from->snapshotOnDevice = nullptr;
+  }
+  if (s->raster == from->raster) {
+    draw_image_rect(s, from->snapshot, sx, sy, sw, sh, dx, dy, dw, dh);
+    return;
+  }
+  if (!from->snapshotOnDevice) {
+    TsSkiaImage held;
+    held.image = from->snapshot;
+    from->snapshotOnDevice = image_for(s, &held);
+  }
+  draw_image_rect(s, from->snapshotOnDevice, sx, sy, sw, sh, dx, dy, dw, dh);
+}
+
+/// `transferToImageBitmap`: the pixels leave as an image and the canvas is
+/// left transparent black, the way the standard empties it.
+TsSkiaImage *ts_skia_surface_transfer(TsSkiaSurface *s) {
+  TsSkiaImage *out = ts_skia_surface_snapshot(s);
+  if (out) {
+    SkAutoCanvasRestore restore(s->canvas, true);
+    s->canvas->resetMatrix();
+    s->canvas->clear(s->surface->imageInfo().alphaType() == kOpaque_SkAlphaType
+        ? SK_ColorBLACK : SK_ColorTRANSPARENT);
+  }
+  return out;
+}
+
+/// `ImageBitmapRenderingContext.transferFromImageBitmap`: the canvas shows
+/// the image and nothing else, or transparent black for a null one.
+void ts_skia_surface_show(TsSkiaSurface *s, TsSkiaImage *image) {
+  if (!s || !s->canvas) return;
+  SkAutoCanvasRestore restore(s->canvas, true);
+  s->canvas->resetMatrix();
+  s->canvas->clear(SK_ColorTRANSPARENT);
+  sk_sp<SkImage> shown = image ? image_for(s, image) : nullptr;
+  if (!shown) return;
+  SkPaint paint;
+  paint.setBlendMode(SkBlendMode::kSrc);
+  s->canvas->drawImageRect(shown, SkRect::MakeIWH(s->width, s->height),
+      SkSamplingOptions(SkFilterMode::kLinear), &paint);
+}
+
+/// A file's bytes for what the canvas holds: `convertToBlob` and `toDataURL`.
+/// `type` is 0 for PNG, 1 for JPEG and 2 for WebP, and `quality` is the
+/// standard's nought to one, or NaN for the encoder's own default.
+void *ts_skia_surface_encode(TsSkiaSurface *s, int32_t type, double quality) {
+  if (!s || !s->surface) return nullptr;
+  const SkImageInfo info = SkImageInfo::Make(s->width, s->height, kRGBA_8888_SkColorType,
+      kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  SkBitmap bitmap;
+  if (!bitmap.tryAllocPixels(info)) return nullptr;
+  if (!read_surface(s, 0, 0, s->width, s->height, kRGBA_8888_SkColorType, bitmap.getPixels())) {
+    return nullptr;
+  }
+  SkPixmap pixels;
+  if (!bitmap.peekPixels(&pixels)) return nullptr;
+  const bool given = !std::isnan(quality) && quality >= 0 && quality <= 1;
+  sk_sp<SkData> data;
+  if (type == 1) {
+    SkJpegEncoder::Options options;
+    // JPEG has no alpha: the standard composites onto black, and so does
+    // the encoder where it is told to ignore the channel.
+    options.fAlphaOption = SkJpegEncoder::AlphaOption::kBlendOnBlack;
+    options.fQuality = given ? static_cast<int>(std::lround(quality * 100)) : 92;
+    data = SkJpegEncoder::Encode(pixels, options);
+  } else if (type == 2) {
+    SkWebpEncoder::Options options;
+    options.fCompression = given ? SkWebpEncoder::Compression::kLossy
+                                 : SkWebpEncoder::Compression::kLossless;
+    options.fQuality = given ? static_cast<float>(quality * 100) : 75.0f;
+    data = SkWebpEncoder::Encode(pixels, options);
+  } else {
+    data = SkPngEncoder::Encode(pixels, {});
+  }
+  return data ? data.release() : nullptr;
+}
+
+size_t ts_skia_data_size(void *data) {
+  return data ? static_cast<SkData *>(data)->size() : 0;
+}
+
+const uint8_t *ts_skia_data_bytes(void *data) {
+  return data ? static_cast<const uint8_t *>(static_cast<SkData *>(data)->data()) : nullptr;
+}
+
+void ts_skia_data_free(void *data) {
+  if (data) static_cast<SkData *>(data)->unref();
+}
+
+/// `createImageBitmap`'s crop, resize and flip, as a new image in memory:
+/// the source rectangle `(sx, sy, sw, sh)` drawn at `(width, height)`,
+/// upside down where `flip` says so, sampled as `quality` asks. Drawn rather
+/// than copied, because a resize is a draw either way and one routine covers
+/// every option.
+TsSkiaImage *ts_skia_image_derive(TsSkiaContext *context, TsSkiaImage *image, double sx,
+    double sy, double sw, double sh, int32_t width, int32_t height, int32_t flip,
+    int32_t quality, int32_t premultiply) {
+  if (!image || !image->image || width <= 0 || height <= 0) return nullptr;
+  sk_sp<SkImage> source = image->image;
+  if (source->isTextureBacked()) {
+    TsSkiaSurface probe;
+    probe.owner = context;
+    probe.raster = true;
+    source = image_for(&probe, image);
+    if (!source) return nullptr;
+  }
+  const SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
+      premultiply == 0 ? kUnpremul_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  sk_sp<SkSurface> surface = SkSurfaces::Raster(info.makeAlphaType(kPremul_SkAlphaType));
+  if (!surface) return nullptr;
+  SkCanvas *canvas = surface->getCanvas();
+  canvas->clear(SK_ColorTRANSPARENT);
+  if (flip) {
+    canvas->translate(0, static_cast<SkScalar>(height));
+    canvas->scale(1, -1);
+  }
+  const SkSamplingOptions sampling = quality == 0 ? SkSamplingOptions(SkFilterMode::kNearest)
+      : quality == 3 ? SkSamplingOptions(SkCubicResampler::Mitchell())
+      : quality == 2 ? SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear)
+      : SkSamplingOptions(SkFilterMode::kLinear);
+  SkPaint paint;
+  paint.setBlendMode(SkBlendMode::kSrc);
+  canvas->drawImageRect(source, SkRect::MakeXYWH(sx, sy, sw, sh),
+      SkRect::MakeIWH(width, height), sampling, &paint, SkCanvas::kFast_SrcRectConstraint);
+  TsSkiaImage *out = new TsSkiaImage();
+  out->image = surface->makeImageSnapshot();
+  return out->image ? out : (delete out, nullptr);
 }
 
 }  // extern "C"

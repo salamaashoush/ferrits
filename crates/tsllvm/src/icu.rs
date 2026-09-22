@@ -827,7 +827,7 @@ impl Surfaces {
                 || has("@ts_intl_supported_values"),
             normalize: has("@ts_str_normalize"),
             zone: has("@ts_intl_zone"),
-            shaping: has("@ts_canvas_context"),
+            shaping: has("@ts_canvas_"),
         }
     }
 

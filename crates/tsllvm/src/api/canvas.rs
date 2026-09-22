@@ -9,15 +9,14 @@ members! {
     // A colour crosses as one number rather than four, because that is what
     // Skia's `SkColor` is and what the 2D context parses its strings into.
     "tsllvm:canvas/raw" {
-        fn context(GPUValue) -> SkiaValue = Lower::Rt("ts_canvas_context", &[At(0)]);
         fn families(SkiaValue) -> Num = Lower::Rt("ts_canvas_families", &[At(0)]);
         fn surface(SkiaValue, GPUValue, Num, Num) -> SkiaValue =
             Lower::Rt("ts_canvas_surface", &[At(0), At(1), At(2), At(3)]);
         fn setFill(SkiaValue, Num) -> Void = Lower::Rt("ts_canvas_set_fill", &[At(0), At(1)]);
         fn setStroke(SkiaValue, Num, Num) -> Void =
             Lower::Rt("ts_canvas_set_stroke", &[At(0), At(1), At(2)]);
-        fn setFont(SkiaValue, Str, Num, Num) -> Void =
-            Lower::Rt("ts_canvas_set_font", &[At(0), At(1), At(2), At(3)]);
+        fn setFont(SkiaValue, Str, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_set_font", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
         fn setTextStyle(SkiaValue, Num, Num, Num, Num, Num, Num) -> Void =
             Lower::Rt("ts_canvas_set_text_style",
                 &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
@@ -31,8 +30,8 @@ members! {
             Lower::Rt("ts_canvas_fill_circle", &[At(0), At(1), At(2), At(3)]);
         fn fillRoundRect(SkiaValue, Num, Num, Num, Num, Num) -> Void =
             Lower::Rt("ts_canvas_fill_round_rect", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
-        fn fillText(SkiaValue, Str, Num, Num) -> Void =
-            Lower::Rt("ts_canvas_fill_text", &[At(0), At(1), At(2), At(3)]);
+        fn fillText(SkiaValue, Str, Num, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_fill_text", &[At(0), At(1), At(2), At(3), At(4)]);
         fn measureText(SkiaValue, Str) -> Num =
             Lower::Rt("ts_canvas_measure_text", &[At(0), At(1)]);
         fn save(SkiaValue) -> Void = Lower::Rt("ts_canvas_save", &[At(0)]);
@@ -69,13 +68,15 @@ members! {
                 &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
         fn pathRect((Null<SkiaValue>), (Null<SkiaValue>), Num, Num, Num, Num) -> Void =
             Lower::Rt("ts_canvas_path_rect", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
-        fn pathRoundRect((Null<SkiaValue>), (Null<SkiaValue>), Num, Num, Num, Num, Num) -> Void =
+        fn pathRoundRect((Null<SkiaValue>), (Null<SkiaValue>), Num, Num, Num, Num, (Prim<F64>)) -> Void =
             Lower::Rt("ts_canvas_path_round_rect",
                 &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
         fn closePath((Null<SkiaValue>), (Null<SkiaValue>)) -> Void =
             Lower::Rt("ts_canvas_close_path", &[At(0), At(1)]);
-        fn addPath((Null<SkiaValue>), (Null<SkiaValue>), (Null<SkiaValue>)) -> Void =
-            Lower::Rt("ts_canvas_add_path", &[At(0), At(1), At(2)]);
+        fn addPath((Null<SkiaValue>), (Null<SkiaValue>), (Null<SkiaValue>), (Null<(Prim<F64>)>)) -> Void =
+            Lower::Rt("ts_canvas_add_path", &[At(0), At(1), At(2), At(3)]);
+        fn pathFrom((Null<Str>), (Null<SkiaValue>)) -> SkiaValue =
+            Lower::Rt("ts_canvas_path_from", &[At(0), At(1)]);
         fn fillPath((Null<SkiaValue>), (Null<SkiaValue>), Bool) -> Void =
             Lower::Rt("ts_canvas_fill_path", &[At(0), At(1), At(2)]);
         fn strokePath((Null<SkiaValue>), (Null<SkiaValue>)) -> Void =
@@ -91,8 +92,8 @@ members! {
         fn setAlpha(SkiaValue, Num) -> Void = Lower::Rt("ts_canvas_set_alpha", &[At(0), At(1)]);
         fn setTextAlign(SkiaValue, Num, Num) -> Void =
             Lower::Rt("ts_canvas_set_text_align", &[At(0), At(1), At(2)]);
-        fn strokeText(SkiaValue, Str, Num, Num) -> Void =
-            Lower::Rt("ts_canvas_stroke_text", &[At(0), At(1), At(2), At(3)]);
+        fn strokeText(SkiaValue, Str, Num, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_stroke_text", &[At(0), At(1), At(2), At(3), At(4)]);
         fn textMetrics(SkiaValue, Str, (Prim<F64>)) -> Void =
             Lower::Rt("ts_canvas_text_metrics", &[At(0), At(1), At(2)]);
         // The transform, which the standard names as six numbers in column
@@ -135,6 +136,8 @@ members! {
             Lower::Rt("ts_canvas_set_fill_paint", &[At(0), At(1)]);
         fn setStrokePaint(SkiaValue, (Null<SkiaValue>)) -> Void =
             Lower::Rt("ts_canvas_set_stroke_paint", &[At(0), At(1)]);
+        fn patternTransform(SkiaValue, (Prim<F64>)) -> Void =
+            Lower::Rt("ts_canvas_pattern_transform", &[At(0), At(1)]);
 
         // Images, and the pixels behind `ImageData`. Reading them back is
         // one call that waits, because the standard's `getImageData` is
@@ -153,5 +156,27 @@ members! {
         fn readPixels(SkiaValue, Num, Num, Num, Num, (Prim<U8C>)) -> Num =
             Lower::Rt("ts_canvas_read_pixels",
                 &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+        fn readPixelsF16(SkiaValue, Num, Num, Num, Num, (Prim<F16>)) -> Num =
+            Lower::Rt("ts_canvas_read_pixels_f16",
+                &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+
+        // The context every canvas on this thread shares, on a device the
+        // runtime made, and the canvases a program makes rather than a
+        // window: `OffscreenCanvas` and what it hands out.
+        fn sharedContext() -> SkiaValue = Lower::Rt("ts_canvas_shared_context", &[]);
+        fn contextDevice(SkiaValue) -> GPUValue = Lower::Rt("ts_canvas_context_device", &[At(0)]);
+        fn contextAdapter(SkiaValue) -> GPUValue = Lower::Rt("ts_canvas_context_adapter", &[At(0)]);
+        fn offscreen(SkiaValue, Num, Num, Bool, Bool) -> SkiaValue =
+            Lower::Rt("ts_canvas_offscreen", &[At(0), At(1), At(2), At(3), At(4)]);
+        fn snapshot(SkiaValue) -> SkiaValue = Lower::Rt("ts_canvas_snapshot", &[At(0)]);
+        fn transfer(SkiaValue) -> SkiaValue = Lower::Rt("ts_canvas_transfer", &[At(0)]);
+        fn show(SkiaValue, (Null<SkiaValue>)) -> Void = Lower::Rt("ts_canvas_show", &[At(0), At(1)]);
+        fn drawCanvas(SkiaValue, SkiaValue, Num, Num, Num, Num, Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_canvas_draw_canvas",
+                &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8), At(9)]);
+        fn encode(SkiaValue, Num, Num) -> Bytes = Lower::Rt("ts_canvas_encode", &[At(0), At(1), At(2)]);
+        fn imageDerive(SkiaValue, SkiaValue, (Prim<F64>), Num, Num, Num, Num, Num) -> SkiaValue =
+            Lower::Rt("ts_canvas_image_derive",
+                &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
     }
 }

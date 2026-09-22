@@ -21,13 +21,13 @@ extern const TsElemOps ts_elem_skia;
 void ts_skia_dup(TsSkiaValue *value);
 void ts_skia_drop(TsSkiaValue *value);
 
-TsSkiaValue *ts_canvas_context(TsGpuValue *device);
 double ts_canvas_families(TsSkiaValue *context);
 TsSkiaValue *ts_canvas_surface(TsSkiaValue *context, TsGpuValue *texture,
     double width, double height);
 void ts_canvas_set_fill(TsSkiaValue *surface, double colour);
 void ts_canvas_set_stroke(TsSkiaValue *surface, double colour, double width);
-void ts_canvas_set_font(TsSkiaValue *surface, TsString *family, double size, double stretch);
+void ts_canvas_set_font(TsSkiaValue *surface, TsString *family, double size, double stretch,
+    double weight, double slant);
 void ts_canvas_set_text_style(TsSkiaValue *surface, double letterSpacing, double wordSpacing,
     double direction, double kerning, double variantCaps, double rendering);
 void ts_canvas_set_lang(TsSkiaValue *surface, TsString *tag);
@@ -37,7 +37,8 @@ void ts_canvas_stroke_rect(TsSkiaValue *surface, double x, double y, double w, d
 void ts_canvas_fill_circle(TsSkiaValue *surface, double x, double y, double radius);
 void ts_canvas_fill_round_rect(TsSkiaValue *surface, double x, double y,
     double w, double h, double radius);
-void ts_canvas_fill_text(TsSkiaValue *surface, TsString *text, double x, double y);
+void ts_canvas_fill_text(TsSkiaValue *surface, TsString *text, double x, double y,
+    double maxWidth);
 double ts_canvas_measure_text(TsSkiaValue *surface, TsString *text);
 void ts_canvas_save(TsSkiaValue *surface);
 void ts_canvas_restore(TsSkiaValue *surface);
@@ -64,9 +65,11 @@ void ts_canvas_ellipse(TsSkiaValue *surface, TsSkiaValue *path, double x, double
 void ts_canvas_path_rect(TsSkiaValue *surface, TsSkiaValue *path, double x, double y,
     double w, double h);
 void ts_canvas_path_round_rect(TsSkiaValue *surface, TsSkiaValue *path, double x, double y,
-    double w, double h, double radius);
+    double w, double h, TsArray *radii);
 void ts_canvas_close_path(TsSkiaValue *surface, TsSkiaValue *path);
-void ts_canvas_add_path(TsSkiaValue *surface, TsSkiaValue *path, TsSkiaValue *other);
+void ts_canvas_add_path(TsSkiaValue *surface, TsSkiaValue *path, TsSkiaValue *other,
+    TsArray *matrix);
+TsSkiaValue *ts_canvas_path_from(TsString *svg, TsSkiaValue *other);
 void ts_canvas_fill_path(TsSkiaValue *surface, TsSkiaValue *path, int32_t evenOdd);
 void ts_canvas_stroke_path(TsSkiaValue *surface, TsSkiaValue *path);
 void ts_canvas_clip_path(TsSkiaValue *surface, TsSkiaValue *path, int32_t evenOdd);
@@ -76,7 +79,8 @@ double ts_canvas_point_in_stroke(TsSkiaValue *surface, TsSkiaValue *path, double
 void ts_canvas_set_line_style(TsSkiaValue *surface, double cap, double join, double miter);
 void ts_canvas_set_alpha(TsSkiaValue *surface, double alpha);
 void ts_canvas_set_text_align(TsSkiaValue *surface, double align, double baseline);
-void ts_canvas_stroke_text(TsSkiaValue *surface, TsString *text, double x, double y);
+void ts_canvas_stroke_text(TsSkiaValue *surface, TsString *text, double x, double y,
+    double maxWidth);
 void ts_canvas_text_metrics(TsSkiaValue *surface, TsString *text, TsArray *out);
 
 void ts_canvas_transform(TsSkiaValue *surface, double a, double b, double c, double d,
@@ -99,6 +103,7 @@ void ts_canvas_add_stop(TsSkiaValue *paint, double offset, double colour);
 TsSkiaValue *ts_canvas_pattern(TsSkiaValue *image, double repeat);
 void ts_canvas_set_fill_paint(TsSkiaValue *surface, TsSkiaValue *paint);
 void ts_canvas_set_stroke_paint(TsSkiaValue *surface, TsSkiaValue *paint);
+void ts_canvas_pattern_transform(TsSkiaValue *paint, TsArray *matrix);
 
 TsSkiaValue *ts_canvas_image(TsArray *bytes);
 TsSkiaValue *ts_canvas_image_pixels(TsArray *bytes, double width, double height);
@@ -111,5 +116,21 @@ void ts_canvas_put_pixels(TsSkiaValue *surface, TsSkiaValue *image, double dx, d
     double sx, double sy, double sw, double sh);
 double ts_canvas_read_pixels(TsSkiaValue *surface, double x, double y, double width,
     double height, TsArray *out);
+double ts_canvas_read_pixels_f16(TsSkiaValue *surface, double x, double y, double width,
+    double height, TsArray *out);
+
+TsSkiaValue *ts_canvas_shared_context(void);
+TsGpuValue *ts_canvas_context_device(TsSkiaValue *context);
+TsGpuValue *ts_canvas_context_adapter(TsSkiaValue *context);
+TsSkiaValue *ts_canvas_offscreen(TsSkiaValue *context, double width, double height,
+    int32_t raster, int32_t opaque);
+TsSkiaValue *ts_canvas_snapshot(TsSkiaValue *surface);
+TsSkiaValue *ts_canvas_transfer(TsSkiaValue *surface);
+void ts_canvas_show(TsSkiaValue *surface, TsSkiaValue *image);
+void ts_canvas_draw_canvas(TsSkiaValue *surface, TsSkiaValue *from, double sx, double sy,
+    double sw, double sh, double dx, double dy, double dw, double dh);
+TsArray *ts_canvas_encode(TsSkiaValue *surface, double type, double quality);
+TsSkiaValue *ts_canvas_image_derive(TsSkiaValue *context, TsSkiaValue *image, TsArray *crop,
+    double width, double height, double flip, double quality, double premultiply);
 
 #endif
