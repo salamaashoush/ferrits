@@ -690,6 +690,45 @@ void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group,
   else ts_gpu_render_set_group(encoder, index, group, offsets, start, length, given);
 }
 
+/// `setBindGroup` handed a `number[]`: the page's `setBindGroup` takes the
+/// words, so they are converted here with the check every `unsigned long`
+/// gets, into a buffer the call reads from.
+void ts_gpu_set_bind_group_numbers(TsGpuValue *encoder, double index, TsGpuValue *group,
+    TsArray *numbers, double start, double length) {
+  if (!numbers || (void *)numbers == tsi_null || numbers->elem_size != (int64_t)sizeof(double)
+      || numbers->len < 0 || numbers->len > INT32_MAX)
+    tsi_throw_named("TypeError", "Invalid WebGPU dynamic offset list");
+  if (!(start >= 0 && start <= (double)numbers->len) || !(length >= 0)
+      || length > (double)numbers->len - start)
+    tsi_throw_named("RangeError", "WebGPU dynamic offset range is out of bounds");
+  const int32_t first = (int32_t)start, count = (int32_t)length;
+  uint32_t inline_values[GPU_INLINE_OFFSETS];
+  const size_t bytes = (size_t)count * sizeof(uint32_t);
+  const bool heap = count > GPU_INLINE_OFFSETS;
+  uint32_t *values = heap ? tsi_xalloc_uninit_k(bytes, TS_K_MISC) : inline_values;
+  for (int32_t i = 0; i < count; i++) {
+    double value;
+    memcpy(&value, numbers->data + (size_t)(first + i) * sizeof(double), sizeof value);
+    if (!(value > -1.0 && value < 0x1p32)) {
+      if (heap) { tsi_stat_release(bytes); free(values); }
+      tsi_throw_named("TypeError", "A WebGPU dynamic offset is outside the unsigned 32-bit range");
+    }
+    values[i] = (uint32_t)value;
+  }
+  int32_t group_handle = !group || (void *)group == tsi_null ? 0 : gpu_handle(group, TSI_GPU_BIND_GROUP);
+  int32_t error = 0;
+  if (encoder && (void *)encoder != tsi_null && encoder->kind == TS_OBJ_GPU
+      && encoder->type == TSI_GPU_COMPUTE_PASS) {
+    tsi_web_gpu_compute_group(gpu_handle(encoder, TSI_GPU_COMPUTE_PASS), index, group_handle,
+        values, count, 0, count, &error);
+  } else {
+    tsi_web_gpu_render_set_group(gpu_render_handle(encoder), index, group_handle, values, count,
+        0, count, &error);
+  }
+  if (heap) { tsi_stat_release(bytes); free(values); }
+  tsi_js_check(error);
+}
+
 void ts_gpu_dispatch(TsGpuValue *pass, double x, double y, double z) {
   int32_t error = 0;
   tsi_web_gpu_dispatch(gpu_handle(pass, TSI_GPU_COMPUTE_PASS), x, y, z, &error);

@@ -127,6 +127,8 @@ members! {
             Lower::Rt("ts_gpu_compute_group", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
         fn setBindGroup(GPUValue, Num, (Null<GPUValue>), (Prim<U32>), Num, Num, Bool) -> Void =
             Lower::Rt("ts_gpu_set_bind_group", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+        fn setBindGroupNumbers(GPUValue, Num, (Null<GPUValue>), [Num], Num, Num) -> Void =
+            Lower::Rt("ts_gpu_set_bind_group_numbers", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
         fn dispatchWorkgroups(GPUValue, Num, Num, Num) -> Void = Lower::Rt("ts_gpu_dispatch", &[At(0), At(1), At(2), At(3)]);
         fn dispatchWorkgroupsIndirect(GPUValue, GPUValue, Num) -> Void = Lower::Rt("ts_gpu_dispatch_indirect", &[At(0), At(1), At(2)]);
         fn endComputePass(GPUValue) -> Void = Lower::Rt("ts_gpu_compute_end", &[At(0)]);

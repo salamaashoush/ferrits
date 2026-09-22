@@ -1846,6 +1846,64 @@ void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group,
   else ts_gpu_render_set_group(encoder, index, group, offsets, start, length, given);
 }
 
+/// `setBindGroup` handed a `number[]`, converted here.
+///
+/// The standard's sequence overload is `sequence<GPUBufferDynamicOffset>`,
+/// each entry `[EnforceRange] unsigned long`. Converting them in TypeScript
+/// was a loop of range checks writing into a `Uint32Array` and then this
+/// call reading them back out; `benchmarks/webgpu/animometer.ts` makes
+/// twenty thousand of these a frame. Each double goes through the same
+/// check `gpu_flags` makes for every other `unsigned long`, straight into
+/// the words Dawn reads.
+void ts_gpu_set_bind_group_numbers(TsGpuValue *encoder, double index, TsGpuValue *group,
+    TsArray *numbers, double start, double length) {
+  if (!numbers || (void *)numbers == tsi_null || numbers->elem_size != (int64_t)sizeof(double)
+      || numbers->len < 0)
+    tsi_throw_named("TypeError", "Invalid WebGPU dynamic offset list");
+  uint64_t first = gpu_integer(start);
+  uint32_t count = gpu_flags(length);
+  if (first > (uint64_t)numbers->len || count > (uint64_t)numbers->len - first)
+    tsi_throw_named("RangeError", "WebGPU dynamic offset range is out of bounds");
+  uint32_t inline_values[GPU_INLINE_OFFSETS];
+  size_t bytes = (size_t)count * sizeof(uint32_t);
+  bool heap = count > GPU_INLINE_OFFSETS;
+  uint32_t *values = heap ? tsi_xalloc_uninit_k(bytes, TS_K_MISC) : inline_values;
+  for (uint32_t i = 0; i < count; i++) {
+    double value;
+    memcpy(&value, numbers->data + (size_t)(first + i) * sizeof(double), sizeof value);
+    if (!(value > -1.0 && value < 0x1p32)) {
+      if (heap) { tsi_stat_release(bytes); free(values); }
+      tsi_throw_named("TypeError", "A WebGPU dynamic offset is outside the unsigned 32-bit range");
+    }
+    values[i] = (uint32_t)value;
+  }
+  uint32_t slot = gpu_flags(index);
+  WGPUBindGroup binding = NULL;
+  if (group && group != tsi_null) {
+    require_gpu(group, TSI_GPU_BIND_GROUP);
+    binding = group->handle.bind_group;
+  }
+  if (!encoder || encoder == tsi_null || encoder->kind != TS_OBJ_GPU) {
+    if (heap) { tsi_stat_release(bytes); free(values); }
+    tsi_throw_named("TypeError", "Expected a WebGPU pass or bundle encoder");
+  }
+  switch (encoder->type) {
+    case TSI_GPU_COMPUTE_PASS:
+      gpu.ComputePassEncoderSetBindGroup(encoder->handle.compute_pass, slot, binding, count, values);
+      break;
+    case TSI_GPU_RENDER_PASS:
+      gpu.RenderPassEncoderSetBindGroup(encoder->handle.render_pass, slot, binding, count, values);
+      break;
+    case TSI_GPU_BUNDLE_ENCODER:
+      gpu.RenderBundleEncoderSetBindGroup(encoder->handle.bundle_encoder, slot, binding, count, values);
+      break;
+    default:
+      if (heap) { tsi_stat_release(bytes); free(values); }
+      tsi_throw_named("TypeError", "Expected a WebGPU pass or bundle encoder");
+  }
+  if (heap) { tsi_stat_release(bytes); free(values); }
+}
+
 /// The three native handles Skia's Graphite backend is built from. Reading
 /// them here rather than letting `runtime/canvas.c` see this struct is what
 /// keeps the layout of a `TsGpuValue` one file's business.

@@ -152,11 +152,23 @@ index bounds check, the `!` that asserts the element is there, the count on
 the bind group itself, and the receiver's kind check inside the runtime
 helper. Each is a thing the C does not do rather than a thing done slowly.
 
-**One dynamic offset a triangle is still 11.7 per cent above C**, which is
-the conversion: a `number[]` of offsets is range-checked and written into a
-`Uint32Array` per call, and that half is a call of its own. Handing the
-number array straight to the runtime through a `Custom` lowering would take
-both, and is not done.
+**One dynamic offset a triangle was 11.7 per cent above C**, which was the
+conversion: a `number[]` of offsets was range-checked and written into a
+`Uint32Array` per call, and the runtime then copied it out again. The array
+now goes to `ts_gpu_set_bind_group_numbers` as it is, which checks each
+entry as the `[EnforceRange] unsigned long` it is and narrows it straight
+into the words Dawn reads; no table lowering was needed, a `number[]` being
+a parameter the table already spells.
+
+| one dynamic offset per triangle | instructions a frame | against C |
+| --- | --- | --- |
+| C and Dawn | 65.33M | |
+| converted in TypeScript | 73.05M | +11.8% |
+| converted by the runtime | 70.18M | +7.4% |
+
+What is left there is the call's own work, about 65 instructions in the
+helper and 60 in the loop body a triangle, against a C program whose loop
+body is the Dawn call and nothing else.
 
 All three hold sixty frames a second at every setting: the frame time is
 16.67 ms on each, which is the display, and nothing dropped one.

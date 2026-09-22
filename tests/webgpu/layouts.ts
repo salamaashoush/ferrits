@@ -82,6 +82,11 @@ async function main(): Promise<void> {
   const encoder = device.createCommandEncoder();
   const pass = encoder.beginComputePass();
   pass.setPipeline(pipeline);
+  // Each entry of a `number[]` is an `[EnforceRange] unsigned long`, checked
+  // where it is read rather than wrapped.
+  let wide = "";
+  try { pass.setBindGroup(0, group, [2 ** 32]); } catch (e) { wide = (e as Error).name; }
+  check(wide === "TypeError", "an offset past 32 bits is a TypeError: " + wide);
   pass.setBindGroup(0, group, [256]);
   pass.dispatchWorkgroups(4);
   pass.end();

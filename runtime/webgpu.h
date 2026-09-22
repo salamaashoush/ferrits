@@ -73,6 +73,7 @@ void ts_gpu_compute_pipeline(TsGpuValue *pass, TsGpuValue *pipeline);
 void ts_gpu_compute_group(TsGpuValue *pass, double index, TsGpuValue *group,
     TsArray *offsets, double start, double length, int32_t given);
 void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group, TsArray *offsets, double start, double length, int32_t given);
+void ts_gpu_set_bind_group_numbers(TsGpuValue *encoder, double index, TsGpuValue *group, TsArray *numbers, double start, double length);
 /// The three native handles Skia's Graphite backend is built from, read off
 /// the device a program already has. Internal: nothing in the API table
 /// names it, and `runtime/canvas.c` is the only caller.

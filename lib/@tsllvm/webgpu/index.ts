@@ -682,13 +682,6 @@ function bufferSource(data: GPUAllowSharedBufferSource, dataOffset: number,
 }
 
 class GPUBindingCommands extends GPUCommands {
-  // Grown to fit and reused. A `number[]` of offsets has to be converted to
-  // the `Uint32Array` the runtime reads, and allocating one a call is what
-  // `animometer` does twenty thousand times a frame. One buffer an encoder
-  // rather than one a call, and an encoder is one thread's: nothing else can
-  // be inside a call on it.
-  _offsets: Uint32Array = NO_DYNAMIC_OFFSETS;
-
   setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsets?: number[]): void;
   setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsetsData: Uint32Array,
     dynamicOffsetsDataStart: number, dynamicOffsetsDataLength: number): void;
@@ -724,13 +717,11 @@ class GPUBindingCommands extends GPUCommands {
         length ?? dynamicOffsets.length, true);
       return;
     }
-    const count = dynamicOffsets.length;
-    if (this._offsets.length < count) this._offsets = new Uint32Array(count);
-    const offsets = this._offsets;
-    for (let i = 0; i < count; i++) offsets[i] = size32(dynamicOffsets[i]!);
-    // The buffer may be longer than the call's own offsets, so what it
-    // carries is counted rather than measured.
-    raw.setBindGroup(this._handle, index, handle, offsets, start, length ?? count, true);
+    // A `number[]` goes to the runtime as it is, and each entry is checked
+    // and narrowed to the word Dawn reads there: converting it here was a
+    // loop into a `Uint32Array` that the runtime then copied out of.
+    raw.setBindGroupNumbers(this._handle, index, handle, dynamicOffsets, start,
+      length ?? dynamicOffsets.length);
   }
 }
 
