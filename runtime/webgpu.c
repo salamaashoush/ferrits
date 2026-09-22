@@ -277,12 +277,22 @@ void ts_gpu_dup(TsGpuValue *value) {
   value->rc++;
 }
 
+// Split so the count that does not reach zero inlines into the caller, as
+// `ts_array_drop` is: the switch over what the value holds is what makes the
+// whole too big to inline, and a release per draw call paid a call and the
+// spills around it for a decrement.
+__attribute__((noinline)) static void gpu_free(TsGpuValue *value);
+
 void ts_gpu_drop(TsGpuValue *value) {
   if (!value || value == tsi_null || value->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
   if (value->rc <= 0 || value->kind != TS_OBJ_GPU) rc_fail("invalid WebGPU drop", value);
 #endif
   if (--value->rc) return;
+  gpu_free(value);
+}
+
+__attribute__((noinline)) static void gpu_free(TsGpuValue *value) {
   TsGpuValue *parent = value->parent;
   switch (value->type) {
     case TSI_GPU_INSTANCE:
