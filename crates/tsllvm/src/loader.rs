@@ -1992,8 +1992,22 @@ impl<'a> Loader<'a> {
         // it the builder still hands every node an id but keeps no way to
         // reach them all afterwards.
         let t = Instant::now();
-        let semantic = SemanticBuilder::new().with_build_nodes(true).build(program).semantic;
+        let built = SemanticBuilder::new().with_build_nodes(true).build(program);
         self.timing.semantic += t.elapsed();
+        // What the binder refuses, which is a name declared twice in one
+        // scope: a `SyntaxError` in every engine and an error in `tsc`.
+        // Dropped, the second `let` shared the first one's local, typed by
+        // one declaration and assigned by the other, and the module did not
+        // assemble.
+        if !json && !source_type.is_typescript_definition() {
+            for d in &built.diagnostics {
+                let span = d.labels.last().map_or(Span::default(), |l| {
+                    Span::new(l.offset(), l.offset() + l.len())
+                });
+                self.errors.push(Error { file: id, span, msg: d.message.to_string() });
+            }
+        }
+        let semantic = built.semantic;
 
         // One node id space for the whole program. `AstNode::id` is the number
         // the builder recorded, which our writes do not disturb, so this is a
