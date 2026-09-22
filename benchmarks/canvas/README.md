@@ -82,20 +82,36 @@ naming the kind of draw to run alone.
 target/release/tsllvm build --release benchmarks/canvas/overhead.ts -o /tmp/overhead-canvas
 target/release/tsllvm build --release benchmarks/gfx/overhead_shaped.ts -o /tmp/overhead-gfx
 for kind in all tex circle rect text empty; do
-  for f in 60 180; do perf stat -e instructions:u /tmp/overhead-canvas $kind $f; done
+  for f in 60 300; do perf stat -e instructions:u /tmp/overhead-canvas $kind $f; done
 done
 ```
 
-Instructions a frame, the slope between 60 and 180 frames, the same machine:
+Instructions a frame, the slope between 60 and 300 frames, the least of
+three runs, the same machine:
 
 | a frame of | raylib | Canvas 2D, first | Canvas 2D, now |
 | --- | --- | --- | --- |
-| everything | 10.32M | 40.02M | 10.35M |
-| 2,000 sprites | 1.60M | 25.84M | 2.41M to 2.96M |
-| 500 circles | 7.03M | 6.05M | 6.06M |
-| 300 rectangles | 0.32M | 1.66M | 0.70M |
-| 100 labels | 1.76M | 5.72M | 2.08M |
-| the loop alone | 0.08M | 0.35M | 0.34M |
+| everything | 10.32M | 40.02M | 8.75M |
+| 2,000 sprites | 1.57M | 25.84M | 1.51M |
+| 500 circles | 7.03M | 6.05M | 5.68M |
+| 300 rectangles | 0.29M | 1.66M | 0.45M |
+| 100 labels | 1.77M | 5.72M | 1.87M |
+| the loop alone | 0.08M | 0.35M | 0.19M |
+
+Each more of a kind costs less than raylib's: a sprite 657 instructions
+against 746, a rectangle 664 against 712 (measured at 600 against 300), and a
+label 16.8K against 16.9K. What is left of the gap on rectangles, labels and
+the empty frame is fixed: the frame's first draw is 59K of buffers, barriers
+and a pipeline before any rectangle, and the frame itself is the rest. `vkcube`
+presents a frame on this driver and compositor in 84K instructions, which is
+raylib's 83K, so Vulkan is not the difference: Graphite's snapshot, replay
+and submit are about 50K, Dawn's two submits and its command recording about
+40K, and wrapping the swapchain's texture as a surface 18K.
+
+The frame clears the whole canvas, as raylib's `clear` clears the whole
+framebuffer. A tiling compositor gives both windows the tile rather than the
+320 by 240 they ask for, 1908 by 2103 pixels here, and a clear of 320 by 240
+of that was a draw where a clear of all of it is the render pass's load.
 
 **A sprite was a draw.** Graphite records each `drawImageRect` as a draw of
 its own, with a clip visit, a paint key and a bind group, which came to

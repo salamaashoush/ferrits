@@ -34,8 +34,10 @@ let n = 0;
 while (n < frames) {
   if (await window.nextFrame() === null) break;
   const ctx = surface.begin(window.pixelWidth, window.pixelHeight);
+  // The whole canvas, as raylib's `clear` is the whole framebuffer: a tiling
+  // compositor sizes both windows to the tile, whatever they asked for.
   ctx.fillStyle = "#f5f5f5";
-  ctx.fillRect(0, 0, 320, 240);
+  ctx.fillRect(0, 0, window.pixelWidth, window.pixelHeight);
   if (kind === "tex" || kind === "all") for (let i = 0; i < 2000; i++) ctx.drawImage(tex, i % 300, (i * 7) % 220);
   ctx.fillStyle = "rgb(200, 100, 50)";
   if (kind === "circle" || kind === "all") {
