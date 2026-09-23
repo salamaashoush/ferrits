@@ -85,7 +85,7 @@ static AudioData *data_alloc(int32_t channels, int64_t length, float rate) {
   if (!data || (total && !block)) {
     free(data);
     free(block);
-    tsi_audio_throw("NotSupportedError", "not enough memory for the audio buffer");
+    return NULL;
   }
   if (total) memset(block, 0, total);
   tsi_stat_reserve(sizeof *data + total);
@@ -99,6 +99,14 @@ static AudioData *data_alloc(int32_t channels, int64_t length, float rate) {
 }
 
 AudioData *tsi_audio_data_new(int32_t channels, int64_t length, float rate) {
+  AudioData *data = data_alloc(channels, length, rate);
+  if (!data) tsi_audio_throw("NotSupportedError", "not enough memory for the audio buffer");
+  return data;
+}
+
+// The same off the loop thread, where there is nothing to throw to: NULL
+// when memory ran out.
+AudioData *tsi_audio_data_try(int32_t channels, int64_t length, float rate) {
   return data_alloc(channels, length, rate);
 }
 

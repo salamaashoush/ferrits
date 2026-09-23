@@ -866,7 +866,10 @@ enum {
   EVENT_REQUEST = 3,
   EVENT_RENDERED = 4,
   EVENT_SUSPENDED = 5,
+  EVENT_DECODED = 6,
 };
+
+void (*tsi_audio_decode_free)(AudioEngine *e);
 
 static uint64_t engine_id(const AudioEngine *e);
 
@@ -1619,7 +1622,12 @@ static void node_dropped(TsAudioValue *value) {
   tsi_audio_send(e, m);
 }
 
+void tsi_audio_decoded(AudioEngine *e, double id, int32_t outcome) {
+  emit(EVENT_DECODED, (double)engine_id(e), id, outcome, 0);
+}
+
 static void engine_free(AudioEngine *e) {
+  if (e->decoded && tsi_audio_decode_free) tsi_audio_decode_free(e);
   for (int32_t i = 0; i < e->nnodes; i++)
     for (int32_t o = 0; o < e->nodes[i]->outputs; o++) tsi_audio_bus_release(e, &e->nodes[i]->prev_bus[o]);
   for (int32_t i = 0; i < e->nnodes; i++) {

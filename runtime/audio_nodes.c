@@ -2626,7 +2626,10 @@ typedef struct {
   double ref, max, rolloff, inner, outer, outer_gain;
   double *azimuth;
   float *gains;
+  AudioHrtf *hrtf;
 } Panner;
+
+enum { MODEL_EQUAL_POWER = 0, MODEL_HRTF = 1 };
 
 typedef struct {
   float x, y, z;
@@ -2768,6 +2771,21 @@ static void equal_power_frame(double azimuth, int32_t inputs, float in_l, float 
 
 static float param_at(const AudioParam *p, int32_t k) { return p->constant ? p->last : p->values[k]; }
 
+// The HRTF panner where it is the model and its database is built; where it
+// is not built yet, the input passed through as `AudioBus::CopyFrom` mixes
+// it up to two channels, which is what Chrome plays meanwhile.
+static bool hrtf_or_through(Panner *p, AudioNode *node, AudioEngine *e, double azimuth, double elevation,
+                            const float *src_l, const float *src_r, int32_t inputs, float *dst_l, float *dst_r) {
+  if (p->model != MODEL_HRTF || !p->hrtf) return false;
+  const int32_t n = e->quantum;
+  if (tsi_audio_hrtf_pan(p->hrtf, e->offline, e->rate, azimuth, elevation, src_l, src_r, dst_l, dst_r, n))
+    return true;
+  memcpy(dst_l, src_l, (size_t)n * sizeof(float));
+  if (inputs > 1 || node->r_interpretation != INTERPRET_DISCRETE) memcpy(dst_r, src_r, (size_t)n * sizeof(float));
+  else memset(dst_r, 0, (size_t)n * sizeof(float));
+  return true;
+}
+
 static void panner_process(AudioNode *node, AudioEngine *e) {
   Panner *p = node->state;
   const AudioBus *in = &node->in_bus[0];
@@ -2791,6 +2809,7 @@ static void panner_process(AudioNode *node, AudioEngine *e) {
     a_rate |= lp[i]->a_rate;
   }
   if (accurate && a_rate) {
+    double first_elevation = 0;
     for (int32_t k = 0; k < n; k++) {
       const V3 position = {param_at(pp[0], k), param_at(pp[1], k), param_at(pp[2], k)};
       const V3 orientation = {param_at(pp[3], k), param_at(pp[4], k), param_at(pp[5], k)};
@@ -2799,9 +2818,13 @@ static void panner_process(AudioNode *node, AudioEngine *e) {
       const V3 up = {param_at(lp[6], k), param_at(lp[7], k), param_at(lp[8], k)};
       double elevation;
       p->azimuth[k] = azimuth_of(position, listener, forward, up, &elevation);
+      if (k == 0) first_elevation = elevation;
       p->gains[k] = distance_cone_gain(p, position, orientation, listener);
     }
-    for (int32_t k = 0; k < n; k++) equal_power_frame(p->azimuth[k], inputs, src_l[k], src_r[k], &dst_l[k], &dst_r[k]);
+    // Chrome's HRTF panner is k-rate whatever the parameters are: the first
+    // frame's position is the quantum's.
+    if (!hrtf_or_through(p, node, e, p->azimuth[0], first_elevation, src_l, src_r, inputs, dst_l, dst_r))
+      for (int32_t k = 0; k < n; k++) equal_power_frame(p->azimuth[k], inputs, src_l[k], src_r[k], &dst_l[k], &dst_r[k]);
     for (int32_t k = 0; k < n; k++) {
       dst_l[k] = dst_l[k] * p->gains[k];
       dst_r[k] = dst_r[k] * p->gains[k];
@@ -2815,7 +2838,8 @@ static void panner_process(AudioNode *node, AudioEngine *e) {
   const V3 up = {lp[6]->last, lp[7]->last, lp[8]->last};
   double elevation;
   const double azimuth = azimuth_of(position, listener, forward, up, &elevation);
-  for (int32_t k = 0; k < n; k++) equal_power_frame(azimuth, inputs, src_l[k], src_r[k], &dst_l[k], &dst_r[k]);
+  if (!hrtf_or_through(p, node, e, azimuth, elevation, src_l, src_r, inputs, dst_l, dst_r))
+    for (int32_t k = 0; k < n; k++) equal_power_frame(azimuth, inputs, src_l[k], src_r[k], &dst_l[k], &dst_r[k]);
   // `CopyWithGainFrom`, which zeroes for a gain of exactly zero whatever the
   // samples were and leaves them alone for exactly one.
   const float gain = distance_cone_gain(p, position, orientation, listener);
@@ -2830,12 +2854,31 @@ static void panner_process(AudioNode *node, AudioEngine *e) {
   }
 }
 
+// Chrome's `HRTFPanner::TailTime` and `LatencyTime`; the equal-power model
+// has neither.
+static double panner_tail(AudioNode *node, AudioEngine *e) {
+  const Panner *p = node->state;
+  if (p->model != MODEL_HRTF || !p->hrtf) return 0;
+  const double latency = tsi_audio_hrtf_latency(p->hrtf, e->rate);
+  return 0.002 + latency + latency;
+}
+
 static void panner_set(AudioNode *node, AudioEngine *e, AudioMsg *m) {
-  (void)e;
   Panner *p = node->state;
   if (m->op != MSG_SET || m->i0 != SET_PANNER) return;
   switch (m->i1) {
-    case PANNER_MODEL: p->model = (int32_t)m->d0; break;
+    case PANNER_MODEL: {
+      // A model changed is a panner made again, so HRTF starts fresh each
+      // time it is chosen, as Chrome's does.
+      p->model = (int32_t)m->d0;
+      if (m->p1) {
+        AudioGarbage *old = m->p2;
+        old->ptr = p->hrtf;
+        p->hrtf = m->p1;
+        tsi_audio_notice(e, &old->notice);
+      }
+      break;
+    }
     case PANNER_DISTANCE_MODEL: p->distance_model = (int32_t)m->d0; break;
     case PANNER_REF: p->ref = m->d0; break;
     case PANNER_MAX: p->max = m->d0; break;
@@ -2850,19 +2893,32 @@ static void panner_set(AudioNode *node, AudioEngine *e, AudioMsg *m) {
 static void panner_free(AudioNode *node) {
   Panner *p = node->state;
   if (!p) return;
+  tsi_audio_hrtf_free(p->hrtf);
   free(p->azimuth);
   free(p->gains);
   free(p);
 }
 
+static void release_hrtf(void *hrtf) { tsi_audio_hrtf_free(hrtf); }
+
+// One of the panner's settings; choosing HRTF brings a fresh panner with it,
+// made here, and starts the database for the context's rate building.
 void ts_audio_panner_set(TsAudioValue *value, double field, double v) {
   AudioNode *node = tsi_audio_node_of(value);
-  AudioMsg *m = tsi_audio_msg(node->engine, MSG_SET);
+  AudioEngine *e = node->engine;
+  AudioHrtf *hrtf = NULL;
+  if ((int32_t)field == PANNER_MODEL && (int32_t)v == MODEL_HRTF) {
+    hrtf = tsi_audio_hrtf_new(e->rate, e->quantum);
+    if (!hrtf) tsi_audio_throw("NotSupportedError", "Failed to initialize PannerNode due to insufficient memory.");
+  }
+  AudioMsg *m = tsi_audio_msg(e, MSG_SET);
   m->p0 = node;
   m->i0 = SET_PANNER;
   m->i1 = (int32_t)field;
   m->d0 = v;
-  tsi_audio_send(node->engine, m);
+  m->p1 = hrtf;
+  m->p2 = hrtf ? tsi_audio_garbage(release_hrtf, NULL) : NULL;
+  tsi_audio_send(e, m);
 }
 
 // ---- the table -------------------------------------------------------------------------------------
@@ -2891,7 +2947,7 @@ static const AudioNodeOps ops_convolver = {.process = convolver_node_process,
                                            .set = convolver_node_set,
                                            .free = convolver_node_free};
 static const AudioNodeOps ops_panner = {
-    .process = panner_process, .tail = no_tail, .set = panner_set, .free = panner_free};
+    .process = panner_process, .tail = panner_tail, .set = panner_set, .free = panner_free};
 static const AudioNodeOps ops_shaper = {
     .process = shaper_process, .tail = shaper_tail, .set = shaper_set, .free = shaper_free};
 

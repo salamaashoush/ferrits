@@ -86,6 +86,7 @@ struct AudioData {
 };
 
 AudioData *tsi_audio_data_new(int32_t channels, int64_t length, float rate);
+AudioData *tsi_audio_data_try(int32_t channels, int64_t length, float rate);
 void tsi_audio_data_retain(AudioData *data);
 // The control thread's release; the render thread gives its references back
 // as notices instead.
@@ -501,9 +502,29 @@ struct AudioEngine {
   bool resumed;
   // The null sink's thread, for a context with no device to play to.
   _Atomic bool sink_stop;
+  // Decodes finished and not yet handed to TypeScript.
+  struct DecodeJob *decoded;
 };
 
 void tsi_audio_notice(AudioEngine *e, AudioNotice *n);
+// `decodeAudioData`'s decoder and Chrome's resampler, `audio_decode.c`, which
+// the HRTF database is read through as Chrome reads it.
+AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate);
+void tsi_audio_resample(const float *source, int64_t frames, double ratio, float *out, int64_t out_frames);
+// `PannerNode`'s HRTF model, `audio_hrtf.c`.
+typedef struct AudioHrtf AudioHrtf;
+AudioHrtf *tsi_audio_hrtf_new(float rate, int32_t quantum);
+void tsi_audio_hrtf_free(AudioHrtf *h);
+double tsi_audio_hrtf_latency(const AudioHrtf *h, float rate);
+bool tsi_audio_hrtf_pan(AudioHrtf *h, bool offline, float rate, double azimuth, double elevation,
+                        const float *src_l, const float *src_r, float *dst_l, float *dst_r, int32_t frames);
+// A decode `audio_decode.c` finished for this context, told to TypeScript.
+// `outcome` is -1 for decoded, else why not: 0 for bytes nothing decodes and
+// a positive number for a format a page decodes that this does not yet.
+void tsi_audio_decoded(AudioEngine *e, double id, int32_t outcome);
+// Set by the first decode, so an engine that never decodes links no decoder:
+// what frees the answers a context closed before taking.
+extern void (*tsi_audio_decode_free)(AudioEngine *e);
 void tsi_audio_send(AudioEngine *e, AudioMsg *m);
 AudioMsg *tsi_audio_msg(AudioEngine *e, int32_t op);
 // Renders one quantum into `out`, interleaved or planar, and answers whether
@@ -541,6 +562,7 @@ double ts_math_exp(double x);
 double ts_math_log2(double x);
 double ts_math_sin(double x);
 double ts_math_asin(double x);
+double ts_math_log10(double x);
 double ts_math_cos(double x);
 double ts_math_log(double x);
 double ts_math_atan2(double y, double x);

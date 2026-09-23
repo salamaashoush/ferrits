@@ -412,10 +412,28 @@ one file, no allocation once a setup is made.
 
 chromium/LICENSE is Chromium's BSD licence, which covers the parts of
 `runtime/audio*.c` that are Chromium's Web Audio algorithms ported to C: the
-AudioParam timeline in `audio_param.c` and the oscillator, buffer source and
-scheduling in `audio_nodes.c` and `audio_wave.c`. They are ported rather than
-reinvented because Chrome's output is what a Web Audio program is held to,
-and the standard leaves the rounding to the implementation.
+AudioParam timeline in `audio_param.c`, every processor in `audio_nodes.c`,
+the periodic waves in `audio_wave.c`, the reverb in `audio_reverb.c`, the
+HRTF panner in `audio_hrtf.c` and `media::SincResampler` in
+`audio_decode.c`. They are ported rather than reinvented because Chrome's
+output is what a Web Audio program is held to, and the standard leaves the
+rounding to the implementation.
+
+chromium/Composite.flac is Chromium's HRTF database,
+`third_party/blink/renderer/platform/audio/resources/Composite.flac`: the
+240 responses of IRCAM's LISTEN composite subject, concatenated as
+https://bugs.webkit.org/show_bug.cgi?id=98294#c9 describes and carried by
+WebKit and Chromium under IRCAM's permission. `audio_hrtf.c` `#embed`s it,
+so it travels in the compiler as the file it is.
+
+dr_libs/ is David Reid's dr_flac 0.13.4 and dr_mp3 0.7.4, public domain or
+MIT-0 at the reader's choice (the notice is at the end of each header), each
+compiled as a unit of its own: `decodeAudioData` over FLAC and MP3.
+
+stb/stb_vorbis.c is Sean Barrett's stb_vorbis 1.22, public domain or MIT at
+the reader's choice (the notice is at the end of the file): `decodeAudioData`
+over Ogg Vorbis. `vorbis.c` beside it is this project's, the unit that
+compiles it reading from memory only.
 
 w3c/webaudio.idl is the Web Audio API's IDL as webref extracts it (commit
 23cee93, 23 September 2026), under the W3C Software and Document Licence. The

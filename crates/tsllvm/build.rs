@@ -62,7 +62,9 @@ fn main() {
         // target.
         // `js` and `html` are the browser target's host, written beside a
         // module rather than compiled: the page is the runtime there.
-        matches!(ext, "c" | "h" | "cc" | "cpp" | "S" | "inc" | "dat" | "js" | "html")
+        // `flac` is data a unit `#embed`s, the HRTF database Web Audio's
+        // panner is built from, which travels as the file it is.
+        matches!(ext, "c" | "h" | "cc" | "cpp" | "S" | "inc" | "dat" | "js" | "html" | "flac")
             || name.starts_with("LICENSE")
             || name == "NOTICE"
     });

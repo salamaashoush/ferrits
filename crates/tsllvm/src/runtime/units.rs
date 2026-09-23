@@ -334,6 +334,9 @@ pub fn runtime_units(
         .collect();
     let sqlite_flags: Vec<String> =
         vendor_flags.iter().cloned().chain(SQLITE_DEFINES.iter().map(|d| (*d).into())).collect();
+    // stb_vorbis for `decodeAudioData`, which carries the same tautological
+    // pointer comparison raylib's copy does and is quieted for the same reason.
+    let stb_flags: Vec<String> = vendor_flags.iter().cloned().chain(["-w".to_string()]).collect();
     for (i, p) in vendored.iter().enumerate() {
         let name = VENDOR_UNITS[i];
         let flags = match name {
@@ -341,6 +344,7 @@ pub fn runtime_units(
                 &raylib_flags
             }
             "vendor/sqlite/sqlite3.c" => &sqlite_flags,
+            n if n.starts_with("vendor/stb/") => &stb_flags,
             _ => &vendor_flags,
         };
         units.push(Unit::new(p, name, flags));
@@ -490,6 +494,8 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("audio_nodes.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("audio_wave.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("audio_reverb.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("audio_decode.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("audio_hrtf.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("audio_device.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
 ];
 
@@ -563,11 +569,12 @@ pub const BROWSER_ABSENT: &[(&str, &str)] = &[
 pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "ws_web.c", "dom.c", "dom_api.c", "webgpu_web.c"];
 
 /// The vendored directories no WASI build carries.
-pub const WASM_ABSENT_VENDOR: &[&str] = &["vendor/raylib/", "vendor/raygui/", "vendor/termbox2/", "vendor/pffft/"];
+pub const WASM_ABSENT_VENDOR: &[&str] = &["vendor/raylib/", "vendor/raygui/", "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/"];
 
 /// The ones a browser build leaves out too: a page has no terminal, and Web
-/// Audio's transforms go with the engine, which a page build does not carry.
-pub const BROWSER_ABSENT_VENDOR: &[&str] = &["vendor/termbox2/", "vendor/pffft/"];
+/// Audio's transforms and decoders go with the engine, which a page build
+/// does not carry.
+pub const BROWSER_ABSENT_VENDOR: &[&str] = &["vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/"];
 
 /// The two that only the socket units read.
 pub const WASIP1_ABSENT_VENDOR: &[&str] = &["vendor/nghttp2/", "vendor/picohttpparser/"];
@@ -590,14 +597,14 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 103] = [
+pub const RUNTIME_UNITS: [&str; 105] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
     // so a program that only makes an `AudioBuffer` links none of the engine,
     // and the device is one so an offline render links no SDL.
     "audio.c", "audio_data.c", "audio_param.c", "audio_nodes.c", "audio_wave.c", "audio_reverb.c",
-    "audio_device.c",
+    "audio_decode.c", "audio_hrtf.c", "audio_device.c",
     "core.c", "cycle.c", "atomics.c", "text.c", "symbol.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "formdata.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "message.c", "http.c", "httpc.c", "fetch_web.c", "dom.c", "dom_api.c", "ws.c", "ws_web.c", "sse.c", "eventsource.c",
@@ -679,11 +686,16 @@ pub const RUNTIME_UNITS: [&str; 103] = [
 /// turning a single warning off for everyone to accommodate it would be worse.
 /// The standard, the optimisation level and `-flto` are still the same, so the
 /// object is the same kind of object every other unit produces.
-pub const VENDOR_UNITS: [&str; 64] = [
+pub const VENDOR_UNITS: [&str; 67] = [
     "vendor/picohttpparser/picohttpparser.c",
     // PFFFT, Chromium's copy: Web Audio's periodic waves, and the analyser's
     // and convolver's transforms.
     "vendor/pffft/pffft.c",
+    // dr_flac, dr_mp3 and stb_vorbis, which are `decodeAudioData` over FLAC,
+    // native and in Ogg, over MP3 and over Ogg Vorbis.
+    "vendor/dr_libs/dr_flac.c",
+    "vendor/dr_libs/dr_mp3.c",
+    "vendor/stb/vorbis.c",
     // zlib-ng, which is `node:zlib` and HTTP content encoding.
     //
     // The portable half of it: no runtime dispatch, no per-file vector flags

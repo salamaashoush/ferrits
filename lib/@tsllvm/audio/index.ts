@@ -215,6 +215,9 @@ const EVENT_ENDED = 1;
 const EVENT_REQUEST = 3;
 const EVENT_RENDERED = 4;
 const EVENT_SUSPENDED = 5;
+const EVENT_DECODED = 6;
+
+const UNBUILT: (string | undefined)[] = [undefined, "Opus", "WebM", "MP4"];
 
 const STATE_SUSPENDED = 0;
 const STATE_RUNNING = 1;
@@ -966,10 +969,10 @@ export class PannerNode extends AudioNode {
 
   get panningModel(): PanningModelType { return this._panningModel; }
   set panningModel(model: PanningModelType) {
-    if (model === "HRTF") throw domException("NotSupportedError", "HRTF panning is not built yet");
-    if (model !== "equalpower") return;
+    if (model !== "equalpower" && model !== "HRTF") return;
+    if (model === this._panningModel) return;
     this._panningModel = model;
-    raw.pannerSet(this._handle, PANNER_MODEL, 0);
+    raw.pannerSet(this._handle, PANNER_MODEL, model === "HRTF" ? 1 : 0);
   }
 
   get distanceModel(): DistanceModelType { return this._distanceModel; }
@@ -1306,6 +1309,13 @@ export class ChannelMergerNode extends AudioNode {
 
 // ---- the contexts ------------------------------------------------------------------------------------
 
+interface Decode {
+  resolve: (buffer: AudioBuffer) => void;
+  reject: (error: DOMException) => void;
+  success: ((decodedData: AudioBuffer) => void) | null;
+  failure: ((error: DOMException) => void) | null;
+}
+
 export class BaseAudioContext extends EventTarget {
   readonly _handle: AudioValue;
   readonly _id: number;
@@ -1315,6 +1325,7 @@ export class BaseAudioContext extends EventTarget {
   _sources = new Map<number, AudioScheduledSourceNode>();
   _nextRequest = 1;
   _resolvers = new Map<number, (ok: boolean) => void>();
+  _decodes = new Map<number, Decode>();
   _onstatechange: ((event: Event) => void) | null = null;
   _onstatechangeListening = false;
 
@@ -1387,6 +1398,48 @@ export class BaseAudioContext extends EventTarget {
     setImmediate(() => this.dispatchEvent(new Event("statechange")));
   }
 
+  // Chrome's order on both paths: the buffer is transferred at the call, so
+  // the program's own array is detached from then on; the promise settles
+  // before the callback runs, and a detached buffer fails at once with the
+  // callback called before the rejected promise is returned.
+  decodeAudioData(audioData: ArrayBuffer, successCallback?: ((decodedData: AudioBuffer) => void) | null,
+      errorCallback?: ((error: DOMException) => void) | null): Promise<AudioBuffer> {
+    const failure = errorCallback ?? null;
+    if (audioData.detached) {
+      const error = domException("DataCloneError", "Cannot decode detached ArrayBuffer");
+      if (failure !== null) failure(error);
+      return Promise.reject(error);
+    }
+    const bytes = new Uint8Array(audioData.transfer());
+    const id = this._nextRequest++;
+    listen(this);
+    return new Promise<AudioBuffer>((resolve, reject) => {
+      this._decodes.set(id, { resolve, reject, success: successCallback ?? null, failure });
+      if (!raw.decode(this._handle, bytes, id)) this._decoded(id, 0);
+    });
+  }
+
+  // `outcome` is -1 for decoded, 0 for bytes nothing decodes, and one of
+  // `UNBUILT` for a format a page decodes that this does not yet, which the
+  // rejection names; the page's own message is the rest of it.
+  _decoded(id: number, outcome: number): void {
+    const decode = this._decodes.get(id);
+    if (decode === undefined) return;
+    this._decodes.delete(id);
+    const data = raw.decodeTake(this._handle, id);
+    if (data !== null) {
+      const buffer = new AudioBuffer({ length: 1, sampleRate: 3000 }, data);
+      decode.resolve(buffer);
+      if (decode.success !== null) decode.success(buffer);
+    } else {
+      const unbuilt = UNBUILT[outcome];
+      const error = domException("EncodingError",
+        unbuilt === undefined ? "Unable to decode audio data" : `Unable to decode audio data: ${unbuilt} is not built yet`);
+      decode.reject(error);
+      if (decode.failure !== null) decode.failure(error);
+    }
+  }
+
   _request(state: number): Promise<boolean> {
     const id = this._nextRequest++;
     listen(this);
@@ -1397,7 +1450,9 @@ export class BaseAudioContext extends EventTarget {
   }
 
   _event(kind: number, a: number, b: number, c: number): void {
-    if (kind === EVENT_ENDED) {
+    if (kind === EVENT_DECODED) {
+      this._decoded(a, b);
+    } else if (kind === EVENT_ENDED) {
       const source = this._sources.get(a);
       if (source === undefined) return;
       this._sources.delete(a);
@@ -1415,7 +1470,8 @@ export class BaseAudioContext extends EventTarget {
   // Whether anything is still owed a message from the render thread; once
   // nothing is, the context no longer keeps itself alive.
   _settle(): void {
-    if (this._sources.size === 0 && this._resolvers.size === 0 && this._state !== "running") {
+    if (this._sources.size === 0 && this._resolvers.size === 0 && this._decodes.size === 0 &&
+        this._state !== "running") {
       live.delete(this._id);
     }
   }
