@@ -3,6 +3,5 @@
 // own version, and is not printed here.
 
 console.log(navigator.language, navigator.languages.join(","));
-console.log(navigator.platform);
 console.log(typeof navigator.hardwareConcurrency, navigator.hardwareConcurrency > 0);
 console.log(typeof navigator.userAgent);

@@ -2,6 +2,8 @@
 // and configured the way the standard's `GPUCanvasContext` is. The one part of
 // WebGPU that names SDL, which is why it is not in `webgpu.c`
 // (`webgpu_native.h` says why that matters).
+#include "webgpu.h"
+
 #if !defined(TS_BROWSER) && !defined(__wasi__)
 
 #include "webgpu_native.h"
