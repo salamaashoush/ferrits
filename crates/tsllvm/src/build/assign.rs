@@ -606,6 +606,22 @@ impl<'a> Builder<'a> {
         // A property backed by a setter is a call, not a store, so the target
         // is resolved before anything asks for a place it does not have.
         if let Some(m) = static_target(&a.left) {
+            // A static setter, which takes the value and no receiver.
+            if let Some(c) = self.class_value(&m.object)
+                && self.a.static_field(&c, m.property.name.as_str()).is_none()
+                && let Some(st) = self.a.static_accessor(&c, m.property.name.as_str(), true)
+            {
+                if a.operator != AssignmentOperator::Assign {
+                    return err(self.file, a.span, "compound assignment through a setter is not supported yet in the MIR builder");
+                }
+                let want = st.params.first().cloned().unwrap_or(Ty::Num);
+                let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
+                let (vrv, vt, vr) = self.expr_as(&a.right, &want, wr)?;
+                let v = self.materialise(vrv, vt, vr);
+                let rv = self.user_call(st.ll_name, vec![v.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                return Ok((RValue::Use(v), want, wr));
+            }
             let obj_ty = self.node_ty_opt(m.object.node_id());
             if let Some(Ty::Class(cname)) = obj_ty.map(|t| t.inner().clone()) {
                 let prop = m.property.name.as_str();

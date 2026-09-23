@@ -7394,6 +7394,8 @@ impl<'a> Infer<'a> {
                 statics: vec![],
                 proto: vec![],
                 static_methods: HashMap::default(),
+                static_getters: HashMap::default(),
+                static_setters: HashMap::default(),
                 // `name` is what `toString` and an uncaught error print, and
                 // what a subclass assigns in its constructor. node reads it
                 // off the prototype; there is no prototype here, so it is a
@@ -7493,6 +7495,8 @@ impl<'a> Infer<'a> {
                 proto: vec![],
                 hidden: HashSet::default(),
                 static_methods: HashMap::default(),
+                static_getters: HashMap::default(),
+                static_setters: HashMap::default(),
                 // `message` is inherited from `Error` and prepended by the
                 // hierarchy pass, so only the new field is named here.
                 fields: vec![Field {
@@ -7562,6 +7566,8 @@ impl<'a> Infer<'a> {
                 proto: vec![],
                 hidden: HashSet::default(),
                 static_methods: HashMap::default(),
+                static_getters: HashMap::default(),
+                static_setters: HashMap::default(),
                 // `message` is inherited and prepended by the hierarchy pass.
                 fields: vec![],
                 methods: HashMap::default(),
@@ -7629,6 +7635,8 @@ impl<'a> Infer<'a> {
                         ["error", "suppressed"].into_iter().map(String::from).collect()
                     } else { HashSet::default() },
                     static_methods: HashMap::default(),
+                static_getters: HashMap::default(),
+                static_setters: HashMap::default(),
                     // `message`, `name` and `cause` are inherited from
                     // `Error` and prepended by the hierarchy pass.
                     fields: if name == "SuppressedError" {
@@ -8334,6 +8342,8 @@ impl<'a> Infer<'a> {
             let mut ctor_min = 0usize;
             let mut statics: Vec<Field> = Vec::new();
             let mut static_methods: HashMap<String, String> = HashMap::default();
+            let mut static_getters: HashMap<String, String> = HashMap::default();
+            let mut static_setters: HashMap<String, String> = HashMap::default();
             // A member with no body: `abstract m(): number;`. There is a
             // signature to type a call against and no symbol to call, so the
             // vtable holds null and only a subclass that writes one makes the
@@ -8472,12 +8482,56 @@ impl<'a> Infer<'a> {
                             fields.push(Field { optional: p.optional, name: fname, ty, repr: Repr::Int });
                         }
                     }
+                    // A static accessor is a static function under a name of
+                    // its own, the getter taking nothing and the setter the
+                    // value; reading or writing the property is a call.
+                    ClassElement::MethodDefinition(m)
+                        if m.r#static && matches!(m.kind, MethodDefinitionKind::Get | MethodDefinitionKind::Set) =>
+                    {
+                        let f = &m.value;
+                        let Some(pname) = self.key_name(&m.key) else {
+                            self.err(m.span, COMPUTED_NAME);
+                            continue;
+                        };
+                        let is_get = m.kind == MethodDefinitionKind::Get;
+                        let prefix = if is_get { "get$" } else { "set$" };
+                        let params = self.param_types(&f.params);
+                        // Unannotated, the getter's answer is what its body
+                        // returns, which `infer_members` reads as it does an
+                        // instance getter's.
+                        let ret = match (&f.return_type, is_get) {
+                            (Some(a), true) => self.resolve(&a.type_annotation),
+                            _ => Ty::Void,
+                        };
+                        let n = params.len();
+                        let key = format!("{name}.static.{prefix}{pname}");
+                        let ll = format!("@ts.{name}.static.{prefix}{}", symbolic(&pname));
+                        if is_get {
+                            static_getters.insert(pname.clone(), key.clone());
+                        } else {
+                            static_setters.insert(pname.clone(), key.clone());
+                        }
+                        self.a.fns.insert(
+                            key,
+                            FnSig {
+                                function_kind: crate::ty::FunctionKind::NonConstructor,
+                                reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
+                                min_args: required_args(&f.params),
+                                rest: false,
+                                is_async: false,
+                                is_generator: false,
+                                yields: Ty::Void,
+                                ll_name: ll,
+                                params,
+                                ret,
+                                param_repr: vec![Repr::Int; n],
+                                ret_repr: Repr::Int,
+                                predicate: None,
+                            }.with_argument_tail(),
+                        );
+                    }
                     ClassElement::MethodDefinition(m) if m.r#static => {
                         let f = &m.value;
-                        if m.kind != MethodDefinitionKind::Method {
-                            self.err(m.span, "only static methods are supported, not static accessors");
-                            continue;
-                        }
                         let Some(mname) = self.key_name(&m.key) else {
                             self.err(m.span, COMPUTED_NAME);
                             continue;
@@ -8905,6 +8959,8 @@ impl<'a> Infer<'a> {
             let c = self.a.classes.get_mut(&name).unwrap();
             c.statics = statics;
             c.static_methods = static_methods;
+            c.static_getters = static_getters;
+            c.static_setters = static_setters;
             c.abstract_members = abstract_members;
             c.is_abstract = class.r#abstract;
             c.fields = fields;
@@ -10994,6 +11050,8 @@ pub(super) fn blank_class(name: String) -> ClassInfo {
         proto: vec![],
         hidden: HashSet::default(),
         static_methods: HashMap::default(),
+                static_getters: HashMap::default(),
+                static_setters: HashMap::default(),
         fields: vec![],
         methods: HashMap::default(),
         ctor: None,

@@ -387,6 +387,10 @@ impl<'a> Builder<'a> {
                 let g = Analysis::static_global(&owner, prop);
                 return Ok((RValue::Load(Place::Global(g)), f.ty, f.repr));
             }
+            if let Some(getter) = self.a.static_accessor(&c, prop, false) {
+                let rv = self.user_call(getter.ll_name.clone(), Vec::new(), getter.ret.clone(), getter.ret_repr);
+                return Ok((rv, getter.ret, getter.ret_repr));
+            }
             if let Some(key) = self.a.static_key(&c, prop)
                 && let Some(sig) = self.a.fns.get(&key).cloned()
             {

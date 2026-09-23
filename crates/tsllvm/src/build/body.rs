@@ -958,7 +958,20 @@ impl<'a> Builder<'a> {
                 }
                 let Some(fbody) = &m.value.body else { continue };
                 let Some(mname) = crate::infer::member_name(self.a, &m.key) else { continue };
-                let Some(sig) = self.a.static_method(&cname, &mname) else { continue };
+                let accessor = match m.kind {
+                    MethodDefinitionKind::Get => Some(false),
+                    MethodDefinitionKind::Set => Some(true),
+                    _ => None,
+                };
+                let sig = match accessor {
+                    // Only the class that declared it emits the body.
+                    Some(set) => {
+                        let table = if set { &info.static_setters } else { &info.static_getters };
+                        table.get(&mname).and_then(|key| self.a.fns.get(key)).cloned()
+                    }
+                    None => self.a.static_method(&cname, &mname),
+                };
+                let Some(sig) = sig else { continue };
                 // A static method has no receiver, so it is an ordinary
                 // function under a name only the class can reach.
                 out.push(self.build_one(&sig, &m.value.params, LamBody::Block(fbody), m.span)?);

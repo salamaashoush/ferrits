@@ -556,7 +556,7 @@ impl<'a> Infer<'a> {
             let f = &m.value;
             if m.r#static {
                 let Some(mname) = crate::infer::member_name(&self.a, &m.key) else { continue };
-                let Some(key) = self.a.static_key(&cname, &mname) else { continue };
+                let Some(key) = self.a.static_body_key(&cname, &mname, m.kind) else { continue };
                 // A generic static is one body per set of type arguments, and
                 // `rp_fn_instances` is what walks those.
                 let Some(sig) = self.a.fns.get(&key).cloned() else { continue };

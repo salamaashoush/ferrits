@@ -386,6 +386,10 @@ pub struct ClassInfo {
     /// Method name to the key `fns` holds its signature under, so the
     /// representation fixpoint sees a static call like any other call.
     pub static_methods: HashMap<String, String>,
+    /// A static accessor's name to the key its function is held under in
+    /// `fns`, the getter taking nothing and the setter the value.
+    pub static_getters: HashMap<String, String>,
+    pub static_setters: HashMap<String, String>,
     pub ctor: Option<Vec<Ty>>,
     pub constructor_surface: Option<crate::ty::FnTy>,
     pub ctor_repr: Vec<Repr>,
@@ -638,6 +642,33 @@ impl Analysis {
             _ => return None,
         };
         Some((sig, elem))
+    }
+
+    /// The key a static member's body is typed under, for the member as
+    /// written: a method's, or an accessor's, which is the declaring class's
+    /// own and not a base's.
+    pub fn static_body_key(&self, class: &str, name: &str, kind: oxc_ast::ast::MethodDefinitionKind) -> Option<String> {
+        use oxc_ast::ast::MethodDefinitionKind as K;
+        let ci = self.classes.get(class)?;
+        match kind {
+            K::Get => ci.static_getters.get(name).cloned(),
+            K::Set => ci.static_setters.get(name).cloned(),
+            _ => self.static_key(class, name),
+        }
+    }
+
+    /// A static accessor, the getter or the setter, on this class or a base.
+    pub fn static_accessor(&self, class: &str, name: &str, set: bool) -> Option<FnSig> {
+        let mut cur = Some(class.to_string());
+        while let Some(k) = cur {
+            let ci = self.classes.get(&k)?;
+            let table = if set { &ci.static_setters } else { &ci.static_getters };
+            if let Some(key) = table.get(name) {
+                return self.fns.get(key).cloned();
+            }
+            cur = ci.base.clone();
+        }
+        None
     }
 
     pub fn static_key(&self, class: &str, name: &str) -> Option<String> {

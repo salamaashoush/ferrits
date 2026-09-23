@@ -2680,6 +2680,15 @@ impl<'a> Infer<'a> {
                 }
                 if let Some(c) = self.class_value(&m.object) {
                     let prop = m.property.name.as_str();
+                    if self.a.static_field(&c, prop).is_none() {
+                        if let Some(setter) = self.a.static_accessor(&c, prop, true) {
+                            return setter.params.first().cloned().unwrap_or(Ty::Error);
+                        }
+                        if self.a.static_accessor(&c, prop, false).is_some() {
+                            self.err(m.span, format!("`{c}.{prop}` is read-only: it has no setter"));
+                            return Ty::Error;
+                        }
+                    }
                     return self.static_member_ty(&c, prop, m.span);
                 }
                 // A property of a module rather than of a value:
@@ -3212,6 +3221,9 @@ impl<'a> Infer<'a> {
     pub(super) fn static_member_ty(&mut self, class: &str, prop: &str, span: Span) -> Ty {
         if let Some((_, f)) = self.a.static_field(class, prop) {
             return f.ty;
+        }
+        if let Some(getter) = self.a.static_accessor(class, prop, false) {
+            return getter.ret;
         }
         if let Some(sg) = self.a.static_method(class, prop) {
             return Ty::Fn(Box::new(sg.as_value()));

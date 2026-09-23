@@ -15,6 +15,8 @@ struct PendingMember<'a> {
 enum MemberBody<'a> {
     Method(&'a MethodDefinition<'a>),
     Field(&'a Expression<'a>),
+    /// A static method or getter, whose signature is in `fns` under this key.
+    Static(&'a MethodDefinition<'a>, String),
 }
 
 
@@ -287,6 +289,18 @@ impl<'a> Infer<'a> {
                             let Some(name) = crate::infer::member_name(&self.a, &method.key) else { continue };
                             (name, MemberBody::Method(method))
                         }
+                        // A static method or getter is a function under a key
+                        // of the class's, with no receiver to read through.
+                        ClassElement::MethodDefinition(method)
+                            if method.r#static && !method.value.generator
+                                && method.value.return_type.is_none()
+                                && matches!(method.kind, MethodDefinitionKind::Get | MethodDefinitionKind::Method) => {
+                            let Some(name) = crate::infer::member_name(&self.a, &method.key) else { continue };
+                            let info = &self.a.classes[&key];
+                            let table = if method.kind == MethodDefinitionKind::Get { &info.static_getters } else { &info.static_methods };
+                            let Some(fkey) = table.get(&name).cloned() else { continue };
+                            (name, MemberBody::Static(method, fkey))
+                        }
                         ClassElement::PropertyDefinition(field)
                             if !field.r#static && field.type_annotation.is_none() => {
                             let Some(init) = &field.value else { continue };
@@ -309,6 +323,12 @@ impl<'a> Infer<'a> {
                         {
                             self.pending_member_returns.insert(sig.ll_name.clone());
                         }
+                    }
+                    if let MemberBody::Static(_, fkey) = &body
+                        && let Some(sig) = self.a.fns.get(fkey)
+                        && matches!(sig.ret, Ty::Void | Ty::Error)
+                    {
+                        self.pending_member_returns.insert(sig.ll_name.clone());
                     }
                     pending.push(PendingMember { file, scope, class: key.clone(), name, body });
                     added = true;
@@ -354,12 +374,18 @@ impl<'a> Infer<'a> {
                         if field.ty != Ty::Error { return false; }
                         None
                     }
+                    MemberBody::Static(_, ref fkey) => {
+                        let Some(sig) = self.a.fns.get(fkey) else { return false };
+                        if !matches!(sig.ret, Ty::Void | Ty::Error) { return false; }
+                        Some(sig.clone())
+                    }
                 };
+                let receiver = !matches!(member.body, MemberBody::Static(..));
                 let quiet = std::mem::replace(&mut self.quiet, true);
                 self.member_read_pending = false;
-                self.this_sym.push(Ty::Class(member.class.clone()));
+                if receiver { self.this_sym.push(Ty::Class(member.class.clone())); }
                 let found = match member.body {
-                    MemberBody::Method(method) => {
+                    MemberBody::Method(method) | MemberBody::Static(method, _) => {
                         let sig = signature.as_ref().expect("method signature");
                         self.bind_params(&method.value.params, &sig.params);
                         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
@@ -370,7 +396,7 @@ impl<'a> Infer<'a> {
                     }
                     MemberBody::Field(init) => Some(self.in_body_elsewhere(init, None)),
                 };
-                self.this_sym.pop();
+                if receiver { self.this_sym.pop(); }
                 self.quiet = quiet;
                 if std::mem::take(&mut self.member_read_pending) { return true; }
                 let Some(ty) = found else {
@@ -382,7 +408,12 @@ impl<'a> Infer<'a> {
                 if matches!(ty, Ty::Error | Ty::Never) || ty == PENDING {
                     return true;
                 }
-                if let Some(sig) = signature {
+                if let MemberBody::Static(_, fkey) = &member.body {
+                    if let Some(sig) = self.a.fns.get_mut(fkey) {
+                        self.pending_member_returns.remove(&sig.ll_name);
+                        sig.ret = ty;
+                    }
+                } else if let Some(sig) = signature {
                     self.pending_member_returns.remove(&sig.ll_name);
                     if let Some(views) = aliases.get(&sig.ll_name) {
                         for (class, name, is_get) in views {
@@ -802,7 +833,7 @@ impl<'a> Infer<'a> {
             let f = &m.value;
             if m.r#static {
                 let Some(mname) = crate::infer::member_name(&self.a, &m.key) else { return };
-                let Some(key) = self.a.static_key(&cname, &mname) else { return };
+                let Some(key) = self.a.static_body_key(&cname, &mname, m.kind) else { return };
                 // A generic static has no signature under that key: it is one
                 // body per set of type arguments, typed from the instance
                 // queue like any other generic function.

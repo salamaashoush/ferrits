@@ -832,7 +832,10 @@ pub(crate) fn static_named(a: &Analysis, sig: &crate::ty::FnTy, name: &str) -> b
     }
     loop {
         let Some(info) = a.classes.get(&class) else { return false };
-        if info.statics.iter().any(|f| f.name == name) || info.static_methods.contains_key(name) {
+        if info.statics.iter().any(|f| f.name == name)
+            || info.static_methods.contains_key(name)
+            || info.static_getters.contains_key(name)
+        {
             return true;
         }
         match &info.base {
