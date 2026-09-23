@@ -1,3 +1,8 @@
+// tsc-diverges: TS2304 -- `EventInit` is the standard's name for what an
+// event is made with, which `@types/node` does not declare; node's `Event`
+// takes the same three fields.
+// tsc-diverges: TS2339 -- and so `ScoreInit` has none of them for tsc.
+// tsc-diverges: TS2353 -- nor may a literal of it name one.
 // `EventInit` is a type a program's own event init extends, and the fields
 // it carries reach `Event`'s constructor from there.
 interface ScoreInit extends EventInit {

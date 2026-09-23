@@ -1,3 +1,6 @@
+// tsc-diverges: TS2315 -- `@types/node` declares `MessageEvent` with no type
+// parameter, and the standard's is `MessageEvent<T>`: what a port carries is
+// read off that annotation here, which is the one a page's program writes.
 // A `MessagePort`'s standard half, which node's has beside `on("message")`:
 // `onmessage` and `addEventListener` hand the listener a `MessageEvent` whose
 // `data` is the value, and every spelling shares one list, so listeners run in
