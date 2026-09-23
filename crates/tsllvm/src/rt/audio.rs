@@ -47,6 +47,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_audio_compressor_reduction", "double", &["ptr"], Flag::NONE),
     rt("ts_audio_convolver_buffer", "void", &["ptr", "ptr", "i32"], Flag::NONE),
     rt("ts_audio_panner_set", "void", &["ptr", "double", "double"], Flag::NONE),
+    rt("ts_audio_device_close", "void", &["ptr"], Flag::NONE),
     rt("ts_audio_script_begin", "void", &["ptr", "double", "ptr"], Flag::NONE),
     rt("ts_audio_script_end", "void", &["ptr", "double", "ptr"], Flag::NONE),
     rt("ts_audio_decode", "i32", &["ptr", "ptr", "double"], Flag::NONE),

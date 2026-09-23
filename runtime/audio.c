@@ -1265,6 +1265,16 @@ void ts_audio_sink_none(TsAudioValue *value) {
 
 // Which device the context plays to, for `audio_device.c`.
 void tsi_audio_attach(AudioEngine *e, const AudioDeviceOps *ops) { e->device = ops; }
+
+// `setSinkId`'s first half: whatever the context plays to, stopped, so the
+// next sink can be opened in its place.
+void ts_audio_device_close(TsAudioValue *value) {
+  AudioEngine *e = engine_of(value);
+  if (!e->device) return;
+  if (e->device->close) e->device->close(e);
+  e->device = NULL;
+}
+
 AudioEngine *tsi_audio_engine_of(TsAudioValue *value) { return engine_of(value); }
 
 // ---- offline rendering --------------------------------------------------------------------------

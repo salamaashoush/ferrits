@@ -50,6 +50,7 @@ const OWNED: &[&str] = &[
     "AudioNode",
     "AudioNodeOptions",
     "AudioParam",
+    "AudioPlaybackStats",
     "AudioProcessingEvent",
     "AudioProcessingEventInit",
     "AudioScheduledSourceNode",

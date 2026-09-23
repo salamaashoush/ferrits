@@ -1614,6 +1614,11 @@ function quantumOf(hint: AudioContextRenderSizeCategory | number | undefined, ra
 export class AudioContext extends BaseAudioContext {
   readonly _latency: number;
   _sinkId: string | AudioSinkInfo = "";
+  _playbackStats: AudioPlaybackStats | null = null;
+  _onsinkchange: ((event: Event) => void) | null = null;
+  _onsinkchangeListening = false;
+  _onerror: ((event: Event) => void) | null = null;
+  _onerrorListening = false;
 
   constructor(contextOptions: AudioContextOptions = {}) {
     const latency = latencyOf(contextOptions.latencyHint);
@@ -1658,6 +1663,70 @@ export class AudioContext extends BaseAudioContext {
   get outputLatency(): number { return raw.contextLatency(this._handle); }
   get sinkId(): string | AudioSinkInfo { return this._sinkId; }
 
+  get playbackStats(): AudioPlaybackStats {
+    if (this._playbackStats === null) this._playbackStats = new AudioPlaybackStats(this);
+    return this._playbackStats;
+  }
+
+  get onsinkchange(): ((event: Event) => void) | null { return this._onsinkchange; }
+  set onsinkchange(handler: ((event: Event) => void) | null) {
+    this._onsinkchange = handler;
+    if (handler !== null && !this._onsinkchangeListening) {
+      this._onsinkchangeListening = true;
+      this.addEventListener("sinkchange", (event: Event) => {
+        const current = this._onsinkchange;
+        if (current !== null) current(event);
+      });
+    }
+  }
+
+  // A device that fails once playing is what fires this in a page; the one
+  // here is opened before the context answers anything, and a machine with
+  // none plays to the null sink instead.
+  get onerror(): ((event: Event) => void) | null { return this._onerror; }
+  set onerror(handler: ((event: Event) => void) | null) {
+    this._onerror = handler;
+    if (handler !== null && !this._onerrorListening) {
+      this._onerrorListening = true;
+      this.addEventListener("error", (event: Event) => {
+        const current = this._onerror;
+        if (current !== null) current(event);
+      });
+    }
+  }
+
+  // The default device, named by the empty string, and no device at all are
+  // the two sinks here; a device id from `enumerateDevices` names nothing a
+  // program without a page can have, and is not found. `sinkchange` fires
+  // before the promise settles, as the standard orders them.
+  setSinkId(sinkId: string | AudioSinkOptions): Promise<void> {
+    if (this._state === "closed") {
+      return Promise.reject(domException("InvalidStateError", "Cannot invoke setSinkId() on a closed AudioContext."));
+    }
+    const none = typeof sinkId !== "string";
+    if (!none && sinkId !== "") {
+      return Promise.reject(domException("NotFoundError", `Invalid sinkId: '${sinkId}'`));
+    }
+    const current = this._sinkId;
+    if (none === (typeof current !== "string")) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      setImmediate(() => {
+        raw.deviceClose(this._handle);
+        if (none) {
+          raw.sinkNone(this._handle);
+          this._sinkId = new AudioSinkInfo("none");
+        } else {
+          const format = new Float64Array(2);
+          if (!raw.deviceProbe(format) || !raw.deviceOpen(this._handle, this._latency)) raw.sinkNone(this._handle);
+          this._sinkId = "";
+        }
+        if (this._playbackStats !== null) this._playbackStats._sinkChanged(this.outputLatency);
+        this.dispatchEvent(new Event("sinkchange"));
+        resolve();
+      });
+    });
+  }
+
   getOutputTimestamp(): AudioTimestamp {
     const latency = this.outputLatency;
     return {
@@ -1685,6 +1754,69 @@ export class AudioContext extends BaseAudioContext {
       return Promise.reject(domException("InvalidStateError", "Cannot close a closed AudioContext."));
     }
     return this._request(STATE_CLOSED).then(() => undefined);
+  }
+}
+
+// The latency a context plays at is the buffer its device was opened with,
+// which changes only when the sink does, so the interval since the last reset
+// is a run of constant pieces and its average weighs each by how long it
+// played. SDL reports no underrun, so the device here has none to count.
+export class AudioPlaybackStats {
+  readonly _context: AudioContext;
+  _resetTime = 0;
+  _pieceStart = 0;
+  _pieceLatency: number;
+  _weighted = 0;
+  _minimum: number;
+  _maximum: number;
+
+  constructor(context: AudioContext) {
+    this._context = context;
+    this._pieceLatency = context.outputLatency;
+    this._minimum = this._pieceLatency;
+    this._maximum = this._pieceLatency;
+  }
+
+  get underrunDuration(): number { return 0; }
+  get underrunEvents(): number { return 0; }
+  get totalDuration(): number { return this.underrunDuration + this._context.currentTime; }
+  get averageLatency(): number {
+    const now = this._context.currentTime;
+    const span = now - this._resetTime;
+    if (span <= 0) return this._pieceLatency;
+    return (this._weighted + this._pieceLatency * (now - this._pieceStart)) / span;
+  }
+  get minimumLatency(): number { return this._minimum; }
+  get maximumLatency(): number { return this._maximum; }
+
+  resetLatency(): void {
+    const now = this._context.currentTime;
+    this._resetTime = now;
+    this._pieceStart = now;
+    this._weighted = 0;
+    this._minimum = this._pieceLatency;
+    this._maximum = this._pieceLatency;
+  }
+
+  _sinkChanged(latency: number): void {
+    const now = this._context.currentTime;
+    this._weighted += this._pieceLatency * (now - this._pieceStart);
+    this._pieceStart = now;
+    this._pieceLatency = latency;
+    if (latency < this._minimum) this._minimum = latency;
+    if (latency > this._maximum) this._maximum = latency;
+  }
+
+  toJSON(): { underrunDuration: number; underrunEvents: number; totalDuration: number;
+      averageLatency: number; minimumLatency: number; maximumLatency: number } {
+    return {
+      underrunDuration: this.underrunDuration,
+      underrunEvents: this.underrunEvents,
+      totalDuration: this.totalDuration,
+      averageLatency: this.averageLatency,
+      minimumLatency: this.minimumLatency,
+      maximumLatency: this.maximumLatency,
+    };
   }
 }
 

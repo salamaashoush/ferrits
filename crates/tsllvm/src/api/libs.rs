@@ -66,6 +66,7 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("AudioListener", "lib/global/webaudio/index.ts"),
     ("AudioNode", "lib/global/webaudio/index.ts"),
     ("AudioParam", "lib/global/webaudio/index.ts"),
+    ("AudioPlaybackStats", "lib/global/webaudio/index.ts"),
     ("AudioProcessingEvent", "lib/global/webaudio/index.ts"),
     ("AudioScheduledSourceNode", "lib/global/webaudio/index.ts"),
     ("AudioSinkInfo", "lib/global/webaudio/index.ts"),
