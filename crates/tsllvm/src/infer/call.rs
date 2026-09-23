@@ -3991,7 +3991,7 @@ impl<'a> Infer<'a> {
                 // What the argument is typed against may say more than what
                 // it is checked against: a member's `hint` is where a callback
                 // learns of a receiver, which the table's `Fn(..)` cannot spell.
-                let hint = member.params_from.and_then(|rule| rule(&[]).get(i).cloned()).unwrap_or_else(|| want.clone());
+                let hint = member.params_from.and_then(|rule| rule(&[], &[]).get(i).cloned()).unwrap_or_else(|| want.clone());
                 let t = self.tc_expr(e, Some(&hint));
                 // The same assignability the rest of the checker uses. This
                 // was `is_num()` when only `Math` and `String` reached here,
@@ -4127,15 +4127,24 @@ impl<'a> Infer<'a> {
         // refused.
         let drops_this =
             matches!(m.name, "call" | "apply") && matches!(recv.inner(), Ty::Fn(_));
+        let type_args: Vec<Ty> = match &c.type_arguments {
+            Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
+            None => Vec::new(),
+        };
+        // A hint a rule computed from type arguments the call wrote is the
+        // program's declaration of the argument, and types it whatever it is.
+        let declared = |t: &Ty| {
+            m.params_from.is_some() && !type_args.is_empty() && !matches!(t, Ty::Undef | Ty::Void)
+        };
         let mut args: Vec<Ty> = Vec::new();
         for e in c.arguments.iter().filter_map(|a| a.as_expression()) {
             let shape = match m.params_from {
-                Some(rule) => rule(&args),
+                Some(rule) => rule(&args, &type_args),
                 None => want.clone(),
             };
             let hint = shape
                 .get(args.len())
-                .filter(|t| hinted(t) || empty_list(e, t))
+                .filter(|t| hinted(t) || empty_list(e, t) || declared(t))
                 .cloned();
             let prev =
                 std::mem::replace(&mut self.this_dropped, drops_this && args.is_empty());
@@ -4146,10 +4155,6 @@ impl<'a> Infer<'a> {
             self.this_dropped = prev;
             args.push(t);
         }
-        let type_args = match &c.type_arguments {
-            Some(a) => a.params.iter().map(|t| self.resolve(t)).collect(),
-            None => Vec::new(),
-        };
         let names: Vec<Option<String>> = c
             .arguments
             .iter()
@@ -5059,8 +5064,9 @@ impl<'a> Infer<'a> {
             if obj.is_opt() && !matches!(obj, Ty::Null | Ty::Undef) && !opt_call {
                 self.err(m.span, format!("`{}` may be null; use `?.` or narrow it", self.a.show(&obj)));
             }
-            // `a?.m()` is `undefined` when `a` is nullish.
-            let make_opt = opt_call && obj.is_opt();
+            // `a?.m()` is typed as it is where it runs, on the value that is
+            // there: the `undefined` of a chain that stopped is the whole
+            // chain's, and its `ChainExpression` is what adds it.
             let recv = Self::member_receiver(&self.a, obj.widen_lits().inner().clone(), &prop);
             // A receiver an error has already been reported for. Saying so
             // again at every use is how one undefined name produced four
@@ -5761,7 +5767,7 @@ impl<'a> Infer<'a> {
                 // and the module half both consult this and the method half
                 // did not, so `socket.address()` typed as `void`.
                 if let Some(t) = self.ret_rule_on(member, c, &recv) {
-                    return if make_opt { t.opt() } else { t };
+                    return t;
                 }
                 let n = c.arguments.len();
                 if n < sg.min || (!sg.variadic && n > sg.params.len()) {
@@ -5812,7 +5818,7 @@ impl<'a> Infer<'a> {
                     }
                     self.this_dropped = prev;
                 }
-                return if make_opt { sg.ret.opt() } else { sg.ret };
+                return sg.ret;
             }
 
             // A member the *program* added to that surface, which is the same
@@ -5824,7 +5830,7 @@ impl<'a> Infer<'a> {
                 let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
                 let what = format!("`{}.{prop}`", self.a.show(&recv));
                 let t = self.tc_sig_call(c, &sig, &what);
-                return if make_opt { t.opt() } else { t };
+                return t;
             }
 
             // A field holding a C function, which `dlopen` is what puts there.
@@ -5903,7 +5909,7 @@ impl<'a> Infer<'a> {
                         self.record_narrow_result(c.node_id(), c.span, &ft.ret, &out);
                     }
                 }
-                return if optional || make_opt { out.opt() } else { out };
+                return if optional { out.opt() } else { out };
             }
 
             // A method on an object the addon made, whose signature is its
@@ -5935,14 +5941,14 @@ impl<'a> Infer<'a> {
                 if let Some(first) = results.first()
                     && results.iter().all(|result| result == first)
                 {
-                    return if make_opt { first.clone().opt() } else { first.clone() };
+                    return first.clone();
                 }
                 let mut returns = UnionParts::default();
                 for result in results {
                     self.collect_member(result, &mut returns);
                 }
                 let out = self.assemble_union(c.span, returns);
-                return if make_opt { out.opt() } else { out };
+                return out;
             }
             let Ty::Class(cname) = &recv else {
                 self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
@@ -5978,7 +5984,7 @@ impl<'a> Infer<'a> {
                 let narrow = overload_result(&sig, &picked);
                 if narrow != ret {
                     self.record_narrow_result(c.node_id(), c.span, &ret, &narrow);
-                    return if make_opt { narrow.opt() } else { narrow };
+                    return narrow;
                 }
             }
             return answered;

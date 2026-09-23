@@ -48,7 +48,7 @@ fn form_data_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 ///
 /// The result is `Never`, which is the hint's way of saying the body decides:
 /// a hint answering `void` is filtered out as the table saying nothing.
-pub fn client_request_params(_: &[Ty]) -> Vec<Ty> {
+pub fn client_request_params(_: &[Ty], _: &[Ty]) -> Vec<Ty> {
     let callback = || {
         Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::IncomingMessage], Ty::Never)))
     };

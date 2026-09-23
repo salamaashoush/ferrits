@@ -338,7 +338,12 @@ pub type RetFrom = fn(&mut dyn Ret) -> Result<Ty, String>;
 /// A hint rather than a second check. `ret_from` is still what validates the
 /// call, which is what keeps this from growing into a signature language: all
 /// it decides is what an unannotated lambda infers its parameters from.
-pub type ParamsFrom = fn(&[Ty]) -> Vec<Ty>;
+///
+/// The second slice is the type arguments the call wrote. A hint computed
+/// from those is the program's own declaration of what an argument is, so it
+/// types any argument, not only a callback: `Promise.resolve<"a" | "b">("a")`
+/// is that shape.
+pub type ParamsFrom = fn(&[Ty], &[Ty]) -> Vec<Ty>;
 
 pub struct Member {
     /// What this member hangs off: a node module such as `fs`, or a type such

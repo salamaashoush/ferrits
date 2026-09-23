@@ -170,7 +170,7 @@ fn join_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// the only thing an unannotated lambda could infer from and is wrong for
 /// every array that is not a typed one. `map_ty` still validates the call;
 /// this only decides what the body infers.
-fn map_params(args: &[Ty]) -> Vec<Ty> {
+fn map_params(args: &[Ty], _: &[Ty]) -> Vec<Ty> {
     // `Never` is how a hint says the return is the body's to decide, which is
     // what `map` on an array already uses it for. A typed array's `parMap`
     // answers the width it was given and a counted one answers whatever the
@@ -180,12 +180,12 @@ fn map_params(args: &[Ty]) -> Vec<Ty> {
 
 /// The same for the four whose body answers a `boolean` rather than an
 /// element: the parameter follows the array and the answer does not.
-fn pred_params(args: &[Ty]) -> Vec<Ty> {
+fn pred_params(args: &[Ty], _: &[Ty]) -> Vec<Ty> {
     vec![Ty::Undef, cb(elem_of_arg(args), Ty::Bool)]
 }
 
 /// And for `parReduce`, whose step takes two of the element and answers one.
-fn reduce_params(args: &[Ty]) -> Vec<Ty> {
+fn reduce_params(args: &[Ty], _: &[Ty]) -> Vec<Ty> {
     let e = elem_of_arg(args);
     vec![
         Ty::Undef,
@@ -230,7 +230,7 @@ fn sort_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 /// The comparator's parameters, which are two of the element.
-fn sort_params(args: &[Ty]) -> Vec<Ty> {
+fn sort_params(args: &[Ty], _: &[Ty]) -> Vec<Ty> {
     let e = elem_of_arg(args);
     vec![
         Ty::Undef,

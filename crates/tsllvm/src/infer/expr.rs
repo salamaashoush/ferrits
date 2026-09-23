@@ -704,13 +704,21 @@ impl<'a> Infer<'a> {
                     let r = self.tc_expr(&t.expression, hint).inner().clone();
                     self.set_ty(t.node_id(), r)
                 }
+                // A link is typed as it is where the chain reaches it, and the
+                // chain answers `undefined` too wherever a link on the way
+                // could stop it: `o?.b.c` is `o.b.c` or `undefined`, which is
+                // what every link after the first used to be refused as.
                 ChainElement::StaticMemberExpression(m) => {
                     let t = self.tc_static_member(m);
-                    self.set_ty(m.node_id(), t)
+                    let t = self.set_ty(m.node_id(), t);
+                    let stops = m.optional && self.ty_at(m.object.node_id()).is_opt();
+                    if stops || self.chain_bails(&m.object) { t.opt() } else { t }
                 }
                 ChainElement::ComputedMemberExpression(m) => {
                     let t = self.tc_computed_member(m, m.node_id());
-                    self.set_ty(m.node_id(), t)
+                    let t = self.set_ty(m.node_id(), t);
+                    let stops = m.optional && self.ty_at(m.object.node_id()).is_opt();
+                    if stops || self.chain_bails(&m.object) { t.opt() } else { t }
                 }
                 ChainElement::PrivateFieldExpression(p) => {
                     self.err(p.span, "private fields are not supported");
@@ -3393,9 +3401,9 @@ impl<'a> Infer<'a> {
                 format!("`{}` may be null; use `?.`, `!`, or narrow it", self.a.show(&obj)),
             );
         }
-        let chained = m.optional && obj.is_opt();
-        let base = self.tc_member_of(obj.inner().clone(), &prop, m.span);
-        if chained { base.opt() } else { base }
+        // What the member is where the chain reaches it, on the value that
+        // is there; the chain's own `undefined` is added once, at its root.
+        self.tc_member_of(obj.inner().clone(), &prop, m.span)
     }
 
     /// The name a computed key names, where it names one, and the key's type
@@ -3701,7 +3709,7 @@ impl<'a> Infer<'a> {
                 Ty::Error
             }
         };
-        if m.optional && obj.is_opt() { base.opt() } else { base }
+        base
     }
 
     pub(super) fn tc_member_of(&mut self, obj: Ty, prop: &str, span: Span) -> Ty {

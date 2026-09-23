@@ -130,46 +130,67 @@ impl<'a> Builder<'a> {
                 let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
                 self.index_on(base, &m.expression, m.node_id(), m.span)
             }
-            ChainElement::CallExpression(call) => {
-                if let Expression::StaticMemberExpression(m) = &call.callee {
-                    let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
-                    // `o.m?.()` puts the link on the property rather than on
-                    // the object in front of it, so what is tested is the
-                    // function the field holds and not `o`.
-                    if call.optional
-                        && let Some(r) = self.optional_field_call(&base, m, call, bail)?
-                    {
-                        return Ok(r);
-                    }
-                    let node = call.node_id();
-                    let ty = self.node_ty(node);
-                    let repr = self.node_repr(node);
-                    return self.method_on(base, m.property.name.as_str(), call, ty, repr, m.span);
-                }
-                // `f?.(x)`, where the callee is the optional link rather than
-                // an object in front of it. The value is tested and the call
-                // is on the branch where it is there.
-                if call.optional {
-                    let (callee, cty, _) = self.chain_base(&call.callee, true, bail)?;
-                    let Ty::Fn(f) = cty.inner().clone() else {
-                        return err(self.file, call.span, format!("`{cty}` is not callable"));
-                    };
-                    let (args, count) = self.closure_args(call, &f)?;
-                    let Some(place) = callee.place().cloned() else {
-                        return err(self.file, call.span, "this call form is not supported yet in the MIR builder");
-                    };
-                    let rv = self.closure_call_n(
-                        Callee::Closure(Operand::Copy(place)),
-                        args,
-                        count,
-                        f.ret.clone(),
-                        Repr::F64,
-                    );
-                    return Ok((rv, f.ret.clone(), Repr::F64));
-                }
-                self.call(call)
-            }
+            ChainElement::CallExpression(call) => self.chain_call(call, bail),
             other => err(self.file, other.span(), "this optional chain is not supported yet in the MIR builder"),
+        }
+    }
+
+    /// A call that is a link of a chain: its callee is tested where it is
+    /// optional, and every link in front of it jumps to the chain's one bail
+    /// block rather than answering `undefined` for itself.
+    fn chain_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        bail: BlockId,
+    ) -> R<(RValue, Ty, Repr)> {
+        if let Expression::StaticMemberExpression(m) = &call.callee {
+            let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
+            // `o.m?.()` puts the link on the property rather than on
+            // the object in front of it, so what is tested is the
+            // function the field holds and not `o`.
+            if call.optional
+                && let Some(r) = self.optional_field_call(&base, m, call, bail)?
+            {
+                return Ok(r);
+            }
+            let node = call.node_id();
+            let ty = self.node_ty(node);
+            let repr = self.node_repr(node);
+            return self.method_on(base, m.property.name.as_str(), call, ty, repr, m.span);
+        }
+        // `f?.(x)`, where the callee is the optional link rather than
+        // an object in front of it. The value is tested and the call
+        // is on the branch where it is there.
+        if call.optional {
+            let (callee, cty, _) = self.chain_base(&call.callee, true, bail)?;
+            let Ty::Fn(f) = cty.inner().clone() else {
+                return err(self.file, call.span, format!("`{cty}` is not callable"));
+            };
+            let (args, count) = self.closure_args(call, &f)?;
+            let Some(place) = callee.place().cloned() else {
+                return err(self.file, call.span, "this call form is not supported yet in the MIR builder");
+            };
+            let rv = self.closure_call_n(
+                Callee::Closure(Operand::Copy(place)),
+                args,
+                count,
+                f.ret.clone(),
+                Repr::F64,
+            );
+            return Ok((rv, f.ret.clone(), Repr::F64));
+        }
+        self.call(call)
+    }
+
+    /// Whether a link, or any link in front of it, is written with `?.`, which
+    /// is what makes it part of the chain's short-circuit rather than an
+    /// ordinary expression the chain begins from.
+    fn has_optional_link(e: &Expression<'_>) -> bool {
+        match e {
+            Expression::StaticMemberExpression(m) => m.optional || Self::has_optional_link(&m.object),
+            Expression::ComputedMemberExpression(m) => m.optional || Self::has_optional_link(&m.object),
+            Expression::CallExpression(c) => c.optional || Self::has_optional_link(&c.callee),
+            _ => false,
         }
     }
 
@@ -298,6 +319,12 @@ impl<'a> Builder<'a> {
             Expression::ComputedMemberExpression(m) => {
                 let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
                 self.index_on(base, &m.expression, m.node_id(), m.span)?
+            }
+            // A call in the middle of the chain, `s?.split(",")[0]`, whose own
+            // links stop the whole chain rather than answering `undefined`
+            // for the call.
+            Expression::CallExpression(call) if Self::has_optional_link(object) => {
+                self.chain_call(call, bail)?
             }
             other => self.expr(other)?,
         };

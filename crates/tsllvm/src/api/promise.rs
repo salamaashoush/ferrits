@@ -17,7 +17,7 @@ members! {
         // turn is yielded without a value. The lowering has always handled the
         // empty case; the table said one argument was required, so the only
         // way to write it was `Promise.resolve(0)`.
-        opt0 resolve(_) -> _ from resolve_ty = Lower::Custom(crate::build::lower::promise::statik);
+        opt0 resolve(_) -> _ hint resolve_params from resolve_ty = Lower::Custom(crate::build::lower::promise::statik);
         fn reject(_) -> _ from reject_ty = Lower::Custom(crate::build::lower::promise::statik);
         fn withResolvers() -> _ from with_resolvers_ty = Lower::Custom(crate::build::lower::promise::statik);
         // ES2025, and the one addition that is a wrapper rather than a new
@@ -110,7 +110,22 @@ fn all_settled_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Promise(Box::new(Ty::Array(Box::new(u)))))
 }
 
+/// `Promise.resolve<T>(x)` types `x` against the `T` written, which is what
+/// keeps a literal a member of the literal union rather than a `string`.
+fn resolve_params(_: &[Ty], type_args: &[Ty]) -> Vec<Ty> {
+    type_args.first().cloned().into_iter().collect()
+}
+
 fn resolve_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    // The `T` written is the answer, and the value still has to be one.
+    if let Some(t) = r.type_args().first().cloned() {
+        if let Some(given) = r.args().first().cloned()
+            && !r.compatible(&given, &t)
+        {
+            return Err(format!("`Promise.resolve<{t}>` was given a `{given}`"));
+        }
+        return Ok(Ty::Promise(Box::new(t)));
+    }
     Ok(Ty::Promise(Box::new(r.args().first().cloned().unwrap_or(Ty::Void))))
 }
 
