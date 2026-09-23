@@ -238,10 +238,18 @@ impl<'a> Builder<'a> {
             return err(self.file, span, "`then` answers with a promise");
         };
         let result = *result;
+        let (crv, ct, cr) = self.expr(cb)?;
+        // A handler's own answer, which is half of `catch`'s result where the
+        // two differ: the reaction converts it into the union rather than
+        // reading it as the union.
+        let handler_ret = match ct.inner() {
+            Ty::Fn(f) => f.ret.clone(),
+            _ => result.clone(),
+        };
         let cb_ty = Ty::Fn(Box::new(match kind {
             Reaction::Then => crate::ty::FnTy::new(vec![value.clone()], result.clone()),
             Reaction::Catch => {
-                crate::ty::FnTy::new(vec![Ty::Class("Error".into())], result.clone())
+                crate::ty::FnTy::new(vec![Ty::Class("Error".into())], handler_ret)
             }
             Reaction::Finally => crate::ty::FnTy::new(vec![], Ty::Void),
             // Node's shape: the failure first and the value second, and the
@@ -255,7 +263,6 @@ impl<'a> Builder<'a> {
                 crate::ty::FnTy::new(params, Ty::Void)
             }
         }));
-        let (crv, ct, cr) = self.expr(cb)?;
         // What the callback actually answers, which for a `then` may be a
         // *promise* of the chained one's value: `p.then(step)` where `step`
         // answers a `Promise<R>` settles with `R` and not with the promise, so
@@ -521,8 +528,23 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::Return(None));
                 }
             }
+            // The value the source settled with, as the union the handler's
+            // answer widened the result to where it did.
             Reaction::Catch => {
-                self.terminate(Term::Return(if answers { Some(raw) } else { None }));
+                let answer = if answers && empty {
+                    // A source with no value fulfils the union with `undefined`.
+                    let (rv, ty, repr) = self.convert(
+                        RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, result, Repr::F64);
+                    Some(self.materialise(rv, ty, repr))
+                } else if answers && value != *result {
+                    let (rv, ty, repr) = self.convert(RValue::Use(raw), value.clone(), Repr::F64, result, Repr::F64);
+                    Some(self.materialise(rv, ty, repr))
+                } else if answers {
+                    Some(raw)
+                } else {
+                    None
+                };
+                self.terminate(Term::Return(answer));
             }
             Reaction::Finally => {
                 let call = self.closure_call(
@@ -565,10 +587,16 @@ impl<'a> Builder<'a> {
             let e = self.into_temp(exc, err_ty, Repr::F64);
             match kind {
                 Reaction::Catch => {
+                    // What the handler answers by its own type, which is one
+                    // half of the result where the result is a union.
+                    let handler_ret = match cb_ty.inner() {
+                        Ty::Fn(f) if !chained => f.ret.clone(),
+                        _ => result.clone(),
+                    };
                     let ret = if chained {
                         Ty::Promise(Box::new(result.clone()))
                     } else {
-                        result.clone()
+                        handler_ret.clone()
                     };
                     let out = self.closure_call(
                         Callee::Closure(Operand::Copy(Place::Local(cb))),
@@ -585,6 +613,17 @@ impl<'a> Builder<'a> {
                     } else if *result == Ty::Void {
                         self.emit(StmtKind::Eval(out));
                         self.terminate(Term::Return(None));
+                    } else if handler_ret == Ty::Void {
+                        // Nothing answered is `undefined`, into the union.
+                        self.emit(StmtKind::Eval(out));
+                        let (rv, ty, repr) = self.convert(
+                            RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, result, Repr::F64);
+                        let answer = self.materialise(rv, ty, repr);
+                        self.terminate(Term::Return(Some(answer)));
+                    } else if handler_ret != *result {
+                        let (rv, ty, repr) = self.convert(out, handler_ret, Repr::F64, result, Repr::F64);
+                        let answer = self.materialise(rv, ty, repr);
+                        self.terminate(Term::Return(Some(answer)));
                     } else {
                         let answer = self.materialise(out, result.clone(), Repr::F64);
                         self.terminate(Term::Return(Some(answer)));

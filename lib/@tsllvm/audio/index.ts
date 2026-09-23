@@ -1,0 +1,1673 @@
+// The Web Audio API, over the engine in `runtime/audio*.c`.
+//
+// Every class here is the standard's interface and holds one `AudioValue`:
+// the synchronous half of each method is here and in the helper it calls,
+// which validates and throws exactly where the standard says to; the
+// asynchronous half is a control message the render thread takes at the top
+// of its next quantum. What comes back, a source ending, a promise settling,
+// an offline render finishing, arrives through one dispatcher that closes
+// over nothing, so no context is kept alive by the engine's own callbacks.
+// `docs/design/audio.md` is the design.
+
+import * as raw from "tsllvm:audio/raw";
+
+export type AudioContextState = "suspended" | "running" | "closed" | "interrupted";
+export type AudioContextLatencyCategory = "balanced" | "interactive" | "playback";
+export type AudioContextRenderSizeCategory = "default" | "hardware";
+export type AudioSinkType = "none";
+export type ChannelCountMode = "max" | "clamped-max" | "explicit";
+export type ChannelInterpretation = "speakers" | "discrete";
+export type AutomationRate = "a-rate" | "k-rate";
+export type OscillatorType = "sine" | "square" | "sawtooth" | "triangle" | "custom";
+export type BiquadFilterType =
+  | "lowpass" | "highpass" | "bandpass" | "lowshelf" | "highshelf" | "peaking" | "notch" | "allpass";
+
+export interface AudioSinkOptions {
+  type: AudioSinkType;
+}
+
+export interface AudioContextOptions {
+  latencyHint?: AudioContextLatencyCategory | number;
+  sampleRate?: number;
+  sinkId?: string | AudioSinkOptions;
+  renderSizeHint?: AudioContextRenderSizeCategory | number;
+}
+
+export interface OfflineAudioContextOptions {
+  numberOfChannels?: number;
+  length: number;
+  sampleRate: number;
+  renderSizeHint?: AudioContextRenderSizeCategory | number;
+}
+
+export interface AudioTimestamp {
+  contextTime: number;
+  performanceTime: number;
+}
+
+export interface AudioBufferOptions {
+  numberOfChannels?: number;
+  length: number;
+  sampleRate: number;
+}
+
+export interface AudioNodeOptions {
+  channelCount?: number;
+  channelCountMode?: ChannelCountMode;
+  channelInterpretation?: ChannelInterpretation;
+}
+
+export interface GainOptions extends AudioNodeOptions {
+  gain?: number;
+}
+
+export interface ConstantSourceOptions {
+  offset?: number;
+}
+
+export interface OscillatorOptions extends AudioNodeOptions {
+  type?: OscillatorType;
+  frequency?: number;
+  detune?: number;
+  periodicWave?: PeriodicWave;
+}
+
+export interface AudioBufferSourceOptions {
+  buffer?: AudioBuffer | null;
+  detune?: number;
+  loop?: boolean;
+  loopEnd?: number;
+  loopStart?: number;
+  playbackRate?: number;
+}
+
+export interface PeriodicWaveConstraints {
+  disableNormalization?: boolean;
+}
+
+export interface PeriodicWaveOptions extends PeriodicWaveConstraints {
+  real?: number[] | Float32Array;
+  imag?: number[] | Float32Array;
+}
+
+export interface BiquadFilterOptions extends AudioNodeOptions {
+  type?: BiquadFilterType;
+  Q?: number;
+  detune?: number;
+  frequency?: number;
+  gain?: number;
+}
+
+export interface IIRFilterOptions extends AudioNodeOptions {
+  feedforward: number[];
+  feedback: number[];
+}
+
+export interface DelayOptions extends AudioNodeOptions {
+  maxDelayTime?: number;
+  delayTime?: number;
+}
+
+export type OverSampleType = "none" | "2x" | "4x";
+
+export type PanningModelType = "equalpower" | "HRTF";
+export type DistanceModelType = "linear" | "inverse" | "exponential";
+
+export interface PannerOptions extends AudioNodeOptions {
+  panningModel?: PanningModelType;
+  distanceModel?: DistanceModelType;
+  positionX?: number;
+  positionY?: number;
+  positionZ?: number;
+  orientationX?: number;
+  orientationY?: number;
+  orientationZ?: number;
+  refDistance?: number;
+  maxDistance?: number;
+  rolloffFactor?: number;
+  coneInnerAngle?: number;
+  coneOuterAngle?: number;
+  coneOuterGain?: number;
+}
+
+export interface ConvolverOptions extends AudioNodeOptions {
+  buffer?: AudioBuffer | null;
+  disableNormalization?: boolean;
+}
+
+export interface AnalyserOptions extends AudioNodeOptions {
+  fftSize?: number;
+  maxDecibels?: number;
+  minDecibels?: number;
+  smoothingTimeConstant?: number;
+}
+
+export interface DynamicsCompressorOptions extends AudioNodeOptions {
+  attack?: number;
+  knee?: number;
+  ratio?: number;
+  release?: number;
+  threshold?: number;
+}
+
+export interface WaveShaperOptions extends AudioNodeOptions {
+  curve?: number[] | Float32Array;
+  oversample?: OverSampleType;
+}
+
+export interface StereoPannerOptions extends AudioNodeOptions {
+  pan?: number;
+}
+
+export interface ChannelSplitterOptions extends AudioNodeOptions {
+  numberOfOutputs?: number;
+}
+
+export interface ChannelMergerOptions extends AudioNodeOptions {
+  numberOfInputs?: number;
+}
+
+export interface OfflineAudioCompletionEventInit {
+  bubbles?: boolean;
+  cancelable?: boolean;
+  composed?: boolean;
+  renderedBuffer: AudioBuffer;
+}
+
+// ---- WebIDL's conversions -----------------------------------------------------------
+
+function finite(value: number, what: string): number {
+  if (!Number.isFinite(value)) throw new TypeError(`The provided ${what} value is non-finite.`);
+  return value;
+}
+
+// `unsigned long`: truncated and taken modulo 2^32, which is what a page's
+// bindings do with a negative or fractional number before the method sees it.
+function uint32(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const n = Math.trunc(value) % 4294967296;
+  return n < 0 ? n + 4294967296 : n;
+}
+
+function floats(values: number[] | Float32Array, what: string): Float32Array {
+  if (values instanceof Float32Array) {
+    for (let i = 0; i < values.length; i++) finite(values[i] ?? 0, what);
+    return values;
+  }
+  const out = new Float32Array(values.length);
+  for (let i = 0; i < values.length; i++) out[i] = finite(values[i] ?? 0, what);
+  return out;
+}
+
+function doubles(values: number[], what: string): Float64Array {
+  const out = new Float64Array(values.length);
+  for (let i = 0; i < values.length; i++) out[i] = finite(values[i] ?? 0, what);
+  return out;
+}
+
+function domException(name: string, message: string): DOMException {
+  return new DOMException(message, name);
+}
+
+// ---- the engine's events ------------------------------------------------------------
+
+const EVENT_ENDED = 1;
+const EVENT_REQUEST = 3;
+const EVENT_RENDERED = 4;
+const EVENT_SUSPENDED = 5;
+
+const STATE_SUSPENDED = 0;
+const STATE_RUNNING = 1;
+const STATE_CLOSED = 2;
+
+const STATES: AudioContextState[] = ["suspended", "running", "closed", "interrupted"];
+
+// Every context with something still to hear from the render thread: a
+// running realtime one, an offline one rendering, one with a promise pending.
+// Held here so the program may drop its own reference and still hear back.
+const live = new Map<number, BaseAudioContext>();
+const received = new Float64Array(5);
+let listening = false;
+
+function dispatch(): void {
+  while (raw.next(received)) {
+    const context = live.get(received[1] ?? 0);
+    if (context === undefined) continue;
+    context._event(received[0] ?? 0, received[2] ?? 0, received[3] ?? 0, received[4] ?? 0);
+  }
+}
+
+function listen(context: BaseAudioContext): void {
+  if (!listening) {
+    raw.dispatcher(dispatch);
+    listening = true;
+  }
+  live.set(context._id, context);
+}
+
+// The node types `runtime/audio.h` numbers.
+const NODE_GAIN = 2;
+const NODE_OSCILLATOR = 3;
+const NODE_CONSTANT = 4;
+const NODE_BUFFER_SOURCE = 5;
+const NODE_BIQUAD = 6;
+const NODE_DELAY = 8;
+const NODE_STEREO_PANNER = 9;
+const NODE_SPLITTER = 11;
+const NODE_MERGER = 12;
+const NODE_WAVESHAPER = 13;
+const NODE_COMPRESSOR = 14;
+const NODE_PANNER = 10;
+const NODE_CONVOLVER = 15;
+const NODE_ANALYSER = 16;
+
+const MODES: ChannelCountMode[] = ["max", "clamped-max", "explicit"];
+const INTERPRETATIONS: ChannelInterpretation[] = ["speakers", "discrete"];
+
+// ---- AudioBuffer -------------------------------------------------------------------------
+
+// The samples are shared with every node playing them, as Chrome shares
+// them, rather than acquired the way the standard describes: an array the
+// program had from `getChannelData` stays attached after `start()`, and a
+// write to it is heard. Programs written against the page do both.
+export class AudioBuffer {
+  readonly _data: AudioValue;
+  readonly _length: number;
+  readonly _rate: number;
+  readonly _channels: number;
+  _arrays: (Float32Array | null)[];
+
+  // `data` is samples the engine made, which an offline render and a decode
+  // answer; a program's own buffer starts silent.
+  constructor(options: AudioBufferOptions, data?: AudioValue) {
+    if (data !== undefined) {
+      this._data = data;
+      this._length = raw.dataLength(data);
+      this._rate = raw.dataRate(data);
+      this._channels = raw.dataChannels(data);
+    } else {
+      const channels = options.numberOfChannels === undefined ? 1 : uint32(options.numberOfChannels);
+      const length = uint32(options.length);
+      const rate = finite(options.sampleRate, "float");
+      this._data = raw.dataNew(channels, length, rate);
+      this._length = length;
+      this._rate = Math.fround(rate);
+      this._channels = channels;
+    }
+    const channels = this._channels;
+    this._arrays = [];
+    for (let c = 0; c < channels; c++) this._arrays.push(null);
+  }
+
+  get sampleRate(): number { return this._rate; }
+  get length(): number { return this._length; }
+  get duration(): number { return this._length / this._rate; }
+  get numberOfChannels(): number { return this._channels; }
+
+  getChannelData(channel: number): Float32Array {
+    const c = uint32(channel);
+    if (c >= this._channels) {
+      throw domException("IndexSizeError", `channel index (${c}) exceeds number of channels (${this._channels})`);
+    }
+    const held = this._arrays[c];
+    if (held !== undefined && held !== null) return held;
+    const array = raw.dataChannel(this._data, c);
+    this._arrays[c] = array;
+    return array;
+  }
+
+  copyFromChannel(destination: Float32Array, channelNumber: number, bufferOffset: number = 0): void {
+    const c = uint32(channelNumber);
+    if (c >= this._channels) {
+      throw domException("IndexSizeError", `channel number (${c}) exceeds number of channels (${this._channels})`);
+    }
+    raw.dataCopyFrom(this._data, destination, c, uint32(bufferOffset));
+  }
+
+  copyToChannel(source: Float32Array, channelNumber: number, bufferOffset: number = 0): void {
+    const c = uint32(channelNumber);
+    if (c >= this._channels) {
+      throw domException("IndexSizeError", `channel number (${c}) exceeds number of channels (${this._channels})`);
+    }
+    raw.dataCopyTo(this._data, source, c, uint32(bufferOffset));
+  }
+}
+
+// ---- AudioParam ------------------------------------------------------------------------------
+
+export class AudioParam {
+  readonly _handle: AudioValue;
+
+  constructor(handle: AudioValue) {
+    this._handle = handle;
+  }
+
+  get value(): number { return raw.paramValue(this._handle); }
+  set value(value: number) { raw.paramSetValue(this._handle, finite(value, "float")); }
+
+  get automationRate(): AutomationRate { return raw.paramRate(this._handle) === 0 ? "a-rate" : "k-rate"; }
+  set automationRate(rate: AutomationRate) { raw.paramSetRate(this._handle, rate === "a-rate" ? 0 : 1); }
+
+  get defaultValue(): number { return raw.paramDefault(this._handle); }
+  get minValue(): number { return raw.paramMin(this._handle); }
+  get maxValue(): number { return raw.paramMax(this._handle); }
+
+  setValueAtTime(value: number, startTime: number): AudioParam {
+    raw.paramSetValueAt(this._handle, finite(value, "float"), finite(startTime, "double"));
+    return this;
+  }
+
+  linearRampToValueAtTime(value: number, endTime: number): AudioParam {
+    raw.paramRamp(this._handle, finite(value, "float"), finite(endTime, "double"), false);
+    return this;
+  }
+
+  exponentialRampToValueAtTime(value: number, endTime: number): AudioParam {
+    raw.paramRamp(this._handle, finite(value, "float"), finite(endTime, "double"), true);
+    return this;
+  }
+
+  setTargetAtTime(target: number, startTime: number, timeConstant: number): AudioParam {
+    raw.paramTarget(this._handle, finite(target, "float"), finite(startTime, "double"),
+      finite(timeConstant, "float"));
+    return this;
+  }
+
+  setValueCurveAtTime(values: number[] | Float32Array, startTime: number, duration: number): AudioParam {
+    const curve = floats(values, "float");
+    raw.paramCurve(this._handle, curve, finite(startTime, "double"), finite(duration, "double"));
+    return this;
+  }
+
+  cancelScheduledValues(cancelTime: number): AudioParam {
+    raw.paramCancel(this._handle, finite(cancelTime, "double"));
+    return this;
+  }
+
+  cancelAndHoldAtTime(cancelTime: number): AudioParam {
+    raw.paramHold(this._handle, finite(cancelTime, "double"));
+    return this;
+  }
+}
+
+function paramOf(node: AudioValue, index: number): AudioParam {
+  return new AudioParam(raw.nodeParam(node, index));
+}
+
+// ---- AudioNode --------------------------------------------------------------------------------
+
+export class AudioNode extends EventTarget {
+  readonly _handle: AudioValue;
+  readonly _context: BaseAudioContext;
+  _channelCount = 2;
+  _channelCountMode: ChannelCountMode = "max";
+  _channelInterpretation: ChannelInterpretation = "speakers";
+
+  constructor(context: BaseAudioContext, handle: AudioValue) {
+    super();
+    this._context = context;
+    this._handle = handle;
+  }
+
+  get context(): BaseAudioContext { return this._context; }
+  get numberOfInputs(): number { return raw.nodeInputs(this._handle); }
+  get numberOfOutputs(): number { return raw.nodeOutputs(this._handle); }
+
+  get channelCount(): number { return this._channelCount; }
+  set channelCount(value: number) {
+    const count = uint32(value);
+    this._checkChannelCount(count);
+    this._channelCount = count;
+    this._sendChannels();
+  }
+
+  get channelCountMode(): ChannelCountMode { return this._channelCountMode; }
+  set channelCountMode(mode: ChannelCountMode) {
+    this._checkChannelCountMode(mode);
+    this._channelCountMode = mode;
+    this._sendChannels();
+  }
+
+  get channelInterpretation(): ChannelInterpretation { return this._channelInterpretation; }
+  set channelInterpretation(interpretation: ChannelInterpretation) {
+    this._checkChannelInterpretation(interpretation);
+    this._channelInterpretation = interpretation;
+    this._sendChannels();
+  }
+
+  // What a node type allows; the base allows the standard's whole range.
+  _checkChannelCount(count: number): void {
+    if (count === 0 || count > 32) {
+      throw domException("NotSupportedError", `The channel count provided (${count}) is outside the range [1, 32].`);
+    }
+  }
+  _checkChannelCountMode(mode: ChannelCountMode): void { void mode; }
+  _checkChannelInterpretation(interpretation: ChannelInterpretation): void { void interpretation; }
+
+  _sendChannels(): void {
+    raw.nodeChannels(this._handle, this._channelCount, MODES.indexOf(this._channelCountMode),
+      INTERPRETATIONS.indexOf(this._channelInterpretation));
+  }
+
+  // The options every node takes, applied through the setters so each is
+  // validated as an assignment would be.
+  _applyOptions(options: AudioNodeOptions | undefined, count: number, mode: ChannelCountMode,
+      interpretation: ChannelInterpretation): void {
+    this._channelCount = count;
+    this._channelCountMode = mode;
+    this._channelInterpretation = interpretation;
+    if (options !== undefined) {
+      if (options.channelCount !== undefined) {
+        const c = uint32(options.channelCount);
+        this._checkChannelCount(c);
+        this._channelCount = c;
+      }
+      if (options.channelCountMode !== undefined) {
+        this._checkChannelCountMode(options.channelCountMode);
+        this._channelCountMode = options.channelCountMode;
+      }
+      if (options.channelInterpretation !== undefined) {
+        this._checkChannelInterpretation(options.channelInterpretation);
+        this._channelInterpretation = options.channelInterpretation;
+      }
+    }
+    this._sendChannels();
+  }
+
+  connect(destinationNode: AudioNode, output?: number, input?: number): AudioNode;
+  connect(destinationParam: AudioParam, output?: number): void;
+  connect(destination: AudioNode | AudioParam, output: number = 0, input: number = 0): AudioNode | undefined {
+    if (destination instanceof AudioParam) {
+      raw.connectParam(this._handle, destination._handle, uint32(output));
+      return undefined;
+    }
+    raw.connect(this._handle, destination._handle, uint32(output), uint32(input));
+    return destination;
+  }
+
+  disconnect(): void;
+  disconnect(output: number): void;
+  disconnect(destinationNode: AudioNode, output?: number, input?: number): void;
+  disconnect(destinationParam: AudioParam, output?: number): void;
+  disconnect(destinationOrOutput?: AudioNode | AudioParam | number, output?: number, input?: number): void {
+    if (destinationOrOutput === undefined) {
+      raw.disconnect(this._handle, null, -1, -1);
+    } else if (typeof destinationOrOutput === "number") {
+      raw.disconnect(this._handle, null, uint32(destinationOrOutput), -1);
+    } else {
+      raw.disconnect(this._handle, destinationOrOutput._handle,
+        output === undefined ? -1 : uint32(output), input === undefined ? -1 : uint32(input));
+    }
+  }
+}
+
+// ---- AudioScheduledSourceNode -------------------------------------------------------------
+
+export class AudioScheduledSourceNode extends AudioNode {
+  _onended: ((event: Event) => void) | null = null;
+  _onendedListening = false;
+
+  get onended(): ((event: Event) => void) | null { return this._onended; }
+  set onended(handler: ((event: Event) => void) | null) {
+    this._onended = handler;
+    if (handler !== null && !this._onendedListening) {
+      this._onendedListening = true;
+      this.addEventListener("ended", (event: Event) => {
+        const current = this._onended;
+        if (current !== null) current(event);
+      });
+    }
+  }
+
+  start(when: number = 0): void {
+    this._start(finite(when, "double"), 0, 0, false, false);
+  }
+
+  _start(when: number, offset: number, duration: number, grain: boolean, durationGiven: boolean): void {
+    raw.nodeStart(this._handle, when, offset, duration, grain, durationGiven);
+    // Held by the context until it ends, so `ended` reaches a node the
+    // program no longer holds.
+    this._context._sources.set(raw.nodeId(this._handle), this);
+    listen(this._context);
+  }
+
+  stop(when: number = 0): void {
+    raw.nodeStop(this._handle, finite(when, "double"));
+  }
+}
+
+// ---- AudioDestinationNode --------------------------------------------------------------------
+
+export class AudioDestinationNode extends AudioNode {
+  readonly _max: number;
+
+  constructor(context: BaseAudioContext, handle: AudioValue, channels: number, max: number) {
+    super(context, handle);
+    this._max = max;
+    this._channelCount = channels;
+    this._channelCountMode = "explicit";
+  }
+
+  get maxChannelCount(): number { return this._max; }
+
+  // An offline destination takes any count the engine carries and up-mixes
+  // into the rendered buffer, which is Chrome's answer; the standard's
+  // `InvalidStateError` for it is one the page does not throw.
+  _checkChannelCount(count: number): void {
+    if (this._context instanceof OfflineAudioContext) {
+      super._checkChannelCount(count);
+      return;
+    }
+    if (count === 0 || count > this._max) {
+      throw domException("IndexSizeError", `The channel count provided (${count}) is outside the range [1, ${this._max}].`);
+    }
+  }
+}
+
+// ---- AudioListener ----------------------------------------------------------------------------
+
+export class AudioListener {
+  readonly _handle: AudioValue;
+  readonly _context: AudioValue;
+  readonly positionX: AudioParam;
+  readonly positionY: AudioParam;
+  readonly positionZ: AudioParam;
+  readonly forwardX: AudioParam;
+  readonly forwardY: AudioParam;
+  readonly forwardZ: AudioParam;
+  readonly upX: AudioParam;
+  readonly upY: AudioParam;
+  readonly upZ: AudioParam;
+
+  constructor(handle: AudioValue, context: AudioValue) {
+    this._handle = handle;
+    this._context = context;
+    this.positionX = paramOf(handle, 0);
+    this.positionY = paramOf(handle, 1);
+    this.positionZ = paramOf(handle, 2);
+    this.forwardX = paramOf(handle, 3);
+    this.forwardY = paramOf(handle, 4);
+    this.forwardZ = paramOf(handle, 5);
+    this.upX = paramOf(handle, 6);
+    this.upY = paramOf(handle, 7);
+    this.upZ = paramOf(handle, 8);
+  }
+
+  // Both are the parameters set at the current time, which is what Chrome
+  // does: the value each reads back changes once the render thread has run.
+  setPosition(x: number, y: number, z: number): void {
+    const now = raw.contextTime(this._context);
+    this.positionX.setValueAtTime(x, now);
+    this.positionY.setValueAtTime(y, now);
+    this.positionZ.setValueAtTime(z, now);
+  }
+
+  setOrientation(x: number, y: number, z: number, xUp: number, yUp: number, zUp: number): void {
+    const now = raw.contextTime(this._context);
+    this.forwardX.setValueAtTime(x, now);
+    this.forwardY.setValueAtTime(y, now);
+    this.forwardZ.setValueAtTime(z, now);
+    this.upX.setValueAtTime(xUp, now);
+    this.upY.setValueAtTime(yUp, now);
+    this.upZ.setValueAtTime(zUp, now);
+  }
+}
+
+// ---- GainNode ---------------------------------------------------------------------------------
+
+export class GainNode extends AudioNode {
+  readonly gain: AudioParam;
+
+  constructor(context: BaseAudioContext, options: GainOptions = {}) {
+    super(context, raw.nodeNew(context._handle, NODE_GAIN, 0, 0, 0));
+    this.gain = paramOf(this._handle, 0);
+    if (options.gain !== undefined) raw.paramInitValue(this.gain._handle, finite(options.gain, "float"));
+    this._applyOptions(options, 2, "max", "speakers");
+  }
+}
+
+// ---- ConstantSourceNode --------------------------------------------------------------------------
+
+export class ConstantSourceNode extends AudioScheduledSourceNode {
+  readonly offset: AudioParam;
+
+  constructor(context: BaseAudioContext, options: ConstantSourceOptions = {}) {
+    super(context, raw.nodeNew(context._handle, NODE_CONSTANT, 0, 0, 0));
+    this.offset = paramOf(this._handle, 0);
+    if (options.offset !== undefined) raw.paramInitValue(this.offset._handle, finite(options.offset, "float"));
+    this._applyOptions(undefined, 2, "max", "speakers");
+  }
+}
+
+// ---- PeriodicWave -----------------------------------------------------------------------------------
+
+export class PeriodicWave {
+  readonly _handle: AudioValue;
+
+  constructor(context: BaseAudioContext, options: PeriodicWaveOptions = {}) {
+    let real: Float32Array;
+    let imag: Float32Array;
+    if (options.real !== undefined) {
+      real = floats(options.real, "float");
+      imag = options.imag !== undefined ? floats(options.imag, "float") : new Float32Array(real.length);
+    } else if (options.imag !== undefined) {
+      imag = floats(options.imag, "float");
+      real = new Float32Array(imag.length);
+    } else {
+      real = new Float32Array(2);
+      imag = new Float32Array(2);
+      imag[1] = 1;
+    }
+    this._handle = raw.waveNew(context.sampleRate, real, imag, options.disableNormalization !== true);
+  }
+}
+
+// ---- OscillatorNode ---------------------------------------------------------------------------------
+
+const SHAPES: OscillatorType[] = ["sine", "square", "sawtooth", "triangle"];
+
+export class OscillatorNode extends AudioScheduledSourceNode {
+  readonly frequency: AudioParam;
+  readonly detune: AudioParam;
+  _type: OscillatorType = "sine";
+
+  constructor(context: BaseAudioContext, options: OscillatorOptions = {}) {
+    super(context, raw.nodeNew(context._handle, NODE_OSCILLATOR, 0, 0, 0));
+    this.frequency = paramOf(this._handle, 0);
+    this.detune = paramOf(this._handle, 1);
+    const type = options.type ?? "sine";
+    if (options.periodicWave !== undefined) {
+      this.setPeriodicWave(options.periodicWave);
+    } else {
+      if (type === "custom") {
+        throw domException("InvalidStateError", "A PeriodicWave must be specified if the type is set to \"custom\"");
+      }
+      this.type = type;
+    }
+    if (options.frequency !== undefined) raw.paramInitValue(this.frequency._handle, finite(options.frequency, "float"));
+    if (options.detune !== undefined) raw.paramInitValue(this.detune._handle, finite(options.detune, "float"));
+    this._applyOptions(options, 2, "max", "speakers");
+  }
+
+  get type(): OscillatorType { return this._type; }
+  set type(type: OscillatorType) {
+    if (type === "custom") {
+      throw domException("InvalidStateError", "'type' cannot be set directly to 'custom'.  Use setPeriodicWave() to create a custom Oscillator type.");
+    }
+    const shape = SHAPES.indexOf(type);
+    if (shape < 0) return;
+    raw.oscillatorType(this._handle, shape);
+    this._type = type;
+  }
+
+  setPeriodicWave(periodicWave: PeriodicWave): void {
+    raw.oscillatorWave(this._handle, periodicWave._handle);
+    this._type = "custom";
+  }
+}
+
+// ---- AudioBufferSourceNode ----------------------------------------------------------------------------
+
+export class AudioBufferSourceNode extends AudioScheduledSourceNode {
+  readonly playbackRate: AudioParam;
+  readonly detune: AudioParam;
+  _buffer: AudioBuffer | null = null;
+  _bufferSet = false;
+  _started = false;
+  _loop = false;
+  _loopStart = 0;
+  _loopEnd = 0;
+
+  constructor(context: BaseAudioContext, options: AudioBufferSourceOptions = {}) {
+    super(context, raw.nodeNew(context._handle, NODE_BUFFER_SOURCE, 0, 0, 0));
+    this.playbackRate = paramOf(this._handle, 0);
+    this.detune = paramOf(this._handle, 1);
+    if (options.buffer !== undefined && options.buffer !== null) this.buffer = options.buffer;
+    if (options.detune !== undefined) raw.paramInitValue(this.detune._handle, finite(options.detune, "float"));
+    if (options.playbackRate !== undefined) {
+      raw.paramInitValue(this.playbackRate._handle, finite(options.playbackRate, "float"));
+    }
+    if (options.loop !== undefined) this.loop = options.loop;
+    if (options.loopStart !== undefined) this.loopStart = options.loopStart;
+    if (options.loopEnd !== undefined) this.loopEnd = options.loopEnd;
+    this._applyOptions(undefined, 2, "max", "speakers");
+  }
+
+  get buffer(): AudioBuffer | null { return this._buffer; }
+  set buffer(buffer: AudioBuffer | null) {
+    if (buffer !== null && this._bufferSet) {
+      throw domException("InvalidStateError", "Cannot set buffer to non-null after it has been already been set to a non-null buffer");
+    }
+    if (buffer !== null) this._bufferSet = true;
+    this._buffer = buffer;
+    // Set after `start()`, the content is acquired now; before it, at
+    // `start()`.
+    if (this._started) raw.sourceBuffer(this._handle, buffer === null ? null : buffer._data);
+    else if (buffer === null) raw.sourceBuffer(this._handle, null);
+  }
+
+  get loop(): boolean { return this._loop; }
+  set loop(loop: boolean) {
+    this._loop = loop;
+    raw.sourceLoop(this._handle, loop);
+  }
+
+  get loopStart(): number { return this._loopStart; }
+  set loopStart(value: number) {
+    this._loopStart = finite(value, "double");
+    raw.sourceLoopStart(this._handle, this._loopStart);
+  }
+
+  get loopEnd(): number { return this._loopEnd; }
+  set loopEnd(value: number) {
+    this._loopEnd = finite(value, "double");
+    raw.sourceLoopEnd(this._handle, this._loopEnd);
+  }
+
+  start(when: number = 0, offset?: number, duration?: number): void {
+    const w = finite(when, "double");
+    const o = offset === undefined ? 0 : finite(offset, "double");
+    const d = duration === undefined ? 0 : finite(duration, "double");
+    if (w < 0) throw new RangeError(`The start time provided (${w}) is less than the minimum bound (0).`);
+    if (o < 0) throw new RangeError(`The offset provided (${o}) is less than the minimum bound (0).`);
+    if (d < 0) throw new RangeError(`The duration provided (${d}) is less than the minimum bound (0).`);
+    if (!this._started && this._buffer !== null) raw.sourceBuffer(this._handle, this._buffer._data);
+    this._start(w, o, d, offset !== undefined, duration !== undefined);
+    this._started = true;
+  }
+}
+
+// ---- BiquadFilterNode ------------------------------------------------------------------------------------
+
+const BIQUAD_TYPES: BiquadFilterType[] =
+  ["lowpass", "highpass", "bandpass", "lowshelf", "highshelf", "peaking", "notch", "allpass"];
+
+export class BiquadFilterNode extends AudioNode {
+  readonly frequency: AudioParam;
+  readonly detune: AudioParam;
+  readonly Q: AudioParam;
+  readonly gain: AudioParam;
+  _type: BiquadFilterType = "lowpass";
+
+  constructor(context: BaseAudioContext, options: BiquadFilterOptions = {}) {
+    super(context, raw.nodeNew(context._handle, NODE_BIQUAD, 0, 0, 0));
+    this.frequency = paramOf(this._handle, 0);
+    this.detune = paramOf(this._handle, 1);
+    this.Q = paramOf(this._handle, 2);
+    this.gain = paramOf(this._handle, 3);
+    if (options.type !== undefined) this.type = options.type;
+    if (options.frequency !== undefined) raw.paramInitValue(this.frequency._handle, finite(options.frequency, "float"));
+    if (options.detune !== undefined) raw.paramInitValue(this.detune._handle, finite(options.detune, "float"));
+    if (options.Q !== undefined) raw.paramInitValue(this.Q._handle, finite(options.Q, "float"));
+    if (options.gain !== undefined) raw.paramInitValue(this.gain._handle, finite(options.gain, "float"));
+    this._applyOptions(options, 2, "max", "speakers");
+  }
+
+  get type(): BiquadFilterType { return this._type; }
+  set type(type: BiquadFilterType) {
+    const index = BIQUAD_TYPES.indexOf(type);
+    if (index < 0) return;
+    this._type = type;
+    raw.biquadType(this._handle, index);
+  }
+
+  getFrequencyResponse(frequencyHz: Float32Array, magResponse: Float32Array, phaseResponse: Float32Array): void {
+    checkResponse(frequencyHz.length, magResponse, phaseResponse);
+    raw.biquadResponse(this._handle, frequencyHz, magResponse, phaseResponse);
+  }
+}
+
+// ---- IIRFilterNode ------------------------------------------------------------------------------------------
+
+function checkResponse(n: number, magResponse: Float32Array, phaseResponse: Float32Array): void {
+  if (magResponse.length !== n) {
+    throw domException("InvalidAccessError", `The length of magResponse (${magResponse.length}) does not match the length of frequencyHz (${n}).`);
+  }
+  if (phaseResponse.length !== n) {
+    throw domException("InvalidAccessError", `The length of phaseResponse (${phaseResponse.length}) does not match the length of frequencyHz (${n}).`);
+  }
+}
+
+export class IIRFilterNode extends AudioNode {
+  constructor(context: BaseAudioContext, options: IIRFilterOptions) {
+    const feedforward = doubles(options.feedforward, "double");
+    const feedback = doubles(options.feedback, "double");
+    if (feedback.length < 1 || feedback.length > 20) {
+      throw domException("NotSupportedError", `The number of feedback coefficients provided (${feedback.length}) is outside the range [1, 20].`);
+    }
+    if (feedforward.length < 1 || feedforward.length > 20) {
+      throw domException("NotSupportedError", `The number of feedforward coefficients provided (${feedforward.length}) is outside the range [1, 20].`);
+    }
+    if (feedback[0] === 0) throw domException("InvalidStateError", "First feedback coefficient cannot be zero.");
+    let any = false;
+    for (let i = 0; i < feedforward.length; i++) if (feedforward[i] !== 0) any = true;
+    if (!any) throw domException("InvalidStateError", "At least one feedforward coefficient must be non-zero.");
+    super(context, raw.iirNew(context._handle, feedforward, feedback));
+    this._applyOptions(options, 2, "max", "speakers");
+  }
+
+  getFrequencyResponse(frequencyHz: Float32Array, magResponse: Float32Array, phaseResponse: Float32Array): void {
+    checkResponse(frequencyHz.length, magResponse, phaseResponse);
+    raw.iirResponse(this._handle, frequencyHz, magResponse, phaseResponse);
+  }
+}
+
+// ---- DelayNode -------------------------------------------------------------------------------------------
+
+export class DelayNode extends AudioNode {
+  readonly delayTime: AudioParam;
+
+  constructor(context: BaseAudioContext, options: DelayOptions = {}) {
+    const max = options.maxDelayTime === undefined ? 1 : finite(options.maxDelayTime, "double");
+    if (!(max > 0 && max < 180)) {
+      throw domException("NotSupportedError", `The max delay time provided (${max}) is outside the range (0, 180).`);
+    }
+    super(context, raw.nodeNew(context._handle, NODE_DELAY, max, 0, 0));
+    this.delayTime = paramOf(this._handle, 0);
+    if (options.delayTime !== undefined) {
+      raw.paramInitValue(this.delayTime._handle, finite(options.delayTime, "double"));
+    }
+    this._applyOptions(options, 2, "max", "speakers");
+  }
+}
+
+// ---- WaveShaperNode --------------------------------------------------------------------------------------
+
+const OVERSAMPLE_TYPES: OverSampleType[] = ["none", "2x", "4x"];
+
+// The curve is Chrome's copy: what a program set is copied in, and each read
+// is a fresh copy out, so writing into either array changes nothing. An empty
+// array is no curve, as `null` is.
+export class WaveShaperNode extends AudioNode {
+  _curve: Float32Array | null = null;
+  _oversample: OverSampleType = "none";
+
+  constructor(context: BaseAudioContext, options: WaveShaperOptions = {}) {
+    super(context, raw.nodeNew(context._handle, NODE_WAVESHAPER, 0, 0, 0));
+    this._applyOptions(options, 2, "max", "speakers");
+    if (options.curve !== undefined) this.curve = floats(options.curve, "float");
+    if (options.oversample !== undefined) this.oversample = options.oversample;
+  }
+
+  get curve(): Float32Array | null {
+    const curve = this._curve;
+    return curve === null ? null : new Float32Array(curve);
+  }
+  set curve(curve: Float32Array | null) {
+    if (curve !== null && curve.length === 1) {
+      throw domException("InvalidAccessError", "The curve length provided (1) is less than the minimum bound (2).");
+    }
+    const copy = curve === null || curve.length === 0 ? null : new Float32Array(curve);
+    this._curve = copy;
+    raw.shaperCurve(this._handle, copy === null ? new Float32Array(0) : copy);
+  }
+
+  get oversample(): OverSampleType { return this._oversample; }
+  set oversample(type: OverSampleType) {
+    const index = OVERSAMPLE_TYPES.indexOf(type);
+    if (index < 0) return;
+    this._oversample = type;
+    raw.shaperOversample(this._handle, index);
+  }
+}
+
+// ---- PannerNode -------------------------------------------------------------------------------------------
+
+const PANNER_MODEL = 0;
+const PANNER_DISTANCE_MODEL = 1;
+const PANNER_REF = 2;
+const PANNER_MAX = 3;
+const PANNER_ROLLOFF = 4;
+const PANNER_INNER = 5;
+const PANNER_OUTER = 6;
+const PANNER_OUTER_GAIN = 7;
+const DISTANCE_MODELS: DistanceModelType[] = ["linear", "inverse", "exponential"];
+
+export class PannerNode extends AudioNode {
+  readonly positionX: AudioParam;
+  readonly positionY: AudioParam;
+  readonly positionZ: AudioParam;
+  readonly orientationX: AudioParam;
+  readonly orientationY: AudioParam;
+  readonly orientationZ: AudioParam;
+  _panningModel: PanningModelType = "equalpower";
+  _distanceModel: DistanceModelType = "inverse";
+  _refDistance = 1;
+  _maxDistance = 10000;
+  _rolloffFactor = 1;
+  _coneInnerAngle = 360;
+  _coneOuterAngle = 360;
+  _coneOuterGain = 0;
+
+  constructor(context: BaseAudioContext, options: PannerOptions = {}) {
+    super(context, raw.nodeNew(context._handle, NODE_PANNER, 0, 0, 0));
+    this.positionX = paramOf(this._handle, 0);
+    this.positionY = paramOf(this._handle, 1);
+    this.positionZ = paramOf(this._handle, 2);
+    this.orientationX = paramOf(this._handle, 3);
+    this.orientationY = paramOf(this._handle, 4);
+    this.orientationZ = paramOf(this._handle, 5);
+    this._applyOptions(options, 2, "clamped-max", "speakers");
+    if (options.panningModel !== undefined) this.panningModel = options.panningModel;
+    if (options.distanceModel !== undefined) this.distanceModel = options.distanceModel;
+    if (options.positionX !== undefined) raw.paramInitValue(this.positionX._handle, finite(options.positionX, "float"));
+    if (options.positionY !== undefined) raw.paramInitValue(this.positionY._handle, finite(options.positionY, "float"));
+    if (options.positionZ !== undefined) raw.paramInitValue(this.positionZ._handle, finite(options.positionZ, "float"));
+    if (options.orientationX !== undefined) raw.paramInitValue(this.orientationX._handle, finite(options.orientationX, "float"));
+    if (options.orientationY !== undefined) raw.paramInitValue(this.orientationY._handle, finite(options.orientationY, "float"));
+    if (options.orientationZ !== undefined) raw.paramInitValue(this.orientationZ._handle, finite(options.orientationZ, "float"));
+    if (options.refDistance !== undefined) this.refDistance = options.refDistance;
+    if (options.maxDistance !== undefined) this.maxDistance = options.maxDistance;
+    if (options.rolloffFactor !== undefined) this.rolloffFactor = options.rolloffFactor;
+    if (options.coneInnerAngle !== undefined) this.coneInnerAngle = options.coneInnerAngle;
+    if (options.coneOuterAngle !== undefined) this.coneOuterAngle = options.coneOuterAngle;
+    if (options.coneOuterGain !== undefined) this.coneOuterGain = options.coneOuterGain;
+  }
+
+  get panningModel(): PanningModelType { return this._panningModel; }
+  set panningModel(model: PanningModelType) {
+    if (model === "HRTF") throw domException("NotSupportedError", "HRTF panning is not built yet");
+    if (model !== "equalpower") return;
+    this._panningModel = model;
+    raw.pannerSet(this._handle, PANNER_MODEL, 0);
+  }
+
+  get distanceModel(): DistanceModelType { return this._distanceModel; }
+  set distanceModel(model: DistanceModelType) {
+    const index = DISTANCE_MODELS.indexOf(model);
+    if (index < 0) return;
+    this._distanceModel = model;
+    raw.pannerSet(this._handle, PANNER_DISTANCE_MODEL, index);
+  }
+
+  get refDistance(): number { return this._refDistance; }
+  set refDistance(value: number) {
+    const v = finite(value, "double");
+    if (v < 0) throw new RangeError(`The refDistance provided (${v}) is less than the minimum bound (0).`);
+    this._refDistance = v;
+    raw.pannerSet(this._handle, PANNER_REF, v);
+  }
+
+  get maxDistance(): number { return this._maxDistance; }
+  set maxDistance(value: number) {
+    const v = finite(value, "double");
+    if (v <= 0) throw new RangeError(`The maxDistance provided (${v}) is less than or equal to the minimum bound (0).`);
+    this._maxDistance = v;
+    raw.pannerSet(this._handle, PANNER_MAX, v);
+  }
+
+  get rolloffFactor(): number { return this._rolloffFactor; }
+  set rolloffFactor(value: number) {
+    const v = finite(value, "double");
+    if (v < 0) throw new RangeError(`The rolloffFactor provided (${v}) is less than the minimum bound (0).`);
+    this._rolloffFactor = v;
+    raw.pannerSet(this._handle, PANNER_ROLLOFF, v);
+  }
+
+  get coneInnerAngle(): number { return this._coneInnerAngle; }
+  set coneInnerAngle(value: number) {
+    this._coneInnerAngle = finite(value, "double");
+    raw.pannerSet(this._handle, PANNER_INNER, this._coneInnerAngle);
+  }
+
+  get coneOuterAngle(): number { return this._coneOuterAngle; }
+  set coneOuterAngle(value: number) {
+    this._coneOuterAngle = finite(value, "double");
+    raw.pannerSet(this._handle, PANNER_OUTER, this._coneOuterAngle);
+  }
+
+  get coneOuterGain(): number { return this._coneOuterGain; }
+  set coneOuterGain(value: number) {
+    const v = finite(value, "double");
+    if (v < 0 || v > 1) {
+      throw domException("InvalidStateError", `The coneOuterGain provided (${v}) is outside the range [0, 1].`);
+    }
+    this._coneOuterGain = v;
+    raw.pannerSet(this._handle, PANNER_OUTER_GAIN, v);
+  }
+
+  // Each is the three parameters set at the current time, as Chrome sets them.
+  setPosition(x: number, y: number, z: number): void {
+    const now = this._context.currentTime;
+    this.positionX.setValueAtTime(x, now);
+    this.positionY.setValueAtTime(y, now);
+    this.positionZ.setValueAtTime(z, now);
+  }
+
+  setOrientation(x: number, y: number, z: number): void {
+    const now = this._context.currentTime;
+    this.orientationX.setValueAtTime(x, now);
+    this.orientationY.setValueAtTime(y, now);
+    this.orientationZ.setValueAtTime(z, now);
+  }
+
+  _checkChannelCount(count: number): void {
+    if (count < 1 || count > 2) {
+      throw domException("NotSupportedError", `The channelCount provided (${count}) is outside the range [1, 2].`);
+    }
+  }
+
+  _checkChannelCountMode(mode: ChannelCountMode): void {
+    if (mode === "max") throw domException("NotSupportedError", "Panner: 'max' is not allowed");
+  }
+}
+
+// ---- ConvolverNode ----------------------------------------------------------------------------------------
+
+// `normalize` is read when a buffer is set, as Chrome reads it: changing it
+// afterwards changes nothing until the next buffer.
+export class ConvolverNode extends AudioNode {
+  _buffer: AudioBuffer | null = null;
+  _normalize = true;
+
+  constructor(context: BaseAudioContext, options: ConvolverOptions = {}) {
+    super(context, raw.nodeNew(context._handle, NODE_CONVOLVER, 0, 0, 0));
+    this._applyOptions(options, 2, "clamped-max", "speakers");
+    this._normalize = options.disableNormalization !== true;
+    if (options.buffer !== undefined) this.buffer = options.buffer;
+  }
+
+  get buffer(): AudioBuffer | null { return this._buffer; }
+  set buffer(buffer: AudioBuffer | null) {
+    if (buffer === null) {
+      raw.convolverBuffer(this._handle, null, this._normalize);
+      this._buffer = null;
+      return;
+    }
+    const rate = this._context.sampleRate;
+    if (buffer.sampleRate !== rate) {
+      throw domException("NotSupportedError",
+        `The buffer sample rate of ${buffer.sampleRate} does not match the context rate of ${rate} Hz.`);
+    }
+    const channels = buffer.numberOfChannels;
+    if (channels !== 1 && channels !== 2 && channels !== 4) {
+      throw domException("NotSupportedError", `The buffer must have 1, 2, or 4 channels, not ${channels}`);
+    }
+    raw.convolverBuffer(this._handle, buffer._data, this._normalize);
+    this._buffer = buffer;
+  }
+
+  get normalize(): boolean { return this._normalize; }
+  set normalize(value: boolean) { this._normalize = value; }
+
+  _checkChannelCount(count: number): void {
+    if (count < 1 || count > 2) {
+      throw domException("NotSupportedError", `The channelCount provided (${count}) is outside the range [1, 2].`);
+    }
+  }
+
+  _checkChannelCountMode(mode: ChannelCountMode): void {
+    if (mode === "max") {
+      throw domException("NotSupportedError", "ConvolverNode: channelCountMode cannot be changed to 'max'");
+    }
+  }
+}
+
+// ---- AnalyserNode ----------------------------------------------------------------------------------------
+
+// The settings are the control thread's alone, as they are Chrome's main
+// thread's: the render thread only fills the ring they are applied to.
+export class AnalyserNode extends AudioNode {
+  _fftSize = 2048;
+  _smoothing = 0.8;
+  _minDecibels = -100;
+  _maxDecibels = -30;
+
+  constructor(context: BaseAudioContext, options: AnalyserOptions = {}) {
+    super(context, raw.nodeNew(context._handle, NODE_ANALYSER, 0, 0, 0));
+    this._applyOptions(options, 2, "max", "speakers");
+    this.fftSize = options.fftSize === undefined ? 2048 : options.fftSize;
+    this.smoothingTimeConstant = options.smoothingTimeConstant === undefined ? 0.8 : options.smoothingTimeConstant;
+    const min = options.minDecibels === undefined ? -100 : finite(options.minDecibels, "double");
+    const max = options.maxDecibels === undefined ? -30 : finite(options.maxDecibels, "double");
+    if (min >= max) {
+      throw domException("IndexSizeError", `maxDecibels (${max}) must be greater than or equal to minDecibels ( ${min}).`);
+    }
+    this._minDecibels = min;
+    this._maxDecibels = max;
+  }
+
+  get fftSize(): number { return this._fftSize; }
+  set fftSize(value: number) {
+    const size = uint32(value);
+    if (size < 32 || size > 32768) {
+      throw domException("IndexSizeError", `The FFT size provided (${size}) is outside the range [32, 32768].`);
+    }
+    if ((size & (size - 1)) !== 0) {
+      throw domException("IndexSizeError", `The value provided (${size}) is not a power of two.`);
+    }
+    if (!raw.analyserFftSize(this._handle, size)) {
+      throw domException("NotSupportedError", "Failed to resize AnalyserNode buffers due to insufficient memory.");
+    }
+    this._fftSize = size;
+  }
+
+  get frequencyBinCount(): number { return this._fftSize / 2; }
+
+  get minDecibels(): number { return this._minDecibels; }
+  set minDecibels(value: number) {
+    const v = finite(value, "double");
+    if (!(v < this._maxDecibels)) {
+      throw domException("IndexSizeError", `The minDecibels provided (${v}) is greater than the maximum bound (${this._maxDecibels}).`);
+    }
+    this._minDecibels = v;
+  }
+
+  get maxDecibels(): number { return this._maxDecibels; }
+  set maxDecibels(value: number) {
+    const v = finite(value, "double");
+    if (!(v > this._minDecibels)) {
+      throw domException("IndexSizeError", `The maxDecibels provided (${v}) is less than the minimum bound (${this._minDecibels}).`);
+    }
+    this._maxDecibels = v;
+  }
+
+  get smoothingTimeConstant(): number { return this._smoothing; }
+  set smoothingTimeConstant(value: number) {
+    const v = finite(value, "double");
+    if (!(v >= 0 && v <= 1)) {
+      throw domException("IndexSizeError", `The smoothing value provided (${v}) is outside the range [0, 1].`);
+    }
+    this._smoothing = v;
+  }
+
+  getFloatFrequencyData(array: Float32Array): void {
+    raw.analyserFloatFrequency(this._handle, array, this.context.currentTime, this._smoothing);
+  }
+
+  getByteFrequencyData(array: Uint8Array): void {
+    raw.analyserByteFrequency(this._handle, array, this.context.currentTime, this._smoothing,
+      this._minDecibels, this._maxDecibels);
+  }
+
+  getFloatTimeDomainData(array: Float32Array): void { raw.analyserFloatTime(this._handle, array); }
+
+  getByteTimeDomainData(array: Uint8Array): void { raw.analyserByteTime(this._handle, array); }
+}
+
+// ---- DynamicsCompressorNode -------------------------------------------------------------------------------
+
+export class DynamicsCompressorNode extends AudioNode {
+  readonly threshold: AudioParam;
+  readonly knee: AudioParam;
+  readonly ratio: AudioParam;
+  readonly attack: AudioParam;
+  readonly release: AudioParam;
+
+  constructor(context: BaseAudioContext, options: DynamicsCompressorOptions = {}) {
+    super(context, raw.nodeNew(context._handle, NODE_COMPRESSOR, 0, 0, 0));
+    this.threshold = paramOf(this._handle, 0);
+    this.knee = paramOf(this._handle, 1);
+    this.ratio = paramOf(this._handle, 2);
+    this.attack = paramOf(this._handle, 3);
+    this.release = paramOf(this._handle, 4);
+    this._applyOptions(options, 2, "clamped-max", "speakers");
+    if (options.attack !== undefined) raw.paramInitValue(this.attack._handle, finite(options.attack, "float"));
+    if (options.knee !== undefined) raw.paramInitValue(this.knee._handle, finite(options.knee, "float"));
+    if (options.ratio !== undefined) raw.paramInitValue(this.ratio._handle, finite(options.ratio, "float"));
+    if (options.release !== undefined) raw.paramInitValue(this.release._handle, finite(options.release, "float"));
+    if (options.threshold !== undefined) raw.paramInitValue(this.threshold._handle, finite(options.threshold, "float"));
+  }
+
+  // The meter as the last quantum the node ran left it, in decibels.
+  get reduction(): number { return raw.compressorReduction(this._handle); }
+
+  _checkChannelCount(count: number): void {
+    if (count < 1 || count > 2) {
+      throw domException("NotSupportedError", `The channelCount provided (${count}) is outside the range [1, 2].`);
+    }
+  }
+
+  _checkChannelCountMode(mode: ChannelCountMode): void {
+    if (mode === "max") {
+      throw domException("NotSupportedError", "The provided value 'max' is not an allowed value for ChannelCountMode");
+    }
+  }
+}
+
+// ---- StereoPannerNode ------------------------------------------------------------------------------------
+
+export class StereoPannerNode extends AudioNode {
+  readonly pan: AudioParam;
+
+  constructor(context: BaseAudioContext, options: StereoPannerOptions = {}) {
+    super(context, raw.nodeNew(context._handle, NODE_STEREO_PANNER, 0, 0, 0));
+    this.pan = paramOf(this._handle, 0);
+    if (options.pan !== undefined) raw.paramInitValue(this.pan._handle, finite(options.pan, "float"));
+    this._applyOptions(options, 2, "clamped-max", "speakers");
+  }
+
+  _checkChannelCount(count: number): void {
+    if (count < 1 || count > 2) {
+      throw domException("NotSupportedError", `The channelCount provided (${count}) is outside the range [1, 2].`);
+    }
+  }
+
+  _checkChannelCountMode(mode: ChannelCountMode): void {
+    if (mode === "max") {
+      throw domException("NotSupportedError", "StereoPanner: 'max' is not allowed");
+    }
+  }
+}
+
+// ---- ChannelSplitterNode and ChannelMergerNode -------------------------------------------------------------
+
+export class ChannelSplitterNode extends AudioNode {
+  constructor(context: BaseAudioContext, options: ChannelSplitterOptions = {}) {
+    const outputs = options.numberOfOutputs === undefined ? 6 : uint32(options.numberOfOutputs);
+    if (outputs < 1 || outputs > 32) {
+      throw domException("IndexSizeError", `The number of outputs provided (${outputs}) is outside the range [1, 32].`);
+    }
+    super(context, raw.nodeNew(context._handle, NODE_SPLITTER, outputs, 0, 0));
+    this._applyOptions(options, outputs, "explicit", "discrete");
+  }
+
+  _checkChannelCount(count: number): void {
+    if (count !== this.numberOfOutputs) {
+      throw domException("InvalidStateError", `ChannelSplitter: channelCount cannot be changed from ${this.numberOfOutputs}`);
+    }
+  }
+
+  _checkChannelCountMode(mode: ChannelCountMode): void {
+    if (mode !== "explicit") {
+      throw domException("InvalidStateError", "ChannelSplitter: channelCountMode cannot be changed from 'explicit'");
+    }
+  }
+
+  _checkChannelInterpretation(interpretation: ChannelInterpretation): void {
+    if (interpretation !== "discrete") {
+      throw domException("InvalidStateError", "ChannelSplitter: channelInterpretation cannot be changed from 'discrete'");
+    }
+  }
+}
+
+export class ChannelMergerNode extends AudioNode {
+  constructor(context: BaseAudioContext, options: ChannelMergerOptions = {}) {
+    const inputs = options.numberOfInputs === undefined ? 6 : uint32(options.numberOfInputs);
+    if (inputs < 1 || inputs > 32) {
+      throw domException("IndexSizeError", `The number of inputs provided (${inputs}) is outside the range [1, 32].`);
+    }
+    super(context, raw.nodeNew(context._handle, NODE_MERGER, inputs, 0, 0));
+    this._applyOptions(options, 1, "explicit", "speakers");
+  }
+
+  _checkChannelCount(count: number): void {
+    if (count !== 1) {
+      throw domException("InvalidStateError", "ChannelMerger: channelCount cannot be changed from 1");
+    }
+  }
+
+  _checkChannelCountMode(mode: ChannelCountMode): void {
+    if (mode !== "explicit") {
+      throw domException("InvalidStateError", "ChannelMerger: channelCountMode cannot be changed from 'explicit'");
+    }
+  }
+}
+
+// ---- the contexts ------------------------------------------------------------------------------------
+
+export class BaseAudioContext extends EventTarget {
+  readonly _handle: AudioValue;
+  readonly _id: number;
+  readonly _destination: AudioDestinationNode;
+  readonly _listener: AudioListener;
+  _state: AudioContextState = "suspended";
+  _sources = new Map<number, AudioScheduledSourceNode>();
+  _nextRequest = 1;
+  _resolvers = new Map<number, (ok: boolean) => void>();
+  _onstatechange: ((event: Event) => void) | null = null;
+  _onstatechangeListening = false;
+
+  constructor(handle: AudioValue, channels: number, max: number) {
+    super();
+    this._handle = handle;
+    this._id = raw.contextId(handle);
+    this._destination = new AudioDestinationNode(this, raw.destination(handle), channels, max);
+    this._listener = new AudioListener(raw.listener(handle), handle);
+  }
+
+  get destination(): AudioDestinationNode { return this._destination; }
+  get sampleRate(): number { return raw.contextRate(this._handle); }
+  get currentTime(): number { return raw.contextTime(this._handle); }
+  get listener(): AudioListener { return this._listener; }
+  get state(): AudioContextState { return this._state; }
+  get renderQuantumSize(): number { return raw.contextQuantum(this._handle); }
+
+  get onstatechange(): ((event: Event) => void) | null { return this._onstatechange; }
+  set onstatechange(handler: ((event: Event) => void) | null) {
+    this._onstatechange = handler;
+    if (handler !== null && !this._onstatechangeListening) {
+      this._onstatechangeListening = true;
+      this.addEventListener("statechange", (event: Event) => {
+        const current = this._onstatechange;
+        if (current !== null) current(event);
+      });
+    }
+  }
+
+  createBuffer(numberOfChannels: number, length: number, sampleRate: number): AudioBuffer {
+    return new AudioBuffer({ numberOfChannels, length, sampleRate });
+  }
+  createBiquadFilter(): BiquadFilterNode { return new BiquadFilterNode(this); }
+  createBufferSource(): AudioBufferSourceNode { return new AudioBufferSourceNode(this); }
+  createChannelMerger(numberOfInputs: number = 6): ChannelMergerNode {
+    return new ChannelMergerNode(this, { numberOfInputs });
+  }
+  createChannelSplitter(numberOfOutputs: number = 6): ChannelSplitterNode {
+    return new ChannelSplitterNode(this, { numberOfOutputs });
+  }
+  createDelay(maxDelayTime: number = 1): DelayNode { return new DelayNode(this, { maxDelayTime }); }
+  createIIRFilter(feedforward: number[], feedback: number[]): IIRFilterNode {
+    return new IIRFilterNode(this, { feedforward, feedback });
+  }
+  createStereoPanner(): StereoPannerNode { return new StereoPannerNode(this); }
+  createWaveShaper(): WaveShaperNode { return new WaveShaperNode(this); }
+  createDynamicsCompressor(): DynamicsCompressorNode { return new DynamicsCompressorNode(this); }
+  createAnalyser(): AnalyserNode { return new AnalyserNode(this); }
+  createConvolver(): ConvolverNode { return new ConvolverNode(this); }
+  createPanner(): PannerNode { return new PannerNode(this); }
+  createConstantSource(): ConstantSourceNode { return new ConstantSourceNode(this); }
+  createGain(): GainNode { return new GainNode(this); }
+  createOscillator(): OscillatorNode { return new OscillatorNode(this); }
+  createPeriodicWave(real: number[] | Float32Array, imag: number[] | Float32Array,
+      constraints: PeriodicWaveConstraints = {}): PeriodicWave {
+    if (real.length !== imag.length) {
+      throw domException("IndexSizeError", `length of real array (${real.length}) and length of imaginary array (${imag.length}) must match.`);
+    }
+    return new PeriodicWave(this, { real, imag, disableNormalization: constraints.disableNormalization });
+  }
+
+  // A state the control thread now has, and `statechange` where it changed,
+  // fired as the next task: after the promise that changed it has settled and
+  // its continuations have run, and before anything the render thread says
+  // next, which is the page's order.
+  _setState(state: AudioContextState): void {
+    if (this._state === "closed" || this._state === state) return;
+    this._state = state;
+    setImmediate(() => this.dispatchEvent(new Event("statechange")));
+  }
+
+  _request(state: number): Promise<boolean> {
+    const id = this._nextRequest++;
+    listen(this);
+    return new Promise<boolean>((resolve) => {
+      this._resolvers.set(id, resolve);
+      raw.contextRequest(this._handle, state, id);
+    });
+  }
+
+  _event(kind: number, a: number, b: number, c: number): void {
+    if (kind === EVENT_ENDED) {
+      const source = this._sources.get(a);
+      if (source === undefined) return;
+      this._sources.delete(a);
+      source.dispatchEvent(new Event("ended"));
+    } else if (kind === EVENT_REQUEST) {
+      const resolve = this._resolvers.get(a);
+      this._resolvers.delete(a);
+      const state = STATES[b] ?? "suspended";
+      this._setState(state);
+      if (resolve !== undefined) resolve(c !== 0);
+    }
+    this._settle();
+  }
+
+  // Whether anything is still owed a message from the render thread; once
+  // nothing is, the context no longer keeps itself alive.
+  _settle(): void {
+    if (this._sources.size === 0 && this._resolvers.size === 0 && this._state !== "running") {
+      live.delete(this._id);
+    }
+  }
+}
+
+function latencyOf(hint: AudioContextLatencyCategory | number | undefined): number {
+  if (typeof hint === "number") return finite(hint, "double");
+  if (hint === "balanced") return 0.02;
+  if (hint === "playback") return 0.08;
+  return 0.01;
+}
+
+function quantumOf(hint: AudioContextRenderSizeCategory | number | undefined, rate: number): number {
+  if (typeof hint === "number") {
+    const n = uint32(hint);
+    if (n < 1 || n > 6 * rate) {
+      throw domException("NotSupportedError", `renderSizeHint (${n}) is outside the range [1, ${Math.floor(6 * rate)}].`);
+    }
+    return n;
+  }
+  return 128;
+}
+
+export class AudioContext extends BaseAudioContext {
+  readonly _latency: number;
+  _sinkId: string | AudioSinkInfo = "";
+
+  constructor(contextOptions: AudioContextOptions = {}) {
+    const latency = latencyOf(contextOptions.latencyHint);
+    const sink = contextOptions.sinkId;
+    const silent = sink !== undefined && typeof sink !== "string" && sink.type === "none";
+    let rate = 0;
+    if (contextOptions.sampleRate !== undefined) {
+      rate = finite(contextOptions.sampleRate, "float");
+      if (rate < 3000 || rate > 768000) {
+        throw domException("NotSupportedError", `The sample rate provided (${rate}) is outside the range [3000, 768000].`);
+      }
+    }
+    // The device's own format, which a context made without a rate takes;
+    // the probe's hold on the device is what `deviceOpen` then keeps.
+    const format = new Float64Array(2);
+    const device = !silent && raw.deviceProbe(format);
+    if (rate === 0) rate = device ? (format[0] ?? 48000) : 48000;
+    const quantum = quantumOf(contextOptions.renderSizeHint, rate);
+    const max = device ? Math.max(2, format[1] ?? 2) : 2;
+    const handle = raw.contextNew(false, 2, 0, rate, quantum);
+    super(handle, 2, max);
+    this._latency = latency;
+    if (silent) {
+      raw.sinkNone(handle);
+      this._sinkId = new AudioSinkInfo("none");
+    } else if (!device || !raw.deviceOpen(handle, latency)) {
+      raw.sinkNone(handle);
+    }
+    // Allowed to start, which a program with no user to gesture always is.
+    void this._request(STATE_RUNNING);
+  }
+
+  get baseLatency(): number { return this.renderQuantumSize / this.sampleRate; }
+  get outputLatency(): number { return raw.contextLatency(this._handle); }
+  get sinkId(): string | AudioSinkInfo { return this._sinkId; }
+
+  getOutputTimestamp(): AudioTimestamp {
+    const latency = this.outputLatency;
+    return {
+      contextTime: Math.max(0, this.currentTime - latency),
+      performanceTime: Math.max(0, performance.now() - latency * 1000),
+    };
+  }
+
+  resume(): Promise<void> {
+    if (this._state === "closed") {
+      return Promise.reject(domException("InvalidStateError", "Cannot resume a closed AudioContext."));
+    }
+    return this._request(STATE_RUNNING).then(() => undefined);
+  }
+
+  suspend(): Promise<void> {
+    if (this._state === "closed") {
+      return Promise.reject(domException("InvalidStateError", "Cannot suspend a closed AudioContext."));
+    }
+    return this._request(STATE_SUSPENDED).then(() => undefined);
+  }
+
+  close(): Promise<void> {
+    if (this._state === "closed") {
+      return Promise.reject(domException("InvalidStateError", "Cannot close a closed AudioContext."));
+    }
+    return this._request(STATE_CLOSED).then(() => undefined);
+  }
+}
+
+export class AudioSinkInfo {
+  readonly _type: AudioSinkType;
+  constructor(type: AudioSinkType) {
+    this._type = type;
+  }
+  get type(): AudioSinkType { return this._type; }
+}
+
+export class OfflineAudioCompletionEvent extends Event {
+  readonly _rendered: AudioBuffer;
+
+  constructor(type: string, eventInitDict: OfflineAudioCompletionEventInit) {
+    super(type, { bubbles: eventInitDict.bubbles, cancelable: eventInitDict.cancelable,
+      composed: eventInitDict.composed });
+    this._rendered = eventInitDict.renderedBuffer;
+  }
+
+  get renderedBuffer(): AudioBuffer { return this._rendered; }
+}
+
+export class OfflineAudioContext extends BaseAudioContext {
+  readonly _length: number;
+  readonly _channels: number;
+  _started = false;
+  _rendering: ((buffer: AudioBuffer) => void) | null = null;
+  _suspends = new Map<number, number>();
+  _oncomplete: ((event: OfflineAudioCompletionEvent) => void) | null = null;
+  _oncompleteListening = false;
+
+  constructor(contextOptions: OfflineAudioContextOptions);
+  constructor(numberOfChannels: number, length: number, sampleRate: number);
+  constructor(optionsOrChannels: OfflineAudioContextOptions | number, length?: number, sampleRate?: number) {
+    let channels: number;
+    let frames: number;
+    let rate: number;
+    let hint: AudioContextRenderSizeCategory | number | undefined;
+    if (typeof optionsOrChannels === "number") {
+      channels = uint32(optionsOrChannels);
+      frames = uint32(length ?? 0);
+      rate = finite(sampleRate ?? 0, "float");
+    } else {
+      channels = optionsOrChannels.numberOfChannels === undefined ? 1 : uint32(optionsOrChannels.numberOfChannels);
+      frames = uint32(optionsOrChannels.length);
+      rate = finite(optionsOrChannels.sampleRate, "float");
+      hint = optionsOrChannels.renderSizeHint;
+    }
+    if (channels < 1 || channels > 32) {
+      throw domException("NotSupportedError", `The number of channels provided (${channels}) is outside the range [1, 32].`);
+    }
+    if (frames < 1) {
+      throw domException("NotSupportedError", `The number of frames provided (${frames}) is less than the minimum bound (1).`);
+    }
+    if (rate < 3000 || rate > 768000) {
+      throw domException("NotSupportedError", `The sample rate provided (${rate}) is outside the range [3000, 768000].`);
+    }
+    const quantum = quantumOf(hint, rate);
+    super(raw.contextNew(true, channels, frames, rate, quantum), channels, channels);
+    this._length = frames;
+    this._channels = channels;
+  }
+
+  get length(): number { return this._length; }
+
+  get oncomplete(): ((event: OfflineAudioCompletionEvent) => void) | null { return this._oncomplete; }
+  set oncomplete(handler: ((event: OfflineAudioCompletionEvent) => void) | null) {
+    this._oncomplete = handler;
+    if (handler !== null && !this._oncompleteListening) {
+      this._oncompleteListening = true;
+      this.addEventListener("complete", (event: Event) => {
+        const current = this._oncomplete;
+        if (current !== null && event instanceof OfflineAudioCompletionEvent) current(event);
+      });
+    }
+  }
+
+  startRendering(): Promise<AudioBuffer> {
+    if (this._state === "closed") {
+      return Promise.reject(domException("InvalidStateError", "cannot call startRendering on an OfflineAudioContext in a closed state."));
+    }
+    if (this._started) {
+      return Promise.reject(domException("InvalidStateError", "cannot call startRendering more than once"));
+    }
+    this._started = true;
+    listen(this);
+    return new Promise<AudioBuffer>((resolve) => {
+      this._rendering = resolve;
+      raw.offlineStart(this._handle);
+      this._setState("running");
+    });
+  }
+
+  resume(): Promise<void> {
+    if (this._state === "closed") {
+      return Promise.reject(domException("InvalidStateError", "cannot resume a closed offline context"));
+    }
+    if (!this._started) {
+      return Promise.reject(domException("InvalidStateError", "cannot resume an offline context that has not started"));
+    }
+    raw.offlineResume(this._handle);
+    this._setState("running");
+    return Promise.resolve();
+  }
+
+  suspend(suspendTime: number): Promise<void> {
+    const when = finite(suspendTime, "double");
+    if (this._state === "closed") {
+      return Promise.reject(domException("InvalidStateError", "the rendering is already finished"));
+    }
+    if (when < 0) {
+      return Promise.reject(domException("InvalidStateError", `negative suspend time (${when}) is not allowed`));
+    }
+    const rate = this.sampleRate;
+    if (this._length / rate <= when) {
+      return Promise.reject(domException("InvalidStateError", `cannot schedule a suspend at ${when} seconds because it is greater than or equal to the total render duration of ${this._length} frames (${this._length / rate} seconds)`));
+    }
+    const quantum = this.renderQuantumSize;
+    let frame = Math.floor(when * rate);
+    frame = Math.ceil(frame / quantum) * quantum;
+    if (frame < raw.contextFrame(this._handle)) {
+      return Promise.reject(domException("InvalidStateError", `suspend(${when}) failed to suspend at frame ${frame} because it is earlier than the current frame`));
+    }
+    if (this._suspends.has(frame)) {
+      return Promise.reject(domException("InvalidStateError", `cannot schedule more than one suspend at frame ${frame} (${when} seconds)`));
+    }
+    const id = this._nextRequest++;
+    this._suspends.set(frame, id);
+    listen(this);
+    return new Promise<void>((resolve) => {
+      this._resolvers.set(id, () => resolve());
+      raw.offlineSuspend(this._handle, frame, id);
+    });
+  }
+
+  _event(kind: number, a: number, b: number, c: number): void {
+    if (kind === EVENT_SUSPENDED) {
+      const resolve = this._resolvers.get(a);
+      this._resolvers.delete(a);
+      for (const [frame, id] of this._suspends) if (id === a) this._suspends.delete(frame);
+      this._setState("suspended");
+      if (resolve !== undefined) resolve(true);
+      return;
+    }
+    if (kind === EVENT_RENDERED) {
+      const buffer = bufferOf(raw.offlineResult(this._handle));
+      const resolve = this._rendering;
+      this._rendering = null;
+      this._setState("closed");
+      this.dispatchEvent(new OfflineAudioCompletionEvent("complete", { renderedBuffer: buffer }));
+      if (resolve !== null) resolve(buffer);
+      this._settle();
+      return;
+    }
+    super._event(kind, a, b, c);
+  }
+
+  _settle(): void {
+    if (this._rendering === null) super._settle();
+  }
+}
+
+function bufferOf(data: AudioValue): AudioBuffer {
+  return new AudioBuffer({ length: 0, sampleRate: 0 }, data);
+}

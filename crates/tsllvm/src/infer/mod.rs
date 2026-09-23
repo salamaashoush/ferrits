@@ -407,9 +407,10 @@ pub struct ClassInfo {
     pub native: Option<Ty>,
 }
 
-/// The runtime values a program's class may extend, by the global that names
-/// each. Each keeps a slot for what the class adds beside it and a
-/// constructor that can run after the value exists (`runtime/event.c`).
+/// The runtime values a program's class may extend, by the global naming each.
+///
+/// Each keeps a slot for what the class adds beside it and a constructor that
+/// can run after the value exists (`runtime/event.c`).
 pub fn native_class_base(name: &str) -> Option<Ty> {
     match name {
         "Event" => Some(Ty::Event),
@@ -2979,6 +2980,10 @@ pub struct Infer<'a> {
     sig_deferred: bool,
     deferred_sigs: Vec<(DeferredSig, FileId, &'a Function<'a>)>,
     const_initializers: HashMap<SymbolId, ConstInitializer<'a>>,
+    /// Each parameter's declared type as its signature is read, which is
+    /// what `typeof p.member` in a later parameter or the return type reads
+    /// before any body has bound the parameter.
+    param_declared: HashMap<SymbolId, Ty>,
     /// On-demand value resolution starts after module declarations are bound.
     initializers_ready: bool,
     resolving_constructors: HashSet<SymbolId>,
@@ -3403,6 +3408,7 @@ fn analyze_once<'a>(
         sig_deferred: false,
         deferred_sigs: Vec::new(),
         const_initializers: HashMap::default(),
+        param_declared: HashMap::default(),
         initializers_ready: false,
         resolving_constructors: HashSet::default(),
         scope_n: 0,

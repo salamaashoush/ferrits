@@ -51,6 +51,10 @@ TS_MATH1(tanh)
 
 double ts_math_atan2(double y, double x) { return ie::atan2(y, x); }
 
+// Chrome's Web Audio raises with this `pow` rather than libm's, so an
+// exponential ramp here agrees with the page's to the bit.
+double tsi_fdlibm_pow(double x, double y) { return ie::legacy::pow(x, y); }
+
 // The nearest float to `x`, back as a double. Two casts, and the rounding is
 // the hardware's.
 double ts_math_fround(double x) { return (double)(float)x; }

@@ -56,6 +56,35 @@ pub static NODE_SOURCES: &[(&str, &str)] = &[
 /// the specification's, and they are one implementation either way.
 pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("Temporal", "lib/global/temporal/index.ts"),
+    // Web Audio, which a page has on the global object and node does not
+    // have at all. `tsllvm:audio` is the same classes under a specifier.
+    ("AnalyserNode", "lib/global/webaudio/index.ts"),
+    ("AudioBuffer", "lib/global/webaudio/index.ts"),
+    ("AudioBufferSourceNode", "lib/global/webaudio/index.ts"),
+    ("AudioContext", "lib/global/webaudio/index.ts"),
+    ("AudioDestinationNode", "lib/global/webaudio/index.ts"),
+    ("AudioListener", "lib/global/webaudio/index.ts"),
+    ("AudioNode", "lib/global/webaudio/index.ts"),
+    ("AudioParam", "lib/global/webaudio/index.ts"),
+    ("AudioScheduledSourceNode", "lib/global/webaudio/index.ts"),
+    ("AudioSinkInfo", "lib/global/webaudio/index.ts"),
+    ("BaseAudioContext", "lib/global/webaudio/index.ts"),
+    ("BiquadFilterNode", "lib/global/webaudio/index.ts"),
+    ("ChannelMergerNode", "lib/global/webaudio/index.ts"),
+    ("ChannelSplitterNode", "lib/global/webaudio/index.ts"),
+    ("ConstantSourceNode", "lib/global/webaudio/index.ts"),
+    ("ConvolverNode", "lib/global/webaudio/index.ts"),
+    ("DelayNode", "lib/global/webaudio/index.ts"),
+    ("DynamicsCompressorNode", "lib/global/webaudio/index.ts"),
+    ("GainNode", "lib/global/webaudio/index.ts"),
+    ("IIRFilterNode", "lib/global/webaudio/index.ts"),
+    ("OfflineAudioCompletionEvent", "lib/global/webaudio/index.ts"),
+    ("OfflineAudioContext", "lib/global/webaudio/index.ts"),
+    ("OscillatorNode", "lib/global/webaudio/index.ts"),
+    ("PannerNode", "lib/global/webaudio/index.ts"),
+    ("PeriodicWave", "lib/global/webaudio/index.ts"),
+    ("StereoPannerNode", "lib/global/webaudio/index.ts"),
+    ("WaveShaperNode", "lib/global/webaudio/index.ts"),
     // WebGPU, whose every interface and constant namespace the specification
     // puts on the global object and gives no module for. A page has them and
     // so does Deno, which loads them on the first read for the cold start's

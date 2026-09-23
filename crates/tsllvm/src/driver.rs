@@ -896,6 +896,9 @@ pub fn refusals(ir: &str, target: Option<&str>) {
     if (ir.contains("@ts_window_") || ir.contains("@ts_gpu_canvas")) && !browser {
         fail(&format!("--target {t}: `tsllvm:window` needs a target SDL3 SDK"));
     }
+    if ir.contains("@ts_audio_device_") && !browser {
+        fail(&format!("--target {t}: `AudioContext` needs a target SDL3 SDK"));
+    }
     if ir.contains("@ts_gfx_") && !browser {
         fail(&format!(
             "--target {t}: `tsllvm:raylib` needs a target SDL3 and OpenGL SDK"
@@ -1270,10 +1273,11 @@ fn build_via_mir(
 /// window it never opens.
 ///
 /// Native windows use the host's SDL3 library; its platform backend owns the
-/// display connection. Programs that reach no graphics do not link it.
+/// display connection. An `AudioContext` plays through the same library's
+/// audio device. Programs that reach neither do not link it.
 fn gl_libraries(ir: &str) -> Vec<String> {
     let graphics = ir.contains("@ts_gfx_");
-    let windows = ir.contains("@ts_window_") || ir.contains("@ts_gpu_canvas");
+    let windows = ir.contains("@ts_window_") || ir.contains("@ts_gpu_canvas") || ir.contains("@ts_audio_device_");
     if !graphics && !windows {
         return Vec::new();
     }

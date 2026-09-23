@@ -3051,6 +3051,86 @@ impl<'a> Infer<'a> {
     }
 
     /// `T[K]`, where `K` may name one key or a set of them.
+    /// The value type a bare name holds, for `typeof` in a type position:
+    /// an import's, a binding's, a class's or a function's. `None` where the
+    /// file binds nothing by that name.
+    fn query_value(&mut self, id: &IdentifierReference<'_>, span: Span) -> Option<Ty> {
+        let name = id.name.as_str().to_string();
+        if let Some(sym) = self.sym_of(id) {
+            if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
+                if let Some(entry) = crate::api::find(&module, &member)
+                    && !entry.is_property
+                {
+                    return Some(self.api_query_type(entry, span));
+                }
+                if let Some(t) =
+                    crate::infer::port_property(&self.a, self.file, &module, &member)
+                {
+                    return Some(t);
+                }
+                if let Some(t) = crate::api::property(&module, &member) {
+                    return Some(t);
+                }
+            }
+            if let Some(t) = self.a.var_ty.get(&sym) {
+                return Some(t.clone());
+            }
+            if let Some(t) = self.param_declared.get(&sym) {
+                return Some(t.clone());
+            }
+            // A `const` bound to a string, read before the walk has
+            // typed it. `const_str` holds what it was written with and
+            // is filled where the declarations are collected, so a
+            // `typeof` in an interface member resolves where the
+            // value's own type does not exist yet. `string` and not
+            // the literal, which is what the binding widens to here.
+            if self.a.const_str.contains_key(&sym) {
+                return Some(Ty::Str);
+            }
+        }
+        if let Some(key) = self.class_key(&name).cloned() {
+            return Some(Ty::Fn(Box::new(self.class_value_type(&key))));
+        }
+        if let Some(sig) = self.fn_sig(&name) {
+            return Some(Ty::Fn(Box::new(sig.as_value())));
+        }
+        // A `const` further down the file than the type that names it.
+        // `interface Defect extends decodeTo<Unknown, typeof Json>` is
+        // written five thousand lines above `const Json: Codec<Json>`,
+        // and `declare_consts` read that annotation ahead of the walk
+        // and gave it up as provisional, its bases not being filled
+        // yet. Read it again here, in the scope it was written in:
+        // whatever this instantiates is logged against whoever asked,
+        // so an interface built on it is provisional too and is built
+        // again where everything it needs exists. The initialiser is
+        // the last resort, and only once the walk can type one.
+        if let Some(sym) = self.sym_of(id) {
+            if let Some(t) = self.const_annotation_ty(sym) {
+                return Some(t);
+            }
+            self.ensure_const_type(sym);
+            if let Some(t) = self.a.var_ty.get(&sym) {
+                return Some(t.clone());
+            }
+        }
+        None
+    }
+
+    /// `typeof a.b.c` over a value rather than a module: the type `a` holds,
+    /// then each member's in turn, which is `(typeof a)["b"]["c"]` and is
+    /// what a program writes for the type of one property of an object it
+    /// has in hand.
+    fn query_path(&mut self, name: &TSTypeName<'_>, span: Span) -> Option<Ty> {
+        match name {
+            TSTypeName::IdentifierReference(id) => self.query_value(id, span),
+            TSTypeName::QualifiedName(qn) => {
+                let left = self.query_path(&qn.left, span)?;
+                Some(self.indexed_access(span, &left, &Ty::StrLit(qn.right.name.to_string())))
+            }
+            _ => None,
+        }
+    }
+
     fn indexed_access(&mut self, span: Span, obj: &Ty, key: &Ty) -> Ty {
         // A refusal absorbs: what was wrong with the object was said where
         // it was, or is deferred with the signature around it.
@@ -5495,6 +5575,9 @@ impl<'a> Infer<'a> {
                 // reaching past `lib/@tsllvm/canvas/` names the handle the
                 // way that package names it.
                 "SkiaValue" => return Ty::SkiaValue,
+                // Web Audio's handle, which `lib/@tsllvm/audio/` holds in
+                // every node, parameter and buffer.
+                "AudioValue" => return Ty::AudioValue,
                 "Blob" => return Ty::Blob,
                 // A blob with a name and a modification time, which is what
                 // `formData` hands back and what a program writing one out
@@ -6276,6 +6359,11 @@ impl<'a> Infer<'a> {
                             return Ty::Fn(Box::new(sig.as_value()));
                         }
                     }
+                    if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
+                        && let Some(left) = self.query_path(&qn.left, q.span)
+                    {
+                        return self.indexed_access(q.span, &left, &Ty::StrLit(qn.right.name.to_string()));
+                    }
                     if let TSTypeQueryExprName::QualifiedName(name) = &q.expr_name {
                         let prefix = dotted(&name.left).unwrap_or_default();
                         self.err(q.span, format!("`typeof {prefix}.{}` needs a resolved namespace or receiver type", name.right.name));
@@ -6285,59 +6373,8 @@ impl<'a> Infer<'a> {
                     return Ty::Error;
                 };
                 let name = id.name.as_str().to_string();
-                if let Some(sym) = self.sym_of(id) {
-                    if let Some((module, member)) = self.a.imports.get(&sym).cloned() {
-                        if let Some(entry) = crate::api::find(&module, &member)
-                            && !entry.is_property
-                        {
-                            return self.api_query_type(entry, q.span);
-                        }
-                        if let Some(t) =
-                            crate::infer::port_property(&self.a, self.file, &module, &member)
-                        {
-                            return t;
-                        }
-                        if let Some(t) = crate::api::property(&module, &member) {
-                            return t;
-                        }
-                    }
-                    if let Some(t) = self.a.var_ty.get(&sym) {
-                        return t.clone();
-                    }
-                    // A `const` bound to a string, read before the walk has
-                    // typed it. `const_str` holds what it was written with and
-                    // is filled where the declarations are collected, so a
-                    // `typeof` in an interface member resolves where the
-                    // value's own type does not exist yet. `string` and not
-                    // the literal, which is what the binding widens to here.
-                    if self.a.const_str.contains_key(&sym) {
-                        return Ty::Str;
-                    }
-                }
-                if let Some(key) = self.class_key(&name).cloned() {
-                    return Ty::Fn(Box::new(self.class_value_type(&key)));
-                }
-                if let Some(sig) = self.fn_sig(&name) {
-                    return Ty::Fn(Box::new(sig.as_value()));
-                }
-                // A `const` further down the file than the type that names it.
-                // `interface Defect extends decodeTo<Unknown, typeof Json>` is
-                // written five thousand lines above `const Json: Codec<Json>`,
-                // and `declare_consts` read that annotation ahead of the walk
-                // and gave it up as provisional, its bases not being filled
-                // yet. Read it again here, in the scope it was written in:
-                // whatever this instantiates is logged against whoever asked,
-                // so an interface built on it is provisional too and is built
-                // again where everything it needs exists. The initialiser is
-                // the last resort, and only once the walk can type one.
-                if let Some(sym) = self.sym_of(id) {
-                    if let Some(t) = self.const_annotation_ty(sym) {
-                        return t;
-                    }
-                    self.ensure_const_type(sym);
-                    if let Some(t) = self.a.var_ty.get(&sym) {
-                        return t.clone();
-                    }
+                if let Some(t) = self.query_value(id, q.span) {
+                    return t;
                 }
                 self.err(q.span, format!("`typeof {name}` names nothing this file declares"));
                 Ty::Error
@@ -7223,7 +7260,13 @@ impl<'a> Infer<'a> {
                     },
                 };
                 // `x?: T` is `T | undefined`, as it is in TypeScript.
-                if p.optional || p.initializer.is_some() { t.opt() } else { t }
+                let t = if p.optional || p.initializer.is_some() { t.opt() } else { t };
+                if let BindingPattern::BindingIdentifier(id) = &p.pattern
+                    && let Some(s) = self.binding_sym(id)
+                {
+                    self.param_declared.insert(s, t.clone());
+                }
+                t
             })
             .collect();
         if let Some(rest) = &params.rest {
@@ -9088,6 +9131,20 @@ impl<'a> Infer<'a> {
         native
     }
 
+    /// The class an `x as D` downcast is tested against, where it is one:
+    /// `D` a subclass of the class `x` is, or a class over the runtime value
+    /// `x` is. The pointer is the same either way, so what the assertion needs
+    /// is the test `instanceof` makes, through the class at the root of the
+    /// runtime's hierarchy where there is one.
+    pub fn downcast_base(a: &Analysis, got: &Ty, want: &Ty) -> Option<String> {
+        let Ty::Class(target) = want.inner() else { return None };
+        match got.inner() {
+            Ty::Class(base) if base != target && Self::derives_from(a, target, base) => Some(base.clone()),
+            other if Self::native_of(a, target).as_ref() == Some(other) => Self::native_root(a, target),
+            _ => None,
+        }
+    }
+
     pub fn derives_from(a: &Analysis, sub: &str, base: &str) -> bool {
         let mut cur = Some(sub);
         for _ in 0..=a.classes.len() {
@@ -10214,7 +10271,7 @@ pub fn is_param_property(p: &FormalParameter<'_>) -> bool {
 /// The type a literal has where nothing widens it, which is what `as const`
 /// asks for. `literal_ty` beside it is the widened one an ordinary property
 /// gets.
-fn narrow_literal_ty(e: &Expression<'_>) -> Option<Ty> {
+pub(super) fn narrow_literal_ty(e: &Expression<'_>) -> Option<Ty> {
     match e {
         Expression::StringLiteral(s) => Some(Ty::StrLit(s.value.as_str().to_string())),
         Expression::BooleanLiteral(_) => Some(Ty::Bool),

@@ -104,13 +104,14 @@ fn dies_of_sigterm(ctx: &Ctx, p: &Program) -> Outcome {
 }
 
 /// One pinned IDL file and the declarations of it one package answers for.
-struct Standard {
-    path: &'static str,
-    module: &'static str,
-    owned: &'static [&'static str],
-    renamed: &'static [idl::Renamed],
-    scratch: &'static str,
-    done: &'static str,
+/// The `audio` group holds Web Audio to its IDL with the same check.
+pub(crate) struct Standard {
+    pub path: &'static str,
+    pub module: &'static str,
+    pub owned: &'static [&'static str],
+    pub renamed: &'static [idl::Renamed],
+    pub scratch: &'static str,
+    pub done: &'static str,
 }
 
 const HTML: Standard = Standard {
@@ -197,7 +198,7 @@ const OWNED: &[&str] = &[
 
 /// Every member of a surface a pinned IDL declares, checked by the compiler
 /// the way the `webgpu` group checks `webgpu.idl`.
-fn coverage(ctx: &Ctx, standard: &Standard) -> Outcome {
+pub(crate) fn coverage(ctx: &Ctx, standard: &Standard) -> Outcome {
     let path = ctx.root.join(standard.path);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Outcome::Fail(format!("cannot read {}", path.display()));

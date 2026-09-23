@@ -76,6 +76,11 @@ double sin(double x);
 double sinh(double x);
 double tan(double x);
 double tanh(double x);
+// fdlibm's own `pow`, which V8 keeps beside the one `Math.pow` uses and which
+// Chrome's Web Audio computes automation curves with.
+namespace legacy {
+double pow(double x, double y);
+}  // namespace legacy
 }  // namespace ieee754
 }  // namespace base
 }  // namespace v8

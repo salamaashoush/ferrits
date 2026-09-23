@@ -147,8 +147,8 @@ fn compile_all(ctx: &Ctx) -> Result<Objects, String> {
     let plan = plan(TEST_DEFINES);
     let archive = archive();
     let headers = headers_hash(&plan.runtime_dir);
-    // What the tests need: the runtime's own units (the graphics ones are
-    // compiled and not linked, needing a window system), the vendored C
+    // What the tests need: the runtime's own units (the graphics ones and the
+    // audio device are compiled and not linked, needing SDL), the vendored C
     // (raylib likewise) and the C++. ICU and BoringSSL come from the archive.
     let wanted: Vec<&Unit> = plan
         .units
@@ -157,6 +157,7 @@ fn compile_all(ctx: &Ctx) -> Result<Objects, String> {
         .collect();
     let linkable = |u: &Unit| -> bool {
         !(u.name.starts_with("gfx") || u.name.starts_with("window_") || u.name.starts_with("webgpu")
+            || u.name == "audio_device.c"
             || u.name.starts_with("vendor/raylib/") || u.name.starts_with("vendor/raygui/"))
     };
     let results: Mutex<Vec<Option<Result<PathBuf, String>>>> = Mutex::new(std::iter::repeat_with(|| None).take(wanted.len()).collect());

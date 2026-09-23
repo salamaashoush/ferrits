@@ -131,8 +131,12 @@ fn resolve_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 
 /// Nothing ever comes back out of a rejection, so there is no value type to
 /// name. `never` is assignable to whatever the context wanted.
-fn reject_ty(_: &mut dyn Ret) -> Result<Ty, String> {
-    Ok(Ty::Promise(Box::new(Ty::Never)))
+/// A promise that never fulfils, unless the call names what it would have
+/// fulfilled with: `Promise.reject<Box>(e)` is a `Promise<Box>`, which is
+/// what a function declared to answer one returns.
+fn reject_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let value = r.type_args().first().cloned().unwrap_or(Ty::Never);
+    Ok(Ty::Promise(Box::new(value)))
 }
 
 fn with_resolvers_ty(r: &mut dyn Ret) -> Result<Ty, String> {

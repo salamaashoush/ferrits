@@ -2,6 +2,7 @@
 //! and a `GROUP` name; `main.rs` lists them and says which profiles run
 //! which.
 
+pub mod audio;
 pub mod browser;
 pub mod canvas;
 pub mod conformance;

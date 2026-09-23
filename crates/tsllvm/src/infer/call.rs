@@ -5056,7 +5056,7 @@ impl<'a> Infer<'a> {
             // `const xs: number[] = new Array(n).fill(0)` has the annotation
             // in hand where `new Array` needs it.
             let recv_hint = if crate::api::returns_self(&prop) { hint } else { None };
-            let obj = match super_native.clone() {
+            let obj = match super_native {
                 Some(native) => native,
                 None => self.tc_expr(&m.object, recv_hint),
             };
@@ -5418,9 +5418,13 @@ impl<'a> Infer<'a> {
                     return Ty::Promise(Box::new(ret));
                 }
                 if prop == "catch" {
+                    // `Never` asks for the handler's own answer, as `then`'s
+                    // hint does: the promise `catch` hands back settles with
+                    // either, so the handler's type is half of it rather
+                    // than something the promise's type constrains.
                     let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(
                         vec![Ty::Class("Error".into())],
-                        value.clone(),
+                        Ty::Never,
                     )));
                     let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                         self.err(m.span, "`catch` takes a handler");
@@ -5465,12 +5469,25 @@ impl<'a> Infer<'a> {
                     if ret != f.ret && self.compatible(&ret, &value) {
                         return Ty::Promise(Box::new(value));
                     }
+                    // Otherwise the answer is either, which is `T | U` as tsc
+                    // has it: the reaction converts whichever path ran into
+                    // the union. A handler that answers nothing answers
+                    // `undefined`, so `p.catch(() => {})`, the usual way to
+                    // swallow a failure, is `T | undefined`.
+                    if !(value == Ty::Void && f.ret == Ty::Void) && !self.compatible(&f.ret, &value) {
+                        let undefined = |t: &Ty| if *t == Ty::Void { Ty::Undef } else { t.clone() };
+                        let mut parts = super::UnionParts::default();
+                        self.collect_member(undefined(&value), &mut parts);
+                        self.collect_member(undefined(&f.ret), &mut parts);
+                        let joined = self.assemble_union(e.span(), parts);
+                        return Ty::Promise(Box::new(joined));
+                    }
                     if !self.compatible(&f.ret, &value) {
                         let ret = f.ret.clone();
                         self.err(
                             e.span(),
                             format!(
-                                "`catch`'s handler answers with `{ret}`, but the promise settles with `{value}`; a union of the two has no single representation here"
+                                "`catch`'s handler answers with `{ret}`, but the promise settles with `{value}`"
                             ),
                         );
                     }
@@ -5962,9 +5979,10 @@ impl<'a> Infer<'a> {
             if let Some(t) = self.tc_generic_method_call(c, &cname, &prop, hint) {
                 return t;
             }
+            let overload_key = self.overload_owner(&cname, &prop);
             let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
             else {
-                self.check_overload_set(c, &prop, &format!("{cname}.{prop}"));
+                self.check_overload_set(c, &prop, &overload_key);
                 self.err(m.span, format!("`{cname}` has no method `{prop}`"));
                 return Ty::Error;
             };
@@ -5977,7 +5995,7 @@ impl<'a> Infer<'a> {
             // is what compiles a callback among them: checking them against
             // the overload instead gave `node:test`'s sync callback the
             // async overload's shape and ran its hooks a tick late.
-            let picked = self.matching_overload_set(c, &prop, &format!("{cname}.{prop}"));
+            let picked = self.matching_overload_set(c, &prop, &overload_key);
             let answered = self.tc_sig_call(c, &sig, &what);
             if let Some(picked) = picked {
                 let ret = self.inferred_call_result(&sig);
@@ -6764,6 +6782,23 @@ impl<'a> Infer<'a> {
         &mut self, c: &'a CallExpression<'a>, name: &str, key: &str,
     ) {
         let _ = self.matching_overload_set(c, name, key);
+    }
+
+    /// Where a method's overloads are filed: under the class that declared
+    /// them, which for an inherited method is a base of the receiver's class.
+    /// A subclass calling one reached the implementation's signature alone,
+    /// so `a.connect(b).connect(c)` read the union the implementation returns
+    /// rather than the node the matching overload does.
+    fn overload_owner(&self, cname: &str, prop: &str) -> String {
+        let mut at = Some(cname.to_string());
+        while let Some(name) = at {
+            let key = format!("{name}.{prop}");
+            if self.a.overloads.contains_key(&key) {
+                return key;
+            }
+            at = self.a.classes.get(&name).and_then(|ci| ci.base.clone());
+        }
+        format!("{cname}.{prop}")
     }
 
     fn matching_overload_set(

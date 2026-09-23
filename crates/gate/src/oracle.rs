@@ -68,6 +68,30 @@ pub fn bun(ctx: &Ctx, program: &Program, file: &Path, stdin: Option<&[u8]>, args
     Some(out)
 }
 
+/// Chrome running the file in a page, with the page's own Web Audio, where
+/// Chrome is installed: what a Web Audio program is held to, since node has
+/// none. `script` is the runner, which strips the types with node's own
+/// `stripTypeScriptTypes` and drives the page over the DevTools protocol.
+/// Keyed on the Chrome binary itself, so an update asks again.
+pub fn chrome(ctx: &Ctx, program: &Program, file: &Path, script: &Path) -> Option<Output> {
+    let chrome = tsllvm::browser::chrome()?;
+    let meta = std::fs::metadata(&chrome).ok()?;
+    let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let runner = std::fs::read(script).ok()?;
+    let key = Key::of(&(
+        "chrome", ctx.execution_context, &chrome, meta.len(), stamp, runner,
+        program.closure, file.to_path_buf(),
+    ));
+    if let Some(o) = cached(ctx, key) {
+        return Some(o);
+    }
+    let mut cmd = command(&ctx.node.tool.path);
+    cmd.current_dir(&ctx.root).arg(script).arg(file).env("TSLLVM_CHROME", &chrome);
+    let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(120));
+    keep(ctx, key, &out);
+    Some(out)
+}
+
 fn stdin_of(b: Option<&[u8]>) -> Stdin<'_> {
     match b {
         Some(b) => Stdin::Bytes(b),

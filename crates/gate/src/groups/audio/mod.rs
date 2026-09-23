@@ -1,0 +1,206 @@
+//! Web Audio, held to the page's own.
+//!
+//! Node has no Web Audio, so the reference is Chrome: every fixture under
+//! `tests/audio/` runs here under `--rc-check` and in a headless Chrome page
+//! with Chrome's own implementation, and the two outputs are compared line
+//! by line with the numbers in them compared to a tolerance, since a render
+//! is floating point and the last bit is the FFT's. A fixture names its
+//! tolerance on a `// tolerance:` line; without one it is a millionth.
+//!
+//! A fixture that names `tsllvm:` or carries `// oracle: none` has no page
+//! to compare with, a realtime context among them, and is held to its own
+//! last line instead. A machine without Chrome skips the comparisons and
+//! says so.
+
+use crate::build::{self, RunSpec};
+use crate::ctx::Ctx;
+use crate::idl;
+use crate::oracle;
+use crate::program::{Program, ts_files};
+use crate::sched::{Check, Outcome};
+
+use super::canvas::{Standard, coverage};
+
+pub const GROUP: &str = "audio";
+
+const WEBAUDIO: Standard = Standard {
+    path: "runtime/vendor/w3c/webaudio.idl",
+    module: "tsllvm:audio",
+    owned: OWNED,
+    renamed: &[] as &[idl::Renamed],
+    scratch: "webaudio-idl",
+    done: "webaudio idl: ok",
+};
+
+/// The declarations of the pinned `webaudio.idl` the package answers for
+/// whole. An interface joins the list when every member it declares is
+/// built, and the list is what is left to do read the other way.
+const OWNED: &[&str] = &[
+    "AnalyserNode",
+    "AnalyserOptions",
+    "AudioBuffer",
+    "AudioBufferOptions",
+    "AudioBufferSourceNode",
+    "AudioBufferSourceOptions",
+    "AudioContextLatencyCategory",
+    "AudioContextRenderSizeCategory",
+    "AudioContextState",
+    "AudioDestinationNode",
+    "AudioListener",
+    "AudioNode",
+    "AudioNodeOptions",
+    "AudioParam",
+    "AudioScheduledSourceNode",
+    "AudioSinkInfo",
+    "AudioSinkOptions",
+    "AudioSinkType",
+    "AudioTimestamp",
+    "AutomationRate",
+    "BiquadFilterNode",
+    "BiquadFilterOptions",
+    "BiquadFilterType",
+    "ChannelCountMode",
+    "ChannelInterpretation",
+    "ChannelMergerNode",
+    "ChannelMergerOptions",
+    "ChannelSplitterNode",
+    "ChannelSplitterOptions",
+    "ConstantSourceNode",
+    "ConstantSourceOptions",
+    "ConvolverNode",
+    "ConvolverOptions",
+    "DelayNode",
+    "DelayOptions",
+    "DistanceModelType",
+    "DynamicsCompressorNode",
+    "DynamicsCompressorOptions",
+    "GainNode",
+    "GainOptions",
+    "IIRFilterNode",
+    "IIRFilterOptions",
+    "OfflineAudioCompletionEvent",
+    "OfflineAudioCompletionEventInit",
+    "OfflineAudioContextOptions",
+    "OscillatorNode",
+    "OscillatorOptions",
+    "OscillatorType",
+    "OverSampleType",
+    "PeriodicWave",
+    "PeriodicWaveConstraints",
+    "PeriodicWaveOptions",
+    "StereoPannerNode",
+    "StereoPannerOptions",
+    "WaveShaperNode",
+    "WaveShaperOptions",
+];
+
+const CHROME: &str = "crates/gate/src/groups/audio/chrome.mjs";
+
+pub fn checks(ctx: &Ctx) -> Vec<Check> {
+    let mut out: Vec<Check> = ts_files(&ctx.root.join("tests/audio"))
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let own = text.contains("tsllvm:") || text.contains("// oracle: none");
+            let tolerance = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("// tolerance:"))
+                .and_then(|t| t.trim().parse::<f64>().ok())
+                .unwrap_or(1e-6);
+            let p = Program::load(&ctx.root, &path);
+            Check::new(GROUP, p.name.clone(), move |ctx| {
+                if own { alone(ctx, &p) } else { against_chrome(ctx, &p, tolerance) }
+            })
+        })
+        .collect();
+    out.push(Check::new(GROUP, "every member of the pinned Web Audio IDL", |ctx| {
+        coverage(ctx, &WEBAUDIO)
+    }));
+    out
+}
+
+fn ours(ctx: &Ctx, p: &Program) -> Result<String, Outcome> {
+    let built = build::build(ctx, p, &["--rc-check"])
+        .map_err(|e| Outcome::Fail(format!("compile: {}", build::head(&e, 2))))?;
+    let spec = RunSpec { timeout: ctx.timeout, ..RunSpec::default() };
+    let out = build::run(ctx, p, &built, &spec);
+    let text = out.stdout_str();
+    if !out.ok() {
+        return Err(Outcome::Fail(format!("exit {}\n{}", out.shell_status(), build::head(&text, 4))));
+    }
+    Ok(text)
+}
+
+fn alone(ctx: &Ctx, p: &Program) -> Outcome {
+    match ours(ctx, p) {
+        Ok(text) => {
+            let last = text.lines().last().unwrap_or("").to_string();
+            if last.ends_with(": ok") { Outcome::Pass(last) } else { Outcome::Fail(build::head(&text, 6)) }
+        }
+        Err(o) => o,
+    }
+}
+
+fn against_chrome(ctx: &Ctx, p: &Program, tolerance: f64) -> Outcome {
+    let mine = match ours(ctx, p) {
+        Ok(text) => text,
+        Err(o) => return o,
+    };
+    let Some(page) = oracle::chrome(ctx, p, &p.path, &ctx.root.join(CHROME)) else {
+        return Outcome::Skip("no Chrome to hold Web Audio to: set TSLLVM_CHROME".into());
+    };
+    let theirs = page.stdout_str();
+    if theirs.trim().is_empty() {
+        return Outcome::Fail(format!("Chrome printed nothing\n{}", build::head(&page.stderr_str(), 4)));
+    }
+    match compare(&mine, &theirs, tolerance) {
+        Ok(worst) => Outcome::Pass(format!(
+            "{} lines as Chrome, within {worst:.2e}",
+            theirs.lines().count()
+        )),
+        Err(e) => Outcome::Fail(e),
+    }
+}
+
+/// Line by line, and word by word within a line: equal words agree, and two
+/// words that are both numbers agree within `tolerance` of the larger of one
+/// and the page's value. The worst difference seen, or the first lines that
+/// disagree.
+fn compare(mine: &str, theirs: &str, tolerance: f64) -> Result<f64, String> {
+    let a: Vec<&str> = mine.lines().collect();
+    let b: Vec<&str> = theirs.lines().collect();
+    let mut worst = 0f64;
+    let mut bad = Vec::new();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or("<missing>");
+        let y = b.get(i).copied().unwrap_or("<missing>");
+        let wx: Vec<&str> = x.split_whitespace().collect();
+        let wy: Vec<&str> = y.split_whitespace().collect();
+        let mut same = wx.len() == wy.len();
+        if same {
+            for (p, q) in wx.iter().zip(&wy) {
+                if p == q {
+                    continue;
+                }
+                match (p.parse::<f64>(), q.parse::<f64>()) {
+                    (Ok(u), Ok(v)) => {
+                        let d = (u - v).abs();
+                        worst = worst.max(d);
+                        if d > tolerance * v.abs().max(1.0) {
+                            same = false;
+                        }
+                    }
+                    _ => same = false,
+                }
+            }
+        }
+        if !same && bad.len() < 3 {
+            bad.push(format!("line {}:\n  here   {}\n  Chrome {}", i + 1, clip(x), clip(y)));
+        }
+    }
+    if bad.is_empty() { Ok(worst) } else { Err(bad.join("\n")) }
+}
+
+fn clip(line: &str) -> String {
+    if line.len() <= 160 { line.to_string() } else { format!("{}...", &line[..line.floor_char_boundary(160)]) }
+}

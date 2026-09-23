@@ -1208,7 +1208,7 @@ void ts_check_initialized(void *value, TsString *message) {
 // It answers nothing and takes nothing, so the value stays in the hands that
 // held it: a helper that took the pointer and gave it back would be a
 // reference the caller then released twice.
-[[noreturn]] void ts_null_assert(void);
-[[noreturn]] void ts_null_assert(void) {
-  tsi_throw_named("TypeError", "Cannot read properties of undefined");
+[[noreturn]] void ts_null_assert(int32_t is_null);
+[[noreturn]] void ts_null_assert(int32_t is_null) {
+  tsi_throw_named("TypeError", is_null ? "Cannot read properties of null" : "Cannot read properties of undefined");
 }

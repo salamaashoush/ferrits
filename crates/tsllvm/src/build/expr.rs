@@ -163,6 +163,32 @@ impl<'a> Builder<'a> {
                         };
                         Ok((RValue::Use(built), w, Repr::F64))
                     }
+                    // A class narrowed to one under it. TypeScript does not
+                    // look and node reads whatever is there; a wrong layout
+                    // here is a wrong load, so the assertion is the test
+                    // `instanceof` makes and a value that fails it stops.
+                    Some(w) if crate::infer::Infer::downcast_base(self.a, &got, &w).is_some() => {
+                        let base = crate::infer::Infer::downcast_base(self.a, &got, &w).unwrap_or_default();
+                        let Ty::Class(target) = w.inner().clone() else { unreachable!("a downcast names a class") };
+                        let v = self.materialise(rv, got.clone(), r);
+                        let good = self.fresh();
+                        let bad = self.fresh();
+                        if got.is_opt() {
+                            let nullish = self.is_nullish(v.clone(), &got);
+                            let probe = self.fresh();
+                            self.terminate(Term::If { cond: nullish, then: bad, else_: probe });
+                            self.start(probe);
+                        }
+                        let test = RValue::IsInstance { value: v.clone(), base, class: target };
+                        let ok = self.into_temp(test, Ty::Bool, Repr::Int);
+                        self.terminate(Term::If { cond: ok, then: good, else_: bad });
+                        self.start(bad);
+                        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(refuse));
+                        self.terminate(Term::Unreachable);
+                        self.start(good);
+                        Ok((RValue::Use(v), w.inner().clone(), r))
+                    }
                     // `T | undefined as T`, which is `x!` written the other
                     // way round. A payload that is not a pointer is in a box,
                     // so this is the read back out of it rather than a
@@ -195,24 +221,7 @@ impl<'a> Builder<'a> {
                 // read of the same fact.
                 if ty.is_opt() && ty.inner().is_ptr() && !want.is_opt() {
                     let o = self.materialise(rv, ty.clone(), repr);
-                    let here = self.into_temp(
-                        RValue::Binary(
-                            BinOp::Ne,
-                            o.clone(),
-                            Operand::Const(Const::Undef),
-                        ),
-                        Ty::Bool,
-                        Repr::Int,
-                    );
-                    let ok = self.fresh();
-                    let gone = self.fresh();
-                    self.terminate(Term::If { cond: here, then: ok, else_: gone });
-                    self.start(gone);
-                    let call =
-                        self.rt_call("ts_null_assert", vec![], Ty::Void, Repr::Int);
-                    self.emit(StmtKind::Eval(call));
-                    self.terminate(Term::Unreachable);
-                    self.start(ok);
+                    self.assert_present(o.clone(), &ty);
                     return Ok(self.convert(
                         RValue::Use(o),
                         ty.inner().clone(),
@@ -3735,6 +3744,26 @@ impl<'a> Builder<'a> {
             return Operand::Const(Const::Bool(false));
         };
         self.nullish_test(o, crate::ty::Nullish { null: n.null && requested.null, undef: n.undef && requested.undef })
+    }
+
+    /// The check behind `x!`, where the assertion is written. Both `null`
+    /// and `undefined` fail it, each with node's message for reading
+    /// through it.
+    pub(in crate::build) fn assert_present(&mut self, o: Operand, ty: &Ty) {
+        let missing = self.is_nullish(o.clone(), ty);
+        let ok = self.fresh();
+        let gone = self.fresh();
+        self.terminate(Term::If { cond: missing, then: gone, else_: ok });
+        self.start(gone);
+        let is_null = self.into_temp(
+            RValue::Binary(BinOp::Eq, o, Operand::Const(Const::Null)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let call = self.rt_call("ts_null_assert", vec![is_null], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.terminate(Term::Unreachable);
+        self.start(ok);
     }
 
     /// Test the requested runtime sentinels without interpreting a placeholder

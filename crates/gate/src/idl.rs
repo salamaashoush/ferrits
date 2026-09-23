@@ -468,7 +468,9 @@ fn member(text: &str) -> Result<Option<Member>, String> {
     if text.is_empty() {
         return Ok(None);
     }
-    if text.starts_with("constructor(") {
+    // `webaudio.idl` writes `constructor (...)` with a space, which is still
+    // the constructor and not an operation named `constructor`.
+    if text.strip_prefix("constructor").is_some_and(|rest| rest.trim_start().starts_with('(')) {
         return Ok(Some(Member::Constructor));
     }
     // HTML's own shapes, which `webgpu.idl` has none of. A stringifier is

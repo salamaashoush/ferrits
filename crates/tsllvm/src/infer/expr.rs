@@ -55,6 +55,11 @@ impl<'a> Infer<'a> {
     /// could have used without narrowing it back.
     pub(super) fn tuple_walk(&mut self, items: &[Ty], at: Span, what: &str) -> Ty {
         let walk = items.first().cloned().unwrap_or(Ty::Never);
+        if items.len() > 1
+            && let Some(merged) = self.literal_merge(items, at)
+        {
+            return merged;
+        }
         for other in items.iter().skip(1) {
             if other == &walk {
                 continue;
@@ -73,6 +78,47 @@ impl<'a> Infer<'a> {
         walk
     }
 
+
+    /// Positions that differ only as literals of one type are one type in
+    /// memory, so a walk over them is their union: `["sine", "square"] as
+    /// const` walks as `"sine" | "square"`, which is what `tsc` answers and
+    /// what a parameter typed with that union accepts. Tuples of one shape
+    /// merge position by position, so `[["dry", a], ["wet", b]] as const`
+    /// walks as `["dry" | "wet", number[]]`, which is what destructuring the
+    /// union `tsc` answers gives each name.
+    fn literal_merge(&mut self, items: &[Ty], at: Span) -> Option<Ty> {
+        let first = items.first()?;
+        if items.iter().all(|t| t.widen_lits() == first.widen_lits() && !t.is_opt()) {
+            let mut parts = super::UnionParts::default();
+            for t in items {
+                self.collect_member(t.clone(), &mut parts);
+            }
+            return Some(self.assemble_union(at, parts));
+        }
+        let Ty::Tuple(head) = first else { return None };
+        let shapes_match = items.iter().all(|t| {
+            matches!(t, Ty::Tuple(x) if x.len() == head.len() && x.required_count() == head.required_count())
+        });
+        if !shapes_match {
+            return None;
+        }
+        let mut merged = Vec::with_capacity(head.len());
+        for i in 0..head.len() {
+            let column: Vec<Ty> = items
+                .iter()
+                .filter_map(|t| match t {
+                    Ty::Tuple(x) => Some(x.as_slice()[i].clone()),
+                    _ => None,
+                })
+                .collect();
+            if column.iter().all(|t| t == &column[0]) {
+                merged.push(column[0].clone());
+            } else {
+                merged.push(self.literal_merge(&column, at)?);
+            }
+        }
+        Some(Ty::tuple(merged))
+    }
 
     /// Whether a literal written here should keep its literal type.
     ///
@@ -469,21 +515,11 @@ impl<'a> Infer<'a> {
                     // reason a program writes it: without the assertion the
                     // elements are joined and the positions are lost.
                     if let Expression::ArrayExpression(arr) = &a.expression
-                        && !arr.elements.is_empty() && hint.is_none()
+                        && hint.is_none()
+                        && let Some(t) = self.const_array_ty(arr)
                     {
-                        let mut items = Vec::new();
-                        let mut ok = true;
-                        for el in &arr.elements {
-                            match el.as_expression() {
-                                Some(x) => items.push(self.tc_expr(x, None)),
-                                None => ok = false,
-                            }
-                        }
-                        if ok {
-                            let t = Ty::tuple(items);
-                            self.set_ty(a.expression.node_id(), t.clone());
-                            return t;
-                        }
+                        self.set_ty(a.expression.node_id(), t.clone());
+                        return t;
                     }
                     // `{ a: "x" } as const` is `{ a: "x" }` rather than
                     // `{ a: string }`, which is the other half of what a
@@ -555,7 +591,12 @@ impl<'a> Infer<'a> {
                 // hand is already a `T` and reading it out is what `!` does.
                 let unwrapping = got.is_opt() && *got.inner() == want;
                 let indexed = matches!(&want, Ty::Indexed { object, .. } if self.compatible(&got, object));
+                // `event as KeyEvent`: a base narrowed to a class under it,
+                // which the builder tests the way `instanceof` does and stops
+                // on where the value is something else.
+                let downcast = Self::downcast_base(&self.a, &got, &want).is_some();
                 if !narrowing
+                    && !downcast
                     && !unwrapping
                     && !indexed
                     && !crate::ty::reads_unknown_slots(&got, &want)
@@ -3617,7 +3658,7 @@ impl<'a> Infer<'a> {
                 format!("array index must be a number, found `{idx}`"),
             );
         }
-        let base = match obj.inner() {
+        match obj.inner() {
             // A tuple index written as a literal is a compile-time constant,
             // so the element type is exact and the read cannot be missing.
             // One the source computes, `t[i]`, is what `tsc` answers as the
@@ -3708,8 +3749,7 @@ impl<'a> Infer<'a> {
                 self.err(m.span, format!("cannot index into `{}`", self.a.show(other)));
                 Ty::Error
             }
-        };
-        base
+        }
     }
 
     pub(super) fn tc_member_of(&mut self, obj: Ty, prop: &str, span: Span) -> Ty {
@@ -4087,6 +4127,55 @@ impl<'a> Infer<'a> {
             Some(t) => t.clone(),
             None => self.path_ty(e),
         }
+    }
+
+    /// An array literal under `as const`: a tuple whose elements keep their
+    /// literal types, which is the other half of the assertion (`["a", "b"]
+    /// as const` is `readonly ["a", "b"]`, and iterating it answers `"a" |
+    /// "b"` rather than `string`), and the assertion reaches every literal
+    /// inside it, so `[["a", x], ["b", y]] as const` is a tuple of pairs.
+    fn const_array_ty(&mut self, arr: &'a ArrayExpression<'a>) -> Option<Ty> {
+        if arr.elements.is_empty() {
+            return None;
+        }
+        let mut items = Vec::new();
+        for el in &arr.elements {
+            let x = el.as_expression()?;
+            let nested = match x {
+                Expression::ArrayExpression(inner) => self.const_array_ty(inner).map(|t| (inner.node_id(), t)),
+                Expression::ObjectExpression(o) => self.const_object_ty(o).map(|t| (o.node_id(), t)),
+                _ => None,
+            };
+            match nested {
+                Some((node, t)) => {
+                    self.set_ty(node, t.clone());
+                    items.push(t);
+                }
+                None => {
+                    let t = self.tc_expr(x, None);
+                    items.push(super::decl::narrow_literal_ty(x).unwrap_or(t));
+                }
+            }
+        }
+        Some(Ty::tuple(items))
+    }
+
+    /// What a path through a class's member was declared as: a field's
+    /// type, or a getter's, which is a declaration too, found in the class
+    /// or the nearest base that has it.
+    fn class_path_member(&self, class: &str, prop: &str) -> Option<Ty> {
+        let mut cur = Some(class.to_string());
+        for _ in 0..64 {
+            let info = self.a.classes.get(cur.as_deref()?)?;
+            if let Some((_, f)) = info.field(prop) {
+                return Some(f.ty.clone());
+            }
+            if let Some(g) = info.getters.get(prop) {
+                return Some(g.ret.clone());
+            }
+            cur = info.base.clone();
+        }
+        None
     }
 
     fn declared_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
@@ -5472,20 +5561,22 @@ impl<'a> Infer<'a> {
                 self.this_sym.last().cloned().unwrap_or(Ty::Num)
             }
             Expression::StaticMemberExpression(m) => {
-                let obj = self.path_ty(&m.object);
+                // A member is declared by whatever its base is here, which a
+                // test may have narrowed: `x.count` after `typeof x ===
+                // "number"` ruled the number out is `Opts`'s field, where the
+                // base's own declaration is a union that has no such field.
+                let narrowed_base = self.path_key(&m.object).and_then(|k| self.narrowed.get(&k).cloned());
+                let obj = match narrowed_base {
+                    Some(t) => t,
+                    None => self.path_ty(&m.object),
+                };
                 let prop = m.property.name.as_str();
                 match obj.inner() {
                     Ty::Shape(i) => self.a.shapes[*i as usize]
                         .field(prop)
                         .map(|(_, f)| f.ty.clone())
                         .unwrap_or(Ty::Num),
-                    Ty::Class(c) => self
-                        .a
-                        .classes
-                        .get(c)
-                        .and_then(|ci| ci.field(prop))
-                        .map(|(_, f)| f.ty.clone())
-                        .unwrap_or(Ty::Num),
+                    Ty::Class(c) => self.class_path_member(c, prop).unwrap_or(Ty::Num),
                     // A property the table declares rather than a field of a
                     // layout: `process.stdout.columns` is one, and answering
                     // `number` for it left `typeof it === "number"` with
@@ -5508,12 +5599,7 @@ impl<'a> Infer<'a> {
                         Ty::Shape(i) => self.a.shapes[*i as usize]
                             .field(prop)
                             .map(|(_, f)| f.ty.clone()),
-                        Ty::Class(cn) => self
-                            .a
-                            .classes
-                            .get(cn)
-                            .and_then(|ci| ci.field(prop))
-                            .map(|(_, f)| f.ty.clone()),
+                        Ty::Class(cn) => self.class_path_member(cn, prop),
                         _ => None,
                     };
                     match field {
