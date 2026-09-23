@@ -1,9 +1,9 @@
 // A worklet module is a file the compiler compiled as an entry point of its
 // own, run on the context's rendering thread. Adding it resolves once its top
 // level has run, adding it again runs nothing, and a module whose top level
-// throws rejects. The graph renders on that thread from then on, and what it
-// renders is what it would have rendered without one.
-// oracle: none
+// throws still resolves, as Chrome's does. The graph renders on that thread
+// from then on, and what it renders is what it would have rendered without
+// one.
 
 async function render(worklet: boolean): Promise<Float32Array> {
   const ctx = new OfflineAudioContext({ numberOfChannels: 2, length: 30000, sampleRate: 44100 });
@@ -17,13 +17,8 @@ async function render(worklet: boolean): Promise<Float32Array> {
   if (worklet) {
     await ctx.audioWorklet.addModule(new URL("./processor.ts", import.meta.url));
     await ctx.audioWorklet.addModule(new URL("./processor.ts", import.meta.url));
-    let why = "";
-    try {
-      await ctx.audioWorklet.addModule(new URL("./throws.ts", import.meta.url));
-    } catch (e) {
-      why = (e as DOMException).name;
-    }
-    console.log("a module that throws rejects with", why);
+    await ctx.audioWorklet.addModule(new URL("./throws.ts", import.meta.url));
+    console.log("a module whose top level throws resolves");
   }
   ctx.suspend(0.2).then(() => ctx.resume());
   const b = await ctx.startRendering();

@@ -15,8 +15,10 @@ export {
   AudioListener,
   AudioNode,
   AudioParam,
+  AudioParamMap,
   AudioPlaybackStats,
   AudioWorklet,
+  AudioWorkletNode,
   AudioProcessingEvent,
   AudioScheduledSourceNode,
   AudioSinkInfo,
@@ -39,3 +41,5 @@ export {
   StereoPannerNode,
   WaveShaperNode,
 } from "tsllvm:audio";
+
+export type { AudioWorkletNodeOptions } from "tsllvm:audio";

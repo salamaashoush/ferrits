@@ -530,6 +530,8 @@ static void remove_node(AudioEngine *e, AudioNode *node) {
     e->nodes[i] = e->nodes[--e->nnodes];
     break;
   }
+  const AudioNodeOps *ops = tsi_audio_ops(node->type);
+  if (ops && ops->gone) ops->gone(node, e);
   node->gone = true;
   node->gone_notice.kind = NOTICE_NODE_GONE;
   tsi_audio_notice(e, &node->gone_notice);
@@ -872,6 +874,9 @@ enum {
   EVENT_DECODED = 6,
   EVENT_AUDIOPROCESS = 7,
   EVENT_WORKLET = 8,
+  EVENT_PROCESSORERROR = 9,
+  EVENT_REGISTERED = 10,
+  EVENT_PROCESSORDONE = 11,
 };
 
 void (*tsi_audio_decode_free)(AudioEngine *e);
@@ -991,12 +996,28 @@ static void bell_done(TsWork *w) {
         atomic_store_explicit(&s->pending, false, memory_order_release);
         break;
       }
-      // A module the worklet ran: 1 for evaluated, 0 for one that threw and
-      // 2 for a specifier nothing was compiled under.
+      case NOTICE_PROCESSOR_ERROR: {
+        AudioProcessorNotice *p = (AudioProcessorNotice *)(void *)n;
+        emit(EVENT_PROCESSORERROR, id, (double)p->node, 0, 0);
+        break;
+      }
+      case NOTICE_PROCESSOR_DONE: {
+        AudioProcessorNotice *p = (AudioProcessorNotice *)(void *)n;
+        emit(EVENT_PROCESSORDONE, id, (double)p->node, 0, 0);
+        break;
+      }
+      case NOTICE_REGISTERED: {
+        AudioRegisteredNotice *r = (AudioRegisteredNotice *)(void *)n;
+        emit(EVENT_REGISTERED, id, r->count, 0, 0);
+        free(r);
+        break;
+      }
+      // A module the worklet ran, 1, or a specifier nothing was compiled
+      // under, 2.
       case NOTICE_WORKLET: {
         AudioWorkletNotice *added = (AudioWorkletNotice *)(void *)n;
         tsi_pool_hold(e->home, -1);
-        emit(EVENT_WORKLET, id, added->id, added->ok ? 1 : added->missing ? 2 : 0, 0);
+        emit(EVENT_WORKLET, id, added->id, added->missing ? 2 : 1, 0);
         free(added->run);
         break;
       }
@@ -1477,6 +1498,25 @@ static TsAudioValue *node_create(TsAudioValue *context, int32_t t, double a, dou
                          specs[p].a_rate, specs[p].fixed);
   const double args[3] = {a, b, c};
   node->state = state;
+  tsi_audio_ops_init(node, e, args);
+  node_add(e, node);
+  TsAudioValue *value = tsi_audio_value(AUDIO_NODE, context);
+  value->u.node = node;
+  return value;
+}
+
+TsAudioValue *tsi_audio_node_custom(TsAudioValue *context, int32_t type, int32_t inputs,
+                                    int32_t outputs, int32_t nparams, const double *params,
+                                    void *state) {
+  AudioEngine *e = engine_of(context);
+  AudioNode *node = node_alloc(e, type, inputs, outputs, nparams);
+  for (int32_t p = 0; p < nparams; p++) {
+    const double *d = params + 4 * p;
+    tsi_audio_param_init(node->params[p], node, e, (float)d[0], (float)d[1], (float)d[2],
+                         d[3] == 0, false);
+  }
+  node->state = state;
+  const double args[3] = {0, 0, 0};
   tsi_audio_ops_init(node, e, args);
   node_add(e, node);
   TsAudioValue *value = tsi_audio_value(AUDIO_NODE, context);

@@ -137,17 +137,18 @@ members! {
     }
 
     "ErrorEvent.prototype" {
-        // Both are node's for a socket's `error`, which fills neither: node 26
-        // answers `""` for `message` and a `TypeError` with an empty message
-        // for `error`. What this end knows about the failure is on the
+        // Node's for a socket's `error` fills neither of the first two: node
+        // 26 answers `""` for `message` and a `TypeError` with an empty
+        // message for `error`. What this end knows about the failure is on the
         // `Error`, which is the same object the `ws` spelling's `error`
         // listener is handed, so a program reading the reason has it there.
+        // `error` is `any` in node's types, and so an `unknown` here.
         prop message() -> Str = Lower::Rt("ts_event_message", &[Recv]);
-        prop error() -> Error = Lower::Rt("ts_event_error", &[Recv]);
-        // Where the error was raised, which is a script location and there is
-        // no script: this is compiled.
-        prop filename() -> Str = Lower::Todo;
-        prop lineno() -> Num = Lower::Todo;
-        prop colno() -> Num = Lower::Todo;
+        prop error() -> Unknown = Lower::Rt("ts_event_error", &[Recv]);
+        // Where the error was raised, as a constructor was told: a socket's
+        // says nothing and answers node's `""` and zeros.
+        prop filename() -> Str = Lower::Rt("ts_event_filename", &[Recv]);
+        prop lineno() -> Num = Lower::Rt("ts_event_lineno", &[Recv]);
+        prop colno() -> Num = Lower::Rt("ts_event_colno", &[Recv]);
     }
 }

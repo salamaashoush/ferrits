@@ -1399,7 +1399,8 @@ impl<'a> Infer<'a> {
             };
             match name.as_ref() {
                 "detail" => {
-                    self.tc_expr(&p.value, Some(&Ty::Unknown));
+                    let got = self.tc_expr(&p.value, Some(&Ty::Unknown));
+                    self.check_assign(p.value.span(), &got, &Ty::Unknown);
                 }
                 // Written out as `true` or `false`, which is what every
                 // options flag here asks: the lowering reads the answer at
@@ -1417,6 +1418,51 @@ impl<'a> Infer<'a> {
                     format!(
                         "`new CustomEvent` has no `{other}` option; it takes detail, \
                          bubbles, cancelable and composed"
+                    ),
+                ),
+            }
+        }
+    }
+
+    /// `new ErrorEvent`'s, which are written out at the call as every event
+    /// constructor's are: the lowering reads each off the literal.
+    fn error_event_options(&mut self, e: &'a Expression<'a>) {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            self.err(e.span(), "`new ErrorEvent` options have to be written out here, as `{ message: m }`");
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), "`new ErrorEvent` options take no spread");
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), "`new ErrorEvent` options take a plain name");
+                continue;
+            };
+            match name.as_ref() {
+                "message" | "filename" => {
+                    let got = self.tc_expr(&p.value, Some(&Ty::Str));
+                    self.check_assign(p.value.span(), &got, &Ty::Str);
+                }
+                "lineno" | "colno" => {
+                    let got = self.tc_expr(&p.value, Some(&Ty::Num));
+                    self.check_assign(p.value.span(), &got, &Ty::Num);
+                }
+                "error" => {
+                    let got = self.tc_expr(&p.value, Some(&Ty::Unknown));
+                    self.check_assign(p.value.span(), &got, &Ty::Unknown);
+                }
+                "bubbles" | "cancelable" | "composed" => {
+                    if !matches!(p.value, Expression::BooleanLiteral(_)) {
+                        self.err(e.span(), format!("`{name}` has to be written as `true` or `false` here"));
+                    }
+                }
+                other => self.err(
+                    e.span(),
+                    format!(
+                        "`new ErrorEvent` has no `{other}` option; it takes message, filename, \
+                         lineno, colno, error, bubbles, cancelable and composed"
                     ),
                 ),
             }
@@ -1481,6 +1527,8 @@ impl<'a> Infer<'a> {
         if let Some(e) = arguments.get(1).and_then(|a| a.as_expression()) {
             if cname == "CustomEvent" {
                 self.custom_event_options(e);
+            } else if cname == "ErrorEvent" {
+                self.error_event_options(e);
             } else {
                 self.check_bool_options(e, &["bubbles", "cancelable", "composed"], "new Event");
             }
@@ -1488,7 +1536,11 @@ impl<'a> Infer<'a> {
         if arguments.len() > 2 {
             self.err(span, format!("`new {cname}` takes a name and its options"));
         }
-        if cname == "Event" { Ty::Event } else { Ty::CustomEvent }
+        match cname {
+            "Event" => Ty::Event,
+            "ErrorEvent" => Ty::ErrorEvent,
+            _ => Ty::CustomEvent,
+        }
     }
 
     /// Options an object literal writes out, each a boolean the call is
@@ -1866,8 +1918,9 @@ impl<'a> Infer<'a> {
                 if callee.is_opt() {
                     self.err(n.span, "this constructor may be null or undefined");
                 }
+                let (params, rest) = self.through_bound(&n.callee, &sig);
                 self.tc_arguments(&n.arguments, n.span,
-                    ArgumentTypes { params: &sig.params, min_args: sig.min_args, rest: sig.rest },
+                    ArgumentTypes { params: &params, min_args: sig.min_args, rest },
                     "this constructor");
                 return sig.ret;
             }
@@ -2530,7 +2583,7 @@ impl<'a> Infer<'a> {
         // The three are globals in node rather than exports of `node:events`,
         // which is what `MODULE_CLASSES` says of them, so a program writes
         // them without importing anything.
-        if cname == "EventTarget" || cname == "Event" || cname == "CustomEvent" {
+        if cname == "EventTarget" || cname == "Event" || cname == "CustomEvent" || cname == "ErrorEvent" {
             return self.tc_event_constructor(&cname, &n.arguments, n.span);
         }
         // `new WebSocket(url)` and `new WebSocket(url, protocol)`. Node's
@@ -6436,7 +6489,10 @@ impl<'a> Infer<'a> {
                 }
                 self.tc_call_args_rest(c, &inst.params, inst.min_args, inst.rest, "this function")
             }
-            None => self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, "this function"),
+            None => {
+                let (params, rest) = self.through_bound(&c.callee, &ft);
+                self.tc_call_args_rest(c, &params, ft.min_args, rest, "this function");
+            }
         }
         let ret = ft.ret.clone();
         if let Some(narrow) = matched {
@@ -6936,6 +6992,28 @@ impl<'a> Infer<'a> {
     /// a `(...paths: string[]) => string` annotation pack their arguments the
     /// same way, and the two disagreeing is how `f("x", "y")` through a
     /// function-typed slot read the second argument against `string[]`.
+    /// The parameters a call through `callee` is checked against: the entry's
+    /// own, and past them what the bound of the type parameter `callee` was
+    /// declared as takes. `tsc` checks a generic body against the bound, and
+    /// JavaScript hands a function the arguments it has no parameter for and
+    /// runs them, which the lowering does and then drops them. So
+    /// `new processorCtor(options)` over a class whose constructor takes
+    /// nothing is the call `tsc` accepted.
+    fn through_bound(&mut self, callee: &'a Expression<'a>, entry: &crate::ty::FnTy) -> (Vec<Ty>, bool) {
+        let own = (entry.params.clone(), entry.rest);
+        if entry.rest {
+            return own;
+        }
+        let Some(bound) = self.declared_bound(callee) else { return own };
+        let Ty::Fn(b) = bound.inner() else { return own };
+        if b.construct != entry.construct || (b.params.len() <= entry.params.len() && !b.rest) {
+            return own;
+        }
+        let mut params = entry.params.clone();
+        params.extend(b.params.iter().skip(entry.params.len()).cloned());
+        (params, b.rest)
+    }
+
     pub(super) fn tc_call_args_rest(
         &mut self,
         c: &'a CallExpression<'a>,

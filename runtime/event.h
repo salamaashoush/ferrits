@@ -62,6 +62,9 @@ TsEvent *ts_event_new(TsString *type, int32_t bubbles, int32_t cancelable,
 TsEvent *ts_custom_event_new(TsString *type, int32_t bubbles,
                              int32_t cancelable, int32_t composed,
                              void *detail);
+TsEvent *ts_error_event_new(TsString *type, int32_t bubbles, int32_t cancelable,
+                            int32_t composed, TsString *message, TsString *filename,
+                            double lineno, double colno, void *error);
 // A program's own `class X extends Event`: the event made before the
 // constructor runs, and what its `super(type, options)` makes of it.
 TsEvent *ts_event_blank(void);

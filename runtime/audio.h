@@ -38,6 +38,9 @@ typedef enum {
   AUDIO_PARAM,
   AUDIO_DATA,
   AUDIO_WAVE,
+  // A processor's handle on its node, which the worklet's thread holds: it
+  // counts nothing on the context, whose handle is the main thread's.
+  AUDIO_PROCESSOR,
 } AudioKind;
 
 typedef struct AudioEngine AudioEngine;
@@ -128,6 +131,9 @@ typedef enum {
   NOTICE_STATE,
   NOTICE_SCRIPT,
   NOTICE_WORKLET,
+  NOTICE_PROCESSOR_ERROR,
+  NOTICE_REGISTERED,
+  NOTICE_PROCESSOR_DONE,
 } AudioNoticeKind;
 
 // A notice is embedded in whatever it is about, so pushing one allocates
@@ -148,12 +154,25 @@ typedef struct AudioScriptNotice {
   _Atomic bool pending;
 } AudioScriptNotice;
 
+// A processor that threw, for its node's `processorerror`, or one that has
+// finished, after which nothing on the main thread need hold its node.
+typedef struct AudioProcessorNotice {
+  AudioNotice notice;
+  uint64_t node;
+} AudioProcessorNotice;
+
+// A processor registered on the worklet's thread, which the main thread sees
+// when this reaches it: `count` is how many had been by then.
+typedef struct AudioRegisteredNotice {
+  AudioNotice notice;
+  int32_t count;
+} AudioRegisteredNotice;
+
 // A worklet module evaluated, or found not to be one the compiler compiled,
 // for the promise `addModule` answered.
 typedef struct AudioWorkletNotice {
   AudioNotice notice;
   double id;
-  bool ok;
   bool missing;
   void *run;
 } AudioWorkletNotice;
@@ -433,6 +452,9 @@ typedef struct {
   void (*set)(AudioNode *node, AudioEngine *e, AudioMsg *m);
   // The control thread freeing what `state` holds.
   void (*free)(AudioNode *node);
+  // The render thread letting the node go, which is where a node whose
+  // processor is the program's own lets go of it, on the thread it runs on.
+  void (*gone)(AudioNode *node, AudioEngine *e);
 } AudioNodeOps;
 
 const AudioNodeOps *tsi_audio_ops(int32_t type);
@@ -560,6 +582,14 @@ void tsi_audio_on_render_thread(AudioEngine *e, void (*fn)(void *), void *arg);
 extern void (*tsi_audio_worklet_call)(AudioWorklet *w, void (*fn)(void *), void *arg);
 extern void (*tsi_audio_worklet_stop)(AudioEngine *e);
 bool tsi_audio_worklet_here(const AudioWorklet *w);
+// Set by the first `AudioWorkletNode`, which is the only way one can exist.
+extern const AudioNodeOps *tsi_audio_worklet_ops;
+// A node whose ports and parameters its caller says, which is an
+// `AudioWorkletNode`'s: four numbers a parameter, its default, its minimum,
+// its maximum, and 1 for k-rate.
+TsAudioValue *tsi_audio_node_custom(TsAudioValue *context, int32_t type, int32_t inputs,
+                                    int32_t outputs, int32_t nparams, const double *params,
+                                    void *state);
 // Set by the first decode, so an engine that never decodes links no decoder:
 // what frees the answers a context closed before taking.
 extern void (*tsi_audio_decode_free)(AudioEngine *e);

@@ -2873,6 +2873,10 @@ pub fn is_builtin_instance(m: &Ty, named: &Ty) -> bool {
     {
         return true;
     }
+    // Each event surface is a subclass of `Event`, as each of node's is.
+    if *named == Ty::Event && (event_subtype_test(m).is_some() || matches!(m, Ty::PortEvent(_))) {
+        return true;
+    }
     m == named
 }
 

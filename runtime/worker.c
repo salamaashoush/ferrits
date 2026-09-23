@@ -1347,6 +1347,42 @@ void *ts_channel_new(void) {
   return w;
 }
 
+// A conversation whose two ends are on two loop threads that are not a worker
+// and its parent: an AudioWorkletNode and its processor. This thread's loop is
+// the host end and `guest` is the other's queue. Each end's port is made on
+// its own thread, `tsi_channel_port`, since a port is counted by one thread.
+void *tsi_channel_between(TsQueue *guest) {
+  TsWorker *w = ts_alloc((int64_t)sizeof(TsWorker));
+  memset(w, 0, sizeof *w);
+  w->rc = 1;
+  w->kind = TS_OBJ_WORKER;
+  pthread_mutex_init(&w->lock, NULL);
+  w->parent = tsi_loop_queue();
+  w->child = guest;
+  if (!w->parent || !guest) {
+    worker_free(w);
+    tsi_throw_named("Error", "could not open the loops this channel joins");
+  }
+  return w;
+}
+
+void *tsi_channel_port(void *conversation, int32_t guest) {
+  return port_new(conversation, guest ? TS_END_GUEST : TS_END_HOST);
+}
+
+// The guest's loop has gone, so what is sent to that end from here on is let
+// go by its sender, as a finished worker's is.
+void tsi_channel_guest_gone(void *conversation) {
+  TsWorker *w = conversation;
+  pthread_mutex_lock(&w->lock);
+  w->child = NULL;
+  w->child_gone = 1;
+  pthread_mutex_unlock(&w->lock);
+}
+
+void tsi_channel_dup(void *conversation) { worker_dup(conversation); }
+void tsi_channel_release(void *conversation) { worker_release(conversation); }
+
 // The two ends, which the channel object hands out once each. It keeps no
 // reference to either: a port holds the conversation, and a conversation
 // holding its ports back would be a cycle no count can break.

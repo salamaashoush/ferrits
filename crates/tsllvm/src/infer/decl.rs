@@ -111,7 +111,7 @@ impl<'a> Infer<'a> {
             }
             self.bind_export_type(file, &name, &e);
             if let Some(v) = e.var {
-                self.a.global_values.insert(name, v);
+                self.a.global_values.insert((from, name), v);
             }
         }
     }
@@ -1085,7 +1085,7 @@ impl<'a> Infer<'a> {
                 // which `class_value` finds, rather than an export of that
                 // name.
                 name if self.class_key(name).is_some() => None,
-                name => crate::api::libs::global_source(name)
+                name => crate::api::libs::global_name(name)
                     .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(name))),
             },
         }

@@ -66,8 +66,11 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("AudioListener", "lib/global/webaudio/index.ts"),
     ("AudioNode", "lib/global/webaudio/index.ts"),
     ("AudioParam", "lib/global/webaudio/index.ts"),
+    ("AudioParamMap", "lib/global/webaudio/index.ts"),
     ("AudioPlaybackStats", "lib/global/webaudio/index.ts"),
     ("AudioWorklet", "lib/global/webaudio/index.ts"),
+    ("AudioWorkletNode", "lib/global/webaudio/index.ts"),
+    ("AudioWorkletNodeOptions", "lib/global/webaudio/index.ts"),
     ("AudioProcessingEvent", "lib/global/webaudio/index.ts"),
     ("AudioScheduledSourceNode", "lib/global/webaudio/index.ts"),
     ("AudioSinkInfo", "lib/global/webaudio/index.ts"),
@@ -171,9 +174,42 @@ pub fn node_source(spec: &str) -> Option<&'static str> {
     NODE_SOURCES.iter().find(|(s, _)| *s == spec).map(|(_, f)| *f)
 }
 
-/// The file behind a global, where the name is one.
+/// The names an `AudioWorkletGlobalScope` has that a page's global object
+/// does not, for a file an `addModule` reached.
+///
+/// A realm of its own because two of them are names the page has too:
+/// `AudioWorkletNodeOptions` is what a node is made with on one side and what
+/// its processor is handed on the other. A worklet file looks here first and
+/// in `GLOBAL_SOURCES` after, so `Temporal` is still there, and a page never
+/// looks here, so `sampleRate` is not a global of one.
+pub static WORKLET_SOURCES: &[(&str, &str)] = &[
+    ("AudioParamDescriptor", "lib/global/audioworklet/index.ts"),
+    ("AudioWorkletNodeOptions", "lib/global/audioworklet/index.ts"),
+    ("AudioWorkletProcessor", "lib/global/audioworklet/index.ts"),
+    ("AudioWorkletProcessorConstructor", "lib/global/audioworklet/index.ts"),
+    ("AudioWorkletProcessorImpl", "lib/global/audioworklet/index.ts"),
+    ("AutomationRate", "lib/global/audioworklet/index.ts"),
+    ("currentFrame", "lib/global/audioworklet/index.ts"),
+    ("currentTime", "lib/global/audioworklet/index.ts"),
+    ("registerProcessor", "lib/global/audioworklet/index.ts"),
+    ("renderQuantumSize", "lib/global/audioworklet/index.ts"),
+    ("sampleRate", "lib/global/audioworklet/index.ts"),
+];
+
+/// The file behind a global in a page's realm, where the name is one.
 pub fn global_source(name: &str) -> Option<&'static str> {
     GLOBAL_SOURCES.iter().find(|(n, _)| *n == name).map(|(_, f)| *f)
+}
+
+/// The file behind a global in the realm a file is in.
+pub fn global_source_in(name: &str, worklet: bool) -> Option<&'static str> {
+    let own = worklet.then(|| WORKLET_SOURCES.iter().find(|(n, _)| *n == name).map(|(_, f)| *f)).flatten();
+    own.or_else(|| global_source(name))
+}
+
+/// The name as the tables spell it, where it is a global of either realm.
+pub fn global_name(name: &str) -> Option<&'static str> {
+    GLOBAL_SOURCES.iter().chain(WORKLET_SOURCES).find(|(n, _)| *n == name).map(|(n, _)| *n)
 }
 
 /// The package a specifier in this project's namespace names:
@@ -194,6 +230,9 @@ pub fn package_specifier(spec: &str) -> Option<String> {
 pub fn display_name(rel: &str) -> Option<String> {
     if let Some((spec, _)) = NODE_SOURCES.iter().find(|(_, f)| *f == rel) {
         return Some((*spec).to_string());
+    }
+    if WORKLET_SOURCES.iter().any(|(_, f)| *f == rel) {
+        return Some("the `AudioWorkletGlobalScope`".to_string());
     }
     if let Some((name, _)) = GLOBAL_SOURCES.iter().find(|(_, f)| *f == rel) {
         return Some(format!("the `{name}` global"));

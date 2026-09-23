@@ -62,9 +62,17 @@ struct TsEvent {
   // `performance.now()` at construction, which is what node reports and the
   // only member here whose value an example cannot pin.
   double time_stamp;
-  // An error, and the program's own `Error` behind it.
+  // An error: its message, where it was raised, and what was thrown, which
+  // is the program's own `Error` where a socket fired it and whatever a
+  // constructor was handed otherwise. `error_ops` says which, so the read
+  // boxes it as the `unknown` node types it and only a program reading it
+  // needs the encoding that takes.
   TsString *message;
+  TsString *filename;
+  double lineno;
+  double colno;
   void *error;
+  const TsElemOps *error_ops;
   // A `CustomEvent`'s payload, held as an `unknown`, which is the honest type
   // for a value the program chose and nothing here knows the shape of. Node
   // types it `any`.
@@ -124,7 +132,8 @@ void ts_event_drop(void *p) {
   if (e->last_id) ts_str_drop(e->last_id);
   if (e->reason) ts_str_drop(e->reason);
   if (e->message) ts_str_drop(e->message);
-  if (e->error && tsi_error_ops) tsi_error_ops->drop(e->error);
+  if (e->filename) ts_str_drop(e->filename);
+  if (e->error && e->error_ops) e->error_ops->drop(e->error);
   if (e->detail) tsi_unknown_ops->drop(e->detail);
   ts_free(e, (int64_t)sizeof(TsEvent));
 }
@@ -192,8 +201,11 @@ TsEvent *tsi_error_event(TsString *message, void *error) {
   TsEvent *e = event_alloc("error", EV_ERROR);
   e->message = message ? message : ts_str_new_lit("");
   if (message) ts_str_dup(message);
-  e->error = error;
-  if (error) ts_obj_dup(error);
+  if (error && tsi_error_ops) {
+    ts_obj_dup(error);
+    e->error = error;
+    e->error_ops = tsi_error_ops;
+  }
   return e;
 }
 
@@ -225,6 +237,31 @@ TsEvent *ts_event_new(TsString *type, int32_t bubbles, int32_t cancelable,
   e->cancelable = cancelable ? 1 : 0;
   e->composed = composed ? 1 : 0;
   e->trusted = 0;
+  return e;
+}
+
+// `new ErrorEvent(type, init)`. What an init left out is node's default: an
+// empty message and filename, zero for the position, and `undefined` for the
+// error, which arrives here as the null an absent `unknown` is.
+TsEvent *ts_error_event_new(TsString *type, int32_t bubbles, int32_t cancelable,
+                            int32_t composed, TsString *message, TsString *filename,
+                            double lineno, double colno, void *error) {
+  TsEvent *e = event_of(type, EV_ERROR);
+  e->bubbles = bubbles ? 1 : 0;
+  e->cancelable = cancelable ? 1 : 0;
+  e->composed = composed ? 1 : 0;
+  e->trusted = 0;
+  e->message = message ? message : ts_str_new_lit("");
+  if (message) ts_str_dup(message);
+  e->filename = filename ? filename : ts_str_new_lit("");
+  if (filename) ts_str_dup(filename);
+  e->lineno = lineno;
+  e->colno = colno;
+  if (error) {
+    tsi_unknown_ops->dup(error);
+    e->error = error;
+    e->error_ops = tsi_unknown_ops;
+  }
   return e;
 }
 
@@ -361,9 +398,14 @@ TsString *ts_event_message(TsEvent *e) { return borrowed(e->message); }
 
 void *ts_event_error(TsEvent *e) {
   if (!e->error) return NULL;
-  ts_obj_dup(e->error);
-  return e->error;
+  e->error_ops->dup(e->error);
+  return ts_exc_unknown_of(e->error, e->error_ops);
 }
+
+TsString *ts_event_filename(TsEvent *e) { return borrowed(e->filename); }
+
+double ts_event_lineno(TsEvent *e) { return e->lineno; }
+double ts_event_colno(TsEvent *e) { return e->colno; }
 
 void *ts_event_detail(TsEvent *e) {
   if (!e->detail) return NULL;

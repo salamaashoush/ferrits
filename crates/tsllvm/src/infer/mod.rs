@@ -1772,8 +1772,9 @@ pub struct Analysis {
     /// `GPUBufferUsage.STORAGE` is a property read rather than an export
     /// lookup. A file that names one has the module as a dependency it never
     /// wrote, so the reference resolves to no symbol of its own and this is
-    /// where the exporting file's is.
-    pub global_values: HashMap<String, SymbolId>,
+    /// where the exporting file's is. Keyed by that file as well as the name,
+    /// since a worklet's realm and a page's may give one name two libraries.
+    pub global_values: HashMap<(FileId, String), SymbolId>,
     /// Per file, what each exported name names once types are gone, which is
     /// what a namespace member access resolves against.
     pub exports: Vec<HashMap<String, ExportVal>>,

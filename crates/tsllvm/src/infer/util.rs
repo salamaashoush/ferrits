@@ -208,6 +208,38 @@ impl<'a> Infer<'a> {
         scoping.symbol_is_mutated(SymbolId::from_usize(local))
     }
 
+    /// The bound of the type parameter a name was declared as: `Maker` for
+    /// `c` in `function f<C extends Maker>(c: C)`. A body here is compiled
+    /// once per type that arrives, so `c` is typed as the class that did;
+    /// what `tsc` checks a call through it against is still the bound.
+    pub(super) fn declared_bound(&mut self, callee: &Expression<'a>) -> Option<Ty> {
+        let Expression::Identifier(id) = callee.without_parentheses() else { return None };
+        let rid = id.reference_id.get()?;
+        let local = self.sem().scoping().get_reference(rid).symbol_id()?;
+        let node = self.sem().scoping().symbol_declaration(local);
+        let nodes = self.sem().nodes();
+        let annotation = match nodes.get_node(node).kind() {
+            AstKind::FormalParameter(p) => p.type_annotation.as_ref(),
+            AstKind::VariableDeclarator(d) => d.type_annotation.as_ref(),
+            _ => None,
+        }?;
+        let TSType::TSTypeReference(r) = &annotation.type_annotation else { return None };
+        let TSTypeName::IdentifierReference(name) = &r.type_name else { return None };
+        let constraint = nodes.ancestor_kinds(node).find_map(|kind| {
+            let params = match kind {
+                AstKind::Function(f) => f.type_parameters.as_ref(),
+                AstKind::ArrowFunctionExpression(f) => f.type_parameters.as_ref(),
+                AstKind::Class(c) => c.type_parameters.as_ref(),
+                _ => None,
+            }?;
+            params.params.iter().find(|p| p.name.name == name.name).map(|p| p.constraint.as_ref())
+        })??;
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let bound = self.resolve(constraint);
+        self.quiet = quiet;
+        Some(bound)
+    }
+
     /// The `const` declarator a name in this file is bound by, at any depth:
     /// what a reader reaching a binding before its body is typed has to look
     /// at, `const k = Symbol.for("s")` inside a function being one.
@@ -226,9 +258,9 @@ impl<'a> Infer<'a> {
     /// so the reference resolves to no symbol and the exporting file's is
     /// what a read of it means.
     pub(super) fn global_value(&self, name: &str) -> Option<SymbolId> {
-        let sym = *self.a.global_values.get(name)?;
         let key = crate::api::global_library_key(name);
-        self.graph.unit(self.file).dep(&key).map(|_| sym)
+        let Some(crate::loader::Dep::File(from)) = self.graph.unit(self.file).dep(&key) else { return None };
+        self.a.global_values.get(&(from, name.to_string())).copied()
     }
 
     /// The file a namespace name reaches, whether the program imported it or
@@ -241,7 +273,7 @@ impl<'a> Infer<'a> {
     pub(super) fn namespace_file(&self, ns: &IdentifierReference<'a>) -> Option<crate::loader::FileId> {
         let dep = match self.sym_of(ns) {
             Some(s) => self.a.namespaces.get(&s).copied(),
-            None => crate::api::libs::global_source(ns.name.as_str())
+            None => crate::api::libs::global_name(ns.name.as_str())
                 .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(&ns.name))),
         }?;
         match dep {

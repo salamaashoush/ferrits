@@ -3092,6 +3092,8 @@ static const AudioNodeOps ops_script = {.process = script_process, .tail = scrip
 static const AudioNodeOps ops_shaper = {
     .process = shaper_process, .tail = shaper_tail, .set = shaper_set, .free = shaper_free};
 
+const AudioNodeOps *tsi_audio_worklet_ops;
+
 const AudioNodeOps *tsi_audio_ops(int32_t type) {
   switch (type) {
     case NODE_DESTINATION: return &ops_destination;
@@ -3112,6 +3114,7 @@ const AudioNodeOps *tsi_audio_ops(int32_t type) {
     case NODE_CONVOLVER: return &ops_convolver;
     case NODE_PANNER: return &ops_panner;
     case NODE_SCRIPT: return &ops_script;
+    case NODE_WORKLET: return tsi_audio_worklet_ops;
     default: return NULL;
   }
 }
@@ -3123,6 +3126,10 @@ void tsi_audio_ops_init(AudioNode *node, AudioEngine *e, const double *args) {
     tsi_audio_throw("NotSupportedError", "this AudioNode is not built yet");
   switch (node->type) {
     case NODE_GAIN:
+      node->channel_count = 2;
+      node->channel_mode = CHANNEL_MAX;
+      break;
+    case NODE_WORKLET:
       node->channel_count = 2;
       node->channel_mode = CHANNEL_MAX;
       break;

@@ -281,7 +281,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn namespace_file(&self, ns: &IdentifierReference) -> Option<crate::loader::FileId> {
         let dep = match self.sym_of_ref(ns) {
             Some(s) => self.a.namespaces.get(&s).copied(),
-            None => crate::api::libs::global_source(ns.name.as_str())
+            None => crate::api::libs::global_name(ns.name.as_str())
                 .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(&ns.name))),
         }?;
         match dep {
@@ -301,9 +301,9 @@ impl<'a> Builder<'a> {
     /// The binding behind a global whose library exports one of its own name,
     /// which the checker resolved the same way.
     fn global_value(&self, name: &str) -> Option<SymbolId> {
-        let sym = *self.a.global_values.get(name)?;
         let key = crate::api::global_library_key(name);
-        self.graph.unit(self.file).dep(&key).map(|_| sym)
+        let Some(crate::loader::Dep::File(from)) = self.graph.unit(self.file).dep(&key) else { return None };
+        self.a.global_values.get(&(from, name.to_string())).copied()
     }
 
     /// Whether this write is the body half of an extension, which emits

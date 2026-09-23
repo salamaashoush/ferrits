@@ -671,6 +671,28 @@ impl<'a> Builder<'a> {
             self.used_rt.insert("ts_target_new");
             return Ok((rv, Ty::EventTarget, Repr::F64));
         }
+        if cname == "ErrorEvent" {
+            let mut args = self.event_arguments(&cname, &n.arguments, n.span)?;
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            for key in ["message", "filename"] {
+                let text = match opts.and_then(|e| self.named_option(e, key)) {
+                    Some(p) => {
+                        let (rv, ty, repr) = self.expr_as(p, &Ty::Str, Repr::F64)?;
+                        self.materialise(rv, ty, repr)
+                    }
+                    None => Operand::Const(Const::Undef),
+                };
+                args.push(text);
+            }
+            for key in ["lineno", "colno"] {
+                let at = self.num_option(opts, key, 0.0)?;
+                args.push(at);
+            }
+            let error = self.described_option(opts, "error", n.span)?;
+            args.push(error);
+            let rv = self.rt_call("ts_error_event_new", args, Ty::ErrorEvent, Repr::F64);
+            return Ok((rv, Ty::ErrorEvent, Repr::F64));
+        }
         if cname == "Event" || cname == "CustomEvent" {
             let mut args = self.event_arguments(&cname, &n.arguments, n.span)?;
             if cname == "Event" {

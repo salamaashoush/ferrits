@@ -53,9 +53,30 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_audio_decode", "i32", &["ptr", "ptr", "double"], Flag::NONE),
     // `audio_worklet.c`: the table of modules the compiler compiled, and a
     // module added, whose answer comes back through the loop.
-    rt("ts_set_worklet_modules", "void", &["ptr", "i64"], Flag::NONE),
+    rt("ts_set_worklet_modules", "void", &["ptr", "i64"], Flag::LOOP),
     rt("ts_audio_worklet_add", "void", &["ptr", "ptr", "double"], Flag::LOOP),
-    rt("ts_audio_worklet_failure", "ptr", &["ptr"], Flag::LOOP),
+    // An `AudioWorkletNode`, its port, and what its processor said on failing.
+    rt("ts_audio_worklet_node", "ptr", &["ptr", "ptr", "double", "double", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_node_port", "ptr", &["ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_node_error", "ptr", &["ptr"], Flag::LOOP),
+    // What a module registered, read by the main thread.
+    rt("ts_audio_worklet_processor_name", "ptr", &["ptr", "double"], Flag::LOOP),
+    rt("ts_audio_worklet_processor_params", "double", &["ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_processor_param_name", "ptr", &["ptr", "double", "double"], Flag::LOOP),
+    // The worklet's global scope, on its thread.
+    rt("ts_audio_worklet_register", "void", &["ptr", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_on_construct", "void", &["ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_bind", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_failed", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_options", "double", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_option_key", "ptr", &["ptr", "double"], Flag::LOOP),
+    rt("ts_audio_worklet_shape", "void", &["ptr", "ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_input", "void", &["ptr", "double", "double", "ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_param", "void", &["ptr", "double", "ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_output", "void", &["ptr", "double", "double", "ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_rate", "double", &[], Flag::LOOP),
+    rt("ts_audio_worklet_quantum", "double", &[], Flag::LOOP),
+    rt("ts_audio_worklet_frame", "double", &[], Flag::LOOP),
     rt("ts_audio_decode_take", "ptr", &["ptr", "double"], Flag::NONE),
     rt("ts_audio_analyser_fft_size", "i32", &["ptr", "double"], Flag::NONE),
     rt("ts_audio_analyser_float_frequency", "void", &["ptr", "ptr", "double", "double"], Flag::NONE),

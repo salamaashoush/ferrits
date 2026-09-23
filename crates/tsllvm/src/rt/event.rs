@@ -40,9 +40,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_event_reason", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_was_clean", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_message", "ptr", &["ptr"], Flag::NOUNWIND),
-    rt("ts_event_error", "ptr", &["ptr"], Flag::NOUNWIND),
-    // Both hold an `unknown`, so a program that reaches either has to hand the
+    rt("ts_event_filename", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_lineno", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_colno", "double", &["ptr"], Flag::NOUNWIND),
+    // Each answers an `unknown`, so a program that reaches one has to hand the
     // runtime that encoding first: `Flag::UNKNOWN` is what says so.
+    rt("ts_event_error", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_event_detail", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     // Which of the five surfaces an event is. One `TsEvent` serves all of
     // them, so a listener an `EventTarget` handed an `Event` has no other way
@@ -56,6 +59,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // without the second and `dispatchEvent` answering whether it did.
     rt("ts_event_new", "ptr", &["ptr", "i32", "i32", "i32"], Flag::NOUNWIND),
     rt("ts_custom_event_new", "ptr", &["ptr", "i32", "i32", "i32", "ptr"],
+       f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_error_event_new", "ptr",
+       &["ptr", "i32", "i32", "i32", "ptr", "ptr", "double", "double", "ptr"],
        f(Flag::NOUNWIND, Flag::UNKNOWN)),
     // A program's own `class X extends Event`: the event before its
     // constructor runs, and what `super(type, options)` makes of it.

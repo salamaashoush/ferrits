@@ -197,6 +197,12 @@ pub struct Unit<'a> {
     /// of its own run on a context's rendering thread, under the same two
     /// spellings and the same two rules.
     pub worklet_specs: HashMap<String, String>,
+    /// Whether an `addModule` reached this file, itself or through the
+    /// imports of one it reached: its global object is then an
+    /// `AudioWorkletGlobalScope` rather than the page's, and a name it leaves
+    /// unresolved is looked up in `WORKLET_SOURCES` first. Decided before the
+    /// file is scanned, which is when its globals are.
+    pub worklet: bool,
 }
 
 impl<'a> Unit<'a> {
@@ -1142,7 +1148,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
             if l.units[id as usize].dep(&key).is_some() {
                 continue;
             }
-            let Some(rel) = crate::api::libs::global_source(name) else { continue };
+            let Some(rel) = crate::api::libs::global_source_in(name, l.units[id as usize].worklet) else { continue };
             let path = crate::runtime_dir().join(rel);
             if let Some(f) = l.add(&path, None) {
                 l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
@@ -1189,6 +1195,15 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
                      node's own rule; the `new URL(\"./w.ts\", import.meta.url)` \
                      spelling is node's other one and is relative to the file"
                 );
+            }
+            // The realm follows an import and starts at an `addModule`; a
+            // file already scanned keeps the one it was scanned in.
+            if let Some(Dep::File(f)) = dep
+                && f as usize >= next
+            {
+                let unit = &l.units[id as usize];
+                let worklet = unit.worklet_specs.values().any(|k| *k == spec) || (unit.worklet && !worker);
+                l.units[f as usize].worklet |= worklet;
             }
             if let Some(d) = dep {
                 l.units[id as usize].deps.push((spec, d));
@@ -2075,6 +2090,7 @@ impl<'a> Loader<'a> {
             body_deps: HashSet::default(),
             worker_specs: HashMap::default(),
             worklet_specs: HashMap::default(),
+            worklet: false,
         });
         id
     }
@@ -2832,7 +2848,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     /// every module body in the program has run.
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
         if it.reference_id.get().is_some_and(|r| self.sem.scoping().get_reference(r).symbol_id().is_none())
-            && let Some((name, _)) = crate::api::libs::GLOBAL_SOURCES.iter().find(|(name, _)| *name == it.name.as_str())
+            && let Some(name) = crate::api::libs::global_name(it.name.as_str())
         {
             self.globals.insert(name);
         }

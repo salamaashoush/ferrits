@@ -225,6 +225,9 @@ const EVENT_SUSPENDED = 5;
 const EVENT_DECODED = 6;
 const EVENT_AUDIOPROCESS = 7;
 const EVENT_WORKLET = 8;
+const EVENT_PROCESSORERROR = 9;
+const EVENT_REGISTERED = 10;
+const EVENT_PROCESSORDONE = 11;
 
 const UNBUILT: (string | undefined)[] = [undefined, "Opus", "WebM", "MP4"];
 
@@ -1413,6 +1416,10 @@ export class BaseAudioContext extends EventTarget {
   _resolvers = new Map<number, (ok: boolean) => void>();
   _decodes = new Map<number, Decode>();
   _scripts = new Map<number, ScriptProcessorNode>();
+  // Each `AudioWorkletNode` whose processor is still running, which is
+  // Chrome's pending activity: held here until it finishes, so a node the
+  // program dropped still hears its `processorerror`.
+  _workletNodes = new Map<number, AudioWorkletNode>();
   _worklet: AudioWorklet | null = null;
   _onstatechange: ((event: Event) => void) | null = null;
   _onstatechangeListening = false;
@@ -1577,6 +1584,16 @@ export class BaseAudioContext extends EventTarget {
       this._decoded(a, b);
     } else if (kind === EVENT_WORKLET) {
       if (this._worklet !== null) this._worklet._added(a, b);
+    } else if (kind === EVENT_REGISTERED) {
+      if (this._worklet !== null) this._worklet._registered(a);
+    } else if (kind === EVENT_PROCESSORERROR) {
+      const node = this._workletNodes.get(a);
+      if (node !== undefined) {
+        this._workletNodes.delete(a);
+        node._failed();
+      }
+    } else if (kind === EVENT_PROCESSORDONE) {
+      this._workletNodes.delete(a);
     } else if (kind === EVENT_ENDED) {
       const source = this._sources.get(a);
       if (source === undefined) return;
@@ -1611,15 +1628,27 @@ export interface WorkletOptions {
 interface ModuleAdd {
   resolve: () => void;
   reject: (error: DOMException) => void;
+  href: string;
 }
 
 // A context's `audioWorklet`. A module is a file the compiler compiled into
 // this binary as an entry point of its own, found by the key the specifier
 // comes to: the string as written for the bare spelling, and the file's path
 // for a `new URL(..., import.meta.url)`, which is the one the compiler read.
+// A processor a module registered, as the main thread was told of it: its
+// parameters' names, and four numbers each beside them.
+interface ProcessorDefinition {
+  names: string[];
+  numbers: Float64Array;
+}
+
 export class AudioWorklet {
   readonly _context: BaseAudioContext;
   _pending = new Map<number, ModuleAdd>();
+  // Whether `addModule` has made the global scope, which is what Chrome asks
+  // before it asks whether a name is registered.
+  _started = false;
+  _processors = new Map<string, ProcessorDefinition>();
 
   constructor(context: BaseAudioContext) {
     this._context = context;
@@ -1633,26 +1662,188 @@ export class AudioWorklet {
     const context = this._context;
     const id = context._nextRequest++;
     listen(context);
+    // Chrome makes the global scope in a task of its own, so the task that
+    // called this, and every microtask after it, sees no scope yet.
+    if (!this._started) setTimeout(() => { this._started = true; }, 0);
+    const href = typeof moduleURL === "string" ? moduleURL : moduleURL.href;
     return new Promise<void>((resolve, reject) => {
-      this._pending.set(id, { resolve, reject });
+      this._pending.set(id, { resolve, reject, href });
       raw.workletAdd(context._handle, key, id);
     });
   }
 
-  // `outcome` is 1 for a module evaluated, 0 for one whose top level threw,
-  // which rejects with what it threw as the message, and 2 for a specifier the
-  // compiler compiled nothing under, which is the page's failed fetch.
+  // `registerProcessor` on the worklet's thread, told here: every definition
+  // up to the `count`th, the way Chrome's main thread is sent the list.
+  _registered(count: number): void {
+    const handle = this._context._handle;
+    for (let i = this._processors.size; i < count; i++) {
+      const name = raw.workletProcessorName(handle, i);
+      const params = raw.workletProcessorParams(handle, i, new Float64Array(0));
+      const numbers = new Float64Array(params * 4);
+      raw.workletProcessorParams(handle, i, numbers);
+      const names: string[] = [];
+      for (let p = 0; p < params; p++) names.push(raw.workletProcessorParamName(handle, i, p));
+      this._processors.set(name, { names, numbers });
+    }
+  }
+
+  // `outcome` is 1 for a module evaluated, whether or not its top level
+  // threw, and 2 for a specifier the compiler compiled nothing under, which
+  // is the page's failed fetch.
   _added(id: number, outcome: number): void {
     const add = this._pending.get(id);
     if (add === undefined) return;
     this._pending.delete(id);
+    this._started = true;
     if (outcome === 1) {
       add.resolve();
-    } else if (outcome === 2) {
-      add.reject(domException("AbortError", "Unable to load a worklet's module."));
     } else {
-      add.reject(domException("AbortError", raw.workletFailure(this._context._handle)));
+      add.reject(domException("AbortError", `Failed to load worklet module script: ${add.href}`));
     }
+  }
+}
+
+// ---- AudioWorkletNode -------------------------------------------------------------------------
+
+export interface AudioWorkletNodeOptions extends AudioNodeOptions {
+  numberOfInputs?: number;
+  numberOfOutputs?: number;
+  outputChannelCount?: number[];
+  parameterData?: Record<string, number>;
+}
+
+// `AudioWorkletNode.parameters`: the node's parameters by the names the
+// processor's `parameterDescriptors` gave them, read-only.
+export class AudioParamMap {
+  readonly _params: Map<string, AudioParam>;
+
+  constructor(params: Map<string, AudioParam>) {
+    this._params = params;
+  }
+
+  get size(): number { return this._params.size; }
+  get(key: string): AudioParam | undefined { return this._params.get(key); }
+  has(key: string): boolean { return this._params.has(key); }
+  *keys(): IterableIterator<string> { for (const key of this._params.keys()) yield key; }
+  *values(): IterableIterator<AudioParam> { for (const value of this._params.values()) yield value; }
+  *entries(): IterableIterator<[string, AudioParam]> {
+    for (const [key, value] of this._params) yield [key, value];
+  }
+  forEach(callback: (value: AudioParam, key: string, parent: AudioParamMap) => void): void {
+    for (const [key, value] of this._params) callback(value, key, this);
+  }
+  *[Symbol.iterator](): IterableIterator<[string, AudioParam]> {
+    for (const [key, value] of this._params) yield [key, value];
+  }
+}
+
+// Chrome's checks, in Chrome's order, then the node: what its processor is
+// constructed with crosses to the worklet's thread as numbers and the
+// `parameterData` keys, which `lib/global/audioworklet/` reads back into the
+// options object Chrome serialises.
+const CONSTRUCT = "Failed to construct 'AudioWorkletNode': ";
+
+function workletNodeOf(context: BaseAudioContext, name: string, options: AudioWorkletNodeOptions): AudioValue {
+  const inputs = uint32(options.numberOfInputs ?? 1);
+  const outputs = uint32(options.numberOfOutputs ?? 1);
+  const given = options.outputChannelCount;
+  const channels = new Float64Array(given === undefined ? 0 : given.length);
+  if (given !== undefined) for (let o = 0; o < given.length; o++) channels[o] = uint32(given[o] ?? 0);
+  const data = options.parameterData;
+  const keys: string[] = data === undefined ? [] : Object.keys(data);
+  const values: number[] = [];
+  if (data !== undefined) for (const key of keys) values.push(finite(data[key] ?? 0, "double"));
+  if (inputs === 0 && outputs === 0) {
+    throw domException("NotSupportedError",
+      CONSTRUCT + "AudioWorkletNode cannot be created: Number of inputs and number of outputs cannot be both zero.");
+  }
+  if (given !== undefined) {
+    if (channels.length !== outputs) {
+      throw domException("IndexSizeError",
+        CONSTRUCT + `AudioWorkletNode cannot be created: Length of specified 'outputChannelCount' (${channels.length}) does not match the given number of outputs (${outputs}).`);
+    }
+    for (const count of channels) {
+      if (count < 1 || count > 32) {
+        throw domException("NotSupportedError", CONSTRUCT + `The channel count provided (${count}) is outside the range [1, 32].`);
+      }
+    }
+  }
+  const worklet = context._worklet;
+  if (worklet === null || !worklet._started) {
+    throw domException("InvalidStateError",
+      CONSTRUCT + "AudioWorkletNode cannot be created: AudioWorklet does not have a valid AudioWorkletGlobalScope. Load a script via audioWorklet.addModule() first.");
+  }
+  const definition = worklet._processors.get(name);
+  if (definition === undefined) {
+    throw domException("InvalidStateError",
+      CONSTRUCT + `AudioWorkletNode cannot be created: The node name '${name}' is not defined in AudioWorkletGlobalScope.`);
+  }
+  if (options.channelCount !== undefined) {
+    const count = uint32(options.channelCount);
+    if (count === 0 || count > 32) {
+      throw domException("NotSupportedError", CONSTRUCT + `The channel count provided (${count}) is outside the range [1, 32].`);
+    }
+  }
+  const told: number[] = [inputs, outputs, given === undefined ? 0 : 1];
+  for (const count of channels) told.push(count);
+  told.push(options.channelCount === undefined ? NaN : uint32(options.channelCount));
+  told.push(options.channelCountMode === undefined ? -1 : MODES.indexOf(options.channelCountMode));
+  told.push(options.channelInterpretation === undefined ? -1 : INTERPRETATIONS.indexOf(options.channelInterpretation));
+  told.push(data === undefined ? 0 : 1);
+  for (const value of values) told.push(value);
+  return raw.workletNode(context._handle, name, inputs, outputs, channels, definition.numbers,
+    new Float64Array(told), keys);
+}
+
+export class AudioWorkletNode extends AudioNode {
+  readonly _parameters: AudioParamMap;
+  readonly _port: MessagePort;
+  _onprocessorerror: ((event: ErrorEvent) => void) | null = null;
+  _onprocessorerrorListening = false;
+
+  constructor(context: BaseAudioContext, name: string, options: AudioWorkletNodeOptions = {}) {
+    super(context, workletNodeOf(context, name, options));
+    const names = context._worklet?._processors.get(name)?.names ?? [];
+    const params = new Map<string, AudioParam>();
+    for (let k = 0; k < names.length; k++) params.set(names[k]!, paramOf(this._handle, k));
+    const data = options.parameterData;
+    if (data !== undefined) {
+      for (const key of Object.keys(data)) {
+        const param = params.get(key);
+        if (param !== undefined) raw.paramInitValue(param._handle, data[key] ?? 0);
+      }
+    }
+    this._parameters = new AudioParamMap(params);
+    this._port = raw.workletNodePort(this._handle);
+    this._applyOptions(options, 2, "max", "speakers");
+    context._workletNodes.set(raw.nodeId(this._handle), this);
+    listen(context);
+  }
+
+  get parameters(): AudioParamMap { return this._parameters; }
+  get port(): MessagePort { return this._port; }
+
+  // Chrome's handler attribute listens for `error` rather than the
+  // standard's `processorerror`, and the event it fires is an `error`, so a
+  // listener added for `processorerror` hears nothing there and nothing here.
+  get onprocessorerror(): ((event: ErrorEvent) => void) | null { return this._onprocessorerror; }
+  set onprocessorerror(handler: ((event: ErrorEvent) => void) | null) {
+    this._onprocessorerror = handler;
+    if (handler !== null && !this._onprocessorerrorListening) {
+      this._onprocessorerrorListening = true;
+      this.addEventListener("error", (event: Event) => {
+        const current = this._onprocessorerror;
+        if (current !== null && event instanceof ErrorEvent) current(event);
+      });
+    }
+  }
+
+  // What the processor said on failing, as Chrome's `ErrorEvent` carries it:
+  // the report V8 would print, and no `error`, which is null across the
+  // thread.
+  _failed(): void {
+    const message = raw.workletNodeError(this._handle);
+    this.dispatchEvent(new ErrorEvent("error", { message, error: null }));
   }
 }
 
