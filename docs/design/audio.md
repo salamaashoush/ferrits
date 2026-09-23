@@ -55,7 +55,32 @@ is a ten-thousandth of a decibel.
 What the fixtures measure against the page, worst difference per file:
 automation 1.0e-8, oscillators 7.8e-7, sources and mixing 3.9e-7, routing
 and delay 1.2e-7, biquad and IIR filters exact, WaveShaper 5.0e-7,
-compressor 1.8e-7, analyser 1.0e-4 dB, events and exceptions exact.
+compressor 1.8e-7, analyser 1.0e-4 dB, convolver 1.0e-5 (both it and the
+page a few millionths from the exact convolution in double), panner
+1.2e-7, HRTF 1.0e-6, decoding 2.0e-7, events and exceptions exact.
+
+## Decoding and the database
+
+`decodeAudioData` is `audio_decode.c`, and a page's answer is what FFmpeg
+and Chrome's `AudioBuffer` make of the bytes, so that is what this makes:
+WAV in each format FFmpeg reads for it, with the integer ones scaled to
+float differently either side of zero as Chrome scales them and a 64-bit
+float file refused as Chrome refuses it; FLAC through dr_flac, MP3 through
+dr_mp3's float synthesis, Ogg Vorbis through stb_vorbis. How many frames an
+Ogg Vorbis stream answers is FFmpeg's arithmetic rather than the granule
+position's: its demuxer trims the last packet by what its own timestamps
+overshoot, counting the priming packet when the whole stream is one page,
+and Chrome drops that many frames. A short sound effect therefore loses up
+to a packet in a page, and here too. The resampling to the context's rate
+is `media::SincResampler` with the 32-tap kernel and, on a machine with
+AVX2 and FMA, Chrome's fused-multiply-add lanes. The decode runs on the
+pool with the program's buffer transferred into it.
+
+The HRTF database is Chrome's `Composite.flac`, decoded and resampled the
+same way and built into 3840 kernels on a thread of its own the first time
+a context at that rate chooses HRTF. A realtime context passes its input
+through until it is built, an offline one waits for it, and every context
+at the rate shares it.
 
 Where the page and the standard disagree the page wins, and each is named in
 `contract.md`: a buffer's samples are shared with a node playing them rather
@@ -140,13 +165,14 @@ close, `AudioBuffer`, `AudioParam` with every automation, `GainNode`,
 `OscillatorNode`, `PeriodicWave`, `ConstantSourceNode`,
 `AudioBufferSourceNode`, `BiquadFilterNode`, `IIRFilterNode`, `DelayNode`,
 `StereoPannerNode`, `ChannelSplitterNode`, `ChannelMergerNode`,
-`WaveShaperNode`, `DynamicsCompressorNode`, `AnalyserNode`, the destination
-and the listener's parameters.
+`WaveShaperNode`, `DynamicsCompressorNode`, `AnalyserNode`, `ConvolverNode`,
+`PannerNode` with both models and the listener, the destination, and
+`decodeAudioData` over WAV, FLAC, MP3 and Ogg Vorbis.
 
-Next, in order: `ConvolverNode`; `PannerNode` with equal-power and HRTF;
-`decodeAudioData` over WAV, MP3, FLAC, Vorbis and Opus; `ScriptProcessorNode`
-and `AudioWorklet`; `startRendering(chunkSize)` and unbounded offline length;
-`setSinkId` and `AudioPlaybackStats`. The media element and media stream
+Next, in order: `decodeAudioData` over Opus, which is libopus, and the
+WebM and MP4 containers, which reject with a message naming them until
+then; `ScriptProcessorNode` and `AudioWorklet`; `startRendering(chunkSize)`
+and unbounded offline length; `setSinkId` and `AudioPlaybackStats`. The media element and media stream
 nodes need an element and a stream this runtime does not have. The IDL
 coverage check owns an interface once all of it is built, so its list is
 this section read the other way.
