@@ -1052,6 +1052,9 @@ static inline int tsi_unknown_ready(void);
 // container that reached the `unknown` from a typed value stops the program.
 void tsi_unknown_array_check(const void *bare);
 void tsi_unknown_record_check(const void *bare);
+// A described box reaching a walk with no arm for what is inside it, which
+// stops by name rather than reading the box as a shape it is not.
+_Noreturn void ts_unknown_opaque(void);
 
 // A pointer under one of those tags. The block is sixteen-byte aligned and the
 // payload eight past one, so the bits are free.

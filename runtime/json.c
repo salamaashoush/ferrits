@@ -2266,7 +2266,15 @@ typedef struct {
   TsArray *order;
   int64_t i;
   int32_t kind;
+  // What the container's slots hold, which its own operations say: a
+  // `number[]` widened into an `unknown` keeps its numbers as numbers, and
+  // one `JSON.parse` built holds `unknown`s.
+  int32_t any;
 } JsonW;
+
+// What a container's slots hold, by its operations: a null table is a bare
+// number, which is how a runtime-built array of doubles says so.
+static int32_t slots_hold(const TsElemOps *ops) { return ops ? ops->any : TSI_ANY_F64; }
 
 void ts_json_unknown(void *w, void *v) {
   if (!tsi_unknown_ready()) {
@@ -2277,32 +2285,58 @@ void ts_json_unknown(void *w, void *v) {
   JsonW *st = small;
   int64_t n = 0;
   int64_t cap = (int64_t)(sizeof small / sizeof small[0]);
+  // The value to write is `v` where it is an `unknown`, and otherwise the
+  // slot word `word` read out of a typed container, as `any` says.
+  int32_t any = TSI_ANY_UNKNOWN;
+  uint64_t word = 0;
 
   for (;;) {
-    uintptr_t bits = (uintptr_t)v;
-    void *bare = (void *)(bits & ~(uintptr_t)7);
-    // Tag zero is `null` and the null pointer is `undefined`, and JSON writes
-    // the same word for both in a value position.
-    int slot = bare ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
+    int slot;
+    void *bare;
+    if (any == TSI_ANY_UNKNOWN) {
+      uintptr_t bits = (uintptr_t)v;
+      bare = (void *)(bits & ~(uintptr_t)7);
+      // Tag zero is `null` and the null pointer is `undefined`, and JSON
+      // writes the same word for both in a value position.
+      slot = bare ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
+    } else {
+      bare = (void *)(uintptr_t)word;
+      switch (any) {
+        case TSI_ANY_STR: slot = bare ? TSI_UNK_STR : TSI_UNK_NULL; break;
+        case TSI_ANY_BOOL: slot = TSI_UNK_BOOL; break;
+        case TSI_ANY_ARR: slot = bare ? TSI_UNK_ARR : TSI_UNK_NULL; break;
+        case TSI_ANY_REC: slot = bare ? TSI_UNK_REC : TSI_UNK_NULL; break;
+        case TSI_ANY_OPT_NUM:
+          slot = word == TS_OPT_NUM_UNDEF || word == TS_OPT_NUM_NULL ? TSI_UNK_NULL : TSI_UNK_NUM;
+          break;
+        case TSI_ANY_F64:
+        case TSI_ANY_INT: slot = TSI_UNK_NUM; break;
+        default: trap("a container reached an `unknown` without saying what it holds");
+      }
+    }
     if (slot == TSI_UNK_NULL) {
       ts_json_null(w);
     } else if (slot == TSI_UNK_STR) {
       ts_json_str(w, bare);
     } else if (slot == TSI_UNK_NUM) {
       double d;
-      memcpy(&d, bare, sizeof d);
+      if (any == TSI_ANY_UNKNOWN) {
+        memcpy(&d, bare, sizeof d);
+      } else if (any == TSI_ANY_INT) {
+        int64_t i;
+        memcpy(&i, &word, sizeof i);
+        d = (double)i;
+      } else {
+        memcpy(&d, &word, sizeof d);
+      }
       ts_json_num(w, d);
     } else if (slot == TSI_UNK_BOOL) {
-      ts_json_bool(w, bare == tsi_unknown_true);
+      ts_json_bool(w, any == TSI_ANY_UNKNOWN ? bare == tsi_unknown_true : word != 0);
+    } else if (slot == TSI_UNK_DESC) {
+      if (st != small) free(st);
+      ts_unknown_opaque();
     } else {
       int is_obj = slot == TSI_UNK_REC;
-      // The tag says which of the two shapes this is and nothing about what
-      // its slots hold, so a container that reached the `unknown` from a
-      // typed value would be walked as tagged words it never held. See
-      // `ts_unknown_array`, which is the same question asked where a program
-      // narrows one.
-      if (is_obj) tsi_unknown_record_check(bare);
-      else tsi_unknown_array_check(bare);
       if (is_obj) ts_json_obj_open(w);
       else ts_json_arr_open(w);
       if (n == cap) {
@@ -2318,6 +2352,10 @@ void ts_json_unknown(void *w, void *v) {
       st[n].order = is_obj ? tsi_record_order(bare) : NULL;
       st[n].i = 0;
       st[n].kind = st[n].order ? JSON_W_ORDERED_OBJECT : is_obj ? JSON_W_OBJECT : JSON_W_ARRAY;
+      st[n].any = slots_hold(is_obj ? tsi_map_vops(bare) : ((TsArray *)bare)->eops);
+      // A table converts every number it stores to a double, where an array
+      // of integers keeps them as integers.
+      if (is_obj && st[n].any == TSI_ANY_INT) st[n].any = TSI_ANY_F64;
       n++;
     }
 
@@ -2339,9 +2377,13 @@ void ts_json_unknown(void *w, void *v) {
           n--;
           continue;
         }
+        // The slot's whole word: a pointer is narrower than a double on a
+        // 32-bit target, so the value `tsi_map_at` hands back would halve it.
+        word = tsi_map_word(f->box, f->i);
         f->i++;
         ts_json_key_str(w, key);
         v = val;
+        any = f->any;
         break;
       }
       if (f->kind == JSON_W_ORDERED_OBJECT) {
@@ -2355,9 +2397,11 @@ void ts_json_unknown(void *w, void *v) {
           n--;
           continue;
         }
+        word = tsi_map_word(f->box, tsi_record_position(f->order, f->i));
         f->i++;
         ts_json_key_str(w, key);
         v = val;
+        any = f->any;
         break;
       }
       TsArray *a = f->box;
@@ -2366,7 +2410,18 @@ void ts_json_unknown(void *w, void *v) {
         n--;
         continue;
       }
-      v = ts_load_ptr(a->data + f->i * TS_PTR);
+      any = f->any;
+      // Each slot at its own width: a byte for a boolean, eight for a number,
+      // and a pointer's, which is four on a 32-bit target.
+      const char *at = a->data + f->i * a->elem_size;
+      if (any == TSI_ANY_BOOL) {
+        word = (uint64_t)*(const uint8_t *)at;
+      } else if (any == TSI_ANY_F64 || any == TSI_ANY_INT || any == TSI_ANY_OPT_NUM) {
+        memcpy(&word, at, sizeof word);
+      } else {
+        word = (uint64_t)(uintptr_t)ts_load_ptr(at);
+      }
+      v = (void *)(uintptr_t)word;
       f->i++;
       break;
     }
