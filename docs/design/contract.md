@@ -139,6 +139,12 @@ the answer.
 - The check behind `x!` is where the assertion is written; node returns
   `undefined` from the read and throws off the next use.
   `tests/divergent/null_assertion_unused.ts`.
+- A class downcast, `base as Derived`, is checked where it is written, the
+  test `instanceof` makes: a value of another class would be read at the
+  wrong offsets. Calling a method the value lacks throws in node too, one step
+  later; reading a field it lacks answers `undefined` there and throws here.
+  `tests/conformance/class_downcast.ts` and
+  `tests/divergent/class_downcast_wrong.ts`.
 - A call through a function value whose entry is a different shape is checked
   against the function behind it. The value is adapted into the entry the slot
   declares, and two things node does on its way into the body have no
@@ -245,6 +251,15 @@ the answer.
 - `process.versions` carries `node` beside `tsllvm`, because bun and deno do
   the same and the field is asked whether the node API surface is present.
   Nothing else is invented; a key appears the day its library is linked.
+- Web Audio is held to Chrome, node having none (`docs/design/audio.md`).
+  Where Chrome and the standard disagree the program sees Chrome's answer: an
+  `AudioBuffer`'s samples are shared with a node playing them, so an array
+  from `getChannelData` stays attached after `start()` and a write to it is
+  heard, where the standard acquires the content and detaches it; and an
+  offline context's destination takes a new `channelCount`, where the
+  standard throws `InvalidStateError`; a cycle with no `DelayNode` in it
+  sounds, its back edge reading the quantum before, where the standard
+  mutes it; and a `WaveShaperNode`'s `curve` is a fresh copy on every read.
 - `navigator.userAgent` is `tsllvm/<version>` where node's is `Node.js/26`,
   for the reason `process.version` is this runtime's own: bun and deno name
   themselves there too. `language`, `languages`, `platform` and

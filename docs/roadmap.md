@@ -30,12 +30,12 @@ compiler tsllvm 0.1.0, surface from node 26.9.0 and bun 1.4.0
 ECMAScript                    736        79           9       45          0       83    952
 Web APIs                      214        17          75      132          0      145    583
 node modules and globals      835        92        1383      167        165      487   3129
-tsllvm: modules              3231       919           0        0          0        0   4150
+tsllvm: modules              3341       919           0        0          0        0   4260
 
-wasm32-wasip1               1593 of 1735 built members compile, 142 refused by name, 0 failed
-wasm32-wasip2               1691 of 1735 built members compile, 44 refused by name, 0 failed
-wasm32-wasip3               1691 of 1735 built members compile, 44 refused by name, 0 failed
-wasm32-wasip1-threads       1612 of 1735 built members compile, 123 refused by name, 0 failed
+wasm32-wasip1               1592 of 1735 built members compile, 143 refused by name, 0 failed
+wasm32-wasip2               1690 of 1735 built members compile, 45 refused by name, 0 failed
+wasm32-wasip3               1690 of 1735 built members compile, 45 refused by name, 0 failed
+wasm32-wasip1-threads       1611 of 1735 built members compile, 124 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -107,6 +107,8 @@ node:wasi                      3 of 5 built
 node:worker_threads           14 of 37 built
 node:zlib                     29 of 358 built
 
+tsllvm:audio                  27 of 27 built
+tsllvm:audio/raw              73 of 73 built
 tsllvm:build                   2 of 2 built
 tsllvm:canvas                 15 of 15 built
 tsllvm:canvas/raw             85 of 85 built
@@ -141,7 +143,8 @@ tsllvm:webgpu                 42 of 42 built
 tsllvm:webgpu/browser          2 of 2 built
 tsllvm:webgpu/raw             90 of 90 built
 tsllvm:window                  1 of 1 built
-tsllvm:window/raw             21 of 21 built
+tsllvm:window/gamepad          5 of 5 built
+tsllvm:window/raw             26 of 26 built
 ```
 
 Six verdicts, and every one but the first is a compile error naming the

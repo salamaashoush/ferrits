@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5016** built
+- **5126** built
 - **1107** declared and refused by name
 - **1467** refused, and not in the API table at all
 - **344** on a type that does not exist here
 - **165** on a module this compiler does not implement
 - **715** known to the checker, no probe could call them
-- 8814 members in all
+- 8924 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -31,9 +31,10 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1593 of 1735 built members compile, 142 refused by name
+### `wasm32-wasip1`: 1592 of 1735 built members compile, 143 refused by name
 
 - `Temporal.Now`, 2: `tsllvm:window`: WASI has no window host
+- `globals`, 1: Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
@@ -51,9 +52,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 1691 of 1735 built members compile, 44 refused by name
+### `wasm32-wasip2`: 1690 of 1735 built members compile, 45 refused by name
 
 - `Temporal.Now`, 2: `tsllvm:window`: WASI has no window host
+- `globals`, 1: Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
 - `node:test`, 7: `tsllvm:window`: WASI has no window host
@@ -63,9 +65,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 1691 of 1735 built members compile, 44 refused by name
+### `wasm32-wasip3`: 1690 of 1735 built members compile, 45 refused by name
 
 - `Temporal.Now`, 2: `tsllvm:window`: WASI has no window host
+- `globals`, 1: Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
 - `node:test`, 7: `tsllvm:window`: WASI has no window host
@@ -75,9 +78,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1612 of 1735 built members compile, 123 refused by name
+### `wasm32-wasip1-threads`: 1611 of 1735 built members compile, 124 refused by name
 
 - `Temporal.Now`, 2: `tsllvm:window`: WASI has no window host
+- `globals`, 1: Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns/promises`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
@@ -686,7 +690,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `Navigator`: 0 of 6 built
 
-6 members, one reason: `NavigatorGPU` has no method `__tsllvm_ledger_probe__`
+6 members, one reason: `Navigator` has no method `__tsllvm_ledger_probe__`
 
 ### `Performance`: 0 of 18 built
 
@@ -3247,6 +3251,12 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ## tsllvm:
 
+### `tsllvm:audio`: 27 of 27 built
+
+
+### `tsllvm:audio/raw`: 73 of 73 built
+
+
 ### `tsllvm:build`: 2 of 2 built
 
 
@@ -4268,7 +4278,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `tsllvm:window`: 1 of 1 built
 
 
-### `tsllvm:window/raw`: 21 of 21 built
+### `tsllvm:window/gamepad`: 5 of 5 built
+
+
+### `tsllvm:window/raw`: 26 of 26 built
 
 
 

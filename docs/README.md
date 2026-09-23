@@ -22,6 +22,8 @@ measurements that decided them.
   transfer/compute paths, ownership and remaining browser-parity work.
 - [Canvas 2D](design/canvas.md): the browser's context over Skia Graphite,
   on the device the WebGPU surface already made.
+- [Web Audio](design/audio.md): the standard's interfaces over an engine
+  held to Chrome's own, two threads and a buffer pool.
 
 ## Design
 

@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 5016,
+      "built": 5126,
       "declared": 1107,
       "undeclared": 1467,
       "no-type": 344,
       "no-module": 165,
       "unclear": 715,
-      "total": 8814
+      "total": 8924
     },
     "realms": {
       "ecmascript": {
@@ -72,13 +72,13 @@
         "total": 3129
       },
       "tsllvm": {
-        "built": 3231,
+        "built": 3341,
         "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 4150
+        "total": 4260
       }
     },
     "editions": {
@@ -141,26 +141,26 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1593,
-        "refused": 142,
+        "built": 1592,
+        "refused": 143,
         "failed": 0,
         "probed": 1735
       },
       "wasm32-wasip2": {
-        "built": 1691,
-        "refused": 44,
+        "built": 1690,
+        "refused": 45,
         "failed": 0,
         "probed": 1735
       },
       "wasm32-wasip3": {
-        "built": 1691,
-        "refused": 44,
+        "built": 1690,
+        "refused": 45,
         "failed": 0,
         "probed": 1735
       },
       "wasm32-wasip1-threads": {
-        "built": 1612,
-        "refused": 123,
+        "built": 1611,
+        "refused": 124,
         "failed": 0,
         "probed": 1735
       }
@@ -17278,10 +17278,10 @@
       ],
       "source": "probe",
       "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
+        "wasm32-wasip1": "refused: Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own",
+        "wasm32-wasip1-threads": "refused: Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own",
+        "wasm32-wasip2": "refused: Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own",
+        "wasm32-wasip3": "refused: Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"
       }
     },
     {
@@ -62157,6 +62157,906 @@
     },
     {
       "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "AnalyserNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "AudioBuffer",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "AudioBufferSourceNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "AudioContext",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "AudioDestinationNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "AudioListener",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "AudioNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "AudioParam",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "AudioScheduledSourceNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "AudioSinkInfo",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "BaseAudioContext",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "BiquadFilterNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "ChannelMergerNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "ChannelSplitterNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "ConstantSourceNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "ConvolverNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "DelayNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "DynamicsCompressorNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "GainNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "IIRFilterNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "OfflineAudioCompletionEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "OfflineAudioContext",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "OscillatorNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "PannerNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "PeriodicWave",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "StereoPannerNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "WaveShaperNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "analyserByteFrequency",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "analyserByteTime",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "analyserFftSize",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "analyserFloatFrequency",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "analyserFloatTime",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "biquadResponse",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "biquadType",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "compressorReduction",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "connect",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "connectParam",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "contextFrame",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "contextId",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "contextLatency",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "contextNew",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "contextQuantum",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "contextRate",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "contextRequest",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "contextState",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "contextTime",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "convolverBuffer",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "dataChannel",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "dataChannels",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "dataCopyFrom",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "dataCopyTo",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "dataLength",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "dataNew",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "dataRate",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "destination",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "deviceOpen",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "deviceProbe",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "disconnect",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "dispatcher",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "iirNew",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "iirResponse",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "listener",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "next",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "nodeChannels",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "nodeId",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "nodeInputs",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "nodeNew",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "nodeOutputs",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "nodeParam",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "nodeStart",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "nodeStop",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "offlineResult",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "offlineResume",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "offlineStart",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "offlineSuspend",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "oscillatorType",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "oscillatorWave",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "pannerSet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramCancel",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramCurve",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramDefault",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramHold",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramInitValue",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramMax",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramMin",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramRamp",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramRate",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramSetRate",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramSetValue",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramSetValueAt",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramTarget",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "paramValue",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "shaperCurve",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "shaperOversample",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "sinkNone",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "sourceBuffer",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "sourceLoop",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "sourceLoopEnd",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "sourceLoopStart",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "waveNew",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
       "group": "tsllvm:build",
       "surface": "tsllvm:build",
       "name": "debug",
@@ -100237,6 +101137,51 @@
     },
     {
       "realm": "tsllvm",
+      "group": "tsllvm:window/gamepad",
+      "surface": "tsllvm:window/gamepad",
+      "name": "Gamepad",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/gamepad",
+      "surface": "tsllvm:window/gamepad",
+      "name": "GamepadButton",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/gamepad",
+      "surface": "tsllvm:window/gamepad",
+      "name": "GamepadEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/gamepad",
+      "surface": "tsllvm:window/gamepad",
+      "name": "GamepadHapticActuator",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/gamepad",
+      "surface": "tsllvm:window/gamepad",
+      "name": "getGamepads",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
       "group": "tsllvm:window/raw",
       "surface": "tsllvm:window/raw",
       "name": "action",
@@ -100294,6 +101239,51 @@
       "group": "tsllvm:window/raw",
       "surface": "tsllvm:window/raw",
       "name": "flags",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "gamepadEffects",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "gamepadId",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "gamepadPoll",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "gamepadRead",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window/raw",
+      "surface": "tsllvm:window/raw",
+      "name": "gamepadRumble",
       "kind": "method",
       "verdict": "built",
       "source": "table"
@@ -103076,7 +104066,7 @@
       "name": "hardwareConcurrency",
       "kind": "accessor",
       "verdict": "no-type",
-      "reason": "`NavigatorGPU` has no method `__tsllvm_ledger_probe__`",
+      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
       "engines": [
         "node"
       ],
@@ -103089,7 +104079,7 @@
       "name": "language",
       "kind": "accessor",
       "verdict": "no-type",
-      "reason": "`NavigatorGPU` has no method `__tsllvm_ledger_probe__`",
+      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
       "engines": [
         "node"
       ],
@@ -103102,7 +104092,7 @@
       "name": "languages",
       "kind": "accessor",
       "verdict": "no-type",
-      "reason": "`NavigatorGPU` has no method `__tsllvm_ledger_probe__`",
+      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
       "engines": [
         "node"
       ],
@@ -103115,7 +104105,7 @@
       "name": "locks",
       "kind": "accessor",
       "verdict": "no-type",
-      "reason": "`NavigatorGPU` has no method `__tsllvm_ledger_probe__`",
+      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
       "engines": [
         "node"
       ],
@@ -103128,7 +104118,7 @@
       "name": "platform",
       "kind": "accessor",
       "verdict": "no-type",
-      "reason": "`NavigatorGPU` has no method `__tsllvm_ledger_probe__`",
+      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
       "engines": [
         "node"
       ],
@@ -103141,7 +104131,7 @@
       "name": "userAgent",
       "kind": "accessor",
       "verdict": "no-type",
-      "reason": "`NavigatorGPU` has no method `__tsllvm_ledger_probe__`",
+      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
       "engines": [
         "node"
       ],

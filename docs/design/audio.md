@@ -1,0 +1,152 @@
+# Web Audio
+
+The Web Audio API, the standard's interfaces as TypeScript in
+`lib/@tsllvm/audio/` over an engine in C in `runtime/audio*.c`. The globals a
+page has are `lib/global/webaudio/`, and `tsllvm:audio` is the same classes
+under a specifier. The pinned IDL is `runtime/vendor/w3c/webaudio.idl`.
+
+## Held to Chrome, because node has none
+
+The contract's reference is node, and node has no Web Audio. The reference
+here is the page, and the gate's `audio` group runs every fixture under
+`tests/audio/` twice: natively under `--rc-check`, and as a module in a
+headless Chrome page with Chrome's own implementation
+(`crates/gate/src/groups/audio/chrome.mjs`). The two outputs are compared line
+by line, numbers to a tolerance a fixture names; without one it is a
+millionth.
+
+That choice decided most of the engine. The standard leaves the rounding to
+the implementation: which frame a start time between two frames lands on, the
+order the float operations of a ramp run in, when a target has converged. So
+the engine is Chrome's algorithms ported rather than the standard's formulas
+written fresh:
+
+- The AudioParam timeline is `audio_param_handler.cc`, event for event,
+  including the render thread clamping events a lagging control clock timed in
+  the past, and a target followed by a ramp rewriting itself as a set value.
+- Chrome's x86 build runs the linear ramp, the target approach and the value
+  curve four frames at a time in SSE float arithmetic, and the oscillator's
+  k-rate kernel with its read position in float. The C does the same
+  operations lane by lane, with `FP_CONTRACT OFF` so no fused multiply-add
+  rounds differently. Porting the scalar path first left an a-rate detune ramp
+  2.7e-4 from the page; the lanes brought it to 3.6e-7.
+- Exponentials and powers are fdlibm's, the copy `runtime/vendor/fdlibm/`
+  already carries for `Math`: V8's `legacy::pow` is exported as
+  `tsi_fdlibm_pow`, which is what Chrome raises an exponential ramp with.
+- Periodic waves are Chrome's band-limited tables, three per octave, made by
+  an inverse FFT of the coefficients. PFFFT is Chromium's copy; Chrome itself
+  has moved to rustfft, and the tables agree to 1e-7.
+
+- Chrome renders with subnormals flushed to zero on the render thread, and
+  so does this, around every quantum; the recursive filters' last bits
+  depend on it, and so does their speed once a tail decays that far.
+- Where Chrome calls the C library (`powf`, `log10f`, `exp`, `sin` in the
+  compressor, `cos` in the analyser's window) this calls the same one, so
+  a page and a program on one machine agree to the bit; where it calls
+  fdlibm this calls fdlibm.
+
+Two places compute the same thing a different way on purpose. The
+WaveShaper's 4x resamplers are direct convolutions where Chrome's larger
+blocks go through an FFT, which is the same sum without the transform's
+rounding. The analyser's FFT is PFFFT where Chrome's is rustfft; the two
+agree to the float transform's rounding, which in the bins that hold signal
+is a ten-thousandth of a decibel.
+
+What the fixtures measure against the page, worst difference per file:
+automation 1.0e-8, oscillators 7.8e-7, sources and mixing 3.9e-7, routing
+and delay 1.2e-7, biquad and IIR filters exact, WaveShaper 5.0e-7,
+compressor 1.8e-7, analyser 1.0e-4 dB, events and exceptions exact.
+
+Where the page and the standard disagree the page wins, and each is named in
+`contract.md`: a buffer's samples are shared with a node playing them rather
+than acquired, and an offline destination's `channelCount` may change.
+
+## Two threads, and the render thread never waits
+
+The standard describes a control thread and a rendering thread, and this is
+that. The control thread is the loop's: every call is validated there and
+throws there, and what it changes is a message. The render thread is SDL's
+device callback for an `AudioContext`, a thread of its own for an
+`OfflineAudioContext`, and a paced thread of its own for a context with
+nowhere to play (`sinkId: { type: "none" }`, or a machine with no device).
+
+- **Messages** go through an unbounded single-producer single-consumer queue.
+  The render thread only moves its cursor; the control thread reuses the nodes
+  the cursor has passed. Neither side waits and the render thread frees
+  nothing.
+- **Parameters** are the one structure both threads read: the timeline is
+  guarded by a spinlock the control thread takes and the render thread only
+  tries, keeping last quantum's value when it finds it held, which is Chrome's
+  answer to the same race. Curves the render thread drops from a timeline are
+  parked for the control thread to free under the lock.
+- **Notices** go back through a lock-free stack of records embedded in what
+  they are about: a node carries the notice that it ended, an edge carries the
+  one that frees it. Pushing allocates nothing. The first push after the stack
+  was empty posts one completion to the loop (`tsi_pool_post`); the loop drains
+  the whole batch.
+- **TypeScript hears back** through one dispatcher closure that captures
+  nothing, registered once, which reads events out of a list by context id.
+  A context with something still owed to it (running, rendering, a promise
+  pending, a source playing) is held in a module-level map, so a program may
+  drop its own reference and still hear `ended`. Nothing in C holds a
+  TypeScript object, so no reference cycle crosses the boundary.
+- **The loop stays up** while a realtime context runs, while an offline one
+  renders and while a request is pending, through `tsi_pool_hold`: a running
+  `AudioContext` keeps a program alive the way an open socket does, and
+  `close()` lets it end.
+
+## The graph, a quantum at a time
+
+Nodes render in the order a depth-first walk of their inputs gives,
+recomputed when a connection changes. An edge back into a node still being
+walked reads what that node made last quantum, which is Chrome's pull model
+meeting a cycle: the node met again answers with the output it already has.
+The standard mutes a cycle without a `DelayNode`; Chrome does not, and the
+page wins (`contract.md`).
+
+Every bus borrows its channels from a per-engine pool, one render quantum
+each with its count in the cache line before it, and gives them back as soon
+as its last reader has read. The next node writes into storage still in
+cache. A unity gain or the destination passes its input's storage through as
+its output with no copy, and an input fed by one connection of the right
+channel count is that connection's storage. A node whose inputs are silent
+and whose tail has run out is not asked to render at all, so an idle graph
+costs almost nothing. "Run out" is Chrome's comparison exactly: the end of
+the last quantum with sound in, plus the node's latency and tail as they
+stand now, before the current time. A WaveShaper's curve that sounds at
+zero is a tail with no end, and its oversampling a latency.
+
+A node goes when the program has let go of it, nothing is connected into it,
+and it is not a source still playing or a processor still sounding its tail.
+The render thread unlinks it and sends it back as a notice; the control
+thread frees it.
+
+## What links what
+
+Six units, split so a program pays for what it reaches. `audio_data.c` is an
+`AudioBuffer`'s samples and the counted handle, and needs no context and no
+loop. `audio.c` is the engine and owns the loop. `audio_param.c`,
+`audio_nodes.c` and `audio_wave.c` are the timeline, the processors and the
+periodic waves. `audio_device.c` is SDL, reached only by an `AudioContext`,
+so an offline render links no SDL; the driver links SDL where the module
+names `ts_audio_device_`. SDL's audio subsystem is counted: the device a
+context opens holds the reference the probe for its rate took, and closing
+the context gives it back.
+
+## What is left
+
+Built: `AudioContext` and `OfflineAudioContext` with suspend, resume and
+close, `AudioBuffer`, `AudioParam` with every automation, `GainNode`,
+`OscillatorNode`, `PeriodicWave`, `ConstantSourceNode`,
+`AudioBufferSourceNode`, `BiquadFilterNode`, `IIRFilterNode`, `DelayNode`,
+`StereoPannerNode`, `ChannelSplitterNode`, `ChannelMergerNode`,
+`WaveShaperNode`, `DynamicsCompressorNode`, `AnalyserNode`, the destination
+and the listener's parameters.
+
+Next, in order: `ConvolverNode`; `PannerNode` with equal-power and HRTF;
+`decodeAudioData` over WAV, MP3, FLAC, Vorbis and Opus; `ScriptProcessorNode`
+and `AudioWorklet`; `startRendering(chunkSize)` and unbounded offline length;
+`setSinkId` and `AudioPlaybackStats`. The media element and media stream
+nodes need an element and a stream this runtime does not have. The IDL
+coverage check owns an interface once all of it is built, so its list is
+this section read the other way.
