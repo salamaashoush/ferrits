@@ -1,3 +1,14 @@
+// A WebGPU canvas over a native window: the surface Dawn presents to, sized
+// and configured the way the standard's `GPUCanvasContext` is. The one part of
+// WebGPU that names SDL, which is why it is not in `webgpu.c`
+// (`webgpu_native.h` says why that matters).
+#if !defined(TS_BROWSER) && !defined(__wasi__)
+
+#include "webgpu_native.h"
+#include "except.h"
+#include "text.h"
+#include "webgpu_enums.h"
+#include "webgpu_records.h"
 #include "window_client.h"
 #include <SDL3/SDL_metal.h>
 
@@ -34,7 +45,7 @@ static void gpu_canvas_advance(GpuCanvas *canvas) {
 }
 
 static GpuCanvas *gpu_canvas_require(TsGpuValue *value, bool open) {
-  require_gpu(value, TSI_GPU_CANVAS);
+  tsi_gpu_require(value, TSI_GPU_CANVAS);
   if (!value->canvas) tsi_throw_dom("InvalidStateError", "WebGPU canvas has been released");
   if (open && !tsi_window_is_open(value->canvas->window))
     tsi_throw_dom("InvalidStateError", "The WebGPU window is closed");
@@ -47,8 +58,8 @@ static void gpu_canvas_expire(GpuCanvas *canvas) {
   canvas->current = NULL;
   canvas->presentable = false;
   if (current) {
-    gpu.TextureDestroy(current);
-    gpu.TextureRelease(current);
+    tsi_gpu.TextureDestroy(current);
+    tsi_gpu.TextureRelease(current);
   }
   gpu_canvas_advance(canvas);
 }
@@ -95,7 +106,7 @@ static WGPUSurface gpu_canvas_surface(TsGpuValue *instance, GpuCanvas *canvas) {
     SDL_SetError("The WebGPU window closed while creating its surface");
     return NULL;
   }
-  return gpu.InstanceCreateSurface(instance->handle.instance, &descriptor);
+  return tsi_gpu.InstanceCreateSurface(instance->handle.instance, &descriptor);
 }
 
 static bool gpu_canvas_pixels(GpuCanvas *canvas, uint32_t *width, uint32_t *height) {
@@ -107,8 +118,8 @@ static bool gpu_canvas_pixels(GpuCanvas *canvas, uint32_t *width, uint32_t *heig
 }
 
 static void gpu_canvas_apply(GpuCanvas *canvas) {
-  gpu.SurfaceUnconfigure(canvas->surface);
-  gpu.SurfaceConfigure(canvas->surface, &canvas->configuration);
+  tsi_gpu.SurfaceUnconfigure(canvas->surface);
+  tsi_gpu.SurfaceConfigure(canvas->surface, &canvas->configuration);
   canvas->reconfigure = false;
 }
 
@@ -148,7 +159,7 @@ static double gpu_canvas_present(void *context) {
   if (canvas) {
     if (canvas->presentable && canvas->device && !canvas->device->destroyed &&
         tsi_window_is_open(canvas->window))
-      (void)gpu.SurfacePresent(canvas->surface);
+      (void)tsi_gpu.SurfacePresent(canvas->surface);
     gpu_canvas_expire(canvas);
   }
   ts_gpu_drop(value);
@@ -156,13 +167,13 @@ static double gpu_canvas_present(void *context) {
 }
 
 TsGpuValue *ts_gpu_canvas(TsGpuValue *instance, double window_id) {
-  require_gpu(instance, TSI_GPU_INSTANCE);
+  tsi_gpu_require(instance, TSI_GPU_INSTANCE);
   TsiWindow *window = tsi_window_acquire_id(window_id);
   if (SDL_GetWindowFlags(tsi_window_sdl(window)) & SDL_WINDOW_OPENGL) {
     tsi_window_release(window);
     tsi_throw_dom("InvalidStateError", "An OpenGL window cannot acquire a WebGPU context");
   }
-  TsGpuValue *value = new_gpu(TSI_GPU_CANVAS, instance);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_CANVAS, instance);
   GpuCanvas *canvas = tsi_bump_k(sizeof(*canvas), TS_K_MISC);
   *canvas = (GpuCanvas){.window = window, .window_id = window_id};
   value->canvas = canvas;
@@ -185,7 +196,7 @@ TsGpuValue *ts_gpu_canvas(TsGpuValue *instance, double window_id) {
 void ts_gpu_canvas_unconfigure(TsGpuValue *value) {
   GpuCanvas *canvas = gpu_canvas_require(value, false);
   gpu_canvas_expire(canvas);
-  if (canvas->device) gpu.SurfaceUnconfigure(canvas->surface);
+  if (canvas->device) tsi_gpu.SurfaceUnconfigure(canvas->surface);
   TsGpuValue *device = canvas->device;
   canvas->device = NULL;
   if (canvas->view_formats) tsi_bump_free(canvas->view_formats, canvas->view_formats_bytes);
@@ -217,16 +228,16 @@ TsGpuValue *ts_gpu_canvas_texture(TsGpuValue *value) {
   gpu_canvas_resize(canvas);
   if (!canvas->current) {
     WGPUSurfaceTexture acquired = WGPU_SURFACE_TEXTURE_INIT;
-    gpu.SurfaceGetCurrentTexture(canvas->surface, &acquired);
+    tsi_gpu.SurfaceGetCurrentTexture(canvas->surface, &acquired);
     if (acquired.status == WGPUSurfaceGetCurrentTextureStatus_Outdated) {
-      if (acquired.texture) gpu.TextureRelease(acquired.texture);
+      if (acquired.texture) tsi_gpu.TextureRelease(acquired.texture);
       acquired = WGPU_SURFACE_TEXTURE_INIT;
       uint32_t width, height;
       if (gpu_canvas_pixels(canvas, &width, &height)) {
         canvas->configuration.width = width;
         canvas->configuration.height = height;
         gpu_canvas_apply(canvas);
-        gpu.SurfaceGetCurrentTexture(canvas->surface, &acquired);
+        tsi_gpu.SurfaceGetCurrentTexture(canvas->surface, &acquired);
       }
     }
     canvas->acquisition_status = acquired.status;
@@ -236,7 +247,7 @@ TsGpuValue *ts_gpu_canvas_texture(TsGpuValue *value) {
     canvas->reconfigure = acquired.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal;
     if (canvas->presentable) canvas->current = acquired.texture;
     else {
-      if (acquired.texture) gpu.TextureRelease(acquired.texture);
+      if (acquired.texture) tsi_gpu.TextureRelease(acquired.texture);
       WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
       descriptor.dimension = WGPUTextureDimension_2D;
       descriptor.format = canvas->configuration.format;
@@ -244,7 +255,7 @@ TsGpuValue *ts_gpu_canvas_texture(TsGpuValue *value) {
       descriptor.size = (WGPUExtent3D){canvas->configuration.width, canvas->configuration.height, 1};
       descriptor.viewFormatCount = canvas->configuration.viewFormatCount;
       descriptor.viewFormats = canvas->configuration.viewFormats;
-      canvas->current = gpu.DeviceCreateErrorTexture(canvas->device->handle.device, &descriptor);
+      canvas->current = tsi_gpu.DeviceCreateErrorTexture(canvas->device->handle.device, &descriptor);
     }
     if (!canvas->current) tsi_throw_dom("OperationError", "Dawn did not return a surface texture");
     if (!canvas->present) {
@@ -259,8 +270,8 @@ TsGpuValue *ts_gpu_canvas_texture(TsGpuValue *value) {
     }
     tsi_loop_source_schedule(canvas->present, 0);
   }
-  gpu.TextureAddRef(canvas->current);
-  TsGpuValue *texture = new_gpu(TSI_GPU_TEXTURE, value);
+  tsi_gpu.TextureAddRef(canvas->current);
+  TsGpuValue *texture = tsi_gpu_new(TSI_GPU_TEXTURE, value);
   texture->handle.texture = canvas->current;
   texture->resource_device = canvas->device;
   texture->destroy_notify = gpu_canvas_texture_destroyed;
@@ -301,7 +312,7 @@ static void gpu_canvas_work_done(WGPUQueueWorkDoneStatus status, WGPUStringView 
   GpuPending *pending = retired->pending;
   retired->pending = NULL;
   tsi_promise_settle_void(pending->promise);
-  finish_pending(pending);
+  tsi_gpu_finish_pending(pending);
   if (status == WGPUQueueWorkDoneStatus_Success || retired->device->destroyed)
     gpu_canvas_finish_retirement(retired);
   else gpu_canvas_retired(retired);
@@ -310,7 +321,7 @@ static void gpu_canvas_work_done(WGPUQueueWorkDoneStatus status, WGPUStringView 
 static void gpu_canvas_retire_surface(GpuCanvas *canvas) {
   WGPUSurface surface = canvas->surface;
   canvas->surface = NULL;
-  if (surface) gpu.SurfaceRelease(surface);
+  if (surface) tsi_gpu.SurfaceRelease(surface);
   TsGpuValue *device = canvas->surface_device;
   canvas->surface_device = NULL;
   if (!device) return;
@@ -319,24 +330,24 @@ static void gpu_canvas_retire_surface(GpuCanvas *canvas) {
   *retired = (GpuCanvasRetired){.canvas = canvas, .device = device};
   canvas->retiring++;
   WGPUFutureWaitInfo lost = WGPU_FUTURE_WAIT_INFO_INIT;
-  lost.future = gpu.DeviceGetLostFuture(device->handle.device);
-  WGPUWaitStatus status = gpu.InstanceWaitAny(device->instance->handle.instance, 1, &lost, 0);
+  lost.future = tsi_gpu.DeviceGetLostFuture(device->handle.device);
+  WGPUWaitStatus status = tsi_gpu.InstanceWaitAny(device->instance->handle.instance, 1, &lost, 0);
   if (status != WGPUWaitStatus_TimedOut || lost.completed) {
     gpu_canvas_retired(retired);
     return;
   }
   TsPromise *promise = tsi_promise_for_void();
-  retired->pending = pending_gpu(device, promise);
+  retired->pending = tsi_gpu_pending(device, promise);
   ts_promise_drop(promise);
-  WGPUQueue queue = gpu.DeviceGetQueue(device->handle.device);
+  WGPUQueue queue = tsi_gpu.DeviceGetQueue(device->handle.device);
   // Vulkan retires the surface at the pending serial, not the last submitted one.
-  gpu.QueueSubmit(queue, 0, NULL);
+  tsi_gpu.QueueSubmit(queue, 0, NULL);
   WGPUQueueWorkDoneCallbackInfo callback = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
   callback.mode = WGPUCallbackMode_AllowProcessEvents;
   callback.callback = gpu_canvas_work_done;
   callback.userdata1 = retired;
-  gpu.QueueOnSubmittedWorkDone(queue, callback);
-  gpu.QueueRelease(queue);
+  tsi_gpu.QueueOnSubmittedWorkDone(queue, callback);
+  tsi_gpu.QueueRelease(queue);
 }
 
 static void gpu_canvas_device_destroyed(TsGpuValue *device) {
@@ -368,14 +379,14 @@ static void gpu_canvas_drop(TsGpuValue *value) {
 
 void ts_gpu_canvas_configure(TsGpuValue *value, TsRecGPUCanvasConfigurationRaw *input) {
   GpuCanvas *canvas = gpu_canvas_require(value, true);
-  require_gpu(input->device, TSI_GPU_DEVICE);
+  tsi_gpu_require(input->device, TSI_GPU_DEVICE);
   WGPUTextureFormat format = tsi_gpu_texture_format(input->format);
   WGPUCompositeAlphaMode alpha = tsi_gpu_canvas_alpha_mode(input->alphaMode);
   WGPUToneMappingMode tone = tsi_gpu_canvas_tone_mapping_mode(input->toneMappingMode);
-  uint32_t usage = gpu_flags(input->usage);
-  if (!gpu_text_is(input->colorSpace, "srgb") && !gpu_text_is(input->colorSpace, "display-p3"))
+  uint32_t usage = tsi_gpu_flags(input->usage);
+  if (!tsi_gpu_text_is(input->colorSpace, "srgb") && !tsi_gpu_text_is(input->colorSpace, "display-p3"))
     tsi_throw_named("TypeError", "Invalid PredefinedColorSpace");
-  if (!gpu_text_is(input->colorSpace, "srgb") || tone != WGPUToneMappingMode_Standard)
+  if (!tsi_gpu_text_is(input->colorSpace, "srgb") || tone != WGPUToneMappingMode_Standard)
     tsi_throw_dom("NotSupportedError", "Pinned Dawn rejects SurfaceColorManagement; nondefault canvas color management is unavailable");
   if (format != WGPUTextureFormat_BGRA8Unorm && format != WGPUTextureFormat_RGBA8Unorm &&
       format != WGPUTextureFormat_RGBA16Float)
@@ -388,13 +399,13 @@ void ts_gpu_canvas_configure(TsGpuValue *value, TsRecGPUCanvasConfigurationRaw *
       (uint64_t)formats->len > SIZE_MAX / sizeof(WGPUTextureFormat))
     tsi_throw_named("TypeError", "Invalid canvas viewFormats array");
   for (int64_t i = 0; i < formats->len; i++)
-    (void)tsi_gpu_texture_format(gpu_array_string(formats, i));
+    (void)tsi_gpu_texture_format(tsi_gpu_array_string(formats, i));
   if (!canvas->surface) {
     canvas->surface = gpu_canvas_surface(value->parent, canvas);
     if (!canvas->surface) tsi_throw_dom("NotSupportedError", "Cannot recreate the native WebGPU surface");
   }
   WGPUSurfaceCapabilities capabilities = WGPU_SURFACE_CAPABILITIES_INIT;
-  WGPUStatus status = gpu.SurfaceGetCapabilities(canvas->surface,
+  WGPUStatus status = tsi_gpu.SurfaceGetCapabilities(canvas->surface,
       input->device->parent->handle.adapter, &capabilities);
   bool supported_format = false, supported_alpha = false, supported_present = false;
   for (size_t i = 0; i < capabilities.formatCount; i++)
@@ -403,7 +414,7 @@ void ts_gpu_canvas_configure(TsGpuValue *value, TsRecGPUCanvasConfigurationRaw *
     if (capabilities.alphaModes[i] == alpha) supported_alpha = true;
   for (size_t i = 0; i < capabilities.presentModeCount; i++)
     if (capabilities.presentModes[i] == WGPUPresentMode_Fifo) supported_present = true;
-  gpu.SurfaceCapabilitiesFreeMembers(capabilities);
+  tsi_gpu.SurfaceCapabilitiesFreeMembers(capabilities);
   if (status != WGPUStatus_Success || !supported_format || !supported_alpha || !supported_present)
     tsi_throw_dom("NotSupportedError", "The native surface does not support the requested canvas format, alpha mode, or FIFO presentation");
   uint32_t width, height;
@@ -412,7 +423,7 @@ void ts_gpu_canvas_configure(TsGpuValue *value, TsRecGPUCanvasConfigurationRaw *
   size_t bytes = (size_t)formats->len * sizeof(WGPUTextureFormat);
   WGPUTextureFormat *view_formats = bytes ? tsi_bump_k(bytes, TS_K_MISC) : NULL;
   for (int64_t i = 0; i < formats->len; i++)
-    view_formats[i] = tsi_gpu_texture_format(gpu_array_string(formats, i));
+    view_formats[i] = tsi_gpu_texture_format(tsi_gpu_array_string(formats, i));
   bool new_device = canvas->surface_device && canvas->surface_device != input->device;
   ts_gpu_dup(input->device);
   ts_gpu_canvas_unconfigure(value);
@@ -444,5 +455,7 @@ void ts_gpu_canvas_configure(TsGpuValue *value, TsRecGPUCanvasConfigurationRaw *
   canvas->configuration.viewFormatCount = (size_t)formats->len;
   canvas->configuration.alphaMode = alpha;
   canvas->configuration.presentMode = WGPUPresentMode_Fifo;
-  gpu.SurfaceConfigure(canvas->surface, &canvas->configuration);
+  tsi_gpu.SurfaceConfigure(canvas->surface, &canvas->configuration);
 }
+
+#endif

@@ -103,7 +103,14 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("GPUUncapturedErrorEvent", "lib/global/webgpu/index.ts"),
     ("GPUValidationError", "lib/global/webgpu/index.ts"),
     ("WGSLLanguageFeatures", "lib/global/webgpu/index.ts"),
-    ("navigator", "lib/global/webgpu/index.ts"),
+    // Node's `navigator`, with WebGPU's entry point and the Gamepad API on
+    // it, and the gamepad classes a page has as globals.
+    ("navigator", "lib/global/navigator/index.ts"),
+    ("Navigator", "lib/global/navigator/index.ts"),
+    ("Gamepad", "lib/global/navigator/index.ts"),
+    ("GamepadButton", "lib/global/navigator/index.ts"),
+    ("GamepadEvent", "lib/global/navigator/index.ts"),
+    ("GamepadHapticActuator", "lib/global/navigator/index.ts"),
     // The Geometry Interfaces, which a page has as globals and which the 2D
     // context's `getTransform` answers one of. `tsllvm:geometry` is the same
     // classes under a specifier.

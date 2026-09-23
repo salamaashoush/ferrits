@@ -39,5 +39,14 @@ members! {
         fn textInput(Num, Bool, Num, Num, Num, Num, Num) -> Void = Lower::Rt("ts_window_text_input", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
         fn readClipboard(Num) -> (Promise<Str>) = Lower::Rt("ts_window_read_clipboard", &[At(0)]);
         fn writeClipboard(Num, Str) -> (Promise<Void>) = Lower::Rt("ts_window_write_clipboard", &[At(0), At(1)]);
+        // The Gamepad API's pads, read when asked. `gamepadRead` fills the
+        // array with one pad's state in the layout `runtime/window_gamepad.c`
+        // describes and answers whether a pad holds that index.
+        fn gamepadPoll() -> Num = Lower::Rt("ts_window_gamepad_poll", &[]);
+        fn gamepadRead(Num, (Prim<F64>)) -> Bool = Lower::Rt("ts_window_gamepad_read", &[At(0), At(1)]);
+        fn gamepadId(Num) -> Str = Lower::Rt("ts_window_gamepad_id", &[At(0)]);
+        fn gamepadEffects(Num) -> Num = Lower::Rt("ts_window_gamepad_effects", &[At(0)]);
+        fn gamepadRumble(Num, Bool, Num, Num, Num, Num, Num) -> Bool =
+            Lower::Rt("ts_window_gamepad_rumble", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
     }
 }

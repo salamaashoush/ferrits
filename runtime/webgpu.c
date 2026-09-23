@@ -7,7 +7,7 @@
 #include "text.h"
 #include "webgpu_enums.h"
 #include "webgpu_records.h"
-#include "vendor/dawn/include/dawn/webgpu.h"
+#include "webgpu_native.h"
 
 #include <dlfcn.h>
 #include <math.h>
@@ -16,69 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define GPU_PROCS(X) \
-  X(CreateInstance) X(HasInstanceFeature) X(InstanceRelease) X(InstanceProcessEvents) \
-  X(InstanceRequestAdapter) X(AdapterRelease) X(AdapterGetInfo) \
-  X(AdapterInfoFreeMembers) X(AdapterHasFeature) X(AdapterRequestDevice) X(DeviceRelease) \
-  X(DeviceDestroy) X(DeviceGetQueue) X(DeviceCreateBuffer) \
-  X(DeviceCreateCommandEncoder) X(DevicePushErrorScope) X(DevicePopErrorScope) \
-  X(DeviceSetLabel) X(QueueRelease) X(QueueSetLabel) X(QueueWriteBuffer) \
-  X(QueueSubmit) X(QueueOnSubmittedWorkDone) X(BufferRelease) X(BufferDestroy) \
-  X(BufferSetLabel) X(BufferGetSize) X(BufferGetUsage) X(BufferGetMapState) \
-  X(BufferMapAsync) X(BufferGetMappedRange) X(BufferGetConstMappedRange) \
-  X(BufferUnmap) X(CommandEncoderRelease) X(CommandEncoderSetLabel) \
-  X(CommandEncoderCopyBufferToBuffer) X(CommandEncoderFinish) \
-  X(CommandBufferRelease) X(CommandBufferSetLabel) \
-  X(DeviceCreateShaderModule) X(ShaderModuleRelease) X(ShaderModuleSetLabel) \
-  X(DeviceCreateComputePipeline) X(ComputePipelineRelease) X(ComputePipelineSetLabel) \
-  X(ComputePipelineGetBindGroupLayout) X(BindGroupLayoutRelease) X(BindGroupLayoutSetLabel) \
-  X(DeviceCreateBindGroup) X(BindGroupRelease) X(BindGroupSetLabel) \
-  X(CommandEncoderBeginComputePass) X(ComputePassEncoderRelease) X(ComputePassEncoderSetLabel) \
-  X(ComputePassEncoderSetPipeline) X(ComputePassEncoderSetBindGroup) \
-  X(ComputePassEncoderDispatchWorkgroups) X(ComputePassEncoderDispatchWorkgroupsIndirect) \
-  X(ComputePassEncoderEnd) \
-  X(DeviceCreateTexture) X(TextureRelease) X(TextureSetLabel) X(TextureDestroy) \
-  X(TextureCreateView) X(TextureCreateErrorView) X(TextureViewRelease) X(TextureViewSetLabel) \
-  X(TextureGetWidth) X(TextureGetHeight) X(TextureGetDepthOrArrayLayers) \
-  X(TextureGetMipLevelCount) X(TextureGetSampleCount) X(TextureGetUsage) \
-  X(TextureGetDimension) X(TextureGetFormat) X(TextureGetTextureBindingViewDimension) \
-  X(DeviceCreateSampler) X(SamplerRelease) X(SamplerSetLabel) \
-  X(CommandEncoderCopyBufferToTexture) X(CommandEncoderCopyTextureToBuffer) \
-  X(CommandEncoderCopyTextureToTexture) X(QueueWriteTexture) \
-  X(DeviceInjectError) X(CommandEncoderInjectValidationError) \
-  X(DeviceCreateRenderPipeline) X(RenderPipelineRelease) X(RenderPipelineSetLabel) X(RenderPipelineGetBindGroupLayout) \
-  X(CommandEncoderBeginRenderPass) X(RenderPassEncoderRelease) X(RenderPassEncoderSetLabel) \
-  X(DeviceCreateRenderBundleEncoder) X(RenderBundleEncoderRelease) X(RenderBundleEncoderSetLabel) \
-  X(RenderBundleEncoderFinish) X(RenderBundleRelease) X(RenderBundleSetLabel) \
-  X(RenderPassEncoderSetPipeline) X(RenderPassEncoderSetBindGroup) X(RenderPassEncoderSetVertexBuffer) \
-  X(RenderPassEncoderSetIndexBuffer) X(RenderPassEncoderDraw) X(RenderPassEncoderDrawIndexed) \
-  X(RenderPassEncoderDrawIndirect) X(RenderPassEncoderDrawIndexedIndirect) X(RenderPassEncoderSetViewport) \
-  X(RenderPassEncoderSetScissorRect) X(RenderPassEncoderSetBlendConstant) X(RenderPassEncoderSetStencilReference) \
-  X(RenderPassEncoderBeginOcclusionQuery) X(RenderPassEncoderEndOcclusionQuery) X(RenderPassEncoderExecuteBundles) \
-  X(RenderPassEncoderEnd) X(RenderPassEncoderPushDebugGroup) X(RenderPassEncoderPopDebugGroup) X(RenderPassEncoderInsertDebugMarker) \
-  X(RenderBundleEncoderSetPipeline) X(RenderBundleEncoderSetBindGroup) X(RenderBundleEncoderSetVertexBuffer) \
-  X(RenderBundleEncoderSetIndexBuffer) X(RenderBundleEncoderDraw) X(RenderBundleEncoderDrawIndexed) \
-  X(RenderBundleEncoderDrawIndirect) X(RenderBundleEncoderDrawIndexedIndirect) \
-  X(RenderBundleEncoderPushDebugGroup) X(RenderBundleEncoderPopDebugGroup) X(RenderBundleEncoderInsertDebugMarker) \
-  X(CommandEncoderClearBuffer) X(CommandEncoderResolveQuerySet) X(CommandEncoderPushDebugGroup) \
-  X(CommandEncoderPopDebugGroup) X(CommandEncoderInsertDebugMarker) \
-  X(ComputePassEncoderPushDebugGroup) X(ComputePassEncoderPopDebugGroup) X(ComputePassEncoderInsertDebugMarker) \
-  X(DeviceCreateQuerySet) X(QuerySetRelease) X(QuerySetSetLabel) X(QuerySetDestroy) X(QuerySetGetType) X(QuerySetGetCount) \
-  X(DeviceCreatePipelineLayout) X(PipelineLayoutRelease) X(PipelineLayoutSetLabel) \
-  X(AdapterGetFeatures) X(DeviceGetFeatures) X(SupportedFeaturesFreeMembers) \
-  X(AdapterGetLimits) X(DeviceGetLimits) X(InstanceGetWGSLLanguageFeatures) X(SupportedWGSLLanguageFeaturesFreeMembers) \
-  X(InstanceCreateSurface) X(SurfaceGetCapabilities) X(SurfaceConfigure) X(SurfaceUnconfigure) \
-  X(SurfaceGetCurrentTexture) X(SurfacePresent) X(SurfaceRelease) X(SurfaceCapabilitiesFreeMembers) \
-  X(TextureAddRef) X(DeviceCreateErrorTexture) X(DeviceGetLostFuture) X(InstanceWaitAny) X(DeviceTick) \
-  X(ShaderModuleGetCompilationInfo) X(DeviceCreateRenderPipelineAsync) X(DeviceCreateComputePipelineAsync) \
-  X(DeviceCreateBindGroupLayout) X(ComputePassEncoderSetImmediates) \
-  X(RenderPassEncoderSetImmediates) X(RenderBundleEncoderSetImmediates)
-
-static struct {
-#define GPU_MEMBER(name) WGPUProc##name name;
-  GPU_PROCS(GPU_MEMBER)
-#undef GPU_MEMBER
-} gpu;
+TsiGpuProcs tsi_gpu;
 static pthread_once_t gpu_once = PTHREAD_ONCE_INIT;
 static const char *gpu_load_error;
 
@@ -99,21 +37,18 @@ static void load_gpu(void) {
   }
 #define GPU_LOAD(name) do { \
     WGPUProc proc = get_proc((WGPUStringView){"wgpu" #name, WGPU_STRLEN}); \
-    static_assert(sizeof(proc) == sizeof(gpu.name)); \
+    static_assert(sizeof(proc) == sizeof(tsi_gpu.name)); \
     if (!proc) { gpu_load_error = "Dawn is missing wgpu" #name; return; } \
-    memcpy(&gpu.name, &proc, sizeof(proc)); \
+    memcpy(&tsi_gpu.name, &proc, sizeof(proc)); \
   } while (0);
   GPU_PROCS(GPU_LOAD)
 #undef GPU_LOAD
 }
 
-typedef struct GpuPending GpuPending;
-typedef struct GpuRange GpuRange;
-typedef struct GpuCanvas GpuCanvas;
 // What a device answers `lost` with, filled by Dawn's callback whether the
 // program has asked for the promise yet or not: the loss is the device's and
 // happens once, and `ts_gpu_device_lost` may be called before or after it.
-typedef struct {
+struct GpuLost {
   TsPromise *signal;
   TsGpuValue *owner;
   TsString *reason;
@@ -133,60 +68,10 @@ typedef struct {
   // reports the loss in a turn or two, while a device that may never be lost
   // is not a reason to keep a program alive.
   bool pumping;
-} GpuLost;
+};
 
 static void gpu_lost_release(GpuLost *state);
 static void gpu_lost_pump(TsGpuValue *device, bool on);
-
-struct TsGpuValue {
-  int32_t rc;
-  int32_t kind;
-  TsiGpuKind type;
-  TsGpuValue *parent;
-  TsGpuValue *instance;
-  TsGpuValue *resource_device;
-  GpuCanvas *canvas;
-  GpuLost *lost;
-  bool destroyed;
-  void (*cleanup)(TsGpuValue *);
-  void (*destroy_notify)(TsGpuValue *);
-  union {
-    WGPUInstance instance;
-    WGPUAdapter adapter;
-    WGPUDevice device;
-    WGPUQueue queue;
-    WGPUBuffer buffer;
-    WGPUCommandEncoder encoder;
-    WGPUCommandBuffer commands;
-    WGPUShaderModule shader;
-    WGPUComputePipeline compute_pipeline;
-    WGPUBindGroupLayout bind_group_layout;
-    WGPUBindGroup bind_group;
-    WGPUComputePassEncoder compute_pass;
-    WGPUTexture texture;
-    WGPUTextureView texture_view;
-    WGPUSampler sampler;
-    WGPURenderPipeline render_pipeline;
-    WGPURenderPassEncoder render_pass;
-    WGPURenderBundleEncoder bundle_encoder;
-    WGPURenderBundle bundle;
-    WGPUQuerySet query_set;
-    WGPUPipelineLayout pipeline_layout;
-  } handle;
-  TsiLoopSource *source;
-  size_t pending;
-  GpuPending *map;
-  GpuRange *ranges;
-  TsGpuValue *buffers;
-  TsGpuValue *buffer_next;
-  TsGpuValue *buffer_previous;
-};
-
-
-struct GpuPending {
-  TsGpuValue *owner;
-  TsPromise *promise;
-};
 
 struct GpuRange {
   GpuRange *next;
@@ -198,7 +83,7 @@ struct GpuRange {
 
 static const char gpu_detach_key;
 
-static void require_gpu(TsGpuValue *value, TsiGpuKind type) {
+void tsi_gpu_require(TsGpuValue *value, TsiGpuKind type) {
   if (!value || value == tsi_null || value->kind != TS_OBJ_GPU || value->type != type)
     tsi_throw_named("TypeError", "Invalid WebGPU receiver");
 }
@@ -221,7 +106,7 @@ static uint64_t gpu_integer(double value) {
   return (uint64_t)value;
 }
 
-static uint32_t gpu_flags(double value) {
+uint32_t tsi_gpu_flags(double value) {
   if (!(value > -1.0 && value < 0x1p32))
     tsi_throw_named("TypeError", "WebGPU flags are outside the unsigned 32-bit range");
   return (uint32_t)value;
@@ -231,7 +116,7 @@ static WGPUStringView gpu_label(TsString *label) {
   return (WGPUStringView){tsi_bytes(label), (size_t)label->len};
 }
 
-static bool gpu_text_is(TsString *text, const char *value) {
+bool tsi_gpu_text_is(TsString *text, const char *value) {
   size_t n = strlen(value);
   return (uint64_t)text->len == n && memcmp(tsi_bytes(text), value, n) == 0;
 }
@@ -256,7 +141,7 @@ static void reject_gpu(TsPromise *promise, const char *name, WGPUStringView mess
   tsi_promise_reject_owned(promise, error);
 }
 
-static TsGpuValue *new_gpu(TsiGpuKind type, TsGpuValue *parent) {
+TsGpuValue *tsi_gpu_new(TsiGpuKind type, TsGpuValue *parent) {
   TsGpuValue *value = tsi_bump_k(sizeof(*value), TS_K_MISC);
   *value = (TsGpuValue){.rc = 1, .kind = TS_OBJ_GPU, .type = type, .parent = parent};
   value->instance = parent ? parent->instance : value;
@@ -297,9 +182,9 @@ __attribute__((noinline)) static void gpu_free(TsGpuValue *value) {
   switch (value->type) {
     case TSI_GPU_INSTANCE:
       tsi_loop_source_remove(value->source);
-      gpu.InstanceRelease(value->handle.instance);
+      tsi_gpu.InstanceRelease(value->handle.instance);
       break;
-    case TSI_GPU_ADAPTER: gpu.AdapterRelease(value->handle.adapter); break;
+    case TSI_GPU_ADAPTER: tsi_gpu.AdapterRelease(value->handle.adapter); break;
     case TSI_GPU_DEVICE:
       // The poll this device asked for goes back before the state does, or
       // the loop keeps a reference to work nothing will report.
@@ -307,9 +192,9 @@ __attribute__((noinline)) static void gpu_free(TsGpuValue *value) {
       if (value->lost) value->lost->owner = NULL;
       gpu_lost_release(value->lost);
       value->lost = NULL;
-      gpu.DeviceRelease(value->handle.device);
+      tsi_gpu.DeviceRelease(value->handle.device);
       break;
-    case TSI_GPU_QUEUE: gpu.QueueRelease(value->handle.queue); break;
+    case TSI_GPU_QUEUE: tsi_gpu.QueueRelease(value->handle.queue); break;
     case TSI_GPU_BUFFER:
       if (value->buffer_previous) value->buffer_previous->buffer_next = value->buffer_next;
       else parent->buffers = value->buffer_next;
@@ -319,24 +204,24 @@ __attribute__((noinline)) static void gpu_free(TsGpuValue *value) {
         value->ranges = range->next;
         tsi_bump_free(range, sizeof(*range));
       }
-      gpu.BufferRelease(value->handle.buffer);
+      tsi_gpu.BufferRelease(value->handle.buffer);
       break;
-    case TSI_GPU_ENCODER: gpu.CommandEncoderRelease(value->handle.encoder); break;
-    case TSI_GPU_COMMANDS: gpu.CommandBufferRelease(value->handle.commands); break;
-    case TSI_GPU_SHADER: gpu.ShaderModuleRelease(value->handle.shader); break;
-    case TSI_GPU_COMPUTE_PIPELINE: gpu.ComputePipelineRelease(value->handle.compute_pipeline); break;
-    case TSI_GPU_BIND_GROUP_LAYOUT: gpu.BindGroupLayoutRelease(value->handle.bind_group_layout); break;
-    case TSI_GPU_BIND_GROUP: gpu.BindGroupRelease(value->handle.bind_group); break;
-    case TSI_GPU_COMPUTE_PASS: gpu.ComputePassEncoderRelease(value->handle.compute_pass); break;
-    case TSI_GPU_TEXTURE: gpu.TextureRelease(value->handle.texture); break;
-    case TSI_GPU_TEXTURE_VIEW: gpu.TextureViewRelease(value->handle.texture_view); break;
-    case TSI_GPU_SAMPLER: gpu.SamplerRelease(value->handle.sampler); break;
-    case TSI_GPU_RENDER_PIPELINE: gpu.RenderPipelineRelease(value->handle.render_pipeline); break;
-    case TSI_GPU_RENDER_PASS: gpu.RenderPassEncoderRelease(value->handle.render_pass); break;
-    case TSI_GPU_BUNDLE_ENCODER: gpu.RenderBundleEncoderRelease(value->handle.bundle_encoder); break;
-    case TSI_GPU_BUNDLE: gpu.RenderBundleRelease(value->handle.bundle); break;
-    case TSI_GPU_QUERY_SET: gpu.QuerySetRelease(value->handle.query_set); break;
-    case TSI_GPU_PIPELINE_LAYOUT: gpu.PipelineLayoutRelease(value->handle.pipeline_layout); break;
+    case TSI_GPU_ENCODER: tsi_gpu.CommandEncoderRelease(value->handle.encoder); break;
+    case TSI_GPU_COMMANDS: tsi_gpu.CommandBufferRelease(value->handle.commands); break;
+    case TSI_GPU_SHADER: tsi_gpu.ShaderModuleRelease(value->handle.shader); break;
+    case TSI_GPU_COMPUTE_PIPELINE: tsi_gpu.ComputePipelineRelease(value->handle.compute_pipeline); break;
+    case TSI_GPU_BIND_GROUP_LAYOUT: tsi_gpu.BindGroupLayoutRelease(value->handle.bind_group_layout); break;
+    case TSI_GPU_BIND_GROUP: tsi_gpu.BindGroupRelease(value->handle.bind_group); break;
+    case TSI_GPU_COMPUTE_PASS: tsi_gpu.ComputePassEncoderRelease(value->handle.compute_pass); break;
+    case TSI_GPU_TEXTURE: tsi_gpu.TextureRelease(value->handle.texture); break;
+    case TSI_GPU_TEXTURE_VIEW: tsi_gpu.TextureViewRelease(value->handle.texture_view); break;
+    case TSI_GPU_SAMPLER: tsi_gpu.SamplerRelease(value->handle.sampler); break;
+    case TSI_GPU_RENDER_PIPELINE: tsi_gpu.RenderPipelineRelease(value->handle.render_pipeline); break;
+    case TSI_GPU_RENDER_PASS: tsi_gpu.RenderPassEncoderRelease(value->handle.render_pass); break;
+    case TSI_GPU_BUNDLE_ENCODER: tsi_gpu.RenderBundleEncoderRelease(value->handle.bundle_encoder); break;
+    case TSI_GPU_BUNDLE: tsi_gpu.RenderBundleRelease(value->handle.bundle); break;
+    case TSI_GPU_QUERY_SET: tsi_gpu.QuerySetRelease(value->handle.query_set); break;
+    case TSI_GPU_PIPELINE_LAYOUT: tsi_gpu.PipelineLayoutRelease(value->handle.pipeline_layout); break;
     // A native build has no image source to import one from, so nothing
     // ever reaches this arm; the enumeration is shared with the page's.
     case TSI_GPU_EXTERNAL_TEXTURE: break;
@@ -353,7 +238,7 @@ TS_ELEM_OPS(ts_elem_gpu, TsGpuValue, ts_gpu_dup, ts_gpu_drop);
 static double poll_gpu(void *context) {
   TsGpuValue *instance = context;
   ts_gpu_dup(instance);
-  gpu.InstanceProcessEvents(instance->handle.instance);
+  tsi_gpu.InstanceProcessEvents(instance->handle.instance);
   double delay = instance->pending ? 1 : -1;
   ts_gpu_drop(instance);
   return delay;
@@ -382,13 +267,13 @@ TsGpuValue *ts_gpu_instance(void) {
   // instance is made once, before anything knows whether this program will
   // draw in two dimensions.
   WGPUInstanceFeatureName timed = WGPUInstanceFeatureName_TimedWaitAny;
-  if (gpu.HasInstanceFeature(timed)) {
+  if (tsi_gpu.HasInstanceFeature(timed)) {
     descriptor.requiredFeatureCount = 1;
     descriptor.requiredFeatures = &timed;
   }
-  WGPUInstance handle = gpu.CreateInstance(&descriptor);
+  WGPUInstance handle = tsi_gpu.CreateInstance(&descriptor);
   if (!handle) tsi_throw_dom("OperationError", "Dawn could not create a WebGPU instance");
-  TsGpuValue *value = new_gpu(TSI_GPU_INSTANCE, NULL);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_INSTANCE, NULL);
   value->handle.instance = handle;
   value->source = tsi_loop_source_new(poll_gpu, NULL, value);
   if (!value->source) {
@@ -400,7 +285,7 @@ TsGpuValue *ts_gpu_instance(void) {
   return value;
 }
 
-static GpuPending *pending_gpu(TsGpuValue *owner, TsPromise *promise) {
+GpuPending *tsi_gpu_pending(TsGpuValue *owner, TsPromise *promise) {
   GpuPending *pending = tsi_bump_k(sizeof(*pending), TS_K_MISC);
   *pending = (GpuPending){owner, promise};
   ts_gpu_dup(owner);
@@ -411,7 +296,7 @@ static GpuPending *pending_gpu(TsGpuValue *owner, TsPromise *promise) {
   return pending;
 }
 
-static void finish_pending(GpuPending *pending) {
+void tsi_gpu_finish_pending(GpuPending *pending) {
   TsGpuValue *owner = pending->owner;
   TsGpuValue *instance = owner->instance;
   if (--instance->pending == 0) {
@@ -428,27 +313,27 @@ static void adapter_ready(WGPURequestAdapterStatus status, WGPUAdapter handle,
   (void)unused;
   GpuPending *pending = context;
   if (status == WGPURequestAdapterStatus_Success && handle) {
-    TsGpuValue *value = new_gpu(TSI_GPU_ADAPTER, pending->owner);
+    TsGpuValue *value = tsi_gpu_new(TSI_GPU_ADAPTER, pending->owner);
     value->handle.adapter = handle;
     tsi_promise_settle_ptr(pending->promise, value);
   } else {
-    if (handle) gpu.AdapterRelease(handle);
+    if (handle) tsi_gpu.AdapterRelease(handle);
     if (status == WGPURequestAdapterStatus_Unavailable)
       tsi_promise_settle_ptr(pending->promise, tsi_null);
     else reject_gpu(pending->promise, "OperationError", message);
   }
-  finish_pending(pending);
+  tsi_gpu_finish_pending(pending);
 }
 
 TsPromise *ts_gpu_request_adapter(TsGpuValue *instance, TsString *power,
     int32_t fallback, TsString *level, const TsElemOps *ops) {
-  require_gpu(instance, TSI_GPU_INSTANCE);
+  tsi_gpu_require(instance, TSI_GPU_INSTANCE);
   WGPURequestAdapterOptions options = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-  if (gpu_text_is(power, "high-performance")) options.powerPreference = WGPUPowerPreference_HighPerformance;
-  else if (gpu_text_is(power, "low-power")) options.powerPreference = WGPUPowerPreference_LowPower;
-  else if (!gpu_text_is(power, "")) tsi_throw_named("TypeError", "Invalid WebGPU powerPreference");
-  if (gpu_text_is(level, "core")) options.featureLevel = WGPUFeatureLevel_Core;
-  else if (gpu_text_is(level, "compatibility")) options.featureLevel = WGPUFeatureLevel_Compatibility;
+  if (tsi_gpu_text_is(power, "high-performance")) options.powerPreference = WGPUPowerPreference_HighPerformance;
+  else if (tsi_gpu_text_is(power, "low-power")) options.powerPreference = WGPUPowerPreference_LowPower;
+  else if (!tsi_gpu_text_is(power, "")) tsi_throw_named("TypeError", "Invalid WebGPU powerPreference");
+  if (tsi_gpu_text_is(level, "core")) options.featureLevel = WGPUFeatureLevel_Core;
+  else if (tsi_gpu_text_is(level, "compatibility")) options.featureLevel = WGPUFeatureLevel_Compatibility;
   else {
     TsPromise *promise = ts_promise_new_of(ops);
     tsi_promise_settle_ptr(promise, tsi_null);
@@ -459,31 +344,31 @@ TsPromise *ts_gpu_request_adapter(TsGpuValue *instance, TsString *power,
   WGPURequestAdapterCallbackInfo callback = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
   callback.mode = WGPUCallbackMode_AllowProcessEvents;
   callback.callback = adapter_ready;
-  callback.userdata1 = pending_gpu(instance, promise);
-  gpu.InstanceRequestAdapter(instance->handle.instance, &options, callback);
+  callback.userdata1 = tsi_gpu_pending(instance, promise);
+  tsi_gpu.InstanceRequestAdapter(instance->handle.instance, &options, callback);
   return promise;
 }
 
 TsString *ts_gpu_adapter_text(TsGpuValue *adapter, double field) {
-  require_gpu(adapter, TSI_GPU_ADAPTER);
+  tsi_gpu_require(adapter, TSI_GPU_ADAPTER);
   if (field < 0 || field > 3 || trunc(field) != field)
     tsi_throw_named("TypeError", "Invalid WebGPU adapter field");
   WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
-  if (gpu.AdapterGetInfo(adapter->handle.adapter, &info) != WGPUStatus_Success)
+  if (tsi_gpu.AdapterGetInfo(adapter->handle.adapter, &info) != WGPUStatus_Success)
     tsi_throw_dom("OperationError", "Cannot read WebGPU adapter information");
   WGPUStringView fields[] = {info.vendor, info.architecture, info.device, info.description};
   TsString *text = gpu_string(fields[(int)field]);
-  gpu.AdapterInfoFreeMembers(info);
+  tsi_gpu.AdapterInfoFreeMembers(info);
   return text;
 }
 
 int32_t ts_gpu_adapter_fallback(TsGpuValue *adapter) {
-  require_gpu(adapter, TSI_GPU_ADAPTER);
+  tsi_gpu_require(adapter, TSI_GPU_ADAPTER);
   WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
-  if (gpu.AdapterGetInfo(adapter->handle.adapter, &info) != WGPUStatus_Success)
+  if (tsi_gpu.AdapterGetInfo(adapter->handle.adapter, &info) != WGPUStatus_Success)
     tsi_throw_dom("OperationError", "Cannot read WebGPU adapter information");
   int32_t fallback = info.adapterType == WGPUAdapterType_CPU;
-  gpu.AdapterInfoFreeMembers(info);
+  tsi_gpu.AdapterInfoFreeMembers(info);
   return fallback;
 }
 
@@ -534,7 +419,7 @@ static void uncaptured_error(WGPUDevice const *device, WGPUErrorType type,
 // The handler a device carries, which is `onuncapturederror` and whatever
 // `addEventListener` the package keeps behind it: one closure, replaced.
 void ts_gpu_on_uncaptured(TsGpuValue *device, void *handler) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   GpuLost *state = device->lost;
   if (!state) return;
   if (handler == tsi_null) handler = NULL;
@@ -591,19 +476,19 @@ static void device_ready(WGPURequestDeviceStatus status, WGPUDevice handle,
     WGPUStringView message, void *context, void *state) {
   GpuPending *pending = context;
   if (status == WGPURequestDeviceStatus_Success && handle) {
-    TsGpuValue *value = new_gpu(TSI_GPU_DEVICE, pending->owner);
+    TsGpuValue *value = tsi_gpu_new(TSI_GPU_DEVICE, pending->owner);
     value->handle.device = handle;
     value->lost = state;
     if (state) ((GpuLost *)state)->owner = value;
     tsi_promise_settle_ptr(pending->promise, value);
   } else {
-    if (handle) gpu.DeviceRelease(handle);
+    if (handle) tsi_gpu.DeviceRelease(handle);
     // Dawn completes a device-lost event for a request it refused too, so
     // the callback's hold is the callback's to let go: this is the device's.
     gpu_lost_release(state);
     reject_gpu(pending->promise, "OperationError", message);
   }
-  finish_pending(pending);
+  tsi_gpu_finish_pending(pending);
 }
 
 typedef struct {
@@ -638,7 +523,7 @@ static void gpu_lost_drop(void *context) {
 // `GPUDevice.lost`, which the specification settles rather than rejects: a
 // destroyed device is a lost device with a reason of its own.
 TsPromise *ts_gpu_device_lost(TsGpuValue *device, const TsElemOps *ops) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   TsPromise *out = tsi_promise_for(ops);
   GpuLost *state = device->lost;
   if (!state) return out;
@@ -732,7 +617,7 @@ static const struct {
 #undef GPU_LIMIT
 };
 
-static TsString *gpu_array_string(TsArray *array, int64_t index) {
+TsString *tsi_gpu_array_string(TsArray *array, int64_t index) {
   TsString *value;
   memcpy(&value, array->data + (size_t)index * sizeof(value), sizeof(value));
   return value;
@@ -750,7 +635,7 @@ static uint64_t gpu_limit_value(TsArray *values, int64_t index) {
 
 TsPromise *ts_gpu_request_device(TsGpuValue *adapter, TsString *label,
     TsArray *features, TsArray *limit_names, TsArray *limit_values, TsString *queue_label) {
-  require_gpu(adapter, TSI_GPU_ADAPTER);
+  tsi_gpu_require(adapter, TSI_GPU_ADAPTER);
   if (features->elem_size != sizeof(TsString *) || features->len < 0 ||
       limit_names->elem_size != sizeof(TsString *) || limit_names->len < 0 ||
       limit_values->elem_size != sizeof(double) || limit_values->len != limit_names->len)
@@ -758,10 +643,10 @@ TsPromise *ts_gpu_request_device(TsGpuValue *adapter, TsString *label,
   WGPUFeatureName required[sizeof(gpu_features) / sizeof(gpu_features[0])];
   size_t count = 0;
   for (int64_t i = 0; i < features->len; i++) {
-    TsString *name = gpu_array_string(features, i);
+    TsString *name = tsi_gpu_array_string(features, i);
     size_t f;
     for (f = 0; f < sizeof(gpu_features) / sizeof(gpu_features[0]); f++) {
-      if (gpu_text_is(name, gpu_features[f].name)) break;
+      if (tsi_gpu_text_is(name, gpu_features[f].name)) break;
     }
     if (f == sizeof(gpu_features) / sizeof(gpu_features[0]))
       tsi_throw_named("TypeError", "Unknown GPUFeatureName");
@@ -775,11 +660,11 @@ TsPromise *ts_gpu_request_device(TsGpuValue *adapter, TsString *label,
   WGPULimits limits = WGPU_LIMITS_INIT;
   WGPUCompatibilityModeLimits compatibility = WGPU_COMPATIBILITY_MODE_LIMITS_INIT;
   for (int64_t i = 0; i < limit_names->len; i++) {
-    TsString *name = gpu_array_string(limit_names, i);
+    TsString *name = tsi_gpu_array_string(limit_names, i);
     uint64_t value = gpu_limit_value(limit_values, i);
     size_t l;
     for (l = 0; l < sizeof(gpu_limits) / sizeof(gpu_limits[0]); l++) {
-      if (gpu_text_is(name, gpu_limits[l].name)) break;
+      if (tsi_gpu_text_is(name, gpu_limits[l].name)) break;
     }
     if (l == sizeof(gpu_limits) / sizeof(gpu_limits[0])) {
       reject_gpu(promise, "OperationError", (WGPUStringView){"Unknown WebGPU limit", WGPU_STRLEN});
@@ -799,7 +684,7 @@ TsPromise *ts_gpu_request_device(TsGpuValue *adapter, TsString *label,
     if (gpu_limits[l].compatibility) limits.nextInChain = &compatibility.chain;
   }
   for (size_t i = 0; i < count; i++) {
-    if (!gpu.AdapterHasFeature(adapter->handle.adapter, required[i])) {
+    if (!tsi_gpu.AdapterHasFeature(adapter->handle.adapter, required[i])) {
       reject_gpu(promise, "TypeError", (WGPUStringView){"Required WebGPU feature is not supported by the adapter", WGPU_STRLEN});
       return promise;
     }
@@ -820,16 +705,16 @@ TsPromise *ts_gpu_request_device(TsGpuValue *adapter, TsString *label,
   WGPURequestDeviceCallbackInfo callback = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
   callback.mode = WGPUCallbackMode_AllowProcessEvents;
   callback.callback = device_ready;
-  callback.userdata1 = pending_gpu(adapter, promise);
+  callback.userdata1 = tsi_gpu_pending(adapter, promise);
   callback.userdata2 = state;
-  gpu.AdapterRequestDevice(adapter->handle.adapter, &descriptor, callback);
+  tsi_gpu.AdapterRequestDevice(adapter->handle.adapter, &descriptor, callback);
   return promise;
 }
 
 TsGpuValue *ts_gpu_queue(TsGpuValue *device) {
-  require_gpu(device, TSI_GPU_DEVICE);
-  TsGpuValue *value = new_gpu(TSI_GPU_QUEUE, device);
-  value->handle.queue = gpu.DeviceGetQueue(device->handle.device);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_QUEUE, device);
+  value->handle.queue = tsi_gpu.DeviceGetQueue(device->handle.device);
   return value;
 }
 
@@ -838,55 +723,55 @@ void ts_gpu_set_label(TsGpuValue *value, TsString *label) {
     tsi_throw_named("TypeError", "Invalid WebGPU receiver");
   WGPUStringView text = gpu_label(label);
   switch (value->type) {
-    case TSI_GPU_DEVICE: gpu.DeviceSetLabel(value->handle.device, text); return;
-    case TSI_GPU_QUEUE: gpu.QueueSetLabel(value->handle.queue, text); return;
-    case TSI_GPU_BUFFER: gpu.BufferSetLabel(value->handle.buffer, text); return;
-    case TSI_GPU_ENCODER: gpu.CommandEncoderSetLabel(value->handle.encoder, text); return;
-    case TSI_GPU_COMMANDS: gpu.CommandBufferSetLabel(value->handle.commands, text); return;
-    case TSI_GPU_SHADER: gpu.ShaderModuleSetLabel(value->handle.shader, text); return;
-    case TSI_GPU_COMPUTE_PIPELINE: gpu.ComputePipelineSetLabel(value->handle.compute_pipeline, text); return;
-    case TSI_GPU_BIND_GROUP_LAYOUT: gpu.BindGroupLayoutSetLabel(value->handle.bind_group_layout, text); return;
-    case TSI_GPU_BIND_GROUP: gpu.BindGroupSetLabel(value->handle.bind_group, text); return;
-    case TSI_GPU_COMPUTE_PASS: gpu.ComputePassEncoderSetLabel(value->handle.compute_pass, text); return;
-    case TSI_GPU_TEXTURE: gpu.TextureSetLabel(value->handle.texture, text); return;
-    case TSI_GPU_TEXTURE_VIEW: gpu.TextureViewSetLabel(value->handle.texture_view, text); return;
-    case TSI_GPU_SAMPLER: gpu.SamplerSetLabel(value->handle.sampler, text); return;
-    case TSI_GPU_RENDER_PIPELINE: gpu.RenderPipelineSetLabel(value->handle.render_pipeline, text); return;
-    case TSI_GPU_RENDER_PASS: gpu.RenderPassEncoderSetLabel(value->handle.render_pass, text); return;
-    case TSI_GPU_BUNDLE_ENCODER: gpu.RenderBundleEncoderSetLabel(value->handle.bundle_encoder, text); return;
-    case TSI_GPU_BUNDLE: gpu.RenderBundleSetLabel(value->handle.bundle, text); return;
-    case TSI_GPU_QUERY_SET: gpu.QuerySetSetLabel(value->handle.query_set, text); return;
-    case TSI_GPU_PIPELINE_LAYOUT: gpu.PipelineLayoutSetLabel(value->handle.pipeline_layout, text); return;
+    case TSI_GPU_DEVICE: tsi_gpu.DeviceSetLabel(value->handle.device, text); return;
+    case TSI_GPU_QUEUE: tsi_gpu.QueueSetLabel(value->handle.queue, text); return;
+    case TSI_GPU_BUFFER: tsi_gpu.BufferSetLabel(value->handle.buffer, text); return;
+    case TSI_GPU_ENCODER: tsi_gpu.CommandEncoderSetLabel(value->handle.encoder, text); return;
+    case TSI_GPU_COMMANDS: tsi_gpu.CommandBufferSetLabel(value->handle.commands, text); return;
+    case TSI_GPU_SHADER: tsi_gpu.ShaderModuleSetLabel(value->handle.shader, text); return;
+    case TSI_GPU_COMPUTE_PIPELINE: tsi_gpu.ComputePipelineSetLabel(value->handle.compute_pipeline, text); return;
+    case TSI_GPU_BIND_GROUP_LAYOUT: tsi_gpu.BindGroupLayoutSetLabel(value->handle.bind_group_layout, text); return;
+    case TSI_GPU_BIND_GROUP: tsi_gpu.BindGroupSetLabel(value->handle.bind_group, text); return;
+    case TSI_GPU_COMPUTE_PASS: tsi_gpu.ComputePassEncoderSetLabel(value->handle.compute_pass, text); return;
+    case TSI_GPU_TEXTURE: tsi_gpu.TextureSetLabel(value->handle.texture, text); return;
+    case TSI_GPU_TEXTURE_VIEW: tsi_gpu.TextureViewSetLabel(value->handle.texture_view, text); return;
+    case TSI_GPU_SAMPLER: tsi_gpu.SamplerSetLabel(value->handle.sampler, text); return;
+    case TSI_GPU_RENDER_PIPELINE: tsi_gpu.RenderPipelineSetLabel(value->handle.render_pipeline, text); return;
+    case TSI_GPU_RENDER_PASS: tsi_gpu.RenderPassEncoderSetLabel(value->handle.render_pass, text); return;
+    case TSI_GPU_BUNDLE_ENCODER: tsi_gpu.RenderBundleEncoderSetLabel(value->handle.bundle_encoder, text); return;
+    case TSI_GPU_BUNDLE: tsi_gpu.RenderBundleSetLabel(value->handle.bundle, text); return;
+    case TSI_GPU_QUERY_SET: tsi_gpu.QuerySetSetLabel(value->handle.query_set, text); return;
+    case TSI_GPU_PIPELINE_LAYOUT: tsi_gpu.PipelineLayoutSetLabel(value->handle.pipeline_layout, text); return;
     default: tsi_throw_named("TypeError", "This WebGPU object has no label");
   }
 }
 
 TsGpuValue *ts_gpu_create_buffer(TsGpuValue *device, TsString *label,
     double size, double usage, int32_t mapped) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
   descriptor.label = gpu_label(label);
   descriptor.size = gpu_integer(size);
-  descriptor.usage = gpu_flags(usage);
+  descriptor.usage = tsi_gpu_flags(usage);
   descriptor.mappedAtCreation = mapped != 0;
   if (mapped && descriptor.size % 4)
     tsi_throw_named("RangeError", "A mapped-at-creation buffer size must be a multiple of four");
-  WGPUBuffer handle = gpu.DeviceCreateBuffer(device->handle.device, &descriptor);
+  WGPUBuffer handle = tsi_gpu.DeviceCreateBuffer(device->handle.device, &descriptor);
   if (!handle) {
     if (mapped) tsi_throw_named("RangeError", "Cannot create WebGPU buffer");
     tsi_throw_dom("OperationError", "Cannot create WebGPU buffer");
   }
-  TsGpuValue *value = new_gpu(TSI_GPU_BUFFER, device);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_BUFFER, device);
   value->handle.buffer = handle;
   return value;
 }
 
 double ts_gpu_buffer_info(TsGpuValue *buffer, double field) {
-  require_gpu(buffer, TSI_GPU_BUFFER);
-  if (field == 0) return (double)gpu.BufferGetSize(buffer->handle.buffer);
-  if (field == 1) return (double)gpu.BufferGetUsage(buffer->handle.buffer);
+  tsi_gpu_require(buffer, TSI_GPU_BUFFER);
+  if (field == 0) return (double)tsi_gpu.BufferGetSize(buffer->handle.buffer);
+  if (field == 1) return (double)tsi_gpu.BufferGetUsage(buffer->handle.buffer);
   if (field == 2) {
-    switch (gpu.BufferGetMapState(buffer->handle.buffer)) {
+    switch (tsi_gpu.BufferGetMapState(buffer->handle.buffer)) {
       case WGPUBufferMapState_Unmapped: return 0;
       case WGPUBufferMapState_Pending: return 1;
       case WGPUBufferMapState_Mapped: return 2;
@@ -907,15 +792,15 @@ static void map_ready(WGPUMapAsyncStatus status, WGPUStringView message,
           ? "AbortError" : "OperationError", message);
   }
   if (pending->owner->map == pending) pending->owner->map = NULL;
-  finish_pending(pending);
+  tsi_gpu_finish_pending(pending);
 }
 
 TsPromise *ts_gpu_map_async(TsGpuValue *buffer, double mode, double offset,
     double size, int32_t size_given) {
-  require_gpu(buffer, TSI_GPU_BUFFER);
-  uint32_t flags = gpu_flags(mode);
+  tsi_gpu_require(buffer, TSI_GPU_BUFFER);
+  uint32_t flags = tsi_gpu_flags(mode);
   uint64_t start = gpu_integer(offset);
-  uint64_t length = size_given ? gpu_integer(size) : gpu.BufferGetSize(buffer->handle.buffer);
+  uint64_t length = size_given ? gpu_integer(size) : tsi_gpu.BufferGetSize(buffer->handle.buffer);
   TsPromise *promise = tsi_promise_for_void();
   if (buffer->map || (!size_given && start > length)) {
     reject_gpu(promise, "OperationError", (WGPUStringView){"Invalid or pending buffer mapping", WGPU_STRLEN});
@@ -925,9 +810,9 @@ TsPromise *ts_gpu_map_async(TsGpuValue *buffer, double mode, double offset,
   WGPUBufferMapCallbackInfo callback = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
   callback.mode = WGPUCallbackMode_AllowProcessEvents;
   callback.callback = map_ready;
-  buffer->map = pending_gpu(buffer, promise);
+  buffer->map = tsi_gpu_pending(buffer, promise);
   callback.userdata1 = buffer->map;
-  gpu.BufferMapAsync(buffer->handle.buffer, flags, (size_t)start, (size_t)length, callback);
+  tsi_gpu.BufferMapAsync(buffer->handle.buffer, flags, (size_t)start, (size_t)length, callback);
   return promise;
 }
 
@@ -939,9 +824,9 @@ static void release_range(void *context) {
 }
 
 TsBuffer *ts_gpu_mapped_range(TsGpuValue *buffer, double offset, double size, int32_t size_given) {
-  require_gpu(buffer, TSI_GPU_BUFFER);
+  tsi_gpu_require(buffer, TSI_GPU_BUFFER);
   uint64_t start = gpu_integer(offset);
-  uint64_t length = size_given ? gpu_integer(size) : gpu.BufferGetSize(buffer->handle.buffer);
+  uint64_t length = size_given ? gpu_integer(size) : tsi_gpu.BufferGetSize(buffer->handle.buffer);
   if (!size_given) {
     if (start > length) tsi_throw_dom("OperationError", "Mapped range is outside the buffer");
     length -= start;
@@ -955,11 +840,11 @@ TsBuffer *ts_gpu_mapped_range(TsGpuValue *buffer, double offset, double size, in
       tsi_throw_dom("OperationError", "Mapped ranges must not overlap");
   }
   void *data;
-  if (gpu.BufferGetUsage(buffer->handle.buffer) & WGPUBufferUsage_MapWrite)
-    data = gpu.BufferGetMappedRange(buffer->handle.buffer, (size_t)start, (size_t)length);
+  if (tsi_gpu.BufferGetUsage(buffer->handle.buffer) & WGPUBufferUsage_MapWrite)
+    data = tsi_gpu.BufferGetMappedRange(buffer->handle.buffer, (size_t)start, (size_t)length);
   else {
     // Dawn's node binding also exposes read mappings as writable ArrayBuffers.
-    const void *read = gpu.BufferGetConstMappedRange(buffer->handle.buffer, (size_t)start, (size_t)length);
+    const void *read = tsi_gpu.BufferGetConstMappedRange(buffer->handle.buffer, (size_t)start, (size_t)length);
     data = (void *)(uintptr_t)read;
   }
   if (!data) tsi_throw_dom("OperationError", "Buffer range is not mapped");
@@ -987,10 +872,10 @@ static void clear_mapping(TsGpuValue *buffer) {
 }
 
 void ts_gpu_unmap(TsGpuValue *buffer) {
-  require_gpu(buffer, TSI_GPU_BUFFER);
+  tsi_gpu_require(buffer, TSI_GPU_BUFFER);
   ts_gpu_dup(buffer);
   clear_mapping(buffer);
-  gpu.BufferUnmap(buffer->handle.buffer);
+  tsi_gpu.BufferUnmap(buffer->handle.buffer);
   ts_gpu_drop(buffer);
 }
 
@@ -1000,14 +885,14 @@ void ts_gpu_destroy(TsGpuValue *value) {
   if (value->type == TSI_GPU_BUFFER) {
     ts_gpu_dup(value);
     clear_mapping(value);
-    gpu.BufferDestroy(value->handle.buffer);
+    tsi_gpu.BufferDestroy(value->handle.buffer);
     ts_gpu_drop(value);
   } else if (value->type == TSI_GPU_TEXTURE) {
     value->destroyed = true;
-    gpu.TextureDestroy(value->handle.texture);
+    tsi_gpu.TextureDestroy(value->handle.texture);
     if (value->destroy_notify) value->destroy_notify(value);
   }
-  else if (value->type == TSI_GPU_QUERY_SET) gpu.QuerySetDestroy(value->handle.query_set);
+  else if (value->type == TSI_GPU_QUERY_SET) tsi_gpu.QuerySetDestroy(value->handle.query_set);
   else if (value->type == TSI_GPU_DEVICE) {
     ts_gpu_dup(value);
     TsGpuValue *buffer = value->buffers;
@@ -1019,7 +904,7 @@ void ts_gpu_destroy(TsGpuValue *value) {
       buffer = next;
     }
     value->destroyed = true;
-    gpu.DeviceDestroy(value->handle.device);
+    tsi_gpu.DeviceDestroy(value->handle.device);
     // Dawn reports the loss from its own event processing, so the instance
     // polls until it has.
     if (value->lost && !value->lost->lost) gpu_lost_pump(value, true);
@@ -1031,15 +916,15 @@ void ts_gpu_destroy(TsGpuValue *value) {
 
 void ts_gpu_write_buffer(TsGpuValue *queue, TsGpuValue *buffer, double offset,
     TsBuffer *data, double data_offset, double size) {
-  require_gpu(queue, TSI_GPU_QUEUE);
-  require_gpu(buffer, TSI_GPU_BUFFER);
+  tsi_gpu_require(queue, TSI_GPU_QUEUE);
+  tsi_gpu_require(buffer, TSI_GPU_BUFFER);
   uint64_t destination = gpu_integer(offset);
   uint64_t start = gpu_integer(data_offset);
   uint64_t length = gpu_integer(size);
   if (data->detached) tsi_throw_named("TypeError", "Cannot write a detached ArrayBuffer");
   if (start > (uint64_t)data->len || length > (uint64_t)data->len - start || length % 4)
     tsi_throw_dom("OperationError", "Invalid WebGPU writeBuffer source range");
-  gpu.QueueWriteBuffer(queue->handle.queue, buffer->handle.buffer, destination,
+  tsi_gpu.QueueWriteBuffer(queue->handle.queue, buffer->handle.buffer, destination,
       data->data + start, (size_t)length);
 }
 
@@ -1053,7 +938,7 @@ TsGpuValue *ts_gpu_import_external_texture(TsGpuValue *device, TsJsValue *source
   (void)source;
   (void)label;
   (void)color_space;
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   tsi_throw_dom("NotSupportedError",
       "GPUDevice.importExternalTexture needs a browser image source");
 }
@@ -1068,7 +953,7 @@ TsGpuValue *ts_gpu_import_external_texture(TsGpuValue *device, TsJsValue *source
   // are in this build's IR: `abi-check` compares them against the table here
   // and a struct nothing touches is a struct clang leaves out.
   if (layout && (void *)layout != tsi_null) (void)layout->flipY;
-  require_gpu(queue, TSI_GPU_QUEUE);
+  tsi_gpu_require(queue, TSI_GPU_QUEUE);
   tsi_throw_dom("NotSupportedError",
       "GPUQueue.copyExternalImageToTexture needs a browser image source");
 }
@@ -1077,7 +962,7 @@ void ts_gpu_set_immediates(TsGpuValue *encoder, double range_offset,
     TsBuffer *data, double data_offset, double size) {
   if (!encoder || encoder == tsi_null || encoder->kind != TS_OBJ_GPU)
     tsi_throw_named("TypeError", "Invalid WebGPU receiver");
-  uint32_t at = gpu_flags(range_offset);
+  uint32_t at = tsi_gpu_flags(range_offset);
   uint64_t start = gpu_integer(data_offset);
   uint64_t length = gpu_integer(size);
   if (data->detached) tsi_throw_named("TypeError", "Cannot read a detached ArrayBuffer");
@@ -1086,13 +971,13 @@ void ts_gpu_set_immediates(TsGpuValue *encoder, double range_offset,
   const void *bytes = data->data + start;
   switch (encoder->type) {
     case TSI_GPU_COMPUTE_PASS:
-      gpu.ComputePassEncoderSetImmediates(encoder->handle.compute_pass, at, bytes, (size_t)length);
+      tsi_gpu.ComputePassEncoderSetImmediates(encoder->handle.compute_pass, at, bytes, (size_t)length);
       return;
     case TSI_GPU_RENDER_PASS:
-      gpu.RenderPassEncoderSetImmediates(encoder->handle.render_pass, at, bytes, (size_t)length);
+      tsi_gpu.RenderPassEncoderSetImmediates(encoder->handle.render_pass, at, bytes, (size_t)length);
       return;
     case TSI_GPU_BUNDLE_ENCODER:
-      gpu.RenderBundleEncoderSetImmediates(encoder->handle.bundle_encoder, at, bytes, (size_t)length);
+      tsi_gpu.RenderBundleEncoderSetImmediates(encoder->handle.bundle_encoder, at, bytes, (size_t)length);
       return;
     default:
       tsi_throw_named("TypeError", "Expected a WebGPU pass or bundle encoder");
@@ -1100,17 +985,17 @@ void ts_gpu_set_immediates(TsGpuValue *encoder, double range_offset,
 }
 
 TsGpuValue *ts_gpu_create_texture(TsGpuValue *device, TsRecGPUTextureDescriptorRaw *input) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
   descriptor.label = gpu_label(input->label);
   descriptor.dimension = tsi_gpu_texture_dimension(input->dimension);
   descriptor.format = tsi_gpu_texture_format(input->format);
-  descriptor.size.width = gpu_flags(input->width);
-  descriptor.size.height = gpu_flags(input->height);
-  descriptor.size.depthOrArrayLayers = gpu_flags(input->depthOrArrayLayers);
-  descriptor.mipLevelCount = gpu_flags(input->mipLevelCount);
-  descriptor.sampleCount = gpu_flags(input->sampleCount);
-  descriptor.usage = gpu_flags(input->usage);
+  descriptor.size.width = tsi_gpu_flags(input->width);
+  descriptor.size.height = tsi_gpu_flags(input->height);
+  descriptor.size.depthOrArrayLayers = tsi_gpu_flags(input->depthOrArrayLayers);
+  descriptor.mipLevelCount = tsi_gpu_flags(input->mipLevelCount);
+  descriptor.sampleCount = tsi_gpu_flags(input->sampleCount);
+  descriptor.usage = tsi_gpu_flags(input->usage);
   WGPUTextureBindingViewDimension binding = WGPU_TEXTURE_BINDING_VIEW_DIMENSION_INIT;
   if (input->textureBindingViewDimension->len) {
     binding.textureBindingViewDimension = tsi_gpu_texture_view_dimension(input->textureBindingViewDimension);
@@ -1121,17 +1006,17 @@ TsGpuValue *ts_gpu_create_texture(TsGpuValue *device, TsRecGPUTextureDescriptorR
       (uint64_t)formats->len > SIZE_MAX / sizeof(WGPUTextureFormat))
     tsi_throw_named("TypeError", "Invalid texture viewFormats array");
   for (int64_t i = 0; i < formats->len; i++)
-    (void)tsi_gpu_texture_format(gpu_array_string(formats, i));
+    (void)tsi_gpu_texture_format(tsi_gpu_array_string(formats, i));
   size_t bytes = (size_t)formats->len * sizeof(WGPUTextureFormat);
   WGPUTextureFormat *view_formats = bytes ? tsi_bump_k(bytes, TS_K_MISC) : NULL;
   for (int64_t i = 0; i < formats->len; i++)
-    view_formats[i] = tsi_gpu_texture_format(gpu_array_string(formats, i));
+    view_formats[i] = tsi_gpu_texture_format(tsi_gpu_array_string(formats, i));
   descriptor.viewFormatCount = (size_t)formats->len;
   descriptor.viewFormats = view_formats;
-  WGPUTexture handle = gpu.DeviceCreateTexture(device->handle.device, &descriptor);
+  WGPUTexture handle = tsi_gpu.DeviceCreateTexture(device->handle.device, &descriptor);
   if (view_formats) tsi_bump_free(view_formats, bytes);
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU texture");
-  TsGpuValue *value = new_gpu(TSI_GPU_TEXTURE, device);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_TEXTURE, device);
   value->handle.texture = handle;
   return value;
 }
@@ -1149,17 +1034,17 @@ static WGPUComponentSwizzle gpu_swizzle_component(char value) {
 }
 
 TsGpuValue *ts_gpu_texture_view(TsGpuValue *texture, TsRecGPUTextureViewDescriptorRaw *input) {
-  require_gpu(texture, TSI_GPU_TEXTURE);
+  tsi_gpu_require(texture, TSI_GPU_TEXTURE);
   WGPUTextureViewDescriptor descriptor = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
   descriptor.label = gpu_label(input->label);
   if (input->format->len) descriptor.format = tsi_gpu_texture_format(input->format);
   if (input->dimension->len) descriptor.dimension = tsi_gpu_texture_view_dimension(input->dimension);
   descriptor.aspect = tsi_gpu_texture_aspect(input->aspect);
-  descriptor.baseMipLevel = gpu_flags(input->baseMipLevel);
-  descriptor.baseArrayLayer = gpu_flags(input->baseArrayLayer);
-  descriptor.usage = gpu_flags(input->usage);
-  if (input->hasMipLevelCount) descriptor.mipLevelCount = gpu_flags(input->mipLevelCount);
-  if (input->hasArrayLayerCount) descriptor.arrayLayerCount = gpu_flags(input->arrayLayerCount);
+  descriptor.baseMipLevel = tsi_gpu_flags(input->baseMipLevel);
+  descriptor.baseArrayLayer = tsi_gpu_flags(input->baseArrayLayer);
+  descriptor.usage = tsi_gpu_flags(input->usage);
+  if (input->hasMipLevelCount) descriptor.mipLevelCount = tsi_gpu_flags(input->mipLevelCount);
+  if (input->hasArrayLayerCount) descriptor.arrayLayerCount = tsi_gpu_flags(input->arrayLayerCount);
   if (input->swizzle->len != 4)
     tsi_throw_named("TypeError", "Texture swizzle must contain exactly four components");
   const char *text = tsi_bytes(input->swizzle);
@@ -1174,12 +1059,12 @@ TsGpuValue *ts_gpu_texture_view(TsGpuValue *texture, TsRecGPUTextureViewDescript
   if ((input->hasMipLevelCount && descriptor.mipLevelCount == WGPU_MIP_LEVEL_COUNT_UNDEFINED) ||
       (input->hasArrayLayerCount && descriptor.arrayLayerCount == WGPU_ARRAY_LAYER_COUNT_UNDEFINED)) {
     // An explicit UINT32_MAX cannot fit a texture, but Dawn reserves it for omission.
-    gpu.DeviceInjectError(gpu_device(texture)->handle.device, WGPUErrorType_Validation,
+    tsi_gpu.DeviceInjectError(gpu_device(texture)->handle.device, WGPUErrorType_Validation,
         (WGPUStringView){"Texture view count exceeds the texture range", WGPU_STRLEN});
-    handle = gpu.TextureCreateErrorView(texture->handle.texture, &descriptor);
-  } else handle = gpu.TextureCreateView(texture->handle.texture, &descriptor);
+    handle = tsi_gpu.TextureCreateErrorView(texture->handle.texture, &descriptor);
+  } else handle = tsi_gpu.TextureCreateView(texture->handle.texture, &descriptor);
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU texture view");
-  TsGpuValue *value = new_gpu(TSI_GPU_TEXTURE_VIEW, texture);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_TEXTURE_VIEW, texture);
   value->handle.texture_view = handle;
   return value;
 }
@@ -1202,7 +1087,7 @@ static uint16_t gpu_clamp_u16(double value) {
 }
 
 TsGpuValue *ts_gpu_create_sampler(TsGpuValue *device, TsRecGPUSamplerDescriptorRaw *input) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   WGPUSamplerDescriptor descriptor = WGPU_SAMPLER_DESCRIPTOR_INIT;
   descriptor.label = gpu_label(input->label);
   descriptor.addressModeU = tsi_gpu_address_mode(input->addressModeU);
@@ -1215,30 +1100,30 @@ TsGpuValue *ts_gpu_create_sampler(TsGpuValue *device, TsRecGPUSamplerDescriptorR
   descriptor.lodMaxClamp = gpu_float(input->lodMaxClamp);
   descriptor.maxAnisotropy = gpu_clamp_u16(input->maxAnisotropy);
   if (input->compare->len) descriptor.compare = tsi_gpu_compare_function(input->compare);
-  WGPUSampler handle = gpu.DeviceCreateSampler(device->handle.device, &descriptor);
+  WGPUSampler handle = tsi_gpu.DeviceCreateSampler(device->handle.device, &descriptor);
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU sampler");
-  TsGpuValue *value = new_gpu(TSI_GPU_SAMPLER, device);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_SAMPLER, device);
   value->handle.sampler = handle;
   return value;
 }
 
 double ts_gpu_texture_number(TsGpuValue *texture, double field) {
-  require_gpu(texture, TSI_GPU_TEXTURE);
-  if (field == 0) return gpu.TextureGetWidth(texture->handle.texture);
-  if (field == 1) return gpu.TextureGetHeight(texture->handle.texture);
-  if (field == 2) return gpu.TextureGetDepthOrArrayLayers(texture->handle.texture);
-  if (field == 3) return gpu.TextureGetMipLevelCount(texture->handle.texture);
-  if (field == 4) return gpu.TextureGetSampleCount(texture->handle.texture);
-  if (field == 5) return (double)gpu.TextureGetUsage(texture->handle.texture);
+  tsi_gpu_require(texture, TSI_GPU_TEXTURE);
+  if (field == 0) return tsi_gpu.TextureGetWidth(texture->handle.texture);
+  if (field == 1) return tsi_gpu.TextureGetHeight(texture->handle.texture);
+  if (field == 2) return tsi_gpu.TextureGetDepthOrArrayLayers(texture->handle.texture);
+  if (field == 3) return tsi_gpu.TextureGetMipLevelCount(texture->handle.texture);
+  if (field == 4) return tsi_gpu.TextureGetSampleCount(texture->handle.texture);
+  if (field == 5) return (double)tsi_gpu.TextureGetUsage(texture->handle.texture);
   tsi_throw_named("TypeError", "Invalid WebGPU texture numeric field");
 }
 
 TsString *ts_gpu_texture_text(TsGpuValue *texture, double field) {
-  require_gpu(texture, TSI_GPU_TEXTURE);
-  if (field == 0) return tsi_gpu_texture_dimension_name(gpu.TextureGetDimension(texture->handle.texture));
-  if (field == 1) return tsi_gpu_texture_format_name(gpu.TextureGetFormat(texture->handle.texture));
+  tsi_gpu_require(texture, TSI_GPU_TEXTURE);
+  if (field == 0) return tsi_gpu_texture_dimension_name(tsi_gpu.TextureGetDimension(texture->handle.texture));
+  if (field == 1) return tsi_gpu_texture_format_name(tsi_gpu.TextureGetFormat(texture->handle.texture));
   if (field == 2) {
-    WGPUTextureViewDimension dimension = gpu.TextureGetTextureBindingViewDimension(texture->handle.texture);
+    WGPUTextureViewDimension dimension = tsi_gpu.TextureGetTextureBindingViewDimension(texture->handle.texture);
     return dimension == WGPUTextureViewDimension_Undefined ? ts_str_new_lit("")
       : tsi_gpu_texture_view_dimension_name(dimension);
   }
@@ -1247,20 +1132,20 @@ TsString *ts_gpu_texture_text(TsGpuValue *texture, double field) {
 
 static WGPUExtent3D gpu_extent(TsRecGPUExtentRaw *input) {
   WGPUExtent3D extent = WGPU_EXTENT_3D_INIT;
-  extent.width = gpu_flags(input->width);
-  extent.height = gpu_flags(input->height);
-  extent.depthOrArrayLayers = gpu_flags(input->depthOrArrayLayers);
+  extent.width = tsi_gpu_flags(input->width);
+  extent.height = tsi_gpu_flags(input->height);
+  extent.depthOrArrayLayers = tsi_gpu_flags(input->depthOrArrayLayers);
   return extent;
 }
 
 static WGPUTexelCopyTextureInfo gpu_texture_copy(TsRecGPUTextureCopyRaw *input) {
-  require_gpu(input->texture, TSI_GPU_TEXTURE);
+  tsi_gpu_require(input->texture, TSI_GPU_TEXTURE);
   WGPUTexelCopyTextureInfo copy = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
   copy.texture = input->texture->handle.texture;
-  copy.mipLevel = gpu_flags(input->mipLevel);
-  copy.origin.x = gpu_flags(input->originX);
-  copy.origin.y = gpu_flags(input->originY);
-  copy.origin.z = gpu_flags(input->originZ);
+  copy.mipLevel = tsi_gpu_flags(input->mipLevel);
+  copy.origin.x = tsi_gpu_flags(input->originX);
+  copy.origin.y = tsi_gpu_flags(input->originY);
+  copy.origin.z = tsi_gpu_flags(input->originZ);
   copy.aspect = tsi_gpu_texture_aspect(input->aspect);
   return copy;
 }
@@ -1268,8 +1153,8 @@ static WGPUTexelCopyTextureInfo gpu_texture_copy(TsRecGPUTextureCopyRaw *input) 
 static WGPUTexelCopyBufferLayout gpu_buffer_layout(TsRecGPUBufferCopyRaw *input) {
   WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
   layout.offset = gpu_integer(input->offset);
-  if (input->hasBytesPerRow) layout.bytesPerRow = gpu_flags(input->bytesPerRow);
-  if (input->hasRowsPerImage) layout.rowsPerImage = gpu_flags(input->rowsPerImage);
+  if (input->hasBytesPerRow) layout.bytesPerRow = tsi_gpu_flags(input->bytesPerRow);
+  if (input->hasRowsPerImage) layout.rowsPerImage = tsi_gpu_flags(input->rowsPerImage);
   return layout;
 }
 
@@ -1414,11 +1299,11 @@ static bool gpu_copy_block(WGPUTextureFormat format, WGPUTextureAspect aspect, G
 static bool gpu_copy_geometry(const WGPUTexelCopyTextureInfo *copy,
     const WGPUExtent3D *extent, GpuBlock block) {
   uint32_t level = copy->mipLevel;
-  if (level >= 32 || level >= gpu.TextureGetMipLevelCount(copy->texture)) return false;
-  uint64_t width = gpu.TextureGetWidth(copy->texture) >> level;
-  uint64_t height = gpu.TextureGetHeight(copy->texture) >> level;
-  uint64_t depth = gpu.TextureGetDepthOrArrayLayers(copy->texture);
-  if (gpu.TextureGetDimension(copy->texture) == WGPUTextureDimension_3D) depth >>= level;
+  if (level >= 32 || level >= tsi_gpu.TextureGetMipLevelCount(copy->texture)) return false;
+  uint64_t width = tsi_gpu.TextureGetWidth(copy->texture) >> level;
+  uint64_t height = tsi_gpu.TextureGetHeight(copy->texture) >> level;
+  uint64_t depth = tsi_gpu.TextureGetDepthOrArrayLayers(copy->texture);
+  if (tsi_gpu.TextureGetDimension(copy->texture) == WGPUTextureDimension_3D) depth >>= level;
   if (!width) width = 1;
   if (!height) height = 1;
   if (!depth) depth = 1;
@@ -1472,26 +1357,26 @@ static bool gpu_linear_copy(const WGPUTexelCopyBufferLayout *layout, bool has_ro
 
 void ts_gpu_copy_buffer_texture(TsGpuValue *encoder, TsRecGPUBufferCopyRaw *buffer,
     TsRecGPUTextureCopyRaw *texture, TsRecGPUExtentRaw *size, int32_t to_texture) {
-  require_gpu(encoder, TSI_GPU_ENCODER);
-  require_gpu(buffer->buffer, TSI_GPU_BUFFER);
+  tsi_gpu_require(encoder, TSI_GPU_ENCODER);
+  tsi_gpu_require(buffer->buffer, TSI_GPU_BUFFER);
   WGPUTexelCopyBufferInfo buffer_copy = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
   buffer_copy.buffer = buffer->buffer->handle.buffer;
   buffer_copy.layout = gpu_buffer_layout(buffer);
   WGPUTexelCopyTextureInfo texture_copy = gpu_texture_copy(texture);
   WGPUExtent3D extent = gpu_extent(size);
   if (buffer->hasBytesPerRow && buffer_copy.layout.bytesPerRow == WGPU_COPY_STRIDE_UNDEFINED) {
-    gpu.CommandEncoderInjectValidationError(encoder->handle.encoder,
+    tsi_gpu.CommandEncoderInjectValidationError(encoder->handle.encoder,
         (WGPUStringView){"Explicit bytesPerRow is not a multiple of 256", WGPU_STRLEN});
     return;
   }
   if (buffer->hasRowsPerImage && buffer_copy.layout.rowsPerImage == WGPU_COPY_STRIDE_UNDEFINED) {
     GpuBlock block;
     GpuLinearCopy linear;
-    if (!gpu_copy_block(gpu.TextureGetFormat(texture_copy.texture), texture_copy.aspect, &block) ||
+    if (!gpu_copy_block(tsi_gpu.TextureGetFormat(texture_copy.texture), texture_copy.aspect, &block) ||
         !gpu_copy_geometry(&texture_copy, &extent, block) ||
         !gpu_linear_copy(&buffer_copy.layout, buffer->hasBytesPerRow, true,
-          gpu.BufferGetSize(buffer_copy.buffer), block, &extent, &linear)) {
-      gpu.CommandEncoderInjectValidationError(encoder->handle.encoder,
+          tsi_gpu.BufferGetSize(buffer_copy.buffer), block, &extent, &linear)) {
+      tsi_gpu.CommandEncoderInjectValidationError(encoder->handle.encoder,
           (WGPUStringView){"Texture copy layout or range is invalid", WGPU_STRLEN});
       return;
     }
@@ -1502,8 +1387,8 @@ void ts_gpu_copy_buffer_texture(TsGpuValue *encoder, TsRecGPUBufferCopyRaw *buff
       layer.depthOrArrayLayers = 1;
       for (uint32_t z = 0; z < extent.depthOrArrayLayers; z++) {
         if (to_texture)
-          gpu.CommandEncoderCopyBufferToTexture(encoder->handle.encoder, &buffer_copy, &texture_copy, &layer);
-        else gpu.CommandEncoderCopyTextureToBuffer(encoder->handle.encoder, &texture_copy, &buffer_copy, &layer);
+          tsi_gpu.CommandEncoderCopyBufferToTexture(encoder->handle.encoder, &buffer_copy, &texture_copy, &layer);
+        else tsi_gpu.CommandEncoderCopyTextureToBuffer(encoder->handle.encoder, &texture_copy, &buffer_copy, &layer);
         if (z + 1 < extent.depthOrArrayLayers) {
           buffer_copy.layout.offset += linear.image_stride;
           texture_copy.origin.z++;
@@ -1513,23 +1398,23 @@ void ts_gpu_copy_buffer_texture(TsGpuValue *encoder, TsRecGPUBufferCopyRaw *buff
     }
   }
   if (to_texture)
-    gpu.CommandEncoderCopyBufferToTexture(encoder->handle.encoder, &buffer_copy, &texture_copy, &extent);
-  else gpu.CommandEncoderCopyTextureToBuffer(encoder->handle.encoder, &texture_copy, &buffer_copy, &extent);
+    tsi_gpu.CommandEncoderCopyBufferToTexture(encoder->handle.encoder, &buffer_copy, &texture_copy, &extent);
+  else tsi_gpu.CommandEncoderCopyTextureToBuffer(encoder->handle.encoder, &texture_copy, &buffer_copy, &extent);
 }
 
 void ts_gpu_copy_texture(TsGpuValue *encoder, TsRecGPUTextureCopyRaw *source,
     TsRecGPUTextureCopyRaw *destination, TsRecGPUExtentRaw *size) {
-  require_gpu(encoder, TSI_GPU_ENCODER);
+  tsi_gpu_require(encoder, TSI_GPU_ENCODER);
   WGPUTexelCopyTextureInfo from = gpu_texture_copy(source);
   WGPUTexelCopyTextureInfo to = gpu_texture_copy(destination);
   WGPUExtent3D extent = gpu_extent(size);
-  gpu.CommandEncoderCopyTextureToTexture(encoder->handle.encoder, &from, &to, &extent);
+  tsi_gpu.CommandEncoderCopyTextureToTexture(encoder->handle.encoder, &from, &to, &extent);
 }
 
 void ts_gpu_write_texture(TsGpuValue *queue, TsRecGPUTextureCopyRaw *destination,
     TsBuffer *data, double data_offset, double data_length,
     TsRecGPUBufferCopyRaw *input_layout, TsRecGPUExtentRaw *size) {
-  require_gpu(queue, TSI_GPU_QUEUE);
+  tsi_gpu_require(queue, TSI_GPU_QUEUE);
   WGPUTexelCopyTextureInfo copy = gpu_texture_copy(destination);
   WGPUTexelCopyBufferLayout layout = gpu_buffer_layout(input_layout);
   WGPUExtent3D extent = gpu_extent(size);
@@ -1544,12 +1429,12 @@ void ts_gpu_write_texture(TsGpuValue *queue, TsRecGPUTextureCopyRaw *destination
   if (max_row || max_image) {
     GpuBlock block;
     GpuLinearCopy linear;
-    if (!gpu_copy_block(gpu.TextureGetFormat(copy.texture), copy.aspect, &block) ||
+    if (!gpu_copy_block(tsi_gpu.TextureGetFormat(copy.texture), copy.aspect, &block) ||
         !gpu_copy_geometry(&copy, &extent, block) ||
         !gpu_linear_copy(&layout, input_layout->hasBytesPerRow, input_layout->hasRowsPerImage,
           length, block, &extent, &linear) || linear.row_bytes >= WGPU_COPY_STRIDE_UNDEFINED ||
         linear.packed_bytes > SIZE_MAX) {
-      gpu.DeviceInjectError(queue->parent->handle.device, WGPUErrorType_Validation,
+      tsi_gpu.DeviceInjectError(queue->parent->handle.device, WGPUErrorType_Validation,
           (WGPUStringView){"Texture upload layout or range is invalid", WGPU_STRLEN});
       return;
     }
@@ -1573,35 +1458,35 @@ void ts_gpu_write_texture(TsGpuValue *queue, TsRecGPUTextureCopyRaw *destination
       layout.offset = 0;
       layout.bytesPerRow = (uint32_t)linear.row_bytes;
       layout.rowsPerImage = linear.rows;
-      gpu.QueueWriteTexture(queue->handle.queue, &copy, packed, bytes, &layout, &extent);
+      tsi_gpu.QueueWriteTexture(queue->handle.queue, &copy, packed, bytes, &layout, &extent);
       if (packed) tsi_bump_free(packed, bytes);
       return;
     }
   }
-  gpu.QueueWriteTexture(queue->handle.queue, &copy, data->data + start, (size_t)length, &layout, &extent);
+  tsi_gpu.QueueWriteTexture(queue->handle.queue, &copy, data->data + start, (size_t)length, &layout, &extent);
 }
 
 TsGpuValue *ts_gpu_create_encoder(TsGpuValue *device, TsString *label) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   WGPUCommandEncoderDescriptor descriptor = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
   descriptor.label = gpu_label(label);
-  WGPUCommandEncoder handle = gpu.DeviceCreateCommandEncoder(device->handle.device, &descriptor);
+  WGPUCommandEncoder handle = tsi_gpu.DeviceCreateCommandEncoder(device->handle.device, &descriptor);
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU command encoder");
-  TsGpuValue *value = new_gpu(TSI_GPU_ENCODER, device);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_ENCODER, device);
   value->handle.encoder = handle;
   return value;
 }
 
 TsGpuValue *ts_gpu_create_shader(TsGpuValue *device, TsString *label, TsString *code) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
   source.code = gpu_label(code);
   WGPUShaderModuleDescriptor descriptor = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
   descriptor.label = gpu_label(label);
   descriptor.nextInChain = &source.chain;
-  WGPUShaderModule handle = gpu.DeviceCreateShaderModule(device->handle.device, &descriptor);
+  WGPUShaderModule handle = tsi_gpu.DeviceCreateShaderModule(device->handle.device, &descriptor);
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU shader module");
-  TsGpuValue *value = new_gpu(TSI_GPU_SHADER, device);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_SHADER, device);
   value->handle.shader = handle;
   return value;
 }
@@ -1609,8 +1494,8 @@ TsGpuValue *ts_gpu_create_shader(TsGpuValue *device, TsString *label, TsString *
 TsGpuValue *ts_gpu_create_compute_pipeline(TsGpuValue *device, TsString *label,
     TsGpuValue *shader, TsString *entry, int32_t entry_given,
     TsArray *constant_names, TsArray *constant_values, TsGpuValue *layout) {
-  require_gpu(device, TSI_GPU_DEVICE);
-  require_gpu(shader, TSI_GPU_SHADER);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(shader, TSI_GPU_SHADER);
   if (constant_names->elem_size != sizeof(TsString *) || constant_names->len < 0 ||
       constant_values->elem_size != sizeof(double) || constant_values->len != constant_names->len ||
       (uint64_t)constant_names->len > SIZE_MAX / sizeof(WGPUConstantEntry))
@@ -1621,7 +1506,7 @@ TsGpuValue *ts_gpu_create_compute_pipeline(TsGpuValue *device, TsString *label,
   }
   WGPUComputePipelineDescriptor descriptor = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
   if (layout && layout != tsi_null) {
-    require_gpu(layout, TSI_GPU_PIPELINE_LAYOUT);
+    tsi_gpu_require(layout, TSI_GPU_PIPELINE_LAYOUT);
     descriptor.layout = layout->handle.pipeline_layout;
   }
   descriptor.label = gpu_label(label);
@@ -1631,15 +1516,15 @@ TsGpuValue *ts_gpu_create_compute_pipeline(TsGpuValue *device, TsString *label,
   WGPUConstantEntry *constants = count ? tsi_xalloc_uninit_k(count * sizeof(*constants), TS_K_MISC) : NULL;
   for (size_t i = 0; i < count; i++) {
     constants[i] = WGPU_CONSTANT_ENTRY_INIT;
-    constants[i].key = gpu_label(gpu_array_string(constant_names, (int64_t)i));
+    constants[i].key = gpu_label(tsi_gpu_array_string(constant_names, (int64_t)i));
     constants[i].value = gpu_array_number(constant_values, (int64_t)i);
   }
   descriptor.compute.constantCount = count;
   descriptor.compute.constants = constants;
-  WGPUComputePipeline handle = gpu.DeviceCreateComputePipeline(device->handle.device, &descriptor);
+  WGPUComputePipeline handle = tsi_gpu.DeviceCreateComputePipeline(device->handle.device, &descriptor);
   if (constants) { tsi_stat_release(count * sizeof(*constants)); free(constants); }
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU compute pipeline");
-  TsGpuValue *value = new_gpu(TSI_GPU_COMPUTE_PIPELINE, device);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_COMPUTE_PIPELINE, device);
   value->handle.compute_pipeline = handle;
   return value;
 }
@@ -1647,13 +1532,13 @@ TsGpuValue *ts_gpu_create_compute_pipeline(TsGpuValue *device, TsString *label,
 TsGpuValue *ts_gpu_bind_group_layout(TsGpuValue *pipeline, double index) {
   WGPUBindGroupLayout handle;
   if (pipeline && pipeline != tsi_null && pipeline->kind == TS_OBJ_GPU && pipeline->type == TSI_GPU_RENDER_PIPELINE)
-    handle = gpu.RenderPipelineGetBindGroupLayout(pipeline->handle.render_pipeline, gpu_flags(index));
+    handle = tsi_gpu.RenderPipelineGetBindGroupLayout(pipeline->handle.render_pipeline, tsi_gpu_flags(index));
   else {
-    require_gpu(pipeline, TSI_GPU_COMPUTE_PIPELINE);
-    handle = gpu.ComputePipelineGetBindGroupLayout(pipeline->handle.compute_pipeline, gpu_flags(index));
+    tsi_gpu_require(pipeline, TSI_GPU_COMPUTE_PIPELINE);
+    handle = tsi_gpu.ComputePipelineGetBindGroupLayout(pipeline->handle.compute_pipeline, tsi_gpu_flags(index));
   }
   if (!handle) tsi_throw_dom("OperationError", "Cannot obtain WebGPU bind group layout");
-  TsGpuValue *value = new_gpu(TSI_GPU_BIND_GROUP_LAYOUT, pipeline);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_BIND_GROUP_LAYOUT, pipeline);
   value->handle.bind_group_layout = handle;
   return value;
 }
@@ -1664,20 +1549,20 @@ static WGPUBindGroupEntry gpu_binding(TsArray *resources, TsArray *bindings, int
   TsGpuValue *resource;
   memcpy(&resource, resources->data + (size_t)index * sizeof(resource), sizeof(resource));
   WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
-  entry.binding = gpu_flags(gpu_array_number(bindings, index * 5));
+  entry.binding = tsi_gpu_flags(gpu_array_number(bindings, index * 5));
   double kind = gpu_array_number(bindings, index * 5 + 1);
   if (kind == 1) {
-    require_gpu(resource, TSI_GPU_TEXTURE_VIEW);
+    tsi_gpu_require(resource, TSI_GPU_TEXTURE_VIEW);
     entry.textureView = resource->handle.texture_view;
     return entry;
   }
   if (kind == 2) {
-    require_gpu(resource, TSI_GPU_SAMPLER);
+    tsi_gpu_require(resource, TSI_GPU_SAMPLER);
     entry.sampler = resource->handle.sampler;
     return entry;
   }
   if (kind != 0) tsi_throw_named("TypeError", "Invalid WebGPU binding resource");
-  require_gpu(resource, TSI_GPU_BUFFER);
+  tsi_gpu_require(resource, TSI_GPU_BUFFER);
   entry.buffer = resource->handle.buffer;
   entry.offset = gpu_integer(gpu_array_number(bindings, index * 5 + 2));
   if (gpu_array_number(bindings, index * 5 + 4) != 0)
@@ -1689,7 +1574,7 @@ static WGPUBindGroupEntry gpu_binding(TsArray *resources, TsArray *bindings, int
 // `layout: "auto"`: a layout of its own is what lets one bind group serve two
 // pipelines and one pipeline layout serve a whole renderer.
 TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label, TsArray *entries) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   if (!entries || (void *)entries == tsi_null || entries->len < 0 ||
       entries->elem_size != (int64_t)sizeof(void *) ||
       (uint64_t)entries->len > SIZE_MAX / sizeof(WGPUBindGroupLayoutEntry))
@@ -1700,8 +1585,8 @@ TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label,
     TsRecGPUBindGroupLayoutEntryRaw *source = ts_load_ptr(entries->data + i * sizeof(void *));
     if (!source || (void *)source == tsi_null)
       tsi_throw_named("TypeError", "WebGPU bind group layout entry is required");
-    (void)gpu_flags(source->binding);
-    (void)gpu_flags(source->visibility);
+    (void)tsi_gpu_flags(source->binding);
+    (void)tsi_gpu_flags(source->visibility);
     switch ((int)source->kind) {
       case 0:
         (void)tsi_gpu_buffer_binding_type(source->bufferType);
@@ -1728,8 +1613,8 @@ TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label,
   for (size_t i = 0; i < count; i++) {
     TsRecGPUBindGroupLayoutEntryRaw *source = ts_load_ptr(entries->data + i * sizeof(void *));
     WGPUBindGroupLayoutEntry item = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-    item.binding = gpu_flags(source->binding);
-    item.visibility = gpu_flags(source->visibility);
+    item.binding = tsi_gpu_flags(source->binding);
+    item.visibility = tsi_gpu_flags(source->visibility);
     switch ((int)source->kind) {
       case 0:
         item.buffer.type = tsi_gpu_buffer_binding_type(source->bufferType);
@@ -1754,18 +1639,18 @@ TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label,
   descriptor.label = gpu_label(label);
   descriptor.entryCount = count;
   descriptor.entries = layout;
-  WGPUBindGroupLayout handle = gpu.DeviceCreateBindGroupLayout(device->handle.device, &descriptor);
+  WGPUBindGroupLayout handle = tsi_gpu.DeviceCreateBindGroupLayout(device->handle.device, &descriptor);
   if (layout) { tsi_stat_release(count * sizeof(*layout)); free(layout); }
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU bind group layout");
-  TsGpuValue *value = new_gpu(TSI_GPU_BIND_GROUP_LAYOUT, device);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_BIND_GROUP_LAYOUT, device);
   value->handle.bind_group_layout = handle;
   return value;
 }
 
 TsGpuValue *ts_gpu_create_bind_group(TsGpuValue *device, TsString *label,
     TsGpuValue *layout, TsArray *resources, TsArray *bindings) {
-  require_gpu(device, TSI_GPU_DEVICE);
-  require_gpu(layout, TSI_GPU_BIND_GROUP_LAYOUT);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(layout, TSI_GPU_BIND_GROUP_LAYOUT);
   if (resources->elem_size != sizeof(TsGpuValue *) || resources->len < 0 ||
       bindings->elem_size != sizeof(double) || bindings->len < 0 ||
       bindings->len % 5 || bindings->len / 5 != resources->len ||
@@ -1781,60 +1666,60 @@ TsGpuValue *ts_gpu_create_bind_group(TsGpuValue *device, TsString *label,
   for (size_t i = 0; i < count; i++) entries[i] = gpu_binding(resources, bindings, (int64_t)i);
   descriptor.entryCount = count;
   descriptor.entries = entries;
-  WGPUBindGroup handle = gpu.DeviceCreateBindGroup(device->handle.device, &descriptor);
+  WGPUBindGroup handle = tsi_gpu.DeviceCreateBindGroup(device->handle.device, &descriptor);
   if (entries) { tsi_stat_release(count * sizeof(*entries)); free(entries); }
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU bind group");
-  TsGpuValue *value = new_gpu(TSI_GPU_BIND_GROUP, device);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_BIND_GROUP, device);
   value->handle.bind_group = handle;
   return value;
 }
 
 TsGpuValue *ts_gpu_begin_compute_pass(TsGpuValue *encoder, TsString *label, TsRecGPUTimestampWritesRaw *timestamps) {
-  require_gpu(encoder, TSI_GPU_ENCODER);
+  tsi_gpu_require(encoder, TSI_GPU_ENCODER);
   WGPUComputePassDescriptor descriptor = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
   descriptor.label = gpu_label(label);
   WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
   if (timestamps && (void *)timestamps != tsi_null) {
-    require_gpu(timestamps->querySet, TSI_GPU_QUERY_SET);
+    tsi_gpu_require(timestamps->querySet, TSI_GPU_QUERY_SET);
     writes.querySet = timestamps->querySet->handle.query_set;
-    if (timestamps->hasBeginning) writes.beginningOfPassWriteIndex = gpu_flags(timestamps->beginningOfPassWriteIndex);
-    if (timestamps->hasEnd) writes.endOfPassWriteIndex = gpu_flags(timestamps->endOfPassWriteIndex);
+    if (timestamps->hasBeginning) writes.beginningOfPassWriteIndex = tsi_gpu_flags(timestamps->beginningOfPassWriteIndex);
+    if (timestamps->hasEnd) writes.endOfPassWriteIndex = tsi_gpu_flags(timestamps->endOfPassWriteIndex);
     if ((timestamps->hasBeginning && writes.beginningOfPassWriteIndex == UINT32_MAX)
         || (timestamps->hasEnd && writes.endOfPassWriteIndex == UINT32_MAX))
-      gpu.CommandEncoderInjectValidationError(encoder->handle.encoder,
+      tsi_gpu.CommandEncoderInjectValidationError(encoder->handle.encoder,
           (WGPUStringView){"Timestamp index is out of range", WGPU_STRLEN});
     descriptor.timestampWrites = &writes;
   }
-  WGPUComputePassEncoder handle = gpu.CommandEncoderBeginComputePass(encoder->handle.encoder, &descriptor);
+  WGPUComputePassEncoder handle = tsi_gpu.CommandEncoderBeginComputePass(encoder->handle.encoder, &descriptor);
   if (!handle) tsi_throw_dom("OperationError", "Cannot begin WebGPU compute pass");
-  TsGpuValue *value = new_gpu(TSI_GPU_COMPUTE_PASS, encoder);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_COMPUTE_PASS, encoder);
   value->handle.compute_pass = handle;
   return value;
 }
 
 void ts_gpu_compute_pipeline(TsGpuValue *pass, TsGpuValue *pipeline) {
-  require_gpu(pass, TSI_GPU_COMPUTE_PASS);
-  require_gpu(pipeline, TSI_GPU_COMPUTE_PIPELINE);
-  gpu.ComputePassEncoderSetPipeline(pass->handle.compute_pass, pipeline->handle.compute_pipeline);
+  tsi_gpu_require(pass, TSI_GPU_COMPUTE_PASS);
+  tsi_gpu_require(pipeline, TSI_GPU_COMPUTE_PIPELINE);
+  tsi_gpu.ComputePassEncoderSetPipeline(pass->handle.compute_pass, pipeline->handle.compute_pipeline);
 }
 
 void ts_gpu_compute_group(TsGpuValue *pass, double index, TsGpuValue *group,
     TsArray *offsets, double start, double length, int32_t given) {
-  require_gpu(pass, TSI_GPU_COMPUTE_PASS);
+  tsi_gpu_require(pass, TSI_GPU_COMPUTE_PASS);
   WGPUBindGroup binding = NULL;
-  uint32_t slot = gpu_flags(index);
+  uint32_t slot = tsi_gpu_flags(index);
   if (group && group != tsi_null) {
-    require_gpu(group, TSI_GPU_BIND_GROUP);
+    tsi_gpu_require(group, TSI_GPU_BIND_GROUP);
     binding = group->handle.bind_group;
   }
   // The call named no offsets, so there is no array to read a range out of
   // and none to check one against. Nearly every call is this one.
   if (!given) {
-    gpu.ComputePassEncoderSetBindGroup(pass->handle.compute_pass, slot, binding, 0, NULL);
+    tsi_gpu.ComputePassEncoderSetBindGroup(pass->handle.compute_pass, slot, binding, 0, NULL);
     return;
   }
   uint64_t first = gpu_integer(start);
-  uint32_t count = gpu_flags(length);
+  uint32_t count = tsi_gpu_flags(length);
   if (offsets->elem_size != sizeof(uint32_t) || offsets->len < 0)
     tsi_throw_named("TypeError", "Invalid WebGPU dynamic offset array");
   tsi_view_validate(offsets);
@@ -1846,7 +1731,7 @@ void ts_gpu_compute_group(TsGpuValue *pass, double index, TsGpuValue *group,
   bool heap = count > GPU_INLINE_OFFSETS;
   uint32_t *values = count ? (heap ? tsi_xalloc_uninit_k(bytes, TS_K_MISC) : inline_values) : NULL;
   if (count) memcpy(values, offsets->data + (size_t)first * sizeof(uint32_t), bytes);
-  gpu.ComputePassEncoderSetBindGroup(pass->handle.compute_pass, slot, binding, count, values);
+  tsi_gpu.ComputePassEncoderSetBindGroup(pass->handle.compute_pass, slot, binding, count, values);
   if (heap && values) { tsi_stat_release(bytes); free(values); }
 }
 
@@ -1863,7 +1748,7 @@ void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group,
 /// was a loop of range checks writing into a `Uint32Array` and then this
 /// call reading them back out; `benchmarks/webgpu/animometer.ts` makes
 /// twenty thousand of these a frame. Each double goes through the same
-/// check `gpu_flags` makes for every other `unsigned long`, straight into
+/// check `tsi_gpu_flags` makes for every other `unsigned long`, straight into
 /// the words Dawn reads.
 void ts_gpu_set_bind_group_numbers(TsGpuValue *encoder, double index, TsGpuValue *group,
     TsArray *numbers, double start, double length) {
@@ -1871,7 +1756,7 @@ void ts_gpu_set_bind_group_numbers(TsGpuValue *encoder, double index, TsGpuValue
       || numbers->len < 0)
     tsi_throw_named("TypeError", "Invalid WebGPU dynamic offset list");
   uint64_t first = gpu_integer(start);
-  uint32_t count = gpu_flags(length);
+  uint32_t count = tsi_gpu_flags(length);
   if (first > (uint64_t)numbers->len || count > (uint64_t)numbers->len - first)
     tsi_throw_named("RangeError", "WebGPU dynamic offset range is out of bounds");
   uint32_t inline_values[GPU_INLINE_OFFSETS];
@@ -1887,10 +1772,10 @@ void ts_gpu_set_bind_group_numbers(TsGpuValue *encoder, double index, TsGpuValue
     }
     values[i] = (uint32_t)value;
   }
-  uint32_t slot = gpu_flags(index);
+  uint32_t slot = tsi_gpu_flags(index);
   WGPUBindGroup binding = NULL;
   if (group && group != tsi_null) {
-    require_gpu(group, TSI_GPU_BIND_GROUP);
+    tsi_gpu_require(group, TSI_GPU_BIND_GROUP);
     binding = group->handle.bind_group;
   }
   if (!encoder || encoder == tsi_null || encoder->kind != TS_OBJ_GPU) {
@@ -1899,13 +1784,13 @@ void ts_gpu_set_bind_group_numbers(TsGpuValue *encoder, double index, TsGpuValue
   }
   switch (encoder->type) {
     case TSI_GPU_COMPUTE_PASS:
-      gpu.ComputePassEncoderSetBindGroup(encoder->handle.compute_pass, slot, binding, count, values);
+      tsi_gpu.ComputePassEncoderSetBindGroup(encoder->handle.compute_pass, slot, binding, count, values);
       break;
     case TSI_GPU_RENDER_PASS:
-      gpu.RenderPassEncoderSetBindGroup(encoder->handle.render_pass, slot, binding, count, values);
+      tsi_gpu.RenderPassEncoderSetBindGroup(encoder->handle.render_pass, slot, binding, count, values);
       break;
     case TSI_GPU_BUNDLE_ENCODER:
-      gpu.RenderBundleEncoderSetBindGroup(encoder->handle.bundle_encoder, slot, binding, count, values);
+      tsi_gpu.RenderBundleEncoderSetBindGroup(encoder->handle.bundle_encoder, slot, binding, count, values);
       break;
     default:
       if (heap) { tsi_stat_release(bytes); free(values); }
@@ -1930,7 +1815,7 @@ TsGpuValue *tsi_gpu_device_blocking(const char *label) {
   TsString *core = gpu_string((WGPUStringView){"core", WGPU_STRLEN});
   TsPromise *asked = ts_gpu_request_adapter(instance, empty, 0, core, &ts_elem_gpu);
   ts_str_drop(core);
-  while (!ts_promise_settled(asked)) gpu.InstanceProcessEvents(instance->handle.instance);
+  while (!ts_promise_settled(asked)) tsi_gpu.InstanceProcessEvents(instance->handle.instance);
   TsGpuValue *adapter = tsi_promise_state(asked) == 1
       ? (TsGpuValue *)(uintptr_t)ts_promise_take_value(asked) : NULL;
   ts_promise_drop(asked);
@@ -1949,7 +1834,7 @@ TsGpuValue *tsi_gpu_device_blocking(const char *label) {
   ts_array_drop(features);
   ts_array_drop(values);
   ts_str_drop(empty);
-  while (!ts_promise_settled(made)) gpu.InstanceProcessEvents(instance->handle.instance);
+  while (!ts_promise_settled(made)) tsi_gpu.InstanceProcessEvents(instance->handle.instance);
   TsGpuValue *device = tsi_promise_state(made) == 1
       ? (TsGpuValue *)(uintptr_t)ts_promise_take_value(made) : NULL;
   ts_promise_drop(made);
@@ -1962,7 +1847,7 @@ TsGpuValue *tsi_gpu_device_blocking(const char *label) {
 /// The device a texture belongs to, counted. A swapchain's texture answers
 /// the device its surface was configured with.
 TsGpuValue *tsi_gpu_texture_device(TsGpuValue *texture) {
-  require_gpu(texture, TSI_GPU_TEXTURE);
+  tsi_gpu_require(texture, TSI_GPU_TEXTURE);
   TsGpuValue *device = gpu_device(texture);
   if (device->destroyed) tsi_throw_dom("InvalidStateError", "The WebGPU device is destroyed");
   ts_gpu_dup(device);
@@ -1975,7 +1860,7 @@ TsGpuValue *tsi_gpu_texture_device(TsGpuValue *texture) {
 void ts_gpu_inject_validation_error(TsGpuValue *value, TsString *message) {
   if (!value || value == tsi_null || value->kind != TS_OBJ_GPU)
     tsi_throw_named("TypeError", "Invalid WebGPU receiver");
-  gpu.DeviceInjectError(gpu_device(value)->handle.device, WGPUErrorType_Validation,
+  tsi_gpu.DeviceInjectError(gpu_device(value)->handle.device, WGPUErrorType_Validation,
       (WGPUStringView){tsi_bytes(message), (size_t)message->len});
 }
 
@@ -1988,72 +1873,72 @@ TsGpuValue *tsi_gpu_parent(TsGpuValue *value) {
 }
 
 void tsi_gpu_device_parts(TsGpuValue *device, void **instance, void **handle, void **queue) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   if (device->destroyed) tsi_throw_dom("InvalidStateError", "The WebGPU device is destroyed");
   *instance = device->instance ? device->instance->handle.instance : NULL;
   *handle = device->handle.device;
   // The queue Dawn answers is the device's own and is not a new one, so it
   // is released again here: Skia keeps its own reference.
-  WGPUQueue owned = gpu.DeviceGetQueue(device->handle.device);
+  WGPUQueue owned = tsi_gpu.DeviceGetQueue(device->handle.device);
   *queue = owned;
-  if (owned) gpu.QueueRelease(owned);
+  if (owned) tsi_gpu.QueueRelease(owned);
 }
 
 void *tsi_gpu_texture_handle(TsGpuValue *texture) {
-  require_gpu(texture, TSI_GPU_TEXTURE);
+  tsi_gpu_require(texture, TSI_GPU_TEXTURE);
   return texture->handle.texture;
 }
 
 void ts_gpu_dispatch(TsGpuValue *pass, double x, double y, double z) {
-  require_gpu(pass, TSI_GPU_COMPUTE_PASS);
-  uint32_t nx = gpu_flags(x), ny = gpu_flags(y), nz = gpu_flags(z);
-  gpu.ComputePassEncoderDispatchWorkgroups(pass->handle.compute_pass, nx, ny, nz);
+  tsi_gpu_require(pass, TSI_GPU_COMPUTE_PASS);
+  uint32_t nx = tsi_gpu_flags(x), ny = tsi_gpu_flags(y), nz = tsi_gpu_flags(z);
+  tsi_gpu.ComputePassEncoderDispatchWorkgroups(pass->handle.compute_pass, nx, ny, nz);
 }
 
 void ts_gpu_dispatch_indirect(TsGpuValue *pass, TsGpuValue *buffer, double offset) {
-  require_gpu(pass, TSI_GPU_COMPUTE_PASS);
-  require_gpu(buffer, TSI_GPU_BUFFER);
-  gpu.ComputePassEncoderDispatchWorkgroupsIndirect(pass->handle.compute_pass,
+  tsi_gpu_require(pass, TSI_GPU_COMPUTE_PASS);
+  tsi_gpu_require(buffer, TSI_GPU_BUFFER);
+  tsi_gpu.ComputePassEncoderDispatchWorkgroupsIndirect(pass->handle.compute_pass,
       buffer->handle.buffer, gpu_integer(offset));
 }
 
 void ts_gpu_compute_end(TsGpuValue *pass) {
-  require_gpu(pass, TSI_GPU_COMPUTE_PASS);
-  gpu.ComputePassEncoderEnd(pass->handle.compute_pass);
+  tsi_gpu_require(pass, TSI_GPU_COMPUTE_PASS);
+  tsi_gpu.ComputePassEncoderEnd(pass->handle.compute_pass);
 }
 
 void ts_gpu_copy_buffer(TsGpuValue *encoder, TsGpuValue *source, double source_offset,
     TsGpuValue *destination, double destination_offset, double size) {
-  require_gpu(encoder, TSI_GPU_ENCODER);
-  require_gpu(source, TSI_GPU_BUFFER);
-  require_gpu(destination, TSI_GPU_BUFFER);
+  tsi_gpu_require(encoder, TSI_GPU_ENCODER);
+  tsi_gpu_require(source, TSI_GPU_BUFFER);
+  tsi_gpu_require(destination, TSI_GPU_BUFFER);
   uint64_t from = gpu_integer(source_offset);
   uint64_t to = gpu_integer(destination_offset);
   uint64_t length = gpu_integer(size);
-  gpu.CommandEncoderCopyBufferToBuffer(encoder->handle.encoder, source->handle.buffer,
+  tsi_gpu.CommandEncoderCopyBufferToBuffer(encoder->handle.encoder, source->handle.buffer,
       from, destination->handle.buffer, to, length);
 }
 
 TsGpuValue *ts_gpu_finish(TsGpuValue *encoder, TsString *label) {
-  require_gpu(encoder, TSI_GPU_ENCODER);
+  tsi_gpu_require(encoder, TSI_GPU_ENCODER);
   WGPUCommandBufferDescriptor descriptor = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
   descriptor.label = gpu_label(label);
-  WGPUCommandBuffer handle = gpu.CommandEncoderFinish(encoder->handle.encoder, &descriptor);
+  WGPUCommandBuffer handle = tsi_gpu.CommandEncoderFinish(encoder->handle.encoder, &descriptor);
   if (!handle) tsi_throw_dom("OperationError", "Cannot finish WebGPU command encoder");
-  TsGpuValue *value = new_gpu(TSI_GPU_COMMANDS, encoder->parent);
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_COMMANDS, encoder->parent);
   value->handle.commands = handle;
   return value;
 }
 
 void ts_gpu_submit(TsGpuValue *queue, TsArray *commands) {
-  require_gpu(queue, TSI_GPU_QUEUE);
+  tsi_gpu_require(queue, TSI_GPU_QUEUE);
   if (commands->elem_size != sizeof(TsGpuValue *) || commands->len < 0 ||
       (uint64_t)commands->len > SIZE_MAX / sizeof(WGPUCommandBuffer))
     tsi_throw_named("TypeError", "Invalid WebGPU command buffer array");
   for (int64_t i = 0; i < commands->len; i++) {
     TsGpuValue *value;
     memcpy(&value, commands->data + (size_t)i * sizeof(value), sizeof(value));
-    require_gpu(value, TSI_GPU_COMMANDS);
+    tsi_gpu_require(value, TSI_GPU_COMMANDS);
   }
   size_t n = (size_t)commands->len;
   WGPUCommandBuffer *handles = n ? tsi_xalloc_uninit_k(n * sizeof(*handles), TS_K_MISC) : NULL;
@@ -2062,7 +1947,7 @@ void ts_gpu_submit(TsGpuValue *queue, TsArray *commands) {
     memcpy(&value, commands->data + i * sizeof(value), sizeof(value));
     handles[i] = value->handle.commands;
   }
-  gpu.QueueSubmit(queue->handle.queue, n, handles);
+  tsi_gpu.QueueSubmit(queue->handle.queue, n, handles);
   if (handles) { tsi_stat_release(n * sizeof(*handles)); free(handles); }
 }
 
@@ -2072,28 +1957,28 @@ static void work_ready(WGPUQueueWorkDoneStatus status, WGPUStringView message,
   GpuPending *pending = context;
   if (status == WGPUQueueWorkDoneStatus_Success) tsi_promise_settle_void(pending->promise);
   else reject_gpu(pending->promise, "OperationError", message);
-  finish_pending(pending);
+  tsi_gpu_finish_pending(pending);
 }
 
 TsPromise *ts_gpu_work_done(TsGpuValue *queue) {
-  require_gpu(queue, TSI_GPU_QUEUE);
+  tsi_gpu_require(queue, TSI_GPU_QUEUE);
   TsPromise *promise = tsi_promise_for_void();
   WGPUQueueWorkDoneCallbackInfo callback = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
   callback.mode = WGPUCallbackMode_AllowProcessEvents;
   callback.callback = work_ready;
-  callback.userdata1 = pending_gpu(queue, promise);
-  gpu.QueueOnSubmittedWorkDone(queue->handle.queue, callback);
+  callback.userdata1 = tsi_gpu_pending(queue, promise);
+  tsi_gpu.QueueOnSubmittedWorkDone(queue->handle.queue, callback);
   return promise;
 }
 
 void ts_gpu_push_error_scope(TsGpuValue *device, TsString *filter) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   WGPUErrorFilter kind;
-  if (gpu_text_is(filter, "validation")) kind = WGPUErrorFilter_Validation;
-  else if (gpu_text_is(filter, "out-of-memory")) kind = WGPUErrorFilter_OutOfMemory;
-  else if (gpu_text_is(filter, "internal")) kind = WGPUErrorFilter_Internal;
+  if (tsi_gpu_text_is(filter, "validation")) kind = WGPUErrorFilter_Validation;
+  else if (tsi_gpu_text_is(filter, "out-of-memory")) kind = WGPUErrorFilter_OutOfMemory;
+  else if (tsi_gpu_text_is(filter, "internal")) kind = WGPUErrorFilter_Internal;
   else tsi_throw_named("TypeError", "Invalid WebGPU error filter");
-  gpu.DevicePushErrorScope(device->handle.device, kind);
+  tsi_gpu.DevicePushErrorScope(device->handle.device, kind);
 }
 
 static void scope_ready(WGPUPopErrorScopeStatus status, WGPUErrorType type,
@@ -2108,23 +1993,22 @@ static void scope_ready(WGPUPopErrorScopeStatus status, WGPUErrorType type,
     record->message = gpu_string(message);
     tsi_promise_settle_ptr(pending->promise, record);
   } else reject_gpu(pending->promise, "OperationError", message);
-  finish_pending(pending);
+  tsi_gpu_finish_pending(pending);
 }
 
 TsPromise *ts_gpu_pop_error_scope(TsGpuValue *device, const TsElemOps *ops) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   TsPromise *promise = ts_promise_new_of(ops);
   WGPUPopErrorScopeCallbackInfo callback = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
   callback.mode = WGPUCallbackMode_AllowProcessEvents;
   callback.callback = scope_ready;
-  callback.userdata1 = pending_gpu(device, promise);
-  gpu.DevicePopErrorScope(device->handle.device, callback);
+  callback.userdata1 = tsi_gpu_pending(device, promise);
+  tsi_gpu.DevicePopErrorScope(device->handle.device, callback);
   return promise;
 }
 
 #include "webgpu_render.inc"
 #include "webgpu_shader.inc"
 #include "webgpu_info.inc"
-#include "webgpu_surface.inc"
 
 #endif

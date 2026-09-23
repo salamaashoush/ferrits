@@ -26,7 +26,7 @@ struct TsiWindow {
   unsigned leases;
   // Bumped where SDL says the pixel size changed, so a renderer can ask
   // whether its surface is still the window's size without a platform call a
-  // frame. `webgpu_surface.inc` is the reader.
+  // frame. `webgpu_surface.c` is the reader.
   uint64_t pixels;
   bool open;
   bool closing;

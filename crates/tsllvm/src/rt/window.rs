@@ -22,4 +22,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_window_text_input", "void", &["double", "i32", "double", "double", "double", "double", "double"], Flag::LOOP),
     rt("ts_window_read_clipboard", "ptr", &["double"], Flag::LOOP),
     rt("ts_window_write_clipboard", "ptr", &["double", "ptr"], Flag::LOOP),
+    // The Gamepad API: pads read when the program asks, the way
+    // `getGamepads()` updates what it answers.
+    rt("ts_window_gamepad_poll", "double", &[], Flag::NOUNWIND),
+    rt("ts_window_gamepad_read", "i32", &["double", "ptr"], Flag::NOUNWIND),
+    rt("ts_window_gamepad_id", "ptr", &["double"], Flag::NOUNWIND),
+    rt("ts_window_gamepad_effects", "double", &["double"], Flag::NOUNWIND),
+    rt("ts_window_gamepad_rumble", "i32", &["double", "double", "double", "double", "double", "double", "double"], Flag::NOUNWIND),
 ];

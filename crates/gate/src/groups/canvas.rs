@@ -45,9 +45,35 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     out.push(Check::new(GROUP, "every member of the pinned geometry IDL", |ctx| {
         coverage(ctx, &GEOMETRY)
     }));
+    out.push(Check::new(GROUP, "every member of the pinned gamepad IDL", |ctx| {
+        coverage(ctx, &GAMEPAD)
+    }));
     let signal = Program::load(&ctx.root, &ctx.root.join(SIGNAL));
     out.push(Check::new(GROUP, "a window dies of SIGTERM", move |ctx| dies_of_sigterm(ctx, &signal)));
+    let pads = Program::load(&ctx.root, &ctx.root.join(GAMEPADS));
+    out.push(Check::new(GROUP, pads.name.clone(), move |ctx| gamepads(ctx, &pads)));
     out
+}
+
+/// The Gamepad API over whatever pads the machine has. It needs the window
+/// system SDL's gamepads start under and nothing of Dawn or Skia.
+const GAMEPADS: &str = "tests/window/gamepads.ts";
+
+fn gamepads(ctx: &Ctx, p: &Program) -> Outcome {
+    let built = match build::build(ctx, p, &["--rc-check"]) {
+        Ok(exe) => exe,
+        Err(e) => return Outcome::Fail(format!("compile: {}", build::head(&e, 2))),
+    };
+    if !presents() {
+        return Outcome::Skip("no display for SDL's gamepads to start under".into());
+    }
+    let spec = RunSpec { timeout: ctx.timeout, ..RunSpec::default() };
+    let out = build::run(ctx, p, &built, &spec);
+    let text = out.stdout_str();
+    if !out.ok() {
+        return Outcome::Fail(format!("exit {}\n{}", out.shell_status(), build::head(&text, 4)));
+    }
+    Outcome::Pass(text.lines().last().unwrap_or("").to_string())
 }
 
 /// A program that opens a window and sends itself SIGTERM. Here rather than
@@ -82,6 +108,7 @@ struct Standard {
     path: &'static str,
     module: &'static str,
     owned: &'static [&'static str],
+    renamed: &'static [idl::Renamed],
     scratch: &'static str,
     done: &'static str,
 }
@@ -90,6 +117,7 @@ const HTML: Standard = Standard {
     path: "runtime/vendor/whatwg/html.idl",
     module: "tsllvm:canvas",
     owned: OWNED,
+    renamed: &[],
     scratch: "canvas-idl",
     done: "canvas idl: ok",
 };
@@ -99,8 +127,33 @@ const GEOMETRY: Standard = Standard {
     path: "runtime/vendor/w3c/geometry.idl",
     module: "tsllvm:geometry",
     owned: &[],
+    renamed: &[],
     scratch: "geometry-idl",
     done: "geometry idl: ok",
+};
+
+/// The Gamepad API, `tsllvm:window/gamepad`, with `getGamepads()` on the
+/// global `navigator` the way a page has it. `WindowEventHandlers` is not
+/// here: a program for node has no global `window` to fire the two events on.
+const GAMEPAD: Standard = Standard {
+    path: "runtime/vendor/w3c/gamepad.idl",
+    module: "tsllvm:window/gamepad",
+    owned: &[
+        "Gamepad",
+        "GamepadButton",
+        "GamepadTouch",
+        "GamepadMappingType",
+        "GamepadHapticActuator",
+        "GamepadHapticsResult",
+        "GamepadHapticEffectType",
+        "GamepadEffectParameters",
+        "Navigator",
+        "GamepadEvent",
+        "GamepadEventInit",
+    ],
+    renamed: &[idl::Renamed { owner: "Navigator", ts: "(typeof navigator)" }],
+    scratch: "gamepad-idl",
+    done: "gamepad idl: ok",
 };
 
 /// The declarations of `html.idl` that are this surface. The file is the
@@ -164,7 +217,7 @@ fn coverage(ctx: &Ctx, standard: &Standard) -> Outcome {
         module: standard.module,
         only: standard.owned,
         elsewhere: &[],
-        renamed: &[],
+        renamed: standard.renamed,
         done: standard.done,
     };
     if let Err(e) = std::fs::write(&file, idl.probe(&probe)) {

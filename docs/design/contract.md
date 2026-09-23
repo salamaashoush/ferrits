@@ -245,6 +245,10 @@ the answer.
 - `process.versions` carries `node` beside `tsllvm`, because bun and deno do
   the same and the field is asked whether the node API surface is present.
   Nothing else is invented; a key appears the day its library is linked.
+- `navigator.userAgent` is `tsllvm/<version>` where node's is `Node.js/26`,
+  for the reason `process.version` is this runtime's own: bun and deno name
+  themselves there too. `language`, `languages`, `platform` and
+  `hardwareConcurrency` are node's, derived the way node derives them.
 
 **Intl and time.**
 

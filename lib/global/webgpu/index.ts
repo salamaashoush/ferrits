@@ -56,17 +56,3 @@ export {
   GPUValidationError,
   WGSLLanguageFeatures,
 } from "tsllvm:webgpu";
-
-import { gpu, type GPU } from "tsllvm:webgpu";
-
-// `NavigatorGPU`, the mixin that puts `gpu` on a page's navigator. A desktop
-// has no page and Deno answers the same object from its own navigator, so
-// this is the one member: reading anything else off it is an error naming
-// what was asked for rather than a navigator that quietly is not one. The
-// page's own `Navigator`, with its user agent and its clipboard, is
-// `window.navigator` in `tsllvm:dom` and is a different object.
-export interface NavigatorGPU {
-  readonly gpu: GPU;
-}
-
-export const navigator: NavigatorGPU = { gpu };

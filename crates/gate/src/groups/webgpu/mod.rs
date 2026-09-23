@@ -82,8 +82,8 @@ const ELSEWHERE: &[idl::Elsewhere] = &[
 
 /// The TypeScript standing for an IDL interface this package does not declare
 /// under that name. `Navigator` and `WorkerNavigator` are a page's two hosts
-/// for the `NavigatorGPU` mixin; here the global `navigator` is the object
-/// that carries it, and its one member is the same member.
+/// for the `NavigatorGPU` mixin; here the global `navigator`, from
+/// `lib/global/navigator`, is the object that carries it in both.
 const RENAMED: &[idl::Renamed] = &[
     idl::Renamed { owner: "Navigator", ts: "(typeof navigator)" },
     idl::Renamed { owner: "WorkerNavigator", ts: "(typeof navigator)" },

@@ -61,19 +61,19 @@ static void gpu_shader_info_ready(WGPUCompilationInfoRequestStatus status,
     tsi_promise_settle_array(request->promise, messages);
   }
   tsi_bump_free(pending, sizeof(*pending));
-  finish_pending(request);
+  tsi_gpu_finish_pending(request);
 }
 
 TsPromise *ts_gpu_shader_info(TsGpuValue *shader, const TsElemOps *message_ops) {
-  require_gpu(shader, TSI_GPU_SHADER);
+  tsi_gpu_require(shader, TSI_GPU_SHADER);
   TsPromise *promise = tsi_promise_for_array();
   GpuShaderInfoPending *pending = tsi_bump_k(sizeof(*pending), TS_K_MISC);
-  *pending = (GpuShaderInfoPending){pending_gpu(shader, promise), message_ops};
+  *pending = (GpuShaderInfoPending){tsi_gpu_pending(shader, promise), message_ops};
   WGPUCompilationInfoCallbackInfo callback = WGPU_COMPILATION_INFO_CALLBACK_INFO_INIT;
   callback.mode = WGPUCallbackMode_AllowProcessEvents;
   callback.callback = gpu_shader_info_ready;
   callback.userdata1 = pending;
-  gpu.ShaderModuleGetCompilationInfo(shader->handle.shader, callback);
+  tsi_gpu.ShaderModuleGetCompilationInfo(shader->handle.shader, callback);
   return promise;
 }
 
@@ -95,7 +95,7 @@ static void gpu_pipeline_complete(GpuPending *pending, WGPUCreatePipelineAsyncSt
     };
     tsi_promise_settle_ptr(pending->promise, result);
   }
-  finish_pending(pending);
+  tsi_gpu_finish_pending(pending);
 }
 
 static void gpu_render_pipeline_ready(WGPUCreatePipelineAsyncStatus status,
@@ -104,15 +104,15 @@ static void gpu_render_pipeline_ready(WGPUCreatePipelineAsyncStatus status,
   GpuPending *pending = context;
   TsGpuValue *value = NULL;
   if (status == WGPUCreatePipelineAsyncStatus_Success && handle) {
-    value = new_gpu(TSI_GPU_RENDER_PIPELINE, pending->owner);
+    value = tsi_gpu_new(TSI_GPU_RENDER_PIPELINE, pending->owner);
     value->handle.render_pipeline = handle;
-  } else if (handle) gpu.RenderPipelineRelease(handle);
+  } else if (handle) tsi_gpu.RenderPipelineRelease(handle);
   gpu_pipeline_complete(pending, status, value, message);
 }
 
 TsPromise *ts_gpu_render_pipeline_async(TsGpuValue *device,
     TsRecGPURenderPipelineDescriptorRaw *input, const TsElemOps *result_ops) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   GpuRenderArena arena = {0};
   (void)gpu_render_descriptor(&arena, input);
   gpu_render_reserve(&arena);
@@ -121,8 +121,8 @@ TsPromise *ts_gpu_render_pipeline_async(TsGpuValue *device,
   WGPUCreateRenderPipelineAsyncCallbackInfo callback = WGPU_CREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
   callback.mode = WGPUCallbackMode_AllowProcessEvents;
   callback.callback = gpu_render_pipeline_ready;
-  callback.userdata1 = pending_gpu(device, promise);
-  gpu.DeviceCreateRenderPipelineAsync(device->handle.device, &descriptor, callback);
+  callback.userdata1 = tsi_gpu_pending(device, promise);
+  tsi_gpu.DeviceCreateRenderPipelineAsync(device->handle.device, &descriptor, callback);
   tsi_bump_free(arena.data, arena.capacity);
   return promise;
 }
@@ -130,11 +130,11 @@ TsPromise *ts_gpu_render_pipeline_async(TsGpuValue *device,
 static WGPUComputePipelineDescriptor gpu_compute_descriptor(GpuRenderArena *arena,
     TsRecGPUComputePipelineDescriptorRaw *input) {
   if (!gpu_present(input)) tsi_throw_named("TypeError", "WebGPU compute pipeline descriptor is required");
-  require_gpu(input->module, TSI_GPU_SHADER);
+  tsi_gpu_require(input->module, TSI_GPU_SHADER);
   WGPUComputePipelineDescriptor descriptor = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
   descriptor.label = gpu_label(input->label);
   if (gpu_present(input->layout)) {
-    require_gpu(input->layout, TSI_GPU_PIPELINE_LAYOUT);
+    tsi_gpu_require(input->layout, TSI_GPU_PIPELINE_LAYOUT);
     descriptor.layout = input->layout->handle.pipeline_layout;
   }
   descriptor.compute.module = input->module->handle.shader;
@@ -150,15 +150,15 @@ static void gpu_compute_pipeline_ready(WGPUCreatePipelineAsyncStatus status,
   GpuPending *pending = context;
   TsGpuValue *value = NULL;
   if (status == WGPUCreatePipelineAsyncStatus_Success && handle) {
-    value = new_gpu(TSI_GPU_COMPUTE_PIPELINE, pending->owner);
+    value = tsi_gpu_new(TSI_GPU_COMPUTE_PIPELINE, pending->owner);
     value->handle.compute_pipeline = handle;
-  } else if (handle) gpu.ComputePipelineRelease(handle);
+  } else if (handle) tsi_gpu.ComputePipelineRelease(handle);
   gpu_pipeline_complete(pending, status, value, message);
 }
 
 TsPromise *ts_gpu_compute_pipeline_async(TsGpuValue *device,
     TsRecGPUComputePipelineDescriptorRaw *input, const TsElemOps *result_ops) {
-  require_gpu(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
   GpuRenderArena arena = {0};
   (void)gpu_compute_descriptor(&arena, input);
   gpu_render_reserve(&arena);
@@ -167,8 +167,8 @@ TsPromise *ts_gpu_compute_pipeline_async(TsGpuValue *device,
   WGPUCreateComputePipelineAsyncCallbackInfo callback = WGPU_CREATE_COMPUTE_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
   callback.mode = WGPUCallbackMode_AllowProcessEvents;
   callback.callback = gpu_compute_pipeline_ready;
-  callback.userdata1 = pending_gpu(device, promise);
-  gpu.DeviceCreateComputePipelineAsync(device->handle.device, &descriptor, callback);
+  callback.userdata1 = tsi_gpu_pending(device, promise);
+  tsi_gpu.DeviceCreateComputePipelineAsync(device->handle.device, &descriptor, callback);
   tsi_bump_free(arena.data, arena.capacity);
   return promise;
 }

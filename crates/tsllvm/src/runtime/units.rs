@@ -488,7 +488,9 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
 /// and a page has both of, WebGL and the canvas.
 pub const WASI_ABSENT_GFX: &[(&str, &str)] = &[
     ("window_api.c", "`tsllvm:window`: WASI has no window host"),
+    ("window_gamepad.c", "`navigator.getGamepads`: WASI has no window host to read a pad through"),
     ("webgpu.c", "`tsllvm:webgpu`: WASI has no GPU host"),
+    ("webgpu_surface.c", "`tsllvm:webgpu`: WASI has no GPU host"),
     ("canvas.c", "`tsllvm:canvas`: WASI has no GPU host to draw through"),
     ("webgpu_web.c", "`tsllvm:webgpu`: WASI has no GPU host"),
     ("gfx.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
@@ -577,8 +579,8 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 94] = [
-    "webgpu.c", "webgpu_web.c", "canvas.c",
+pub const RUNTIME_UNITS: [&str; 96] = [
+    "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     "core.c", "cycle.c", "atomics.c", "text.c", "symbol.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "formdata.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "message.c", "http.c", "httpc.c", "fetch_web.c", "dom.c", "dom_api.c", "ws.c", "ws_web.c", "sse.c", "eventsource.c",
@@ -645,7 +647,7 @@ pub const RUNTIME_UNITS: [&str; 94] = [
     // by `runtime/vendor/raylib/genshim.py`, with the hand-written half in
     // front of them: 568 wrappers nobody should read and 23 that had to be
     // written.
-    "window_sdl.c", "window_api.c", "gfx.c", "gfx_core.c", "gfx_shapes.c", "gfx_textures.c", "gfx_text.c",
+    "window_sdl.c", "window_api.c", "window_gamepad.c", "gfx.c", "gfx_core.c", "gfx_shapes.c", "gfx_textures.c", "gfx_text.c",
     "gfx_models.c", "gfx_audio.c",
     // rlgl, raylib's own OpenGL abstraction, and raygui, its immediate-mode
     // UI. Both are libraries raylib ships beside itself and both are bound by

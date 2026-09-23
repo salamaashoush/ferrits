@@ -135,6 +135,35 @@ fixtures produce real SDL queue events and callbacks; no test-only hooks are
 added to the production API. `runtime/tests/loop_source_test.c` separately
 checks source lifetime, zero-delay fairness and timer/descriptor coexistence.
 
+## Gamepads
+
+`navigator.getGamepads()` is the Gamepad API over SDL3's gamepads, and
+`tests/window/gamepads.ts` is the program the canvas group runs over whatever
+pads the machine has. The pinned IDL is `runtime/vendor/w3c/gamepad.idl`,
+and the canvas group holds `tsllvm:window/gamepad` to every member of it.
+
+The standard's model is a snapshot per question: `getGamepads()` updates what
+it answers, and a `Gamepad` is one object for as long as its pad stays
+connected. `runtime/window_gamepad.c` therefore reads state when asked
+rather than on every SDL event, into a `Float64Array` the library owns, so a
+poll is one call per slot and no allocation unless an axis moved. Asking
+starts SDL's gamepad subsystem, which is the 173 million instructions above,
+so a program that never asks never pays them.
+
+SDL knows the layout of every pad it calls a gamepad, so every pad is
+`"standard"`: four axes, seventeen buttons in the standard's order, the
+triggers as buttons six and seven with a value and pressed past Chrome's
+30/255, and an eighteenth for a touchpad. The `id` is Chrome's spelling,
+since that is what a program matching on pad names was written against. There
+are four slots, as in Chrome.
+
+`gamepadconnected` and `gamepaddisconnected` fire on `Window`, and a program
+here has no global `window` because node has none; the IDL's
+`WindowEventHandlers` partial is left out of the coverage for that reason.
+A pad's arrival is still observable: it takes the lowest free index in the
+next `getGamepads()`, and the window's own event stream carries SDL's device
+events when `gamepads: true` asked for them.
+
 ## Browser ownership
 
 `Host.openCanvas` owns a canvas without selecting a rendering context.
