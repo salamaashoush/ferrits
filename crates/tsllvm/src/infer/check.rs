@@ -1251,7 +1251,30 @@ impl<'a> Infer<'a> {
             // method, and where the answer does: two instantiations of one
             // interface disagree about `getParser` only in what `A` is.
             (Ty::Fn(a), Ty::Fn(b)) => {
-                a.invocation_assignable_to(b)
+                // A class meets a bound's properties with its statics, the
+                // instance being compiled for exactly this class.
+                let statics_meet = match (crate::infer::expr::class_constructed(a), b.properties) {
+                    (Some(class), Some(props)) => {
+                        let fields = self.a.shapes[props as usize].fields.clone();
+                        fields.iter().all(|f| {
+                            let have = match self.a.static_member(&class, &f.name) {
+                                Some(crate::infer::StaticMember::Field(_, sf)) => Some(sf.ty),
+                                Some(crate::infer::StaticMember::Getter(g)) => Some(g.ret),
+                                Some(crate::infer::StaticMember::Method(key)) => {
+                                    self.a.fns.get(&key).map(|s| Ty::Fn(Box::new(s.as_value())))
+                                }
+                                None => None,
+                            };
+                            match have {
+                                Some(t) => self.satisfies_bound(&t, &f.ty, d + 1),
+                                None => f.ty.is_opt(),
+                            }
+                        })
+                    }
+                    _ => true,
+                };
+                statics_meet
+                    && a.invocation_assignable_to(b)
                     && (0..a.positional_count().max(b.positional_count())).all(|i| {
                         match (a.argument_type(i), b.argument_type(i)) {
                             (Some(x), Some(y)) => {

@@ -692,6 +692,18 @@ impl<'a> Infer<'a> {
                 );
                 return None;
             }
+            // A class's constructor keeps what the bound says of it, so an
+            // optional member the class has no static for reads `undefined`
+            // in the instance rather than being a member it has not got.
+            if let (Ty::Fn(g), Ty::Fn(w)) = (got.inner(), want.inner())
+                && crate::infer::expr::class_constructed(g).is_some()
+                && g.properties.is_none()
+                && w.properties.is_some()
+            {
+                let mut with = (**g).clone();
+                with.properties = w.properties;
+                out.insert(p.name.clone(), Ty::Fn(Box::new(with)));
+            }
         }
         Some(out)
     }

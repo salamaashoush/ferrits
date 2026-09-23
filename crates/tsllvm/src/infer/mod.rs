@@ -35,6 +35,7 @@ mod regex;
 pub mod check;
 mod call;
 mod expr;
+pub use expr::class_constructed;
 mod repr;
 mod bce;
 mod escape;
@@ -463,6 +464,15 @@ impl ClassInfo {
     }
 }
 
+/// What `Analysis::static_member` found.
+pub enum StaticMember {
+    /// The class that declares it, and the field.
+    Field(String, Field),
+    Getter(FnSig),
+    /// The key its function is under in `fns`.
+    Method(String),
+}
+
 impl Analysis {
     pub fn global_name<'a>(
         &self,
@@ -655,6 +665,42 @@ impl Analysis {
             K::Set => ci.static_setters.get(name).cloned(),
             _ => self.static_key(class, name),
         }
+    }
+
+    /// What a static read resolves to, nearest class first: at each level a
+    /// field, a getter or a method, which is the order JavaScript's own
+    /// lookup finds them in since each is an own property of that level.
+    pub fn static_member(&self, class: &str, name: &str) -> Option<StaticMember> {
+        let mut cur = Some(class.to_string());
+        while let Some(k) = cur {
+            let ci = self.classes.get(&k)?;
+            if let Some(f) = ci.r#static(name) {
+                return Some(StaticMember::Field(k.clone(), f.clone()));
+            }
+            if let Some(sig) = ci.static_getters.get(name).and_then(|key| self.fns.get(key)) {
+                return Some(StaticMember::Getter(sig.clone()));
+            }
+            if let Some(key) = ci.static_methods.get(name) {
+                return Some(StaticMember::Method(key.clone()));
+            }
+            cur = ci.base.clone();
+        }
+        None
+    }
+
+    /// A class deriving from this one that declares a static of this name
+    /// itself, which is what a value typed as this class's constructor may
+    /// turn out to be and would answer differently.
+    pub fn static_redeclared_below(&self, class: &str, name: &str) -> Option<String> {
+        self.class_order.iter().find(|k| {
+            k.as_str() != class
+                && Infer::derives_from(self, k, class)
+                && self.classes.get(*k).is_some_and(|ci| {
+                    ci.r#static(name).is_some()
+                        || ci.static_getters.contains_key(name)
+                        || ci.static_methods.contains_key(name)
+                })
+        }).cloned()
     }
 
     /// A static accessor, the getter or the setter, on this class or a base.

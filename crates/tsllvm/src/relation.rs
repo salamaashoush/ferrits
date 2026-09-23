@@ -393,9 +393,17 @@ impl TypeRelation<'_> {
                     // member that names one would read `undefined` where the
                     // class holds a value: refused until a class value carries
                     // them. `static_named` is what the checker says it with.
+                    // Where the wanted type is itself a class's constructor, a
+                    // property is read as that class's static, so the static is
+                    // what has to fit.
+                    let statics_read = crate::infer::class_constructed(b).is_some();
                     if !self.a.shapes[want as usize].fields.iter().all(|field| {
                         match source.and_then(|shape| shape.field(&field.name)) {
                             Some((_, found)) => self.compatible(&found.ty, &field.ty),
+                            None if statics_read => match static_type(self.a, a, &field.name) {
+                                Some(t) => self.compatible(&t, &field.ty),
+                                None => field.ty.is_opt(),
+                            },
                             None if static_named(self.a, a, &field.name) => false,
                             None => field.ty.is_opt() || field.ty == Ty::Unknown,
                         }
@@ -842,5 +850,15 @@ pub(crate) fn static_named(a: &Analysis, sig: &crate::ty::FnTy, name: &str) -> b
             Some(base) => class = base.clone(),
             None => return false,
         }
+    }
+}
+
+/// The type of a class constructor's static, read the way a static is.
+fn static_type(a: &Analysis, sig: &crate::ty::FnTy, name: &str) -> Option<Ty> {
+    let class = crate::infer::class_constructed(sig)?;
+    match a.static_member(&class, name)? {
+        crate::infer::StaticMember::Field(_, f) => Some(f.ty),
+        crate::infer::StaticMember::Getter(g) => Some(g.ret),
+        crate::infer::StaticMember::Method(key) => a.fns.get(&key).map(|s| Ty::Fn(Box::new(s.as_value()))),
     }
 }

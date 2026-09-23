@@ -383,18 +383,8 @@ impl<'a> Builder<'a> {
             return Ok(self.convert(rv, t, r, &want, wr));
         }
         if let Some(c) = self.class_value(&m.object) {
-            if let Some((owner, f)) = self.a.static_field(&c, prop) {
-                let g = Analysis::static_global(&owner, prop);
-                return Ok((RValue::Load(Place::Global(g)), f.ty, f.repr));
-            }
-            if let Some(getter) = self.a.static_accessor(&c, prop, false) {
-                let rv = self.user_call(getter.ll_name.clone(), Vec::new(), getter.ret.clone(), getter.ret_repr);
-                return Ok((rv, getter.ret, getter.ret_repr));
-            }
-            if let Some(key) = self.a.static_key(&c, prop)
-                && let Some(sig) = self.a.fns.get(&key).cloned()
-            {
-                return Ok(self.fn_as_value(&key, &sig));
+            if let Some(read) = self.static_read(&c, prop) {
+                return Ok(read);
             }
             if let Some(member) = crate::api::find(&c, prop).filter(|m| m.value.is_some()) {
                 return self.api_as_value(member, m.span);
@@ -413,6 +403,41 @@ impl<'a> Builder<'a> {
         }
         if self.global_name(&m.object).is_none() && let Some(ns) = self.namespace_of(&m.object) {
             return self.module_property(Dep::Builtin(ns), prop, m.span, m.node_id());
+        }
+        // A class's constructor as a value: its static, the class's own
+        // variable, which the checker has made sure no class below redeclares.
+        // An optional member the class has none of reads `undefined`.
+        if let Some(Ty::Fn(sig)) = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone())
+            && let Some(class) = crate::infer::class_constructed(&sig)
+        {
+            if let Some(read) = self.static_read(&class, prop) {
+                let (orv, ot, or_) = self.expr(&m.object)?;
+                let _ = self.materialise(orv, ot, or_);
+                return Ok(read);
+            }
+            let ty = self.node_ty(node);
+            let repr = self.node_repr(node);
+            // The checker's own question: whether the member can be held
+            // where a function keeps its properties, or is an optional one
+            // that never could be and so reads `undefined`.
+            let boxed = sig.properties.is_some_and(|p| {
+                self.a.shapes[p as usize].field(prop).is_some_and(|(_, f)| {
+                    let boxed = std::cell::RefCell::default();
+                    let assuming = std::cell::RefCell::default();
+                    let widened = std::cell::RefCell::default();
+                    let viewed = std::cell::RefCell::default();
+                    let relation = crate::relation::TypeRelation {
+                        a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed,
+                        no_views: false, type_level: false,
+                    };
+                    relation.compatible(&f.ty, &Ty::Unknown) || !f.ty.is_opt()
+                })
+            });
+            if !boxed {
+                let (orv, ot, or_) = self.expr(&m.object)?;
+                let _ = self.materialise(orv, ot, or_);
+                return Ok(self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr));
+            }
         }
         // `d.name` on a record is `d["name"]`: the key is written rather than
         // computed, and nothing else about the lookup differs.
@@ -538,6 +563,25 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    }
+
+    /// A class's static, read: a field's global, a getter's call or a method
+    /// as a value, whichever the nearest class declares.
+    fn static_read(&mut self, class: &str, prop: &str) -> Option<(RValue, Ty, Repr)> {
+        match self.a.static_member(class, prop)? {
+            crate::infer::StaticMember::Field(owner, f) => {
+                let g = Analysis::static_global(&owner, prop);
+                Some((RValue::Load(Place::Global(g)), f.ty, f.repr))
+            }
+            crate::infer::StaticMember::Getter(getter) => {
+                let rv = self.user_call(getter.ll_name.clone(), Vec::new(), getter.ret.clone(), getter.ret_repr);
+                Some((rv, getter.ret, getter.ret_repr))
+            }
+            crate::infer::StaticMember::Method(key) => {
+                let sig = self.a.fns.get(&key).cloned()?;
+                Some(self.fn_as_value(&key, &sig))
+            }
+        }
     }
 
     pub(in crate::build) fn property_receiver(&self, object: &'a Expression<'a>, node: NodeId) -> &'a Expression<'a> {

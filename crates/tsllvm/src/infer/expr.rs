@@ -3219,14 +3219,15 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn static_member_ty(&mut self, class: &str, prop: &str, span: Span) -> Ty {
-        if let Some((_, f)) = self.a.static_field(class, prop) {
-            return f.ty;
-        }
-        if let Some(getter) = self.a.static_accessor(class, prop, false) {
-            return getter.ret;
-        }
-        if let Some(sg) = self.a.static_method(class, prop) {
-            return Ty::Fn(Box::new(sg.as_value()));
+        match self.a.static_member(class, prop) {
+            Some(crate::infer::StaticMember::Field(_, f)) => return f.ty,
+            Some(crate::infer::StaticMember::Getter(g)) => return g.ret,
+            Some(crate::infer::StaticMember::Method(key)) => {
+                if let Some(sg) = self.a.fns.get(&key) {
+                    return Ty::Fn(Box::new(sg.as_value()));
+                }
+            }
+            None => {}
         }
         if let Some(entry) = crate::api::find(class, prop) {
             if let Some(ty) = entry.value_type() { return ty; }
@@ -3818,6 +3819,43 @@ impl<'a> Infer<'a> {
             (Ty::Fn(_), "prototype") => {
                 self.check(span, &obj, &Ty::Unknown);
                 Ty::Any
+            }
+            // A class's constructor as a value: its statics are the class's
+            // own variables, read as the class's, which is only the value's
+            // answer where no class below it declares the static again.
+            (Ty::Fn(sig), _) if class_constructed(sig).is_some() => {
+                let class = class_constructed(sig).unwrap();
+                if let Some(below) = self.a.static_redeclared_below(&class, prop) {
+                    self.err(
+                        m_span,
+                        format!(
+                            "a `typeof {class}` may be `{below}`, which declares `{prop}` itself; \
+                             reading a static through a value whose class is not known is not built yet"
+                        ),
+                    );
+                    return Ty::Error;
+                }
+                if self.a.static_member(&class, prop).is_some() {
+                    return self.static_member_ty(&class, prop, span);
+                }
+                // Not a static, so an own property something assigned onto
+                // the class, `Object.assign(Box, { label })`, which the value
+                // holds the way any function's properties are held. A type
+                // that cannot be held there never was assigned, and an
+                // optional one reads `undefined`, as JavaScript reads it.
+                if let Some(props) = sig.properties
+                    && let Some((_, f)) = self.a.shapes[props as usize].field(prop)
+                {
+                    let ty = f.ty.clone();
+                    if self.compatible(&ty, &Ty::Unknown) || !ty.is_opt() {
+                        let member = self.tc_member_of(Ty::Shape(props), prop, span);
+                        self.check(span, &member, &Ty::Unknown);
+                        return member;
+                    }
+                    return ty;
+                }
+                self.err(m_span, format!("`{class}` has no static `{prop}`"));
+                Ty::Error
             }
             (Ty::Fn(sig), _) if sig.properties.is_some() => {
                 let member = self.tc_member_of(Ty::Shape(sig.properties.unwrap()), prop, span);
@@ -5769,4 +5807,13 @@ fn join_fns(a: &Ty, b: &Ty) -> Option<Ty> {
     joined.ret = Ty::Void;
     joined.min_args = x.min_args.min(y.min_args);
     Some(Ty::Fn(Box::new(joined)))
+}
+
+/// The class a construct signature's value builds, where it is a class's own
+/// constructor rather than any function that answers one.
+pub fn class_constructed(sig: &crate::ty::FnTy) -> Option<String> {
+    match &sig.ret {
+        Ty::Class(c) if sig.construct => Some(c.clone()),
+        _ => None,
+    }
 }
