@@ -1669,6 +1669,10 @@ pub struct Analysis {
     /// the two ends meet, and `ch.port1` and `ch.port2` are how a program
     /// names them.
     pub channels: HashMap<NodeId, (Option<Ty>, Option<Ty>)>,
+    /// The files `audioWorklet.addModule(...)` names, each under the key the
+    /// running program looks it up by: `runtime/audio_worklet.c` is handed the
+    /// table and the module's entry point beside each.
+    pub worklet_modules: Vec<(String, crate::loader::FileId)>,
     /// An imported binding names the exporting file's binding. Resolving a
     /// reference through this is what makes the two one variable, so an
     /// exported `let` is not copied at the module boundary.
@@ -3769,6 +3773,7 @@ fn analyze_once<'a>(
     // against what the worker's own listener declared, and that is a file the
     // parent never reads.
     inf.ports_pass();
+    inf.a.worklet_modules = graph.worklet_modules();
 
     // Pass 0: prove which array accesses are in range. This is purely
     // syntactic, and it has to run first because whether `a[i]` has type `T`

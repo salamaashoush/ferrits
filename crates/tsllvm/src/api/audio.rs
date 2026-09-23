@@ -80,6 +80,9 @@ members! {
         fn scriptEnd(AudioValue, Num, (Null<AudioValue>)) -> Void =
             Lower::Rt("ts_audio_script_end", &[At(0), At(1), At(2)]);
         fn deviceClose(AudioValue) -> Void = Lower::Rt("ts_audio_device_close", &[At(0)]);
+        fn workletAdd(AudioValue, Str, Num) -> Void =
+            Lower::Rt("ts_audio_worklet_add", &[At(0), At(1), At(2)]);
+        fn workletFailure(AudioValue) -> Str = Lower::Rt("ts_audio_worklet_failure", &[At(0)]);
         fn pannerSet(AudioValue, Num, Num) -> Void =
             Lower::Rt("ts_audio_panner_set", &[At(0), At(1), At(2)]);
         fn convolverBuffer(AudioValue, (Null<AudioValue>), Bool) -> Void =

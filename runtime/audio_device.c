@@ -20,9 +20,36 @@ typedef struct {
   float *planes[AUDIO_MAX_CHANNELS];
   float *interleaved;
   int32_t frames;
+  // A callback's quanta, interleaved, where a worklet renders them: SDL holds
+  // the stream's lock across the callback, so the put has to be on this
+  // thread and the render may not be.
+  float *batch;
+  int32_t batch_quanta;
 } Device;
 
 void tsi_audio_attach(AudioEngine *e, const AudioDeviceOps *ops);
+
+typedef struct {
+  AudioEngine *e;
+  Device *d;
+  int32_t quanta;
+} Batch;
+
+// The quanta one callback asked for, interleaved into the batch, wherever the
+// context renders.
+static void render_batch(void *arg) {
+  Batch *b = arg;
+  AudioEngine *e = b->e;
+  Device *d = b->d;
+  const int32_t channels = e->channels;
+  const int32_t n = e->quantum;
+  float *out = d->batch;
+  for (int32_t q = 0; q < b->quanta; q++) {
+    tsi_audio_render(e, d->planes, channels);
+    for (int32_t i = 0; i < n; i++)
+      for (int32_t c = 0; c < channels; c++) *out++ = d->planes[c][i];
+  }
+}
 
 static void SDLCALL pull(void *userdata, SDL_AudioStream *stream, int additional, int total) {
   (void)total;
@@ -31,14 +58,17 @@ static void SDLCALL pull(void *userdata, SDL_AudioStream *stream, int additional
   const int32_t channels = e->channels;
   const int32_t n = e->quantum;
   const int bytes = n * channels * (int)sizeof(float);
-  while (additional > 0) {
-    tsi_audio_render(e, d->planes, channels);
-    float *out = d->interleaved;
-    for (int32_t i = 0; i < n; i++)
-      for (int32_t c = 0; c < channels; c++) *out++ = d->planes[c][i];
-    SDL_PutAudioStreamData(stream, d->interleaved, bytes);
-    additional -= bytes;
+  if (additional <= 0) return;
+  int32_t quanta = (additional + bytes - 1) / bytes;
+  if (quanta > d->batch_quanta) {
+    float *grown = realloc(d->batch, (size_t)quanta * (size_t)bytes);
+    if (!grown) return;
+    d->batch = grown;
+    d->batch_quanta = quanta;
   }
+  Batch b = {e, d, quanta};
+  tsi_audio_on_render_thread(e, render_batch, &b);
+  SDL_PutAudioStreamData(stream, d->batch, quanta * bytes);
 }
 
 // SDL's audio subsystem is counted: every init is paired with a quit. The
@@ -70,6 +100,7 @@ static void device_close(AudioEngine *e) {
   SDL_DestroyAudioStream(d->stream);
   for (int32_t c = 0; c < AUDIO_MAX_CHANNELS; c++) free(d->planes[c]);
   free(d->interleaved);
+  free(d->batch);
   free(d);
   e->device_state = NULL;
   release();

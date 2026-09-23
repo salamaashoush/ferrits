@@ -51,6 +51,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_audio_script_begin", "void", &["ptr", "double", "ptr"], Flag::NONE),
     rt("ts_audio_script_end", "void", &["ptr", "double", "ptr"], Flag::NONE),
     rt("ts_audio_decode", "i32", &["ptr", "ptr", "double"], Flag::NONE),
+    // `audio_worklet.c`: the table of modules the compiler compiled, and a
+    // module added, whose answer comes back through the loop.
+    rt("ts_set_worklet_modules", "void", &["ptr", "i64"], Flag::NONE),
+    rt("ts_audio_worklet_add", "void", &["ptr", "ptr", "double"], Flag::LOOP),
+    rt("ts_audio_worklet_failure", "ptr", &["ptr"], Flag::LOOP),
     rt("ts_audio_decode_take", "ptr", &["ptr", "double"], Flag::NONE),
     rt("ts_audio_analyser_fft_size", "i32", &["ptr", "double"], Flag::NONE),
     rt("ts_audio_analyser_float_frequency", "void", &["ptr", "ptr", "double", "double"], Flag::NONE),

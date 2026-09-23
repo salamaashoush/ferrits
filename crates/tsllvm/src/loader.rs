@@ -193,6 +193,10 @@ pub struct Unit<'a> {
     /// file, which is node's other rule and the spelling its own documentation
     /// recommends, and the value is then the literal unchanged.
     pub worker_specs: HashMap<String, String>,
+    /// The same for `audioWorklet.addModule(...)`, whose file is an entry point
+    /// of its own run on a context's rendering thread, under the same two
+    /// spellings and the same two rules.
+    pub worklet_specs: HashMap<String, String>,
 }
 
 impl<'a> Unit<'a> {
@@ -296,6 +300,30 @@ impl<'a> Graph<'a> {
                 if let (true, Dep::File(f)) = (is_worker_key(u, spec), d) {
                     out.insert(*f);
                 }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Every file an `audioWorklet.addModule(...)` names, with the key the
+    /// running program looks it up by: the literal for the bare spelling,
+    /// which the program passes as written, and the file's absolute path for
+    /// the `import.meta.url` one, which is what that URL comes to.
+    pub fn worklet_modules(&self) -> Vec<(String, FileId)> {
+        let mut out: std::collections::BTreeSet<(String, FileId)> = Default::default();
+        for u in &self.units {
+            for (key, spec) in &u.worklet_specs {
+                let Some(f) = u.deps.iter().find_map(|(s, d)| match d {
+                    Dep::File(f) if s == spec => Some(*f),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let runtime = match key.strip_prefix('\0') {
+                    Some(_) => self.units[f as usize].path.to_string_lossy().into_owned(),
+                    None => key.clone(),
+                };
+                out.insert((runtime, f));
             }
         }
         out.into_iter().collect()
@@ -1092,6 +1120,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::driver::Option
         l.units[id as usize].value_deps = scan.values;
         l.units[id as usize].body_deps = scan.body;
         l.units[id as usize].worker_specs = scan.workers;
+        l.units[id as usize].worklet_specs = scan.worklets;
         let mut globals: Vec<_> = scan.globals.into_iter().collect();
         for g in scan.members {
             if !globals.contains(&g) {
@@ -2045,6 +2074,7 @@ impl<'a> Loader<'a> {
             value_deps: HashSet::default(),
             body_deps: HashSet::default(),
             worker_specs: HashMap::default(),
+            worklet_specs: HashMap::default(),
         });
         id
     }
@@ -2513,6 +2543,7 @@ struct Scan {
     values: HashSet<String>,
     body: HashSet<String>,
     workers: HashMap<String, String>,
+    worklets: HashMap<String, String>,
     /// The global-backed libraries a member name reached for.
     members: HashSet<&'static str>,
 }
@@ -2539,6 +2570,7 @@ fn specifiers<'a>(
         read: HashSet::default(),
         members: HashSet::default(),
         workers: HashMap::default(),
+        worklets: HashMap::default(),
         worker_names: HashSet::default(),
         depth: 0,
         types: 0,
@@ -2558,9 +2590,18 @@ fn specifiers<'a>(
     // A worker's file is not something this one waits for. Its top level is
     // the other thread's first statement, so an ordering edge would be saying
     // something that is not true, and a cycle through one is not a cycle.
-    let keys: HashSet<String> = v.workers.values().cloned().collect();
+    let keys: HashSet<String> = v.workers.values().chain(v.worklets.values()).cloned().collect();
     body.retain(|s| !keys.contains(s));
-    Scan { globals: v.globals, type_imports: v.type_imports, specs: v.out, values: v.values, body, workers: v.workers, members: v.members }
+    Scan {
+        globals: v.globals,
+        type_imports: v.type_imports,
+        specs: v.out,
+        values: v.values,
+        body,
+        workers: v.workers,
+        worklets: v.worklets,
+        members: v.members,
+    }
 }
 
 struct Specs<'a, 'e> {
@@ -2599,6 +2640,8 @@ struct Specs<'a, 'e> {
     /// argument of `new Worker("./x")` resolved and compiled as a second entry
     /// point, which is a file loaded because a name collided.
     worker_names: HashSet<String>,
+    /// The specifiers an `audioWorklet.addModule(...)` named.
+    worklets: HashMap<String, String>,
     /// Functions between here and the top level. A name read inside one is
     /// read when that function is called, which is after every module body
     /// has run.
@@ -2866,6 +2909,9 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if is_add_module(it) {
+            self.worklet_arg(it);
+        }
         if self.eval.member(&it.callee).is_some_and(|m| matches!(m.lower, crate::api::Lower::Query(_)))
             && let Err(msg) = self.eval.query(it)
         {
@@ -2947,6 +2993,34 @@ impl<'a> Specs<'a, '_> {
         };
         self.values.insert(resolved.clone());
         self.workers.insert(worker_key(lit, relative), resolved.clone());
+        self.out.push((resolved, span));
+    }
+
+    /// The file `audioWorklet.addModule(...)` names, under the rules a worker's
+    /// has: a page resolves one against its document, and what stands for the
+    /// document here is where the program is run from, the bare spelling's
+    /// rule; the `import.meta.url` spelling is relative to this file.
+    fn worklet_arg(&mut self, it: &CallExpression<'a>) {
+        let Some((lit, span, relative)) = worklet_arg_of(it) else {
+            let at = it.arguments.first().and_then(|a| a.as_expression());
+            self.errors.push(Error {
+                file: self.file,
+                span: at.map_or(it.span, |e| e.span()),
+                msg: "a worklet's module is written as `\"./p.ts\"` or as \
+                      `new URL(\"./p.ts\", import.meta.url)`: it is compiled into this \
+                      binary as an entry point of its own, so a specifier the program \
+                      computes has nothing to compile"
+                    .into(),
+            });
+            return;
+        };
+        let resolved = if relative {
+            lit.to_string()
+        } else {
+            absolute(Path::new(lit)).to_string_lossy().into_owned()
+        };
+        self.values.insert(resolved.clone());
+        self.worklets.insert(worker_key(lit, relative), resolved.clone());
         self.out.push((resolved, span));
     }
 }
@@ -3149,7 +3223,27 @@ fn worker_only(units: &[Unit<'_>], entry: FileId) -> std::collections::BTreeSet<
 /// One reader for the loader, the checker and the builder, so the three cannot
 /// disagree about which spelling this is or which file it resolved to.
 pub fn worker_arg_of<'a>(n: &'a NewExpression<'a>) -> Option<(&'a str, Span, bool)> {
-    match n.arguments.first().and_then(|a| a.as_expression())? {
+    entry_arg_of(n.arguments.first().and_then(|a| a.as_expression())?)
+}
+
+/// The same reading of `audioWorklet.addModule(...)`'s argument, which names
+/// its file in the same two spellings.
+pub fn worklet_arg_of<'a>(c: &'a CallExpression<'a>) -> Option<(&'a str, Span, bool)> {
+    entry_arg_of(c.arguments.first().and_then(|a| a.as_expression())?)
+}
+
+/// Whether a call is `x.audioWorklet.addModule(...)`, which is the spelling a
+/// worklet's file is found by before anything is typed.
+pub fn is_add_module(c: &CallExpression<'_>) -> bool {
+    let Expression::StaticMemberExpression(m) = &c.callee else { return false };
+    if m.property.name != "addModule" {
+        return false;
+    }
+    matches!(m.object.without_parentheses(), Expression::StaticMemberExpression(o) if o.property.name == "audioWorklet")
+}
+
+fn entry_arg_of<'a>(e: &'a Expression<'a>) -> Option<(&'a str, Span, bool)> {
+    match e {
         Expression::StringLiteral(s) => Some((s.value.as_str(), s.span, false)),
         Expression::NewExpression(u) if meta_url_relative(u) => {
             let Some(Expression::StringLiteral(s)) = u.arguments.first().and_then(|a| a.as_expression())
@@ -3185,9 +3279,11 @@ fn meta_url_relative(u: &NewExpression<'_>) -> bool {
     m.property.name == "url" && matches!(&m.object, Expression::ImportMeta(_))
 }
 
-/// Whether a resolved specifier of this file's is one a `new Worker` named.
+/// Whether a resolved specifier of this file's is one a `new Worker` or an
+/// `addModule` named: either is an entry point run on a thread of its own,
+/// and neither is an edge start-up walks.
 fn is_worker_key(u: &Unit<'_>, spec: &str) -> bool {
-    u.worker_specs.values().any(|k| k == spec)
+    u.worker_specs.values().chain(u.worklet_specs.values()).any(|k| k == spec)
 }
 
 fn deps_of(units: &[Unit<'_>], id: FileId) -> Vec<FileId> {

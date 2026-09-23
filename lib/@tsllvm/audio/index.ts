@@ -10,6 +10,7 @@
 // `docs/design/audio.md` is the design.
 
 import * as raw from "tsllvm:audio/raw";
+import { fileURLToPath } from "node:url";
 
 export type AudioContextState = "suspended" | "running" | "closed" | "interrupted";
 export type AudioContextLatencyCategory = "balanced" | "interactive" | "playback";
@@ -223,6 +224,7 @@ const EVENT_RENDERED = 4;
 const EVENT_SUSPENDED = 5;
 const EVENT_DECODED = 6;
 const EVENT_AUDIOPROCESS = 7;
+const EVENT_WORKLET = 8;
 
 const UNBUILT: (string | undefined)[] = [undefined, "Opus", "WebM", "MP4"];
 
@@ -1411,6 +1413,7 @@ export class BaseAudioContext extends EventTarget {
   _resolvers = new Map<number, (ok: boolean) => void>();
   _decodes = new Map<number, Decode>();
   _scripts = new Map<number, ScriptProcessorNode>();
+  _worklet: AudioWorklet | null = null;
   _onstatechange: ((event: Event) => void) | null = null;
   _onstatechangeListening = false;
 
@@ -1426,6 +1429,10 @@ export class BaseAudioContext extends EventTarget {
   get sampleRate(): number { return raw.contextRate(this._handle); }
   get currentTime(): number { return raw.contextTime(this._handle); }
   get listener(): AudioListener { return this._listener; }
+  get audioWorklet(): AudioWorklet {
+    if (this._worklet === null) this._worklet = new AudioWorklet(this);
+    return this._worklet;
+  }
   get state(): AudioContextState { return this._state; }
   get renderQuantumSize(): number { return raw.contextQuantum(this._handle); }
 
@@ -1568,6 +1575,8 @@ export class BaseAudioContext extends EventTarget {
       if (node !== undefined) node._process(b);
     } else if (kind === EVENT_DECODED) {
       this._decoded(a, b);
+    } else if (kind === EVENT_WORKLET) {
+      if (this._worklet !== null) this._worklet._added(a, b);
     } else if (kind === EVENT_ENDED) {
       const source = this._sources.get(a);
       if (source === undefined) return;
@@ -1587,8 +1596,62 @@ export class BaseAudioContext extends EventTarget {
   // nothing is, the context no longer keeps itself alive.
   _settle(): void {
     if (this._sources.size === 0 && this._resolvers.size === 0 && this._decodes.size === 0 &&
-        this._state !== "running") {
+        (this._worklet === null || this._worklet._pending.size === 0) && this._state !== "running") {
       live.delete(this._id);
+    }
+  }
+}
+
+// `credentials` says which cookies a fetch sends, and a module here is not
+// fetched.
+export interface WorkletOptions {
+  credentials?: "omit" | "same-origin" | "include";
+}
+
+interface ModuleAdd {
+  resolve: () => void;
+  reject: (error: DOMException) => void;
+}
+
+// A context's `audioWorklet`. A module is a file the compiler compiled into
+// this binary as an entry point of its own, found by the key the specifier
+// comes to: the string as written for the bare spelling, and the file's path
+// for a `new URL(..., import.meta.url)`, which is the one the compiler read.
+export class AudioWorklet {
+  readonly _context: BaseAudioContext;
+  _pending = new Map<number, ModuleAdd>();
+
+  constructor(context: BaseAudioContext) {
+    this._context = context;
+  }
+
+  addModule(moduleURL: string | URL, options: WorkletOptions = {}): Promise<void> {
+    void options;
+    const key = typeof moduleURL === "string"
+      ? (moduleURL.startsWith("file:") ? fileURLToPath(moduleURL) : moduleURL)
+      : fileURLToPath(moduleURL);
+    const context = this._context;
+    const id = context._nextRequest++;
+    listen(context);
+    return new Promise<void>((resolve, reject) => {
+      this._pending.set(id, { resolve, reject });
+      raw.workletAdd(context._handle, key, id);
+    });
+  }
+
+  // `outcome` is 1 for a module evaluated, 0 for one whose top level threw,
+  // which rejects with what it threw as the message, and 2 for a specifier the
+  // compiler compiled nothing under, which is the page's failed fetch.
+  _added(id: number, outcome: number): void {
+    const add = this._pending.get(id);
+    if (add === undefined) return;
+    this._pending.delete(id);
+    if (outcome === 1) {
+      add.resolve();
+    } else if (outcome === 2) {
+      add.reject(domException("AbortError", "Unable to load a worklet's module."));
+    } else {
+      add.reject(domException("AbortError", raw.workletFailure(this._context._handle)));
     }
   }
 }

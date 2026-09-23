@@ -1293,6 +1293,29 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_port_want_inbox");
                 let _ = writeln!(entry, "  call void @ts_port_want_inbox()");
             }
+            // Every file an `audioWorklet.addModule` names, under the key the
+            // running program looks it up by, with its top level and what lets
+            // go of the bindings that top level made: the same pair a worker's
+            // file is started with.
+            if !self.a.worklet_modules.is_empty() {
+                let mut rows = Vec::new();
+                for (i, (key, file)) in self.a.worklet_modules.clone().into_iter().enumerate() {
+                    let symbol = format!("ts.worklet.key.{i}");
+                    self.pending_globals.push(Self::napi_cstr(&symbol, &key));
+                    rows.push(format!(
+                        "{{ ptr, ptr, ptr }} {{ ptr @{symbol}, ptr @{}, ptr @{} }}",
+                        crate::build::worker_body_name(file),
+                        crate::build::worker_end_name(file)
+                    ));
+                }
+                let count = rows.len();
+                self.pending_globals.push(format!(
+                    "@ts.worklet.modules = private constant [{count} x {{ ptr, ptr, ptr }}] [{}]\n",
+                    rows.join(", ")
+                ));
+                self.rt_used("ts_set_worklet_modules");
+                let _ = writeln!(entry, "  call void @ts_set_worklet_modules(ptr @ts.worklet.modules, i64 {count})");
+            }
             self.rt_used("ts_set_error_layout");
             let (off, name_off, size, vt, ops) = self.error_layout();
             // And the header word a program-built one carries: an `Error`

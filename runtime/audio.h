@@ -41,6 +41,7 @@ typedef enum {
 } AudioKind;
 
 typedef struct AudioEngine AudioEngine;
+typedef struct AudioWorklet AudioWorklet;
 typedef struct AudioNode AudioNode;
 typedef struct AudioParam AudioParam;
 typedef struct AudioData AudioData;
@@ -126,6 +127,7 @@ typedef enum {
   NOTICE_SUSPENDED,
   NOTICE_STATE,
   NOTICE_SCRIPT,
+  NOTICE_WORKLET,
 } AudioNoticeKind;
 
 // A notice is embedded in whatever it is about, so pushing one allocates
@@ -145,6 +147,16 @@ typedef struct AudioScriptNotice {
   int32_t buffer;
   _Atomic bool pending;
 } AudioScriptNotice;
+
+// A worklet module evaluated, or found not to be one the compiler compiled,
+// for the promise `addModule` answered.
+typedef struct AudioWorkletNotice {
+  AudioNotice notice;
+  double id;
+  bool ok;
+  bool missing;
+  void *run;
+} AudioWorkletNotice;
 
 typedef struct AudioGarbage {
   AudioNotice notice;
@@ -518,6 +530,9 @@ struct AudioEngine {
   _Atomic bool sink_stop;
   // Decodes finished and not yet handed to TypeScript.
   struct DecodeJob *decoded;
+  // The worklet, once a module has been added, whose thread renders from
+  // then on. Read by the device's thread, so atomic.
+  _Atomic(AudioWorklet *) worklet;
 };
 
 void tsi_audio_notice(AudioEngine *e, AudioNotice *n);
@@ -536,6 +551,15 @@ bool tsi_audio_hrtf_pan(AudioHrtf *h, bool offline, float rate, double azimuth, 
 // `outcome` is -1 for decoded, else why not: 0 for bytes nothing decodes and
 // a positive number for a format a page decodes that this does not yet.
 void tsi_audio_decoded(AudioEngine *e, double id, int32_t outcome);
+// `fn(arg)` where this context renders: on its worklet's thread where it has
+// one, waited for, and here where it does not. Every render goes through it,
+// so a processor runs where its module's bindings are.
+void tsi_audio_on_render_thread(AudioEngine *e, void (*fn)(void *), void *arg);
+// Set by the first `addModule`, so a context with no worklet links none of
+// `audio_worklet.c`.
+extern void (*tsi_audio_worklet_call)(AudioWorklet *w, void (*fn)(void *), void *arg);
+extern void (*tsi_audio_worklet_stop)(AudioEngine *e);
+bool tsi_audio_worklet_here(const AudioWorklet *w);
 // Set by the first decode, so an engine that never decodes links no decoder:
 // what frees the answers a context closed before taking.
 extern void (*tsi_audio_decode_free)(AudioEngine *e);

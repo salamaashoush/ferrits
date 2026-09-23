@@ -16,6 +16,7 @@ export {
   AudioNode,
   AudioParam,
   AudioPlaybackStats,
+  AudioWorklet,
   AudioProcessingEvent,
   AudioScheduledSourceNode,
   AudioSinkInfo,

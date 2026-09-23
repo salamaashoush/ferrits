@@ -16,7 +16,7 @@ use crate::build::{self, RunSpec};
 use crate::ctx::Ctx;
 use crate::idl;
 use crate::oracle;
-use crate::program::{Program, ts_files};
+use crate::program::{Program, main_files, ts_files};
 use crate::sched::{Check, Outcome};
 
 use super::canvas::{Standard, coverage};
@@ -104,7 +104,10 @@ const OWNED: &[&str] = &[
 const CHROME: &str = "crates/gate/src/groups/audio/chrome.mjs";
 
 pub fn checks(ctx: &Ctx) -> Vec<Check> {
-    let mut out: Vec<Check> = ts_files(&ctx.root.join("tests/audio"))
+    // A program with a worklet is a directory: `main.ts` and the module it adds.
+    let mut files = ts_files(&ctx.root.join("tests/audio"));
+    files.extend(main_files(&ctx.root.join("tests/audio")));
+    let mut out: Vec<Check> = files
         .into_iter()
         .map(|path| {
             let text = std::fs::read_to_string(&path).unwrap_or_default();

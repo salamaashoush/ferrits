@@ -871,9 +871,21 @@ enum {
   EVENT_SUSPENDED = 5,
   EVENT_DECODED = 6,
   EVENT_AUDIOPROCESS = 7,
+  EVENT_WORKLET = 8,
 };
 
 void (*tsi_audio_decode_free)(AudioEngine *e);
+void (*tsi_audio_worklet_call)(AudioWorklet *w, void (*fn)(void *), void *arg);
+void (*tsi_audio_worklet_stop)(AudioEngine *e);
+
+void tsi_audio_on_render_thread(AudioEngine *e, void (*fn)(void *), void *arg) {
+  AudioWorklet *w = atomic_load_explicit(&e->worklet, memory_order_acquire);
+  if (w && tsi_audio_worklet_call) {
+    tsi_audio_worklet_call(w, fn, arg);
+    return;
+  }
+  fn(arg);
+}
 
 static uint64_t engine_id(const AudioEngine *e);
 
@@ -977,6 +989,15 @@ static void bell_done(TsWork *w) {
         AudioScriptNotice *s = (AudioScriptNotice *)(void *)n;
         emit(EVENT_AUDIOPROCESS, id, (double)s->node, s->buffer, 0);
         atomic_store_explicit(&s->pending, false, memory_order_release);
+        break;
+      }
+      // A module the worklet ran: 1 for evaluated, 0 for one that threw and
+      // 2 for a specifier nothing was compiled under.
+      case NOTICE_WORKLET: {
+        AudioWorkletNotice *added = (AudioWorkletNotice *)(void *)n;
+        tsi_pool_hold(e->home, -1);
+        emit(EVENT_WORKLET, id, added->id, added->ok ? 1 : added->missing ? 2 : 0, 0);
+        free(added->run);
         break;
       }
       default: break;
@@ -1221,6 +1242,16 @@ void ts_audio_context_request(TsAudioValue *value, double state, double id) {
 
 #include <time.h>
 
+typedef struct {
+  AudioEngine *e;
+  float **planes;
+} SinkQuantum;
+
+static void sink_quantum(void *arg) {
+  SinkQuantum *s = arg;
+  tsi_audio_render(s->e, s->planes, s->e->channels);
+}
+
 static void *sink_main(void *arg) {
   AudioEngine *e = arg;
   float *planes[AUDIO_MAX_CHANNELS];
@@ -1228,8 +1259,9 @@ static void *sink_main(void *arg) {
   struct timespec next;
   clock_gettime(CLOCK_MONOTONIC, &next);
   const int64_t step = (int64_t)((double)e->quantum * 1e9 / (double)e->rate);
+  SinkQuantum quantum = {e, planes};
   while (!atomic_load_explicit(&e->sink_stop, memory_order_acquire)) {
-    tsi_audio_render(e, planes, e->channels);
+    tsi_audio_on_render_thread(e, sink_quantum, &quantum);
     int64_t ns = next.tv_nsec + step;
     next.tv_sec += (time_t)(ns / 1000000000);
     next.tv_nsec = (long)(ns % 1000000000);
@@ -1279,41 +1311,68 @@ AudioEngine *tsi_audio_engine_of(TsAudioValue *value) { return engine_of(value);
 
 // ---- offline rendering --------------------------------------------------------------------------
 
-static void *offline_main(void *arg) {
-  AudioEngine *e = arg;
+// Up to this many quanta per handoff to a worklet, so its thread turns its
+// loop between batches and a message to a processor arrives mid-render, as it
+// does in Chrome's offline worklet, without a handoff per quantum.
+#define OFFLINE_BATCH 32
+
+typedef struct {
+  AudioEngine *e;
+  float **scratch;
+  // Set where the batch stopped at a suspension the program scheduled.
+  AudioRequest *suspended;
+} OfflineBatch;
+
+// Quanta until the end, a suspension, or the batch's budget, whichever is
+// first. A suspension stops the batch before its quantum runs, and the
+// offline thread waits out the `resume()` outside it.
+static void offline_batch(void *arg) {
+  OfflineBatch *b = arg;
+  AudioEngine *e = b->e;
   AudioData *out = e->rendered;
   const int32_t n = e->quantum;
   float *planes[AUDIO_MAX_CHANNELS];
+  for (int32_t k = 0; k < OFFLINE_BATCH; k++) {
+    int64_t frame = atomic_load_explicit(&e->frame, memory_order_relaxed);
+    if (frame >= e->length) return;
+    drain_messages(e);
+    if (e->suspends && e->suspends->frame <= frame) {
+      b->suspended = e->suspends;
+      e->suspends = (AudioRequest *)(void *)b->suspended->notice.next;
+      return;
+    }
+    int64_t left = e->length - frame;
+    bool whole = left >= n;
+    for (int32_t c = 0; c < e->channels; c++) planes[c] = whole ? out->ch[c] + frame : b->scratch[c];
+    tsi_audio_render(e, planes, e->channels);
+    if (!whole)
+      for (int32_t c = 0; c < e->channels; c++)
+        memcpy(out->ch[c] + frame, b->scratch[c], (size_t)left * sizeof(float));
+  }
+}
+
+static void *offline_main(void *arg) {
+  AudioEngine *e = arg;
+  const int32_t n = e->quantum;
   float *scratch[AUDIO_MAX_CHANNELS];
   for (int32_t c = 0; c < e->channels; c++) scratch[c] = line_alloc((size_t)n * sizeof(float));
   e->r_running = true;
   atomic_store_explicit(&e->state, STATE_RUNNING, memory_order_release);
-  for (;;) {
-    int64_t frame = atomic_load_explicit(&e->frame, memory_order_relaxed);
-    if (frame >= e->length) break;
+  OfflineBatch batch = {e, scratch, NULL};
+  while (atomic_load_explicit(&e->frame, memory_order_relaxed) < e->length) {
+    batch.suspended = NULL;
+    tsi_audio_on_render_thread(e, offline_batch, &batch);
     // A suspension the program scheduled for this quantum stops the render
-    // thread here, before the quantum runs, until `resume()` releases it.
-    drain_messages(e);
-    if (e->suspends) {
-      AudioRequest *r = e->suspends;
-      if (r->frame <= frame) {
-        e->suspends = (AudioRequest *)(void *)r->notice.next;
-        pthread_mutex_lock(&e->wait_lock);
-        e->resumed = false;
-        r->notice.kind = NOTICE_SUSPENDED;
-        tsi_audio_notice(e, &r->notice);
-        while (!e->resumed) pthread_cond_wait(&e->wait_cond, &e->wait_lock);
-        pthread_mutex_unlock(&e->wait_lock);
-        continue;
-      }
+    // here, before the quantum runs, until `resume()` releases it.
+    if (batch.suspended) {
+      AudioRequest *r = batch.suspended;
+      pthread_mutex_lock(&e->wait_lock);
+      e->resumed = false;
+      r->notice.kind = NOTICE_SUSPENDED;
+      tsi_audio_notice(e, &r->notice);
+      while (!e->resumed) pthread_cond_wait(&e->wait_cond, &e->wait_lock);
+      pthread_mutex_unlock(&e->wait_lock);
     }
-    int64_t left = e->length - frame;
-    bool whole = left >= n;
-    for (int32_t c = 0; c < e->channels; c++) planes[c] = whole ? out->ch[c] + frame : scratch[c];
-    tsi_audio_render(e, planes, e->channels);
-    if (!whole)
-      for (int32_t c = 0; c < e->channels; c++)
-        memcpy(out->ch[c] + frame, scratch[c], (size_t)left * sizeof(float));
   }
   for (int32_t c = 0; c < e->channels; c++) free(scratch[c]);
   e->r_running = false;
@@ -1704,6 +1763,9 @@ static void context_free_value(TsAudioValue *value) {
     pthread_join(e->thread, NULL);
     e->thread_started = false;
   }
+  // Nothing renders once the device and the offline thread have stopped, so
+  // the worklet's thread can go, and with it what its modules bound.
+  if (tsi_audio_worklet_stop) tsi_audio_worklet_stop(e);
   hold(e, false);
   if (atomic_load_explicit(&e->rung, memory_order_acquire) ||
       atomic_load_explicit(&e->notices, memory_order_acquire)) {
