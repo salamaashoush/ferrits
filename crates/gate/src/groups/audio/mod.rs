@@ -10,7 +10,10 @@
 //! A fixture that names `tsllvm:` or carries `// oracle: none` has no page
 //! to compare with, a realtime context among them, and is held to its own
 //! last line instead. A machine without Chrome skips the comparisons and
-//! says so.
+//! says so. One carrying `// tsllvm-refuses:` is a program the page runs and
+//! this compiler stops, and is held to stopping with that message.
+//! `tests/types/` is where a refusal usually lives, and it cannot hold these:
+//! every probe there is clean under node's types, which have no Web Audio.
 
 use crate::build::{self, RunSpec};
 use crate::ctx::Ctx;
@@ -119,7 +122,13 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
                 .unwrap_or(1e-6);
             let p = Program::load(&ctx.root, &path);
             Check::new(GROUP, p.name.clone(), move |ctx| {
-                if own { alone(ctx, &p) } else { against_chrome(ctx, &p, tolerance) }
+                if let Some(want) = p.header.tsllvm_refuses.clone() {
+                    refused(ctx, &p, &want)
+                } else if own {
+                    alone(ctx, &p)
+                } else {
+                    against_chrome(ctx, &p, tolerance)
+                }
             })
         })
         .collect();
@@ -143,6 +152,18 @@ fn ours(ctx: &Ctx, p: &Program) -> Result<String, Outcome> {
         return Err(Outcome::Fail(format!("exit {}\n{}", out.shell_status(), build::head(&told, 4))));
     }
     Ok(text)
+}
+
+fn refused(ctx: &Ctx, p: &Program, want: &str) -> Outcome {
+    let got = build::check(ctx, p);
+    let text = got.stdout_str();
+    if got.ok() {
+        return Outcome::Fail("declares a refusal that no longer fires".into());
+    }
+    if !text.contains(want) {
+        return Outcome::Fail(format!("refused for a different reason than it declares\n{}", build::head(&text, 3)));
+    }
+    Outcome::Pass("refused by name".into())
 }
 
 fn alone(ctx: &Ctx, p: &Program) -> Outcome {
