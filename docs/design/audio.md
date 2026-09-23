@@ -57,7 +57,8 @@ automation 1.0e-8, oscillators 7.8e-7, sources and mixing 3.9e-7, routing
 and delay 1.2e-7, biquad and IIR filters exact, WaveShaper 5.0e-7,
 compressor 1.8e-7, analyser 1.0e-4 dB, convolver 1.0e-5 (both it and the
 page a few millionths from the exact convolution in double), panner
-1.2e-7, HRTF 1.0e-6, decoding 2.0e-7, events and exceptions exact.
+1.2e-7, HRTF 1.0e-6, decoding 2.0e-7, the script processor, events and
+exceptions exact.
 
 ## Decoding and the database
 
@@ -166,13 +167,19 @@ close, `AudioBuffer`, `AudioParam` with every automation, `GainNode`,
 `AudioBufferSourceNode`, `BiquadFilterNode`, `IIRFilterNode`, `DelayNode`,
 `StereoPannerNode`, `ChannelSplitterNode`, `ChannelMergerNode`,
 `WaveShaperNode`, `DynamicsCompressorNode`, `AnalyserNode`, `ConvolverNode`,
-`PannerNode` with both models and the listener, the destination, and
-`decodeAudioData` over WAV, FLAC, MP3 and Ogg Vorbis.
+`PannerNode` with both models and the listener, the destination,
+`ScriptProcessorNode`, and `decodeAudioData` over WAV, FLAC, MP3 and Ogg
+Vorbis.
 
-Next, in order: `decodeAudioData` over Opus, which is libopus, and the
-WebM and MP4 containers, which reject with a message naming them until
-then; `ScriptProcessorNode` and `AudioWorklet`; `startRendering(chunkSize)`
-and unbounded offline length; `setSinkId` and `AudioPlaybackStats`. The media element and media stream
+A `ScriptProcessorNode` is Chrome's double buffer: the program's event is
+told on the loop when a buffer fills, an offline render waits for its
+answer and a realtime one does not, and the node is silent and says
+nothing unless the destination pulls it, which is Chrome's too.
+
+Next, in order: `AudioWorklet`; `decodeAudioData` over Opus, which is
+libopus, and the WebM and MP4 containers, which reject with a message
+naming them until then; `startRendering(chunkSize)` and unbounded offline
+length; `setSinkId` and `AudioPlaybackStats`. The media element and media stream
 nodes need an element and a stream this runtime does not have. The IDL
 coverage check owns an interface once all of it is built, so its list is
 this section read the other way.
