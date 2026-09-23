@@ -121,11 +121,24 @@ pub struct RunSpec<'a> {
     /// native one. The binary goes after it, then `args`, which the engine
     /// hands to the program as they are.
     pub launcher: &'a [String],
+    /// Standard error kept apart from standard output, for a comparison
+    /// whose reference has only the one: the `audio` group's page captures
+    /// what a program logs, and what its console reports goes nowhere the
+    /// harness reads.
+    pub split: bool,
 }
 
 impl Default for RunSpec<'_> {
     fn default() -> Self {
-        RunSpec { args: &[], stdin: None, env: &[], cwd: None, timeout: Duration::from_secs(60), launcher: &[] }
+        RunSpec {
+            args: &[],
+            stdin: None,
+            env: &[],
+            cwd: None,
+            timeout: Duration::from_secs(60),
+            launcher: &[],
+            split: false,
+        }
     }
 }
 
@@ -179,7 +192,7 @@ pub fn run(ctx: &Ctx, program: &Program, art: &Artifact, spec: &RunSpec<'_>) -> 
         .chain(spec.env.iter().map(|(_, v)| v.as_str()))
         .map(|a| input_stamp(Path::new(a)))
         .collect();
-    let key = Key::of(&("run", ctx.execution_context, art.hash, spec.args, &inputs, spec.stdin, spec.env, spec.cwd.map(Path::to_path_buf), spec.launcher));
+    let key = Key::of(&("run", ctx.execution_context, art.hash, spec.args, &inputs, spec.stdin, spec.env, spec.cwd.map(Path::to_path_buf), spec.launcher, spec.split));
     if ctx.use_cache
         && let Some(bytes) = ctx.cache.get("run", key)
         && let Some(o) = decode_output(&bytes)
@@ -205,7 +218,8 @@ pub fn run(ctx: &Ctx, program: &Program, art: &Artifact, spec: &RunSpec<'_>) -> 
         Some(b) => Stdin::Bytes(b),
         None => Stdin::Null,
     };
-    let mut out = ctx.run_for(&mut cmd, stdin, Capture::Merged, spec.timeout);
+    let capture = if spec.split { Capture::Split } else { Capture::Merged };
+    let mut out = ctx.run_for(&mut cmd, stdin, capture, spec.timeout);
     // A binary that could not be started at all is the gate's failure, not
     // the program's, and says so where the comparison will show it.
     if out.status == Some(127) && !out.stderr.is_empty() {

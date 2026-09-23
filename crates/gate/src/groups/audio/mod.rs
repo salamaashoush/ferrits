@@ -132,11 +132,15 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
 fn ours(ctx: &Ctx, p: &Program) -> Result<String, Outcome> {
     let built = build::build(ctx, p, &["--rc-check"])
         .map_err(|e| Outcome::Fail(format!("compile: {}", build::head(&e, 2))))?;
-    let spec = RunSpec { timeout: ctx.timeout, ..RunSpec::default() };
+    // What the program logs, which is what the page's harness captures: a
+    // throw a worklet reports goes to Chrome's console and to standard error
+    // here, and neither is in the comparison.
+    let spec = RunSpec { timeout: ctx.timeout, split: true, ..RunSpec::default() };
     let out = build::run(ctx, p, &built, &spec);
     let text = out.stdout_str();
     if !out.ok() {
-        return Err(Outcome::Fail(format!("exit {}\n{}", out.shell_status(), build::head(&text, 4))));
+        let told = format!("{text}{}", out.stderr_str());
+        return Err(Outcome::Fail(format!("exit {}\n{}", out.shell_status(), build::head(&told, 4))));
     }
     Ok(text)
 }
