@@ -147,6 +147,65 @@ and it is not a source still playing or a processor still sounding its tail.
 The render thread unlinks it and sends it back as a notice; the control
 thread frees it.
 
+## A worklet is the context's own thread
+
+`audioWorklet.addModule` names a file the compiler compiled into the binary
+as an entry point of its own, the way `new Worker` does: `loader.rs` reads
+the specifier, `Graph::worklet_modules` keys each file by what the running
+program passes (the literal, or the absolute path a `new URL(...,
+import.meta.url)` comes to), and `ts_set_worklet_modules` hands the table to
+`runtime/audio_worklet.c`. Adding a module is running a function rather than
+fetching and evaluating a script. A module is evaluated once per global
+scope, and one whose top level throws is reported and still resolves, which
+is Chrome's: the promise answers whether the script was fetched.
+
+A file an `addModule` reached, and every file it imports, is in the worklet's
+realm. A name such a file leaves unresolved is looked up in `WORKLET_SOURCES`
+(`crates/tsllvm/src/api/libs.rs`) before `GLOBAL_SOURCES`, so `sampleRate`,
+`currentFrame`, `registerProcessor` and `AudioWorkletProcessor` are globals
+there and nowhere else, and `AudioWorkletNodeOptions` is the processor's
+half of the type in one realm and the node's in the other. The scope is
+`lib/global/audioworklet/`, bound once per worklet because a worklet-only
+file's bindings are thread-local, so two contexts are two scopes.
+
+Each context with a worklet has a thread of its own running a loop, and the
+graph renders there from the first `addModule` on. The device callback, the
+null sink and an offline render hand it each render and wait, which is
+Chrome's output-buffer bypass rather than its default FIFO: the latency is
+the one a context with no worklet has, and an offline render hands over 32
+quanta at a time so the wait is paid once a batch. A render with no worklet
+never crosses.
+
+An `AudioWorkletNode` is an engine node whose `process` runs on that thread
+and calls a step closure the scope's TypeScript bound: it copies the inputs
+and the parameters into the processor's arrays, calls `process`, and copies
+the outputs back, which is Chrome's `AudioWorkletProcessor::Process`. The
+arrays are kept across quanta and made again only when a shape changes, and
+a parameter's array is one long where every frame of the quantum holds one
+value, both Chrome's. What else follows Chrome, each checked against the page
+by `tests/audio/worklet_processor/`:
+
+- The options a processor's constructor is handed are the node's dictionary
+  as Chrome serialises it, `parameterData` keys the node has no parameter for
+  included. They cross as numbers and shared strings.
+- One input and one output with no `outputChannelCount` is the dynamic
+  channel count; an unconnected input is an empty array; the outputs are
+  zeroed before `process`; the processor lives until `process` answers false
+  with nothing connected, and until then its tail is infinite.
+- A registration is visible to the main thread when a notice says so, which
+  is when Chrome's posted task would make it visible, never earlier through
+  a shared read.
+- `onprocessorerror` hears an `ErrorEvent` of type `error`, which is
+  Chrome's wiring (`DEFINE_ATTRIBUTE_EVENT_LISTENER(processorerror, kError)`)
+  rather than the standard's `processorerror`. The message is the report V8
+  prints, or the constructor's failure Chrome names.
+
+Two of Chrome's answers are not built, and a program that depends on either
+diverges. The arrays a processor is handed are frozen there and are not here,
+because `Object.freeze` is not built. A `processorerror` from `process`
+carries the script's URL, line and column there and `""` and zeros here,
+because an `Error` carries no location.
+
 ## What links what
 
 Six units, split so a program pays for what it reaches. `audio_data.c` is an
@@ -162,7 +221,9 @@ the context gives it back.
 ## What is left
 
 Built: `AudioContext` and `OfflineAudioContext` with suspend, resume and
-close, `AudioBuffer`, `AudioParam` with every automation, `GainNode`,
+close, `setSinkId` and `AudioPlaybackStats`, `AudioWorklet` with
+`AudioWorkletNode` and `AudioParamMap`, `AudioBuffer`, `AudioParam` with
+every automation, `GainNode`,
 `OscillatorNode`, `PeriodicWave`, `ConstantSourceNode`,
 `AudioBufferSourceNode`, `BiquadFilterNode`, `IIRFilterNode`, `DelayNode`,
 `StereoPannerNode`, `ChannelSplitterNode`, `ChannelMergerNode`,
@@ -176,10 +237,11 @@ told on the loop when a buffer fills, an offline render waits for its
 answer and a realtime one does not, and the node is silent and says
 nothing unless the destination pulls it, which is Chrome's too.
 
-Next, in order: `AudioWorklet`; `decodeAudioData` over Opus, which is
-libopus, and the WebM and MP4 containers, which reject with a message
-naming them until then; `startRendering(chunkSize)` and unbounded offline
-length; `setSinkId` and `AudioPlaybackStats`. The media element and media stream
+Next, in order: the worklet's ports and `processorOptions`, which cross
+per processor name; `decodeAudioData` over Opus, which is libopus, and the
+WebM and MP4 containers, which reject with a message naming them until then;
+`startRendering(chunkSize)` and unbounded offline length. The media element
+and media stream
 nodes need an element and a stream this runtime does not have. The IDL
 coverage check owns an interface once all of it is built, so its list is
 this section read the other way.
