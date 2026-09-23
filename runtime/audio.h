@@ -125,6 +125,7 @@ typedef enum {
   NOTICE_RENDERED,
   NOTICE_SUSPENDED,
   NOTICE_STATE,
+  NOTICE_SCRIPT,
 } AudioNoticeKind;
 
 // A notice is embedded in whatever it is about, so pushing one allocates
@@ -136,6 +137,15 @@ typedef struct AudioNotice {
 
 // What the render thread lets go of and the control thread frees. Made on
 // the control thread beside the message that will make it garbage.
+// A ScriptProcessorNode's buffer filled, for TypeScript to answer: one per
+// double buffer, embedded in the node's state, never pushed while pending.
+typedef struct AudioScriptNotice {
+  AudioNotice notice;
+  uint64_t node;
+  int32_t buffer;
+  _Atomic bool pending;
+} AudioScriptNotice;
+
 typedef struct AudioGarbage {
   AudioNotice notice;
   void (*free)(void *);
@@ -386,6 +396,9 @@ struct AudioNode {
   bool gone;
   bool visiting;
   bool visited;
+  // Reached from the destination in this ordering: Chrome renders only what
+  // the destination pulls, and a ScriptProcessorNode's events are that.
+  bool pulled;
   int32_t order;
   // When the last quantum with sound in its inputs ended, in seconds, and
   // whether the node has since been answered with silence without running:
@@ -484,6 +497,7 @@ struct AudioEngine {
   AudioNode **order;
   int32_t norder;
   bool dirty;
+  bool pulling;
   float **pool;
   int32_t npool;
   int32_t pool_cap;

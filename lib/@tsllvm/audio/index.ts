@@ -130,6 +130,12 @@ export interface PannerOptions extends AudioNodeOptions {
   coneOuterGain?: number;
 }
 
+export interface AudioProcessingEventInit extends EventInit {
+  playbackTime: number;
+  inputBuffer: AudioBuffer;
+  outputBuffer: AudioBuffer;
+}
+
 export interface ConvolverOptions extends AudioNodeOptions {
   buffer?: AudioBuffer | null;
   disableNormalization?: boolean;
@@ -216,6 +222,7 @@ const EVENT_REQUEST = 3;
 const EVENT_RENDERED = 4;
 const EVENT_SUSPENDED = 5;
 const EVENT_DECODED = 6;
+const EVENT_AUDIOPROCESS = 7;
 
 const UNBUILT: (string | undefined)[] = [undefined, "Opus", "WebM", "MP4"];
 
@@ -263,6 +270,7 @@ const NODE_COMPRESSOR = 14;
 const NODE_PANNER = 10;
 const NODE_CONVOLVER = 15;
 const NODE_ANALYSER = 16;
+const NODE_SCRIPT = 17;
 
 const MODES: ChannelCountMode[] = ["max", "clamped-max", "explicit"];
 const INTERPRETATIONS: ChannelInterpretation[] = ["speakers", "discrete"];
@@ -914,6 +922,82 @@ export class WaveShaperNode extends AudioNode {
   }
 }
 
+// ---- ScriptProcessorNode --------------------------------------------------------------------------------
+
+export class AudioProcessingEvent extends Event {
+  readonly playbackTime: number;
+  readonly inputBuffer: AudioBuffer;
+  readonly outputBuffer: AudioBuffer;
+
+  constructor(type: string, init: AudioProcessingEventInit) {
+    super(type, { bubbles: init.bubbles, cancelable: init.cancelable, composed: init.composed });
+    this.playbackTime = init.playbackTime;
+    this.inputBuffer = init.inputBuffer;
+    this.outputBuffer = init.outputBuffer;
+  }
+}
+
+// Chrome's shape: the program sees one input and one output buffer that
+// stay the same objects, the filled backing buffer copied into the one and
+// the other copied out after the event, with the output zeroed before it.
+export class ScriptProcessorNode extends AudioNode {
+  readonly _size: number;
+  readonly _inputs: number;
+  readonly _input: AudioBuffer;
+  readonly _output: AudioBuffer;
+  _onaudioprocess: ((event: AudioProcessingEvent) => void) | null = null;
+  _onaudioprocessListening = false;
+
+  constructor(context: BaseAudioContext, size: number, inputs: number, outputs: number) {
+    super(context, raw.nodeNew(context._handle, NODE_SCRIPT, size, inputs, outputs));
+    this._size = size;
+    this._inputs = inputs;
+    const rate = context.sampleRate;
+    this._input = new AudioBuffer({ numberOfChannels: inputs, length: size, sampleRate: rate });
+    this._output = new AudioBuffer({ numberOfChannels: outputs, length: size, sampleRate: rate });
+    this._channelCount = inputs;
+    this._channelCountMode = "explicit";
+    context._scripts.set(raw.nodeId(this._handle), this);
+  }
+
+  get bufferSize(): number { return this._size; }
+
+  get onaudioprocess(): ((event: AudioProcessingEvent) => void) | null { return this._onaudioprocess; }
+  set onaudioprocess(handler: ((event: AudioProcessingEvent) => void) | null) {
+    this._onaudioprocess = handler;
+    if (handler !== null && !this._onaudioprocessListening) {
+      this._onaudioprocessListening = true;
+      this.addEventListener("audioprocess", (event: Event) => {
+        const current = this._onaudioprocess;
+        if (current !== null) current(event as AudioProcessingEvent);
+      });
+    }
+  }
+
+  _process(buffer: number): void {
+    raw.scriptBegin(this._handle, buffer, this._inputs > 0 ? this._input._data : null);
+    for (let c = 0; c < this._output.numberOfChannels; c++) this._output.getChannelData(c).fill(0);
+    const context = this._context;
+    const playbackTime = (raw.contextFrame(context._handle) + this._size) / context.sampleRate;
+    this.dispatchEvent(new AudioProcessingEvent("audioprocess", {
+      playbackTime, inputBuffer: this._input, outputBuffer: this._output,
+    }));
+    raw.scriptEnd(this._handle, buffer, this._output._data);
+  }
+
+  _checkChannelCount(count: number): void {
+    if (count !== this._channelCount) {
+      throw domException("NotSupportedError", `channelCount cannot be changed from ${this._channelCount} to ${count}`);
+    }
+  }
+
+  _checkChannelCountMode(mode: ChannelCountMode): void {
+    if (mode === "max" || mode === "clamped-max") {
+      throw domException("NotSupportedError", `channelCountMode cannot be changed from 'explicit' to '${mode}'`);
+    }
+  }
+}
+
 // ---- PannerNode -------------------------------------------------------------------------------------------
 
 const PANNER_MODEL = 0;
@@ -1326,6 +1410,7 @@ export class BaseAudioContext extends EventTarget {
   _nextRequest = 1;
   _resolvers = new Map<number, (ok: boolean) => void>();
   _decodes = new Map<number, Decode>();
+  _scripts = new Map<number, ScriptProcessorNode>();
   _onstatechange: ((event: Event) => void) | null = null;
   _onstatechangeListening = false;
 
@@ -1377,6 +1462,34 @@ export class BaseAudioContext extends EventTarget {
   createAnalyser(): AnalyserNode { return new AnalyserNode(this); }
   createConvolver(): ConvolverNode { return new ConvolverNode(this); }
   createPanner(): PannerNode { return new PannerNode(this); }
+
+  // Chrome's checks and its size where none is asked for: 256 offline, and
+  // four device callbacks' worth rounded to a power of two in a realtime
+  // context.
+  createScriptProcessor(bufferSize: number = 0, numberOfInputChannels: number = 2,
+      numberOfOutputChannels: number = 2): ScriptProcessorNode {
+    const inputs = uint32(numberOfInputChannels);
+    const outputs = uint32(numberOfOutputChannels);
+    if (inputs === 0 && outputs === 0) {
+      throw domException("IndexSizeError", "number of input channels and output channels cannot both be zero.");
+    }
+    if (inputs > 32) throw domException("IndexSizeError", `number of input channels (${inputs}) exceeds maximum (32).`);
+    if (outputs > 32) throw domException("IndexSizeError", `number of output channels (${outputs}) exceeds maximum (32).`);
+    let size = uint32(bufferSize);
+    if (size === 0) {
+      size = this._defaultScriptSize();
+    } else if (size < 256 || size > 16384 || (size & (size - 1)) !== 0) {
+      throw domException("IndexSizeError", `buffer size (${size}) must be 0 or a power of two between 256 and 16384.`);
+    }
+    const quantum = this.renderQuantumSize;
+    if (size % quantum !== 0) {
+      throw domException("NotSupportedError",
+        `buffer size (${size}) must be a multiple of the context render quantum size (${quantum}).`);
+    }
+    return new ScriptProcessorNode(this, size, inputs, outputs);
+  }
+
+  _defaultScriptSize(): number { return 256; }
   createConstantSource(): ConstantSourceNode { return new ConstantSourceNode(this); }
   createGain(): GainNode { return new GainNode(this); }
   createOscillator(): OscillatorNode { return new OscillatorNode(this); }
@@ -1450,7 +1563,10 @@ export class BaseAudioContext extends EventTarget {
   }
 
   _event(kind: number, a: number, b: number, c: number): void {
-    if (kind === EVENT_DECODED) {
+    if (kind === EVENT_AUDIOPROCESS) {
+      const node = this._scripts.get(a);
+      if (node !== undefined) node._process(b);
+    } else if (kind === EVENT_DECODED) {
       this._decoded(a, b);
     } else if (kind === EVENT_ENDED) {
       const source = this._sources.get(a);
@@ -1529,6 +1645,14 @@ export class AudioContext extends BaseAudioContext {
     // Allowed to start, which a program with no user to gesture always is.
     void this._request(STATE_RUNNING);
   }
+  // Chrome's `ChooseBufferSize` over the device's callback, which here is
+  // the buffer the device was asked for.
+  _defaultScriptSize(): number {
+    const frames = Math.max(this.renderQuantumSize, Math.round(this._latency * this.sampleRate));
+    const size = 1 << Math.floor(Math.log2(4 * frames) + 0.5);
+    return size < 256 ? 256 : size > 16384 ? 16384 : size;
+  }
+
 
   get baseLatency(): number { return this.renderQuantumSize / this.sampleRate; }
   get outputLatency(): number { return raw.contextLatency(this._handle); }

@@ -2921,6 +2921,146 @@ void ts_audio_panner_set(TsAudioValue *value, double field, double v) {
   tsi_audio_send(e, m);
 }
 
+// ---- ScriptProcessorNode ----------------------------------------------------------------------------------
+//
+// Chrome's `ScriptProcessorHandler`: the input copied into one of two
+// backing buffers a quantum at a time and the output read out of the other
+// buffer of the same pair, and when a buffer fills, the program told, the
+// pair swapped. The program's side copies the filled input out and its
+// answer in under a lock the render thread only tries, so a quantum that
+// meets it held plays silence, as Chrome's does. An offline render waits
+// for each answer; a realtime one does not. Chrome renders the node only
+// when the destination pulls it, so an unconnected one says nothing.
+
+typedef struct {
+  int32_t size;
+  int32_t inputs;
+  int32_t outputs;
+  AudioData *in[2];
+  AudioData *out[2];
+  atomic_flag lock;
+  int32_t at;
+  int32_t buffer;
+  AudioScriptNotice notices[2];
+  pthread_mutex_t wait_lock;
+  pthread_cond_t wait_cond;
+  bool answered;
+} Script;
+
+static bool script_try(Script *s) { return !atomic_flag_test_and_set_explicit(&s->lock, memory_order_acquire); }
+static void script_unlock(Script *s) { atomic_flag_clear_explicit(&s->lock, memory_order_release); }
+
+static void script_process(AudioNode *node, AudioEngine *e) {
+  Script *s = node->state;
+  AudioBus *out = &node->out_bus[0];
+  const int32_t n = e->quantum;
+  if (!tsi_audio_bus_alloc(e, out, s->outputs)) return;
+  if (!node->pulled || !script_try(s)) {
+    for (int32_t c = 0; c < s->outputs; c++) memset(out->ch[c], 0, (size_t)n * sizeof(float));
+    return;
+  }
+  const AudioBus *in = &node->in_bus[0];
+  const int32_t b = s->buffer;
+  for (int32_t c = 0; c < s->inputs && c < in->channels; c++)
+    memcpy(s->in[b]->ch[c] + s->at, in->ch[c], (size_t)n * sizeof(float));
+  for (int32_t c = 0; c < s->outputs; c++) memcpy(out->ch[c], s->out[b]->ch[c] + s->at, (size_t)n * sizeof(float));
+  script_unlock(s);
+  s->at = (s->at + n) % s->size;
+  if (s->at) return;
+  AudioScriptNotice *notice = &s->notices[b];
+  if (!atomic_exchange_explicit(&notice->pending, true, memory_order_acq_rel)) {
+    if (e->offline) {
+      pthread_mutex_lock(&s->wait_lock);
+      s->answered = false;
+      pthread_mutex_unlock(&s->wait_lock);
+    }
+    tsi_audio_notice(e, &notice->notice);
+    if (e->offline) {
+      pthread_mutex_lock(&s->wait_lock);
+      while (!s->answered) pthread_cond_wait(&s->wait_cond, &s->wait_lock);
+      pthread_mutex_unlock(&s->wait_lock);
+    }
+  }
+  s->buffer = b ^ 1;
+}
+
+// Chrome's tail and latency are both infinite: the node runs as long as the
+// destination pulls it.
+static double script_tail(AudioNode *node, AudioEngine *e) {
+  (void)node;
+  (void)e;
+  return (double)INFINITY;
+}
+
+static void script_free(AudioNode *node) {
+  Script *s = node->state;
+  if (!s) return;
+  for (int32_t i = 0; i < 2; i++) {
+    tsi_audio_data_release(s->in[i]);
+    tsi_audio_data_release(s->out[i]);
+  }
+  pthread_mutex_destroy(&s->wait_lock);
+  pthread_cond_destroy(&s->wait_cond);
+  free(s);
+}
+
+static Script *script_new(AudioNode *node, AudioEngine *e, int32_t size, int32_t inputs, int32_t outputs) {
+  Script *s = zalloc(sizeof *s);
+  s->size = size;
+  s->inputs = inputs;
+  s->outputs = outputs;
+  atomic_flag_clear(&s->lock);
+  pthread_mutex_init(&s->wait_lock, NULL);
+  pthread_cond_init(&s->wait_cond, NULL);
+  for (int32_t i = 0; i < 2; i++) {
+    s->in[i] = tsi_audio_data_new(inputs > 0 ? inputs : 1, size, e->rate);
+    s->out[i] = tsi_audio_data_new(outputs > 0 ? outputs : 1, size, e->rate);
+    s->notices[i].notice.kind = NOTICE_SCRIPT;
+    s->notices[i].node = node->id;
+    s->notices[i].buffer = i;
+    atomic_init(&s->notices[i].pending, false);
+  }
+  return s;
+}
+
+static Script *script_of(TsAudioValue *value) { return tsi_audio_node_of(value)->state; }
+
+static void script_lock(Script *s) {
+  while (atomic_flag_test_and_set_explicit(&s->lock, memory_order_acquire)) {
+  }
+}
+
+// Before `audioprocess`: the filled input buffer copied into the one the
+// program sees.
+void ts_audio_script_begin(TsAudioValue *value, double buffer, TsAudioValue *input) {
+  Script *s = script_of(value);
+  const int32_t b = (int32_t)buffer & 1;
+  script_lock(s);
+  if (input && (void *)input != tsi_null && input->type == AUDIO_DATA)
+    for (int32_t c = 0; c < s->inputs && c < input->u.data->channels; c++)
+      memcpy(input->u.data->ch[c], s->in[b]->ch[c], (size_t)s->size * sizeof(float));
+  script_unlock(s);
+}
+
+// After it: the program's output copied back to be played, and an offline
+// render let go on.
+void ts_audio_script_end(TsAudioValue *value, double buffer, TsAudioValue *output) {
+  AudioNode *node = tsi_audio_node_of(value);
+  Script *s = node->state;
+  const int32_t b = (int32_t)buffer & 1;
+  script_lock(s);
+  if (output && (void *)output != tsi_null && output->type == AUDIO_DATA)
+    for (int32_t c = 0; c < s->outputs && c < output->u.data->channels; c++)
+      memcpy(s->out[b]->ch[c], output->u.data->ch[c], (size_t)s->size * sizeof(float));
+  script_unlock(s);
+  if (node->engine->offline) {
+    pthread_mutex_lock(&s->wait_lock);
+    s->answered = true;
+    pthread_cond_signal(&s->wait_cond);
+    pthread_mutex_unlock(&s->wait_lock);
+  }
+}
+
 // ---- the table -------------------------------------------------------------------------------------
 
 static const AudioNodeOps ops_destination = {.process = destination_process};
@@ -2948,6 +3088,7 @@ static const AudioNodeOps ops_convolver = {.process = convolver_node_process,
                                            .free = convolver_node_free};
 static const AudioNodeOps ops_panner = {
     .process = panner_process, .tail = panner_tail, .set = panner_set, .free = panner_free};
+static const AudioNodeOps ops_script = {.process = script_process, .tail = script_tail, .free = script_free};
 static const AudioNodeOps ops_shaper = {
     .process = shaper_process, .tail = shaper_tail, .set = shaper_set, .free = shaper_free};
 
@@ -2970,6 +3111,7 @@ const AudioNodeOps *tsi_audio_ops(int32_t type) {
     case NODE_ANALYSER: return &ops_analyser;
     case NODE_CONVOLVER: return &ops_convolver;
     case NODE_PANNER: return &ops_panner;
+    case NODE_SCRIPT: return &ops_script;
     default: return NULL;
   }
 }
@@ -3040,6 +3182,14 @@ void tsi_audio_ops_init(AudioNode *node, AudioEngine *e, const double *args) {
     }
     case NODE_ANALYSER:
       node->state = analyser_new(e->quantum);
+      break;
+    case NODE_SCRIPT:
+      node->state = script_new(node, e, (int32_t)args[0], (int32_t)args[1], (int32_t)args[2]);
+      // A node with no inputs still has its one input port, read as a
+      // channel nobody copies.
+      node->channel_count = args[1] > 0 ? (int32_t)args[1] : 1;
+      node->channel_mode = CHANNEL_EXPLICIT;
+      node->out_bus[0].channels = (int32_t)args[2];
       break;
     case NODE_PANNER: {
       Panner *p = zalloc(sizeof *p);

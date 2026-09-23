@@ -5459,6 +5459,9 @@ impl<'a> Infer<'a> {
                 // reaching for it is an error rather than a wrong answer.
                 "TemplateStringsArray" => return Ty::Array(Box::new(Ty::Str)),
                 "ErrorOptions" => return Ty::Shape(self.error_options_shape()),
+                // What `new Event(type, init)` takes, as a type a program's
+                // own event init can extend.
+                "EventInit" => return Ty::Shape(self.event_init_shape()),
                 "Promise" => return Ty::Promise(Box::new(arg(self, 0))),
                 // Nothing here is a thenable that is not a promise: a promise
                 // is the one value `await` takes and the one thing a `then`
@@ -7339,6 +7342,16 @@ impl<'a> Infer<'a> {
     /// which is the one layout the synthesised constructor reads.
     pub(super) fn error_options_shape(&mut self) -> u32 {
         self.intern_shape(vec![Field { optional: false, name: "cause".into(), ty: Ty::Unknown, repr: Repr::F64 }])
+    }
+
+    fn event_init_shape(&mut self) -> u32 {
+        let flag = |name: &str| Field {
+            optional: true,
+            name: name.into(),
+            ty: Ty::Bool.opt_with(crate::ty::Nullish::UNDEF),
+            repr: Repr::F64,
+        };
+        self.intern_shape(vec![flag("bubbles"), flag("cancelable"), flag("composed")])
     }
 
     /// `Error` exists unless the program declares one, so `throw new

@@ -75,6 +75,10 @@ members! {
             Lower::Rt("ts_audio_decode", &[At(0), At(1), At(2)]);
         fn decodeTake(AudioValue, Num) -> (Null<AudioValue>) =
             Lower::Rt("ts_audio_decode_take", &[At(0), At(1)]);
+        fn scriptBegin(AudioValue, Num, (Null<AudioValue>)) -> Void =
+            Lower::Rt("ts_audio_script_begin", &[At(0), At(1), At(2)]);
+        fn scriptEnd(AudioValue, Num, (Null<AudioValue>)) -> Void =
+            Lower::Rt("ts_audio_script_end", &[At(0), At(1), At(2)]);
         fn pannerSet(AudioValue, Num, Num) -> Void =
             Lower::Rt("ts_audio_panner_set", &[At(0), At(1), At(2)]);
         fn convolverBuffer(AudioValue, (Null<AudioValue>), Bool) -> Void =

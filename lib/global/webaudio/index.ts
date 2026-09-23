@@ -15,6 +15,7 @@ export {
   AudioListener,
   AudioNode,
   AudioParam,
+  AudioProcessingEvent,
   AudioScheduledSourceNode,
   AudioSinkInfo,
   BaseAudioContext,
@@ -32,6 +33,7 @@ export {
   OscillatorNode,
   PannerNode,
   PeriodicWave,
+  ScriptProcessorNode,
   StereoPannerNode,
   WaveShaperNode,
 } from "tsllvm:audio";

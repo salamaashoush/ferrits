@@ -434,6 +434,7 @@ static void visit_edge(AudioEngine *e, AudioEdge *edge) {
 static void visit(AudioEngine *e, AudioNode *node) {
   if (node->visited || node->visiting) return;
   node->visiting = true;
+  node->pulled = e->pulling;
   for (int32_t i = 0; i < node->inputs; i++)
     for (AudioEdge *edge = node->in_heads[i]; edge; edge = edge->next_in) visit_edge(e, edge);
   for (int32_t p = 0; p < node->nparams; p++)
@@ -456,7 +457,9 @@ static void order_graph(AudioEngine *e) {
   // destination pulls; then whatever nothing pulls, which still keeps its
   // schedule so a source nobody hears ends when it should.
   if (e->listener) visit(e, e->listener);
+  e->pulling = true;
   visit(e, e->destination);
+  e->pulling = false;
   for (int32_t i = 0; i < e->nnodes; i++) visit(e, e->nodes[i]);
   for (int32_t i = 0; i < e->norder; i++) {
     AudioNode *node = e->order[i];
@@ -867,6 +870,7 @@ enum {
   EVENT_RENDERED = 4,
   EVENT_SUSPENDED = 5,
   EVENT_DECODED = 6,
+  EVENT_AUDIOPROCESS = 7,
 };
 
 void (*tsi_audio_decode_free)(AudioEngine *e);
@@ -967,6 +971,12 @@ static void bell_done(TsWork *w) {
         AudioRequest *r = (AudioRequest *)(void *)n;
         emit(EVENT_SUSPENDED, id, r->id, r->time, 0);
         free(r);
+        break;
+      }
+      case NOTICE_SCRIPT: {
+        AudioScriptNotice *s = (AudioScriptNotice *)(void *)n;
+        emit(EVENT_AUDIOPROCESS, id, (double)s->node, s->buffer, 0);
+        atomic_store_explicit(&s->pending, false, memory_order_release);
         break;
       }
       default: break;

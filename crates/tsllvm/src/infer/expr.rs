@@ -1549,8 +1549,19 @@ impl<'a> Infer<'a> {
                         }
                         _ => None,
                     };
+                    // A function written in the list is typed on its own, as
+                    // `tsc` types it with nothing around the literal: the
+                    // first element's return type is no claim on the second,
+                    // so `[() => make(), () => { log(); }]` holds both.
+                    let alone = !annotated
+                        && matches!(
+                            x.without_parentheses(),
+                            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+                        )
+                        && inferred.as_ref().is_some_and(|w| matches!(w.inner(), Ty::Fn(_)));
                     let t = match own {
                         Some(own) => own,
+                        None if alone => self.tc_expr(x, None),
                         None => self.tc_expr(x, inferred.as_ref()),
                     };
                     // Under a `const` type parameter the elements keep the
@@ -1571,6 +1582,7 @@ impl<'a> Infer<'a> {
                         Some(w) if self.const_ctx && !spread && !self.compatible(&t, w) => {
                             tuple = true;
                         }
+                        Some(w) if let Some(joined) = join_fns(w, &t) => inferred = Some(joined),
                         Some(w) if !self.compatible(&t, w) || matches!(t, Ty::Null | Ty::Undef) || matches!(w.inner(), Ty::Null | Ty::Undef) => {
                             let mut members = UnionParts::default();
                             self.collect_member(w.clone(), &mut members);
@@ -5727,4 +5739,22 @@ fn is_empty_array(e: &Expression<'_>) -> bool {
 fn literal_method<'a>(pr: &'a ObjectProperty<'a>) -> Option<&'a Function<'a>> {
     let Expression::FunctionExpression(f) = &pr.value else { return None };
     (pr.method || f.this_param.is_some()).then_some(&**f)
+}
+
+/// Two functions of one parameter list in one array literal: the element
+/// type is the one both are, which is a function answering `void` where
+/// either does, since a caller of a `() => void` reads nothing back, and the
+/// one return where the returns agree.
+fn join_fns(a: &Ty, b: &Ty) -> Option<Ty> {
+    let (Ty::Fn(x), Ty::Fn(y)) = (a.inner(), b.inner()) else { return None };
+    if x.params != y.params || x.construct || y.construct || x.ret == y.ret {
+        return None;
+    }
+    if x.ret != Ty::Void && y.ret != Ty::Void {
+        return None;
+    }
+    let mut joined = (**x).clone();
+    joined.ret = Ty::Void;
+    joined.min_args = x.min_args.min(y.min_args);
+    Some(Ty::Fn(Box::new(joined)))
 }

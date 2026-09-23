@@ -66,6 +66,7 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("AudioListener", "lib/global/webaudio/index.ts"),
     ("AudioNode", "lib/global/webaudio/index.ts"),
     ("AudioParam", "lib/global/webaudio/index.ts"),
+    ("AudioProcessingEvent", "lib/global/webaudio/index.ts"),
     ("AudioScheduledSourceNode", "lib/global/webaudio/index.ts"),
     ("AudioSinkInfo", "lib/global/webaudio/index.ts"),
     ("BaseAudioContext", "lib/global/webaudio/index.ts"),
@@ -83,6 +84,7 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("OscillatorNode", "lib/global/webaudio/index.ts"),
     ("PannerNode", "lib/global/webaudio/index.ts"),
     ("PeriodicWave", "lib/global/webaudio/index.ts"),
+    ("ScriptProcessorNode", "lib/global/webaudio/index.ts"),
     ("StereoPannerNode", "lib/global/webaudio/index.ts"),
     ("WaveShaperNode", "lib/global/webaudio/index.ts"),
     // WebGPU, whose every interface and constant namespace the specification
