@@ -10,13 +10,94 @@ impl<'a> Builder<'a> {
         &mut self,
         c: &'a CallExpression<'a>,
         prop: &str,
-        ty: Ty,
-        repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
-        let args = self.args_as(c, &[Ty::Num], &[Repr::F64])?;
-        let Some(v) = args.first().cloned() else {
+        let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return err(self.file, c.span, format!("`Number.{prop}` takes one argument"));
         };
+        // Which of three the argument is, by its type: a number, which is
+        // tested; a number that may be absent, which is tested and is false
+        // where absent; or a type with no number in it, which is false.
+        let (rv, t, r) = self.expr(arg)?;
+        let num = |t: &Ty| matches!(t, Ty::Num | Ty::NumSet(_));
+        // The optional before `inner`, which would look through it.
+        let shape = match &t {
+            Ty::Opt(..) => t.clone(),
+            other => other.inner().clone(),
+        };
+        match shape {
+            ref n if num(n) => {
+                let (rv, t, r) = self.convert(rv, t, r, &Ty::Num, Repr::F64);
+                let v = self.materialise(rv, t, r);
+                self.number_test(prop, v, c.span)
+            }
+            Ty::Opt(inner, nullish) if num(&inner) => {
+                let v = self.materialise(rv, t.clone(), r);
+                // Absent is false. An optional `number` is a double whose
+                // absence is one of its spare NaNs, so that is a test of the
+                // bits; any other is a cell, absent where the pointer is.
+                let missing = if *inner == Ty::Num {
+                    let bits = self.into_temp(RValue::ToBits(v.clone()), Ty::Num, Repr::Int);
+                    let mut any = Operand::Const(Const::Bool(false));
+                    for (allowed, pattern) in [(nullish.undef, crate::ty::OPT_NUM_UNDEF), (nullish.null, crate::ty::OPT_NUM_NULL)] {
+                        if allowed {
+                            let hit = self.into_temp(
+                                RValue::Binary(BinOp::Eq, bits.clone(), Operand::Const(Const::Int(pattern as i64))),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            any = self.into_temp(RValue::Binary(BinOp::BitOr, any, hit), Ty::Bool, Repr::Int);
+                        }
+                    }
+                    any
+                } else {
+                    self.is_nullish(v.clone(), &t)
+                };
+                let out = self.temp(Ty::Bool, Repr::Int);
+                let (gone, here, join) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: missing, then: gone, else_: here });
+                self.start(gone);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+                self.terminate(Term::Goto(join));
+                self.start(here);
+                let x = if *inner == Ty::Num {
+                    v
+                } else {
+                    self.into_temp(RValue::Unbox(v, Ty::Num), Ty::Num, Repr::F64)
+                };
+                let (rv, _, _) = self.number_test(prop, x, c.span)?;
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int))
+            }
+            ref other if !self.may_hold_number(other) => {
+                let _ = self.materialise(rv, t.clone(), r);
+                Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int))
+            }
+            other => err(
+                self.file,
+                arg.span(),
+                format!(
+                    "`Number.{prop}` of a `{}`, which may or may not hold a number, is not built \
+                     yet; narrow it with `typeof x === \"number\"` first",
+                    self.a.show(&other)
+                ),
+            ),
+        }
+    }
+
+    /// Whether a value of this type can be a number at run time: a union or
+    /// an `unknown` may, a string or an object may not.
+    fn may_hold_number(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Num | Ty::NumSet(_) | Ty::Unknown | Ty::Any | Ty::JsValue => true,
+            Ty::Opt(inner, _) => self.may_hold_number(inner),
+            Ty::Sum(_) => self.a.tagged_members(t).is_none_or(|m| m.iter().any(|m| self.may_hold_number(m))),
+            _ => false,
+        }
+    }
+
+    fn number_test(&mut self, prop: &str, v: Operand, span: Span) -> R<(RValue, Ty, Repr)> {
         match prop {
             // x is an integer when truncating it changes nothing *and* it is
             // finite. NaN fails the first on its own, differing from itself;
@@ -77,22 +158,7 @@ impl<'a> Builder<'a> {
                 let inf = Operand::Const(Const::F64(f64::INFINITY.to_bits()));
                 Ok((RValue::Binary(BinOp::Lt, abs, inf), Ty::Bool, Repr::Int))
             }
-            "parseFloat" => {
-                let rv = self.rt_call("ts_parse_float", vec![v], ty.clone(), repr);
-                Ok((rv, ty, repr))
-            }
-            "parseInt" => {
-                let radix = args
-                    .get(1)
-                    .cloned()
-                    .unwrap_or(Operand::Const(Const::F64(0f64.to_bits())));
-                let rv = self.rt_call("ts_parse_int", vec![v, radix], ty.clone(), repr);
-                Ok((rv, ty, repr))
-            }
-            other => err(self.file, 
-                c.span,
-                format!("`Number.{other}` is not supported yet in the MIR builder"),
-            ),
+            other => err(self.file, span, format!("`Number.{other}` is not a test")),
         }
     }
 }
@@ -105,7 +171,7 @@ pub fn value_of<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 
 /// The `Number` statics, which the checker has already given a type.
 pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    b.number_static(cx.call, cx.name(), cx.ty, cx.repr)
+    b.number_static(cx.call, cx.name())
 }
 
 pub fn value_of_arm<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

@@ -7,14 +7,15 @@
 use super::*;
 
 members! {
-    // The statics. Each takes a number here rather than the string the
-    // standard says `parseInt` and `parseFloat` take, which is what this
-    // compiler has always done and what `lower::number::statik` reads.
+    // The statics. The four tests take anything, which is what TypeScript
+    // declares them as, `(number: unknown) => boolean`: a value that is not a
+    // number answers false, and `lower::number::statik` decides which by the
+    // argument's type where it is written.
     "Number" {
-        fn isInteger(Num) -> Bool = Lower::Custom(crate::build::lower::number::statik);
-        fn isFinite(Num) -> Bool = Lower::Custom(crate::build::lower::number::statik);
-        fn isNaN(Num) -> Bool = Lower::Custom(crate::build::lower::number::statik);
-        fn isSafeInteger(Num) -> Bool = Lower::Custom(crate::build::lower::number::statik);
+        fn isInteger(Unknown) -> Bool = Lower::Custom(crate::build::lower::number::statik);
+        fn isFinite(Unknown) -> Bool = Lower::Custom(crate::build::lower::number::statik);
+        fn isNaN(Unknown) -> Bool = Lower::Custom(crate::build::lower::number::statik);
+        fn isSafeInteger(Unknown) -> Bool = Lower::Custom(crate::build::lower::number::statik);
         // Both take a string. The arm this replaced typed the argument as a
         // number and never checked it, so every caller handed it a string and
         // nothing said so; the declaration says it now. Both are a plain call,
