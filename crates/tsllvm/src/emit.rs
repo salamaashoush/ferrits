@@ -539,6 +539,10 @@ impl<'a> Emitter<'a> {
 
         m.push_str(&self.desc_resolve_body());
         m.push_str(&self.desc_identity_body());
+        if self.drains_loop {
+            let guard = self.guard_body();
+            m.push_str(&guard);
+        }
 
         // String literals are constants in read-only memory with a count of
         // zero, which is what marks them persistent so a release leaves them
@@ -840,6 +844,11 @@ impl<'a> Emitter<'a> {
         // the task is over and the frame's contents can go.
         for i in 0..self.frames.len() as u32 {
             self.layout_drop(&FieldOwner::Frame(i));
+        }
+        m.push_str(&self.error_predicates());
+        if self.drains_loop || self.personality_used {
+            let protect = self.protect_body();
+            m.push_str(&protect);
         }
 
         // An array of objects walks its payload through a constant naming the
@@ -1434,6 +1443,9 @@ impl<'a> Emitter<'a> {
         if b.is_entry && self.a.target.wasm {
             return self.wasm_entry(&entry, &body, &attrs, eh);
         }
+        if b.is_entry && unwinds {
+            return self.native_entry(&entry, &body, &attrs, eh);
+        }
         let range = self.integer_returns.get(&b.name)
             .filter(|width| ret_ll == "i64" && b.ret.0.is_num() && !b.returns_bits
                 && width.bits > 0 && width.bits < 64)
@@ -1491,6 +1503,133 @@ impl<'a> Emitter<'a> {
             );
         }
         out
+    }
+
+    /// The program's entry on a native target, where anything can reach it
+    /// unwinding: the body under a name of its own, and `main` around it
+    /// holding the one catch-all the WebAssembly entry has.
+    ///
+    /// Without it an exception nothing caught was reported from the frame
+    /// that threw it, `_Unwind_RaiseException` having found no handler, so
+    /// nothing between was unwound: a `finally` on the way out never ran,
+    /// which node runs before it reports. With the catch-all the search finds
+    /// a handler, the second phase runs every pad between, and the report
+    /// comes after.
+    fn native_entry(&mut self, entry: &str, body: &str, attrs: &str, eh: &str) -> String {
+        self.personality_used = true;
+        self.unwind_attr_used = true;
+        self.rt_used("ts_exc_uncaught");
+        format!(
+            "\ndefine internal i32 @ts.program(i32 %argc, ptr %argvp) {attrs}{eh} {{\nentry:\n{entry}{body}}}\n\
+             \ndefine i32 @main(i32 %argc, ptr %argvp) #1 personality ptr @tsi_personality {{\n\
+             entry:\n  %r = invoke i32 @ts.program(i32 %argc, ptr %argvp) to label %ok unwind label %pad\n\
+             ok:\n  ret i32 %r\n\
+             pad:\n  %lp = landingpad {{ ptr, i32 }} catch ptr null\n  %exc = extractvalue {{ ptr, i32 }} %lp, 0\n\
+             \x20 call void @ts_exc_uncaught(ptr %exc)\n  unreachable\n}}\n"
+        )
+    }
+
+    /// Which thrown values are an `Error`, for `runtime/except.c`'s
+    /// `tsi_error_of`: by the counting operations a class deriving from it
+    /// was thrown with, and by the id an `unknown` boxes one under. Only this
+    /// side knows the hierarchy, and a value read at an `Error`'s offsets that
+    /// is not one is a read past the end of whatever it is.
+    fn error_predicates(&mut self) -> String {
+        let a = self.a;
+        let derived = |c: &str| c == "Error" || crate::infer::Infer::derives_from(a, c, "Error");
+        let ops: Vec<String> = self
+            .eops
+            .iter()
+            .filter(|(_, t)| matches!(t, Ty::Class(c) if derived(c)))
+            .map(|(sym, _)| sym.clone())
+            .collect();
+        let descs: Vec<usize> = self
+            .desc_types
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| matches!(t, Ty::Class(c) if derived(c)))
+            .map(|(i, _)| i)
+            .collect();
+        let mut out = String::new();
+        if !ops.is_empty() {
+            let mut body = String::new();
+            let mut acc = "false".to_string();
+            for (i, sym) in ops.iter().enumerate() {
+                let _ = writeln!(body, "  %is{i} = icmp eq ptr %ops, @{sym}");
+                let _ = writeln!(body, "  %any{i} = or i1 {acc}, %is{i}");
+                acc = format!("%any{i}");
+            }
+            let _ = write!(
+                out,
+                "\ndefine hidden i32 @tsi_ops_is_error(ptr %ops) #0 {{\nentry:\n{body}  %r = zext i1 {acc} to i32\n  ret i32 %r\n}}\n"
+            );
+        }
+        if !descs.is_empty() {
+            let arms: Vec<String> = descs.iter().map(|i| format!("i64 {i}, label %yes")).collect();
+            let _ = write!(
+                out,
+                "\ndefine hidden i32 @tsi_desc_is_error(i64 %id) #0 {{\nentry:\n  switch i64 %id, label %no [ {} ]\nyes:\n  ret i32 1\nno:\n  ret i32 0\n}}\n",
+                arms.join(" ")
+            );
+        }
+        out
+    }
+
+    /// `tsi_protect`, which runs a runtime frame's body and then its cleanup
+    /// whether the body returned or a throw is passing through. A C
+    /// `cleanup` attribute would say the same, and under WebAssembly's
+    /// exceptions it does not work: clang gives C `__gcc_personality_v0`,
+    /// whose pad there ran the cleanup twice and swallowed the throw. This
+    /// pad is the program's own personality on either target.
+    fn protect_body(&mut self) -> String {
+        self.personality_used = true;
+        self.unwind_attr_used = true;
+        let (personality, pad) = if self.a.target.wasm {
+            self.rt_used("ts_exc_rethrow");
+            (
+                "__gxx_wasm_personality_v0",
+                "pad:\n  %cs = catchswitch within none [label %catch] unwind to caller\n\
+                 catch:\n  %cp = catchpad within %cs [ptr null]\n  %exc = call ptr @llvm.wasm.get.exception(token %cp)\n\
+                 \x20 catchret from %cp to label %again\n\
+                 again:\n  call void %cleanup(ptr %arg)\n  call void @ts_exc_rethrow(ptr %exc)\n  unreachable\n",
+            )
+        } else {
+            (
+                "tsi_personality",
+                "pad:\n  %lp = landingpad { ptr, i32 } cleanup\n  call void %cleanup(ptr %arg)\n  resume { ptr, i32 } %lp\n",
+            )
+        };
+        format!(
+            "\ndefine hidden void @tsi_protect(ptr %body, ptr %cleanup, ptr %arg) #1 personality ptr @{personality} {{\n\
+             entry:\n  invoke void %body(ptr %arg) to label %ok unwind label %pad\n\
+             ok:\n  call void %cleanup(ptr %arg)\n  ret void\n{pad}}}\n"
+        )
+    }
+
+    /// `tsi_guard`, the catch-all the loop runs each turn under, which the
+    /// runtime calls by that name where it is defined and calls straight
+    /// through where it is not. Written here because C cannot write a landing
+    /// pad: `runtime/except.c`'s `tsi_guarded` is the other half.
+    fn guard_body(&mut self) -> String {
+        self.personality_used = true;
+        self.unwind_attr_used = true;
+        self.rt_used("ts_exc_release");
+        let pad = if self.a.target.wasm {
+            "pad:\n  %cs = catchswitch within none [label %catch] unwind to caller\n\
+             catch:\n  %cp = catchpad within %cs [ptr null]\n  %exc = call ptr @llvm.wasm.get.exception(token %cp)\n\
+             \x20 catchret from %cp to label %caught\n\
+             caught:\n  call void @ts_exc_release(ptr %exc)\n  ret i32 1\n"
+        } else {
+            "pad:\n  %lp = landingpad { ptr, i32 } catch ptr null\n  %exc = extractvalue { ptr, i32 } %lp, 0\n\
+             \x20 call void @ts_exc_release(ptr %exc)\n  ret i32 1\n"
+        };
+        let personality =
+            if self.a.target.wasm { "__gxx_wasm_personality_v0" } else { "tsi_personality" };
+        format!(
+            "\ndefine hidden i32 @tsi_guard(ptr %fn, ptr %arg) #1 personality ptr @{personality} {{\n\
+             entry:\n  invoke void %fn(ptr %arg) to label %ok unwind label %pad\n\
+             ok:\n  ret i32 0\n{pad}}}\n"
+        )
     }
 
     /// A runtime helper that reports its failure instead of raising it.

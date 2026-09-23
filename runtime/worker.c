@@ -138,6 +138,9 @@ enum {
   // message goes through rather than beside it, so `close` cannot arrive
   // before the last message the closing end sent.
   TS_MSG_CLOSE = 5,
+  // What the worker threw and nothing caught, just ahead of its `exit`: an
+  // `Error` where `value` is one, and otherwise the text node prints for it.
+  TS_MSG_ERROR = 7,
 };
 
 // The two ends of a conversation.
@@ -290,6 +293,7 @@ struct TsWorker {
   // The parent's side, touched only on the parent's thread.
   TsQueue *parent;
   TsListener *on_exit;
+  TsListener *on_error;
   TsListener *on_online;
   TsPromise **terminating;
   int32_t nterminating, terminating_cap;
@@ -309,6 +313,16 @@ struct TsWorker {
   // override rather than a hold given back, because a port's hold follows its
   // listener list and a listener added later would take it again.
   int32_t port_unrefed;
+
+  // What the worker threw that nothing caught, made on its thread and handed
+  // to the parent's. An `Error` copied into the parent's layout, or the text
+  // node prints for any other value. Written by the worker before its last
+  // message, which is the happens-before the parent reads it after.
+  void *failure;
+  int32_t failure_is_error;
+  // Whether the worker's loop has gone, after which `child` is null and a
+  // message for that end is let go by whoever sent it. Under `lock`.
+  int32_t child_gone;
 
 };
 
@@ -388,8 +402,13 @@ static void worker_free(TsWorker *w) {
   if (w->name) ts_str_drop(w->name);
   tsi_listeners_free(&w->on_message[TS_END_HOST]);
   tsi_listeners_free(&w->on_exit);
+  tsi_listeners_free(&w->on_error);
   tsi_listeners_free(&w->on_online);
   tsi_listeners_free(&w->on_message[TS_END_GUEST]);
+  if (w->failure) {
+    if (w->failure_is_error) tsi_error_ops->drop(w->failure);
+    else ts_str_drop(w->failure);
+  }
   free(w->terminating);
   pthread_mutex_destroy(&w->lock);
   ts_free(w, (int64_t)sizeof(TsWorker));
@@ -457,6 +476,7 @@ static void free_message(TsMessage *m) {
 // What a listener registered the standard's way is handed instead of the
 // value: a `MessageEvent` holding it, built only where one is listening.
 typedef struct {
+  TsListener **head;
   int32_t kind;
   double v;
   void *val;
@@ -471,23 +491,31 @@ static void *port_event_of(void *ctx) {
   return tsi_port_event(data, d->v, d->val, d->kind == TS_MSG_OBJ ? d->ops : NULL);
 }
 
+static void delivered(void *p) {
+  PortDelivery *d = p;
+  if (d->kind != TS_MSG_STR && d->kind != TS_MSG_OBJ) return;
+  if (d->ops && d->ops->drop) d->ops->drop(d->val);
+  else ts_str_drop(d->val);
+}
+
+static void emit_port(void *p) {
+  PortDelivery *d = p;
+  if (d->kind == TS_MSG_STR || d->kind == TS_MSG_OBJ) {
+    tsi_emit1_at(d->head, d->val, port_event_of, ts_event_drop, tsi_event_phase, d);
+  } else if (d->kind == TS_MSG_BOOL) {
+    tsi_emit_bool_at(d->head, d->v != 0, port_event_of, ts_event_drop, tsi_event_phase, d);
+  } else {
+    tsi_emit_num_at(d->head, d->v, port_event_of, ts_event_drop, tsi_event_phase, d);
+  }
+}
+
 // The one value a delivery has to hand over and then let go of. Every emitter
 // here passes a pointer argument borrowed, so the reference the message took
-// is the message's to give back.
+// is the message's to give back, as a cleanup because a listener may throw.
 static void emit_message(TsListener **head, int32_t kind, double v, void *val,
                          const TsElemOps *ops) {
-  PortDelivery d = {.kind = kind, .v = v, .val = val, .ops = ops};
-  if (kind == TS_MSG_STR || kind == TS_MSG_OBJ) {
-    tsi_emit1_at(head, val, port_event_of, ts_event_drop, tsi_event_phase, &d);
-    if (ops && ops->drop) ops->drop(val);
-    else ts_str_drop(val);
-    return;
-  }
-  if (kind == TS_MSG_BOOL) {
-    tsi_emit_bool_at(head, v != 0, port_event_of, ts_event_drop, tsi_event_phase, &d);
-    return;
-  }
-  tsi_emit_num_at(head, v, port_event_of, ts_event_drop, tsi_event_phase, &d);
+  PortDelivery d = {.head = head, .kind = kind, .v = v, .val = val, .ops = ops};
+  tsi_protected(emit_port, delivered, &d);
 }
 
 // Off the inbox, under the lock. The loop's delivery and
@@ -515,7 +543,22 @@ static void inbox_unlink(TsWorker *w, TsMessage *m) {
 }
 
 static void worker_exited(TsWorker *w, double code);
+static void worker_failed(TsWorker *w);
 static void post_to(TsWorker *w, int32_t to, TsMessage *m);
+
+typedef struct {
+  TsWorker *w;
+  void *failure;
+} Failed;
+
+static void emit_failure(void *p) {
+  Failed *f = p;
+  tsi_emit1(&f->w->on_error, f->failure);
+}
+
+static void drop_failure(void *p) { tsi_error_ops->drop(((Failed *)p)->failure); }
+
+
 static void port_closing(TsWorker *w, int32_t side, int32_t tell_other);
 
 // One end told, on that end's own thread and in its loop's close phase.
@@ -544,6 +587,41 @@ static void end_closed(TsWorker *w, int32_t side) {
 // freed the worker, and `tsi_listeners_free(&w->on_exit)` on the next line
 // walked a poisoned header. Only `--rc-check` saw it, because an ordinary
 // build reads the freed bytes and finds a plausible null.
+typedef struct {
+  TsWorker *w;
+  double v;
+  void *val;
+  const TsElemOps *ops;
+  int32_t kind;
+  int32_t to;
+} Delivery;
+
+static void deliver_to(void *p) {
+  Delivery *d = p;
+  TsWorker *w = d->w;
+  int32_t to = d->to;
+  switch (d->kind) {
+    case TS_MSG_EXIT: worker_exited(w, d->v); break;
+    case TS_MSG_ERROR: worker_failed(w); break;
+    // No value, so an empty emit: node's `online` listener takes none either.
+    case TS_MSG_ONLINE: tsi_emit0(&w->on_online); break;
+    // The far end has closed, so this one closes as well, in a close phase
+    // of its own, which is the turn node gives it.
+    case TS_MSG_CLOSE:
+      if (!__atomic_exchange_n(&w->closed[to], 1, __ATOMIC_RELAXED)) port_closing(w, to, 0);
+      break;
+    default:
+      if (!w->told[to]) emit_message(listeners_at(w, to), d->kind, d->v, d->val, d->ops);
+      else if (d->ops && d->ops->drop) d->ops->drop(d->val);
+      else if (d->val) ts_str_drop(d->val);
+      break;
+  }
+}
+
+// The delivery's own reference, let go of whether the listener returned or
+// threw.
+static void delivery_done(void *p) { worker_release(((Delivery *)p)->w); }
+
 static void deliver(TsWork *work) {
   TsMessage *m = (TsMessage *)work;
   TsWorker *w = m->w;
@@ -569,22 +647,41 @@ static void deliver(TsWork *work) {
     worker_release(w);
     return;
   }
-  switch (kind) {
-    case TS_MSG_EXIT: worker_exited(w, v); break;
-    // No value, so an empty emit: node's `online` listener takes none either.
-    case TS_MSG_ONLINE: tsi_emit0(&w->on_online); break;
-    // The far end has closed, so this one closes as well, in a close phase
-    // of its own, which is the turn node gives it.
-    case TS_MSG_CLOSE:
-      if (!__atomic_exchange_n(&w->closed[to], 1, __ATOMIC_RELAXED)) port_closing(w, to, 0);
-      break;
-    default:
-      if (!w->told[to]) emit_message(listeners_at(w, to), kind, v, val, ops);
-      else if (ops && ops->drop) ops->drop(val);
-      else if (val) ts_str_drop(val);
-      break;
+  Delivery d = {.w = w, .v = v, .val = val, .ops = ops, .kind = kind, .to = to};
+  tsi_protected(deliver_to, delivery_done, &d);
+}
+
+// The parent's half of a worker's uncaught exception, just ahead of `exit`.
+//
+// Node emits `error` with what was thrown, and with no listener the parent
+// fails the way an uncaught exception of its own would. A value that is not an
+// `Error` is handed over as it is there, and a listener here takes an `Error`,
+// so with a listener that one stops the program rather than arrive as
+// something it is not.
+static void worker_failed(TsWorker *w) {
+  void *failure = w->failure;
+  int32_t is_error = w->failure_is_error;
+  w->failure = NULL;
+  if (!failure) return;
+  if (!is_error) {
+    TsString *text = failure;
+    if (w->on_error) {
+      fputs("a worker threw ", stderr);
+      fwrite(ts_str_flatten(text), 1, (size_t)text->len, stderr);
+      fputs(", which is not an Error, and its `error` listener is handed an Error\n", stderr);
+    } else {
+      fwrite(ts_str_flatten(text), 1, (size_t)text->len, stderr);
+      fputc('\n', stderr);
+    }
+    ts_str_drop(text);
+    exit(1);
   }
-  worker_release(w);
+  if (!w->on_error) {
+    tsi_uncaught(failure, tsi_error_ops, 0);
+    return;
+  }
+  Failed f = {w, failure};
+  tsi_protected(emit_failure, drop_failure, &f);
 }
 
 static void worker_exited(TsWorker *w, double code) {
@@ -604,6 +701,7 @@ static void worker_exited(TsWorker *w, double code) {
   // captured the worker it is registered on is a cycle no count can break.
   tsi_listeners_free(&w->on_message[TS_END_HOST]);
   tsi_listeners_free(&w->on_exit);
+  tsi_listeners_free(&w->on_error);
   tsi_listeners_free(&w->on_online);
 }
 
@@ -638,6 +736,45 @@ static void name_thread(TsString *name) {
 #endif
 }
 
+// A worker's rule for an exception nothing caught: the parent is told, and
+// this thread runs nothing more. The copy is made here, on the thread that
+// owns what was thrown, into the program's `Error` layout under the same
+// name, which is a builtin subclass where the name is one and an `Error`
+// carrying the name where it is the program's own, as node's copy is. Its
+// strings are shared first, the parent holding them from then on.
+static void worker_uncaught(void *exc, const TsElemOps *ops, int32_t rejection) {
+  (void)rejection;
+  TsWorker *w = self;
+  if (w && !w->failure) {
+    void *err = tsi_error_of(exc, ops);
+    if (err) {
+      TsString *msg = tsi_error_message_of(err);
+      TsString *name = tsi_error_name_of(err);
+      TsString *empty = NULL;
+      if (!msg) msg = empty = ts_str_new_lit("");
+      TsString *base = NULL;
+      if (!name) name = base = ts_str_new_lit("Error");
+      ts_share_str(msg);
+      ts_share_str(name);
+      const char *type = tsi_cstr(name);
+      w->failure = tsi_error_strings(type ? type : "Error", name, msg);
+      w->failure_is_error = w->failure != NULL;
+      if (empty) ts_str_drop(empty);
+      if (base) ts_str_drop(base);
+    }
+    if (!w->failure) {
+      TsString *text = tsi_thrown_text(exc, ops);
+      if (text) ts_share_str(text);
+      w->failure = text;
+      w->failure_is_error = 0;
+    }
+  }
+  if (exc && ops && ops->drop) ops->drop(exc);
+  if (w) __atomic_store_n(&w->stop, 1, __ATOMIC_RELAXED);
+}
+
+static void run_entry(void *arg) { ((TsWorker *)arg)->entry(); }
+
 // The thread. Everything above the loop is startup and everything below it is
 // the one message the parent is owed.
 static void *worker_thread(void *arg) {
@@ -649,6 +786,7 @@ static void *worker_thread(void *arg) {
   tsi_loop_claim();
   self = w;
   this_thread_id = w->id;
+  tsi_uncaught_hook = worker_uncaught;
   // Adopted rather than shared: node's `environmentData` is a snapshot taken
   // at spawn, so what this thread does to it is its own from here.
   env_data = w->env;
@@ -696,7 +834,8 @@ static void *worker_thread(void *arg) {
     TsMessage *hello = message_new(w, 0, TS_END_HOST);
     hello->kind = TS_MSG_ONLINE;
     post_to(w, TS_END_HOST, hello);
-    w->entry();
+    if (tsi_guarded(run_entry, w)) tsi_uncaught_caught();
+    tsi_loop_turn_ended();
     while (!__atomic_load_n(&w->stop, __ATOMIC_RELAXED) && tsi_loop_alive()) tsi_loop_turn();
     // After the loop and not at the end of the body: the body registers
     // listeners and returns, and the loop is what runs them.
@@ -704,9 +843,10 @@ static void *worker_thread(void *arg) {
   }
   tsi_function_properties_finish();
 
-  // Node's code is 1 for a worker its parent terminated and 0 for one whose
-  // own loop ran out of work.
+  // Node's code is 1 for a worker its parent terminated or that threw, and 0
+  // for one whose own loop ran out of work.
   double code = __atomic_load_n(&w->stop, __ATOMIC_RELAXED) ? 1 : 0;
+  tsi_uncaught_hook = NULL;
   env_free(env_data);
   env_data = NULL;
   if (w->holds[TS_END_GUEST] && q) {
@@ -714,7 +854,20 @@ static void *worker_thread(void *arg) {
     w->holds[TS_END_GUEST] = 0;
   }
   tsi_listeners_free(&w->on_message[TS_END_GUEST]);
+  // Nothing may reach this loop once it has gone. The parent reaches it
+  // through `child`, under the lock, so clearing it there is where its posts
+  // stop, and the retire then waits out the pool.
+  pthread_mutex_lock(&w->lock);
+  w->child = NULL;
+  w->child_gone = 1;
+  pthread_mutex_unlock(&w->lock);
+  if (q) tsi_loop_retire();
 
+  if (w->failure) {
+    TsMessage *failed = message_new(w, 0, TS_END_HOST);
+    failed->kind = TS_MSG_ERROR;
+    post_to(w, TS_END_HOST, failed);
+  }
   TsMessage *m = message_new(w, code, TS_END_HOST);
   m->kind = TS_MSG_EXIT;
   self = NULL;
@@ -797,6 +950,11 @@ void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data,
 // that is what makes `new Worker(f); w.postMessage(1)` mean what it reads as.
 static void post_to(TsWorker *w, int32_t to, TsMessage *m) {
   pthread_mutex_lock(&w->lock);
+  if (to == TS_END_GUEST && w->child_gone) {
+    pthread_mutex_unlock(&w->lock);
+    free_message(m);
+    return;
+  }
   TsQueue *q = queue_at(w, to);
   if (inbox_wanted) {
     m->iprev = w->inbox_tail[to];
@@ -809,10 +967,14 @@ static void post_to(TsWorker *w, int32_t to, TsMessage *m) {
     else w->pending = m;
     w->pending_tail = m;
   }
+  // A worker's queue is its thread's and goes with it, so a post to that end
+  // is under the lock: the worker clears `child` under it before it lets its
+  // loop go, and a post that read it finishes first. A post to the parent is
+  // after the unlock, because from the post on the parent may deliver it and
+  // let go of the last reference, and the lock would go with it.
+  if (q && to == TS_END_GUEST) tsi_pool_post(q, &m->work);
   pthread_mutex_unlock(&w->lock);
-  // Outside the lock, and safe because `child` is written once and never
-  // cleared: the queue this reaches is the one the receiver will drain.
-  if (q) tsi_pool_post(q, &m->work);
+  if (q && to == TS_END_HOST) tsi_pool_post(q, &m->work);
 }
 
 // The three ways a value crosses, and the two directions, which are one
@@ -907,6 +1069,12 @@ void ts_worker_on_online(void *p, void *cb, double mode, const TsElemOps *ops) {
   tsi_listen(&((TsWorker *)p)->on_online, cb, (int32_t)mode);
 }
 
+// `error`, which fires just ahead of `exit` for a worker that threw.
+void ts_worker_on_error(void *p, void *cb, double mode, const TsElemOps *ops) {
+  (void)ops;
+  tsi_listen(&((TsWorker *)p)->on_error, cb, (int32_t)mode);
+}
+
 void ts_worker_on_exit(void *p, void *cb, double mode, const TsElemOps *ops) {
   (void)ops;
   TsWorker *w = p;
@@ -975,19 +1143,36 @@ typedef struct {
   int32_t tell_other;
 } PortClosing;
 
+static void end_closed_now(void *ctx);
+static void port_close_dropped(void *ctx);
+
 static void port_closed(void *ctx) {
   PortClosing *c = ctx;
   TsWorker *w = c->w;
   int32_t side = c->side;
   int32_t other = 1 - side;
   int32_t tell = c->tell_other;
-  tsi_bump_free(c, sizeof(PortClosing));
-  end_closed(w, side);
+  // The far end is told before this end's listeners run, so one that throws
+  // does not leave it open.
   if (tell && !w->exited && !__atomic_load_n(&w->closed[other], __ATOMIC_RELAXED)) {
     TsMessage *m = message_new(w, 0, other);
     m->kind = TS_MSG_CLOSE;
     post_to(w, other, m);
   }
+  tsi_protected(end_closed_now, port_close_dropped, c);
+}
+
+static void end_closed_now(void *ctx) {
+  PortClosing *c = ctx;
+  end_closed(c->w, c->side);
+}
+
+// What a close phase holds, let go of after it ran or threw, and the whole of
+// one the loop will not reach because its thread is ending.
+static void port_close_dropped(void *ctx) {
+  PortClosing *c = ctx;
+  TsWorker *w = c->w;
+  tsi_bump_free(c, sizeof(PortClosing));
   worker_release(w);
 }
 
@@ -997,7 +1182,7 @@ static void port_closing(TsWorker *w, int32_t side, int32_t tell_other) {
   c->w = w;
   c->side = side;
   c->tell_other = tell_other;
-  tsi_loop_closing(port_closed, c);
+  tsi_loop_closing(port_closed, port_close_dropped, c);
 }
 
 void ts_port_close(void *p) {
@@ -1181,8 +1366,8 @@ void *ts_worker_terminate(void *p) {
   // poll and will not look at it until something wakes it.
   pthread_mutex_lock(&w->lock);
   TsQueue *q = w->child;
-  pthread_mutex_unlock(&w->lock);
   if (q) tsi_poll_wake(q->wake);
+  pthread_mutex_unlock(&w->lock);
   if (w->nterminating == w->terminating_cap) {
     int32_t cap = w->terminating_cap ? w->terminating_cap * 2 : 2;
     TsPromise **grown = realloc(w->terminating, (size_t)cap * sizeof *grown);

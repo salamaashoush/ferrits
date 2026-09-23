@@ -35,15 +35,18 @@ static void *pool_thread(void *unused) {
     w->run(w);
 
     // Posted back before the wake, so a loop that wakes finds the work rather
-    // than an empty queue and another sleep.
+    // than an empty queue and another sleep. The wake is under the lock
+    // because a loop that is ending closes the poller the wake writes to,
+    // and it closes it only once it has seen nothing in flight.
     TsQueue *q = w->home;
     pthread_mutex_lock(&q->lock);
     w->next = NULL;
     if (q->tail) q->tail->next = w;
     else q->head = w;
     q->tail = w;
-    pthread_mutex_unlock(&q->lock);
     tsi_poll_wake(q->wake);
+    if (--q->inflight == 0 && q->retiring) pthread_cond_signal(&q->drained);
+    pthread_mutex_unlock(&q->lock);
   }
   return NULL;
 }
@@ -64,8 +67,20 @@ static int pool_start(void) {
 int tsi_pool_arm(TsQueue *q) {
   if (q->ready) return 1;
   if (pthread_mutex_init(&q->lock, NULL) != 0) return 0;
+  if (pthread_cond_init(&q->drained, NULL) != 0) {
+    pthread_mutex_destroy(&q->lock);
+    return 0;
+  }
   q->ready = 1;
   return 1;
+}
+
+void tsi_pool_quiesce(TsQueue *q) {
+  if (!q->ready) return;
+  pthread_mutex_lock(&q->lock);
+  q->retiring = 1;
+  while (q->inflight > 0) pthread_cond_wait(&q->drained, &q->lock);
+  pthread_mutex_unlock(&q->lock);
 }
 
 int tsi_pool_submit(TsQueue *q, TsWork *w) {
@@ -92,6 +107,7 @@ int tsi_pool_submit(TsQueue *q, TsWork *w) {
   // call itself deadlocked.
   pthread_mutex_lock(&q->lock);
   q->outstanding++;
+  q->inflight++;
   pthread_mutex_unlock(&q->lock);
 
   // Set here rather than by the caller: a pool thread reads it to find where
@@ -115,8 +131,8 @@ void tsi_pool_post(TsQueue *q, TsWork *w) {
   if (q->tail) q->tail->next = w;
   else q->head = w;
   q->tail = w;
-  pthread_mutex_unlock(&q->lock);
   tsi_poll_wake(q->wake);
+  pthread_mutex_unlock(&q->lock);
 }
 
 void tsi_pool_hold(TsQueue *q, int64_t delta) {
@@ -144,6 +160,7 @@ TsWork *tsi_pool_steal(TsQueue *q) {
   // completion this one gets is the caller running `done` directly.
   pthread_mutex_lock(&q->lock);
   q->outstanding--;
+  q->inflight--;
   pthread_mutex_unlock(&q->lock);
   return w;
 }
@@ -169,6 +186,7 @@ int tsi_pool_withdraw(TsQueue *q, TsWork *w) {
   // completion this work gets is the caller's own and never reaches the queue.
   pthread_mutex_lock(&q->lock);
   q->outstanding--;
+  q->inflight--;
   pthread_mutex_unlock(&q->lock);
   return 1;
 }

@@ -222,13 +222,13 @@ fn under_wasmtime(ctx: &Ctx, p: &Program, w: Wasm) -> Outcome {
         if theirs.timed_out {
             return Outcome::Fail(format!("the native build timed out after {}s", ctx.timeout.as_secs()));
         }
-        return compare(ctx, &mine, &theirs, &p.path, "the native build");
+        return compare(ctx, p, &mine, &theirs, &p.path, "the native build");
     }
     let theirs = oracle::node(ctx, p, &ef, input, &[]);
     if theirs.timed_out {
         return Outcome::Fail(format!("node timed out after {}s on {}", ctx.timeout.as_secs(), ctx.rel(&ef)));
     }
-    compare(ctx, &mine, &theirs, &ef, "node")
+    compare(ctx, p, &mine, &theirs, &ef, "node")
 }
 
 /// Whether node is the program's oracle: not under `tests/divergent`, and
@@ -241,7 +241,19 @@ fn node_answers(ctx: &Ctx, p: &Program) -> bool {
     p.reference.is_some() || !std::fs::read_to_string(&p.path).is_ok_and(|s| s.contains("\"tsllvm:"))
 }
 
-fn compare(ctx: &Ctx, mine: &crate::proc::Output, theirs: &crate::proc::Output, ef: &Path, who: &str) -> Outcome {
+fn compare(ctx: &Ctx, p: &Program, mine: &crate::proc::Output, theirs: &crate::proc::Output, ef: &Path, who: &str) -> Outcome {
+    // What `tests/exit_status/` says of a program whose report carries node's
+    // source excerpt and stack: its status and that it printed something are
+    // what is held, as the conformance group holds them.
+    if p.header.output_diverges {
+        if mine.shell_status() != theirs.shell_status() {
+            return Outcome::Fail(format!("exit {} where {who} exits {}", mine.shell_status(), theirs.shell_status()));
+        }
+        if mine.stdout.is_empty() {
+            return Outcome::Fail(format!("exit {} as {who}, but printed nothing", mine.shell_status()));
+        }
+        return Outcome::Pass(format!("exit {} as {who}, output diverges as documented", mine.shell_status()));
+    }
     if mine.stdout != theirs.stdout {
         return Outcome::Fail(format!("output differs from {who} on {}\n{}", ctx.rel(ef), build::show_diff(&mine.stdout, &theirs.stdout, who, 8)));
     }
@@ -315,11 +327,11 @@ fn hosted(ctx: &Ctx, p: &Program, w: Wasm) -> Outcome {
         if theirs.timed_out {
             return Outcome::Fail(format!("the native build timed out after {}s", ctx.timeout.as_secs()));
         }
-        return compare(ctx, &mine, &theirs, &p.path, "the native build");
+        return compare(ctx, p, &mine, &theirs, &p.path, "the native build");
     }
     let theirs = oracle::node(ctx, p, &ef, input, &[]);
     if theirs.timed_out {
         return Outcome::Fail(format!("node timed out after {}s on {}", ctx.timeout.as_secs(), ctx.rel(&ef)));
     }
-    compare(ctx, &mine, &theirs, &ef, "node")
+    compare(ctx, p, &mine, &theirs, &ef, "node")
 }

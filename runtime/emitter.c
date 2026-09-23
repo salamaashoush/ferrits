@@ -1,6 +1,7 @@
 // Listeners. See `emitter.h` for the rules this exists to keep in one place
 // rather than in one copy per emitter.
 #include "emitter.h"
+#include "except.h"
 
 #include <stdlib.h>
 
@@ -180,82 +181,138 @@ static void call_one(void *cb, void *const *args, int32_t n) {
 // none allocates nothing and takes the same direct call it always did.
 // `event_of` is NULL wherever a surface has only the one spelling.
 //
-// The shapes whose arguments are not all pointers each write their own call
-// here. What differs is the type the call goes through, which has to be the
-// one the listener was compiled as; everything else is this one body.
-#define TSI_EMIT_SHAPE(name, params, call)                                     \
-  void name params {                                                           \
-    int count = 0;                                                             \
-    for (TsListener *l = *head; l; l = l->next) count++;                       \
-    if (!count) return;                                                        \
-    void *inline_cbs[4];                                                       \
-    int32_t inline_shapes[4];                                                  \
-    void **cbs = count <= 4 ? inline_cbs : malloc((size_t)count * sizeof *cbs); \
-    int32_t *kinds =                                                           \
-        count <= 4 ? inline_shapes : malloc((size_t)count * sizeof *kinds);    \
-    if (!cbs || !kinds) trap("out of memory emitting an event");               \
-    int taken = 0;                                                             \
-    TsListener **link = head;                                                  \
-    while (*link) {                                                            \
-      TsListener *l = *link;                                                   \
-      ts_obj_dup(l->cb);                                                       \
-      kinds[taken] = l->shape;                                                 \
-      cbs[taken++] = l->cb;                                                    \
-      if (l->once) {                                                           \
-        *link = l->next;                                                       \
-        ts_closure_drop(l->cb);                                                \
-        free(l);                                                               \
-        continue;                                                              \
-      }                                                                        \
-      link = &l->next;                                                         \
-    }                                                                          \
-    void *event = NULL;                                                        \
-    for (int i = 0; i < taken; i++) {                                          \
-      TsClosureRef *c = cbs[i];                                                \
-      (void)c;                                                                 \
-      if (event_of && kinds[i] == TS_SHAPE_EVENT) {                            \
-        if (!event) {                                                          \
-          event = event_of(ctx);                                               \
-          if (event_phase) event_phase(event, 1);                              \
-        }                                                                      \
-        ((void (*)(void *, void *, int64_t))c->code)(c->env, event, 1);                     \
-        /* `stopImmediatePropagation`, which stops the plain listeners too:  */ \
-        /* they are the same object's, and the standard stops all of them.   */ \
-        if (event_phase && event_phase(event, -1)) break;                      \
-        continue;                                                              \
-      }                                                                        \
-      call;                                                                    \
-    }                                                                          \
-    if (event) {                                                               \
-      if (event_phase) event_phase(event, 0);                                  \
-      event_drop(event);                                                       \
-    }                                                                          \
-    for (int i = 0; i < taken; i++) ts_closure_drop(cbs[i]);                   \
-    if (cbs != inline_cbs) free(cbs);                                          \
-    if (kinds != inline_shapes) free(kinds);                                   \
-  }
+// The shapes whose arguments are not all pointers each have their own call.
+// What differs is the type the call goes through, which has to be the one the
+// listener was compiled as; everything else is this one walk.
+//
+// What the walk holds is let go by `tsi_protected`'s cleanup rather than after
+// the loop, because a listener may throw: the exception passes through this
+// frame to whatever catches it, and the closures, the snapshot and the event
+// would otherwise stay held for good.
+typedef struct TsEmitWalk TsEmitWalk;
+struct TsEmitWalk {
+  void **cbs;
+  int32_t *kinds;
+  void *inline_cbs[4];
+  int32_t inline_kinds[4];
+  int taken;
+  void *event;
+  void *(*event_of)(void *ctx);
+  void (*event_drop)(void *event);
+  int32_t (*event_phase)(void *event, int32_t what);
+  void *ctx;
+  // The event's own arguments, which `call` hands a listener that takes them
+  // positionally.
+  void *const *args;
+  int32_t n;
+  void *ptr;
+  double num;
+  bool flag;
+  void (*call)(TsEmitWalk *w, TsClosureRef *c);
+};
 
-TSI_EMIT_SHAPE(tsi_emit_at,
-               (TsListener **head, void *const *args, int32_t n,
-                TS_EMIT_HOOKS),
-               call_one(cbs[i], args, n))
+static void walk_run(void *p) {
+  TsEmitWalk *w = p;
+  for (int i = 0; i < w->taken; i++) {
+    TsClosureRef *c = w->cbs[i];
+    if (w->event_of && w->kinds[i] == TS_SHAPE_EVENT) {
+      if (!w->event) {
+        w->event = w->event_of(w->ctx);
+        if (w->event_phase) w->event_phase(w->event, 1);
+      }
+      ((void (*)(void *, void *, int64_t))c->code)(c->env, w->event, 1);
+      // `stopImmediatePropagation`, which stops the plain listeners too: they
+      // are the same object's, and the standard stops all of them.
+      if (w->event_phase && w->event_phase(w->event, -1)) break;
+      continue;
+    }
+    w->call(w, c);
+  }
+}
+
+static void walk_end(void *p) {
+  TsEmitWalk *w = p;
+  if (w->event) {
+    if (w->event_phase) w->event_phase(w->event, 0);
+    w->event_drop(w->event);
+  }
+  for (int i = 0; i < w->taken; i++) ts_closure_drop(w->cbs[i]);
+  if (w->cbs != w->inline_cbs) free(w->cbs);
+  if (w->kinds != w->inline_kinds) free(w->kinds);
+}
+
+static void emit_walk(TsListener **head, TsEmitWalk *w) {
+  int count = 0;
+  for (TsListener *l = *head; l; l = l->next) count++;
+  if (!count) return;
+  w->cbs = count <= 4 ? w->inline_cbs : malloc((size_t)count * sizeof *w->cbs);
+  w->kinds = count <= 4 ? w->inline_kinds : malloc((size_t)count * sizeof *w->kinds);
+  if (!w->cbs || !w->kinds) trap("out of memory emitting an event");
+  TsListener **link = head;
+  while (*link) {
+    TsListener *l = *link;
+    ts_obj_dup(l->cb);
+    w->kinds[w->taken] = l->shape;
+    w->cbs[w->taken++] = l->cb;
+    if (l->once) {
+      *link = l->next;
+      ts_closure_drop(l->cb);
+      free(l);
+      continue;
+    }
+    link = &l->next;
+  }
+  tsi_protected(walk_run, walk_end, w);
+}
+
+#define WALK_HOOKS                                                             \
+  .event_of = event_of, .event_drop = event_drop, .event_phase = event_phase, .ctx = ctx
+
+static void call_args(TsEmitWalk *w, TsClosureRef *c) { call_one(c, w->args, w->n); }
+
+void tsi_emit_at(TsListener **head, void *const *args, int32_t n, TS_EMIT_HOOKS) {
+  TsEmitWalk w = {.args = args, .n = n, .call = call_args, WALK_HOOKS};
+  emit_walk(head, &w);
+}
 
 // A listener handed one `boolean`, which is neither a pointer nor a double.
 // `postMessage(true)` is what wanted it, and `ws`'s `message(Bytes, Bool)` is
 // the only other shape here that passes one.
-TSI_EMIT_SHAPE(tsi_emit_bool_at, (TsListener **head, bool v, TS_EMIT_HOOKS),
-               ((void (*)(void *, bool, int64_t))c->code)(c->env, v, 1))
+static void call_bool(TsEmitWalk *w, TsClosureRef *c) {
+  ((void (*)(void *, bool, int64_t))c->code)(c->env, w->flag, 1);
+}
 
-TSI_EMIT_SHAPE(tsi_emit_data_at,
-               (TsListener **head, void *bytes, bool binary, TS_EMIT_HOOKS),
-               ((void (*)(void *, void *, bool, int64_t))c->code)(c->env, bytes, binary, 2))
+void tsi_emit_bool_at(TsListener **head, bool v, TS_EMIT_HOOKS) {
+  TsEmitWalk w = {.flag = v, .call = call_bool, WALK_HOOKS};
+  emit_walk(head, &w);
+}
 
-TSI_EMIT_SHAPE(tsi_emit_close_at,
-               (TsListener **head, double code, void *reason, TS_EMIT_HOOKS),
-               ((void (*)(void *, double, void *, int64_t))c->code)(c->env, code, reason, 2))
+static void call_data(TsEmitWalk *w, TsClosureRef *c) {
+  ((void (*)(void *, void *, bool, int64_t))c->code)(c->env, w->ptr, w->flag, 2);
+}
 
-TSI_EMIT_SHAPE(tsi_emit_num_at, (TsListener **head, double v, TS_EMIT_HOOKS),
-               ((void (*)(void *, double, int64_t))c->code)(c->env, v, 1))
+void tsi_emit_data_at(TsListener **head, void *bytes, bool binary, TS_EMIT_HOOKS) {
+  TsEmitWalk w = {.ptr = bytes, .flag = binary, .call = call_data, WALK_HOOKS};
+  emit_walk(head, &w);
+}
+
+static void call_close(TsEmitWalk *w, TsClosureRef *c) {
+  ((void (*)(void *, double, void *, int64_t))c->code)(c->env, w->num, w->ptr, 2);
+}
+
+void tsi_emit_close_at(TsListener **head, double code, void *reason, TS_EMIT_HOOKS) {
+  TsEmitWalk w = {.num = code, .ptr = reason, .call = call_close, WALK_HOOKS};
+  emit_walk(head, &w);
+}
+
+static void call_num(TsEmitWalk *w, TsClosureRef *c) {
+  ((void (*)(void *, double, int64_t))c->code)(c->env, w->num, 1);
+}
+
+void tsi_emit_num_at(TsListener **head, double v, TS_EMIT_HOOKS) {
+  TsEmitWalk w = {.num = v, .call = call_num, WALK_HOOKS};
+  emit_walk(head, &w);
+}
 
 // The plain spellings, for a surface with no standard listeners to build an
 // event for. One walk under all of them, so a rule cannot hold in one and not

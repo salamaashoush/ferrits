@@ -68,7 +68,11 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
         let p = Program::load(&ctx.root, &path);
         out.push(Check::new(GROUP, p.name.clone(), move |ctx| extension(ctx, &p)));
     }
-    for path in ts_files(&tests.join("exit_status")) {
+    // A multi-file one is a directory holding `main.ts`, the way a worker's
+    // program is under `tests/modules/`.
+    let mut exits = ts_files(&tests.join("exit_status"));
+    exits.extend(main_files(&tests.join("exit_status")));
+    for path in exits {
         let p = Program::load(&ctx.root, &path);
         out.push(Check::new(GROUP, p.name.clone(), move |ctx| exit_status(ctx, &p)));
     }

@@ -124,15 +124,13 @@ events! {
         // thread just before its module body runs: it goes through the same
         // queue every message does, so it cannot arrive after one.
         online() = "ts_worker_on_online";
-        // The two that need a value crossing a port that is not a number, an
-        // `Error` being one. What a worker that throws does today is what node
-        // does with no `error` listener on it, which was read off node rather
-        // than assumed: the message goes to standard error and the process
-        // exits 1. `messageerror` is node's for a message that would not
-        // deserialise, and nothing here is serialised, so what it wants is
-        // not a mechanism but a decision about what a moved value that cannot
-        // be moved does.
-        error(Error) = "";
+        // What the worker threw and nothing caught, copied into this thread's
+        // `Error` as node's copy is, just ahead of `exit` with code 1. With no
+        // listener the parent fails as an uncaught exception of its own would.
+        error(Error) = "ts_worker_on_error";
+        // Node's for a message that would not deserialise, and nothing here is
+        // serialised, so what it wants is not a mechanism but a decision about
+        // what a moved value that cannot be moved does.
         messageerror(Error) = "";
     }
 

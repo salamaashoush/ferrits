@@ -598,9 +598,11 @@ void ts_promise_dup(TsPromise *p) {
 static void check_unhandled(void) {
   TsLoop *lp = cur_loop();
   if (!lp->unhandled_err) return;
-  tsi_print_error("Uncaught (in promise) Error", lp->unhandled_err);
-  if (lp->unhandled_err_ops) lp->unhandled_err_ops->drop(lp->unhandled_err);
-  exit(1);
+  void *err = lp->unhandled_err;
+  const TsElemOps *ops = lp->unhandled_err_ops;
+  lp->unhandled_err = NULL;
+  lp->unhandled_err_ops = NULL;
+  tsi_uncaught(err, ops, 1);
 }
 
 void ts_promise_drop(TsPromise *p) {
@@ -943,14 +945,16 @@ static void pump_once(int block);
 typedef struct TsClosing {
   struct TsClosing *next;
   void (*fn)(void *);
+  void (*discard)(void *);
   void *ctx;
 } TsClosing;
 
-void tsi_loop_closing(void (*fn)(void *), void *ctx) {
+void tsi_loop_closing(void (*fn)(void *), void (*discard)(void *), void *ctx) {
   TsLoop *lp = cur_loop();
   TsClosing *c = tsi_bump_k(sizeof(TsClosing), TS_K_MISC);
   c->next = NULL;
   c->fn = fn;
+  c->discard = discard;
   c->ctx = ctx;
   if (lp->closing_tail) lp->closing_tail->next = c;
   else lp->closing_head = c;
@@ -1901,15 +1905,16 @@ void tsi_timer_unref(TsPromise *p) {
 // run before the next callback does. Firing every due timer in a single pass
 // ran the second callback while the first one's continuation was still on the
 // ready queue, which is a different program order and not node's.
-static int fire_one_timer(void) {
-  TsLoop *lp = cur_loop();
-  timer_prune(lp);
-  if (!lp->ntimers || lp->timers[0]->due_ms > now_ms_f()) return 0;
-  // Taken off the heap before the callback runs: a callback that makes another
-  // timer must not have it fired by this same pass.
-  Timer *t = timer_pop(lp);
-  TsAlsFrame *was_ctx = lp->als_cur;
-  lp->als_cur = t->ctx;
+// What a timer's callback leaves to be done, which a cleanup does whether the
+// callback returned or threw.
+typedef struct {
+  TsLoop *lp;
+  TsAlsFrame *was;
+  Timer *t;
+} TimerRun;
+
+static void timer_call(void *p) {
+  Timer *t = ((TimerRun *)p)->t;
   ts_promise_resolve(t->promise, 0);
   if (t->native) {
     t->native(t->nctx);
@@ -1918,7 +1923,13 @@ static int fire_one_timer(void) {
     void (*f)(void *, int64_t) = (void (*)(void *, int64_t))c->code;
     f(c->env, 0);
   }
-  lp->als_cur = was_ctx;
+}
+
+static void timer_ran(void *p) {
+  TimerRun *r = p;
+  TsLoop *lp = r->lp;
+  Timer *t = r->t;
+  lp->als_cur = r->was;
   // A repeating timer is armed again from here rather than on a fixed grid,
   // which is node's rule: a callback that takes longer than the period does
   // not queue its next call behind itself. A callback that cleared its own
@@ -1929,11 +1940,23 @@ static int fire_one_timer(void) {
     tsi_als_release(t->ctx);
     t->ctx = tsi_als_capture();
     timer_push(lp, t);
-    return 1;
+    return;
   }
   if (t->cb) ts_closure_drop(t->cb);
   t->cb = NULL;
   timer_free(t);
+}
+
+static int fire_one_timer(void) {
+  TsLoop *lp = cur_loop();
+  timer_prune(lp);
+  if (!lp->ntimers || lp->timers[0]->due_ms > now_ms_f()) return 0;
+  // Taken off the heap before the callback runs: a callback that makes another
+  // timer must not have it fired by this same pass.
+  Timer *t = timer_pop(lp);
+  TimerRun run = {lp, lp->als_cur, t};
+  lp->als_cur = t->ctx;
+  tsi_protected(timer_call, timer_ran, &run);
   return 1;
 }
 
@@ -2299,7 +2322,8 @@ static void pump_once(int block) {
 // The bound on the microtask drain is what stops a microtask that queues a
 // microtask from holding a frame for ever. Reaching it drops nothing: what is
 // left is still queued and gets the next frame.
-void ts_loop_pump(double ms) {
+static void loop_pump(void *arg) {
+  double ms = *(double *)arg;
   TsLoop *lp = cur_loop();
   const double deadline_ms = now_ms_f() + (ms > 0 ? ms : 0);
   for (;;) {
@@ -2395,6 +2419,10 @@ void ts_loop_pump(double ms) {
   }
 }
 
+void ts_loop_pump(double ms) {
+  if (tsi_guarded(loop_pump, &ms)) tsi_uncaught_caught();
+}
+
 // Whether this loop has anything left that could still happen, and one turn of
 // it.
 //
@@ -2409,8 +2437,68 @@ int32_t tsi_loop_alive(void) {
          || tsi_pool_outstanding(&lp->pool);
 }
 
-void tsi_loop_turn(void) {
+// The end of a turn that did not go through `tsi_loop_turn`, which is a
+// body's top level: a rejection it left behind is reported here, as node
+// reports one at the end of the turn it happened in.
+void tsi_loop_turn_ended(void) { check_unhandled(); }
+
+static void immediate_unwork(TsLoop *lp, TsImmediate *i);
+
+static void run_done(void *arg) {
+  TsWork *w = arg;
+  w->done(w);
+}
+
+// A loop thread that is ending, after its last turn.
+//
+// Work a pool thread still holds posts back here, so it is waited for and its
+// completion runs, under the guard: the thread has nothing left to report to,
+// and what one throws goes where a terminated worker's code goes, nowhere.
+// Then what was still waiting to run is let go, and the poller is closed,
+// which is two descriptors a finished worker otherwise kept for the life of
+// the process: three hundred workers had left six hundred open.
+void tsi_loop_retire(void) {
+  TsLoop *lp = cur_loop();
+  tsi_pool_quiesce(&lp->pool);
+  for (TsWork *w = tsi_pool_take(&lp->pool); w; w = tsi_pool_take(&lp->pool)) {
+    if (tsi_guarded(run_done, w)) ts_discard_exc();
+  }
+  while (lp->ntimers) timer_free(timer_pop(lp));
+  free(lp->timers);
+  lp->timers = NULL;
+  lp->timers_cap = 0;
+  lp->ncancelled = 0;
+  TsImmediate *queues[2] = {lp->imm_head, lp->imm_next_head};
+  lp->imm_head = lp->imm_tail = lp->imm_next_head = lp->imm_next_tail = NULL;
+  for (int k = 0; k < 2; k++) {
+    for (TsImmediate *i = queues[k]; i;) {
+      TsImmediate *next = i->next;
+      i->next = NULL;
+      immediate_unwork(lp, i);
+      ts_immediate_drop(i);
+      i = next;
+    }
+  }
+  for (TsClosing *c = lp->closing_head; c;) {
+    TsClosing *next = c->next;
+    if (c->discard) c->discard(c->ctx);
+    tsi_bump_free(c, sizeof(TsClosing));
+    c = next;
+  }
+  lp->closing_head = lp->closing_tail = NULL;
+  tsi_poll_close(&lp->poll);
+}
+
+static void pump_blocking(void *arg) {
+  (void)arg;
   pump_once(1);
+}
+
+// A turn, under the program's catch-all: a callback that throws and that
+// nothing caught ends here, with every frame between unwound, and this
+// thread's rule for an uncaught exception says what happens next.
+void tsi_loop_turn(void) {
+  if (tsi_guarded(pump_blocking, NULL)) tsi_uncaught_caught();
   check_unhandled();
 }
 
@@ -2972,6 +3060,30 @@ static void open_check_phase(TsLoop *lp) {
 //
 // Answers whether a callback ran. A cleared entry is skipped without spending
 // the turn on it.
+// What an immediate's callback leaves to be put back, which a cleanup puts
+// back whether the callback returned or threw.
+typedef struct {
+  TsLoop *lp;
+  TsAlsFrame *was;
+  void *cb;
+  TsImmediate *i;
+} ImmediateRun;
+
+static void immediate_call(void *p) {
+  TsClosureRef *c = ((ImmediateRun *)p)->cb;
+  void (*f)(void *, int64_t) = (void (*)(void *, int64_t))c->code;
+  f(c->env, 0);
+}
+
+static void immediate_ran(void *p) {
+  ImmediateRun *r = p;
+  r->lp->als_cur = r->was;
+  ts_closure_drop(r->cb);
+  // The queue's own reference, which the program may or may not still hold
+  // beside.
+  ts_immediate_drop(r->i);
+}
+
 static int run_one_immediate(TsLoop *lp) {
   while (lp->imm_head) {
     TsImmediate *i = lp->imm_head;
@@ -2982,16 +3094,9 @@ static int run_one_immediate(TsLoop *lp) {
     void *cb = i->cb;
     i->cb = NULL;
     if (!i->cancelled && cb) {
-      TsAlsFrame *was = lp->als_cur;
+      ImmediateRun run = {lp, lp->als_cur, cb, i};
       lp->als_cur = i->ctx;
-      TsClosureRef *c = cb;
-      void (*f)(void *, int64_t) = (void (*)(void *, int64_t))c->code;
-      f(c->env, 0);
-      lp->als_cur = was;
-      ts_closure_drop(cb);
-      // The queue's own reference, which the program may or may not still
-      // hold beside.
-      ts_immediate_drop(i);
+      tsi_protected(immediate_call, immediate_ran, &run);
       return 1;
     }
     if (cb) ts_closure_drop(cb);

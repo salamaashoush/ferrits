@@ -19,6 +19,42 @@ void *tsi_error_alloc(void);
 [[noreturn]] void ts_exc_rethrow(void *hdr);
 [[noreturn]] void ts_exc_uncaught(void *hdr);
 
+// A callback the loop runs, run under the one catch-all the program emits,
+// `tsi_guard`. An exception nothing caught then unwinds every frame between,
+// running each `finally` and each release, before it is reported, where
+// reporting it from the throwing frame skipped them all. Answers whether it
+// threw, the value being in `tsi_exc` and `tsi_exc_ops` for the caller.
+int32_t tsi_guarded(void (*fn)(void *), void *arg);
+
+// `body(arg)` and then `cleanup(arg)`, the cleanup running whether the body
+// returned or a throw is passing through it on its way out. What a C frame
+// holds across a callback is let go this way rather than by a `cleanup`
+// attribute: clang gives C `__gcc_personality_v0`, and under WebAssembly's
+// exceptions a pad of that personality ran its cleanup twice and swallowed
+// the throw, so the call it was in returned normally. `tsi_protect` is
+// emitted by the compiler with a pad of the program's own personality.
+void tsi_protected(void (*body)(void *), void (*cleanup)(void *), void *arg);
+
+// What this thread does with an exception nothing caught, or with a rejection
+// nothing took, which it is handed a reference to. The main thread's is
+// node's: print it and exit 1. A worker hands it to its parent and stops.
+typedef void (*TsUncaught)(void *exc, const TsElemOps *ops, int32_t rejection);
+extern _Thread_local TsUncaught tsi_uncaught_hook;
+void tsi_uncaught(void *exc, const TsElemOps *ops, int32_t rejection);
+// The report the main thread's rule prints, to standard error.
+void tsi_print_uncaught(void *exc, const TsElemOps *ops, int32_t rejection);
+// The `Error` a thrown value is, where it is one, whether it was thrown as
+// itself, as a subclass, or out of a `catch` binding holding an `unknown`.
+void *tsi_error_of(void *v, const TsElemOps *ops);
+// An `Error`'s two strings, borrowed, either of which may be absent.
+TsString *tsi_error_message_of(void *err);
+TsString *tsi_error_name_of(void *err);
+// What node prints for a thrown value that is not an `Error`, owned.
+TsString *tsi_thrown_text(void *v, const TsElemOps *ops);
+// The same for what the last `tsi_guarded` caught, taken out of the two
+// thread-locals first.
+void tsi_uncaught_caught(void);
+
 // Throws the program's own `Error` carrying this message, which is how the
 // runtime reports a failure a `try` is meant to catch. The layout comes from
 // `ts_set_error_layout`: extending `Error` puts a vtable pointer in front of

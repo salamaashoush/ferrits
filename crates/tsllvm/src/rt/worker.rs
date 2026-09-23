@@ -88,6 +88,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_port_post_obj", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
     rt("ts_worker_on_message", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_on_exit", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_worker_on_error", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `online`, which the worker posts through the same queue as a message
     // just before its own body runs, so it cannot arrive after one.
     rt("ts_worker_on_online", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

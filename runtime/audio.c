@@ -14,6 +14,7 @@
 
 #include "audio.h"
 
+#include "async.h"
 #include "except.h"
 #include "text.h"
 
@@ -21,7 +22,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-void ts_queue_microtask(void *closure);
 
 // ---- memory -----------------------------------------------------------------------
 

@@ -23,6 +23,12 @@ struct TsQueue {
   pthread_mutex_t lock;
   TsWork *head, *tail;
   int64_t outstanding;
+  // Work a pool thread has and has not yet handed back, which is the one
+  // thing that still reaches this queue from another thread once its loop
+  // has stopped taking anything new. A loop ending waits on `drained` for it.
+  int64_t inflight;
+  pthread_cond_t drained;
+  int32_t retiring;
   TsPoll *wake;
   int32_t ready;
 };
@@ -103,5 +109,9 @@ TsWork *tsi_pool_steal(TsQueue *q);
 int tsi_pool_withdraw(TsQueue *q, TsWork *w);
 
 int64_t tsi_pool_outstanding(TsQueue *q);
+
+// The loop thread, ending: waits until no pool thread holds work for this
+// queue, after which nothing but this thread can reach it.
+void tsi_pool_quiesce(TsQueue *q);
 
 #endif

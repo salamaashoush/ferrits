@@ -150,7 +150,7 @@ void ts_exc_release(void *hdr) {
   __builtin_wasm_throw(0, hdr);
 #else
   _Unwind_RaiseException((struct _Unwind_Exception *)hdr);
-  tsi_print_error("Uncaught Error", tsi_exc);
+  tsi_print_uncaught(tsi_exc, tsi_exc_ops, 0);
   exit(1);
 #endif
 }
@@ -162,9 +162,122 @@ void ts_exc_release(void *hdr) {
 // is a trap the engine describes in its own words, so the program's entry
 // carries one catch-all and hands what it caught here.
 [[noreturn]] void ts_exc_uncaught(void *hdr) {
-  (void)hdr;
-  tsi_print_error("Uncaught Error", tsi_exc);
+  // The entry's pad hands over the header it caught, which is this frame's
+  // to free, as any catch's is.
+  if (hdr) ts_exc_release(hdr);
+  tsi_uncaught_caught();
   exit(1);
+}
+
+// Emitted by the compiler, which is the side that can write a landing pad:
+// weak, so the runtime's own tests link without a program and call through.
+extern int32_t tsi_guard(void (*)(void *), void *) __attribute__((weak));
+
+int32_t tsi_guarded(void (*fn)(void *), void *arg) {
+  if (!tsi_guard) {
+    fn(arg);
+    return 0;
+  }
+  return tsi_guard(fn, arg);
+}
+
+extern void tsi_protect(void (*)(void *), void (*)(void *), void *) __attribute__((weak));
+
+void tsi_protected(void (*body)(void *), void (*cleanup)(void *), void *arg) {
+  if (tsi_protect) {
+    tsi_protect(body, cleanup, arg);
+    return;
+  }
+  body(arg);
+  cleanup(arg);
+}
+
+_Thread_local TsUncaught tsi_uncaught_hook;
+
+// Emitted by the compiler, which is the side that knows which classes derive
+// from `Error`: by the counting operations a value was thrown with, and by the
+// id an `unknown` boxes one under.
+extern int32_t tsi_ops_is_error(const TsElemOps *) __attribute__((weak));
+extern int32_t tsi_desc_is_error(int64_t) __attribute__((weak));
+
+void *tsi_error_of(void *v, const TsElemOps *ops) {
+  if (!v || !ops) return NULL;
+  if (ops == tsi_error_ops || (tsi_ops_is_error && tsi_ops_is_error(ops))) return v;
+  // Rethrown out of a `catch` binding, which holds what it caught as an
+  // `unknown`: a class instance in one is a described box, its id first.
+  if (ops != tsi_unknown_ops || !tsi_unknown_ready()) return NULL;
+  uintptr_t bits = (uintptr_t)v;
+  if (tsi_unknown_slot[bits & 7] != TSI_UNK_DESC) return NULL;
+  const char *box = (const char *)(bits & ~(uintptr_t)7);
+  int64_t id;
+  void *inner;
+  memcpy(&id, box, sizeof id);
+  memcpy(&inner, box + 8, sizeof inner);
+  return tsi_desc_is_error && tsi_desc_is_error(id) ? inner : NULL;
+}
+
+// What node prints for a thrown value that is not an `Error`, which is the
+// value itself: a string as its text and a number, a boolean or `null` as
+// their words. An object is a walk over its fields that only the program's
+// own printer can make, so it is named rather than written out.
+TsString *tsi_thrown_text(void *v, const TsElemOps *ops) {
+  TsString *text = NULL;
+  int32_t any = ops ? ops->any : TSI_ANY_NONE;
+  if (any == TSI_ANY_STR) {
+    text = v;
+    if (text) ts_str_dup(text);
+  } else if (any == TSI_ANY_UNKNOWN && tsi_unknown_ready()) {
+    uintptr_t bits = (uintptr_t)v;
+    void *bare = (void *)(bits & ~(uintptr_t)7);
+    switch (v ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL) {
+      case TSI_UNK_STR:
+        text = bare;
+        ts_str_dup(text);
+        break;
+      case TSI_UNK_NUM: {
+        double d;
+        memcpy(&d, bare, sizeof d);
+        text = ts_num_to_str(d);
+        break;
+      }
+      case TSI_UNK_BOOL: text = ts_str_new_lit(v == tsi_unknown_true ? "true" : "false"); break;
+      case TSI_UNK_NULL: text = ts_str_new_lit(v ? "null" : "undefined"); break;
+      default: break;
+    }
+  }
+  return text ? text : ts_str_new_lit("Uncaught: a thrown object that is not an Error");
+}
+
+static void print_thrown(void *v, const TsElemOps *ops) {
+  TsString *text = tsi_thrown_text(v, ops);
+  if (text) {
+    fwrite(ts_str_flatten(text), 1, (size_t)text->len, stderr);
+    fputc('\n', stderr);
+    ts_str_drop(text);
+  }
+}
+
+void tsi_print_uncaught(void *exc, const TsElemOps *ops, int32_t rejection) {
+  void *err = tsi_error_of(exc, ops);
+  if (err) tsi_print_error(rejection ? "Uncaught (in promise) Error" : "Uncaught Error", err);
+  else print_thrown(exc, ops);
+}
+
+void tsi_uncaught(void *exc, const TsElemOps *ops, int32_t rejection) {
+  if (tsi_uncaught_hook) {
+    tsi_uncaught_hook(exc, ops, rejection);
+    return;
+  }
+  tsi_print_uncaught(exc, ops, rejection);
+  exit(1);
+}
+
+void tsi_uncaught_caught(void) {
+  void *exc = tsi_exc;
+  const TsElemOps *ops = tsi_exc_ops;
+  tsi_exc = NULL;
+  tsi_exc_ops = NULL;
+  tsi_uncaught(exc, ops, 0);
 }
 
 // Where `message` sits inside an Error, in bytes. Subclassing `Error` makes it
@@ -242,6 +355,9 @@ static TsString *error_name(void *exc) {
   memcpy(&n, (const char *)exc + tsi_error_name_off, sizeof n);
   return n;
 }
+
+TsString *tsi_error_message_of(void *err) { return error_message(err); }
+TsString *tsi_error_name_of(void *err) { return error_name(err); }
 
 // Shared Error.prototype.toString formatting after reading the properties.
 // A null name or message represents the corresponding undefined default.
@@ -398,10 +514,10 @@ void *tsi_error_strings(const char *type, TsString *name, TsString *message) {
   __builtin_wasm_throw(0, &e->hdr);
 #else
   _Unwind_RaiseException(&e->hdr);
-  // Phase one found no catch-all anywhere on the stack, so nothing has been
-  // unwound yet and this is still the throwing frame. That makes it the one
-  // place an uncaught throw can be reported from.
-  tsi_print_error("Uncaught Error", exc);
+  // Phase one found no catch-all anywhere on the stack, which a program's
+  // entry and its loop both carry, so this is a thread with neither: nothing
+  // has been unwound and this is still the throwing frame.
+  tsi_print_uncaught(exc, ops, 0);
   exit(1);
 #endif
 }
