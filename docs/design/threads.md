@@ -38,6 +38,21 @@ cache's fast path, and `raw_alloc` does two or three of them. Every number
 here is `perf stat -e cycles` rather than a stopwatch, because three worktrees
 share the machine and the wall clock cannot see a 2% change on a loaded box.
 
+**A thread that ends retires its loop.** It waits for work a pool thread still
+holds for it, lets go of the timers, immediates and close callbacks nothing
+will run, and closes its poller: before this, every worker a program started
+kept two descriptors for the life of the process, and three hundred left six
+hundred open (`tests/modules/workerfds`). The parent reaches a worker's queue
+through `child` under the worker's lock, and the worker clears it under that
+lock before its loop goes, so a message sent after is let go by its sender
+rather than posted into a thread that has gone.
+
+**A worker that throws tells its parent.** Its entry and every turn of its
+loop run under the program's catch-all, so a `finally` on the way out runs
+first, and what was thrown reaches the parent's `error` listener ahead of
+`exit` with code 1, an unhandled rejection included.
+[unwinding](unwinding.md) has how the copy is made.
+
 **A thread that ends hands its arena to the next.** A chunk can never go back
 to the OS, since a block moved across a port is freed by the thread that
 received it and a block this thread allocated may still be alive elsewhere.
@@ -348,10 +363,8 @@ Of `node:worker_threads`, sixteen members are declared and not built, each
 needing something this does not have: `stdio` is three streams over a thread
 boundary, `resourceLimits`, `performance` and `cpuUsage` are a worker's own
 accounting, `moveMessagePortToContext` is a `vm` context, and
-`markAsUntransferable` and its neighbours are a bit only `postMessage` reads. A
-worker's `error` event is declared and needs the raise, an `Error` crossing a
-port being built; `messageerror` wants a decision, nothing here being
-serialised. The message types are read off listeners and not off senders.
+`markAsUntransferable` and its neighbours are a bit only `postMessage` reads.
+`messageerror` wants a decision, nothing here being serialised. The message types are read off listeners and not off senders.
 Which values are shared is a rule about files rather than an analysis over the
 field graph, which is exact and coarse. A `MessagePort` crossing a port, and
 `Atomics.waitAsync`, are refused by name. Which of two ports on one loop is

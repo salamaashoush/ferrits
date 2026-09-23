@@ -212,6 +212,10 @@ the answer.
   after the call returns. Listeners are called from `runtime/emitter.c` through
   a function pointer, and C cannot catch what one raises.
   `tests/divergent/abort_listener_throws.ts`.
+- A worker that throws something other than an `Error`, with a listener on
+  its `error` event, stops the program where node hands the listener the
+  value as it is: a listener here takes an `Error`, which is what
+  `@types/node` declares it takes.
 - A module body runs directly and drains its ticks before its microtasks,
   where node evaluates an ES module inside a promise job and drains microtasks
   first. The scope is the top level of a file carrying `import` or `export`;

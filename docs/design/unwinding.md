@@ -38,10 +38,40 @@ allocator: the Itanium ABI requires it double-word aligned, the bump
 allocator hands out eight-aligned payloads, and a throw is rare enough that a
 `malloc` a time costs nothing where a rule every other allocation would have
 to keep for the sake of this one would not. If `_Unwind_RaiseException`
-returns, phase one found no catch-all anywhere on the stack and nothing has
-been unwound yet, so the throwing frame is still intact and is the one place
-an uncaught throw can be reported from: it prints the error as `name: message`
-and exits 1.
+returns, phase one found no catch-all anywhere on the stack. That no longer
+happens on a thread running the program's own code, because every such thread
+holds one; the path is kept for a thread that does not, and it prints what was
+thrown and exits 1.
+
+**An uncaught throw has a handler to reach.** Node unwinds the stack before it
+reports, so a `finally` on the way out prints first. Reporting from the
+throwing frame, having found no handler, skipped every pad between, so that
+`finally` never ran and neither did a release. The program's entry now holds
+one catch-all on a native target wherever anything can unwind into it, as it
+always did under WebAssembly, `main` being a wrapper around the body the MIR
+built, and each turn of the loop runs
+under `tsi_guard`, a function the emitter writes with a landing pad because C
+cannot, which the runtime reaches through `tsi_guarded` and calls straight
+through where a program has not defined it. What either catches goes to
+`tsi_uncaught`, which is a rule per thread: the main thread's prints it and
+exits 1, a worker's hands it to its parent's `error` event and stops
+(`tests/exit_status/uncaught_finally.ts`, `tests/modules/workererror`). A C
+frame between the loop and a callback lets go of what it took through
+`tsi_protect`, which runs a body and then a cleanup whether the body returned
+or a throw passed through it, so the emitter's snapshot of a listener list, an
+immediate's async context and a timer's re-arming happen either way. It is
+emitted, like `tsi_guard`, rather than written as a C `cleanup` attribute,
+because clang gives C `__gcc_personality_v0` and under WebAssembly's exceptions
+a pad of that personality ran its cleanup twice and swallowed the throw: a
+timer that threw printed nothing and the program went on to its next timer.
+The emitted pad is the program's own personality on both targets.
+
+What is printed is `name: message` for an `Error`, and the value for anything
+else, a thrown string being its text. Which values are an `Error` is the
+emitter's to say, by the counting operations a class deriving from it was
+thrown with and by the id an `unknown` boxes one under, since a rethrow out of
+`catch (e)` throws the `unknown`. Reading a thrown string at an `Error`'s
+offsets had been a read past its end.
 
 The thrown value never lives in the header. It travels in two thread-locals,
 `tsi_exc` and `tsi_exc_ops`, the value and the element operations that count
@@ -602,8 +632,12 @@ call raises is the program's rather than the schedule's: the lowest slice's,
 rest.
 
 A worker thread is a `pthread` running an entry point this binary already has,
-and an uncaught throw on one is reported from the throwing frame the same way
-it is on the main thread, and ends the process with exit status 1.
+and its entry and every turn of its loop run under the same catch-all. An
+uncaught throw there is copied into the program's `Error` layout on the
+worker's own thread, a builtin subclass by its name and a program's own as an
+`Error` carrying its name, which is what node's copy is, and it reaches the
+parent's `error` listener just ahead of `exit` with code 1; with no listener
+the parent fails as an uncaught exception of its own would.
 
 ## WebAssembly through the same unwinder
 
@@ -645,8 +679,9 @@ read at an `Error`'s offsets, so the wrapper converts it to an `Error` named
 The personality has not run on arm64 or on macOS since it was written; the
 three things that want checking there are named above.
 
-`Worker`'s `error` event is declared and not built, so an uncaught throw on a
-worker thread ends the process where node would deliver it to the parent.
+A worker that throws something other than an `Error`, with a listener on its
+`error` event, stops the program: node hands the listener the value as it is,
+and a listener here takes an `Error`.
 
 An `abort` listener that throws leaves `abort()` here and a `try` around the
 call takes it, where the engines swallow it inside `dispatchEvent` and report
