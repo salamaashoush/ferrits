@@ -1130,6 +1130,27 @@ impl<'a> Infer<'a> {
             // with a type parameter is a layout per instantiation, and both
             // carry the name it was declared with. Saying which field
             // disagrees is the only part of that a reader can act on.
+            // A class value where a function type with properties is wanted,
+            // naming a static of the class: the one way this is refused that
+            // the two rendered types do not show.
+            if let (Ty::Fn(g_sig), Ty::Fn(w_sig)) = (got.inner(), want.inner())
+                && let Some(props) = w_sig.properties
+                && let Some(field) = self.a.shapes[props as usize]
+                    .fields
+                    .iter()
+                    .find(|f| crate::relation::static_named(&self.a, g_sig, &f.name))
+            {
+                self.err(
+                    span,
+                    format!(
+                        "`{g}` read as `{w}` would answer its static `{}` through a property the \
+                         closure does not carry; reading a class's statics through a function \
+                         type is not built yet, so read it off the class",
+                        field.name
+                    ),
+                );
+                return;
+            }
             if w == g
                 && let Some(why) = self.first_disagreement(got, want)
             {

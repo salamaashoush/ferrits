@@ -389,9 +389,14 @@ impl TypeRelation<'_> {
                     // which an optional member and an `unknown` one admit:
                     // `~lambda.in: unknown` is what Effect's `Lambda` marks a
                     // closure with, and no closure carries it.
+                    // A class's statics are not the closure's properties, so a
+                    // member that names one would read `undefined` where the
+                    // class holds a value: refused until a class value carries
+                    // them. `static_named` is what the checker says it with.
                     if !self.a.shapes[want as usize].fields.iter().all(|field| {
                         match source.and_then(|shape| shape.field(&field.name)) {
                             Some((_, found)) => self.compatible(&found.ty, &field.ty),
+                            None if static_named(self.a, a, &field.name) => false,
                             None => field.ty.is_opt() || field.ty == Ty::Unknown,
                         }
                     }) {
@@ -815,5 +820,24 @@ impl TypeRelation<'_> {
         });
         seen.pop();
         same
+    }
+}
+
+/// The class a constructor value is, where it is one, and whether it or a base
+/// has a static of this name.
+pub(crate) fn static_named(a: &Analysis, sig: &crate::ty::FnTy, name: &str) -> bool {
+    let Ty::Class(mut class) = sig.ret.clone() else { return false };
+    if !sig.construct {
+        return false;
+    }
+    loop {
+        let Some(info) = a.classes.get(&class) else { return false };
+        if info.statics.iter().any(|f| f.name == name) || info.static_methods.contains_key(name) {
+            return true;
+        }
+        match &info.base {
+            Some(base) => class = base.clone(),
+            None => return false,
+        }
     }
 }
