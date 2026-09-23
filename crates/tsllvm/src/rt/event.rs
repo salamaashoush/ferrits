@@ -52,6 +52,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_event_new", "ptr", &["ptr", "i32", "i32", "i32"], Flag::NOUNWIND),
     rt("ts_custom_event_new", "ptr", &["ptr", "i32", "i32", "i32", "ptr"],
        f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    // A program's own `class X extends Event`: the event before its
+    // constructor runs, and what `super(type, options)` makes of it.
+    rt("ts_event_blank", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_event_init", "void", &["ptr", "ptr", "i32", "i32", "i32"], Flag::NOUNWIND),
+    // The subclass's own fields, handed to the value they extend.
+    rt("ts_native_attach", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     // The open-set emitter. `dispatchEvent` calls the program's listeners, so
     // it is the one here that can unwind.
     rt("ts_target_new", "ptr", &[], Flag::NOUNWIND),

@@ -18,6 +18,11 @@ enum { EV_PLAIN = 0, EV_MESSAGE = 1, EV_CLOSE = 2, EV_ERROR = 3, EV_CUSTOM = 4 }
 struct TsEvent {
   int32_t rc;
   int32_t kind;
+  // What a program's own subclass keeps beside the event: an object the
+  // compiler laid out, owned by the event and released with it. At this
+  // offset in every value a class may extend, which is where the emitter
+  // reads it from; `tsi_native_ext` is the same read.
+  void *ext;
   int32_t which;
   int32_t data_kind;
   TsString *type;
@@ -62,6 +67,28 @@ struct TsEvent {
   void *detail;
 };
 
+// The head every value a program's class may extend begins with, which is
+// what lets one attach and one release serve all of them.
+typedef struct {
+  int32_t rc;
+  int32_t kind;
+  void *ext;
+} TsNativeHead;
+
+// A subclass's fields handed to the value they extend, which owns them from
+// here on: the constructor's own reference to the block is this one.
+void ts_native_attach(void *native, void *ext) {
+  ((TsNativeHead *)native)->ext = ext;
+}
+
+// The block is a class the compiler laid out in a hierarchy, so its first
+// word is its vtable, and slot zero of that is the block's exact release.
+void tsi_native_release(void *ext) {
+  if (!ext) return;
+  void (*release)(void *) = (void (*)(void *))(*(void ***)ext)[0];
+  release(ext);
+}
+
 static void event_data_drop(TsEvent *e) {
   if (!e->data) return;
   switch (e->data_kind) {
@@ -82,6 +109,7 @@ void ts_event_drop(void *p) {
   TsEvent *e = p;
   if (!e || e->rc == TS_RC_PERSISTENT) return;
   if (--e->rc > 0) return;
+  tsi_native_release(e->ext);
   event_data_drop(e);
   if (e->type) ts_str_drop(e->type);
   if (e->origin) ts_str_drop(e->origin);
@@ -175,6 +203,24 @@ TsEvent *ts_event_new(TsString *type, int32_t bubbles, int32_t cancelable,
   e->composed = composed ? 1 : 0;
   e->trusted = 0;
   return e;
+}
+
+// A program's subclass of `Event`: the event exists before its constructor
+// runs, so the fields the subclass adds have somewhere to be, and `super(...)`
+// is what makes it the event it was asked to be.
+TsEvent *ts_event_blank(void) {
+  return event_of(NULL, EV_PLAIN);
+}
+
+void ts_event_init(TsEvent *e, TsString *type, int32_t bubbles, int32_t cancelable,
+                   int32_t composed) {
+  if (type) ts_str_dup(type);
+  if (e->type) ts_str_drop(e->type);
+  e->type = type ? type : ts_str_new_lit("");
+  e->bubbles = bubbles ? 1 : 0;
+  e->cancelable = cancelable ? 1 : 0;
+  e->composed = composed ? 1 : 0;
+  e->trusted = 0;
 }
 
 TsEvent *ts_custom_event_new(TsString *type, int32_t bubbles,
@@ -326,6 +372,8 @@ struct TsTargetEntry {
 struct TsEventTarget {
   int32_t rc;
   int32_t kind;
+  // A program's subclass's fields, as `TsEvent.ext` is.
+  void *ext;
   // Nested dispatches, so an entry a listener removed is unlinked when the
   // outermost walk ends rather than under the walk that is still reading it.
   int32_t walking;
@@ -372,6 +420,7 @@ void ts_target_drop(void *p) {
   TsEventTarget *t = p;
   if (!t || t->rc == TS_RC_PERSISTENT) return;
   if (--t->rc > 0) return;
+  tsi_native_release(t->ext);
   TsTargetEntry *e = t->head;
   t->head = NULL;
   while (e) {
@@ -480,6 +529,10 @@ void tsi_target_trace(void *p, TsVisit visit) {
     TsCounted *c = tsi_child_of(e->cb, TS_CHILD_OBJECT);
     if (c) visit(c);
   }
+  // A program's class over the target keeps its own fields in a block the
+  // compiler laid out, and a listener it holds there is the same cycle.
+  TsCounted *block = tsi_child_of(t->ext, TS_CHILD_OBJECT);
+  if (block) visit(block);
 }
 
 // Exactly what the walk did not take: a closure it followed is on the same
@@ -487,6 +540,11 @@ void tsi_target_trace(void *p, TsVisit visit) {
 // this object's to let go of.
 void tsi_target_release(void *p) {
   TsEventTarget *t = p;
+  // A block the walk went through is on the same doomed list; one it could
+  // not follow is this target's to let go of.
+  if (t->ext && !tsi_traceable(tsi_child_of(t->ext, TS_CHILD_OBJECT)))
+    tsi_native_release(t->ext);
+  t->ext = NULL;
   TsTargetEntry *e = t->head;
   t->head = NULL;
   while (e) {

@@ -91,11 +91,43 @@ pub fn runtime_counts(ty: &Ty) -> bool {
     ) || matches!(ty, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner))
 }
 
+thread_local! {
+    /// The classes a program declares over a value the runtime lays out,
+    /// `class X extends EventTarget`, with that value's type.
+    ///
+    /// Such a class's value is the runtime's own object, which keeps what the
+    /// class adds beside it, so it is counted the way the runtime counts that
+    /// object, and every question below about counting a class asks this
+    /// first. It answers from the type alone, which is all the sum encodings
+    /// and the emitter's element operations are handed. One compilation runs
+    /// on one thread, and tests run several at once, so it is per thread;
+    /// `infer::analyze` replaces it at the start of each.
+    static NATIVE_CLASSES: std::cell::RefCell<HashMap<String, Ty>> =
+        std::cell::RefCell::new(HashMap::default());
+}
+
+/// The runtime type a class extends, where it extends one.
+pub fn native_base(class: &str) -> Option<Ty> {
+    NATIVE_CLASSES.with(|n| n.borrow().get(class).cloned())
+}
+
+/// Every class over a runtime value this compilation declares, replacing
+/// whatever the last one on this thread declared.
+pub(crate) fn set_native_classes(classes: HashMap<String, Ty>) {
+    NATIVE_CLASSES.with(|n| *n.borrow_mut() = classes);
+}
+
 /// The pair of counting operations for a type the runtime names on its own.
 ///
 /// A class, a structural object and a tuple are absent: their release is a
-/// function the emitter writes from the layout, so it names those itself.
+/// function the emitter writes from the layout, so it names those itself. A
+/// class over a runtime value is the exception, being that value.
 pub fn counting_ops(ty: &Ty) -> Option<(&'static str, &'static str)> {
+    if let Ty::Class(c) = ty.inner()
+        && let Some(base) = native_base(c)
+    {
+        return counting_ops(&base);
+    }
     // A `number | undefined` is a pointer to a boxed double, so the outer type
     // is what decides here rather than what it is optional over.
     if matches!(ty, Ty::Opt(inner, _) if crate::ty::opt_boxed(inner)) {
@@ -255,6 +287,7 @@ fn produces_owned(rv: &RValue) -> bool {
         // value they return belongs to the caller.
         RValue::Call { .. }
         | RValue::New { .. }
+        | RValue::NativeNew { .. }
         | RValue::Array { .. }
         | RValue::Object { .. }
         | RValue::Tuple { .. }
@@ -441,7 +474,7 @@ pub(crate) fn statement_effects(k: &StmtKind) -> (Vec<LocalId>, Option<LocalId>)
 fn rvalue_reads(rv: &RValue, op: &mut impl FnMut(&Operand)) {
     match rv {
         // A static address the emitter wrote, which reads no operand.
-        RValue::FfiPool(_) => {}
+        RValue::FfiPool(_) | RValue::NativeNew { .. } => {}
         // The handle and the scope's mark, both of which are borrowed: the
         // handle belongs to the scope and the mark is a number.
         RValue::NapiFrom(x) => {

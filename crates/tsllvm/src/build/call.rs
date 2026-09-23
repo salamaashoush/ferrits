@@ -796,6 +796,14 @@ impl<'a> Builder<'a> {
                     return err(self.file, m.span, "`super` outside a class");
                 };
                 let Some(base) = self.a.classes.get(&cls).and_then(|i| i.base.clone()) else {
+                    // Above a class over a runtime value is the value, and its
+                    // member is the runtime's, called on this same pointer.
+                    if let Some(native) = self.a.classes.get(&cls).and_then(|i| i.native.clone())
+                        && let Some(this) = self.this_local
+                    {
+                        let recv = (Operand::Copy(Place::Local(this)), native, Repr::F64);
+                        return self.method_on(recv, &prop, c, ty, repr, m.span);
+                    }
                     return err(self.file, m.span, format!("`{cls}` has no base class"));
                 };
                 let Some(sig) = self.a.classes[&base].methods.get(&prop).cloned() else {
@@ -1488,11 +1496,26 @@ impl<'a> Builder<'a> {
         let Some(cls) = self.body.self_class.clone() else {
             return err(self.file, c.span, "`super()` outside a constructor");
         };
-        let Some(base) = self.a.classes.get(&cls).and_then(|i| i.base.clone()) else {
-            return err(self.file, c.span, format!("`{cls}` has no base class"));
-        };
         let Some(this) = self.this_local else {
             return err(self.file, c.span, "`super()` outside a constructor");
+        };
+        let Some(base) = self.a.classes.get(&cls).and_then(|i| i.base.clone()) else {
+            // The runtime value this class extends already exists, made
+            // before the constructor ran; `super(...)` makes it the value its
+            // arguments describe. An `EventTarget` has nothing to be told.
+            return match self.a.classes.get(&cls).and_then(|i| i.native.clone()) {
+                Some(Ty::Event) => {
+                    let mut args = vec![Operand::Copy(Place::Local(this))];
+                    args.extend(self.event_arguments("Event", &c.arguments, c.span)?);
+                    let rv = self.rt_call("ts_event_init", args, Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+                }
+                Some(Ty::EventTarget) => {
+                    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+                }
+                _ => err(self.file, c.span, format!("`{cls}` has no base class")),
+            };
         };
         let info = self.a.classes[&base].clone();
         let params = info.ctor.clone().unwrap_or_default();
@@ -3213,6 +3236,10 @@ impl<'a> Builder<'a> {
         // is the primitive's. `member_on` reads it the same way, and without
         // it a `"*"` narrowed out of a sum had `toUpperCase` on no arm at all.
         let base = ot.inner().widen_lits();
+        // A class over a runtime value leaves what it does not declare to the
+        // value, which is this same pointer: `dispatchEvent` on a subclass of
+        // `EventTarget` is the runtime's own.
+        let base = crate::infer::Infer::member_receiver(self.a, base, &prop);
         let m_span = span;
 
         if let Some(methods) = self.a.union_methods(&base, &prop) {

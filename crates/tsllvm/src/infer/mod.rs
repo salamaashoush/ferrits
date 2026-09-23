@@ -399,6 +399,23 @@ pub struct ClassInfo {
     /// allocation gave it, so a string field was a null pointer.
     pub has_ctor: bool,
     pub size: u64,
+    /// The runtime value the class extends where its `extends` names one,
+    /// `Event` or `EventTarget`: set on that class only, and read through
+    /// `Infer::native_of` by every class under it. Its instances are that
+    /// value, and the fields and methods the class adds live in a block of
+    /// this layout which the value owns.
+    pub native: Option<Ty>,
+}
+
+/// The runtime values a program's class may extend, by the global that names
+/// each. Each keeps a slot for what the class adds beside it and a
+/// constructor that can run after the value exists (`runtime/event.c`).
+pub fn native_class_base(name: &str) -> Option<Ty> {
+    match name {
+        "Event" => Some(Ty::Event),
+        "EventTarget" => Some(Ty::EventTarget),
+        _ => None,
+    }
 }
 
 impl ClassInfo {
@@ -3326,6 +3343,7 @@ pub struct Options {
 /// Recording is independent of the member list: `boxable` is asked of the
 /// value's own type, so what the first pass finds is what the second will.
 pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<Error>> {
+    crate::rc::set_native_classes(HashMap::default());
     let mut boxed = Vec::new();
     let first = analyze_once(graph, opts, &[], &mut boxed);
     if boxed.is_empty() {
@@ -3658,6 +3676,12 @@ fn analyze_once<'a>(
         inf.resolve_base_expressions();
     }
     inf.resolve_hierarchy();
+    crate::rc::set_native_classes(
+        inf.a.classes.keys()
+            .filter_map(|c| Infer::native_of(&inf.a, c).map(|t| (c.clone(), t)))
+            .collect(),
+    );
+    inf.refuse_native_overrides();
     inf.resolve_deferred_sigs();
     // A parameter with no annotation is settled from the calls that reach it,
     // before anything reads a parameter type: the layouts, the representation

@@ -50,6 +50,14 @@ TsEvent *ts_event_new(TsString *type, int32_t bubbles, int32_t cancelable,
 TsEvent *ts_custom_event_new(TsString *type, int32_t bubbles,
                              int32_t cancelable, int32_t composed,
                              void *detail);
+// A program's own `class X extends Event`: the event made before the
+// constructor runs, and what its `super(type, options)` makes of it.
+TsEvent *ts_event_blank(void);
+// The subclass's own fields, which the value owns and releases with itself.
+void ts_native_attach(void *native, void *ext);
+void tsi_native_release(void *ext);
+void ts_event_init(TsEvent *e, TsString *type, int32_t bubbles, int32_t cancelable,
+                   int32_t composed);
 
 // What `tsi_event_phase` is being asked. The emitter takes it as a hook and
 // never learns what an event is, so the three questions are one function.

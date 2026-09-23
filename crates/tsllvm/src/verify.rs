@@ -286,7 +286,7 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: &str, p: &mut Vec<Prob
             for arg in args { check_operand(body, arg, n, at, p); }
         }
         // A static address the emitter wrote, which reads no local.
-        RValue::FfiPool(_) => {}
+        RValue::FfiPool(_) | RValue::NativeNew { .. } => {}
         RValue::NapiFrom(x) => {
             check_operand(body, &x.0, n, at, p);
             check_operand(body, &x.3, n, at, p);
@@ -481,7 +481,7 @@ fn reads_of_stmt(k: &StmtKind, f: &mut impl FnMut(LocalId)) {
 
 fn reads_of_rvalue(rv: &RValue, op: &mut impl FnMut(&Operand)) {
     match rv {
-        RValue::FfiPool(_) => {}
+        RValue::FfiPool(_) | RValue::NativeNew { .. } => {}
         RValue::NapiFrom(x) => {
             op(&x.0);
             op(&x.3);

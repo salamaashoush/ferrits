@@ -607,7 +607,7 @@ fn built_classes(body: &Body) -> Vec<String> {
                 StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
                 _ => continue,
             };
-            if let RValue::New { class, .. } = rv {
+            if let RValue::New { class, .. } | RValue::NativeNew { class } = rv {
                 out.push(class.clone());
             }
         }
@@ -702,6 +702,8 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
                 operand_names(a, out);
             }
         }
+        // The constructor is a call the builder writes beside it.
+        RValue::NativeNew { .. } => {}
         RValue::Tuple { items, length, .. } => {
             operand_names(length, out);
             for item in items { operand_names(item, out); }
@@ -1285,6 +1287,12 @@ pub enum RValue {
     /// edge: a constructor runs the program's own code and can throw, and a
     /// `new` inside a `try` has to be caught by it.
     New { class: String, args: Vec<Operand>, on_stack: bool, ctor: bool },
+    /// An instance of a program's class over a runtime value, `class X
+    /// extends EventTarget`: the runtime's value made blank, and a block of
+    /// the class's own layout allocated and handed to it. The value is the
+    /// instance, owned, and the constructor runs on it afterwards as it runs
+    /// on any object; `super(...)` is what fills the value in.
+    NativeNew { class: String },
     /// An array literal or a `new Array`-shaped construction. `on_stack` is
     /// the rest array packed for a call whose callee keeps it in no way and
     /// never resizes it, which escape analysis proved: the header and the
@@ -1915,6 +1923,7 @@ impl std::fmt::Display for RValue {
                 let where_ = if *on_stack { "stack " } else { "" };
                 write!(f, "{where_}new {class}({})", join(args))
             }
+            RValue::NativeNew { class } => write!(f, "native new {class}"),
             RValue::Array { items, on_stack, .. } => {
                 write!(f, "{}[{}]", if *on_stack { "frame " } else { "" }, join(items))
             }

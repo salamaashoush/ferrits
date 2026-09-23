@@ -654,6 +654,9 @@ impl<'a> Builder<'a> {
         // arm for it: `p.length` was "not supported yet in the MIR builder" on
         // a value that is a string.
         let base = ot.inner().widen_lits();
+        // A class over a runtime value leaves what it does not declare to the
+        // value, which is this same pointer.
+        let base = crate::infer::Infer::member_receiver(self.a, base, prop);
         if matches!(&base, Ty::Fn(signature) if prop == "prototype" || self.a.cast_reads.contains(&node) || signature.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())) {
             return Ok(self.function_property_get(o, prop, &ty, repr));
         }

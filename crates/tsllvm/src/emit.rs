@@ -5404,6 +5404,7 @@ impl<'a> Emitter<'a> {
             }
             Place::Field { base, index, owner } => {
                 let obj = self.load_base(b, *base);
+                let obj = self.block_of(&obj, owner);
                 let p = self.field_ptr(&obj, *index, owner);
                 let tag = self.field_tbaa(owner, *index);
                 self.line(format!("store {ll} {v}, ptr {p}{tag}"));
@@ -5527,6 +5528,23 @@ impl<'a> Emitter<'a> {
         let p = self.t();
         self.line(format!("{p} = getelementptr inbounds {ll}, ptr {data}, i64 {idx}"));
         p
+    }
+
+    /// The object a class's fields are in. For a class over a runtime value,
+    /// `class X extends EventTarget`, the instance is the runtime's value and
+    /// the class's own layout is a block it keeps at a fixed offset after its
+    /// header (`runtime/event.c`); every other object is its own.
+    fn block_of(&mut self, obj: &str, owner: &FieldOwner) -> String {
+        let FieldOwner::Class(class) = owner else { return obj.to_string() };
+        if crate::infer::Infer::native_of(self.a, class).is_none() {
+            return obj.to_string();
+        }
+        let at = self.t();
+        self.line(format!("{at} = getelementptr inbounds i8, ptr {obj}, i64 8"));
+        let tag = self.tbaa("ts.native.ext");
+        let block = self.t();
+        self.line(format!("{block} = load ptr, ptr {at}{tag}, !nonnull !{MD_EMPTY}"));
+        block
     }
 
     fn field_ptr(&mut self, obj: &str, index: u32, owner: &FieldOwner) -> String {
@@ -5955,13 +5973,37 @@ impl<'a> Emitter<'a> {
             }
             RValue::IsInstance { value, base, class } => {
                 let (obj, _) = self.operand(b, value);
-                let vp = self.t();
-                self.line(format!(
-                    "{vp} = getelementptr inbounds %C.{base}, ptr {obj}, i32 0, i32 0"
-                ));
                 let tag = self.tbaa(&format!("ts.vtable.{base}"));
                 let vt = self.t();
-                self.line(format!("{vt} = load ptr, ptr {vp}{tag}"));
+                if crate::infer::Infer::native_of(self.a, base).is_some() {
+                    // A runtime value the runtime made has no block, and so no
+                    // vtable, and is an instance of no program class: a null
+                    // block reads as a vtable that matches none of them.
+                    let at = self.t();
+                    self.line(format!("{at} = getelementptr inbounds i8, ptr {obj}, i64 8"));
+                    let ext = self.tbaa("ts.native.ext");
+                    let block = self.t();
+                    self.line(format!("{block} = load ptr, ptr {at}{ext}"));
+                    let has = self.t();
+                    self.line(format!("{has} = icmp ne ptr {block}, null"));
+                    let n = self.tmp;
+                    let (read, none, join) = (format!("ni{n}"), format!("nn{n}"), format!("nj{n}"));
+                    self.line(format!("br i1 {has}, label %{read}, label %{none}"));
+                    let _ = writeln!(self.body, "{none}:");
+                    self.line(format!("br label %{join}"));
+                    let _ = writeln!(self.body, "{read}:");
+                    let loaded = self.t();
+                    self.line(format!("{loaded} = load ptr, ptr {block}{tag}"));
+                    self.line(format!("br label %{join}"));
+                    let _ = writeln!(self.body, "{join}:");
+                    self.line(format!("{vt} = phi ptr [ null, %{none} ], [ {loaded}, %{read} ]"));
+                } else {
+                    let vp = self.t();
+                    self.line(format!(
+                        "{vp} = getelementptr inbounds %C.{base}, ptr {obj}, i32 0, i32 0"
+                    ));
+                    self.line(format!("{vt} = load ptr, ptr {vp}{tag}"));
+                }
                 // Every class that answers yes is known here, so this is an
                 // identity test against their vtables rather than a walk.
                 let mut acc: Option<String> = None;
@@ -6038,6 +6080,22 @@ impl<'a> Emitter<'a> {
             }
             RValue::New { class, args, on_stack, ctor } => {
                 self.new_object(b, class, args, *on_stack, *ctor)
+            }
+            RValue::NativeNew { class } => {
+                let blank = match crate::infer::Infer::native_of(self.a, class) {
+                    Some(Ty::Event) => "ts_event_blank",
+                    Some(Ty::EventTarget) => "ts_target_new",
+                    other => unreachable!("`{class}` extends no runtime value: {other:?}"),
+                };
+                self.rt_used(blank);
+                let value = self.t();
+                self.line(format!("{value} = call ptr @{blank}()"));
+                // The block is what `new` of the class makes, vtable and all,
+                // and the value takes the reference that made it.
+                let (block, _) = self.new_object(b, class, &[], false, false);
+                self.rt_used("ts_native_attach");
+                self.line(format!("call void @ts_native_attach(ptr {value}, ptr {block})"));
+                (value, "ptr".into())
             }
             RValue::Closure { func, env, env_shape, kind, function_kind } => {
                 let prototype = match function_kind {
@@ -6566,6 +6624,7 @@ impl<'a> Emitter<'a> {
             }
             Place::Field { base, index, owner } => {
                 let obj = self.load_base(b, *base);
+                let obj = self.block_of(&obj, owner);
                 let ll = self.field_ll(owner, *index);
                 let fp = self.field_ptr(&obj, *index, owner);
                 let tag = self.field_tbaa(owner, *index);
@@ -7175,6 +7234,7 @@ impl<'a> Emitter<'a> {
             }
             Callee::Virtual { recv, class, slot } => {
                 let (obj, _) = self.operand(b, recv);
+                let obj = self.block_of(&obj, &FieldOwner::Class(class.clone()));
                 let vp = self.t();
                 self.line(format!(
                     "{vp} = getelementptr inbounds %C.{class}, ptr {obj}, i32 0, i32 0"

@@ -7354,6 +7354,7 @@ impl<'a> Infer<'a> {
                 ctor_repr: vec![Repr::F64, Repr::F64],
                 ctor_min: 0,
                 size: 24,
+                native: None,
             },
         );
         self.a.classes.get_mut("Error").expect("registered Error").methods.insert(
@@ -7445,6 +7446,7 @@ impl<'a> Infer<'a> {
                 ctor_repr: vec![],
                 ctor_min: 0,
                 size: 8,
+                native: None,
             },
         );
     }
@@ -7507,6 +7509,7 @@ impl<'a> Infer<'a> {
                 ctor_repr: vec![],
                 ctor_min: 0,
                 size: 8,
+                native: None,
             },
         );
     }
@@ -7581,6 +7584,7 @@ impl<'a> Infer<'a> {
                     ctor_repr: vec![Repr::F64; if name == "SuppressedError" { 3 } else { 2 }],
                     ctor_min: 0,
                     size: 8,
+                    native: None,
                 },
             );
             self.a.instantiated.insert(name.to_string());
@@ -7850,6 +7854,22 @@ impl<'a> Infer<'a> {
         }
         self.a.class_member_visibility.insert(name.to_string(), visibility);
         let Some(h) = &class.heritage else { return };
+        // `class X extends EventTarget`, where the name is the global rather
+        // than anything the program binds: a value the runtime lays out,
+        // which the class's instances are.
+        if let Expression::Identifier(id) = h.expression.without_parentheses()
+            && self.sym_of(id).is_none()
+            && let Some(native) = super::native_class_base(&id.name)
+        {
+            if h.type_arguments.is_some() {
+                self.err(h.expression.span(), format!("`{}` takes no type arguments", id.name));
+            }
+            if let Some(c) = self.a.classes.get_mut(name) {
+                c.native = Some(native);
+                c.polymorphic = true;
+            }
+            return;
+        }
         let runtime_base = if self.a.local_class_nodes.contains_key(&(self.scope, class.node_id()))
             && self.class_value(&h.expression).is_none()
             && self.generic_class_value(&h.expression).is_none()
@@ -8977,6 +8997,97 @@ impl<'a> Infer<'a> {
     }
 
     /// Whether `sub` is `base` or inherits from it.
+    /// The runtime value at the root of a class's hierarchy, where its root
+    /// extends one rather than nothing.
+    pub fn native_of(a: &Analysis, class: &str) -> Option<Ty> {
+        let mut cur = Some(class);
+        for _ in 0..=a.classes.len() {
+            let c = a.classes.get(cur?)?;
+            if c.native.is_some() {
+                return c.native.clone();
+            }
+            cur = c.base.as_deref();
+        }
+        None
+    }
+
+    /// A member a class over a runtime value declares under a name the value
+    /// already has. A call through the value's own type goes to the runtime
+    /// and would never reach the class's version, where JavaScript dispatches
+    /// to it, so the declaration is refused by name rather than half obeyed.
+    pub(super) fn refuse_native_overrides(&mut self) {
+        let saved = self.file;
+        let mut keys: Vec<String> = self.class_sources.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            let Some(native) = Self::native_of(&self.a, &key) else { continue };
+            let (file, _, class) = self.class_sources[&key];
+            for element in &class.body.body {
+                let (name, span, is_static) = match element {
+                    ClassElement::MethodDefinition(m) if m.kind != MethodDefinitionKind::Constructor => {
+                        (m.key.static_name(), m.span, m.r#static)
+                    }
+                    ClassElement::PropertyDefinition(p) => (p.key.static_name(), p.span, p.r#static),
+                    ClassElement::AccessorProperty(p) => (p.key.static_name(), p.span, p.r#static),
+                    _ => continue,
+                };
+                let Some(name) = name else { continue };
+                if is_static {
+                    continue;
+                }
+                if crate::api::method(&native, &name).is_some()
+                    || crate::api::property_on(&native, &name).is_some()
+                {
+                    self.file = file;
+                    self.err(
+                        span,
+                        format!(
+                            "`{key}.{name}` redeclares `{native}.{name}`, and a call through `{native}` \
+                             reaches the runtime's own rather than this one; overriding a member of \
+                             `{native}` is not supported"
+                        ),
+                    );
+                }
+            }
+        }
+        self.file = saved;
+    }
+
+    /// The class in a hierarchy over a runtime value that extends the value
+    /// itself, whose layout every class under it begins with.
+    pub fn native_root(a: &Analysis, class: &str) -> Option<String> {
+        let mut cur = Some(class);
+        for _ in 0..=a.classes.len() {
+            let name = cur?;
+            let c = a.classes.get(name)?;
+            if c.native.is_some() {
+                return Some(name.to_string());
+            }
+            cur = c.base.as_deref();
+        }
+        None
+    }
+
+    /// What a member of a class over a runtime value is read on: the class
+    /// where it, or a class it extends, declares the name, and the value it
+    /// extends otherwise, which is the same pointer under the runtime's own
+    /// type. Every other receiver is answered as it came.
+    pub fn member_receiver(a: &Analysis, recv: Ty, name: &str) -> Ty {
+        let Ty::Class(class) = &recv else { return recv };
+        let Some(native) = Self::native_of(a, class) else { return recv };
+        let mut cur = Some(class.as_str());
+        for _ in 0..=a.classes.len() {
+            let Some(c) = cur.and_then(|c| a.classes.get(c)) else { break };
+            if c.methods.contains_key(name) || c.field(name).is_some()
+                || c.getters.contains_key(name) || c.setters.contains_key(name)
+            {
+                return recv;
+            }
+            cur = c.base.as_deref();
+        }
+        native
+    }
+
     pub fn derives_from(a: &Analysis, sub: &str, base: &str) -> bool {
         let mut cur = Some(sub);
         for _ in 0..=a.classes.len() {
@@ -10815,6 +10926,7 @@ pub(super) fn blank_class(name: String) -> ClassInfo {
         ctor_repr: vec![],
         ctor_min: 0,
         size: 0,
+        native: None,
     }
 }
 

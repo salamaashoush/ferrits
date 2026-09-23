@@ -113,6 +113,16 @@ impl Cyclic {
                 }
                 (encoding != CHILD_TAGGED).then_some(encoding)
             }
+            // A class over an `EventTarget` is the target, whose count is its
+            // first field, and the walk goes through it to the registrations
+            // and to the block of the class's own fields. One over an `Event`
+            // is an event, which the walk does not go through.
+            Ty::Class(c) if let Some(native) = crate::rc::native_base(c) => match native {
+                Ty::EventTarget => (self.id.contains_key(&FieldOwner::Closure)
+                    || self.id.contains_key(&FieldOwner::Class(c.clone())))
+                    .then_some(CHILD_HEAD),
+                _ => None,
+            },
             Ty::Class(c) => self
                 .id
                 .contains_key(&FieldOwner::Class(c.clone()))
@@ -397,6 +407,21 @@ impl Graph<'_> {
             Ty::Described => {
                 for member in self.described {
                     self.reach(member, out, seen, depth + 1);
+                }
+            }
+            // The target reaches its registrations, as any target does, and
+            // the block of whichever class under this one was constructed.
+            // An event reaches nothing the walk can follow.
+            Ty::Class(c) if let Some(native) = crate::infer::Infer::native_of(self.a, c) => {
+                if native == Ty::EventTarget {
+                    if self.has_closures {
+                        push(FieldOwner::Closure, out);
+                    }
+                    for name in &self.a.class_order {
+                        if crate::infer::Infer::derives_from(self.a, name, c) {
+                            push(FieldOwner::Class(name.clone()), out);
+                        }
+                    }
                 }
             }
             Ty::Class(c) => {

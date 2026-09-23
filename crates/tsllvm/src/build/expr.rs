@@ -1101,6 +1101,15 @@ impl<'a> Builder<'a> {
             (Ty::Event, g) if crate::ty::event_subtype_test(g).is_some() => {
                 (rv, want.clone(), wr)
             }
+            // A program's class over a runtime value is that value, so an
+            // `Event` narrowed to the class and the class widened back are the
+            // same pointer counted by the same pair.
+            (Ty::Class(c), g) if crate::infer::Infer::native_of(self.a, c).is_some_and(|n| n == *g) => {
+                (rv, want.clone(), wr)
+            }
+            (w, Ty::Class(c)) if crate::infer::Infer::native_of(self.a, c).is_some_and(|n| n == *w) => {
+                (rv, want.clone(), wr)
+            }
             (Ty::Opt(inner, _), got) if !got.is_opt() => {
                 if !crate::ty::opt_boxed(inner) {
                     // A number's absence is a NaN, so the value is the value:
@@ -2416,10 +2425,19 @@ impl<'a> Builder<'a> {
             if matches!(lt.inner(), Ty::Sum(_)) {
                 return self.instance_tag_test(&b.left, &Ty::Class(target));
             }
-            let Ty::Class(base) = lt.inner().clone() else {
+            // A runtime value asked whether it is a program's class over it,
+            // which the block of fields it may carry answers: a value the
+            // runtime made has none. Asked through the class at the root, the
+            // one whose layout every class under it begins with.
+            let native_root = crate::infer::Infer::native_of(self.a, &target)
+                .filter(|n| *n == *lt.inner())
+                .and_then(|_| crate::infer::Infer::native_root(self.a, &target));
+            let Some(Ty::Class(base)) = native_root.clone().map(Ty::Class).or_else(|| Some(lt.inner().clone())) else {
                 return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
             };
-            let settled = if crate::infer::Infer::derives_from(self.a, &base, &target) {
+            let settled = if native_root.is_some() {
+                None
+            } else if crate::infer::Infer::derives_from(self.a, &base, &target) {
                 Some(true)
             } else if !crate::infer::Infer::derives_from(self.a, &target, &base) {
                 Some(false)
@@ -3247,6 +3265,10 @@ impl<'a> Builder<'a> {
         match (m, named) {
             (Ty::Class(c), Ty::Class(to)) => {
                 c == to || crate::infer::Infer::derives_from(a, c, to)
+            }
+            // A class over a runtime value is an instance of what that value is.
+            (Ty::Class(c), _) if let Some(n) = crate::infer::Infer::native_of(a, c) => {
+                n == *named || crate::ty::is_builtin_instance(&n, named)
             }
             _ => crate::ty::is_builtin_instance(m, named),
         }

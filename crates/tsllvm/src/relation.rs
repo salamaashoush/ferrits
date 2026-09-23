@@ -148,6 +148,11 @@ impl TypeRelation<'_> {
             // blob takes a file and needs no conversion to do it. Not the
             // other way round, which is what keeps `blob.name` unwritable.
             (Ty::File, Ty::Blob) => true,
+            // A class over a runtime value is that value, with what the class
+            // adds kept beside it, so it goes wherever the value goes and
+            // needs no conversion to.
+            (Ty::Class(c), _) if Infer::native_of(self.a, c)
+                .is_some_and(|n| n == *want || (!matches!(want, Ty::Class(_)) && self.compatible(&n, want))) => true,
             // A member of a union is a value of it. Nothing goes the other
             // way: which member a union holds is not known until it narrows.
             // Every property of the literal has to be a value the record

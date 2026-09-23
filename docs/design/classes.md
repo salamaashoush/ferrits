@@ -430,6 +430,42 @@ clone:
   `Function.prototype.toString` answering `"[bytecode]"` is the kind of silent
   approximation this project's contract forbids.
 
+## A class over a runtime value
+
+`class Tick extends Event` and `class Clock extends EventTarget` extend a
+value the runtime lays out rather than a class, and the instance *is* that
+value: a `Tick` goes wherever an `Event` goes with no conversion, the base's
+members answer on it through the table as they answer on any event, and a
+listener handed an `Event` narrows back to `Tick` with `instanceof`. What the
+class adds lives in a block of the class's own `%C.` layout, vtable first,
+which the runtime value owns at a fixed offset after its `{rc, kind}` header
+(`ext` in `runtime/event.c`) and releases through slot zero of that vtable
+when it dies. The alternative, the block as the instance with the event as a
+field, was ruled out by ownership rather than by cost: an event dispatched
+as an `Event` outlives every name the program gave its class, and a
+listener's `instanceof` has to find the class's block from the event, so the
+event is what has to own it.
+
+Three places carry it, and the rest of the compiler treats the class as a
+class. `rc::native_base` answers the counting pair from the type alone, being
+asked from the sum encodings and the element operations where no analysis is
+at hand; it is filled per compilation by `infer::analyze`. The emitter's
+`block_of` is the one place a field address or a vtable is read through the
+value, for a field load or store, a virtual call and `instanceof`, where a
+value the runtime made has no block and so is an instance of no class. And
+`RValue::NativeNew` makes the value blank, allocates the block exactly as
+`new` would and hands it over; the constructor then runs on the value as on
+any object, and `super(type, options)` is `ts_event_init` filling the event
+in rather than making one, `ts_event_new` being blank plus init. A chain with
+no constructor takes what `new Event` takes.
+
+A member of the value redeclared by the class is refused by name
+(`t_native_override.ts`): a call through `EventTarget` goes to the runtime's
+`dispatchEvent`, so an override would run on some calls and not others. A
+target's block is walked by the cycle collector with its registrations,
+which `tests/leaks/event_subclass.ts` holds flat for a listener stored in a
+field that captured the target; an event's is not walked, events not being.
+
 ## What is left
 
 `for...in` and `in` over an optional property are refused and are now

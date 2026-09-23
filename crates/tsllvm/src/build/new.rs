@@ -672,30 +672,12 @@ impl<'a> Builder<'a> {
             return Ok((rv, Ty::EventTarget, Repr::F64));
         }
         if cname == "Event" || cname == "CustomEvent" {
-            let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
-                return err(
-                    self.file,
-                    n.span,
-                    format!("`new {cname}` needs the name it fires under"),
-                );
-            };
-            let (rv, ty, repr) = self.expr(e)?;
-            let name = self.materialise(rv, ty, repr);
-            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
-            let bubbles = self.literal_flag(opts, "bubbles", n.span)?;
-            let cancelable = self.literal_flag(opts, "cancelable", n.span)?;
-            let composed = self.literal_flag(opts, "composed", n.span)?;
-            let flags = vec![
-                Operand::Const(Const::Bool(bubbles)),
-                Operand::Const(Const::Bool(cancelable)),
-                Operand::Const(Const::Bool(composed)),
-            ];
+            let mut args = self.event_arguments(&cname, &n.arguments, n.span)?;
             if cname == "Event" {
-                let mut args = vec![name];
-                args.extend(flags);
                 let rv = self.rt_call("ts_event_new", args, Ty::Event, Repr::F64);
                 return Ok((rv, Ty::Event, Repr::F64));
             }
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
             // Node answers `null` for an event whose options named no
             // `detail`, rather than `undefined`, and a program comparing
             // against either can tell.
@@ -712,8 +694,6 @@ impl<'a> Builder<'a> {
                 }
                 written => written,
             };
-            let mut args = vec![name];
-            args.extend(flags);
             args.push(detail);
             let rv = self.rt_call("ts_custom_event_new", args, Ty::CustomEvent, Repr::F64);
             return Ok((rv, Ty::CustomEvent, Repr::F64));
@@ -1732,9 +1712,36 @@ impl<'a> Builder<'a> {
         let Some(info) = self.a.classes.get(&cname).cloned() else {
             return err(self.file, n.span, format!("`new {cname}` is not supported yet in the MIR builder"));
         };
+        let ty = Ty::Class(cname.clone());
+        // A class over a runtime value is that value, which exists before the
+        // constructor runs and is filled in by its `super(...)`. With no
+        // constructor anywhere in the chain there is no `super(...)` to write,
+        // and the arguments are the value's own, as `new` of it takes them.
+        if let Some(native) = crate::infer::Infer::native_of(self.a, &cname) {
+            let implicit = info.ctor.is_none();
+            let args = if implicit { Vec::new() } else { self.ctor_arguments(&info, n)? };
+            let obj = self.into_temp(RValue::NativeNew { class: cname.clone() }, ty.clone(), Repr::F64);
+            if implicit && native == Ty::Event {
+                let mut init = vec![obj.clone()];
+                init.extend(self.event_arguments("Event", &n.arguments, n.span)?);
+                let rv = self.rt_call("ts_event_init", init, Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+            }
+            if info.has_ctor {
+                let mut cargs = vec![obj.clone()];
+                cargs.extend(args);
+                let call = self.call_with(
+                    Callee::Static(format!("ts.{cname}.ctor")),
+                    cargs,
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(call));
+            }
+            return Ok((RValue::Use(obj), ty, Repr::F64));
+        }
         let args = self.ctor_arguments(&info, n)?;
         let on_stack = self.a.stack_new.contains(&n.node_id());
-        let ty = Ty::Class(cname.clone());
         if !info.has_ctor {
             return Ok((
                 RValue::New { class: cname, args, on_stack, ctor: true },
@@ -1764,6 +1771,50 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(obj), ty, Repr::F64))
     }
 
+
+    /// What `new Event(type, options)` hands the runtime, which is also what
+    /// a program's class over `Event` hands it from `super(...)`: the name and
+    /// the three flags, each a boolean however the options wrote it.
+    pub(in crate::build) fn event_arguments(
+        &mut self,
+        cname: &str,
+        arguments: &'a [Argument<'a>],
+        span: Span,
+    ) -> R<Vec<Operand>> {
+        let Some(e) = arguments.first().and_then(|a| a.as_expression()) else {
+            return err(self.file, span, format!("`new {cname}` needs the name it fires under"));
+        };
+        let (rv, ty, repr) = self.expr(e)?;
+        let name = self.materialise(rv, ty, repr);
+        let opts = arguments.get(1).and_then(|a| a.as_expression());
+        let mut args = vec![name];
+        for key in ["bubbles", "cancelable", "composed"] {
+            let flag = self.bool_option(opts, key)?;
+            args.push(flag);
+        }
+        Ok(args)
+    }
+
+    /// One option of an object written out at the call, as a boolean: absent
+    /// and `undefined` are false, and anything else is what it evaluates to.
+    fn bool_option(&mut self, opts: Option<&'a Expression<'a>>, key: &str) -> R<Operand> {
+        let Some(Expression::ObjectExpression(o)) = opts.map(|e| e.without_parentheses()) else {
+            return Ok(Operand::Const(Const::Bool(false)));
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            if p.key.static_name().as_deref() != Some(key) {
+                continue;
+            }
+            if let Expression::BooleanLiteral(b) = &p.value {
+                return Ok(Operand::Const(Const::Bool(b.value)));
+            }
+            let (rv, ty, repr) = self.expr(&p.value)?;
+            let value = self.materialise(rv, ty.clone(), repr);
+            return Ok(self.truthy(value, &ty));
+        }
+        Ok(Operand::Const(Const::Bool(false)))
+    }
 
     /// What a constructor is handed, in the order it takes them.
     fn ctor_arguments(

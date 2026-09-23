@@ -1456,6 +1456,73 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// `new EventTarget()`, `new Event(type, options)` and `new CustomEvent(
+    /// type, options)`, and the `super(...)` of a program's class over the
+    /// first two, which takes what `new` does.
+    pub(super) fn tc_event_constructor(
+        &mut self,
+        cname: &str,
+        arguments: &'a [Argument<'a>],
+        span: Span,
+    ) -> Ty {
+        if cname == "EventTarget" {
+            if !arguments.is_empty() {
+                self.err(span, "`new EventTarget` takes nothing");
+            }
+            return Ty::EventTarget;
+        }
+        match arguments.first().and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let got = self.tc_expr(e, Some(&Ty::Str));
+                self.check_assign(e.span(), &got, &Ty::Str);
+            }
+            None => self.err(span, format!("`new {cname}` needs the name it fires under")),
+        }
+        if let Some(e) = arguments.get(1).and_then(|a| a.as_expression()) {
+            if cname == "CustomEvent" {
+                self.custom_event_options(e);
+            } else {
+                self.check_bool_options(e, &["bubbles", "cancelable", "composed"], "new Event");
+            }
+        }
+        if arguments.len() > 2 {
+            self.err(span, format!("`new {cname}` takes a name and its options"));
+        }
+        if cname == "Event" { Ty::Event } else { Ty::CustomEvent }
+    }
+
+    /// Options an object literal writes out, each a boolean the call is
+    /// handed as it stands rather than one it has to know while compiling.
+    fn check_bool_options(&mut self, e: &'a Expression<'a>, allowed: &[&str], what: &str) {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            self.err(
+                e.span(),
+                format!("`{what}` options have to be an object written out here, as `{{ cancelable: true }}`"),
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), format!("`{what}` options take no spread"));
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), format!("`{what}` options take a plain name"));
+                continue;
+            };
+            if !allowed.contains(&name.as_ref()) {
+                self.err(
+                    e.span(),
+                    format!("`{what}` has no `{name}` option; it takes {}", allowed.join(" and ")),
+                );
+                continue;
+            }
+            let want = Ty::Bool.opt();
+            let got = self.tc_expr(&p.value, Some(&want));
+            self.check_assign(p.value.span(), &got, &want);
+        }
+    }
+
     fn check_flag_options(&mut self, e: &'a Expression<'a>, allowed: &[&str], what: &str) {
         let Expression::ObjectExpression(o) = e else {
             self.err(
@@ -2452,31 +2519,8 @@ impl<'a> Infer<'a> {
         // The three are globals in node rather than exports of `node:events`,
         // which is what `MODULE_CLASSES` says of them, so a program writes
         // them without importing anything.
-        if cname == "EventTarget" {
-            if !n.arguments.is_empty() {
-                self.err(n.span, "`new EventTarget` takes nothing");
-            }
-            return Ty::EventTarget;
-        }
-        if cname == "Event" || cname == "CustomEvent" {
-            match n.arguments.first().and_then(|a| a.as_expression()) {
-                Some(e) => {
-                    let got = self.tc_expr(e, Some(&Ty::Str));
-                    self.check_assign(e.span(), &got, &Ty::Str);
-                }
-                None => self.err(n.span, format!("`new {cname}` needs the name it fires under")),
-            }
-            if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
-                if cname == "CustomEvent" {
-                    self.custom_event_options(e);
-                } else {
-                    self.check_flag_options(e, &["bubbles", "cancelable", "composed"], "new Event");
-                }
-            }
-            if n.arguments.len() > 2 {
-                self.err(n.span, format!("`new {cname}` takes a name and its options"));
-            }
-            return if cname == "Event" { Ty::Event } else { Ty::CustomEvent };
+        if cname == "EventTarget" || cname == "Event" || cname == "CustomEvent" {
+            return self.tc_event_constructor(&cname, &n.arguments, n.span);
         }
         // `new WebSocket(url)` and `new WebSocket(url, protocol)`. Node's
         // second argument is a string or a list of them; one is taken here and
@@ -3639,6 +3683,15 @@ impl<'a> Infer<'a> {
             }
             return Ty::Error;
         };
+        // A class over a runtime value that declares no constructor anywhere
+        // takes what `new` of that value takes, which is where its
+        // arguments go.
+        if info.ctor.is_none()
+            && let Some(native) = Self::native_of(&self.a, &cname)
+        {
+            self.tc_event_constructor(&native.to_string(), &n.arguments, n.span);
+            return Ty::Class(cname);
+        }
         let params = info.ctor.clone().unwrap_or_default();
         let min = info.ctor_min;
         // A tuple spread is however many elements it has, so the arity is
@@ -4512,6 +4565,12 @@ impl<'a> Infer<'a> {
             };
             let base = self.a.classes.get(&cls).and_then(|ci| ci.base.clone());
             let Some(base) = base else {
+                // The runtime value this class extends, made by what `new`
+                // of it takes.
+                if let Some(native) = self.a.classes.get(&cls).and_then(|ci| ci.native.clone()) {
+                    self.tc_event_constructor(&native.to_string(), &c.arguments, c.span);
+                    return Ty::Void;
+                }
                 self.err(c.span, format!("`{cls}` has no base class"));
                 return Ty::Void;
             };
@@ -4526,6 +4585,9 @@ impl<'a> Infer<'a> {
         if let Some(t) = self.tc_bind(c) {
             return t;
         }
+        // `super.m(...)` above a class over a runtime value: the call is the
+        // value's own, read at the value's type rather than at `super`'s.
+        let mut super_native: Option<Ty> = None;
         if let Expression::StaticMemberExpression(m) = &c.callee {
             let prop = m.property.name.as_str().to_string();
             if matches!(&m.object, Expression::Super(_)) {
@@ -4538,16 +4600,25 @@ impl<'a> Infer<'a> {
                     }
                 };
                 let base = self.a.classes.get(&cls).and_then(|ci| ci.base.clone());
-                let Some(base) = base else {
-                    self.err(m.span, format!("`{cls}` has no base class"));
-                    return Ty::Error;
-                };
-                let Some(sig) = self.a.classes[&base].methods.get(&prop).cloned() else {
-                    self.err(m.span, format!("`{base}` has no method `{prop}`"));
-                    return Ty::Error;
-                };
-                self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super` method");
-                return self.inferred_call_result(&sig);
+                match base {
+                    Some(base) => {
+                        let Some(sig) = self.a.classes[&base].methods.get(&prop).cloned() else {
+                            self.err(m.span, format!("`{base}` has no method `{prop}`"));
+                            return Ty::Error;
+                        };
+                        self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super` method");
+                        return self.inferred_call_result(&sig);
+                    }
+                    // Above a class over a runtime value is the value, whose
+                    // member is the runtime's on this same pointer.
+                    None => match self.a.classes.get(&cls).and_then(|ci| ci.native.clone()) {
+                        Some(native) => super_native = Some(native),
+                        None => {
+                            self.err(m.span, format!("`{cls}` has no base class"));
+                            return Ty::Error;
+                        }
+                    },
+                }
             }
             // `util.types.isDate(x)`, whose object is a namespace inside a
             // module rather than a module. The surface is named for the whole
@@ -4980,14 +5051,17 @@ impl<'a> Infer<'a> {
             // `const xs: number[] = new Array(n).fill(0)` has the annotation
             // in hand where `new Array` needs it.
             let recv_hint = if crate::api::returns_self(&prop) { hint } else { None };
-            let obj = self.tc_expr(&m.object, recv_hint);
+            let obj = match super_native.clone() {
+                Some(native) => native,
+                None => self.tc_expr(&m.object, recv_hint),
+            };
             let opt_call = m.optional || c.optional;
             if obj.is_opt() && !matches!(obj, Ty::Null | Ty::Undef) && !opt_call {
                 self.err(m.span, format!("`{}` may be null; use `?.` or narrow it", self.a.show(&obj)));
             }
             // `a?.m()` is `undefined` when `a` is nullish.
             let make_opt = opt_call && obj.is_opt();
-            let recv = obj.widen_lits().inner().clone();
+            let recv = Self::member_receiver(&self.a, obj.widen_lits().inner().clone(), &prop);
             // A receiver an error has already been reported for. Saying so
             // again at every use is how one undefined name produced four
             // errors, three of them about the recovery type rather than about

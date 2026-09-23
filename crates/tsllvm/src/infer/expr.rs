@@ -2144,6 +2144,9 @@ impl<'a> Infer<'a> {
                 // `in` does: which members are the class named is decided
                 // there, and both branches say something.
                 Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Unknown | Ty::Sum(_) => {}
+                // A runtime value asked whether it is a program's class over
+                // that value, which is what a listener handed an `Event` asks.
+                other if Self::native_of(&self.a, &target).is_some_and(|n| n == *other) => {}
                 other => {
                     let shown = self.a.show(other);
                     self.err(
@@ -2152,7 +2155,6 @@ impl<'a> Infer<'a> {
                     );
                 }
             }
-            let _ = target;
             return Ty::Bool;
         }
         let l = self.tc_expr(&b.left, None);
@@ -3706,6 +3708,15 @@ impl<'a> Infer<'a> {
         let m_span = span;
         // `"one".length` is `string`'s `length`.
         let obj = obj.widen_lits();
+        // A class over a runtime value leaves what it does not declare to the
+        // value it extends.
+        let obj = match obj.inner() {
+            Ty::Class(_) => {
+                let recv = Self::member_receiver(&self.a, obj.inner().clone(), prop);
+                if recv == *obj.inner() { obj } else if obj.is_opt() { recv.opt() } else { recv }
+            }
+            _ => obj,
+        };
         // A property the table declares. `Stats` is the surface this exists
         // for: fourteen numbers that would otherwise be fourteen hand-written
         // arms here and fourteen more in the builder.
@@ -4509,6 +4520,12 @@ impl<'a> Infer<'a> {
                 // asked is exactly what the box records, so there is no
                 // hierarchy to walk and no declared type to compare against.
                 if matches!(cur.inner(), Ty::Unknown | Ty::Shape(_) | Ty::Iface(_)) {
+                    let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
+                    return vec![(key, prev)];
+                }
+                // The runtime value a program's class extends, narrowed to the
+                // class: the same pointer, now with the class's members.
+                if Self::native_of(&self.a, &to).is_some_and(|n| n == *cur.inner()) {
                     let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
                     return vec![(key, prev)];
                 }
