@@ -808,6 +808,37 @@ impl<'a> Builder<'a> {
                             return self.convert_optional(rv, ty, repr, want, wr);
                         }
                         let o = self.materialise(rv, ty.clone(), repr);
+                        // A described box goes over as the word it is, under
+                        // the target's tag for one: read open in the switch
+                        // below, it would be the value inside with no count of
+                        // its own, boxed again on the other side.
+                        let boxes = match (self.a.slot_of(&g, &Ty::Described), self.a.slot_of(&w, &Ty::Described)) {
+                            (Some((_, from)), Some((_, to))) => Some((from, to)),
+                            _ => None,
+                        };
+                        let split = boxes.map(|(from, to)| {
+                            let out = self.temp(want.clone(), wr);
+                            let join = self.fresh();
+                            let boxed = self.fresh();
+                            let rest = self.fresh();
+                            let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+                            let is = self.into_temp(
+                                RValue::Binary(BinOp::Eq, tag, Operand::Const(Const::Int(i64::from(from)))),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            self.terminate(Term::If { cond: is, then: boxed, else_: rest });
+                            self.start(boxed);
+                            let moved = if from == to {
+                                RValue::Use(o.clone())
+                            } else {
+                                RValue::SumRetag { value: o.clone(), arms: vec![(from, to)] }
+                            };
+                            self.emit(StmtKind::Assign(Place::Local(out), moved));
+                            self.terminate(Term::Goto(join));
+                            self.start(rest);
+                            (out, join)
+                        });
                         let out = self.dispatch_members(o, &ty, want.clone(), wr, self.span, |b, value, member| {
                             let target = plan.iter().find(|(m, _)| *m == member).and_then(|(_, via)| via.clone());
                             match target {
@@ -815,13 +846,18 @@ impl<'a> Builder<'a> {
                                 None => Ok((RValue::Use(value), member, Repr::F64)),
                             }
                         });
-                        return match out {
+                        let out = match out {
                             Ok(x) => x,
                             Err(e) => {
                                 self.refusals.push(e);
                                 (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                             }
                         };
+                        let Some((local, join)) = split else { return out };
+                        self.emit(StmtKind::Assign(Place::Local(local), out.0));
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                        return (RValue::Use(Operand::Copy(Place::Local(local))), want.clone(), wr);
                     }
                 }
                 // The member is the same and only the number naming it differs,
@@ -896,6 +932,14 @@ impl<'a> Builder<'a> {
                     // what it is and the box records that.
                     if m == Ty::Described {
                         let o = self.materialise(rv, ty.clone(), repr);
+                        // A value whose type is the box is the box already,
+                        // read with its tag off: it takes this sum's tag and
+                        // is not boxed a second time, which is a box of a box
+                        // no reader has an arm for.
+                        if *ty.inner() == Ty::Described {
+                            let slot = crate::ty::SumSlot::Ptr;
+                            return (RValue::SumNew { tag, slot, value: o, desc: None }, want.clone(), wr);
+                        }
                         let desc = Some(ty.inner().clone());
                         return (RValue::SumNew { tag, slot, value: o, desc }, want.clone(), wr);
                     }
