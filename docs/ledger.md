@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5126** built
-- **1107** declared and refused by name
-- **1467** refused, and not in the API table at all
+- **5134** built
+- **1108** declared and refused by name
+- **1466** refused, and not in the API table at all
 - **344** on a type that does not exist here
 - **165** on a module this compiler does not implement
 - **715** known to the checker, no probe could call them
-- 8924 members in all
+- 8932 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -685,7 +685,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `MessagePort`: 5 of 8 built
 
 - `MessagePort.prototype.hasRef` undeclared: `MessagePort` has no method `hasRef`
-- `MessagePort.prototype.onmessage` undeclared: `MessagePort` has no property `onmessage`
+- `MessagePort.prototype.onmessage` declared: `MessagePort.prototype.onmessage` is declared and not built yet
 - `MessagePort.prototype.onmessageerror` undeclared: `MessagePort` has no property `onmessageerror`
 
 ### `Navigator`: 0 of 6 built
@@ -3251,10 +3251,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ## tsllvm:
 
-### `tsllvm:audio`: 27 of 27 built
+### `tsllvm:audio`: 30 of 30 built
 
 
-### `tsllvm:audio/raw`: 73 of 73 built
+### `tsllvm:audio/raw`: 78 of 78 built
 
 
 ### `tsllvm:build`: 2 of 2 built

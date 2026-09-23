@@ -167,9 +167,25 @@ that flag on the memo is worth four times over a `string[]`.
 a program could hold; both ends of a `MessageChannel` are ports, so `TsPort` is
 the conversation and a side, a channel is that conversation with no thread
 under it, and an object crosses a channel through exactly the walk it crosses
-a worker's port through. `close` goes through the queue every message goes
-through, both ends hear it, the closing end first, and a `postMessage` after
-it is a silent no-op, all read off node. `receiveMessageOnPort` claims the
+a worker's port through. `close` is node's order, which a program can see: the
+closing end stops sending at once and stops hearing in its loop's close phase,
+the phase node runs close callbacks in, so a message the far end sends in the
+same turn still arrives and so does everything queued ahead of it. `close`
+fires there, and the far end is told through the queue every message goes
+through and closes in a turn of its own; a `postMessage` from a closed end is a
+silent no-op (`tests/conformance/message_port_close_drain.ts`).
+
+A port has node's two spellings. `on("message", (m: T) => ...)` is handed the
+value; `onmessage` and `addEventListener("message", ...)`, which every worklet
+and every page writes, are handed a `MessageEvent<T>` whose `data` is it. Both
+are one list, so listeners run in the order they were registered whichever way
+each was written, and an `onmessage` assigned twice keeps the place the first
+assignment took. `MessageEvent<T>` is its own type rather than the socket's
+`MessageEvent`, whose `data` is text or bytes by the socket's `binaryType`: here
+it is what crossed, and `crates/tsllvm/src/infer/ports.rs` reads the `T` off
+the annotation the same way it reads an `on` listener's. A bare `MessageEvent`
+on a port listener is `MessageEvent<any>` to `tsc` and takes what the port
+carries here. `receiveMessageOnPort` claims the
 value and leaves the loop's work item, and the bookkeeping for it is switched
 on only in a program that reaches the helper. `environmentData` is a snapshot
 per thread, typed as strings. Node's `online` event is posted from the worker's
@@ -339,5 +355,4 @@ serialised. The message types are read off listeners and not off senders.
 Which values are shared is a rule about files rather than an analysis over the
 field graph, which is exact and coarse. A `MessagePort` crossing a port, and
 `Atomics.waitAsync`, are refused by name. Which of two ports on one loop is
-drained first is node's own scheduling and is not matched, and the far end of a
-closed channel gets no turn of its own.
+drained first is node's own scheduling and is not matched.

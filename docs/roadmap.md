@@ -28,9 +28,9 @@ compiler tsllvm 0.1.0, surface from node 26.9.0 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    736        79           9       45          0       83    952
-Web APIs                      214        17          75      132          0      145    583
+Web APIs                      214        18          74      132          0      145    583
 node modules and globals      835        92        1383      167        165      487   3129
-tsllvm: modules              3341       919           0        0          0        0   4260
+tsllvm: modules              3349       919           0        0          0        0   4268
 
 wasm32-wasip1               1592 of 1735 built members compile, 143 refused by name, 0 failed
 wasm32-wasip2               1690 of 1735 built members compile, 45 refused by name, 0 failed
@@ -107,8 +107,8 @@ node:wasi                      3 of 5 built
 node:worker_threads           14 of 37 built
 node:zlib                     29 of 358 built
 
-tsllvm:audio                  27 of 27 built
-tsllvm:audio/raw              73 of 73 built
+tsllvm:audio                  30 of 30 built
+tsllvm:audio/raw              78 of 78 built
 tsllvm:build                   2 of 2 built
 tsllvm:canvas                 15 of 15 built
 tsllvm:canvas/raw             85 of 85 built

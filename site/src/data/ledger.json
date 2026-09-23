@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 5126,
-      "declared": 1107,
-      "undeclared": 1467,
+      "built": 5134,
+      "declared": 1108,
+      "undeclared": 1466,
       "no-type": 344,
       "no-module": 165,
       "unclear": 715,
-      "total": 8924
+      "total": 8932
     },
     "realms": {
       "ecmascript": {
@@ -55,8 +55,8 @@
       },
       "web": {
         "built": 214,
-        "declared": 17,
-        "undeclared": 75,
+        "declared": 18,
+        "undeclared": 74,
         "no-type": 132,
         "no-module": 0,
         "unclear": 145,
@@ -72,13 +72,13 @@
         "total": 3129
       },
       "tsllvm": {
-        "built": 3341,
+        "built": 3349,
         "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 4260
+        "total": 4268
       }
     },
     "editions": {
@@ -62231,6 +62231,24 @@
       "realm": "tsllvm",
       "group": "tsllvm:audio",
       "surface": "tsllvm:audio",
+      "name": "AudioPlaybackStats",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "AudioProcessingEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
       "name": "AudioScheduledSourceNode",
       "kind": "class",
       "verdict": "built",
@@ -62376,6 +62394,15 @@
       "group": "tsllvm:audio",
       "surface": "tsllvm:audio",
       "name": "PeriodicWave",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "ScriptProcessorNode",
       "kind": "class",
       "verdict": "built",
       "source": "package"
@@ -62645,7 +62672,34 @@
       "realm": "tsllvm",
       "group": "tsllvm:audio/raw",
       "surface": "tsllvm:audio/raw",
+      "name": "decode",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "decodeTake",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
       "name": "destination",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "deviceClose",
       "kind": "method",
       "verdict": "built",
       "source": "table"
@@ -62979,6 +63033,24 @@
       "group": "tsllvm:audio/raw",
       "surface": "tsllvm:audio/raw",
       "name": "paramValue",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "scriptBegin",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "scriptEnd",
       "kind": "method",
       "verdict": "built",
       "source": "table"
@@ -103967,8 +104039,8 @@
       "surface": "MessagePort.prototype",
       "name": "onmessage",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`MessagePort` has no property `onmessage`",
+      "verdict": "declared",
+      "reason": "`MessagePort.prototype.onmessage` is declared and not built yet",
       "engines": [
         "node"
       ],

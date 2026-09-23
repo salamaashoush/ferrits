@@ -154,6 +154,9 @@ line of `runtime/async.c` pinned by a fixture under `tests/conformance/`.
   drained after every immediate rather than after the batch, an immediate
   queued from inside one waits for the next turn, and a queued one holds the
   loop up until cleared or `unref`'d (`tests/conformance/immediates.ts`).
+- **Close callbacks run after the check phase**, one at a time with the
+  drain after each, which is where node disentangles a closed `MessagePort`:
+  until then it still receives (`tests/conformance/message_port_close_drain.ts`).
 - **A module body runs directly and drains its ticks first**, where node
   evaluates an ES module inside a promise job and drains microtasks before
   ticks. That is a named divergence in [contract.md](contract.md), scoped to
