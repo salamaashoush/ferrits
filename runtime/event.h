@@ -25,17 +25,29 @@ void ts_event_dup(void *p);
 void ts_event_drop(void *p);
 extern const TsElemOps ts_elem_event;
 
-// Which of the three `MessageEvent.data` holds. The opcode decides whether it
-// is text, and the socket's `binaryType` decides which of the other two binary
-// is: that is a property of the socket rather than of the message, which is
-// why `data` is a union read at the access rather than a type per event.
-enum { TS_EVDATA_STRING = 0, TS_EVDATA_BUFFER = 1, TS_EVDATA_BLOB = 2 };
+// What `MessageEvent.data` holds. A socket's is one of the first three: the
+// opcode decides whether it is text, and the socket's `binaryType` decides
+// which of the other two binary is, which is a property of the socket rather
+// than of the message and is why its `data` is a union read at the access.
+// A port's is the last three, whatever the other end sent, and its type is
+// the event's own, so the read is a load of the one the checker knows.
+enum {
+  TS_EVDATA_STRING = 0,
+  TS_EVDATA_BUFFER = 1,
+  TS_EVDATA_BLOB = 2,
+  TS_EVDATA_NUM = 3,
+  TS_EVDATA_BOOL = 4,
+  TS_EVDATA_VALUE = 5
+};
 
 // Each takes a reference of its own to whatever it is given, so the caller
 // still owns what it passed in.
 TsEvent *tsi_event_new(const char *type);
 TsEvent *tsi_message_event(int32_t data_kind, void *data, TsString *origin,
                            TsString *last_id);
+// A port's message: a number or a boolean in `v`, or a counted value released
+// through `ops`, a null `ops` being a shared string.
+TsEvent *tsi_port_event(int32_t data_kind, double v, void *val, const TsElemOps *ops);
 TsEvent *tsi_close_event(int32_t code, TsString *reason, int32_t clean);
 // `error` is the program's own `Error`, or NULL where it declares none.
 TsEvent *tsi_error_event(TsString *message, void *error);

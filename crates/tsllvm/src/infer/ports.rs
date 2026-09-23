@@ -96,6 +96,19 @@ impl<'a> Infer<'a> {
                         found.push((end, ann));
                     }
                 }
+                // `port.onmessage = (e: MessageEvent<T>) => ...`, the
+                // standard's handler attribute, which says the same as a
+                // listener registered through a call.
+                AstKind::AssignmentExpression(a) => {
+                    let AssignmentTarget::StaticMemberExpression(m) = &a.left else { continue };
+                    if m.property.name != "onmessage" {
+                        continue;
+                    }
+                    let Some(ann) = first_param(&a.right).and_then(event_data) else { continue };
+                    if let Some(end) = self.end_of(&m.object, &handles, &channels) {
+                        found.push((end, ann));
+                    }
+                }
                 _ => {}
             }
         }
@@ -460,9 +473,11 @@ pub fn port_property(a: &Analysis, file: FileId, module: &str, member: &str) -> 
 /// on the function rather than on the call.
 fn message_listener<'a>(c: &'a CallExpression<'a>) -> Option<&'a TSType<'a>> {
     let Expression::StaticMemberExpression(m) = &c.callee else { return None };
-    if !matches!(m.property.name.as_str(), "on" | "once" | "addListener") {
-        return None;
-    }
+    let dom = match m.property.name.as_str() {
+        "on" | "once" | "addListener" => false,
+        "addEventListener" => true,
+        _ => return None,
+    };
     let Some(Expression::StringLiteral(name)) = c.arguments.first().and_then(|a| a.as_expression())
     else {
         return None;
@@ -470,11 +485,28 @@ fn message_listener<'a>(c: &'a CallExpression<'a>) -> Option<&'a TSType<'a>> {
     if name.value != "message" {
         return None;
     }
-    let cb = c.arguments.get(1).and_then(|a| a.as_expression())?;
+    let ann = first_param(c.arguments.get(1).and_then(|a| a.as_expression())?)?;
+    if dom { event_data(ann) } else { Some(ann) }
+}
+
+/// The annotation on a function's first parameter, where it has one.
+fn first_param<'a>(cb: &'a Expression<'a>) -> Option<&'a TSType<'a>> {
     let first = match cb.without_parentheses() {
         Expression::ArrowFunctionExpression(f) => f.params.items.first(),
         Expression::FunctionExpression(f) => f.params.items.first(),
         _ => None,
     }?;
     Some(&first.type_annotation.as_ref()?.type_annotation)
+}
+
+/// `T` out of `MessageEvent<T>`, which is what a standard listener's
+/// parameter says crossed. A bare `MessageEvent` says nothing, and the pair
+/// stays whatever else narrowed it.
+fn event_data<'a>(ann: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
+    let TSType::TSTypeReference(r) = ann else { return None };
+    let TSTypeName::IdentifierReference(id) = &r.type_name else { return None };
+    if id.name != "MessageEvent" {
+        return None;
+    }
+    r.type_arguments.as_ref()?.params.first()
 }

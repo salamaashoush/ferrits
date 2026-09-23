@@ -210,6 +210,20 @@ members! {
         opt1 postMessage(Sends, [ArrayBuffer]) -> Void =
             Lower::Custom(crate::build::lower::worker::post);
 
+        // The standard's half, which node's port has as well: the listener is
+        // handed a `MessageEvent` whose `data` is the value, and the rows are
+        // `src/api/event.rs`'s `dom` block for this surface.
+        fn addEventListener(Str, _) -> Void = Lower::Custom(crate::build::lower::event::on);
+        fn removeEventListener(Str, _) -> Void = Lower::Custom(crate::build::lower::event::on);
+        // Assigning replaces the last assignment in place, keeping the
+        // position the first one took, which is the standard's
+        // `TS_LISTEN_SET` and node's.
+        set onmessage((Fn(PortEvent) -> Void)) -> Void =
+            Lower::Rt("ts_port_add_message", &[Recv, At(0), Const(F(3.0)), Ops]);
+        // Reading one back is what `WebSocket`'s getters are: a listener
+        // list holds closures at the type the listener was compiled at.
+        prop onmessage() -> Void = Lower::Todo;
+
         fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn off(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);

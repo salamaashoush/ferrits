@@ -521,6 +521,10 @@ impl<'a> Infer<'a> {
                         {
                             h
                         }
+                        // A bare `MessageEvent` is `MessageEvent<any>`, and a
+                        // port's listener position says what crossed, which
+                        // is the one type `any` could be read as here.
+                        Some(h @ Ty::PortEvent(_)) if declared == Ty::MessageEvent => h,
                         _ => declared,
                     }
                 }

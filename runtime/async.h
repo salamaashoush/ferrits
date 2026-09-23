@@ -166,6 +166,11 @@ uint64_t ts_await_value_or(TsPromise *p, int32_t *failed);
 void *tsi_repeat_new(double ms, void (*fn)(void *), void (*drop)(void *),
                      void *ctx);
 
+// A close callback, which node runs in the phase after the check phase: what a
+// handle that has closed does once the turn it closed in is over. A
+// `MessagePort` is what asks, because until then it still receives.
+void tsi_loop_closing(void (*fn)(void *), void *ctx);
+
 // Whether this loop still has something that could happen, and one turn of it.
 // `runtime/worker.c` drives a loop that has a second reason to stop.
 int32_t tsi_loop_alive(void);

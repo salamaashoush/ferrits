@@ -24,9 +24,22 @@ pub fn data<'a>(
     recv: Option<(Operand, Ty)>,
     span: Span,
 ) -> R<(RValue, Ty, Repr)> {
-    let Some((ev, _)) = recv else {
+    let Some((ev, ety)) = recv else {
         return err(b.file, span, "`data` needs a receiver".to_string());
     };
+    // A port's message is one type, so the read is one load by it: the same
+    // three shapes `postMessage` sends by.
+    if let Ty::PortEvent(t) = ety.inner() {
+        let t = (**t).clone();
+        let helper = match &t {
+            Ty::Bool | Ty::BoolLit(_) => "ts_event_data_bool",
+            Ty::Num | Ty::NumSet(_) => "ts_event_data_num",
+            Ty::Opt(inner, _) if **inner == Ty::Num => "ts_event_data_num",
+            _ => "ts_event_data_value",
+        };
+        let rv = b.rt_call(helper, vec![ev], t.clone(), Repr::F64);
+        return Ok((rv, t, Repr::F64));
+    }
     let members: Vec<Ty> = READERS.iter().map(|(_, t)| t()).collect();
     let Some(idx) = b.a.sum_of(&members) else {
         // The checker interned this sum where it typed the read, so there is

@@ -26,8 +26,12 @@ struct TsEvent {
   int32_t which;
   int32_t data_kind;
   TsString *type;
-  // A message's payload, under whichever of the three `data_kind` names.
+  // A message's payload, under whichever `data_kind` names: a pointer here,
+  // released through `data_ops` where a port carried an object, or a number
+  // or a boolean in `num`.
   void *data;
+  const TsElemOps *data_ops;
+  double num;
   TsString *origin;
   TsString *last_id;
   // A close: the code both ends settled on and the reason with it.
@@ -94,6 +98,10 @@ static void event_data_drop(TsEvent *e) {
   switch (e->data_kind) {
     case TS_EVDATA_STRING: ts_str_drop(e->data); break;
     case TS_EVDATA_BUFFER: ts_buffer_drop(e->data); break;
+    case TS_EVDATA_VALUE:
+      if (e->data_ops && e->data_ops->drop) e->data_ops->drop(e->data);
+      else ts_str_drop(e->data);
+      break;
     default: ts_blob_drop(e->data); break;
   }
   e->data = NULL;
@@ -153,6 +161,21 @@ TsEvent *tsi_message_event(int32_t data_kind, void *data, TsString *origin,
   if (origin) ts_str_dup(origin);
   e->last_id = last_id ? last_id : ts_str_new_lit("");
   if (last_id) ts_str_dup(last_id);
+  return e;
+}
+
+TsEvent *tsi_port_event(int32_t data_kind, double v, void *val, const TsElemOps *ops) {
+  TsEvent *e = event_alloc("message", EV_MESSAGE);
+  e->data_kind = data_kind;
+  e->num = v;
+  if (data_kind == TS_EVDATA_VALUE && val) {
+    e->data = val;
+    e->data_ops = ops;
+    if (ops && ops->dup) ops->dup(val);
+    else ts_str_dup(val);
+  }
+  e->origin = ts_str_new_lit("");
+  e->last_id = ts_str_new_lit("");
   return e;
 }
 
@@ -313,6 +336,18 @@ void *ts_event_data_blob(TsEvent *e) {
   if (e->data_kind != TS_EVDATA_BLOB || !e->data) return NULL;
   ts_blob_dup(e->data);
   return e->data;
+}
+
+// A port's `data`, by what crossed. The checker knows which from the event's
+// type, so each is a load; the value's reference is the caller's own.
+double ts_event_data_num(TsEvent *e) { return e->num; }
+int32_t ts_event_data_bool(TsEvent *e) { return e->num != 0; }
+void *ts_event_data_value(TsEvent *e) {
+  void *v = e->data;
+  if (!v) return NULL;
+  if (e->data_ops && e->data_ops->dup) e->data_ops->dup(v);
+  else ts_str_dup(v);
+  return v;
 }
 
 TsString *ts_event_origin(TsEvent *e) { return borrowed(e->origin); }

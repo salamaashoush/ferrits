@@ -72,6 +72,7 @@ macro_rules! ev_ty {
     // `void` receiver, so a parameter that is a function of the real one needs
     // an arm here.
     ($r:expr, Sent) => { crate::api::sent_to($r.recv()) };
+    ($r:expr, PortEvent) => { Ty::PortEvent(Box::new(crate::api::sent_to($r.recv()))) };
     // Every remaining shape, handed to `t!` whole. Many tokens rather than one
     // tree, because a type spelled with angle brackets is several and `t!` is
     // the half that knows them: `Null<Num>` reaches here as four.
@@ -145,6 +146,13 @@ events! {
         // mechanism but a decision about what a value that cannot cross does,
         // and that decision is today a compile error naming the annotation.
         messageerror(Error) = "";
+    }
+
+    // The standard's spelling, which node's port has beside `on`: the
+    // listener is handed a `MessageEvent` whose `data` is the value, and both
+    // spellings share one list so that they run in the order registered.
+    dom "MessagePort.prototype" {
+        message(PortEvent) = "ts_port_add_message";
     }
 
     args "Interface.prototype" {

@@ -18,9 +18,16 @@ pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // Which of the three this is. `addListener` and `removeListener` are
     // node's own aliases for the first and the third, and
     // `removeEventListener` is the standard's.
+    let once = match cx.name() {
+        "addEventListener" => {
+            b.literal_flag(cx.call.arguments.get(2).and_then(|a| a.as_expression()), "once", cx.span)?
+        }
+        _ => false,
+    };
     let mode = match cx.name() {
         "once" => 1i64,
         "off" | "removeListener" | "removeEventListener" => 2,
+        _ if once => 1,
         _ => 0,
     };
     // Which spelling, which decides the row and so the listener's parameter:

@@ -450,7 +450,8 @@ fn map_records<E>(value: &Ty, resolve: &mut impl FnMut(&str) -> Result<Ty, E>) -
         | Ty::Promise(inner) | Ty::Iter(inner) | Ty::ArrayMin(inner, _) | Ty::RowIter(inner)
         | Ty::PgStatement(inner) | Ty::Statement(inner) | Ty::Gen(inner) | Ty::AsyncGen(inner)
         | Ty::Readable(inner) | Ty::Writable(inner) | Ty::AsyncLocalStorage(inner)
-        | Ty::Channel(inner) | Ty::TracingChannel(inner) | Ty::ReadableStream(inner)
+        | Ty::Channel(inner) | Ty::TracingChannel(inner) | Ty::PortEvent(inner)
+        | Ty::ReadableStream(inner)
         | Ty::StreamReader(inner) | Ty::StreamController(inner) | Ty::WritableStream(inner)
         | Ty::StreamWriter(inner) | Ty::TransformController(inner) | Ty::Awaitable(inner)
         | Ty::Group(inner) => **inner = map_records(inner, resolve)?,
@@ -585,7 +586,7 @@ pub fn layout(r: &Record) -> Result<String, String> {
             t if crate::ty::builtin(t).is_some() => "ptr",
             // The two ends of a port, which carry what crosses and so are not
             // in that table.
-            Ty::Worker(..) | Ty::MessagePort(..) | Ty::MessageChannel(..) => "ptr",
+            Ty::Worker(..) | Ty::MessagePort(..) | Ty::MessageChannel(..) | Ty::PortEvent(_) => "ptr",
             // An array, at any element type, and a typed array at any width.
             // Both are a `TsArray *` and both release through `ts_array_drop`,
             // which is one rule whatever they hold: the payload's own

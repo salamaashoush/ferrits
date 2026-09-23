@@ -5595,6 +5595,11 @@ impl<'a> Infer<'a> {
                 // written as a named function has to be able to declare
                 // its parameter as.
                 "Event" => return Ty::Event,
+                // A port's carries what crossed, which is the one type
+                // argument; a socket's is written bare.
+                "MessageEvent" if targs.is_some_and(|a| !a.params.is_empty()) => {
+                    return Ty::PortEvent(Box::new(arg(self, 0)))
+                }
                 "MessageEvent" => return Ty::MessageEvent,
                 "CloseEvent" => return Ty::CloseEvent,
                 "ErrorEvent" => return Ty::ErrorEvent,

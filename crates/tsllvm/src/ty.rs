@@ -688,6 +688,11 @@ pub enum Ty {
     /// The pair is this end's, so it is the `Worker`'s swapped: what the
     /// worker sends is what its parent's listener is handed.
     MessagePort(Box<Ty>, Box<Ty>),
+    /// A port's `MessageEvent<T>`, whose `data` is what crossed. A socket's
+    /// `MessageEvent` is the other one, its `data` being text or bytes by the
+    /// socket's `binaryType`; one `TsEvent` holds either, so the two share
+    /// the surface and differ in what `data` answers.
+    PortEvent(Box<Ty>),
     /// `new MessageChannel()`: two ports joined to each other with no thread
     /// between them.
     ///
@@ -1551,6 +1556,7 @@ impl Ty {
                 self,
             Ty::Worker(..)
                 | Ty::MessagePort(..)
+                | Ty::PortEvent(_)
                 | Ty::MessageChannel(..)
                 | Ty::AsyncLocalStorage(_)
                 | Ty::Channel(_)
@@ -1817,6 +1823,7 @@ impl Ty {
             | Ty::AsyncLocalStorage(t)
             | Ty::Channel(t)
             | Ty::TracingChannel(t)
+            | Ty::PortEvent(t)
             | Ty::ReadableStream(t)
             | Ty::Readable(t)
             | Ty::Writable(t)
@@ -2203,6 +2210,7 @@ impl std::fmt::Display for Ty {
             Ty::Immediate => f.write_str("Immediate"),
             Ty::Worker(..) => f.write_str("Worker"),
             Ty::MessagePort(..) => f.write_str("MessagePort"),
+            Ty::PortEvent(t) => write!(f, "MessageEvent<{t}>"),
             Ty::MessageChannel(..) => f.write_str("MessageChannel"),
             Ty::Channel(v) => write!(f, "Channel<{v}>"),
             Ty::TracingChannel(v) => write!(f, "TracingChannel<{v}>"),
@@ -2860,6 +2868,7 @@ pub fn is_builtin_instance(m: &Ty, named: &Ty) -> bool {
     // checker's and no tag at run time holds it.
     if let (Ty::Worker(..), Ty::Worker(..))
     | (Ty::MessagePort(..), Ty::MessagePort(..))
+    | (Ty::PortEvent(_), Ty::PortEvent(_) | Ty::MessageEvent)
     | (Ty::MessageChannel(..), Ty::MessageChannel(..)) = (m, named)
     {
         return true;

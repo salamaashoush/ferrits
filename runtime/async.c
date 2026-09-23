@@ -447,6 +447,8 @@ typedef struct TsLoop {
   // rule and was read off it rather than out of the documentation.
   TsImmediate *imm_head, *imm_tail;
   TsImmediate *imm_next_head, *imm_next_tail;
+  // Close callbacks, run after the check phase. See `tsi_loop_closing`.
+  struct TsClosing *closing_head, *closing_tail;
   // How many across both halves keep the loop up, which is every one that has
   // neither been cleared nor been `unref`'d. Counted rather than walked,
   // because it is asked at every one of the places that decide whether there
@@ -937,6 +939,37 @@ static void wait_on(TsPromise *p, TsTask *t) {
 }
 
 static void pump_once(int block);
+
+typedef struct TsClosing {
+  struct TsClosing *next;
+  void (*fn)(void *);
+  void *ctx;
+} TsClosing;
+
+void tsi_loop_closing(void (*fn)(void *), void *ctx) {
+  TsLoop *lp = cur_loop();
+  TsClosing *c = tsi_bump_k(sizeof(TsClosing), TS_K_MISC);
+  c->next = NULL;
+  c->fn = fn;
+  c->ctx = ctx;
+  if (lp->closing_tail) lp->closing_tail->next = c;
+  else lp->closing_head = c;
+  lp->closing_tail = c;
+}
+
+// One close callback, not the batch, so the ticks and microtasks each one
+// queues are drained before the next, as node does after every callback.
+static int run_one_closing(TsLoop *lp) {
+  TsClosing *c = lp->closing_head;
+  if (!c) return 0;
+  lp->closing_head = c->next;
+  if (!lp->closing_head) lp->closing_tail = NULL;
+  void (*fn)(void *) = c->fn;
+  void *ctx = c->ctx;
+  tsi_bump_free(c, sizeof(TsClosing));
+  fn(ctx);
+  return 1;
+}
 
 // A task that has run to the end of its body. Its promise settles if the body
 // did not settle it, and the frame it was holding is released, which is what
@@ -2149,6 +2182,7 @@ static void pump_once(int block) {
   // callback queues are drained before the next one runs, which is node's
   // order and is what returning to the top of the pump gives.
   if (lp->imm_head && run_one_immediate(lp)) return;
+  if (run_one_closing(lp)) return;
   if (finish_source_turn(lp)) return;
   if (!lp->tick_head && !immediates_live(lp) && !timers_live(lp) && !lp->poll.watched
       && !lp->handles && !tsi_pool_outstanding(&lp->pool))
@@ -2269,7 +2303,8 @@ void ts_loop_pump(double ms) {
   TsLoop *lp = cur_loop();
   const double deadline_ms = now_ms_f() + (ms > 0 ? ms : 0);
   for (;;) {
-    for (int i = 0; i < 1024 && (lp->tick_head || lp->ready_head || immediates_live(lp));
+    for (int i = 0;
+         i < 1024 && (lp->tick_head || lp->ready_head || immediates_live(lp) || lp->closing_head);
          i++) {
       pump_once(0);
     }
@@ -2293,7 +2328,7 @@ void ts_loop_pump(double ms) {
       }
       timer_prune(lp);
     }
-    if (lp->tick_head || lp->ready_head || immediates_live(lp)) continue;
+    if (lp->tick_head || lp->ready_head || immediates_live(lp) || lp->closing_head) continue;
     if (run_one_source(lp)) {
       lp->source_phase = SOURCE_POLL;
       for (int i = 0; i < 1024 && (lp->tick_head || lp->ready_head); i++) {
@@ -2369,8 +2404,9 @@ void ts_loop_pump(double ms) {
 // one expression: `ts_run_loop` is the same two lines.
 int32_t tsi_loop_alive(void) {
   TsLoop *lp = cur_loop();
-  return lp->tick_head || lp->ready_head || immediates_live(lp) || timers_live(lp)
-         || lp->handles || lp->poll.watched || tsi_pool_outstanding(&lp->pool);
+  return lp->tick_head || lp->ready_head || immediates_live(lp) || lp->closing_head
+         || timers_live(lp) || lp->handles || lp->poll.watched
+         || tsi_pool_outstanding(&lp->pool);
 }
 
 void tsi_loop_turn(void) {
@@ -2417,7 +2453,7 @@ double tsi_web_turn(void) {
   if (web_turn_ended != 0.0) lp->idle_ms += now - web_turn_ended;
   ts_loop_pump(0);
   web_turn_ended = now_ms_f();
-  if (lp->tick_head || lp->ready_head || immediates_live(lp)) return 0;
+  if (lp->tick_head || lp->ready_head || immediates_live(lp) || lp->closing_head) return 0;
   double wait = -1;
   bool alive = tsi_loop_alive();
   if (alive && lp->ntimers) {

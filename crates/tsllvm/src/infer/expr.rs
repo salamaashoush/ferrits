@@ -3797,7 +3797,7 @@ impl<'a> Infer<'a> {
             }
             // A property whose result the receiver cannot describe, which is
             // the same `from` rule a member has and for the same reason.
-            if let Some(t) = self.prop_rule(m) {
+            if let Some(t) = self.prop_rule(m, obj.inner()) {
                 return t;
             }
             return (m.ret)(obj.inner());

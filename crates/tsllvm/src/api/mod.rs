@@ -623,6 +623,9 @@ macro_rules! t {
     // both ends carry the pair rather than taking two type arguments.
     ($r:expr, Sends) => { crate::api::sends_of($r) };
     ($r:expr, Sent) => { crate::api::sent_to($r) };
+    // The event a port's standard listener is handed, whose `data` is what
+    // the other end sent.
+    ($r:expr, PortEvent) => { Ty::PortEvent(Box::new(crate::api::sent_to($r))) };
     // A `node:diagnostics_channel` channel of whatever the receiver carries,
     // which is what the five a tracing channel holds are: one line each rather
     // than a rule, the receiver being enough to say it.
@@ -1471,6 +1474,7 @@ pub fn surface_of(t: &Ty) -> Option<&'static str> {
         Ty::Worker(..) => Some("Worker.prototype"),
         Ty::MessageChannel(..) => Some("MessageChannel.prototype"),
         Ty::MessagePort(..) => Some("MessagePort.prototype"),
+        Ty::PortEvent(_) => Some("MessageEvent.prototype"),
         Ty::Channel(_) => Some("Channel.prototype"),
         Ty::TracingChannel(_) => Some("TracingChannel.prototype"),
         Ty::Set(_) => Some("Set.prototype"),
@@ -1620,7 +1624,7 @@ fn own_surfaces_of(t: &Ty) -> &'static [&'static str] {
         // The four event subclasses, each of which is an `Event` as well:
         // `type` is declared once and `code` is a `CloseEvent`'s alone, which
         // is the same structure the typed array widths have.
-        Ty::MessageEvent => &["MessageEvent.prototype"],
+        Ty::MessageEvent | Ty::PortEvent(_) => &["MessageEvent.prototype"],
         Ty::CloseEvent => &["CloseEvent.prototype"],
         Ty::ErrorEvent => &["ErrorEvent.prototype"],
         Ty::CustomEvent => &["CustomEvent.prototype"],

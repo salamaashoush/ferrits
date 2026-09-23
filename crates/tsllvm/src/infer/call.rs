@@ -1573,9 +1573,20 @@ impl<'a> Infer<'a> {
         // event object, and the same name names both.
         let dom = crate::api::event::is_dom_method(what);
         let known = crate::api::event::names_on(surface, dom).join("`, `");
-        if c.arguments.len() != 2 {
+        // The standard's third argument, whose `once` is the one option an
+        // object with no tree under it can honour: `capture` and `passive`
+        // describe the tree, and `signal` is refused where `EventTarget`
+        // refuses it.
+        let options = what == "addEventListener" && c.arguments.len() == 3;
+        if c.arguments.len() != 2 && !options {
             self.err(span, format!("`{what}` takes an event name and a listener"));
             return recv.clone();
+        }
+        if options {
+            match c.arguments[2].as_expression() {
+                Some(e) => self.check_flag_options(e, &["once"], what),
+                None => self.err(span, "the options cannot be spread".to_string()),
+            }
         }
         let Some(name_expr) = c.arguments[0].as_expression() else {
             self.err(span, "an event name cannot be spread".to_string());
@@ -4241,7 +4252,7 @@ impl<'a> Infer<'a> {
     /// interned per program, so the table can no more write it than it can
     /// write a shape. Without this the declared `_` was the answer, and `_` is
     /// `void`.
-    pub(super) fn prop_rule(&mut self, m: &'static crate::api::Member) -> Option<Ty> {
+    pub(super) fn prop_rule(&mut self, m: &'static crate::api::Member, recv: &Ty) -> Option<Ty> {
         let rule = m.ret_from?;
         let answer = {
             let mut cx = RetCtx {
@@ -4250,7 +4261,7 @@ impl<'a> Infer<'a> {
                 type_args: Vec::new(),
                 names: Vec::new(),
                 opts: Vec::new(),
-                recv: Ty::Void,
+                recv: recv.clone(),
                 proves: Vec::new(),
                 at: None,
                 intl: None,

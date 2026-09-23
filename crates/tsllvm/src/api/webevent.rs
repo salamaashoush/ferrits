@@ -36,6 +36,10 @@ use super::*;
 /// depending on the socket's `binaryType`, which is why both are here rather
 /// than one: the property is the socket's and can change between messages.
 fn message_data(r: &mut dyn Ret) -> Result<Ty, String> {
+    // A port's carries what the other end sent, which is its own type.
+    if let Ty::PortEvent(t) = r.recv().inner() {
+        return Ok((**t).clone());
+    }
     Ok(r.intern_sum(vec![Ty::Str, Ty::ArrayBuffer, Ty::Blob]))
 }
 
