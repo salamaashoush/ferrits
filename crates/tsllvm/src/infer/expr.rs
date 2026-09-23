@@ -3467,6 +3467,9 @@ impl<'a> Infer<'a> {
                 format!("`{}` may be null; use `?.`, `!`, or narrow it", self.a.show(&obj)),
             );
         }
+        if prop == "port" && let Some(t) = self.worklet_port(m, &obj) {
+            return t;
+        }
         // What the member is where the chain reaches it, on the value that
         // is there; the chain's own `undefined` is added once, at its root.
         self.tc_member_of(obj.inner().clone(), &prop, m.span)

@@ -82,8 +82,8 @@ members! {
         fn deviceClose(AudioValue) -> Void = Lower::Rt("ts_audio_device_close", &[At(0)]);
         fn workletAdd(AudioValue, Str, Num) -> Void =
             Lower::Rt("ts_audio_worklet_add", &[At(0), At(1), At(2)]);
-        fn workletNode(AudioValue, Str, Num, Num, (Prim<F64>), (Prim<F64>), (Prim<F64>), [Str]) -> AudioValue =
-            Lower::Rt("ts_audio_worklet_node", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
+        fn workletNode(AudioValue, Str, Num, Num, (Prim<F64>), (Prim<F64>), (Prim<F64>), [Str], Unknown) -> AudioValue =
+            Lower::Rt("ts_audio_worklet_node", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8)]);
         fn workletNodePort(AudioValue) -> MessagePort = Lower::Rt("ts_audio_worklet_node_port", &[At(0)]);
         fn workletNodeError(AudioValue) -> Str = Lower::Rt("ts_audio_worklet_node_error", &[At(0)]);
         fn workletProcessorName(AudioValue, Num) -> Str =
@@ -94,7 +94,7 @@ members! {
             Lower::Rt("ts_audio_worklet_processor_param_name", &[At(0), At(1), At(2)]);
         fn workletRegister(Str, [Str], (Prim<F64>)) -> Void =
             Lower::Rt("ts_audio_worklet_register", &[At(0), At(1), At(2)]);
-        fn workletOnConstruct((Fn(AudioValue, Str, MessagePort) -> Void)) -> Void =
+        fn workletOnConstruct((Fn(AudioValue, Str, MessagePort, Unknown) -> Void)) -> Void =
             Lower::Rt("ts_audio_worklet_on_construct", &[At(0)]);
         fn workletBind(AudioValue, (Fn() -> Num)) -> Void =
             Lower::Rt("ts_audio_worklet_bind", &[At(0), At(1)]);

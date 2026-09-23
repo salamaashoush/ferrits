@@ -1069,6 +1069,13 @@ impl Analysis {
             *p = p.as_ref().map(&map);
             *q = q.as_ref().map(&map);
         }
+        for (p, q) in a.worklet_ports.values_mut() {
+            *p = p.as_ref().map(&map);
+            *q = q.as_ref().map(&map);
+        }
+        for t in a.worklet_port_types.values_mut() {
+            *t = map(t);
+        }
         for g in a.ext_globals.values_mut() {
             g.ty = map(&g.ty);
         }
@@ -1361,6 +1368,32 @@ impl Analysis {
     pub fn parent_port_ty(&self, f: FileId) -> Ty {
         let (to, from) = self.ports.get(&f).cloned().unwrap_or((None, None));
         Ty::message_port(from.unwrap_or(Ty::Num), to.unwrap_or(Ty::Num))
+    }
+
+    /// Whether two layouts are one in memory: the same fields under the same
+    /// names at the same types and representations, which is every offset
+    /// the same. Two interfaces a program declares once in each of two files
+    /// are two shapes and this layout, and a value boxed as one is read as
+    /// the other with no load that differs.
+    pub fn same_shape_layout(&self, a: u32, b: u32) -> bool {
+        let (Some(x), Some(y)) = (self.shapes.get(a as usize), self.shapes.get(b as usize)) else { return false };
+        a == b
+            || (!x.iface
+                && !y.iface
+                && x.size == y.size
+                && x.index_value == y.index_value
+                && x.fields.len() == y.fields.len()
+                && x.fields.iter().zip(&y.fields).all(|(f, g)| {
+                    f.name == g.name && f.ty == g.ty && f.repr == g.repr && f.optional == g.optional
+                }))
+    }
+
+    /// A worklet port from one end: the node's sends what the processor
+    /// hears, and the processor's is the node's swapped.
+    pub fn worklet_port_ty(&self, name: &str, processor: bool) -> Ty {
+        let (to, from) = self.worklet_ports.get(name).cloned().unwrap_or((None, None));
+        let (to, from) = (to.unwrap_or(Ty::Num), from.unwrap_or(Ty::Num));
+        if processor { Ty::message_port(from, to) } else { Ty::message_port(to, from) }
     }
 
     /// What a channel made at this `new` carries: what `port1` sends and what
@@ -1746,6 +1779,26 @@ pub struct Analysis {
     /// the two ends meet, and `ch.port1` and `ch.port2` are how a program
     /// names them.
     pub channels: HashMap<NodeId, (Option<Ty>, Option<Ty>)>,
+    /// The same pair for an `AudioWorkletNode` and its processor, keyed by
+    /// the processor's name: what the node sends, which the processor hears,
+    /// and what the processor sends back. The name is where the two meet, as
+    /// a worker's file is: one end writes it at `new AudioWorkletNode(context,
+    /// "name")` and the other at `registerProcessor("name", Class)`.
+    pub worklet_ports: HashMap<String, (Option<Ty>, Option<Ty>)>,
+    /// The processor names a class's instances talk to: a processor class's
+    /// from each `registerProcessor` naming it, a node subclass's from what
+    /// its constructor hands `super`.
+    pub worklet_class_names: HashMap<String, Vec<String>>,
+    /// The name a binding made by `new AudioWorkletNode(context, "name")`
+    /// talks to.
+    pub worklet_node_bindings: HashMap<SymbolId, String>,
+    /// `AudioWorkletNode` and `AudioWorkletProcessor` by class key, where the
+    /// program reaches the libraries that declare them.
+    pub worklet_bases: (Option<String>, Option<String>),
+    /// What each `.port` read on a node or a processor answered, which the
+    /// builder reads back: the library declares one `MessagePort` for every
+    /// node, and the pair is the processor's.
+    pub worklet_port_types: HashMap<NodeId, Ty>,
     /// The files `audioWorklet.addModule(...)` names, each under the key the
     /// running program looks it up by: `runtime/audio_worklet.c` is handed the
     /// table and the module's entry point beside each.

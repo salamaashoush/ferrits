@@ -1,4 +1,4 @@
-use super::{Flag, Rt, rt};
+use super::{Flag, Rt, f, rt};
 
 /// The Web Audio engine's helpers: `runtime/audio*.c`.
 ///
@@ -56,7 +56,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_set_worklet_modules", "void", &["ptr", "i64"], Flag::LOOP),
     rt("ts_audio_worklet_add", "void", &["ptr", "ptr", "double"], Flag::LOOP),
     // An `AudioWorkletNode`, its port, and what its processor said on failing.
-    rt("ts_audio_worklet_node", "ptr", &["ptr", "ptr", "double", "double", "ptr", "ptr", "ptr", "ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_node", "ptr", &["ptr", "ptr", "double", "double", "ptr", "ptr", "ptr", "ptr", "ptr"],
+       f(Flag::LOOP, Flag::UNKNOWN)),
     rt("ts_audio_worklet_node_port", "ptr", &["ptr"], Flag::LOOP),
     rt("ts_audio_worklet_node_error", "ptr", &["ptr"], Flag::LOOP),
     // What a module registered, read by the main thread.

@@ -342,6 +342,17 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        // A worklet node's or processor's `port`, which the library declares
+        // once for every node and the checker typed by the processor's name.
+        // The value is the same pointer either way.
+        if let Some(t) = self.a.worklet_port_types.get(&m.node_id()).cloned() {
+            let (rv, _, repr) = self.static_member_read(m)?;
+            return Ok((rv, t, repr));
+        }
+        self.static_member_read(m)
+    }
+
+    fn static_member_read(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let node = m.node_id();
         let _ty = self.node_ty(node);
         let _repr = self.node_repr(node);

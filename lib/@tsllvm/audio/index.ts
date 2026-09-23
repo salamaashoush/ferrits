@@ -1710,6 +1710,7 @@ export interface AudioWorkletNodeOptions extends AudioNodeOptions {
   numberOfOutputs?: number;
   outputChannelCount?: number[];
   parameterData?: Record<string, number>;
+  processorOptions?: unknown;
 }
 
 // `AudioWorkletNode.parameters`: the node's parameters by the names the
@@ -1753,6 +1754,12 @@ function workletNodeOf(context: BaseAudioContext, name: string, options: AudioWo
   const keys: string[] = data === undefined ? [] : Object.keys(data);
   const values: number[] = [];
   if (data !== undefined) for (const key of keys) values.push(finite(data[key] ?? 0, "double"));
+  // Web IDL's `object`, which a function is and `null` is not.
+  const carried = options.processorOptions;
+  if (carried !== undefined && (carried === null || (typeof carried !== "object" && typeof carried !== "function"))) {
+    throw new TypeError(CONSTRUCT +
+      "Failed to read the 'processorOptions' property from 'AudioWorkletNodeOptions': Failed to convert value to 'object'.");
+  }
   if (inputs === 0 && outputs === 0) {
     throw domException("NotSupportedError",
       CONSTRUCT + "AudioWorkletNode cannot be created: Number of inputs and number of outputs cannot be both zero.");
@@ -1791,8 +1798,17 @@ function workletNodeOf(context: BaseAudioContext, name: string, options: AudioWo
   told.push(options.channelInterpretation === undefined ? -1 : INTERPRETATIONS.indexOf(options.channelInterpretation));
   told.push(data === undefined ? 0 : 1);
   for (const value of values) told.push(value);
-  return raw.workletNode(context._handle, name, inputs, outputs, channels, definition.numbers,
-    new Float64Array(told), keys);
+  try {
+    return raw.workletNode(context._handle, name, inputs, outputs, channels, definition.numbers,
+      new Float64Array(told), keys, carried);
+  } catch (e) {
+    // The copy of `processorOptions`, which says what it could not copy and
+    // not whose constructor was asking.
+    if (e instanceof DOMException && e.name === "DataCloneError") {
+      throw domException("DataCloneError", CONSTRUCT + e.message);
+    }
+    throw e;
+  }
 }
 
 export class AudioWorkletNode extends AudioNode {

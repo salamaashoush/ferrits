@@ -119,7 +119,7 @@ pub fn structured_clone<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
         .unwrap_or(Operand::Const(Const::Undef));
     let out = b.rt_call(
         "ts_copy_value",
-        vec![v, Operand::Const(Const::CloneOf(ty.clone())), transfers],
+        vec![v, Operand::Const(Const::CloneOf(ty.clone())), transfers, Operand::Const(Const::ElemOps(ty.inner().clone()))],
         ty.clone(),
         r,
     );

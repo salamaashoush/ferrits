@@ -199,6 +199,9 @@ pub struct Emitter<'a> {
     /// because a base-typed value may be any of them. `hierarchy_clone` says
     /// why the two are separate symbols.
     clone_exacts: std::collections::BTreeMap<String, String>,
+    /// The described types a clone reaching an `unknown` may meet, each a
+    /// root of its own and memoised as a container's element is.
+    unknown_roots: Vec<Ty>,
     /// The layouts whose clone needs no memo entry, by their clone symbol.
     /// Empty until `memo_free_layouts` has run, which is once and before the
     /// first walk is written.
@@ -394,6 +397,7 @@ impl<'a> Emitter<'a> {
             clones: std::collections::BTreeMap::new(),
             clone_roots: Vec::new(),
             clone_exacts: std::collections::BTreeMap::new(),
+            unknown_roots: Vec::new(),
             memo_free: std::collections::HashSet::new(),
             shares: std::collections::BTreeMap::new(),
             union_tables: std::collections::BTreeSet::new(),
@@ -524,7 +528,9 @@ impl<'a> Emitter<'a> {
     pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
         self.drains_loop = drains_loop(bodies);
         self.sets_exit_code = reaches_helper(bodies, |n| n == "ts_set_exit_code");
-        self.builds_unknown = builds_unknown(bodies);
+        // A clone that can reach an `unknown` reads the encoding too, and it
+        // does so through a walk handed as a pointer rather than a call.
+        self.builds_unknown = builds_unknown(bodies) || self.reaches_unknown(clone_roots_in(bodies));
         self.builds_sql_cell = builds_sql_cell(bodies);
         self.drains_port = reaches_helper(bodies, |n| {
             matches!(n, "ts_port_receive_num" | "ts_port_receive_ptr" | "ts_port_has_message")
@@ -967,6 +973,27 @@ impl<'a> Emitter<'a> {
                 let text = self.tagged_counting_body(&sym, &of, true);
                 m.push_str(&text);
             }
+        }
+
+        // A clone that can reach an `unknown` can meet any described box, so
+        // each described type a message may be copied as has its walk filed
+        // under the box's id, which is the table `ts_clone_unknown` reads. An
+        // `AudioWorkletNode`'s `processorOptions` is one such clone, made by
+        // the runtime rather than by a walk written here.
+        if self.reaches_unknown(self.clone_roots.clone()) || reaches_helper(bodies, |n| n == "ts_audio_worklet_node") {
+            let mut entries = Vec::new();
+            for ty in self.desc_types.clone() {
+                if crate::infer::crossable(self.a, &ty).is_ok() {
+                    let sym = self.clone_symbol(&ty);
+                    self.clone_roots.push(ty.clone());
+                    self.unknown_roots.push(ty);
+                    entries.push(format!("ptr {sym}"));
+                } else {
+                    entries.push("ptr null".into());
+                }
+            }
+            let _ = writeln!(m, "@tsi_desc_clone = constant [{} x ptr] [{}]", entries.len(), entries.join(", "));
+            let _ = writeln!(m, "@tsi_desc_clone_count = constant i32 {}", entries.len());
         }
 
         // Which layouts need no memo entry, settled here because every root is
@@ -3783,7 +3810,10 @@ impl<'a> Emitter<'a> {
                     Ty::Class(c) => crate::infer::Infer::derives_from(self.a, c, class),
                     _ => false,
                 },
-                crate::mir::DescAsk::Builtin(want) => crate::ty::is_builtin_instance(t, want),
+                crate::mir::DescAsk::Builtin(want) => {
+                    crate::ty::is_builtin_instance(t, want)
+                        || matches!((t, want), (Ty::Shape(x), Ty::Shape(y)) if self.a.same_shape_layout(*x, *y))
+                }
                 crate::mir::DescAsk::Exact(want) => *t == want,
                 crate::mir::DescAsk::ArrayBufferView => matches!(t, Ty::TypedArray(_) | Ty::DataView),
                 crate::mir::DescAsk::Word(w) => crate::ty::type_of_name(t) == *w,
@@ -4168,6 +4198,12 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_clone_shared");
                 "@ts_clone_shared".into()
             }
+            // An `unknown`'s shape is read off the value, and a described box
+            // in one goes through `@tsi_desc_clone`.
+            Ty::Unknown => {
+                self.rt_used("ts_clone_unknown");
+                "@ts_clone_unknown".into()
+            }
             other => {
                 let sym = clone_symbol_of(other);
                 self.clones.insert(sym.clone(), other.clone());
@@ -4404,6 +4440,55 @@ impl<'a> Emitter<'a> {
     /// walk still count as two positions, and two record types with the same
     /// field list are one `Shape` and so one layout. Both answer "memoise",
     /// which is what the copy did before any of this.
+    /// Whether a clone from these roots can reach an `unknown`, through the
+    /// elements of a container or the fields of a layout.
+    fn reaches_unknown(&self, roots: Vec<Ty>) -> bool {
+        let mut walked: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut queue: Vec<Ty> = roots;
+        while let Some(ty) = queue.pop() {
+            let ty = ty.inner().clone();
+            if matches!(ty, Ty::Unknown) {
+                return true;
+            }
+            if !walked.insert(clone_symbol_of(&ty)) {
+                continue;
+            }
+            match &ty {
+                Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) => queue.push((**e).clone()),
+                Ty::Map(k, v) => {
+                    queue.push((**k).clone());
+                    queue.push((**v).clone());
+                }
+                Ty::Tuple(items) => queue.extend(items.iter().cloned()),
+                Ty::Sum(u) => {
+                    if let Some(sum) = self.a.sums.get(*u as usize) {
+                        queue.extend(sum.members.iter().cloned());
+                    }
+                }
+                Ty::Class(c) if c == "Error" => {}
+                other => match self.layout_of(other) {
+                    // A union's members are what it can hold, and an
+                    // `unknown`'s are anything.
+                    Some(FieldOwner::Unknown) => return true,
+                    Some(FieldOwner::Union(u)) => {
+                        let members = self.a.unions.get(u as usize).map(|i| i.members.clone()).unwrap_or_default();
+                        for (_, owner) in members {
+                            queue.extend(self.layout_fields(&owner).0.into_iter().map(|(_, t, _)| t));
+                        }
+                    }
+                    Some(FieldOwner::Sum(_) | FieldOwner::Closure) | None => {}
+                    Some(owner) => {
+                        if let FieldOwner::Class(c) = &owner {
+                            queue.extend(self.hierarchy_of(c).into_iter().map(Ty::Class));
+                        }
+                        queue.extend(self.layout_fields(&owner).0.into_iter().map(|(_, t, _)| t));
+                    }
+                },
+            }
+        }
+        false
+    }
+
     fn memo_free_layouts(&self) -> std::collections::HashSet<String> {
         use std::collections::{HashMap, HashSet};
         let mut positions: HashMap<String, u32> = HashMap::new();
@@ -4414,6 +4499,10 @@ impl<'a> Emitter<'a> {
         for r in &self.clone_roots {
             *positions.entry(clone_symbol_of(r)).or_default() += 1;
             queue.push(r.clone());
+        }
+        // Under an `unknown` one object may sit at any number of positions.
+        for r in &self.unknown_roots {
+            container.insert(clone_symbol_of(r));
         }
         while let Some(ty) = queue.pop() {
             let here = clone_symbol_of(&ty);
@@ -4436,6 +4525,12 @@ impl<'a> Emitter<'a> {
                 // nothing under it is a position here: its `cause` is an
                 // `unknown`, which has no field layout to walk.
                 Ty::Class(c) if c == "Error" => {}
+                // Walks that read their shape off the value rather than a
+                // layout, and memoise inside `runtime/clone.c`.
+                other if matches!(
+                    self.layout_of(other),
+                    Some(FieldOwner::Unknown | FieldOwner::Union(_) | FieldOwner::Sum(_))
+                ) => {}
                 other => {
                     if let Some(owner) = self.layout_of(other) {
                         // A class a value may be a *subclass* of is copied by
@@ -8258,6 +8353,37 @@ fn builds_sql_cell(bodies: &[Body]) -> bool {
     reaches_helper(bodies, |n| {
         crate::rt::find(n).is_some_and(|r| r.flags.has(crate::rt::Flag::SQLCELL))
     })
+}
+
+/// The type of every clone a body asks for, which is every `Const::CloneOf`:
+/// each is an argument to the runtime helper that makes the copy.
+fn clone_roots_in(bodies: &[Body]) -> Vec<Ty> {
+    let mut out = Vec::new();
+    for body in bodies {
+        for blk in &body.blocks {
+            let calls = blk
+                .stmts
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    StmtKind::Assign(_, RValue::Call { args, .. }) | StmtKind::Eval(RValue::Call { args, .. }) => {
+                        Some(args)
+                    }
+                    _ => None,
+                })
+                .chain(match &blk.term {
+                    Term::Call { args, .. } => Some(args),
+                    _ => None,
+                });
+            for args in calls {
+                for a in args {
+                    if let Operand::Const(Const::CloneOf(t)) = a {
+                        out.push(t.inner().clone());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Whether any body calls a runtime helper this says yes to.

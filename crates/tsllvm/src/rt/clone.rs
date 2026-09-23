@@ -9,7 +9,7 @@
 //! is a global a program with no threads in it calls, and a unit of its own is
 //! what keeps a program that calls neither from linking either.
 
-use super::{Flag, Rt, rt};
+use super::{Flag, Rt, f, rt};
 
 pub(super) static MEMBERS: &[Rt] = &[
     // The memo lives for one clone, on the stack of the call that makes it.
@@ -17,23 +17,31 @@ pub(super) static MEMBERS: &[Rt] = &[
     // whole of what is reached from outside `runtime/clone.c`.
     rt("ts_clone_find", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_clone_add", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_clone_value", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // Each entry takes the root's counting operations as well, which is what
+    // lets go of a copy the walk could not finish: a value under an `unknown`
+    // may be one no walk copies, which is `DataCloneError` once the walk is
+    // over and outside every emitted frame.
+    rt("ts_clone_value", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
     // The same with a transfer list, which is a move under another name and is
     // the memo's own mechanism: a buffer in the list is handed over before the
     // walk starts and filed under itself, so the walk finds it and copies
     // nothing. It throws where a buffer is shared or already detached, which
     // is what `tsi_buffer_hand_over` answers those with.
-    rt("ts_clone_value_with", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_clone_value_with", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
     // The same walk for a copy that stays on this thread, which is every
     // `structuredClone`. What differs is the leaf: a string and a bigint are
     // *shared* for a send, because two threads then hold them, and a copy the
     // caller keeps needs no atomic count at all. Four times the walk over a
     // `string[]`, and one flag on the memo rather than a second family of
     // emitted walks.
-    rt("ts_copy_value", "ptr", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_copy_value", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
     // A string is shared rather than copied, so this is the one clone that
     // answers what it was given.
     rt("ts_clone_str", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    // An `unknown`, whose shape is read off the value: the tag, what a
+    // container says its slots hold, and for a described box the walk the
+    // emitter files under the box's id in `@tsi_desc_clone`.
+    rt("ts_clone_unknown", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     // The three arrays, which differ only in what an element costs: nothing,
     // a share, or a clone of its own.
     rt("ts_clone_plain", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),

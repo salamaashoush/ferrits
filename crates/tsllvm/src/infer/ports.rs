@@ -42,13 +42,97 @@ enum End {
     /// stands in for the file a worker's pair is keyed by; the number is which
     /// end, and what a port *hears* is what the other one sends.
     Channel(NodeId, usize),
+    /// `node.port.onmessage = ...` for a node of this processor's, or
+    /// `this.port` in the processor's own class: the flag says which end.
+    Worklet(String, bool),
 }
 
 impl<'a> Infer<'a> {
     pub(super) fn ports_pass(&mut self) {
+        self.worklet_bases();
+        for f in self.code.clone() {
+            self.file = f;
+            self.scan_worklet_names();
+        }
         for f in self.code.clone() {
             self.file = f;
             self.scan_ports();
+        }
+    }
+
+    /// `AudioWorkletNode` and `AudioWorkletProcessor` as the libraries declare
+    /// them, by the files they are declared in: a program's own class of
+    /// either name is not one.
+    fn worklet_bases(&mut self) {
+        for (f, scope) in self.a.class_scope.iter().enumerate() {
+            let path = &self.graph.unit(f as FileId).path;
+            if path.ends_with("@tsllvm/audio/index.ts")
+                && let Some(k) = scope.get("AudioWorkletNode")
+            {
+                self.a.worklet_bases.0 = Some(k.clone());
+            }
+            if path.ends_with("global/audioworklet/index.ts")
+                && let Some(k) = scope.get("AudioWorkletProcessor")
+            {
+                self.a.worklet_bases.1 = Some(k.clone());
+            }
+        }
+    }
+
+    fn worklet_side(&self, class: &str) -> Option<bool> {
+        let (node, processor) = &self.a.worklet_bases;
+        if node.as_deref().is_some_and(|n| Infer::derives_from(&self.a, class, n)) {
+            return Some(false);
+        }
+        if processor.as_deref().is_some_and(|p| Infer::derives_from(&self.a, class, p)) {
+            return Some(true);
+        }
+        None
+    }
+
+    /// Which processor names each class's instances talk to, before any
+    /// listener is read: a class may be registered in a file other than the
+    /// one whose listener names it.
+    fn scan_worklet_names(&mut self) {
+        let mut named: Vec<(String, String)> = Vec::new();
+        for node in self.sem().nodes().iter() {
+            match node.kind() {
+                AstKind::CallExpression(c) => {
+                    let Expression::Identifier(callee) = &c.callee else { continue };
+                    if callee.name != "registerProcessor" || self.sym_of(callee).is_some() {
+                        continue;
+                    }
+                    let Some(Expression::StringLiteral(name)) = c.arguments.first().and_then(|a| a.as_expression())
+                    else {
+                        continue;
+                    };
+                    let Some(class) = c.arguments.get(1).and_then(|a| a.as_expression()).and_then(|e| self.class_value(e))
+                    else {
+                        continue;
+                    };
+                    named.push((class, name.value.to_string()));
+                }
+                AstKind::Class(class) => {
+                    let Some(id) = &class.id else { continue };
+                    let Some(key) = self.a.class_scope.get(self.file as usize).and_then(|s| s.get(id.name.as_str())).cloned()
+                    else {
+                        continue;
+                    };
+                    if self.worklet_side(&key) != Some(false) {
+                        continue;
+                    }
+                    if let Some(name) = super_name(class) {
+                        named.push((key, name));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (class, name) in named {
+            let names = self.a.worklet_class_names.entry(class).or_default();
+            if !names.contains(&name) {
+                names.push(name);
+            }
         }
     }
 
@@ -74,6 +158,25 @@ impl<'a> Infer<'a> {
                 AstKind::VariableDeclarator(d) => {
                     let Some(Expression::NewExpression(ne)) = &d.init else { continue };
                     let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+                    if let Some(class) = self.class_value(&ne.callee)
+                        && self.worklet_side(&class) == Some(false)
+                    {
+                        // The name written at the `new`, or the one a
+                        // subclass's constructor hands `super`.
+                        let written = match ne.arguments.get(1).and_then(|a| a.as_expression()) {
+                            Some(Expression::StringLiteral(name)) => Some(name.value.to_string()),
+                            _ => match self.a.worklet_class_names.get(&class).map(Vec::as_slice) {
+                                Some([name]) => Some(name.clone()),
+                                _ => None,
+                            },
+                        };
+                        if let Some(name) = written
+                            && let Some(s) = self.binding_sym(id)
+                        {
+                            self.a.worklet_node_bindings.insert(s, name);
+                        }
+                        continue;
+                    }
                     if is_channel(ne) {
                         if let Some(s) = self.binding_sym(id) {
                             channels.insert(s, ne.node_id());
@@ -128,6 +231,16 @@ impl<'a> Infer<'a> {
             let (f, slot) = match end {
                 End::Parent => (here, 0),
                 End::Worker(f) => (f, 1),
+                // The processor hears what the node sends, and the node what
+                // the processor sends.
+                End::Worklet(name, processor) => {
+                    let entry = self.a.worklet_ports.entry(name).or_insert((None, None));
+                    let side = if processor { &mut entry.0 } else { &mut entry.1 };
+                    if side.is_none() {
+                        *side = Some(ty);
+                    }
+                    continue;
+                }
                 // What a port *hears* is what the other end sends, so the
                 // annotation on `port1`'s listener fills `port2`'s half.
                 End::Channel(at, which) => {
@@ -187,6 +300,27 @@ impl<'a> Infer<'a> {
                 let at = *channels.get(&self.sym_of(id)?)?;
                 Some(End::Channel(at, usize::from(m.property.name == "port2")))
             }
+            // A worklet node's port and a processor's, each end naming the
+            // processor it talks to. A class talking to more than one says
+            // nothing about any of them here, and the read of its `port` is
+            // where that is refused.
+            Expression::StaticMemberExpression(m) if m.property.name == "port" => {
+                match m.object.without_parentheses() {
+                    Expression::Identifier(id) => {
+                        let name = self.a.worklet_node_bindings.get(&self.sym_of(id)?)?;
+                        Some(End::Worklet(name.clone(), false))
+                    }
+                    Expression::ThisExpression(this) => {
+                        let class = self.enclosing_class(this.node_id())?;
+                        let processor = self.worklet_side(&class)?;
+                        match self.a.worklet_class_names.get(&class)?.as_slice() {
+                            [name] => Some(End::Worklet(name.clone(), processor)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
             // `wt.parentPort`, where the module was imported whole.
             Expression::StaticMemberExpression(m) if m.property.name == "parentPort" => {
                 let Expression::Identifier(ns) = &m.object else { return None };
@@ -199,6 +333,98 @@ impl<'a> Infer<'a> {
             _ => None,
         }
     }
+}
+
+impl<'a> Infer<'a> {
+    /// The class a `this` is an instance of: the nearest class around it,
+    /// through arrows, which keep `this`, and stopping at any other function,
+    /// which binds its own.
+    fn enclosing_class(&self, node: NodeId) -> Option<String> {
+        let unit = self.graph.unit(self.file);
+        let local = unit.local_node_id(node)?;
+        let nodes = self.sem().nodes();
+        let mut function_seen = false;
+        for kind in nodes.ancestor_kinds(local) {
+            match kind {
+                AstKind::Function(_) if function_seen => return None,
+                AstKind::Function(_) => function_seen = true,
+                AstKind::MethodDefinition(_) | AstKind::PropertyDefinition(_) => function_seen = false,
+                AstKind::Class(class) => {
+                    let id = class.id.as_ref()?;
+                    return self.a.class_scope.get(self.file as usize)?.get(id.name.as_str()).cloned();
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// What a `.port` read on a worklet node or a processor answers: the pair
+    /// its processor's name carries, from the class the receiver is or the
+    /// `const` a `new AudioWorkletNode(context, "name")` made. `None` for a
+    /// receiver that is neither, and for one no name reaches while every pair
+    /// is still `number` each way, which is what the library declares.
+    pub(super) fn worklet_port(&mut self, m: &'a StaticMemberExpression<'a>, obj: &Ty) -> Option<Ty> {
+        let Ty::Class(class) = obj.inner() else { return None };
+        let processor = self.worklet_side(class)?;
+        let mut names = self.a.worklet_class_names.get(class).cloned().unwrap_or_default();
+        if let Expression::Identifier(id) = m.object.without_parentheses()
+            && let Some(s) = self.sym_of(id)
+            && let Some(name) = self.a.worklet_node_bindings.get(&s)
+        {
+            names.push(name.clone());
+        }
+        names.sort();
+        names.dedup();
+        let types: Vec<Ty> = names.iter().map(|n| self.a.worklet_port_ty(n, processor)).collect();
+        let ty = match types.split_first() {
+            Some((first, rest)) if rest.iter().all(|t| t == first) => first.clone(),
+            Some(_) => {
+                self.err(
+                    m.span,
+                    format!(
+                        "this port talks to the processors {}, whose messages are different types, \
+                         and a message is copied as the type its port carries",
+                        names.join(", ")
+                    ),
+                );
+                Ty::Error
+            }
+            None if self.a.worklet_ports.values().all(|(a, b)| a.is_none() && b.is_none()) => return None,
+            None => {
+                self.err(
+                    m.span,
+                    "which processor this port talks to is not known here, so neither is what its \
+                     messages are: read `port` off the `const` a `new AudioWorkletNode(context, \
+                     \"name\")` made, or off `this` in a class `registerProcessor` names",
+                );
+                Ty::Error
+            }
+        };
+        self.a.worklet_port_types.insert(m.node_id(), ty.clone());
+        Some(ty)
+    }
+}
+
+/// The processor name a node subclass's constructor hands `super`, where it
+/// is written there as a string.
+fn super_name(class: &Class<'_>) -> Option<String> {
+    let ctor = class.body.body.iter().find_map(|e| match e {
+        ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor => Some(m),
+        _ => None,
+    })?;
+    let body = ctor.value.body.as_ref()?;
+    body.statements.iter().find_map(|st| {
+        let Statement::ExpressionStatement(es) = st else { return None };
+        let Expression::CallExpression(c) = es.expression.without_parentheses() else { return None };
+        if !matches!(c.callee, Expression::Super(_)) {
+            return None;
+        }
+        match c.arguments.get(1).and_then(|a| a.as_expression()) {
+            Some(Expression::StringLiteral(s)) => Some(s.value.to_string()),
+            _ => None,
+        }
+    })
 }
 
 /// Whether a value of this type may cross a port, and what stops it where it
@@ -284,6 +510,8 @@ pub fn crossable_pointer(t: &Ty) -> bool {
             | Ty::File
             | Ty::CryptoKey
             | Ty::Class(_)
+            // Its copy is read off the value: see `runtime/clone.c`.
+            | Ty::Unknown
     )
 }
 
@@ -311,6 +539,9 @@ fn carriable(a: &Analysis, t: &Ty, seen: &mut Vec<String>) -> Result<(), String>
     match t {
         Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef => Ok(()),
         _ if is_str(t) => Ok(()),
+        // Copied as its value says, and a value no walk copies is
+        // `DataCloneError` when it is met, which is node's answer too.
+        Ty::Unknown => Ok(()),
         Ty::Array(e) => carriable(a, e, seen),
         // A typed array's payload is bytes and a buffer's is nothing else, so
         // the copy of either is one `memcpy` and there is nothing under it to

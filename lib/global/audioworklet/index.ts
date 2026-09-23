@@ -32,6 +32,7 @@ export interface AudioWorkletNodeOptions {
   numberOfOutputs?: number;
   outputChannelCount?: number[];
   parameterData?: Record<string, number>;
+  processorOptions?: unknown;
 }
 
 export interface AudioWorkletProcessorImpl {
@@ -150,8 +151,9 @@ export function registerProcessor<C extends AudioWorkletProcessorConstructor>(na
 // The node's options, which crossed as the numbers the node wrote: the port
 // counts, whether `outputChannelCount` was given and its counts, the channel
 // options with NaN or -1 for one not given, whether `parameterData` was given
-// and its values in the order of its keys.
-function optionsOf(processor: AudioValue): AudioWorkletNodeOptions {
+// and its values in the order of its keys. `processorOptions` is last, as
+// Chrome's dictionary has it.
+function optionsOf(processor: AudioValue, carried: unknown): AudioWorkletNodeOptions {
   const count = raw.workletOptions(processor, new Float64Array(0));
   const numbers = new Float64Array(count);
   raw.workletOptions(processor, numbers);
@@ -178,16 +180,19 @@ function optionsOf(processor: AudioValue): AudioWorkletNodeOptions {
     for (let k = 0; at < count; k++) data[raw.workletOptionKey(processor, k)] = numbers[at++] ?? 0;
     options.parameterData = data;
   }
+  if (carried !== undefined) options.processorOptions = carried;
   return options;
 }
 
-function construct(processor: AudioValue, name: string, port: MessagePort): void {
+// A copy of the node's `processorOptions` where it was given one, which this
+// thread holds the only reference to.
+function construct(processor: AudioValue, name: string, port: MessagePort, carried: unknown): void {
   const definition = definitions.get(name);
   if (definition === undefined) {
     raw.workletFailed(processor, `${name} invoking user-supplied constructor failed`);
     return;
   }
-  const options = optionsOf(processor);
+  const options = optionsOf(processor, carried);
   constructing = port;
   let instance: AudioWorkletProcessorImpl;
   try {

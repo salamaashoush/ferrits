@@ -17,6 +17,7 @@
 
 #include "arraybuffer.h"
 #include "async.h"
+#include "clone.h"
 #include "except.h"
 #include "pool.h"
 #include "text.h"
@@ -466,6 +467,7 @@ static void worklet_process(AudioNode *node, AudioEngine *e) {
   for (int32_t o = 0; o < node->outputs; o++) {
     AudioBus *bus = &node->out_bus[o];
     if (!tsi_audio_bus_alloc(e, bus, bus->channels)) {
+      for (int32_t k = 0; k < o; k++) tsi_audio_bus_release(e, &node->out_bus[k]);
       outputs_silent(node, e);
       return;
     }
@@ -490,6 +492,9 @@ static void worklet_process(AudioNode *node, AudioEngine *e) {
     if (exc && ops && ops->drop) ops->drop(exc);
     failed(s, message);
     finish(s);
+    // The buffers taken for this quantum go back before the outputs are
+    // silence, which is what they would otherwise be lost under.
+    for (int32_t o = 0; o < node->outputs; o++) tsi_audio_bus_release(e, &node->out_bus[o]);
     outputs_silent(node, e);
     return;
   }
@@ -544,6 +549,9 @@ typedef struct {
   AudioWorklet *w;
   WorkletNode *s;
   TsString *name;
+  // The node's `processorOptions`, copied on the main thread for this one,
+  // whose constructor is handed the only reference.
+  void *processor_options;
 } Construct;
 
 // On the worklet's thread: the processor made, by the TypeScript the modules
@@ -553,6 +561,7 @@ static void construct_run(TsWork *work) {
   WorkletNode *s = c->s;
   AudioWorklet *w = c->w;
   TsString *name = c->name;
+  void *options = c->processor_options;
   free(c);
   s->prev = NULL;
   s->next = w->nodes;
@@ -562,29 +571,38 @@ static void construct_run(TsWork *work) {
   if (!construct_fn) {
     failed(s, ts_str_new_lit("no processor has been registered"));
     ts_str_drop(name);
+    if (options) tsi_unknown_ops->drop(options);
     return;
   }
   TsAudioValue *processor = tsi_audio_value(AUDIO_PROCESSOR, NULL);
   processor->u.node = s->node;
   void *port = tsi_channel_port(s->conversation, 1);
   TsClosureRef *f = construct_fn;
-  ((void (*)(void *, void *, void *, void *, int64_t))f->code)(f->env, processor, name, port, 3);
+  ((void (*)(void *, void *, void *, void *, void *, int64_t))f->code)(f->env, processor, name, port,
+                                                                      options, 4);
   ts_audio_drop(processor);
   ts_port_drop(port);
   ts_str_drop(name);
+  if (options) tsi_unknown_ops->drop(options);
 }
 
 // `new AudioWorkletNode(context, name, options)`: the node, and its processor
 // asked for on the worklet's thread. `outputs` holds each output's channel
 // count, or is empty where the options gave none; `params` is four numbers a
 // parameter; `options` and `keys` are what the processor's constructor is
-// told, which crosses to its thread as numbers and shared strings.
+// told, which crosses to its thread as numbers and shared strings, and
+// `processor_options` is copied the way a message is.
 TsAudioValue *ts_audio_worklet_node(TsAudioValue *context, TsString *name, double inputs,
                                     double outputs, TsArray *channels, TsArray *params,
-                                    TsArray *options, TsArray *keys) {
+                                    TsArray *options, TsArray *keys, void *processor_options) {
   AudioEngine *e = tsi_audio_engine_of(context);
   AudioWorklet *w = atomic_load_explicit(&e->worklet, memory_order_acquire);
   if (!w) tsi_audio_throw("InvalidStateError", "AudioWorkletNode cannot be created: no module has been added");
+  // First, since it is the one step here that can throw on a value the
+  // program wrote, and nothing is made yet for a throw to leave behind.
+  void *copied = processor_options
+                     ? ts_clone_value(processor_options, ts_clone_unknown, tsi_unknown_ops)
+                     : NULL;
   tsi_view_validate(channels);
   tsi_view_validate(params);
   tsi_view_validate(options);
@@ -601,6 +619,7 @@ TsAudioValue *ts_audio_worklet_node(TsAudioValue *context, TsString *name, doubl
       free(s->out_channels);
       free(s);
     }
+    if (copied) tsi_unknown_ops->drop(copied);
     tsi_audio_throw("NotSupportedError", "out of memory making an AudioWorkletNode");
   }
   TsString **given = (TsString **)(void *)keys->data;
@@ -636,10 +655,14 @@ TsAudioValue *ts_audio_worklet_node(TsAudioValue *context, TsString *name, doubl
                                               (const double *)(const void *)params->data, s);
   s->node = value->u.node;
   Construct *c = calloc(1, sizeof *c);
-  if (!c) tsi_audio_throw("NotSupportedError", "out of memory making an AudioWorkletNode");
+  if (!c) {
+    if (copied) tsi_unknown_ops->drop(copied);
+    tsi_audio_throw("NotSupportedError", "out of memory making an AudioWorkletNode");
+  }
   c->work.done = construct_run;
   c->w = w;
   c->s = s;
+  c->processor_options = copied;
   ts_share_str(name);
   ts_str_dup(name);
   c->name = name;

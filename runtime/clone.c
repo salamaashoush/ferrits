@@ -22,6 +22,7 @@
 #include "arraybuffer.h"
 #include "bigint.h"
 #include "blob.h"
+#include "clone.h"
 #include "collections.h"
 #include "date.h"
 #include "except.h"
@@ -62,6 +63,12 @@ typedef struct TsCloneMemo {
   //
   // A value that is later sent does get shared, by the send.
   int32_t share;
+  // Why a value in the walk cannot be copied, where one could not: a
+  // described box whose type has no walk, met under an `unknown`. The walk
+  // carries on with `undefined` in its place and the entry point throws once
+  // it is over, because an emitted walk is `nounwind` and a throw from inside
+  // one would end the program rather than reach a `catch`.
+  const char *refused;
   void *ik[MEMO_INLINE];
   void *iv[MEMO_INLINE];
 } TsCloneMemo;
@@ -88,6 +95,7 @@ static void memo_init(TsCloneMemo *m, int32_t share) {
   m->cap = MEMO_INLINE;
   m->n = 0;
   m->share = share;
+  m->refused = NULL;
   memset(m->ik, 0, sizeof m->ik);
 }
 
@@ -162,18 +170,22 @@ void *ts_clone_str(void *s, void *memo) {
 }
 
 // The one entry a caller outside this file uses: the memo lives for the call
-// and the copy belongs to whoever asked.
-void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers);
-static void *clone_with(void *p, TsCloneFn f, void *transfers, int32_t share);
+// and the copy belongs to whoever asked. `ops` counts the root, which is what
+// lets go of a copy the walk could not finish.
+void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers, const TsElemOps *ops);
+static void *clone_with(void *p, TsCloneFn f, void *transfers, int32_t share,
+                        const TsElemOps *ops);
 
-void *ts_clone_value(void *p, TsCloneFn f) { return clone_with(p, f, NULL, 1); }
+void *ts_clone_value(void *p, TsCloneFn f, const TsElemOps *ops) {
+  return clone_with(p, f, NULL, 1, ops);
+}
 
 // The same walk for a copy that stays on this thread, which is every
 // `structuredClone`. One entry rather than a second family of emitted walks:
 // what differs is the leaf, and the leaf reads the flag off the memo it is
 // already handed.
-void *ts_copy_value(void *p, TsCloneFn f, void *transfers) {
-  return clone_with(p, f, transfers, 0);
+void *ts_copy_value(void *p, TsCloneFn f, void *transfers, const TsElemOps *ops) {
+  return clone_with(p, f, transfers, 0, ops);
 }
 
 // The same with a transfer list, which is a *move* under another name and is
@@ -186,11 +198,12 @@ void *ts_copy_value(void *p, TsCloneFn f, void *transfers) {
 //
 // A buffer the value never reaches is detached anyway, which is node's answer
 // too: the list says what to take, not what to look for.
-void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers) {
-  return clone_with(p, f, transfers, 1);
+void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers, const TsElemOps *ops) {
+  return clone_with(p, f, transfers, 1, ops);
 }
 
-static void *clone_with(void *p, TsCloneFn f, void *transfers, int32_t share) {
+static void *clone_with(void *p, TsCloneFn f, void *transfers, int32_t share,
+                        const TsElemOps *ops) {
   TsCloneMemo on_stack;
   memo_init(&on_stack, share);
   void *memo = &on_stack;
@@ -222,7 +235,12 @@ static void *clone_with(void *p, TsCloneFn f, void *transfers, int32_t share) {
       if (moved) ts_buffer_drop(moved);
     }
   }
+  const char *refused = on_stack.refused;
   memo_free(&on_stack);
+  if (refused) {
+    if (out && ops && ops->drop) ops->drop(out);
+    tsi_throw_dom("DataCloneError", refused);
+  }
   return out;
 }
 
@@ -568,4 +586,98 @@ void *ts_clone_blob(void *p, void *memo) {
   TsBlob *d = tsi_blob_copy(p);
   ts_clone_add(memo, p, d);
   return d;
+}
+
+// ---- an `unknown` ------------------------------------------------------------------------
+//
+// Nothing about an `unknown` is known while compiling, so its walk is this one
+// rather than an emitted one: the tag says which shape the value is, and a
+// container under the array or record tag says what its own slots hold, since
+// a `string[]` widened into an `unknown` keeps its strings as strings. What is
+// left is a described box, a value of a type the tag cannot name, and for one
+// of those the emitter writes a table of the walks by the box's id.
+
+extern const TsCloneFn tsi_desc_clone[] __attribute__((weak));
+extern const int32_t tsi_desc_clone_count __attribute__((weak));
+
+static void *clone_contained(void *p, void *memo, int32_t any);
+
+static void *clone_contained_array(void *p, void *memo) {
+  return clone_contained(p, memo, TSI_ANY_ARR);
+}
+
+static void *clone_contained_record(void *p, void *memo) {
+  return clone_contained(p, memo, TSI_ANY_REC);
+}
+
+// A slot's walk by what the container says the slot holds; NULL for a slot
+// that is its own word.
+static TsCloneFn slot_clone(const TsElemOps *ops, void *memo) {
+  switch (ops ? ops->any : TSI_ANY_F64) {
+    case TSI_ANY_UNKNOWN: return ts_clone_unknown;
+    case TSI_ANY_STR: return ts_clone_str;
+    case TSI_ANY_F64:
+    case TSI_ANY_INT:
+    case TSI_ANY_BOOL:
+    case TSI_ANY_OPT_NUM: return NULL;
+    case TSI_ANY_ARR: return clone_contained_array;
+    case TSI_ANY_REC: return clone_contained_record;
+    default:
+      ((TsCloneMemo *)memo)->refused = "a container that reached an `unknown` without saying what it holds could not be cloned";
+      return NULL;
+  }
+}
+
+static void *clone_contained(void *p, void *memo, int32_t any) {
+  if (!p) return p;
+  if (any == TSI_ANY_ARR) {
+    TsArray *a = p;
+    TsCloneFn f = slot_clone(a->eops, memo);
+    if (((TsCloneMemo *)memo)->refused) return NULL;
+    if (!f) return ts_clone_plain(a, memo);
+    if (f == ts_clone_str) return ts_clone_strs(a, memo);
+    return ts_clone_elems(a, memo, f);
+  }
+  TsCloneFn f = slot_clone(tsi_map_vops(p), memo);
+  if (((TsCloneMemo *)memo)->refused) return NULL;
+  return ts_clone_map(p, memo, ts_clone_str, f);
+}
+
+void *ts_clone_unknown(void *v, void *memo) {
+  if (!v || v == tsi_null) return v;
+  uintptr_t bits = (uintptr_t)v;
+  void *bare = (void *)(bits & ~(uintptr_t)7);
+  switch (tsi_unknown_slot[bits & 7]) {
+    case TSI_UNK_STR: return tsi_unknown(ts_clone_str(bare, memo), TSI_UNK_STR);
+    case TSI_UNK_NUM: {
+      void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);
+      memcpy(cell, bare, 8);
+      return tsi_unknown(cell, TSI_UNK_NUM);
+    }
+    // The two singletons are the module's and persistent, so either thread
+    // may hold them as they are.
+    case TSI_UNK_BOOL:
+    case TSI_UNK_NULL: return v;
+    case TSI_UNK_ARR: {
+      void *copy = clone_contained(bare, memo, TSI_ANY_ARR);
+      return copy ? tsi_unknown(copy, TSI_UNK_ARR) : NULL;
+    }
+    case TSI_UNK_REC: {
+      void *copy = clone_contained(bare, memo, TSI_ANY_REC);
+      return copy ? tsi_unknown(copy, TSI_UNK_REC) : NULL;
+    }
+    default: break;
+  }
+  int64_t id;
+  void *inner;
+  memcpy(&id, bare, sizeof id);
+  memcpy(&inner, (char *)bare + 8, sizeof inner);
+  TsCloneFn f = NULL;
+  if (tsi_desc_clone && &tsi_desc_clone_count && id >= 0 && id < tsi_desc_clone_count)
+    f = tsi_desc_clone[id];
+  if (!f) {
+    ((TsCloneMemo *)memo)->refused = "a value of this type could not be cloned";
+    return NULL;
+  }
+  return tsi_unknown_desc(f(inner, memo), id);
 }

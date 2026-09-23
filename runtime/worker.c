@@ -156,7 +156,7 @@ enum { TS_END_HOST = 0, TS_END_GUEST = 1 };
 // spans the walk. Declared as a function pointer rather than a `void *`
 // because C has no portable cast between the two and `-Wpedantic` is on.
 typedef void *(*TsCloneFn)(void *, void *);
-void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers);
+void *ts_clone_value_with(void *p, TsCloneFn f, void *transfers, const TsElemOps *ops);
 
 // One message, in the receiving loop's completion queue.
 //
@@ -313,6 +313,11 @@ struct TsWorker {
   // override rather than a hold given back, because a port's hold follows its
   // listener list and a listener added later would take it again.
   int32_t port_unrefed;
+  // Whether something else decides how long this conversation keeps a loop
+  // up, so neither end's listener takes a hold and neither `ref` nor `start`
+  // gives one back: a worklet node's port lives exactly as long as the
+  // context that made it keeps the program up, which that context holds.
+  int32_t owned;
 
   // What the worker threw that nothing caught, made on its thread and handed
   // to the parent's. An `Error` copied into the parent's layout, or the text
@@ -366,7 +371,7 @@ typedef struct TsPort {
 // program wrote nor what node does.
 static void port_hold(TsWorker *w, int32_t side, int take, int give_back) {
   TsQueue *q = queue_at(w, side);
-  if (take && q && !w->holds[side] && !w->port_unrefed &&
+  if (take && q && !w->holds[side] && !w->port_unrefed && !w->owned &&
       !__atomic_load_n(&w->closed[side], __ATOMIC_RELAXED)) {
     tsi_pool_hold(q, 1);
     w->holds[side] = 1;
@@ -1019,10 +1024,12 @@ static void send_str(TsWorker *w, int32_t from, void *sv) {
 static void send_obj(TsWorker *w, int32_t from, void *v, const TsElemOps *ops, TsCloneFn f,
                      void *transfers) {
   if (!sendable(w, from)) return;
+  // The copy before the message, since a copy can throw `DataCloneError`.
+  void *copy = ts_clone_value_with(v, f, transfers, ops);
   TsMessage *m = message_new(w, 0, 1 - from);
   m->kind = TS_MSG_OBJ;
   m->ops = ops;
-  m->val = ts_clone_value_with(v, f, transfers);
+  m->val = copy;
   post_to(w, 1 - from, m);
 }
 
@@ -1351,11 +1358,13 @@ void *ts_channel_new(void) {
 // and its parent: an AudioWorkletNode and its processor. This thread's loop is
 // the host end and `guest` is the other's queue. Each end's port is made on
 // its own thread, `tsi_channel_port`, since a port is counted by one thread.
+// Neither end holds its loop: the context does.
 void *tsi_channel_between(TsQueue *guest) {
   TsWorker *w = ts_alloc((int64_t)sizeof(TsWorker));
   memset(w, 0, sizeof *w);
   w->rc = 1;
   w->kind = TS_OBJ_WORKER;
+  w->owned = 1;
   pthread_mutex_init(&w->lock, NULL);
   w->parent = tsi_loop_queue();
   w->child = guest;
