@@ -200,6 +200,27 @@ by `tests/audio/worklet_processor/`:
   rather than the standard's `processorerror`. The message is the report V8
   prints, or the constructor's failure Chrome names.
 
+A node's port and its processor's are the two ends of one conversation,
+and what crosses it is typed by the processor's name, the way a worker's is by
+its file (`crates/tsllvm/src/infer/ports.rs`). The node's end is `node.port`
+where `node` is a `const` a `new AudioWorkletNode(context, "name")` made, or
+any instance of a subclass whose constructor hands `super` the name; the
+processor's is `this.port` in a class `registerProcessor` names. Each end's
+`message` listener annotation is what the other end sends. A `port` read that
+reaches no name is refused once any pair is narrower than `number`, since a
+message copied as the wrong type is memory the other thread reads as
+something else. Neither end holds a loop: the context decides how long a
+program lives, so an offline render that has finished ends the program with
+its ports still open.
+
+`processorOptions` is an `unknown` to both sides, as the standard's `any`
+is here, and it is copied on the main thread the way a message is
+(`ts_clone_unknown`), then handed to the processor's constructor, which holds
+the only reference. What is not an object is the page's `TypeError`, and a
+value no walk copies is its `DataCloneError`; the page's message for a
+function carries the function's source text, which a compiled program does
+not have, and ours says what could not be copied instead.
+
 Two of Chrome's answers are not built, and a program that depends on either
 diverges. The arrays a processor is handed are frozen there and are not here,
 because `Object.freeze` is not built. A `processorerror` from `process`
@@ -237,8 +258,7 @@ told on the loop when a buffer fills, an offline render waits for its
 answer and a realtime one does not, and the node is silent and says
 nothing unless the destination pulls it, which is Chrome's too.
 
-Next, in order: the worklet's ports and `processorOptions`, which cross
-per processor name; `decodeAudioData` over Opus, which is libopus, and the
+Next, in order: `decodeAudioData` over Opus, which is libopus, and the
 WebM and MP4 containers, which reject with a message naming them until then;
 `startRendering(chunkSize)` and unbounded offline length. The media element
 and media stream

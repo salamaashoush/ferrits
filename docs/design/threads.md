@@ -145,7 +145,16 @@ key by key, with a table keyed by numbers or strings as a `memcpy` of entries
 and index, since both hash by value. `Date` as its instant, `RegExp` as source
 and flags with `lastIndex` at zero, `Blob` with its parts copied one for one,
 and `Error` as `message` and `name`. And a `SharedArrayBuffer` shared, its
-bytes being what both threads are meant to read. A class instance is copied into its class,
+bytes being what both threads are meant to read. An `unknown` is copied as its
+value says, since nothing about it is known while compiling.
+`ts_clone_unknown` reads the tag, and a container under the array or record
+tag is copied by what its own operations say its slots hold. A described box
+goes through the walk the emitter files under the box's id in
+`@tsi_desc_clone`, each of those types a root of its own and memoised as a
+container's element is. A box whose type has no walk, a function among them, is `DataCloneError`,
+as it is in node; the walk records the refusal in the memo and carries on with
+`undefined`, and the entry point releases the partial copy and throws once the
+walk is over, because an emitted walk is `nounwind`. A class instance is copied into its class,
 which is the one divergence: node's clone drops the prototype so `instanceof`
 answers false at the far end, and here the layout is known and a method is
 resolved from the static type, so a copy of the fields is a whole instance.
