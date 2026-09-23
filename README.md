@@ -132,7 +132,7 @@ is what `--target wasm32-wasip2` builds, which is `node:net`, `node:http`,
 same over the preview 3 libc; `wasm32-wasip1-threads` is a module with a shared
 memory, which is `node:worker_threads` and `tsllvm:parallel` under the wasmtime
 releases that still run wasi-threads. `wasm32-browser` is the same module
-hosted by a page, with `tsllvm:gfx` drawing through WebGL 2 and the loop
+hosted by a page, with `tsllvm:raylib` drawing through WebGL 2 and the loop
 driven from the browser's timers and animation frames, run in Chrome by
 `tsllvm run`. All five select wasi-sdk rather than zig,
 found through `WASI_SDK_PATH`; `docs/design/wasm.md` has why, what the runtime
@@ -148,7 +148,7 @@ the threaded triple, under wasmtime and hosted by the reader.
 `<arch>-linux-gnu` and `<arch>-linux-musl` are built; a musl binary is static
 and runs wherever the architecture does. macOS is refused by name because the
 raylib units want that SDK's frameworks, which no compiler bundles, and Windows
-because the poller is POSIX and there is no win32 arm behind it. `tsllvm:gfx` is refused for every
+because the poller is POSIX and there is no win32 arm behind it. `tsllvm:raylib` is refused for every
 target for the same reason macOS is, before anything is compiled. Without
 `--target` nothing changes: the same clang on the same command line, which is
 what the gates measure and is the faster of the two, zig's clang being a
@@ -277,7 +277,7 @@ body nothing calls) links what it built last time.
 tsllvm test, warm                           3 ms     3 ms
 tsllvm test, after an edit                452 ms   302 ms
 tsllvm test, edit that emits the same          -    71 ms
-examples/gfx/tetris.ts                   1118 ms   311 ms
+examples/raylib/tetris.ts                   1118 ms   311 ms
 benchmarks/tui/scenes/vt.ts              1535 ms   344 ms
 benchmarks/tui/scenes/one_frame.ts        927 ms   239 ms
 ```
@@ -301,7 +301,7 @@ examples/hello.ts                         82,304     72,304
 tests/conformance/url.ts            1,069,312    871,816
 benchmarks/tui/scenes/one_frame.ts       234,440    172,688
 benchmarks/tui/scenes/widgets.ts         284,192    250,528
-examples/gfx/tetris.ts                 1,290,632  1,137,968
+examples/raylib/tetris.ts                 1,290,632  1,137,968
 ```
 
 Discovery is node's own pattern, out of `lib/internal/test_runner/utils.js`
@@ -698,12 +698,12 @@ termpaint gets the same three wrong, so there was no library to copy from.
 
 ## Graphics
 
-`import { window, draw, frame, input, Key } from "tsllvm:gfx"` is raylib 6.1,
+`import { window, draw, frame, input, Key } from "tsllvm:raylib"` is raylib 6.1,
 rlgl and raygui: windowing, input, 2D and 3D drawing, textures, fonts, models,
 audio, shaders and 61 immediate-mode UI controls.
 
 ```ts
-import { window, draw, frame, mouse, Vector2, RAYWHITE, RED } from "tsllvm:gfx";
+import { window, draw, frame, mouse, Vector2, RAYWHITE, RED } from "tsllvm:raylib";
 
 window.open(900, 560, "hello");
 await frame(() => {
@@ -724,14 +724,14 @@ bigger one travels through a `Float64Array` window. A `Color` is one `i64` as
 the boxes are remembered so that an interior pointer such as `model.meshes[0]`
 survives being passed to the `unload` its type names.
 
-Three layers. `tsllvm:gfx` is the shape: the noun comes first
+Three layers. `tsllvm:raylib` is the shape: the noun comes first
 (`texture.draw(at)`, `window.width`, `music.playing`) and what varies goes in
 an options bag rather than in five function names. A raygui control **answers
 its new value** instead of writing through an `int *`. A pair that must not be
 split takes what goes between it, so an early `return` cannot leave the camera
-pushed or the render target bound. `tsllvm:gfx/raylib` is the same capability
+pushed or the render target bound. `tsllvm:raylib/raylib` is the same capability
 under raylib's own C names, one function per entry point, so an example ports
-across a line at a time. `tsllvm:gfx/raw/core` and its seven siblings are the
+across a line at a time. `tsllvm:raylib/raw/core` and its seven siblings are the
 table underneath both, and are reachable rather than hidden.
 
 The shape reaches the third dimension as well as the second. A `Model` carries
@@ -783,7 +783,7 @@ audio device. `libGL` and `libX11` are the driver and the display server and
 cannot be vendored; a program with no `ts_gfx_` call in it links neither, so
 compiling a command-line program does not require a display.
 
-`examples/gfx/` has a physics toy, a todo application whose model, view and
+`examples/raylib/` has a physics toy, a todo application whose model, view and
 controller are genuinely apart over raygui, and Tetris with particles and eight
 sound effects. `bestiary.ts` is the one that draws every part of the binding in
 a single frame. A loaded model with a skeleton, two animations blended between
@@ -794,11 +794,11 @@ raygui over that, and a sound and music underneath.
 
 **None of it is a file in the repository.** The sounds are WAVs the program
 writes byte by byte and hands to raylib's own decoder, the textures are
-generated, and the rigged model is an IQM that `examples/gfx/rig.ts` writes from
+generated, and the rigged model is an IQM that `examples/raylib/rig.ts` writes from
 flat arrays and a table of keyframe poses. An example runs from a clone with no
-assets beside it. `benchmarks/gfx/golden.sh` is what holds all of it: 193 checks
+assets beside it. `benchmarks/raylib/golden.sh` is what holds all of it: 193 checks
 on the pixels, the maths and the interaction, plus the allocation count and a
-type-check of every example. `docs/design/gfx.md` is the rest of it: what is
+type-check of every example. `docs/design/raylib.md` is the rest of it: what is
 refused and why.
 
 ## WebAssembly

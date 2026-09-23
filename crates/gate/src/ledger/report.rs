@@ -231,7 +231,7 @@ fn targets_section(s: &mut String, l: &Ledger) {
     s.push_str("target, with the same probe: `tsllvm check --target <triple>`, which reads\n");
     s.push_str("off the module what the target's runtime leaves out and refuses it by the\n");
     s.push_str("surface's name. The `tsllvm:` realm is the table's word and is not on this\n");
-    s.push_str("axis; `tsllvm:gfx` and `tsllvm:tui` are refused under every target,\n");
+    s.push_str("axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,\n");
     s.push_str("`tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.\n");
     s.push('\n');
     for triple in WASM_TARGETS {

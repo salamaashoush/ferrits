@@ -1,4 +1,4 @@
-// `tsllvm:gfx/text`, one wrapper per raylib entry point in it.
+// `tsllvm:raylib/text`, one wrapper per raylib entry point in it.
 //
 // Written by `runtime/vendor/raylib/genshim.py` from `raylib.h`, which is
 // the only place to change any of it: the same parse writes the member

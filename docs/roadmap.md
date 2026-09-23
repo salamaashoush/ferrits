@@ -24,18 +24,18 @@ ES2027 is tracked against a pinned draft until publication.
 <!-- ledger:counts -->
 
 ```
-compiler tsllvm 0.1.0, surface from node 26.9.0 and bun 1.4.2
+compiler tsllvm 0.1.0, surface from node 26.9.0 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    736        79           9       45          0       83    952
-Web APIs                      209        17          25      188          0      144    583
+Web APIs                      214        17          75      132          0      145    583
 node modules and globals      835        92        1383      167        165      487   3129
-tsllvm: modules              2983       919           0        0          0        0   3902
+tsllvm: modules              3231       919           0        0          0        0   4150
 
-wasm32-wasip1               1590 of 1730 built members compile, 140 refused by name, 0 failed
-wasm32-wasip2               1688 of 1730 built members compile, 42 refused by name, 0 failed
-wasm32-wasip3               1688 of 1730 built members compile, 42 refused by name, 0 failed
-wasm32-wasip1-threads       1609 of 1730 built members compile, 121 refused by name, 0 failed
+wasm32-wasip1               1593 of 1735 built members compile, 142 refused by name, 0 failed
+wasm32-wasip2               1691 of 1735 built members compile, 44 refused by name, 0 failed
+wasm32-wasip3               1691 of 1735 built members compile, 44 refused by name, 0 failed
+wasm32-wasip1-threads       1612 of 1735 built members compile, 123 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -108,19 +108,11 @@ node:worker_threads           14 of 37 built
 node:zlib                     29 of 358 built
 
 tsllvm:build                   2 of 2 built
+tsllvm:canvas                 15 of 15 built
+tsllvm:canvas/raw             85 of 85 built
 tsllvm:dom                   131 of 131 built
 tsllvm:dom/raw              1660 of 2551 built
-tsllvm:gfx                    32 of 32 built
-tsllvm:gfx/gui                 3 of 3 built
-tsllvm:gfx/loop                6 of 6 built
-tsllvm:gfx/raw/audio          84 of 90 built
-tsllvm:gfx/raw/core          219 of 232 built
-tsllvm:gfx/raw/gl            162 of 163 built
-tsllvm:gfx/raw/gui            61 of 61 built
-tsllvm:gfx/raw/models        110 of 111 built
-tsllvm:gfx/raw/shapes         75 of 75 built
-tsllvm:gfx/raw/text           77 of 81 built
-tsllvm:gfx/raw/textures      131 of 133 built
+tsllvm:geometry                8 of 8 built
 tsllvm:math                    1 of 1 built
 tsllvm:math/batch              3 of 3 built
 tsllvm:math/colors            27 of 27 built
@@ -130,12 +122,26 @@ tsllvm:math/integer            9 of 9 built
 tsllvm:math/linear            13 of 13 built
 tsllvm:parallel               16 of 16 built
 tsllvm:pty                     7 of 7 built
+tsllvm:raylib                 32 of 32 built
+tsllvm:raylib/gui              3 of 3 built
+tsllvm:raylib/loop             6 of 6 built
+tsllvm:raylib/raw/audio       84 of 90 built
+tsllvm:raylib/raw/core       219 of 232 built
+tsllvm:raylib/raw/gl         162 of 163 built
+tsllvm:raylib/raw/gui         61 of 61 built
+tsllvm:raylib/raw/models     110 of 111 built
+tsllvm:raylib/raw/shapes      75 of 75 built
+tsllvm:raylib/raw/text        77 of 81 built
+tsllvm:raylib/raw/textures   131 of 133 built
 tsllvm:sql                    20 of 21 built
 tsllvm:tui                    37 of 37 built
 tsllvm:tui/editor             12 of 12 built
 tsllvm:tui/widgets            60 of 60 built
+tsllvm:webgpu                 42 of 42 built
+tsllvm:webgpu/browser          2 of 2 built
+tsllvm:webgpu/raw             90 of 90 built
 tsllvm:window                  1 of 1 built
-tsllvm:window/raw             15 of 15 built
+tsllvm:window/raw             21 of 21 built
 ```
 
 Six verdicts, and every one but the first is a compile error naming the
@@ -173,7 +179,7 @@ everything over them, processes, threads, signals and a terminal.
 `tsllvm:sql` come back and what is refused is processes, threads and the
 terminal; `wasm32-wasip1-threads` is preview 1 with a shared memory, so
 `node:worker_threads` and `tsllvm:parallel` come back there.
-`wasm32-browser` is preview 1 hosted by a page, where `tsllvm:gfx` comes
+`wasm32-browser` is preview 1 hosted by a page, where `tsllvm:raylib` comes
 back over WebGL 2 with its audio over a worklet, `fetch` is the page's
 own, `tsllvm:dom` is the page's document over one handle type, and what
 is refused is the sockets, processes and the terminal
@@ -287,8 +293,8 @@ six modules they wanted were built ([design/http.md](design/http.md)).
 Node has none of these, so each carries the prefix and nothing resolves the
 bare name. `tsllvm:parallel` is seventeen members whose callbacks are lifted
 into thread entry points while compiling ([design/threads.md](design/threads.md)).
-`tsllvm:gfx` is raylib, rlgl and raygui bound whole, 843 entry points generated
-from the headers, in three layers ([design/gfx.md](design/gfx.md)).
+`tsllvm:raylib` is raylib, rlgl and raygui bound whole, 843 entry points generated
+from the headers, in three layers ([design/raylib.md](design/raylib.md)).
 `tsllvm:tui` is a terminal user interface with ratatui's widgets in TypeScript
 over a vendored cell buffer, and `tsllvm:pty` the pseudoterminal a terminal
 pane needs ([design/tui.md](design/tui.md)). `tsllvm:sql` is postgres over the
@@ -349,7 +355,7 @@ Each is a compile error naming itself today.
     family, `dns.resolveCaa` and `resolveNaptr`, the 49 Node-API functions
     that refuse by name, `SQLConnection.begin`, postgres arrays as arrays,
     colour quantisation and bracketed paste in the terminal, the compute
-    shaders and a Wayland backend in `tsllvm:gfx`.
+    shaders and a Wayland backend in `tsllvm:raylib`.
 
 Currently refused in the language. An open object model, meaning
 prototype writes to builtins, `Object.setPrototypeOf` and `Proxy`, costed at

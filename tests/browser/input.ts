@@ -4,10 +4,10 @@
 // touch the page's own input path, and that path was silently off for a
 // while: the host had two methods named `listen` and the DOM's won. This
 // dispatches a `mousedown` on the canvas through `tsllvm:dom`, as a person's
-// click would arrive, and reads it back through `tsllvm:gfx` on the next
+// click would arrive, and reads it back through `tsllvm:raylib` on the next
 // frame, so the wiring from the page's event to `CORE.Input` is what is held.
 
-import { window as win, draw, frame, mouse } from "tsllvm:gfx";
+import { window as win, draw, frame, mouse } from "tsllvm:raylib";
 import { Vector2 } from "@tsllvm/math/linear";
 import { RAYWHITE } from "@tsllvm/math/colors";
 import { document, HTMLCanvasElement, MouseEvent } from "tsllvm:dom";

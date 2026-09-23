@@ -242,7 +242,7 @@ so would shadow whatever a program had at `./tui.ts` or in `node_modules`.
 `tsllvm:tui/widgets` is `@tsllvm/tui/widgets`, handed to the resolver like any
 bare name, with the embedded `lib/` as one more `modules` directory after the
 project's own `node_modules`; a name no package answers falls through to the
-table, which is what `tsllvm:parallel` and `tsllvm:gfx/raw/*` are, and a name
+table, which is what `tsllvm:parallel` and `tsllvm:raylib/raw/*` are, and a name
 neither answers is refused with the list of what exists. `lib/node/` and
 `lib/global/` are not packages: `NODE_SOURCES` says which node modules are a
 file rather than a table, and it is asked before the table because

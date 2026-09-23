@@ -128,7 +128,7 @@ fn main() {
 /// element type, a `TABLES` of every file's `MEMBERS`.
 ///
 /// A file is a module and a directory with a `mod.rs` is one too, its own
-/// files reached through it: `gfx/core.rs` is `gfx::core::MEMBERS`. A file
+/// files reached through it: `raylib/core.rs` is `raylib::core::MEMBERS`. A file
 /// declares a table by writing `members!` or `static MEMBERS`, which is read
 /// off the text rather than assumed, because `record.rs` and `libs.rs` are
 /// surfaces' helpers with no table of their own. Absolute paths, because a

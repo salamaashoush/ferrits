@@ -644,7 +644,7 @@ is compiled. Under preview 1 the refused surfaces are `node:net`,
 `node:dgram`, `node:dns`, `node:tls`, `node:http`, `node:http2`, `fetch`,
 `WebSocket`, `EventSource`, `tsllvm:sql`, `node:worker_threads`,
 `tsllvm:parallel`, `node:child_process`, `node:ffi`, an addon, `tsllvm:tui`,
-`tsllvm:gfx`, and a `.wasm` inside a `.wasm`. What stays is the language,
+`tsllvm:raylib`, and a `.wasm` inside a `.wasm`. What stays is the language,
 the strings, the collections, `JSON`, `Date` and `Temporal`, `node:fs` in
 full, `node:path`, `node:os`, `node:readline`, streams, timers, promises,
 `node:zlib`, `URL`, `Buffer`, and, the three libraries compiling for
@@ -1042,10 +1042,10 @@ otherwise `ts_await`, a nested pump that waits for a promise only a frame
 can settle. A body that suspends keeps nothing in its frame, and the
 escape analysis holds the top level to that under this target as it holds
 every async function: an object built there and read after an `await` was
-whatever the next stack held. `benchmarks/gfx/pace.ts` is the claim: 181 frames in 3.04
+whatever the next stack held. `benchmarks/raylib/pace.ts` is the claim: 181 frames in 3.04
 seconds at 59.6 fps in a headless page while a 16 ms interval ticked 182
 times of 188 expected, against 60.0 and 180 of 187 on the desktop. In a
-Chrome window with the GPU, `examples/gfx/bounce.ts` shows 60 FPS by
+Chrome window with the GPU, `examples/raylib/bounce.ts` shows 60 FPS by
 raylib's own counter, and 10 under SwiftShader, which is why the pacing
 check is held at thirty and a headed run gets the GPU. ASYNCIFY is not
 used: it doubles the code it touches, and the re-entrant turn needs it for
@@ -1181,7 +1181,7 @@ status 0 and no headers, where node answers the 3xx itself.
 
 **The DOM is the page's objects held by number.** `tsllvm:dom` is the Web
 platform's own interfaces, generated from its WebIDL by
-`runtime/browser/genidl.py` the way `tsllvm:gfx` is from `raylib.h`, and
+`runtime/browser/genidl.py` the way `tsllvm:raylib` is from `raylib.h`, and
 what it stands on is one type: `JsValue`, a value the page holds by an
 index into a table the page keeps. A JavaScript object has no shape a
 module can hold, so what crosses is the index, what this side holds is a
@@ -1390,7 +1390,7 @@ already does with a dropped file.
 
 Two things that found were not the platform's. `tests/browser/input.ts`
 dispatches a `mousedown` on the canvas through `tsllvm:dom` and reads it
-back through `tsllvm:gfx`, and it exists because the host had two methods
+back through `tsllvm:raylib`, and it exists because the host had two methods
 named `listen`, the input wiring and the DOM's registration, and the DOM's
 won: no key or click reached a program in a page from the DOM commit to
 this one, and `interact.ts` drives raylib through automation events and
@@ -1442,7 +1442,7 @@ golden.ts, the whole binding        903,780
 every conformance fixture is built for the target, run in headless Chrome
 and held to node's output and exit status; a refusal by name passes with
 the refusal as its note, and `engine-lacks: browser <what>` marks what a
-page has not got. Then `benchmarks/gfx/golden.ts`, the pixel gate, runs in
+page has not got. Then `benchmarks/raylib/golden.ts`, the pixel gate, runs in
 a page and is held to `golden: ok`, which is the same pixels it answers
 natively less the wireframe; `golden_audio.ts` to `golden audio: ok`,
 whose last check is the worklet having taken samples from the page; and
@@ -1456,7 +1456,7 @@ first, reading the ports off its first line and ending it after. The group
 skips by name without wasi-sdk
 or without a Chrome on the path or in `TSLLVM_CHROME`. `pace.ts` is a
 rate, which eight SwiftShader pages beside a parallel gate cannot hold,
-so `just gfx` runs it in a page on a quiet machine, as it runs
+so `just raylib` runs it in a page on a quiet machine, as it runs
 `coexist.ts` natively.
 
 **Review against Rust's browser bindings.** The WebIDL generator and the
@@ -1503,7 +1503,7 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory "$out"
 
 Open `http://127.0.0.1:8000/measure.html`; `?count=5000000` increases the
 workload. Frame pacing is `tsllvm run --release --target wasm32-browser
-benchmarks/gfx/pace.ts`. Keep other graphics workloads idle when measuring
+benchmarks/raylib/pace.ts`. Keep other graphics workloads idle when measuring
 it. Neither benchmark establishes performance parity with Rust across apps.
 
 ## What is left

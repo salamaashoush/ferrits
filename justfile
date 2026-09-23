@@ -162,10 +162,10 @@ pg:
 # whether or not anything is drawn where a person can see it. The gate runs
 # the half that needs no screen; this is the whole of it.
 [group("checks")]
-[doc("The pixel gate for `tsllvm:gfx`; opens windows, skips with no display")]
-gfx:
-    ./benchmarks/gfx/golden.sh
-    ./benchmarks/gfx/golden.sh --rc-check
+[doc("The pixel gate for `tsllvm:raylib`; opens windows, skips with no display")]
+raylib:
+    ./benchmarks/raylib/golden.sh
+    ./benchmarks/raylib/golden.sh --rc-check
 
 # Everything here is developed on macOS, so the epoll branch and the feature
 # macros glibc needs rot silently. `ready` runs this where the host is not

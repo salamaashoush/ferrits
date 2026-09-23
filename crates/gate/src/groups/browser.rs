@@ -28,16 +28,16 @@ use crate::sched::{Check, Outcome};
 const GROUP: &str = "browser";
 
 /// The graphics programs that draw and then exit, each held to its own
-/// verdict rather than to node, which cannot run `tsllvm:gfx`. Not
+/// verdict rather than to node, which cannot run `tsllvm:raylib`. Not
 /// `pace.ts`: its claim is a rate, and eight SwiftShader pages beside the
 /// rest of a parallel gate answer the machine's load rather than the
-/// loop's pacing; `just gfx` runs it in a page on a quiet machine, as it
+/// loop's pacing; `just raylib` runs it in a page on a quiet machine, as it
 /// runs `coexist.ts` natively.
-const GFX: &[(&str, &str)] = &[
-    ("benchmarks/gfx/golden.ts", "golden: ok"),
-    ("benchmarks/gfx/golden_audio.ts", "golden audio: ok"),
-    ("benchmarks/gfx/interact.ts", "interact: ok"),
-    ("benchmarks/gfx/overhead_shaped.ts", "frames"),
+const RAYLIB: &[(&str, &str)] = &[
+    ("benchmarks/raylib/golden.ts", "golden: ok"),
+    ("benchmarks/raylib/golden_audio.ts", "golden audio: ok"),
+    ("benchmarks/raylib/interact.ts", "interact: ok"),
+    ("benchmarks/raylib/overhead_shaped.ts", "frames"),
 ];
 
 /// The programs only a page can run, each held to its own verdict. What
@@ -90,7 +90,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
         let name = p.name.clone();
         out.push(Check::new(GROUP, name, move |ctx| against_node(ctx, &p)));
     }
-    for (path, verdict) in GFX {
+    for (path, verdict) in RAYLIB {
         let p = Program::load(&ctx.root, &ctx.root.join(path));
         let name = format!("{} draws in a page", p.name);
         out.push(Check::new(GROUP, name, move |ctx| on_its_own(ctx, &p, verdict)));
@@ -281,7 +281,7 @@ fn on_its_own(ctx: &Ctx, p: &Program, verdict: &str) -> Outcome {
     }
     // The frame benchmark at two hundred frames rather than its two
     // thousand: the check is that the loop runs in a page, `pace.ts` under
-    // `just gfx` is the rate, and two thousand under SwiftShader is thirty
+    // `just raylib` is the rate, and two thousand under SwiftShader is thirty
     // seconds alone and past the timeout beside seven other pages.
     let args: Vec<String> =
         if p.name.ends_with("overhead_shaped.ts") { vec!["empty".into(), "200".into()] } else { Vec::new() };

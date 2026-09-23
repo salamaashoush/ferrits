@@ -1,4 +1,4 @@
-// What the halves of `tsllvm:gfx` share.
+// What the halves of `tsllvm:raylib` share.
 //
 // The window readers and writers are generated, one pair per value struct;
 // everything else here is `runtime/gfx.c`'s and is written by hand.

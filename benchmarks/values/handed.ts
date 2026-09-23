@@ -1,6 +1,6 @@
 // The shaped layer's shape: a method handing its argument on to a function
 // reached through `import * as`, and reading a field of its own that nothing
-// rewrites. `tex.draw(new Vector2(x, y))` in `tsllvm:gfx` is this, and it
+// rewrites. `tex.draw(new Vector2(x, y))` in `tsllvm:raylib` is this, and it
 // cost twice per sprite: the argument was heap-allocated, because a call
 // through a namespace resolved to no body and so kept everything it was
 // handed, and the field was counted across a call that could not have

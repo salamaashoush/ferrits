@@ -8,7 +8,7 @@ fn embedded_graphics_share_installed_math_types() {
     std::fs::create_dir(&project).unwrap();
     let fixture = project.join("main.ts");
     std::fs::write(&fixture, r#"
-import { draw } from "tsllvm:gfx";
+import { draw } from "tsllvm:raylib";
 import { Vector2 } from "@tsllvm/math/linear";
 import { Color } from "@tsllvm/math/colors";
 draw.circle(new Vector2(1, 2), 3, new Color(4, 5, 6, 255));

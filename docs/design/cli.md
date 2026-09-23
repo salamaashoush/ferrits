@@ -335,7 +335,7 @@ rather than over syntax because a reference is as often an argument as a
 callee: a lifted lambda is a `Const::FnRef` inside a `Closure`, a coroutine
 body is one inside the call its spawner makes to `ts_spawn`, and a matcher is
 one handed to the runtime. It kept 112 of 219 bodies on that suite and 452 ms
-became 302; on `examples/gfx/tetris.ts`, which imports a library of several
+became 302; on `examples/raylib/tetris.ts`, which imports a library of several
 thousand lines and reaches a fraction of it, 1,118 became 311.
 
 The roots are the whole of the argument: the symbols the module names from
@@ -371,7 +371,7 @@ measuring the same as the one they replaced.
 tsllvm test, warm                           3 ms     3 ms
 tsllvm test, after an edit                452 ms   302 ms
 tsllvm test, edit that emits the same          -    71 ms
-examples/gfx/tetris.ts                   1118 ms   311 ms
+examples/raylib/tetris.ts                   1118 ms   311 ms
 benchmarks/tui/scenes/vt.ts              1535 ms   344 ms
 benchmarks/tui/scenes/one_frame.ts        927 ms   239 ms
 ```
@@ -419,7 +419,7 @@ examples/hello.ts                         82,304     72,304
 tests/conformance/url.ts               1,069,312    871,816
 benchmarks/tui/scenes/one_frame.ts       234,440    172,688
 benchmarks/tui/scenes/widgets.ts         284,192    250,528
-examples/gfx/tetris.ts                 1,290,632  1,137,968
+examples/raylib/tetris.ts                 1,290,632  1,137,968
 ```
 
 Four things were measured and declined.
@@ -487,7 +487,7 @@ wasmtime, node's `node:wasi`, a browser shim, or this compiler's own
 reader; the next two write a component with the network in it, which
 wasmtime runs. The fourth writes a module with a shared memory and threads,
 which wasmtime 37 to 46 run. The last writes the module a page hosts, with
-`tsllvm.js` and a page beside it, and is the one that carries `tsllvm:gfx`.
+`tsllvm.js` and a page beside it, and is the one that carries `tsllvm:raylib`.
 `tsllvm run` under the first four runs it with wasmtime, and under the
 last serves it to Chrome. Everything below this paragraph is about the
 Linux triples.
@@ -515,7 +515,7 @@ triple is refused because the raylib units need the macOS SDK's frameworks,
 which no compiler bundles. A Windows triple is refused because `statx`,
 `arc4random_buf` and the poller are POSIX and there is no win32 arm behind
 them. Any other triple is refused as one this compiler has not built for. And
-`tsllvm:gfx` is refused for every target, its raylib units reaching the window
+`tsllvm:raylib` is refused for every target, its raylib units reaching the window
 system's own headers, which belong to a machine rather than to a compiler: they
 leave a cross build's archive entirely, and `driver::link` stops a program that
 reaches one while it is still the subject, before 449 translation units are
@@ -555,7 +555,7 @@ The checks are one group each in `crates/gate/`, the Rust runner behind
 `cargo gate`, and `crates/gate/README.md` is its design. `abi` holds the
 runtime's C surface against the table the emitter declares from.
 `conformance` is every program's output and exit status against node's and
-every example clean under `tsc`. `gfx` is the pixel gate for `tsllvm:gfx` and
+every example clean under `tsc`. `gfx` is the pixel gate for `tsllvm:raylib` and
 skips with no display. `ir` runs the IR through the LLVM verifier at `-O0`,
 `-O2` and `-O3`. `leaks` checks live bytes at exit are flat in the turn count.
 `linux` compiles and runs the same runtime in a container. `napi` links an
@@ -594,7 +594,7 @@ exit against bun and node; `soak`, the API under sustained load; and
 `--target` builds Linux and WebAssembly and nothing else. A macOS target waits on the raylib
 units, which want that SDK's frameworks, and a Windows target on a win32 arm
 behind the poller and behind `statx` and `arc4random_buf`; neither is planned
-against this area alone. `tsllvm:gfx` under any target is refused for the same
+against this area alone. `tsllvm:raylib` under any target is refused for the same
 reason macOS is and stays refused until a cross build can carry the window
 system's headers. Compiling `lib/` once, separately from the program that
 imports it, was measured and declined for the three reasons above and is a

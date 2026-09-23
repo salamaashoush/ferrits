@@ -997,23 +997,23 @@ pub static MODULES: &[&str] = &[
     // packed colours, `Float64Array` windows and `i64` handles, which is all a
     // table can spell.
     //
-    // What a program imports is `tsllvm:gfx`, the TypeScript in `lib/@tsllvm/gfx/`,
+    // What a program imports is `tsllvm:raylib`, the TypeScript in `lib/@tsllvm/raylib/`,
     // where a texture is a class with a `draw` method and a colour is a class
-    // that does not allocate. `tsllvm:gfx/raylib` is the same surface under
+    // that does not allocate. `tsllvm:raylib/raylib` is the same surface under
     // raylib's own C names, one function per entry point, so a raylib example
     // ports across without being rewritten. These eight are under both, and
     // they are reachable rather than hidden: a binding whose lower half a
     // program may not reach is one it cannot escape from when the upper half
     // turns out to be wrong.
-    "tsllvm:gfx/raw/core",
-    "tsllvm:gfx/raw/shapes",
-    "tsllvm:gfx/raw/textures",
-    "tsllvm:gfx/raw/text",
-    "tsllvm:gfx/raw/models",
-    "tsllvm:gfx/raw/audio",
+    "tsllvm:raylib/raw/core",
+    "tsllvm:raylib/raw/shapes",
+    "tsllvm:raylib/raw/textures",
+    "tsllvm:raylib/raw/text",
+    "tsllvm:raylib/raw/models",
+    "tsllvm:raylib/raw/audio",
     // rlgl, raylib's own OpenGL abstraction, and raygui, its immediate-mode UI.
-    "tsllvm:gfx/raw/gl",
-    "tsllvm:gfx/raw/gui",
+    "tsllvm:raylib/raw/gl",
+    "tsllvm:raylib/raw/gui",
     // The Web platform's own interfaces, as calls over a handle the page
     // holds, generated from the standard's WebIDL by
     // `runtime/browser/genidl.py`. What a program imports is `tsllvm:dom`,

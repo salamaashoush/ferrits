@@ -29,7 +29,7 @@ checked while compiling. `ffi.md` and `napi.md` are the two foreign-code
 boundaries. `test-runner.md` and `cli.md` are `tsllvm test` and the command
 line with `tsllvm.toml`, the cache and cross-compilation. `intl.md` is `Intl`
 over ICU4C sliced per program, and `temporal.md` is Temporal as a library
-behind a global with the time zone database read off the machine. `gfx.md` and
+behind a global with the time zone database read off the machine. `raylib.md` and
 `tui.md` are the two `tsllvm:` surfaces that are libraries under `lib/`, and
 `wasm.md` is WebAssembly compiled to LLVM.
 
@@ -159,7 +159,7 @@ else:
 lines and the `TABLES` each `mod.rs` includes, so a file is a surface the
 moment it exists and there is no list to forget. A file with no table, the
 way `api/record.rs` and `api/libs.rs` are helpers beside the surfaces, is
-a module and no table; a directory with a `mod.rs`, the way `api/gfx/` is,
+a module and no table; a directory with a `mod.rs`, the way `api/raylib/` is,
 contributes each of its files. One surface per file, which is why `Timeout`
 and `Immediate` are files rather than modules inside `globals.rs`.
 
@@ -211,7 +211,7 @@ ordinary rules and one that installed nothing gets the embedded one. There is
 no path through the loader only these take; an entry point is a line in the
 package's `exports` and nothing in `crates/tsllvm/src/api/`. A name no package
 answers falls through to the table, which is what `tsllvm:parallel` and
-`tsllvm:gfx/raw/*` are. That is the right shape wherever the surface is a data
+`tsllvm:raylib/raw/*` are. That is the right shape wherever the surface is a data
 structure and not a syscall: `@tsllvm/tui` is a widget tree, which as a table
 would have been a line per method and a call boundary in the middle of every
 render pass.

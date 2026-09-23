@@ -490,7 +490,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         .args(canvas_link(ir))
         .args(&runtime)
         .arg("-lm")
-        // The display and the driver, for a program that reached `tsllvm:gfx`.
+        // The display and the driver, for a program that reached `tsllvm:raylib`.
         //
         // Asked for by what the module emitted rather than by what it imported:
         // these libraries are the X server's and the GPU vendor's, they cannot
@@ -875,7 +875,7 @@ fn wasm_ld_then_opt(scratch: &Path, tc: &Toolchain, features: &[String]) -> Opti
 /// program is still the subject, and before anything is compiled.
 ///
 /// raylib is not in a cross build's archive, its own headers belonging to
-/// the window system rather than to any compiler, so `tsllvm:gfx` is refused
+/// the window system rather than to any compiler, so `tsllvm:raylib` is refused
 /// under every target before 449 translation units are compiled for a link
 /// that cannot happen. A WebAssembly build leaves out more, which
 /// `wasm_refusal` reads off the module. `link` asks this, and so does
@@ -898,7 +898,7 @@ pub fn refusals(ir: &str, target: Option<&str>) {
     }
     if ir.contains("@ts_gfx_") && !browser {
         fail(&format!(
-            "--target {t}: `tsllvm:gfx` needs a target SDL3 and OpenGL SDK"
+            "--target {t}: `tsllvm:raylib` needs a target SDL3 and OpenGL SDK"
         ));
     }
     if let Some(w) = wasm
@@ -1265,7 +1265,7 @@ fn build_via_mir(
 /// What linking raylib needs, and only where the program reached it.
 ///
 /// `@ts_gfx_` in the module is the question: a program that imported
-/// `tsllvm:gfx` and called nothing in it emits no reference, needs no GL
+/// `tsllvm:raylib` and called nothing in it emits no reference, needs no GL
 /// context, and should not carry a `DT_NEEDED` on the display server for a
 /// window it never opens.
 ///

@@ -76,7 +76,7 @@ measurements that decided them.
 - [design/intl.md](design/intl.md): `Intl` over ICU4C, sliced per program.
 - [design/temporal.md](design/temporal.md): Temporal as a library behind a
   global, and the time zone database.
-- [design/gfx.md](design/gfx.md): `tsllvm:gfx`, raylib bound whole from its
+- [design/raylib.md](design/raylib.md): `tsllvm:raylib`, raylib bound whole from its
   headers.
 - [design/windowing.md](design/windowing.md): shared SDL window ownership,
   event routing and renderer lifetimes.

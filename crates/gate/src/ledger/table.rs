@@ -225,6 +225,6 @@ mod tests {
             let group = format!("tsllvm:math{subpath}");
             assert!(rows.iter().any(|row| row.group == group && row.name == name), "missing {group}.{name}");
         }
-        assert!(!rows.iter().any(|row| row.group == "tsllvm:gfx/math"));
+        assert!(!rows.iter().any(|row| row.group == "tsllvm:raylib/math"));
     }
 }

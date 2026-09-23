@@ -957,7 +957,7 @@ stops firing fails as much as one that fires wrongly, and every program under
 that refused everything. `just pg` runs it through the gate and `just check`
 and `just ready` include it. `benchmarks/postgres/run.sh` is the half that
 needs docker and cannot be in the gate; `tests/sql/hello.ts` is exercised there
-rather than under `tests/conformance/`, for the reason `examples/gfx/` is not.
+rather than under `tests/conformance/`, for the reason `examples/raylib/` is not.
 
 ## What is refused, and why
 

@@ -1,4 +1,4 @@
-// `tsllvm:gfx`: the hand-written half, over raylib.
+// `tsllvm:raylib`: the hand-written half, over raylib.
 //
 // The other six units beside this one are generated from `raylib.h` by
 // `runtime/vendor/raylib/genshim.py`, one per capability, and are 570 wrappers
@@ -8,7 +8,7 @@
 // twenty-one entry points whose C shape has no TypeScript shape.
 //
 // Frame waiting belongs to the shared provider in frame.c, not the renderer.
-// lib/@tsllvm/gfx/loop.ts owns only raylib's drawing callbacks and pacing policy.
+// lib/@tsllvm/raylib/loop.ts owns only raylib's drawing callbacks and pacing policy.
 
 #include "collections.h"
 #include "except.h"
@@ -28,7 +28,7 @@ extern const int tsi_raygui_icon_words;
 
 // --------------------------------------------------------------- the colour
 
-// 0xRRGGBBAA, picked once. `lib/@tsllvm/gfx/math.ts` writes the same order and
+// 0xRRGGBBAA, picked once. `lib/@tsllvm/raylib/math.ts` writes the same order and
 // `Color.rgba` is what that pair means; getting it backwards is a bug you
 // chase through rendered output rather than a build failure, which is why
 // there is exactly one of each direction and both are here.

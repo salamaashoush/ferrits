@@ -9309,7 +9309,7 @@ impl<'a> Infer<'a> {
     /// A parameter's default is an expression, though, and it is resolved
     /// there: `function f(tint = WHITE)` typed `tint` as `number`, because
     /// `WHITE` had no type yet and an unknown symbol answers one. Every
-    /// constant in `lib/@tsllvm/gfx/math.ts` is that shape and so is every palette
+    /// constant in `lib/@tsllvm/raylib/math.ts` is that shape and so is every palette
     /// anybody writes.
     ///
     /// Only what the declaration says on its own face: an annotation, or a

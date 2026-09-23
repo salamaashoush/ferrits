@@ -1,5 +1,5 @@
 import { Window } from "tsllvm:window";
-import { window as graphics, draw, frame } from "tsllvm:gfx";
+import { window as graphics, draw, frame } from "tsllvm:raylib";
 import { RAYWHITE } from "@tsllvm/math/colors";
 import { document } from "tsllvm:dom";
 

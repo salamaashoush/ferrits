@@ -1,7 +1,7 @@
-// `benchmarks/gfx/overhead_shaped.ts`'s frame through Canvas 2D: 2,000
+// `benchmarks/raylib/overhead_shaped.ts`'s frame through Canvas 2D: 2,000
 // sprites, 500 circles, 300 rectangles and 100 labels into a 320 by 240
 // window. The raylib frame and this one are the measurement the plan names
-// before anything of `tsllvm:gfx` is replaced; `README.md` has the numbers.
+// before anything of `tsllvm:raylib` is replaced; `README.md` has the numbers.
 //
 //     tsllvm build --release benchmarks/canvas/overhead.ts
 //     ./overhead                 every kind of draw

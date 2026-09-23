@@ -18,7 +18,7 @@ pub const UNIT: &str = "unit";
 pub const VALUES: &str = "values";
 pub const NAPI: &str = "napi";
 pub const PG: &str = "pg";
-pub const GFX: &str = "gfx";
+pub const RAYLIB: &str = "raylib";
 pub const LINUX: &str = "linux";
 
 fn tail(text: &str, n: usize) -> String {
@@ -120,10 +120,10 @@ pub fn pg(ctx: &Ctx) -> Vec<Check> {
 }
 
 /// The pixel-free half of the graphics gate: the allocation claim, the maths
-/// identities and every example type-checked. `just gfx` opens the windows.
-pub fn gfx(ctx: &Ctx) -> Vec<Check> {
+/// identities and every example type-checked. `just raylib` opens the windows.
+pub fn raylib(ctx: &Ctx) -> Vec<Check> {
     let _ = ctx;
-    vec![Check::new(GFX, "the pixel-free half of the graphics gate", |ctx| script(ctx, "benchmarks/gfx/golden.sh", &["--no-pixels"], Duration::from_secs(900)))]
+    vec![Check::new(RAYLIB, "the pixel-free half of the graphics gate", |ctx| script(ctx, "benchmarks/raylib/golden.sh", &["--no-pixels"], Duration::from_secs(900)))]
 }
 
 /// The runtime compiled and run on Linux in a container, skipped where the

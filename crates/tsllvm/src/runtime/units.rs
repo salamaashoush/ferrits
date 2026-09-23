@@ -491,15 +491,15 @@ pub const WASI_ABSENT_GFX: &[(&str, &str)] = &[
     ("webgpu.c", "`tsllvm:webgpu`: WASI has no GPU host"),
     ("canvas.c", "`tsllvm:canvas`: WASI has no GPU host to draw through"),
     ("webgpu_web.c", "`tsllvm:webgpu`: WASI has no GPU host"),
-    ("gfx.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_core.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_shapes.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_textures.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_text.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_models.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_audio.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_gl.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_gui.c", "`tsllvm:gfx`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_core.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_shapes.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_textures.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_text.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_models.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_audio.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_gl.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
+    ("gfx_gui.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
 ];
 
 /// The units a preview 1 build leaves out on top of those: everything over
@@ -641,7 +641,7 @@ pub const RUNTIME_UNITS: [&str; 94] = [
     // `waitpid` and a poll over three descriptors belong nowhere near the
     // file layer that would otherwise have carried them.
     "child.c",
-    // `tsllvm:gfx`. One unit per capability, all six generated from `raylib.h`
+    // `tsllvm:raylib`. One unit per capability, all six generated from `raylib.h`
     // by `runtime/vendor/raylib/genshim.py`, with the hand-written half in
     // front of them: 568 wrappers nobody should read and 23 that had to be
     // written.
@@ -703,7 +703,7 @@ pub const VENDOR_UNITS: [&str; 63] = [
     // the one unit that asks it for the implementation; see the NOTICE beside
     // it for the two patches the vendored copy carries.
     "vendor/termbox2/termbox2.c",
-    // raylib, which is `tsllvm:gfx`. Six units, zlib licence, pure C: no
+    // raylib, which is `tsllvm:raylib`. Six units, zlib licence, pure C: no
     // libstdc++, which is what makes it compatible with a runtime that goes
     // out of its way not to link one.
     //
@@ -714,7 +714,7 @@ pub const VENDOR_UNITS: [&str; 63] = [
     "vendor/raylib/rcore.c", "vendor/raylib/rshapes.c",
     "vendor/raylib/rtextures.c", "vendor/raylib/rtext.c",
     "vendor/raylib/rmodels.c", "vendor/raylib/raudio.c",
-    // raygui, which is `tsllvm:gfx/gui`. One header, 61 controls, and the
+    // raygui, which is `tsllvm:raylib/gui`. One header, 61 controls, and the
     // reason a tool with a properties panel is a hundred lines of TypeScript.
     // A vendored unit rather than one of ours, so raygui's own warnings are
     // not this project's to answer.

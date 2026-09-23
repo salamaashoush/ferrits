@@ -11,7 +11,7 @@
 // a frame function and lets Emscripten unwind the stack; here the frame is a
 // promise `ts_loop_frame_gap` in `runtime/async.c` makes and the page
 // settles from `requestAnimationFrame`, so the loop in
-// `lib/@tsllvm/gfx/loop.ts` is the same loop it is on a desktop. Input
+// `lib/@tsllvm/raylib/loop.ts` is the same loop it is on a desktop. Input
 // arrives between frames, each event an export the page calls, written into
 // `CORE.Input` exactly where raylib's Emscripten platform writes it, and
 // `PollInputEvents` rotates the state the way that platform's does.

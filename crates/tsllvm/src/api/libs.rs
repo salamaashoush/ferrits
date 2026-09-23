@@ -2,7 +2,7 @@
 //! is two different things.
 //!
 //! `lib/@tsllvm/` holds this project's own packages: `@tsllvm/tui` and
-//! `@tsllvm/gfx`, each an npm package with a `package.json` whose `exports`
+//! `@tsllvm/raylib`, each an npm package with a `package.json` whose `exports`
 //! names its entry points. They are packed into this binary beside the
 //! runtime and unpacked with it, and `lib/` is laid out the way
 //! `node_modules` is so the resolver can be handed it as one more place to
@@ -13,7 +13,7 @@
 //! the whole of the rule: no table says which subpaths exist, the package
 //! does, and a name no package answers falls through to the table of
 //! C-backed surfaces under the same prefix, `tsllvm:parallel` and
-//! `tsllvm:gfx/raw/*`.
+//! `tsllvm:raylib/raw/*`.
 //!
 //! `lib/node/` and `lib/global/` are not packages. They are the source
 //! behind builtins that happen to be written in TypeScript: `node:test`,

@@ -28,7 +28,7 @@
 # `handed` is the shaped layer's own shape, a method that hands its argument
 # on and reads a field of its own across the call, and it is held to one more
 # thing than the others: the method's code carries no count on that field.
-# `tsllvm:gfx` drew a sprite through it and paid nineteen instructions there
+# `tsllvm:raylib` drew a sprite through it and paid nineteen instructions there
 # for an increment and a release the raw call beneath never asked for.
 #
 # Every number here is a `--release` build; `benchmarks/run.sh` says why.

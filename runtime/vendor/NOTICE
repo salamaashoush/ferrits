@@ -273,18 +273,18 @@ in the header for a third reason, which is written where it is forced.
 
 raylib/ is raylib at 9f59089de1d606bb698cdcc93c90e37daca5f780 (12 September 2026), a master
 snapshot after the 6.0 release, zlib licensed; the text is beside the sources.
-It is `tsllvm:gfx`: `raylib.h`, `rlgl.h`, `raymath.h`, `rcamera.h`,
+It is `tsllvm:raylib`: `raylib.h`, `rlgl.h`, `raymath.h`, `rcamera.h`,
 `rgestures.h`, the seven units, the desktop GLFW platform under
 `platforms/` with the GLFW sources it needs under `external/glfw/`, and the
 single-header libraries under `external/` that those units include. Not
 taken: the Android, DRM, RGFW, SDL, web and win32 platforms, the Wayland
 and Win32 halves of GLFW, the GLES loader and the software rasteriser.
-`docs/design/gfx.md` has what that leaves out of a program, and
+`docs/design/raylib.md` has what that leaves out of a program, and
 `genshim.py` beside the headers is this project's and not raylib's.
 
 Four files are edited. `config.h` turns every `SUPPORT_FILEFORMAT_*` on, JPEG
 and FLAC included, and `SUPPORT_GPU_SKINNING` on; both are one `0` to `1`
-per line and the reasons are in `docs/design/gfx.md`. `rlgl.h`'s
+per line and the reasons are in `docs/design/raylib.md`. `rlgl.h`'s
 `rlSetUniformMatrices` transposes its matrices under OpenGL ES, where
 `glUniformMatrix4fv` may not be asked to: upstream uploads raylib's
 row-major matrices as they are there and transposes them back in its ES

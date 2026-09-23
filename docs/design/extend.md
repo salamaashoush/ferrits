@@ -230,7 +230,7 @@ member names that carry the library as well. The mechanism was first tried with
 a `firstOrNull` on `Array` inside the `Temporal` library: a program naming
 `Temporal` had the member and one that did not was told `number[]` has no
 method `firstOrNull`. The other direction works the same way round: a program
-augmenting a `lib/` module's exported interface, `tsllvm:gfx/gui`'s
+augmenting a `lib/` module's exported interface, `tsllvm:raylib/gui`'s
 `TextResult` with a field of its own, compiles and prints.
 [temporal.md](temporal.md) has why those members are in a library at all.
 

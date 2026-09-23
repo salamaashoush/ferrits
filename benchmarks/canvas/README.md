@@ -72,15 +72,15 @@ path where a copy leaves it in place: 54.1M against 53.4M.
 
 # The raylib frame, through Canvas 2D
 
-`overhead.ts` is `benchmarks/gfx/overhead_shaped.ts`'s frame drawn through
+`overhead.ts` is `benchmarks/raylib/overhead_shaped.ts`'s frame drawn through
 Canvas 2D: 2,000 sprites, 500 circles, 300 rectangles and 100 labels into a
 320 by 240 window. It is the measurement `docs/plans/graphics-foundation.md`
-asks for before any of `tsllvm:gfx` is replaced, and it takes one argument
+asks for before any of `tsllvm:raylib` is replaced, and it takes one argument
 naming the kind of draw to run alone.
 
 ```sh
 target/release/tsllvm build --release benchmarks/canvas/overhead.ts -o /tmp/overhead-canvas
-target/release/tsllvm build --release benchmarks/gfx/overhead_shaped.ts -o /tmp/overhead-gfx
+target/release/tsllvm build --release benchmarks/raylib/overhead_shaped.ts -o /tmp/overhead-gfx
 for kind in all tex circle rect text empty; do
   for f in 60 300; do perf stat -e instructions:u /tmp/overhead-canvas $kind $f; done
 done

@@ -1,7 +1,7 @@
 // postgres, over the protocol rather than over libpq.
 //
 // Not under `tests/conformance/` and not in `just conformance`'s lists, for the
-// reason `examples/gfx/` is not: it needs something the gate cannot have, and
+// reason `examples/raylib/` is not: it needs something the gate cannot have, and
 // here that is a server. `benchmarks/postgres/run.sh` starts one in docker and
 // is where this is exercised.
 //
