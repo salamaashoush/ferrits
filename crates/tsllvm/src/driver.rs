@@ -912,21 +912,31 @@ pub fn refusals(ir: &str, target: Option<&str>) {
 }
 
 /// The `ts_` helpers a unit defines, read off its own source: a line at
-/// column zero naming one with its parameter list is a definition, since a
-/// call is indented and a declaration lives in a header. That is the one
-/// place the two are joined, and joining them by the table would need each
-/// row to say which unit defines it, which nothing else wants to know.
+/// column zero naming one with its parameter list, whose body opens before
+/// any `;` does, since a call is indented and a declaration ends at its
+/// parameter list. That is the one place the two are joined, and joining
+/// them by the table would need each row to say which unit defines it,
+/// which nothing else wants to know.
+///
+/// The `;` is the half that was missing. `audio.c` declares
+/// `ts_queue_microtask` to call it, the declaration read as a definition,
+/// and every WebAssembly program that queued a microtask was refused as one
+/// using Web Audio.
 fn helpers_in(unit: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(unit) else { return Vec::new() };
     let mut out = Vec::new();
-    for line in text.lines() {
+    for (i, line) in text.lines().enumerate() {
         let Some(c) = line.chars().next() else { continue };
         if c.is_whitespace() || c == '#' || c == '/' || c == '}' {
             continue;
         }
         let Some(at) = line.find("ts_") else { continue };
         let name: String = line[at..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-        if line[at + name.len()..].starts_with('(') && !line.starts_with("static") {
+        if !line[at + name.len()..].starts_with('(') || line.starts_with("static") {
+            continue;
+        }
+        let rest = text.lines().skip(i).flat_map(str::chars).find(|c| *c == '{' || *c == ';');
+        if rest == Some('{') {
             out.push(name);
         }
     }
