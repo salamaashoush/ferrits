@@ -340,7 +340,7 @@ impl<'a> Builder<'a> {
         let assuming = std::cell::RefCell::default();
         let widened = std::cell::RefCell::default();
         let viewed = std::cell::RefCell::default();
-        let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true };
+        let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
         let mut candidates: Vec<(bool, u32, Ty)> = Vec::new();
         for i in 0..self.a.shapes.len() as u32 {
             let sh = &self.a.shapes[i as usize];

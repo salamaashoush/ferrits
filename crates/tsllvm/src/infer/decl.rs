@@ -3567,7 +3567,7 @@ impl<'a> Infer<'a> {
         if *a == Ty::Never {
             return true;
         }
-        self.compatible_strict(a, b)
+        self.extends_type(a, b)
     }
 
     /// Resolve a mapped value in the current key scope, applying its modifier

@@ -24,12 +24,21 @@ pub(crate) struct TypeRelation<'a> {
     /// *is*, a record of the entry or a layout of its own, is asked with
     /// this off, so that the answer is the pointer's and not a view's.
     pub no_views: bool,
+    /// A question about types rather than about a value that will cross: a
+    /// conditional type's `extends`. There everything is assignable to
+    /// `unknown`, as `tsc` has it, whether or not a value of it could be
+    /// boxed into one, and nothing is recorded as boxed or viewed, no value
+    /// being about to go anywhere.
+    pub type_level: bool,
 }
 
 impl TypeRelation<'_> {
     pub fn compatible(&self, got: &Ty, want: &Ty) -> bool {
+        if self.type_level && *want == Ty::Unknown {
+            return true;
+        }
         let compatible = self.compatible_types(got, want);
-        if compatible {
+        if compatible && !self.type_level {
             self.value_view(got, want);
             if matches!(want.inner(), Ty::Iface(_)) && !matches!(got.inner(), Ty::Iface(_)) {
                 // Erasing a witness boxes its original receiver, not the interface.

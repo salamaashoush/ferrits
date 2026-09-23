@@ -772,7 +772,7 @@ impl<'a> Builder<'a> {
                     let assuming = std::cell::RefCell::default();
                     let widened = std::cell::RefCell::default();
                     let viewed = std::cell::RefCell::default();
-                    let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true };
+                    let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
                     let plan: Vec<(Ty, Option<Ty>)> = from
                         .iter()
                         .map(|m| {
@@ -1224,7 +1224,7 @@ impl<'a> Builder<'a> {
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false };
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
             let mut sources = self.a.tagged_members(of).unwrap_or_default();
             if sources.contains(&Ty::Described) { sources.extend(self.a.described.iter().cloned()); }
             sources.retain(|source| *source != Ty::Described && relation.satisfies_view(source, shape));
@@ -1268,7 +1268,7 @@ impl<'a> Builder<'a> {
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false };
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
             self.a.described.iter().filter(|source| {
                 matches!(source, Ty::Fn(signature) if !crate::ty::fn_abi_same(signature, target, self.a.target))
                     && relation.compatible(source, &want)
@@ -1405,7 +1405,7 @@ impl<'a> Builder<'a> {
                 let assuming = std::cell::RefCell::default();
                 let widened = std::cell::RefCell::default();
                 let viewed = std::cell::RefCell::default();
-                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true };
+                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
                 members.iter().find(|m| relation.member_converts(ty, m)).cloned()
             })
     }
@@ -2000,7 +2000,7 @@ impl<'a> Builder<'a> {
                 let assuming = std::cell::RefCell::default();
                 let widened = std::cell::RefCell::default();
                 let viewed = std::cell::RefCell::default();
-                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true };
+                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
                 *source.inner() != Ty::Unknown && relation.compatible(&source, ty)
             };
             // The operations table proves the source type. Preserve ordinary

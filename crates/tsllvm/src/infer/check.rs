@@ -43,6 +43,7 @@ impl<'a> Infer<'a> {
             widened: &self.widened,
             viewed: &self.viewed,
             no_views: false,
+            type_level: false,
         }
     }
 
@@ -1003,6 +1004,15 @@ impl<'a> Infer<'a> {
     pub fn compatible_strict(&self, got: &Ty, want: &Ty) -> bool {
         let mut relation = self.type_relation();
         relation.no_views = true;
+        relation.compatible(got, want)
+    }
+
+    /// `A extends B` in a conditional type, which is asked of types and not
+    /// of a value about to be converted.
+    pub fn extends_type(&self, got: &Ty, want: &Ty) -> bool {
+        let mut relation = self.type_relation();
+        relation.no_views = true;
+        relation.type_level = true;
         relation.compatible(got, want)
     }
 
