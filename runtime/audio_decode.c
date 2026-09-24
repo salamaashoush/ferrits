@@ -15,6 +15,7 @@
 
 #include "audio.h"
 
+#include "audio_aac.h"
 #include "collections.h"
 #include "vendor/dr_libs/dr_flac.h"
 #include "vendor/dr_libs/dr_mp3.h"
@@ -46,7 +47,26 @@ typedef struct {
   int64_t cap;
   double rate;
   float *ch[AUDIO_MAX_CHANNELS];
+  // Where a page would decode the bytes and this cannot yet, which of the
+  // `UNBUILT` formats they are.
+  int32_t unbuilt;
 } Pcm;
+
+// Formats a page decodes that this does not yet, told apart so the
+// rejection can say which. The TypeScript side's `UNBUILT` is this list.
+static const char *const UNBUILT[] = {
+    NULL,        "QuickTime audio in Matroska", "HE-AAC",
+    "HE-AAC v2", "AAC Main",                    "AAC LTP",
+    "ER AAC",    "AAC coupling channels",       "AAC program config elements",
+    "AAC with 960-sample frames",
+};
+enum { UNBUILT_NONE = 0, UNBUILT_QUICKTIME = 1 };
+
+static int32_t unbuilt_named(const char *name) {
+  for (int32_t i = 1; name && i < (int32_t)(sizeof UNBUILT / sizeof *UNBUILT); i++)
+    if (strcmp(UNBUILT[i], name) == 0) return i;
+  return UNBUILT_NONE;
+}
 
 static void pcm_free(Pcm *p) {
   for (int32_t c = 0; c < AUDIO_MAX_CHANNELS; c++) free(p->ch[c]);
@@ -837,6 +857,10 @@ enum {
   EBML_BLOCK_GROUP = 0xA0,
   EBML_BLOCK = 0xA1,
   EBML_DISCARD_PADDING = 0x75A2,
+  EBML_BLOCK_DURATION = 0x9B,
+  EBML_DEFAULT_DURATION = 0x23E383,
+  EBML_TIMESTAMP_SCALE = 0x2AD7B1,
+  EBML_DURATION = 0x4489,
   EBML_CUES = 0x1C53BB6B,
   EBML_TAGS = 0x1254C367,
   EBML_INFO = 0x1549A966,
@@ -930,6 +954,7 @@ typedef struct {
   const uint8_t *private_data;
   size_t private_len;
   uint64_t delay_ns;
+  uint64_t default_duration_ns;
   double rate;
   double output_rate;
   uint64_t channels;
@@ -945,6 +970,9 @@ typedef struct {
 typedef struct {
   size_t at, len;
   int64_t discard_ns;
+  // What FFmpeg says the packet lasts, in `timestamp_scale` ticks: its share
+  // of the block's duration, or zero where the block has none.
+  int64_t duration;
 } WebmFrame;
 
 typedef struct {
@@ -958,6 +986,9 @@ typedef struct {
   WebmFrame *frames;
   int32_t count, room;
   int64_t discard_ns;
+  uint64_t timestamp_scale;
+  // The segment's `Duration` in ticks, zero where it has none.
+  double duration;
 } Webm;
 
 static void webm_free(Webm *w) {
@@ -966,7 +997,7 @@ static void webm_free(Webm *w) {
   free(w->restored_private);
 }
 
-static bool webm_frame(Webm *w, size_t at, size_t len, int64_t discard_ns) {
+static bool webm_frame(Webm *w, size_t at, size_t len, int64_t discard_ns, int64_t duration) {
   if (w->count == w->room) {
     int32_t room = w->room ? w->room * 2 : 64;
     WebmFrame *grown = realloc(w->frames, (size_t)room * sizeof *grown);
@@ -974,22 +1005,28 @@ static bool webm_frame(Webm *w, size_t at, size_t len, int64_t discard_ns) {
     w->frames = grown;
     w->room = room;
   }
-  w->frames[w->count++] = (WebmFrame){at, len, discard_ns};
+  w->frames[w->count++] = (WebmFrame){at, len, discard_ns, duration};
   return true;
 }
 
 // A block's frames, as its lacing lays them out: none, Xiph's, fixed, or
 // EBML's, whose sizes after the first are signed differences. Each frame
-// carries the block's padding, as each packet FFmpeg makes of a lace does.
-static bool webm_block(const uint8_t *b, size_t at, size_t end, Webm *w, int64_t discard_ns) {
+// carries the block's padding, as each packet FFmpeg makes of a lace does,
+// and its share of the block's duration, the track's default one per frame
+// where the block gives none.
+static bool webm_block(const uint8_t *b, size_t at, size_t end, Webm *w, int64_t discard_ns, uint64_t duration) {
   uint64_t track = 0;
   if (!ebml_vint(b, end, &at, &track, NULL, NULL) || at + 3 > end) return false;
   if (!w->found || track != w->track.number) return true;
   const uint8_t flags = b[at + 2];
   at += 3;
   const int32_t lacing = (flags >> 1) & 3;
+  const int32_t laces = lacing == 0 ? 1 : at < end ? b[at] + 1 : 1;
+  const uint64_t scale = w->timestamp_scale ? w->timestamp_scale : 1000000;
+  if (!duration && w->track.default_duration_ns) duration = w->track.default_duration_ns * (uint64_t)laces / scale;
+  if (duration > INT64_MAX) duration = INT64_MAX;
   if (lacing == 0) {
-    if (!webm_frame(w, at, end - at, discard_ns)) return false;
+    if (!webm_frame(w, at, end - at, discard_ns, (int64_t)duration)) return false;
   } else {
     if (at >= end) return false;
     const int32_t count = b[at++] + 1;
@@ -1030,7 +1067,8 @@ static bool webm_block(const uint8_t *b, size_t at, size_t end, Webm *w, int64_t
     if (at + total > end) return false;
     sizes[count - 1] = end - at - total;
     for (int32_t i = 0; i < count; i++) {
-      if (!webm_frame(w, at, sizes[i], discard_ns)) return false;
+      const int64_t share = (int64_t)(duration * (uint64_t)(i + 1) / (uint64_t)count - duration * (uint64_t)i / (uint64_t)count);
+      if (!webm_frame(w, at, sizes[i], discard_ns, share)) return false;
       at += sizes[i];
     }
   }
@@ -1099,6 +1137,7 @@ static void webm_track(const uint8_t *b, size_t at, size_t end, Webm *w) {
       }
       case EBML_CODEC_PRIVATE: t.private_data = p; t.private_len = (size_t)size; break;
       case EBML_CODEC_DELAY: t.delay_ns = ebml_uint(p, size); break;
+      case EBML_DEFAULT_DURATION: t.default_duration_ns = ebml_uint(p, size); break;
       case EBML_CONTENT_ENCODINGS: webm_encodings(b, at, at + (size_t)size, &t); break;
       case EBML_AUDIO: {
         size_t in = at;
@@ -1199,12 +1238,13 @@ static bool webm_read(const uint8_t *b, size_t n, Webm *w) {
           break;
         }
         if (cid == EBML_SIMPLE_BLOCK) {
-          if (!webm_block(b, in, in + (size_t)csize, w, 0)) return false;
+          if (!webm_block(b, in, in + (size_t)csize, w, 0, 0)) return false;
         } else if (cid == EBML_BLOCK_GROUP) {
           size_t g = in;
           const size_t gend = in + (size_t)csize;
           size_t block_at = 0, block_end = 0;
           int64_t discard = 0;
+          uint64_t duration = 0;
           while (g < gend) {
             uint32_t gid = 0;
             uint64_t gsize = 0;
@@ -1214,14 +1254,27 @@ static bool webm_read(const uint8_t *b, size_t n, Webm *w) {
               block_end = g + (size_t)gsize;
             } else if (gid == EBML_DISCARD_PADDING) {
               discard = ebml_sint(b + g, gsize);
+            } else if (gid == EBML_BLOCK_DURATION) {
+              duration = ebml_uint(b + g, gsize);
             }
             g += gsize;
           }
-          if (block_end && !webm_block(b, block_at, block_end, w, discard)) return false;
+          if (block_end && !webm_block(b, block_at, block_end, w, discard, duration)) return false;
         }
         in += csize;
       }
       at = unknown ? in : end;
+    } else if (id == EBML_INFO) {
+      size_t in = at;
+      while (in < end) {
+        uint32_t iid = 0;
+        uint64_t isize = 0;
+        if (!ebml_id(b, end, &in, &iid) || !ebml_vint(b, end, &in, &isize, NULL, NULL) || isize > end - in) break;
+        if (iid == EBML_TIMESTAMP_SCALE) w->timestamp_scale = ebml_uint(b + in, isize);
+        else if (iid == EBML_DURATION) w->duration = ebml_float(b + in, isize);
+        in += isize;
+      }
+      at = end;
     } else {
       at = end;
     }
@@ -1509,9 +1562,10 @@ static int64_t discard_buffer(Discard *d, Pcm *out, int64_t at, int64_t n, int64
 }
 
 // The helper over every buffer `out` holds, in order, closing it up.
-static void discard_all(Pcm *out, const Buffers *buffers, int64_t delay) {
+// Answers how many frames the last buffer it kept any of has left.
+static int64_t discard_all(Pcm *out, const Buffers *buffers, int64_t delay) {
   Discard d = {delay, delay, 0};
-  int64_t from = 0, to = 0;
+  int64_t from = 0, to = 0, last = 0;
   for (int32_t i = 0; i < buffers->count; i++) {
     const Buffer *b = &buffers->items[i];
     int64_t n = b->frames;
@@ -1519,10 +1573,13 @@ static void discard_all(Pcm *out, const Buffers *buffers, int64_t delay) {
     if (n <= 0) break;
     if (to != from)
       for (int32_t c = 0; c < out->channels; c++) memmove(out->ch[c] + to, out->ch[c] + from, (size_t)n * sizeof(float));
-    to += discard_buffer(&d, out, to, n, b->front, b->end, b->duration);
+    const int64_t kept = discard_buffer(&d, out, to, n, b->front, b->end, b->duration);
+    if (kept) last = kept;
+    to += kept;
     from += n;
   }
   out->frames = to;
+  return last;
 }
 
 // A packet's `DiscardPadding` as the side data FFmpeg writes of it, in
@@ -1537,6 +1594,62 @@ static void padding_of(int64_t discard_ns, int32_t rate, bool first, int64_t *fr
 // The helper's delay, `CodecDelay` at the rate FFmpeg gives the stream.
 static int64_t codec_delay(const Webm *w, int32_t rate) {
   return w->track.delay_ns ? ns_samples((int64_t)w->track.delay_ns, rate) : 0;
+}
+
+// ---- AAC --------------------------------------------------------------------------------------------
+//
+// Chrome gives FFmpeg's AAC decoder no delay of the codec's own, the
+// container's padding being all there is to take off, and then trims the
+// last buffer to what the last packet says it lasts
+// (`MaybeTrimAacFinalBuffer`): the packet's duration in rounded microseconds
+// against the buffer's in truncated ones, and failing that the file's
+// duration, where the container is not ADTS.
+
+static const int32_t AAC_RATES[16] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+                                      16000, 12000, 11025, 8000,  7350,  0,     0,     0};
+
+static int64_t mp4_rescale(int64_t v, int64_t mul, int64_t div);
+
+// One packet decoded onto `out`: the frames it made, or -1 where it did not
+// decode or changed the channels or the rate, either of which ends Chrome's
+// read with what came before it.
+static int64_t aac_append(AacDecoder *dec, const uint8_t *p, size_t len, Pcm *out) {
+  const int32_t got = tsi_aac_decode(dec, p, len);
+  if (got < 0) out->unbuilt = unbuilt_named(tsi_aac_unbuilt(dec));
+  if (got <= 0) return got;
+  const int32_t channels = tsi_aac_channels(dec), rate = tsi_aac_rate(dec);
+  if (!out->channels) {
+    if (channels < 1 || channels > AUDIO_MAX_CHANNELS) return -1;
+    out->channels = channels;
+    out->rate = rate;
+  } else if (channels != out->channels || rate != (int32_t)out->rate) {
+    return -1;
+  }
+  if (!pcm_reserve(out, out->frames + got)) return -1;
+  for (int32_t c = 0; c < channels; c++) memcpy(out->ch[c] + out->frames, tsi_aac_channel(dec, c), (size_t)got * sizeof(float));
+  out->frames += got;
+  return got;
+}
+
+// `MaybeTrimAacFinalBuffer` over the `last` frames `out` ends with, the last
+// packet having lasted `packet_us`, and the file `duration_us` where it is
+// known and the container is not ADTS, negative where not.
+static void aac_trim_final(Pcm *out, int64_t last, int64_t packet_us, int64_t duration_us) {
+  if (last <= 0) return;
+  const int32_t rate = (int32_t)out->rate;
+  if (packet_us > 0) {
+    const int64_t frame_us = last * 1000000 / rate;
+    if (packet_us < frame_us) {
+      const int64_t keep = (int64_t)floor((double)last * ((double)packet_us / (double)frame_us));
+      out->frames -= last - keep;
+      return;
+    }
+  }
+  if (duration_us < 0) return;
+  const int64_t expected = (int64_t)llround((double)duration_us / 1e6 * rate);
+  int64_t room = expected - (out->frames - last);
+  if (room < 0) room = 0;
+  if (last > room) out->frames -= last - room;
 }
 
 // ---- Matroska's codecs ------------------------------------------------------------------------------
@@ -1750,6 +1863,65 @@ static bool mka_mp3(const Webm *w, Pcm *out) {
   return ok && out->frames > 0;
 }
 
+// AAC with `CodecPrivate` as its configuration or, where there is none, the
+// two bytes FFmpeg makes of the codec id's profile, the track's rate and its
+// channels, and three more naming the output rate for `/SBR`. A packet
+// lasts its block's share of the block's duration or, with none, the frame
+// in whole ticks, rounded down.
+static bool mka_aac(const Webm *w, Pcm *out) {
+  const WebmTrack *t = &w->track;
+  uint8_t made[5];
+  const uint8_t *config = t->private_data;
+  size_t config_len = t->private_len;
+  if (!config_len) {
+    static const char *const PROFILES[3] = {"MAIN", "LC", "SSR"};
+    int32_t profile = 0;
+    while (profile < 3 && !strstr(t->codec, PROFILES[profile])) profile++;
+    int32_t index = 0;
+    while (index < 16 && AAC_RATES[index] != (int32_t)t->rate) index++;
+    made[0] = (uint8_t)((profile + 1) << 3 | (index & 0x0e) >> 1);
+    made[1] = (uint8_t)((index & 1) << 7 | (uint8_t)(t->channels << 3));
+    config_len = 2;
+    if (strstr(t->codec, "SBR")) {
+      index = 0;
+      while (index < 16 && AAC_RATES[index] != (int32_t)t->output_rate) index++;
+      made[2] = 0x56;
+      made[3] = 0xe5;
+      made[4] = (uint8_t)(0x80 | index << 3);
+      config_len = 5;
+    }
+    config = made;
+  }
+  AacDecoder *dec = tsi_aac_open(config, config_len, (int32_t)t->rate, (int32_t)t->channels);
+  if (!dec) return false;
+  Buffers buffers = {0};
+  bool ok = true, ended = true;
+  int64_t frame_size = 0, duration = 0;
+  for (int32_t i = 0; ok && i < w->count; i++) {
+    duration = w->frames[i].duration;
+    const int64_t got = aac_append(dec, w->base + w->frames[i].at, w->frames[i].len, out);
+    if (got < 0) {
+      ended = false;
+      break;
+    }
+    if (!got) continue;
+    if (!frame_size) frame_size = got;
+    int64_t front, end;
+    padding_of(w->frames[i].discard_ns, (int32_t)out->rate, i == 0, &front, &end);
+    ok = buffers_push(&buffers, got, front, end);
+  }
+  tsi_aac_close(dec);
+  if (ok && out->frames) {
+    const int64_t last = discard_all(out, &buffers, 0);
+    const int64_t scale = w->timestamp_scale ? (int64_t)w->timestamp_scale : 1000000;
+    if (!duration) duration = frame_size * 1000000000 / ((int64_t)out->rate * scale);
+    const int64_t duration_us = w->duration > 0 ? (int64_t)(w->duration * (double)scale * 1000 / 1000000) : -1;
+    if (ended) aac_trim_final(out, last, mp4_rescale(duration, scale, 1000), duration_us);
+  }
+  free(buffers.items);
+  return ok && out->frames > 0;
+}
+
 static bool decode_webm(const uint8_t *b, size_t n, Pcm *out) {
   Webm w = {0};
   bool ok = webm_read(b, n, &w) && w.count > 0;
@@ -1763,6 +1935,11 @@ static bool decode_webm(const uint8_t *b, size_t n, Pcm *out) {
       case MKA_PCM_BIG:
       case MKA_PCM_FLOAT: ok = mka_pcm_track(&w, mka_codec(&w.track), out); break;
       case MKA_ACM: ok = mka_acm(&w, out); break;
+      case MKA_AAC: ok = mka_aac(&w, out); break;
+      case MKA_QUICKTIME:
+        out->unbuilt = UNBUILT_QUICKTIME;
+        ok = false;
+        break;
       default: ok = false; break;
     }
   }
@@ -2615,7 +2792,7 @@ static bool mp4_vorbis(const Mp4 *m, const uint8_t *b, size_t n, Pcm *out) {
   int32_t count = 0;
   bool ok = frames && durations;
   for (int32_t i = 0; ok && i < m->count && mp4_in_file(&m->packets[i], n); i++)
-    frames[count++] = (WebmFrame){m->packets[i].at, m->packets[i].size, 0};
+    frames[count++] = (WebmFrame){m->packets[i].at, m->packets[i].size, 0, 0};
   int64_t total = 0;
   ok = ok && count > 0 && xiph_vorbis(m->track.config, m->track.config_len, b, frames, count, out, durations, &total);
   Buffers buffers = {0};
@@ -2660,6 +2837,39 @@ static bool mp4_pcm(const Mp4 *m, const uint8_t *b, size_t n, Pcm *out) {
   return ok && out->frames > 0;
 }
 
+// AAC from the decoder configuration `esds` carries, or from the sample
+// description's rate and channels where it carries none.
+static bool mp4_aac(const Mp4 *m, const uint8_t *b, size_t n, Pcm *out) {
+  const Mp4Track *t = &m->track;
+  AacDecoder *dec = tsi_aac_open(t->config, t->config_len, (int32_t)t->rate, t->channels);
+  if (!dec) return false;
+  Buffers buffers = {0};
+  bool ok = true, ended = true;
+  int64_t frame_size = 0, packet_us = 0;
+  for (int32_t i = 0; ok && i < m->count; i++) {
+    const Mp4Packet *p = &m->packets[i];
+    if (!mp4_in_file(p, n)) break;
+    packet_us = mp4_rescale(p->duration, 1000000, t->timescale);
+    const int64_t got = aac_append(dec, b + p->at, p->size, out);
+    if (got < 0) {
+      ended = false;
+      break;
+    }
+    if (!got) continue;
+    if (!frame_size) frame_size = got;
+    int64_t front, end, duration;
+    mp4_padding(m, i, frame_size, (int32_t)out->rate, &front, &end, &duration);
+    ok = buffers_push_packet(&buffers, got, front, end, duration);
+  }
+  tsi_aac_close(dec);
+  if (ok && out->frames) {
+    const int64_t last = discard_all(out, &buffers, 0);
+    if (ended) aac_trim_final(out, last, packet_us, m->duration > 0 ? mp4_rescale(m->duration, 1000000, t->timescale) : -1);
+  }
+  free(buffers.items);
+  return ok && out->frames > 0;
+}
+
 // Whether the bytes start as an ISO file or a QuickTime movie does: a box
 // FFmpeg's `mov_probe` knows at the top.
 static bool is_mp4(const uint8_t *b, size_t n) {
@@ -2680,11 +2890,60 @@ static bool decode_mp4(const uint8_t *b, size_t n, Pcm *out) {
       case MP4_OPUS: ok = mp4_opus(&m, b, n, out); break;
       case MP4_VORBIS: ok = mp4_vorbis(&m, b, n, out); break;
       case MP4_PCM: ok = mp4_pcm(&m, b, n, out); break;
+      case MP4_AAC: ok = mp4_aac(&m, b, n, out); break;
       default: ok = false; break;
     }
   }
   mp4_free(&m);
   return ok;
+}
+
+// ---- ADTS -------------------------------------------------------------------------------------------
+//
+// FFmpeg's `aac` demuxer: ID3v2 tags skipped wherever they sit and a frame
+// read by the length its header gives. Anything else between two frames the
+// parser behind the demuxer runs together with what follows it into one
+// packet, which does not decode, and a page keeps what came before. Every
+// frame is a packet whose duration is the decoder's frame, so Chrome's
+// last-buffer trim never takes anything.
+
+// An ID3v2 tag's whole length at `at`, footer and all, or zero.
+static size_t id3v2_len(const uint8_t *b, size_t n, size_t at) {
+  if (n - at < 10 || memcmp(b + at, "ID3", 3) != 0 || b[at + 3] == 0xff || b[at + 4] == 0xff) return 0;
+  if ((b[at + 6] | b[at + 7] | b[at + 8] | b[at + 9]) & 0x80) return 0;
+  const size_t len = (size_t)b[at + 6] << 21 | (size_t)b[at + 7] << 14 | (size_t)b[at + 8] << 7 | b[at + 9];
+  return 10 + len + (b[at + 5] & 0x10 ? 10 : 0);
+}
+
+static bool adts_sync(const uint8_t *b, size_t n, size_t at) {
+  return n - at >= 2 && b[at] == 0xff && (b[at + 1] & 0xf6) == 0xf0;
+}
+
+static bool is_adts(const uint8_t *b, size_t n) {
+  size_t at = 0;
+  for (size_t len; (len = id3v2_len(b, n, at)) && len <= n - at;) at += len;
+  return at < n && adts_sync(b, n, at) && n - at >= 7 && (((size_t)b[at + 3] & 3) << 11 | (size_t)b[at + 4] << 3 | b[at + 5] >> 5) >= 7;
+}
+
+static bool decode_adts(const uint8_t *b, size_t n, Pcm *out) {
+  AacDecoder *dec = tsi_aac_open(NULL, 0, 0, 0);
+  if (!dec) return false;
+  size_t at = 0;
+  while (at + 7 <= n) {
+    if (!adts_sync(b, n, at)) {
+      const size_t tag = id3v2_len(b, n, at);
+      if (!tag) break;
+      at += tag;
+      continue;
+    }
+    const size_t size = ((size_t)b[at + 3] & 3) << 11 | (size_t)b[at + 4] << 3 | b[at + 5] >> 5;
+    if (size < 7) break;
+    const size_t len = size < n - at ? size : n - at;
+    if (aac_append(dec, b + at, len, out) < 0) break;
+    at += len;
+  }
+  tsi_aac_close(dec);
+  return out->frames > 0;
 }
 
 // ---- media::SincResampler ---------------------------------------------------------------------------
@@ -2846,34 +3105,6 @@ typedef struct DecodeJob {
   struct DecodeJob *next;
 } DecodeJob;
 
-// Formats a page decodes that this does not yet, told apart so the
-// rejection can say which: AAC in whichever container carries it, and the
-// QuickTime sample descriptions Matroska can wrap. The numbers are the
-// TypeScript side's `UNBUILT` table's.
-enum { UNBUILT_NONE = 0, UNBUILT_AAC, UNBUILT_QUICKTIME };
-
-static int32_t unbuilt_format(const uint8_t *b, size_t n) {
-  if (n >= 4 && b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) {
-    Webm w = {0};
-    int32_t unbuilt = UNBUILT_NONE;
-    if (webm_read(b, n, &w)) {
-      const int32_t codec = mka_codec(&w.track);
-      if (codec == MKA_AAC) unbuilt = UNBUILT_AAC;
-      else if (codec == MKA_QUICKTIME) unbuilt = UNBUILT_QUICKTIME;
-    }
-    webm_free(&w);
-    return unbuilt;
-  }
-  if (is_mp4(b, n)) {
-    Mp4 m = {0};
-    const int32_t unbuilt = mp4_read(b, n, &m) && m.track.codec == MP4_AAC ? UNBUILT_AAC : UNBUILT_NONE;
-    mp4_free(&m);
-    return unbuilt;
-  }
-  if (n >= 2 && b[0] == 0xff && (b[1] & 0xf6) == 0xf0) return UNBUILT_AAC;
-  return UNBUILT_NONE;
-}
-
 // `AudioBus::CreateBySampleRateConverting` for one channel: `frames` of
 // `source` at `ratio` times the output's rate into `out`, as long as the
 // caller asks for.
@@ -2889,8 +3120,8 @@ void tsi_audio_resample(const float *source, int64_t frames, double ratio, float
 }
 
 // The decoded samples at `rate`, or NULL where the bytes are nothing Chrome
-// would decode either.
-AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate) {
+// would decode either, or are what `*unbuilt` names where it is not zero.
+AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate, int32_t *unbuilt) {
   Pcm pcm = {0};
   bool ok = false;
   if (n >= 12 && memcmp(b, "RIFF", 4) == 0) ok = decode_wav(b, n, &pcm);
@@ -2900,8 +3131,10 @@ AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate) {
   else if (n >= 36 && memcmp(b, "OggS", 4) == 0 && memcmp(b + 28, "OpusHead", 8) == 0) ok = decode_opus(b, n, &pcm);
   else if (n >= 4 && b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) ok = decode_webm(b, n, &pcm);
   else if (is_mp4(b, n)) ok = decode_mp4(b, n, &pcm);
+  else if (is_adts(b, n)) ok = decode_adts(b, n, &pcm);
   else if (is_mp3(b, n)) ok = decode_mp3(b, n, &pcm);
-  if (!ok || pcm.frames == 0 || pcm.channels < 1 || pcm.rate < MIN_RATE || pcm.rate > MAX_RATE) {
+  if (unbuilt) *unbuilt = pcm.unbuilt;
+  if (pcm.unbuilt || !ok || pcm.frames == 0 || pcm.channels < 1 || pcm.rate < MIN_RATE || pcm.rate > MAX_RATE) {
     pcm_free(&pcm);
     return NULL;
   }
@@ -2933,8 +3166,7 @@ static void decode_run(TsWork *w) {
   DecodeJob *job = tsi_work_record(DecodeJob, w);
   const uint8_t *b = (const uint8_t *)job->bytes->data;
   const size_t n = (size_t)job->bytes->len;
-  job->result = tsi_audio_decode_memory(b, n, job->rate);
-  if (!job->result) job->unbuilt = unbuilt_format(b, n);
+  job->result = tsi_audio_decode_memory(b, n, job->rate, &job->unbuilt);
 }
 
 static void decode_done(TsWork *w) {

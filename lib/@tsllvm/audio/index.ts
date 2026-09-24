@@ -229,7 +229,19 @@ const EVENT_PROCESSORERROR = 9;
 const EVENT_REGISTERED = 10;
 const EVENT_PROCESSORDONE = 11;
 
-const UNBUILT: (string | undefined)[] = [undefined, "AAC", "QuickTime audio in Matroska"];
+// `runtime/audio_decode.c`'s list of the same name, index for index.
+const UNBUILT: (string | undefined)[] = [
+  undefined,
+  "QuickTime audio in Matroska",
+  "HE-AAC",
+  "HE-AAC v2",
+  "AAC Main",
+  "AAC LTP",
+  "ER AAC",
+  "AAC coupling channels",
+  "AAC program config elements",
+  "AAC with 960-sample frames",
+];
 
 const STATE_SUSPENDED = 0;
 const STATE_RUNNING = 1;

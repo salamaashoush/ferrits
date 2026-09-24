@@ -512,6 +512,7 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("audio_wave.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("audio_reverb.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("audio_decode.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("audio_aac.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("audio_hrtf.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("audio_device.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("audio_worklet.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
@@ -617,14 +618,14 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 106] = [
+pub const RUNTIME_UNITS: [&str; 107] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
     // so a program that only makes an `AudioBuffer` links none of the engine,
     // and the device is one so an offline render links no SDL.
     "audio.c", "audio_data.c", "audio_param.c", "audio_nodes.c", "audio_wave.c", "audio_reverb.c",
-    "audio_decode.c", "audio_hrtf.c", "audio_device.c", "audio_worklet.c",
+    "audio_decode.c", "audio_aac.c", "audio_hrtf.c", "audio_device.c", "audio_worklet.c",
     "core.c", "cycle.c", "atomics.c", "text.c", "symbol.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "formdata.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "message.c", "http.c", "httpc.c", "fetch_web.c", "dom.c", "dom_api.c", "ws.c", "ws_web.c", "sse.c", "eventsource.c",

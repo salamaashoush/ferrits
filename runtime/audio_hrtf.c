@@ -295,7 +295,7 @@ static void interpolate_kernel(Build *b, const Kernel *k1, const Kernel *k2, flo
 }
 
 static bool build_database(HrtfDatabase *db) {
-  AudioData *all = tsi_audio_decode_memory(composite, sizeof composite, 44100.0f);
+  AudioData *all = tsi_audio_decode_memory(composite, sizeof composite, 44100.0f, NULL);
   if (!all || all->channels != 2 || all->length != (int64_t)RESPONSES * RESPONSE_FRAMES) {
     tsi_audio_data_release(all);
     return false;

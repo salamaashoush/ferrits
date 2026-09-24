@@ -560,7 +560,7 @@ struct AudioEngine {
 void tsi_audio_notice(AudioEngine *e, AudioNotice *n);
 // `decodeAudioData`'s decoder and Chrome's resampler, `audio_decode.c`, which
 // the HRTF database is read through as Chrome reads it.
-AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate);
+AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate, int32_t *unbuilt);
 void tsi_audio_resample(const float *source, int64_t frames, double ratio, float *out, int64_t out_frames);
 // `PannerNode`'s HRTF model, `audio_hrtf.c`.
 typedef struct AudioHrtf AudioHrtf;
