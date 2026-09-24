@@ -4032,14 +4032,9 @@ impl<'a> Infer<'a> {
                     for part in parts.iter() {
                         self.check_assign(sp.span, part, &want);
                     }
-                } else if let Some(e) = t.inner().clone().into_elem() {
-                    self.check_assign(sp.span, &e, &want);
                 } else {
-                    let shown = self.a.show(&t);
-                    self.err(
-                        sp.span,
-                        format!("a spread of `{shown}` is not an array or a tuple"),
-                    );
+                    let e = self.spread_arg(sp, &t);
+                    self.check_assign(sp.span, &e, &want);
                 }
                 continue;
             }
@@ -4205,7 +4200,17 @@ impl<'a> Infer<'a> {
             m.params_from.is_some() && !type_args.is_empty() && !matches!(t, Ty::Undef | Ty::Void)
         };
         let mut args: Vec<Ty> = Vec::new();
-        for e in c.arguments.iter().filter_map(|a| a.as_expression()) {
+        for arg in &c.arguments {
+            // A spread is typed for what it holds, which the builder reads,
+            // and is not a position a rule reads by index.
+            if let Argument::SpreadElement(sp) = arg {
+                let t = self.tc_expr(&sp.argument, None);
+                if !matches!(t.inner(), Ty::Tuple(_)) {
+                    self.spread_arg(sp, &t);
+                }
+                continue;
+            }
+            let Some(e) = arg.as_expression() else { continue };
             let shape = match m.params_from {
                 Some(rule) => rule(&args, &type_args),
                 None => want.clone(),
@@ -4602,9 +4607,8 @@ impl<'a> Infer<'a> {
                         // element, so what it has to be is a list of them.
                         if let Argument::SpreadElement(sp) = arg {
                             let t = self.tc_expr(&sp.argument, None);
-                            if !matches!(t.inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::Error) {
-                                let shown = self.a.show(&t);
-                                self.err(sp.span, format!("a spread of `{shown}` is not an array or a tuple"));
+                            if !matches!(t.inner(), Ty::Tuple(_)) {
+                                self.spread_arg(sp, &t);
                             }
                             continue;
                         }
@@ -4680,10 +4684,24 @@ impl<'a> Infer<'a> {
                         _ => None,
                     };
                     for a in &c.arguments {
-                        let Some(e) = a.as_expression() else {
-                            self.err(c.span, "spreading into `Array.of` is not supported");
+                        // A spread is its elements, the way it is in an
+                        // array literal.
+                        if let Argument::SpreadElement(sp) = a {
+                            let held = self.tc_expr(&sp.argument, None);
+                            let t = match held.inner() {
+                                Ty::Tuple(parts) => {
+                                    let parts = parts.clone();
+                                    self.tuple_walk(&parts, sp.span, "a spread")
+                                }
+                                _ => self.spread_arg(sp, &held),
+                            };
+                            match &inferred {
+                                Some(w) => self.check(sp.span, &t, w),
+                                None => inferred = Some(t),
+                            }
                             continue;
-                        };
+                        }
+                        let Some(e) = a.as_expression() else { continue };
                         let t = self.tc_expr(e, inferred.as_ref());
                         match &inferred {
                             Some(w) => self.check(e.span(), &t, w),
@@ -5602,6 +5620,27 @@ impl<'a> Infer<'a> {
             let drops_this = matches!(prop.as_str(), "call" | "apply")
                 && matches!(recv.inner(), Ty::Fn(_));
             for (i, arg) in c.arguments.iter().enumerate() {
+                // A spread stands for however many arguments it holds, so only
+                // a variadic member can take one, and what it holds has to be
+                // what the repeated last parameter is.
+                if let Argument::SpreadElement(sp) = arg {
+                    let want = sg.params.last().cloned().unwrap_or(Ty::Unknown);
+                    let t = self.tc_expr(&sp.argument, None);
+                    if !sg.variadic {
+                        self.err(
+                            sp.span,
+                            "a spread argument must either have a tuple type or be passed to a rest parameter",
+                        );
+                    } else if let Ty::Tuple(parts) = t.inner() {
+                        for part in parts.iter() {
+                            self.check_assign(sp.span, part, &want);
+                        }
+                    } else {
+                        let e = self.spread_arg(sp, &t);
+                        self.check_assign(sp.span, &e, &want);
+                    }
+                    continue;
+                }
                 let Some(e) = arg.as_expression() else { continue };
                 let prev = std::mem::replace(&mut self.this_dropped, drops_this && i == 0);
                 match sg.params.get(i) {
@@ -7334,17 +7373,13 @@ impl<'a> Infer<'a> {
                         // call where a rest parameter takes however many
                         // there turn out to be. `tc_sig_call` is what knows
                         // whether this landed in one.
-                        other => match other.clone().into_elem() {
-                            Some(e) => out.push(Flat::Rest(sp.span, e, t.minimum_len())),
-                            None => {
-                                let shown = self.a.show(other);
-                                self.err(
-                                    sp.span,
-                                    format!("a spread of `{shown}` is not an array or a tuple"),
-                                );
+                        _ => {
+                            let e = self.spread_arg(sp, &t);
+                            if matches!(e, Ty::Error) {
                                 return None;
                             }
-                        },
+                            out.push(Flat::Rest(sp.span, e, t.minimum_len()));
+                        }
                     }
                 }
                 other => match other.as_expression() {

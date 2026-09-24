@@ -77,7 +77,7 @@ impl<'a> Builder<'a> {
                     // spread into an arbitrary call is still refused; `push`
                     // is the one that has somewhere to put them one at a time.
                     if let Argument::SpreadElement(sp) = arg {
-                        self.append_spread(&sp.argument, &recv, elem, elem_repr, span)?;
+                        self.append_spread(sp, &recv, elem, elem_repr)?;
                         last = Some(());
                         continue;
                     }
@@ -99,25 +99,26 @@ impl<'a> Builder<'a> {
             // The same shape as `push`, at the other end. The runtime moves
             // the payload up and hands back the slot that opened at the front.
             "unshift" => {
-                let mut n = 0;
-                for arg in c.arguments.iter().rev() {
+                // The arguments run in the order written and go in from the
+                // last, which is what leaves them at the front in that order.
+                // A spread's count is known only when it runs, so with one
+                // they are gathered first and walked backwards.
+                if c.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_))) {
+                    let items = self.rest_array(c, 0, elem, elem_repr)?;
+                    self.unshift_all(&recv, items, elem, elem_repr);
+                    return Ok((RValue::Len(recv), Ty::Num, Repr::Int));
+                }
+                let mut values = Vec::new();
+                for arg in &c.arguments {
                     let Some(e) = arg.as_expression() else {
-                        return err(self.file, span, "spread arguments are not supported yet in the MIR builder");
+                        return err(self.file, span, "this argument form is not supported");
                     };
                     let (rv, t, r) = self.elem_as(e, elem, elem_repr)?;
-                    let v = self.materialise(rv, t, r);
-                    let slot = self.slot_temp(elem.clone(), elem_repr, &recv);
-                    let call = self.rt_call(
-                        "ts_array_unshift_slot",
-                        vec![recv.clone()],
-                        elem.clone(),
-                        elem_repr,
-                    );
-                    self.emit(StmtKind::Assign(Place::Local(slot), call));
-                    self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
-                    n += 1;
+                    values.push(self.materialise(rv, t, r));
                 }
-                let _ = n;
+                for v in values.into_iter().rev() {
+                    self.unshift_one(&recv, v, elem, elem_repr);
+                }
                 Ok((RValue::Len(recv), Ty::Num, Repr::Int))
             }
             "pop" | "shift" => {
@@ -1259,15 +1260,67 @@ impl<'a> Builder<'a> {
     ///
     /// Each element is read and stored the way one written out by hand is, so
     /// the counting is the one `rc.rs` already inserts for a store.
-    pub(in crate::build) fn walk_array_source(
-        &mut self, src: &'a Expression<'a>, span: Span,
+    /// `value` into the slot that opens at the front of `recv`.
+    fn unshift_one(&mut self, recv: &Operand, value: Operand, elem: &Ty, elem_repr: Repr) {
+        let slot = self.slot_temp(elem.clone(), elem_repr, recv);
+        let call = self.rt_call("ts_array_unshift_slot", vec![recv.clone()], elem.clone(), elem_repr);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(value)));
+    }
+
+    /// Every element of `items` onto the front of `recv`, the last first.
+    fn unshift_all(&mut self, recv: &Operand, items: Operand, elem: &Ty, elem_repr: Repr) {
+        let base = items.local().expect("gathered arguments are a local");
+        let idx = self.body.new_temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(idx), RValue::Len(items)));
+        let (head, body, exit) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Gt, Operand::Copy(Place::Local(idx)), Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body, else_: exit });
+        self.start(body);
+        self.emit(StmtKind::Assign(
+            Place::Local(idx),
+            RValue::Binary(BinOp::Sub, Operand::Copy(Place::Local(idx)), Operand::Const(Const::Int(1))),
+        ));
+        let item = self.into_temp(
+            RValue::Load(Place::Index { base, index: Box::new(Operand::Copy(Place::Local(idx))) }),
+            elem.clone(),
+            elem_repr,
+        );
+        self.unshift_one(recv, item, elem, elem_repr);
+        self.terminate(Term::Goto(head));
+        self.start(exit);
+    }
+
+    /// Every value a spread holds, in order: an array's elements, a tuple's,
+    /// or what any other iterable yields, gathered first as `[...x]` would be.
+    pub(in crate::build) fn walk_spread(
+        &mut self, sp: &'a SpreadElement<'a>,
         visit: impl FnMut(&mut Self, Operand, &Ty, Repr) -> R<()>,
     ) -> R<()> {
-        let (rv, sty, sr) = self.expr(src)?;
+        let (from, sty, _) = self.spread_source(sp)?;
+        self.walk_spread_value(from, &sty, sp.span, visit)
+    }
+
+    /// The same over a spread already evaluated by `spread_source`.
+    pub(in crate::build) fn walk_spread_value(
+        &mut self, from: Operand, sty: &Ty, span: Span,
+        mut visit: impl FnMut(&mut Self, Operand, &Ty, Repr) -> R<()>,
+    ) -> R<()> {
+        if let Ty::Tuple(items) = sty.inner().clone() {
+            return self.walk_tuple(&from, &items, |b, _, ty, load| {
+                let v = b.into_temp(load, ty.clone(), Repr::F64);
+                visit(b, v, ty, Repr::F64)
+            });
+        }
         let Some(selem) = sty.inner().clone().into_elem() else {
-            return err(self.file, span, "a spread of this is not an array");
+            return err(self.file, span, format!("a spread of `{sty}` is not supported yet in the MIR builder"));
         };
-        let from = self.materialise(rv, sty, sr);
         let selem_repr = self.elem_r(&selem);
         self.walk_array_value(from, &selem, selem_repr, visit)
     }
@@ -1327,10 +1380,9 @@ impl<'a> Builder<'a> {
         Ok(())
     }
     pub(in crate::build) fn append_spread(
-        &mut self, src: &'a Expression<'a>, recv: &Operand,
-        elem: &Ty, elem_repr: Repr, span: Span,
+        &mut self, sp: &'a SpreadElement<'a>, recv: &Operand, elem: &Ty, elem_repr: Repr,
     ) -> R<()> {
-        self.walk_array_source(src, span, |b, item, from, repr| {
+        self.walk_spread(sp, |b, item, from, repr| {
             let (rv, ty, repr) = b.convert(RValue::Use(item), from.clone(), repr, elem, elem_repr);
             let value = b.materialise(rv, ty, repr);
             b.push_array(recv, value, elem, repr);

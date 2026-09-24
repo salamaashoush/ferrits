@@ -485,34 +485,37 @@ impl<'a> Builder<'a> {
         for (i, arg) in arguments.iter().enumerate() {
             let later = self.rest_impure(arguments[i + 1..].iter().map(|a| a.as_expression()));
             if let Argument::SpreadElement(sp) = arg {
-                let ty = self.node_ty(sp.argument.node_id());
-                if matches!(ty.inner(), Ty::Array(_) | Ty::Arguments) {
-                    let Some(Ty::Array(elem)) = pack.rest else {
-                        return err(self.file, sp.span, "an array spread needs an array rest parameter");
-                    };
-                    if pack.index < pack.fixed {
-                        return err(self.file, sp.span, "an array spread cannot fill fixed parameters");
-                    }
-                    if pack.dynamic.is_some() {
-                        let least = pack.positions.0;
-                        pack.positions = (least, usize::MAX);
-                        self.walk_array_source(&sp.argument, span, |b, value, ty, repr| {
-                            pack.push_dynamic(b, value, ty, repr);
-                            Ok(())
-                        })?;
-                        pack.positions = (least, usize::MAX);
-                        continue;
-                    }
-                    let array = pack.array(self, elem);
-                    self.append_spread(&sp.argument, &array, elem, self.elem_r(elem), span)?;
+                let (src, ty, _) = self.spread_source(sp)?;
+                // A tuple's length is known here, so it fills parameters as
+                // if written out; anything else is walked into the rest.
+                if let Ty::Tuple(parts) = ty.inner() {
+                    pack.spread_tuple(self, src, parts, span)?;
                     continue;
                 }
-                let (rv, ty, repr) = self.expr(&sp.argument)?;
-                let tuple = self.materialise(rv, ty.clone(), repr);
-                let Ty::Tuple(parts) = ty.inner() else {
-                    return err(self.file, sp.span, "this spread needs a tuple or array");
+                let Some(Ty::Array(elem)) = pack.rest else {
+                    return err(self.file, sp.span, "an array spread needs an array rest parameter");
                 };
-                pack.spread_tuple(self, tuple, parts, span)?;
+                if pack.index < pack.fixed {
+                    return err(self.file, sp.span, "an array spread cannot fill fixed parameters");
+                }
+                if pack.dynamic.is_some() {
+                    let least = pack.positions.0;
+                    pack.positions = (least, usize::MAX);
+                    self.walk_spread_value(src, &ty, sp.span, |b, value, ty, repr| {
+                        pack.push_dynamic(b, value, ty, repr);
+                        Ok(())
+                    })?;
+                    pack.positions = (least, usize::MAX);
+                    continue;
+                }
+                let array = pack.array(self, elem);
+                let elem_repr = self.elem_r(elem);
+                self.walk_spread_value(src, &ty, sp.span, |b, item, from, repr| {
+                    let (rv, t, r) = b.convert(RValue::Use(item), from.clone(), repr, elem, elem_repr);
+                    let value = b.materialise(rv, t, r);
+                    b.push_array(&array, value, elem, r);
+                    Ok(())
+                })?;
             } else {
                 let Some(e) = arg.as_expression() else {
                     return err(self.file, span, "this argument form is not supported");
@@ -607,6 +610,54 @@ impl<'a> Builder<'a> {
             out.push(o);
         }
         Ok(out)
+    }
+
+    /// What a table member's helper is handed for `c`'s arguments. A spread
+    /// into a variadic helper is gathered into the array that helper takes,
+    /// since how many arguments it stands for is not known until it runs, so
+    /// the arguments before it come back as written and the array beside
+    /// them, for `with_rest` to put in its place.
+    pub(in crate::build) fn table_supplied(
+        &mut self, m: &crate::api::Member, c: &'a CallExpression<'a>, params: &[Ty], reprs: &[Repr],
+    ) -> R<(Vec<Operand>, Option<Operand>)> {
+        let from = match m.lower {
+            crate::api::Lower::Rt(_, spec) => spec.iter().find_map(|a| match a {
+                crate::api::Arg::RestFrom(i) => Some(*i),
+                _ => None,
+            }),
+            _ => None,
+        };
+        match from {
+            Some(from) if c.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_))) => {
+                let written = self.args_upto(c, from, params, reprs)?;
+                Ok((written, Some(self.rest_array(c, from, &Ty::Num, Repr::F64)?)))
+            }
+            _ => Ok((self.args_as(c, params, reprs)?, None)),
+        }
+    }
+
+    /// The arguments from the `from`-th on as one array of `elem`, which is
+    /// what a variadic helper takes: each written argument pushed, and each
+    /// spread walked in, so how many there are is decided when it runs.
+    pub(in crate::build) fn rest_array(
+        &mut self, c: &'a CallExpression<'a>, from: usize, elem: &Ty, elem_repr: Repr,
+    ) -> R<Operand> {
+        let ty = Ty::Array(Box::new(elem.clone()));
+        let out = self.growing_array(&ty, elem, elem_repr);
+        let array = Operand::Copy(Place::Local(out));
+        for arg in c.arguments.iter().skip(from) {
+            if let Argument::SpreadElement(sp) = arg {
+                self.append_spread(sp, &array, elem, elem_repr)?;
+                continue;
+            }
+            let Some(e) = arg.as_expression() else {
+                return err(self.file, c.span, "this argument form is not supported");
+            };
+            let (rv, t, r) = self.elem_as(e, elem, elem_repr)?;
+            let value = self.materialise(rv, t, r);
+            self.push_array(&array, value, elem, elem_repr);
+        }
+        Ok(array)
     }
 
     /// `args_as` for the first `n` of them, for a call whose tail belongs to
@@ -1983,10 +2034,14 @@ impl<'a> Builder<'a> {
                         return err(self.file, m.span, "`Array.of` here has no element type");
                     };
                     let elem_repr = self.elem_r(&elem);
+                    if c.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_))) {
+                        let array = self.rest_array(c, 0, &elem, elem_repr)?;
+                        return Ok((RValue::Use(array), ty, Repr::F64));
+                    }
                     let mut items = Vec::new();
                     for a in &c.arguments {
                         let Some(e) = a.as_expression() else {
-                            return err(self.file, m.span, "spreading into `Array.of` is not supported");
+                            return err(self.file, m.span, "this argument form is not supported");
                         };
                         let (rv, t, r) = self.elem_as(e, &elem, elem_repr)?;
                         let o = self.materialise(rv, t.clone(), r);
@@ -2118,9 +2173,14 @@ impl<'a> Builder<'a> {
                         // copy element by element rather than a
                         // snapshot: the load widens where the store
                         // does not.
+                        // An integer width copies exactly into either
+                        // payload; a float one needs the payload of doubles
+                        // the representation pass asked for.
                         Ty::TypedArray(p) => {
                             let elem = p.elem_ty();
-                            self.runtime_array(&elem, "Array.from", m.span)?;
+                            if p.is_float() {
+                                self.runtime_array(&elem, "Array.from", m.span)?;
+                            }
                             let er = self.elem_r(&elem);
                             let (size, _) = elem.layout(er, self.a.target);
                             let seed = self.rt_call(
@@ -2448,10 +2508,10 @@ impl<'a> Builder<'a> {
         // method half of this already said so and this half did not, which
         // meant a module member with a `Custom` lowering lifted every lambda
         // in its arguments twice and emitted two definitions of it.
-        let supplied = if matches!(m.lower, crate::api::Lower::Custom(_)) {
-            Vec::new()
+        let (supplied, rest) = if matches!(m.lower, crate::api::Lower::Custom(_)) {
+            (Vec::new(), None)
         } else {
-            self.args_as(c, &sig.params, &argr)?
+            self.table_supplied(m, c, &sig.params, &argr)?
         };
 
         match m.lower {
@@ -2464,8 +2524,9 @@ impl<'a> Builder<'a> {
                     return err(self.file, c.span, format!("the runtime has no `{name}`"));
                 };
                 let what = (module, member);
-                let args =
+                let mut args =
                     self.table_args(spec, &supplied, given, None, None, c.span, what, &ret)?;
+                with_rest(spec, &mut args, rest);
                 let rv = self.rt_call(rt.name, args, ret.clone(), ret_repr);
                 Ok((rv, ret, ret_repr))
             }
@@ -3307,7 +3368,7 @@ impl<'a> Builder<'a> {
         }
 
         let reprs = vec![Repr::F64; params.len()];
-        let args = self.args_as(c, &params, &reprs)?;
+        let (args, rest) = self.table_supplied(m, c, &params, &reprs)?;
         match m.lower {
             crate::api::Lower::Query(kind) => {
                 let value = self.graph.compilation.query(kind, &self.graph.units[self.file as usize].path, c).map_err(|msg| crate::infer::Error { file: self.file, span: c.span, msg })?;
@@ -3328,8 +3389,9 @@ impl<'a> Builder<'a> {
                     return err(self.file, c.span, format!("the runtime has no `{name}`"));
                 };
                 let what = (surface, prop);
-                let args =
+                let mut args =
                     self.table_args(spec, &args, given, None, None, c.span, what, &sig.ret)?;
+                with_rest(spec, &mut args, rest);
                 let ret = sig.ret;
                 let rv = self.rt_call(rt.name, args, ret.clone(), Repr::F64);
                 Ok(self.convert(rv, ret, Repr::F64, &ty, repr))
@@ -3905,4 +3967,13 @@ impl<'a> Builder<'a> {
         Some(self.into_temp(call, Ty::Bool, Repr::Int))
     }
 
+}
+
+/// The helper's rest array in place of the one `table_args` built from the
+/// arguments written out, where a spread made it one `table_supplied`
+/// gathered.
+fn with_rest(spec: &[crate::api::Arg], args: &mut [Operand], rest: Option<Operand>) {
+    if let (Some(rest), Some(at)) = (rest, spec.iter().position(|a| matches!(a, crate::api::Arg::RestFrom(_)))) {
+        args[at] = rest;
+    }
 }

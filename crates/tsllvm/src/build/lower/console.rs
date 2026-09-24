@@ -39,8 +39,7 @@ impl<'a> Builder<'a> {
         for (at, arg) in c.arguments.iter().enumerate() {
             let later = self.rest_impure(c.arguments[at + 1..].iter().map(|a| a.as_expression()));
             if let Argument::SpreadElement(spread) = arg {
-                let (rv, t, r) = self.expr(&spread.argument)?;
-                let o = self.materialise(rv, t.clone(), r);
+                let (o, t, _) = self.spread_source(spread)?;
                 values.push(match t.inner().clone() {
                     Ty::Tuple(items) => Logged::Tuple(o, items),
                     Ty::Array(elem) => Logged::Each(o, *elem),

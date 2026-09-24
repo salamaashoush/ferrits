@@ -167,6 +167,22 @@ impl<'a> Builder<'a> {
             }
         };
         let written = cx.call.arguments.len().saturating_sub(1);
+        // A spread stands for however many arguments it holds, so the count
+        // and the slots are packed as a direct call through the signature
+        // packs them rather than read off what is written.
+        if cx.call.arguments.iter().skip(1).any(|a| matches!(a, Argument::SpreadElement(_))) {
+            let reprs = vec![Repr::F64; sig.params.len()];
+            let packed =
+                self.lower_arguments(&cx.call.arguments[1..], cx.span, &sig.params, &reprs, sig.rest, false)?;
+            let mut args = packed.values;
+            self.pad_closure_args(&mut args, &sig.params);
+            if let Some(r) = receiver {
+                args.insert(0, r);
+            }
+            let ret = sig.ret.clone();
+            let rv = self.closure_call_n(Callee::Closure(recv), args, packed.count, ret.clone(), Repr::F64);
+            return Ok((rv, ret, Repr::F64));
+        }
         // A rest takes what is left as one array, which is what a direct call
         // through the same signature packs.
         if sig.rest {

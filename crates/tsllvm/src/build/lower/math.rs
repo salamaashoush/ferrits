@@ -173,8 +173,16 @@ pub fn custom<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     // call is compiled, which is why a spread into an arbitrary call is still
     // refused; these two reduce, so there is somewhere to put the elements one
     // at a time.
-    if matches!(cx.name(), "min" | "max") && cx.call.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_))) {
+    let spread = cx.call.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_)));
+    if spread && matches!(cx.name(), "min" | "max") {
         return spread_fold(b, cx.name(), &cx.call.arguments, &cx.ty, cx.repr, cx.span);
+    }
+    // The runtime's hypot over an array takes the reduction V8 takes for the
+    // count it finds, which a spread only decides when it runs.
+    if spread && cx.name() == "hypot" {
+        let array = b.rest_array(cx.call, 0, &Ty::Num, Repr::F64)?;
+        let rv = b.rt_call("ts_math_hypot", vec![array], Ty::Num, Repr::F64);
+        return Ok(b.convert(rv, Ty::Num, Repr::F64, &cx.ty, cx.repr));
     }
     let sig = cx.member.sig(&Ty::Void);
     let last = sig.params.last().cloned().unwrap_or(Ty::Num);
@@ -246,13 +254,12 @@ fn spread_fold<'a>(
             step(b, v);
             continue;
         };
-        let (rv, sty, sr) = b.expr(&sp.argument)?;
+        let (from, sty, _) = b.spread_source(sp)?;
         // A tuple's elements are known here, so they fold as if written out.
         if let Ty::Tuple(items) = sty.inner().clone() {
             if let Some(other) = items.iter().find(|t| !t.is_num()) {
                 return err(b.file, span, format!("`Math.{name}` spreads numbers, found `{other}`"));
             }
-            let from = b.materialise(rv, sty, sr);
             b.walk_tuple(&from, &items, |b, _, ty, load| {
                 let v = b.into_temp(load, ty.clone(), Repr::F64);
                 step(b, v);
@@ -266,7 +273,6 @@ fn spread_fold<'a>(
         if !elem.is_num() {
             return err(b.file, span, format!("`Math.{name}` spreads an array of numbers, found `{elem}`"));
         }
-        let from = b.materialise(rv, sty, sr);
         let Some(base) = from.local() else {
             return err(b.file, span, "this spread needs its array in a local");
         };

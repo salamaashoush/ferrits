@@ -78,6 +78,86 @@ impl<'a> Infer<'a> {
         walk
     }
 
+    /// What a spread of `t` hands over one value at a time: an array's or a
+    /// set's element, a typed array's number, a string's code points, a map's
+    /// entries, and what a generator or a class's own iteration member yields.
+    /// It is the walk `for...of` makes, refused by name where there is nothing
+    /// to walk or where each step would have to be awaited.
+    pub(super) fn spread_elem(&mut self, t: &Ty, span: Span) -> Ty {
+        match t.inner() {
+            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
+            Ty::TypedArray(p) => p.elem_ty(),
+            Ty::Str => Ty::Str,
+            Ty::Tuple(items) => {
+                let items = items.clone();
+                self.tuple_walk(&items, span, "a spread")
+            }
+            Ty::Map(k, v) => Ty::tuple(vec![(**k).clone(), (**v).clone()]),
+            // Segments spread as the records they hold, which is the same
+            // walk `for...of` makes over one.
+            Ty::Segments(word) => {
+                let name = if *word { "WordSegment" } else { "Segment" };
+                match crate::api::record::find(name) {
+                    Some(rec) => Ty::Shape(self.intern_shape((rec.fields)())),
+                    None => Ty::Error,
+                }
+            }
+            // A class of the program's own, spread by the same member
+            // `for...of` walks it with. There is no async half: a spread has
+            // nowhere to put an `await`, so a class with only the async member
+            // is refused by name rather than walked synchronously.
+            Ty::Class(c) => match self.a.iterator_method(c, false) {
+                Some((_, elem)) => elem,
+                None => {
+                    let why = if self.a.classes.get(c).is_some_and(|ci| {
+                        ci.methods.contains_key(crate::infer::ASYNC_ITERATOR)
+                    }) {
+                        ", whose only iteration member is \
+                         `[Symbol.asyncIterator]`, and a spread has nowhere \
+                         to await: collect it with `for await...of`"
+                    } else {
+                        ", which has no `[Symbol.iterator]`"
+                    };
+                    self.err(span, format!("cannot spread a `{c}`{why}"));
+                    Ty::Error
+                }
+            },
+            // An async generator hands over a promise per step, so there is no
+            // value to put in the array without awaiting one.
+            Ty::AsyncGen(_) => {
+                self.err(
+                    span,
+                    format!(
+                        "cannot spread a `{}`: each step is a promise, and \
+                         a spread has nowhere to await one",
+                        self.a.show(t.inner())
+                    ),
+                );
+                Ty::Num
+            }
+            other => {
+                self.err(span, format!("cannot spread a `{}`", self.a.show(other)));
+                Ty::Error
+            }
+        }
+    }
+
+    /// The element a spread argument hands a rest parameter one at a time.
+    /// An array is walked as it is; any other iterable is gathered into the
+    /// array `[...x]` would build, and the builder is told which element that
+    /// array holds.
+    pub(super) fn spread_arg(&mut self, sp: &SpreadElement<'a>, t: &Ty) -> Ty {
+        if let Some(e) = t.inner().clone().into_elem() {
+            return e;
+        }
+        if matches!(t.inner(), Ty::Error) {
+            return Ty::Error;
+        }
+        let e = self.spread_elem(t, sp.span);
+        self.a.spread_elems.insert(sp.argument.node_id(), e.clone());
+        e
+    }
+
 
     /// Positions that differ only as literals of one type are one type in
     /// memory, so a walk over them is their union: `["sine", "square"] as
@@ -1460,65 +1540,7 @@ impl<'a> Infer<'a> {
                         spread = true;
                         let t = self.tc_expr(&sp.argument, None);
                         minimum += t.minimum_len();
-                        let e = match t.inner() {
-                            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) | Ty::Gen(x) => (**x).clone(),
-                            Ty::TypedArray(p) => p.elem_ty(),
-                            Ty::Str => Ty::Str,
-                            Ty::Tuple(items) => {
-                                let items = items.clone();
-                                self.tuple_walk(&items, sp.span, "a spread")
-                            }
-                            Ty::Map(k, v) => Ty::tuple(vec![(**k).clone(), (**v).clone()]),
-                            // Segments spread as the records they hold, which
-                            // is the same walk `for...of` makes over one.
-                            Ty::Segments(word) => {
-                                let name = if *word { "WordSegment" } else { "Segment" };
-                                match crate::api::record::find(name) {
-                                    Some(rec) => Ty::Shape(self.intern_shape((rec.fields)())),
-                                    None => Ty::Error,
-                                }
-                            }
-                            // A class of the program's own, spread by the same
-                            // member `for...of` walks it with. There is no
-                            // async half: a spread has nowhere to put an
-                            // `await`, so a class with only the async member
-                            // is refused by name rather than walked
-                            // synchronously.
-                            Ty::Class(c) => match self.a.iterator_method(c, false) {
-                                Some((_, elem)) => elem,
-                                None => {
-                                    let why = if self.a.classes.get(c).is_some_and(|ci| {
-                                        ci.methods.contains_key(crate::infer::ASYNC_ITERATOR)
-                                    }) {
-                                        ", whose only iteration member is \
-                                         `[Symbol.asyncIterator]`, and a spread has nowhere \
-                                         to await: collect it with `for await...of`"
-                                    } else {
-                                        ", which has no `[Symbol.iterator]`"
-                                    };
-                                    self.err(sp.span, format!("cannot spread a `{c}`{why}"));
-                                    Ty::Error
-                                }
-                            },
-                            // An async generator hands over a promise per
-                            // step, so there is no value to put in the array
-                            // without awaiting one.
-                            Ty::AsyncGen(_) => {
-                                self.err(
-                                    sp.span,
-                                    format!(
-                                        "cannot spread a `{}`: each step is a promise, and \
-                                         a spread has nowhere to await one",
-                                        self.a.show(t.inner())
-                                    ),
-                                );
-                                Ty::Num
-                            }
-                            other => {
-                                self.err(sp.span, format!("cannot spread a `{}`", self.a.show(other)));
-                                Ty::Error
-                            }
-                        };
+                        let e = self.spread_elem(&t, sp.span);
                         match &inferred {
                             Some(w) if annotated => self.check(sp.span, &e, w),
                             Some(w) if !self.compatible(&e, w) => {

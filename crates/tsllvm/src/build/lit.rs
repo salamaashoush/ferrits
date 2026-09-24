@@ -826,128 +826,10 @@ impl<'a> Builder<'a> {
 
         // With a spread the length is not known until it is run, so the array
         // is grown as it goes.
-        let out = self.temp(ty.clone(), Repr::F64);
-        let (size, _) = elem.layout(elem_repr, self.a.target);
-        let seed = self.rt_call(
-            "ts_array_new",
-            vec![
-                Operand::Const(Const::Int(size as i64)),
-                Operand::Const(Const::Int(0)),
-                elem_ops_operand(&elem),
-            ],
-            ty.clone(),
-            Repr::F64,
-        );
-        self.emit(StmtKind::Assign(Place::Local(out), seed));
+        let out = self.growing_array(&ty, &elem, elem_repr);
         for el in &a.elements {
             match el {
-                ArrayExpressionElement::SpreadElement(sp) => {
-                    // A table, or one of the three views over it, is walked
-                    // straight into the array: one pass over the entries in
-                    // place rather than a snapshot copied a second time.
-                    if let Some((table, walk)) = crate::api::map::walked(&sp.argument)
-                        && let Some(cty) = self.node_ty_opt(table.node_id())
-                        && matches!(cty.inner(), Ty::Map(..) | Ty::Set(_))
-                    {
-                        let (rv, t, r) = self.expr(table)?;
-                        let recv = self.materialise(rv, t, r);
-                        self.spread_table(out, recv, &cty, walk, &elem, elem_repr, sp.span)?;
-                        continue;
-                    }
-                    let (rv, st, sr) = self.expr(&sp.argument)?;
-                    let src = self.materialise(rv, st.clone(), sr);
-                    let table_walk = match st.inner() {
-                        Ty::Map(..) => Some(Walk::Entries),
-                        Ty::Set(_) => Some(Walk::Keys),
-                        _ => None,
-                    };
-                    if let Some(walk) = table_walk {
-                        self.spread_table(out, src, &st, walk, &elem, elem_repr, sp.span)?;
-                        continue;
-                    }
-                    // A generator is drained a step at a time rather than
-                    // snapshotted first: it may be endless, and an array of
-                    // everything it will ever yield is not a thing to build on
-                    // the way to building one. A class of the program's own is
-                    // the same drain over the generator its iteration member
-                    // answers, so `[...r]` and `for (const v of r)` reach it
-                    // by one path.
-                    let iterator = match st.inner() {
-                        Ty::Gen(elem) => Some((src.clone(), (**elem).clone(), SyncIterator::Generator)),
-                        Ty::Iter(elem) => Some((src.clone(), (**elem).clone(), SyncIterator::Iterator)),
-                        Ty::Class(cname) => {
-                            let cname = cname.clone();
-                            match self.iteration_method(&src, &cname, false)? {
-                                Some((held, elem, ty)) => Some((held, elem, if matches!(ty, Ty::Iter(_)) { SyncIterator::Iterator } else { SyncIterator::Generator })),
-                                None => {
-                                    return err(
-                                        self.file,
-                                        sp.span,
-                                        format!("`{cname}` has no `[Symbol.iterator]` to spread"),
-                                    )
-                                }
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(iterator) = iterator {
-                        self.drain_iterator(out, iterator, &elem, elem_repr)?;
-                        continue;
-                    }
-                    // Spreading a string walks it by code point, which is what
-                    // the iterator protocol does; splitting on "" would give
-                    // UTF-16 code units instead and break outside the BMP.
-                    let src = if st.inner() == &Ty::Str {
-                        let chars = self.rt_call(
-                            "ts_str_chars",
-                            vec![src],
-                            Ty::Array(Box::new(Ty::Str)),
-                            Repr::F64,
-                        );
-                        self.materialise(chars, Ty::Array(Box::new(Ty::Str)), Repr::F64)
-                    } else if matches!(st.inner(), Ty::Array(_) | Ty::TypedArray(_)) {
-                        // A typed array is walked by index like any other, and
-                        // the load out of its payload is what widens a byte
-                        // into the `number` the destination holds.
-                        src
-                    } else if matches!(st.inner(), Ty::Iter(_)) {
-                        self.runtime_array(&elem, "spreading", sp.span)?;
-                        let arr = self.rt_call(
-                            "ts_iter_rest",
-                            vec![src],
-                            Ty::Array(elem.clone()),
-                            Repr::F64,
-                        );
-                        self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
-                    } else if matches!(st.inner(), Ty::Segments(_)) {
-                        // Spreading segments builds the same array `for...of`
-                        // walks, and the record's counting operations travel
-                        // as an argument for the same reason they do there.
-                        let ops = crate::build::elem_ops_operand(&elem);
-                        let arr = self.rt_call(
-                            "ts_intl_segments_all",
-                            vec![src, ops],
-                            Ty::Array(elem.clone()),
-                            Repr::F64,
-                        );
-                        self.materialise(arr, Ty::Array(elem.clone()), Repr::F64)
-                    } else if let Ty::Tuple(items) = st.inner().clone() {
-                        let array = Operand::Copy(Place::Local(out));
-                        self.walk_tuple(&src, &items, |b, _, ty, load| {
-                            let (rv, ty, repr) = b.convert(load, ty.clone(), Repr::F64, &elem, elem_repr);
-                            let value = b.materialise(rv, ty, repr);
-                            b.push_array(&array, value, &elem, repr);
-                            Ok(())
-                        })?;
-                        continue;
-                    } else {
-                        return err(self.file, 
-                            sp.span,
-                            format!("spreading {st} is not supported yet in the MIR builder"),
-                        );
-                    };
-                    self.append_all(out, src, &elem, elem_repr, sp.span)?;
-                }
+                ArrayExpressionElement::SpreadElement(sp) => self.spread_into(out, sp, &elem, elem_repr)?,
                 other => {
                     let Some(e) = other.as_expression() else {
                         return err(self.file, 
@@ -974,6 +856,127 @@ impl<'a> Builder<'a> {
             }
         }
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64))
+    }
+
+    /// An empty array of `elem` to push into, for a literal or a gathering
+    /// whose length is not known until it runs.
+    pub(in crate::build) fn growing_array(&mut self, ty: &Ty, elem: &Ty, elem_repr: Repr) -> LocalId {
+        let out = self.temp(ty.clone(), Repr::F64);
+        let (size, _) = elem.layout(elem_repr, self.a.target);
+        let seed = self.rt_call(
+            "ts_array_new",
+            vec![
+                Operand::Const(Const::Int(size as i64)),
+                Operand::Const(Const::Int(0)),
+                elem_ops_operand(elem),
+            ],
+            ty.clone(),
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), seed));
+        out
+    }
+
+    /// Everything a spread holds, pushed onto the array in `out` as `elem`.
+    fn spread_into(&mut self, out: LocalId, sp: &'a SpreadElement<'a>, elem: &Ty, elem_repr: Repr) -> R<()> {
+        // A table, or one of the three views over it, is walked straight into
+        // the array: one pass over the entries in place rather than a snapshot
+        // copied a second time.
+        if let Some((table, walk)) = crate::api::map::walked(&sp.argument)
+            && let Some(cty) = self.node_ty_opt(table.node_id())
+            && matches!(cty.inner(), Ty::Map(..) | Ty::Set(_))
+        {
+            let (rv, t, r) = self.expr(table)?;
+            let recv = self.materialise(rv, t, r);
+            return self.spread_table(out, recv, &cty, walk, elem, elem_repr, sp.span);
+        }
+        let (rv, st, sr) = self.expr(&sp.argument)?;
+        let src = self.materialise(rv, st.clone(), sr);
+        let table_walk = match st.inner() {
+            Ty::Map(..) => Some(Walk::Entries),
+            Ty::Set(_) => Some(Walk::Keys),
+            _ => None,
+        };
+        if let Some(walk) = table_walk {
+            return self.spread_table(out, src, &st, walk, elem, elem_repr, sp.span);
+        }
+        // A generator is drained a step at a time rather than snapshotted
+        // first: it may be endless, and an array of everything it will ever
+        // yield is not a thing to build on the way to building one. A class of
+        // the program's own is the same drain over the generator its iteration
+        // member answers, so `[...r]` and `for (const v of r)` reach it by one
+        // path.
+        let iterator = match st.inner() {
+            Ty::Gen(e) => Some((src.clone(), (**e).clone(), SyncIterator::Generator)),
+            Ty::Iter(e) => Some((src.clone(), (**e).clone(), SyncIterator::Iterator)),
+            Ty::Class(cname) => {
+                let cname = cname.clone();
+                match self.iteration_method(&src, &cname, false)? {
+                    Some((held, e, ty)) => Some((
+                        held,
+                        e,
+                        if matches!(ty, Ty::Iter(_)) { SyncIterator::Iterator } else { SyncIterator::Generator },
+                    )),
+                    None => {
+                        return err(self.file, sp.span, format!("`{cname}` has no `[Symbol.iterator]` to spread"));
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(iterator) = iterator {
+            return self.drain_iterator(out, iterator, elem, elem_repr);
+        }
+        // Spreading a string walks it by code point, which is what the
+        // iterator protocol does; splitting on "" would give UTF-16 code units
+        // instead and break outside the BMP.
+        let src = if st.inner() == &Ty::Str {
+            let chars = self.rt_call("ts_str_chars", vec![src], Ty::Array(Box::new(Ty::Str)), Repr::F64);
+            self.materialise(chars, Ty::Array(Box::new(Ty::Str)), Repr::F64)
+        } else if matches!(st.inner(), Ty::Array(_) | Ty::TypedArray(_)) {
+            // A typed array is walked by index like any other, and the load
+            // out of its payload is what widens a byte into the `number` the
+            // destination holds.
+            src
+        } else if matches!(st.inner(), Ty::Segments(_)) {
+            // Spreading segments builds the same array `for...of` walks, and
+            // the record's counting operations travel as an argument for the
+            // same reason they do there.
+            let ops = crate::build::elem_ops_operand(elem);
+            let arr = self.rt_call(
+                "ts_intl_segments_all",
+                vec![src, ops],
+                Ty::Array(Box::new(elem.clone())),
+                Repr::F64,
+            );
+            self.materialise(arr, Ty::Array(Box::new(elem.clone())), Repr::F64)
+        } else if let Ty::Tuple(items) = st.inner().clone() {
+            let array = Operand::Copy(Place::Local(out));
+            return self.walk_tuple(&src, &items, |b, _, ty, load| {
+                let (rv, ty, repr) = b.convert(load, ty.clone(), Repr::F64, elem, elem_repr);
+                let value = b.materialise(rv, ty, repr);
+                b.push_array(&array, value, elem, repr);
+                Ok(())
+            });
+        } else {
+            return err(self.file, sp.span, format!("spreading {st} is not supported yet in the MIR builder"));
+        };
+        self.append_all(out, src, elem, elem_repr, sp.span)
+    }
+
+    /// What a spread argument walks: the array or tuple it already is, or,
+    /// for any other iterable, the array `[...x]` would build, whose element
+    /// the checker recorded.
+    pub(in crate::build) fn spread_source(&mut self, sp: &'a SpreadElement<'a>) -> R<(Operand, Ty, Repr)> {
+        let Some(elem) = self.a.spread_elems.get(&sp.argument.node_id()).cloned() else {
+            let (rv, ty, repr) = self.expr(&sp.argument)?;
+            return Ok((self.materialise(rv, ty.clone(), repr), ty, repr));
+        };
+        let ty = Ty::Array(Box::new(elem.clone()));
+        let elem_repr = self.elem_r(&elem);
+        let out = self.growing_array(&ty, &elem, elem_repr);
+        self.spread_into(out, sp, &elem, elem_repr)?;
+        Ok((Operand::Copy(Place::Local(out)), ty, Repr::F64))
     }
 
     /// `[...m]`, `[...s]` and a spread of one of the three views: the walk

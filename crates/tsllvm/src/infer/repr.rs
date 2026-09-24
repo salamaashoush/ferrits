@@ -1418,14 +1418,27 @@ impl<'a> Infer<'a> {
             }
             Expression::UpdateExpression(u) => self.simple_target_repr(&u.argument),
             Expression::CallExpression(c) => {
+                self.rp_spreads(&c.arguments);
                 let r = self.rp_call(c);
                 let t = self.ty_at_opt(e.node_id());
                 if t.is_some_and(|t| Self::num_array(&t)) && !self.borrows_payload(e) {
                     self.demote_elem();
                 }
+                // `Array.from(floats, f)` copies the typed array into an
+                // array of numbers for `f` to read, whatever `f` answers, and
+                // a fraction does not survive an integer payload.
+                if let Expression::StaticMemberExpression(m) = &c.callee
+                    && m.property.name == "from"
+                    && matches!(&m.object, Expression::Identifier(id) if id.name == "Array")
+                    && let Some(src) = c.arguments.first().and_then(|a| a.as_expression())
+                    && matches!(self.ty_at_opt(src.node_id()).as_ref().map(Ty::inner), Some(Ty::TypedArray(p)) if p.is_float())
+                {
+                    self.demote_elem();
+                }
                 r
             }
             Expression::NewExpression(n) => {
+                self.rp_spreads(&n.arguments);
                 let cname = match &n.callee {
                     Expression::Identifier(id) => {
                         self.class_key(id.name.as_str()).cloned().unwrap_or_default()
@@ -1705,6 +1718,27 @@ impl<'a> Infer<'a> {
             self.demote_elem();
         }
         repr
+    }
+
+    /// What a call's spread arguments spread, which no path through a call
+    /// walks otherwise: `Math.max(...[1.5, 2.5])` had no representation for
+    /// either literal and built both as integers. A spread whose numbers are
+    /// not an array's lands in an array the call gathers them into, and
+    /// nothing proves them integral, so array elements stop being integers.
+    fn rp_spreads(&mut self, arguments: &'a [Argument<'a>]) {
+        for arg in arguments {
+            let Argument::SpreadElement(sp) = arg else { continue };
+            self.rp_expr(&sp.argument);
+            let integral = match self.ty_at_opt(sp.argument.node_id()).as_ref().map(Ty::inner) {
+                Some(Ty::Array(_) | Ty::Tuple(_) | Ty::Arguments | Ty::Str) => true,
+                Some(Ty::TypedArray(p)) => !p.is_float(),
+                Some(Ty::Set(e) | Ty::Iter(e) | Ty::Gen(e)) => !e.is_num(),
+                _ => false,
+            };
+            if !integral {
+                self.demote_elem();
+            }
+        }
     }
 
     fn rp_args(&mut self, c: &'a CallExpression<'a>) -> Repr {
