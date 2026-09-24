@@ -156,8 +156,30 @@ into one packet with the rest of the file. `tests/audio/decode_aac.ts` holds
 twenty-five files to Chrome 152; Main, LTP, pulses, coupling and 960-sample
 frames there are FFmpeg's LC with its bits rewritten, since no encoder here
 writes them, and the ISO/IEC 14496-26 conformance streams for each were
-measured against Chrome too. HE-AAC, HE-AAC v2 and the error-resilient
-object types are refused with a message naming them.
+measured against Chrome too. The error-resilient object types are refused
+with a message naming them.
+
+HE-AAC and HE-AAC v2 are spectral band replication and parametric stereo
+over that core, again with FFmpeg's choices. The QMF banks are DCT-IVs in
+FFmpeg's arrangement, whose downsampled synthesis sits half a sample from
+the standard's. The covariance, the high-band generator and the energy sums
+keep the lane order of FFmpeg's SSE kernels, because SBR's prediction and
+gains amplify a change in a sum's last bit: moving one bit in one analysis
+coefficient moved al_sbr_sr_44_2 by 3.5e-6. Parametric stereo is FFmpeg's
+full decoder rather than the baseline one, so 34 stereo bands, mixing
+procedure B and the phase parameters are built. It runs over 32 slots
+whether the frame has 30 or 32, and its hybrid analysis is FFmpeg's FMA3
+kernel on a machine with FMA3 and its SSE one otherwise, the choice the
+page makes on the same machine. Mono HE-AAC comes out as two channels of
+parametric stereo whether or not the stream carries any, which is FFmpeg's
+too. `tests/audio/decode_he_aac.ts` holds eleven files to Chrome at a
+tolerance of 5e-5, since FFmpeg's C build and its x86 build differ by as
+much as 1.4e-5 on them; this decoder is within 1.8e-6 of Chrome. libfdk-aac
+writes only baseline parametric stereo, so the eleventh is its HE-AAC v2
+with every frame's parametric stereo rewritten to reach each mode, each
+switch between them, a frame with none and one that overruns its extension.
+The conformance streams al_sbr_* and al_sbr_ps_* are within 8e-7 of FFmpeg
+but for two whose prediction is steep, at 4.6e-6 and 5.8e-6.
 
 The HRTF database is Chrome's `Composite.flac`, decoded and resampled the
 same way and built into 3840 kernels on a thread of its own the first time
@@ -334,16 +356,15 @@ every automation, `GainNode`,
 `PannerNode` with both models and the listener, the destination,
 `ScriptProcessorNode`, and `decodeAudioData` over WAV, FLAC, MP3, Ogg Vorbis,
 Ogg Opus, AAC in ADTS, and Matroska, WebM, MP4 and QuickTime with each codec a
-page decodes from them but HE-AAC and the error-resilient AAC object types.
+page decodes from them but the error-resilient AAC object types.
 
 A `ScriptProcessorNode` is Chrome's double buffer: the program's event is
 told on the loop when a buffer fills, an offline render waits for its
 answer and a realtime one does not, and the node is silent and says
 nothing unless the destination pulls it, which is Chrome's too.
 
-Next, in order: HE-AAC's spectral band replication and parametric stereo,
-then the error-resilient object types FFmpeg decodes, which reject with a
-message naming them until then; `startRendering(chunkSize)` and unbounded
+Next, in order: the error-resilient object types FFmpeg decodes, which
+reject with a message naming them until then; `startRendering(chunkSize)` and unbounded
 offline length. The media element
 and media stream
 nodes need an element and a stream this runtime does not have. The IDL
