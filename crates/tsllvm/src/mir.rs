@@ -176,13 +176,25 @@ pub fn uninitialised_reads(body: &Body) -> HashSet<LocalId> {
     for &p in &body.params { clear(&mut incoming[ENTRY as usize], p); }
     let mut reached = vec![false; body.blocks.len()];
     reached[ENTRY as usize] = true;
-    let mut work = vec![ENTRY];
-    while let Some(at) = work.pop() {
+    // Visited in reverse postorder, each block once for every time what
+    // reaches it grows. A stack visited a block once per path into it, and a
+    // function printing a wide layout is a long run of diamonds.
+    let order = body.rpo();
+    let mut rank = vec![usize::MAX; body.blocks.len()];
+    for (at, &b) in order.iter().enumerate() { rank[b as usize] = at; }
+    let written: Vec<Vec<LocalId>> = body.blocks.iter().map(|block| block.stmts.iter()
+        .filter_map(|stmt| match &stmt.kind {
+            StmtKind::Assign(Place::Local(l), _) => Some(*l),
+            _ => None,
+        })
+        .collect()).collect();
+    let mut work: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    work.insert(rank[ENTRY as usize]);
+    while let Some(first) = work.pop_first() {
+        let at = order[first];
         let block = &body.blocks[at as usize];
         let mut out = incoming[at as usize].clone();
-        for stmt in &block.stmts {
-            if let Some(l) = crate::rc::statement_effects(&stmt.kind).1 { clear(&mut out, l); }
-        }
+        for &l in &written[at as usize] { clear(&mut out, l); }
         for next in block.term.successors() {
             let mut edge = out.clone();
             if let Term::Call { ret, .. } | Term::Await { ret, .. } = &block.term
@@ -194,7 +206,10 @@ pub fn uninitialised_reads(body: &Body) -> HashSet<LocalId> {
                 changed |= *to | from != *to;
                 *to |= from;
             }
-            if changed { reached[next as usize] = true; work.push(next); }
+            if changed {
+                reached[next as usize] = true;
+                work.insert(rank[next as usize]);
+            }
         }
     }
     let mut result = HashSet::default();

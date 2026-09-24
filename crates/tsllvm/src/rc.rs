@@ -1046,22 +1046,22 @@ fn prune_unwind_edges(body: &mut Body) {
 /// meaning, and folding it back is what keeps the emitted IR identical to
 /// what it was before unwinding existed.
 fn fuse_calls(body: &mut Body) {
-    loop {
-        let preds = body.predecessors();
-        let mut fused = false;
-        for b in 0..body.blocks.len() as BlockId {
-            let Term::Call { func, args, dest, ret, unwind: None } = &body.blocks[b as usize].term
-            else {
-                continue;
-            };
+    // A chain of calls folds into its head in one visit, the block's new
+    // terminator being read again until it is not one that folds. Keeping
+    // `preds` true as terminators move is what lets one pass do it, where a
+    // pass per link of the longest chain was quadratic in a function that
+    // prints a wide layout.
+    let mut preds = body.predecessors();
+    for b in 0..body.blocks.len() as BlockId {
+        while let Term::Call { func, args, dest, ret, unwind: None } = &body.blocks[b as usize].term {
             let (ret, func, args, dest) = (*ret, func.clone(), args.clone(), dest.clone());
             if ret == b || preds.get(&ret).map(|p| p.len()) != Some(1) {
-                continue;
+                break;
             }
             // A pad is entered by the unwinder, so it is never the normal
             // continuation of anything and must not be folded into one.
             if body.blocks[ret as usize].catches {
-                continue;
+                break;
             }
             let call = RValue::Call { func, args };
             let span = body.blocks[b as usize].span;
@@ -1075,10 +1075,12 @@ fn fuse_calls(body: &mut Body) {
             blk.stmts.push(stmt);
             blk.stmts.extend(moved);
             blk.term = term;
-            fused = true;
-        }
-        if !fused {
-            return;
+            preds.remove(&ret);
+            for s in body.blocks[b as usize].term.successors() {
+                if let Some(from) = preds.get_mut(&s) {
+                    from.iter_mut().filter(|p| **p == ret).for_each(|p| *p = b);
+                }
+            }
         }
     }
 }
@@ -3191,24 +3193,68 @@ fn leaves_contents_alone(k: &StmtKind, named: &impl Fn(LocalId) -> bool) -> bool
 
 /// Every block that can reach itself.
 ///
-/// Reachability from each of a block's successors rather than a dominator
-/// tree, because what is being asked is only whether a statement runs more
-/// than once and there are a handful of global assignments to ask it about.
+/// Its strongly connected component holds another block, or it is its own
+/// successor. Tarjan's algorithm, iteratively, so the answer is one walk of the
+/// graph: a search from every block was quadratic, and a function printing a
+/// layout of seventy optional properties is thousands of blocks.
 pub(crate) fn blocks_on_a_cycle(body: &Body) -> HashSet<BlockId> {
+    let n = body.blocks.len();
+    let succ: Vec<Vec<BlockId>> = body.blocks.iter().map(|b| b.term.successors()).collect();
+    let mut index = vec![u32::MAX; n];
+    let mut low = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<BlockId> = Vec::new();
     let mut out = HashSet::default();
-    let n = body.blocks.len() as BlockId;
-    for b in 0..n {
-        let mut seen: HashSet<BlockId> = HashSet::default();
-        let mut stack: Vec<BlockId> = body.blocks[b as usize].term.successors();
-        while let Some(next) = stack.pop() {
-            if next == b {
-                out.insert(b);
-                break;
-            }
-            if !seen.insert(next) {
+    let mut next = 0u32;
+    for root in 0..n {
+        if index[root] != u32::MAX {
+            continue;
+        }
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root as BlockId);
+        on_stack[root] = true;
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        while let Some(&(v, i)) = work.last() {
+            if let Some(&w) = succ[v].get(i) {
+                if let Some(top) = work.last_mut() {
+                    top.1 += 1;
+                }
+                let w = w as usize;
+                if w >= n {
+                    continue;
+                }
+                if index[w] == u32::MAX {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w as BlockId);
+                    on_stack[w] = true;
+                    work.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
                 continue;
             }
-            stack.extend(body.blocks[next as usize].term.successors());
+            work.pop();
+            if let Some(&(parent, _)) = work.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if low[v] != index[v] {
+                continue;
+            }
+            let mut members = Vec::new();
+            while let Some(w) = stack.pop() {
+                on_stack[w as usize] = false;
+                members.push(w);
+                if w as usize == v {
+                    break;
+                }
+            }
+            if members.len() > 1 || succ[v].contains(&(v as BlockId)) {
+                out.extend(members);
+            }
         }
     }
     out

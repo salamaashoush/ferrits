@@ -126,9 +126,12 @@ pub(super) fn run(body: &mut Body) {
         }
         if let Some(local) = crate::rc::terminator_writes(&block.term) { writes[local as usize] += 1; }
     }
+    // A header off every cycle has no region, and asking `region` of each
+    // branch in a long straight function was a walk of every block per branch.
+    let cycles = crate::rc::blocks_on_a_cycle(body);
     let mut processed = HashSet::default();
     for header in 0..count as BlockId {
-        if !reachable.contains(&header) || processed.contains(&header)
+        if !reachable.contains(&header) || processed.contains(&header) || !cycles.contains(&header)
             || !matches!(body.blocks[header as usize].term, Term::If { .. })
         { continue; }
         let Some(blocks) = region(body, header) else { continue; };
