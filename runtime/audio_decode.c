@@ -111,7 +111,79 @@ static uint32_t le32(const uint8_t *p) {
 
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
+// The PCM decoders of FFmpeg's that Chrome allows, by the codec's name.
+typedef enum { PCM_U8, PCM_S16LE, PCM_S16BE, PCM_S24LE, PCM_S24BE, PCM_S32LE, PCM_F32LE, PCM_ALAW, PCM_MULAW } PcmFormat;
+
+static int32_t pcm_width(PcmFormat f) {
+  switch (f) {
+    case PCM_U8: case PCM_ALAW: case PCM_MULAW: return 1;
+    case PCM_S16LE: case PCM_S16BE: return 2;
+    case PCM_S24LE: case PCM_S24BE: return 3;
+    case PCM_S32LE: case PCM_F32LE: return 4;
+  }
+  return 0;
+}
+
+static float pcm_sample(PcmFormat f, const uint8_t *s) {
+  switch (f) {
+    case PCM_U8: return from_u8(s[0]);
+    case PCM_S16LE: return from_s16((int16_t)le16(s));
+    case PCM_S16BE: return from_s16((int16_t)(uint16_t)(s[0] << 8 | s[1]));
+    // FFmpeg's 24-bit decoders widen into the top of 32 bits.
+    case PCM_S24LE: return from_s32((int32_t)((uint32_t)s[0] << 8 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 24));
+    case PCM_S24BE: return from_s32((int32_t)((uint32_t)s[2] << 8 | (uint32_t)s[1] << 16 | (uint32_t)s[0] << 24));
+    case PCM_S32LE: return from_s32((int32_t)le32(s));
+    case PCM_F32LE: {
+      const uint32_t w = le32(s);
+      float v;
+      memcpy(&v, &w, sizeof v);
+      return v;
+    }
+    case PCM_ALAW: return from_s16(alaw_to_s16(s[0]));
+    case PCM_MULAW: return from_s16(ulaw_to_s16(s[0]));
+  }
+  return 0;
+}
+
+// `frames` interleaved frames `stride` bytes apart onto the end of `out`.
+static bool pcm_append(Pcm *out, PcmFormat f, const uint8_t *p, int64_t frames, size_t stride) {
+  if (!pcm_reserve(out, out->frames + frames)) return false;
+  const int32_t width = pcm_width(f);
+  for (int64_t i = 0; i < frames; i++) {
+    const uint8_t *frame = p + (size_t)i * stride;
+    for (int32_t c = 0; c < out->channels; c++) out->ch[c][out->frames + i] = pcm_sample(f, frame + c * width);
+  }
+  out->frames += frames;
+  return true;
+}
+
 enum { WAV_PCM = 1, WAV_FLOAT = 3, WAV_ALAW = 6, WAV_ULAW = 7, WAV_EXTENSIBLE = 0xfffe };
+
+// A `WAVEFORMATEX` tag and sample width as `ff_wav_codec_get_id` names the
+// decoder, where Chrome allows that decoder.
+static bool wave_format(int32_t format, int32_t bits, PcmFormat *out) {
+  switch (format) {
+    case WAV_PCM:
+      if (bits == 8) *out = PCM_U8;
+      else if (bits == 16) *out = PCM_S16LE;
+      else if (bits == 24) *out = PCM_S24LE;
+      else if (bits == 32) *out = PCM_S32LE;
+      else return false;
+      return true;
+    case WAV_FLOAT:
+      // FFmpeg's `pcm_f64le` answers doubles, which Chrome has no sample
+      // format for, so a 64-bit file does not decode in a page either.
+      if (bits != 32) return false;
+      *out = PCM_F32LE;
+      return true;
+    case WAV_ALAW:
+    case WAV_ULAW:
+      if (bits != 8) return false;
+      *out = format == WAV_ALAW ? PCM_ALAW : PCM_MULAW;
+      return true;
+    default: return false;
+  }
+}
 
 // `WAVE_FORMAT_EXTENSIBLE`, read as FFmpeg's `parse_waveformatex` reads it:
 // the format is the subformat GUID's first four bytes where the other twelve
@@ -164,58 +236,12 @@ static bool decode_wav(const uint8_t *b, size_t n, Pcm *out) {
     if (step > avail) return false;
     at += 8 + step;
   }
-  if (!data || channels < 1 || channels > AUDIO_MAX_CHANNELS || align <= 0) return false;
-  int32_t width = 0;
-  switch (format) {
-    case WAV_PCM:
-      if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return false;
-      width = bits / 8;
-      break;
-    case WAV_FLOAT:
-      // FFmpeg's `pcm_f64le` answers doubles, which Chrome has no sample
-      // format for, so a 64-bit file does not decode in a page either.
-      if (bits != 32) return false;
-      width = 4;
-      break;
-    case WAV_ALAW:
-    case WAV_ULAW:
-      if (bits != 8) return false;
-      width = 1;
-      break;
-    default: return false;
-  }
-  if (align < width * channels) return false;
-  const int64_t frames = (int64_t)(size / (size_t)align);
+  PcmFormat pcm;
+  if (!data || channels < 1 || channels > AUDIO_MAX_CHANNELS || align <= 0 || !wave_format(format, bits, &pcm)) return false;
+  if (align < pcm_width(pcm) * channels) return false;
   out->channels = channels;
   out->rate = rate;
-  if (!pcm_reserve(out, frames)) return false;
-  for (int64_t f = 0; f < frames; f++) {
-    const uint8_t *frame = data + (size_t)f * (size_t)align;
-    for (int32_t c = 0; c < channels; c++) {
-      const uint8_t *s = frame + c * width;
-      float v;
-      if (format == WAV_FLOAT) {
-        uint32_t w = le32(s);
-        memcpy(&v, &w, sizeof v);
-      } else if (format == WAV_ALAW) {
-        v = from_s16(alaw_to_s16(s[0]));
-      } else if (format == WAV_ULAW) {
-        v = from_s16(ulaw_to_s16(s[0]));
-      } else if (bits == 8) {
-        v = from_u8(s[0]);
-      } else if (bits == 16) {
-        v = from_s16((int16_t)le16(s));
-      } else if (bits == 24) {
-        // FFmpeg's `pcm_s24le` widens into the top of 32 bits.
-        v = from_s32((int32_t)((uint32_t)s[0] << 8 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 24));
-      } else {
-        v = from_s32((int32_t)le32(s));
-      }
-      out->ch[c][f] = v;
-    }
-  }
-  out->frames = frames;
-  return true;
+  return pcm_append(out, pcm, data, (int64_t)(size / (size_t)align), (size_t)align);
 }
 
 // ---- FLAC -------------------------------------------------------------------------------------------
@@ -658,35 +684,25 @@ static const uint8_t VORBIS_ORDER[8][8] = {
     {0}, {0, 1}, {0, 2, 1}, {0, 1, 2, 3}, {0, 2, 1, 3, 4}, {0, 2, 1, 5, 3, 4}, {0, 2, 1, 6, 5, 3, 4}, {0, 2, 1, 7, 5, 6, 3, 4},
 };
 
-static bool decode_opus(const uint8_t *b, size_t n, Pcm *out) {
-  OggStream s = {0};
-  bool ok = ogg_packets(b, n, &s) && s.count >= 3;
-  const uint8_t *head = ok ? s.bytes + s.packets[0].at : NULL;
-  const size_t head_len = ok ? s.packets[0].len : 0;
-  if (!ok || head_len < 19 || memcmp(head, "OpusHead", 8) != 0 || (head[8] & 0xf0) != 0) {
-    ogg_stream_free(&s);
-    return false;
-  }
+// A multistream decoder for an `OpusHead`, opened as FFmpeg's wrapper opens
+// one: the header's channels and mapping, family one's reordered, and its
+// output gain set on the decoder.
+static OpusMSDecoder *opus_open(const uint8_t *head, size_t head_len, int32_t *channels_out, int32_t *pre_skip_out) {
+  if (head_len < 19 || memcmp(head, "OpusHead", 8) != 0 || (head[8] & 0xf0) != 0) return NULL;
   const int32_t channels = head[9];
-  const int32_t pre_skip = (int32_t)le16(head + 10);
   const int16_t gain = (int16_t)le16(head + 16);
   const int32_t family = head[18];
   int32_t streams = 1, coupled = channels > 1 ? 1 : 0;
   uint8_t mapping[255] = {0, 1};
   if (family != 0) {
-    if (head_len < (size_t)21 + (size_t)channels) ok = false;
-    else {
-      streams = head[19];
-      coupled = head[20];
-      memcpy(mapping, head + 21, (size_t)channels);
-    }
+    if (head_len < (size_t)21 + (size_t)channels) return NULL;
+    streams = head[19];
+    coupled = head[20];
+    memcpy(mapping, head + 21, (size_t)channels);
   } else if (channels > 2) {
-    ok = false;
+    return NULL;
   }
-  if (!ok || channels < 1 || channels > AUDIO_MAX_CHANNELS) {
-    ogg_stream_free(&s);
-    return false;
-  }
+  if (channels < 1 || channels > AUDIO_MAX_CHANNELS) return NULL;
   if (family == 1 && channels > 2 && channels <= 8) {
     uint8_t reordered[8];
     for (int32_t c = 0; c < channels; c++) reordered[c] = mapping[VORBIS_ORDER[channels - 1][c]];
@@ -695,14 +711,60 @@ static bool decode_opus(const uint8_t *b, size_t n, Pcm *out) {
   int err = 0;
   OpusMSDecoder *dec = opus_multistream_decoder_create(48000, channels, streams, coupled, mapping, &err);
   if (!dec || err != OPUS_OK) {
+    if (dec) opus_multistream_decoder_destroy(dec);
+    return NULL;
+  }
+  if (gain) opus_multistream_decoder_ctl(dec, OPUS_SET_GAIN(gain));
+  *channels_out = channels;
+  *pre_skip_out = (int32_t)le16(head + 10);
+  return dec;
+}
+
+// One packet decoded onto the end of `out`, through `frame`, which holds the
+// longest packet Opus has. A packet the decoder refuses adds nothing.
+static bool opus_append(OpusMSDecoder *dec, const uint8_t *p, size_t len, float *frame, Pcm *out) {
+  if (len > INT32_MAX) return true;
+  const int got = opus_multistream_decode_float(dec, p, (opus_int32)len, frame, 5760, 0);
+  if (got <= 0) return true;
+  if (!pcm_reserve(out, out->frames + got)) return false;
+  for (int32_t c = 0; c < out->channels; c++) {
+    float *dst = out->ch[c] + out->frames;
+    for (int f = 0; f < got; f++) dst[f] = frame[(size_t)f * (size_t)out->channels + (size_t)c];
+  }
+  out->frames += got;
+  return true;
+}
+
+// `front` frames off the start and `back` off the end, where there are that
+// many; what is left of them where there are not.
+static void pcm_trim(Pcm *out, int64_t front, int64_t back) {
+  if (front < 0) front = 0;
+  if (back < 0) back = 0;
+  if (front > out->frames) front = out->frames;
+  int64_t keep = out->frames - front - back;
+  if (keep < 0) keep = 0;
+  if (front > 0) {
+    for (int32_t c = 0; c < out->channels; c++) memmove(out->ch[c], out->ch[c] + front, (size_t)keep * sizeof(float));
+  }
+  out->frames = keep;
+}
+
+static bool decode_opus(const uint8_t *b, size_t n, Pcm *out) {
+  OggStream s = {0};
+  if (!ogg_packets(b, n, &s) || s.count < 3) {
     ogg_stream_free(&s);
     return false;
   }
-  if (gain) opus_multistream_decoder_ctl(dec, OPUS_SET_GAIN(gain));
+  int32_t channels = 0, pre_skip = 0;
+  OpusMSDecoder *dec = opus_open(s.bytes + s.packets[0].at, s.packets[0].len, &channels, &pre_skip);
+  if (!dec) {
+    ogg_stream_free(&s);
+    return false;
+  }
   out->channels = channels;
   out->rate = 48000;
   float *frame = malloc((size_t)5760 * (size_t)channels * sizeof(float));
-  ok = frame != NULL;
+  bool ok = frame != NULL;
 
   // The stream's start, from the packets that complete on the first data
   // page, and the running total the end-of-stream page is measured against.
@@ -723,37 +785,966 @@ static bool decode_opus(const uint8_t *b, size_t n, Pcm *out) {
     const uint8_t *p = s.bytes + s.packets[i].at;
     const size_t len = s.packets[i].len;
     const int32_t duration = opus_frames(p, len);
-    if (duration < 0 || len > INT32_MAX) continue;
+    if (duration < 0) continue;
     dts += duration;
     if (s.packets[i].eos) {
       int64_t skip = dts - s.packets[i].granule + pre_skip;
       if (skip > duration) skip = duration;
       trim = skip > 0 ? skip : 0;
     }
-    const int got = opus_multistream_decode_float(dec, p, (opus_int32)len, frame, 5760, 0);
-    if (got < 0) continue;
-    if (!pcm_reserve(out, out->frames + got)) {
-      ok = false;
-      break;
-    }
-    for (int32_t c = 0; c < channels; c++) {
-      float *dst = out->ch[c] + out->frames;
-      for (int f = 0; f < got; f++) dst[f] = frame[(size_t)f * (size_t)channels + (size_t)c];
-    }
-    out->frames += got;
+    ok = opus_append(dec, p, len, frame, out);
   }
   free(frame);
   opus_multistream_decoder_destroy(dec);
   ogg_stream_free(&s);
   if (!ok) return false;
-  int64_t keep = out->frames - pre_skip - trim;
-  if (keep < 0) keep = 0;
-  const int64_t drop = out->frames - keep < pre_skip ? out->frames - keep : pre_skip;
-  if (drop > 0) {
-    for (int32_t c = 0; c < channels; c++) memmove(out->ch[c], out->ch[c] + drop, (size_t)keep * sizeof(float));
-  }
-  out->frames = keep;
+  pcm_trim(out, pre_skip, trim);
   return true;
+}
+
+// ---- Matroska ---------------------------------------------------------------------------------------
+//
+// Matroska and WebM as FFmpeg's `matroskadec.c` reads them for Chrome: the
+// first audio track, and every frame of every block however the block laces
+// them, each carrying its block's `DiscardPadding`. Of the content encodings
+// Chromium's FFmpeg undoes only header stripping; a frame compressed any
+// other way, or encrypted, reaches the decoder as the bytes it is, and a page
+// decodes those bytes as though they were audio.
+
+enum {
+  EBML_SEGMENT = 0x18538067,
+  EBML_TRACKS = 0x1654AE6B,
+  EBML_TRACK = 0xAE,
+  EBML_TRACK_NUMBER = 0xD7,
+  EBML_TRACK_TYPE = 0x83,
+  EBML_CODEC_ID = 0x86,
+  EBML_CODEC_PRIVATE = 0x63A2,
+  EBML_CODEC_DELAY = 0x56AA,
+  EBML_AUDIO = 0xE1,
+  EBML_RATE = 0xB5,
+  EBML_OUTPUT_RATE = 0x78B5,
+  EBML_CHANNELS = 0x9F,
+  EBML_BIT_DEPTH = 0x6264,
+  EBML_CONTENT_ENCODINGS = 0x6D80,
+  EBML_CONTENT_ENCODING = 0x6240,
+  EBML_ENCODING_SCOPE = 0x5032,
+  EBML_ENCODING_TYPE = 0x5033,
+  EBML_COMPRESSION = 0x5034,
+  EBML_COMPRESSION_ALGO = 0x4254,
+  EBML_COMPRESSION_SETTINGS = 0x4255,
+  EBML_CLUSTER = 0x1F43B675,
+  EBML_SIMPLE_BLOCK = 0xA3,
+  EBML_BLOCK_GROUP = 0xA0,
+  EBML_BLOCK = 0xA1,
+  EBML_DISCARD_PADDING = 0x75A2,
+  EBML_CUES = 0x1C53BB6B,
+  EBML_TAGS = 0x1254C367,
+  EBML_INFO = 0x1549A966,
+  EBML_SEEK_HEAD = 0x114D9B74,
+  EBML_CHAPTERS = 0x1043A770,
+  EBML_ATTACHMENTS = 0x1941A469,
+};
+
+// An element's id, its marker kept, which is how the ids above are written.
+static bool ebml_id(const uint8_t *b, size_t end, size_t *at, uint32_t *id) {
+  if (*at >= end) return false;
+  const uint8_t first = b[*at];
+  int32_t len = first & 0x80 ? 1 : first & 0x40 ? 2 : first & 0x20 ? 3 : first & 0x10 ? 4 : 0;
+  if (!len || *at + (size_t)len > end) return false;
+  uint32_t v = 0;
+  for (int32_t i = 0; i < len; i++) v = v << 8 | b[*at + (size_t)i];
+  *id = v;
+  *at += (size_t)len;
+  return true;
+}
+
+// A size or a lacing number, its marker taken off. Every bit set is the
+// unknown size a live stream writes, which `unknown` says.
+static bool ebml_vint(const uint8_t *b, size_t end, size_t *at, uint64_t *value, int32_t *width, bool *unknown) {
+  if (*at >= end) return false;
+  const uint8_t first = b[*at];
+  int32_t len = 1;
+  uint8_t mask = 0x80;
+  while (len <= 8 && !(first & mask)) {
+    mask >>= 1;
+    len++;
+  }
+  if (len > 8 || *at + (size_t)len > end) return false;
+  uint64_t v = first & (uint8_t)(mask - 1);
+  bool all = v == (uint64_t)(mask - 1);
+  for (int32_t i = 1; i < len; i++) {
+    v = v << 8 | b[*at + (size_t)i];
+    all = all && b[*at + (size_t)i] == 0xff;
+  }
+  *value = v;
+  if (width) *width = len;
+  if (unknown) *unknown = all;
+  *at += (size_t)len;
+  return true;
+}
+
+static uint64_t ebml_uint(const uint8_t *p, uint64_t len) {
+  uint64_t v = 0;
+  for (uint64_t i = 0; i < len && i < 8; i++) v = v << 8 | p[i];
+  return v;
+}
+
+static int64_t ebml_sint(const uint8_t *p, uint64_t len) {
+  if (len == 0 || len > 8) return 0;
+  uint64_t v = ebml_uint(p, len);
+  const uint64_t sign = (uint64_t)1 << (len * 8 - 1);
+  return (v & sign) && len < 8 ? (int64_t)(v | ~(sign * 2 - 1)) : (int64_t)v;
+}
+
+static double ebml_float(const uint8_t *p, uint64_t len) {
+  if (len == 4) {
+    uint32_t bits = (uint32_t)ebml_uint(p, 4);
+    float f;
+    memcpy(&f, &bits, sizeof f);
+    return (double)f;
+  }
+  if (len == 8) {
+    uint64_t bits = ebml_uint(p, 8);
+    double d;
+    memcpy(&d, &bits, sizeof d);
+    return d;
+  }
+  return 0;
+}
+
+// Whether an id is one of the segment's own children, which is where a
+// cluster of unknown size ends.
+static bool ebml_top_level(uint32_t id) {
+  switch (id) {
+    case EBML_CLUSTER: case EBML_CUES: case EBML_TAGS: case EBML_INFO: case EBML_TRACKS:
+    case EBML_SEEK_HEAD: case EBML_CHAPTERS: case EBML_ATTACHMENTS: return true;
+    default: return false;
+  }
+}
+
+typedef struct {
+  uint64_t number;
+  uint64_t type;
+  char codec[32];
+  bool has_codec;
+  const uint8_t *private_data;
+  size_t private_len;
+  uint64_t delay_ns;
+  double rate;
+  double output_rate;
+  uint64_t channels;
+  uint64_t bit_depth;
+  int32_t encodings;
+  uint64_t encoding_type;
+  uint64_t encoding_scope;
+  uint64_t compression;
+  const uint8_t *strip;
+  size_t strip_len;
+} WebmTrack;
+
+typedef struct {
+  size_t at, len;
+  int64_t discard_ns;
+} WebmFrame;
+
+typedef struct {
+  WebmTrack track;
+  bool found;
+  // What the frames' offsets are into: the file, or a copy of the frames
+  // with their stripped header put back.
+  const uint8_t *base;
+  uint8_t *restored;
+  uint8_t *restored_private;
+  WebmFrame *frames;
+  int32_t count, room;
+  int64_t discard_ns;
+} Webm;
+
+static void webm_free(Webm *w) {
+  free(w->frames);
+  free(w->restored);
+  free(w->restored_private);
+}
+
+static bool webm_frame(Webm *w, size_t at, size_t len, int64_t discard_ns) {
+  if (w->count == w->room) {
+    int32_t room = w->room ? w->room * 2 : 64;
+    WebmFrame *grown = realloc(w->frames, (size_t)room * sizeof *grown);
+    if (!grown) return false;
+    w->frames = grown;
+    w->room = room;
+  }
+  w->frames[w->count++] = (WebmFrame){at, len, discard_ns};
+  return true;
+}
+
+// A block's frames, as its lacing lays them out: none, Xiph's, fixed, or
+// EBML's, whose sizes after the first are signed differences. Each frame
+// carries the block's padding, as each packet FFmpeg makes of a lace does.
+static bool webm_block(const uint8_t *b, size_t at, size_t end, Webm *w, int64_t discard_ns) {
+  uint64_t track = 0;
+  if (!ebml_vint(b, end, &at, &track, NULL, NULL) || at + 3 > end) return false;
+  if (!w->found || track != w->track.number) return true;
+  const uint8_t flags = b[at + 2];
+  at += 3;
+  const int32_t lacing = (flags >> 1) & 3;
+  if (lacing == 0) {
+    if (!webm_frame(w, at, end - at, discard_ns)) return false;
+  } else {
+    if (at >= end) return false;
+    const int32_t count = b[at++] + 1;
+    size_t sizes[256];
+    size_t total = 0;
+    if (lacing == 1) {
+      for (int32_t i = 0; i < count - 1; i++) {
+        size_t size = 0;
+        for (;;) {
+          if (at >= end) return false;
+          const uint8_t v = b[at++];
+          size += v;
+          if (v != 255) break;
+        }
+        sizes[i] = size;
+        total += size;
+      }
+    } else if (lacing == 3) {
+      uint64_t first = 0;
+      if (!ebml_vint(b, end, &at, &first, NULL, NULL)) return false;
+      sizes[0] = (size_t)first;
+      total = sizes[0];
+      for (int32_t i = 1; i < count - 1; i++) {
+        uint64_t raw = 0;
+        int32_t width = 0;
+        if (!ebml_vint(b, end, &at, &raw, &width, NULL)) return false;
+        const int64_t bias = ((int64_t)1 << (7 * width - 1)) - 1;
+        const int64_t size = (int64_t)sizes[i - 1] + (int64_t)raw - bias;
+        if (size < 0) return false;
+        sizes[i] = (size_t)size;
+        total += sizes[i];
+      }
+    } else {
+      const size_t each = (end - at) / (size_t)count;
+      for (int32_t i = 0; i < count - 1; i++) sizes[i] = each;
+      total = each * (size_t)(count - 1);
+    }
+    if (at + total > end) return false;
+    sizes[count - 1] = end - at - total;
+    for (int32_t i = 0; i < count; i++) {
+      if (!webm_frame(w, at, sizes[i], discard_ns)) return false;
+      at += sizes[i];
+    }
+  }
+  if (discard_ns) w->discard_ns = discard_ns;
+  return true;
+}
+
+// `ContentEncodings`, of which FFmpeg applies one and ignores the element
+// where there are more.
+static void webm_encodings(const uint8_t *b, size_t at, size_t end, WebmTrack *t) {
+  while (at < end) {
+    uint32_t id = 0;
+    uint64_t size = 0;
+    if (!ebml_id(b, end, &at, &id) || !ebml_vint(b, end, &at, &size, NULL, NULL) || size > end - at) return;
+    if (id == EBML_CONTENT_ENCODING && t->encodings++ == 0) {
+      size_t in = at;
+      const size_t stop = at + (size_t)size;
+      while (in < stop) {
+        uint32_t eid = 0;
+        uint64_t esize = 0;
+        if (!ebml_id(b, stop, &in, &eid) || !ebml_vint(b, stop, &in, &esize, NULL, NULL) || esize > stop - in) break;
+        if (eid == EBML_ENCODING_SCOPE) t->encoding_scope = ebml_uint(b + in, esize);
+        else if (eid == EBML_ENCODING_TYPE) t->encoding_type = ebml_uint(b + in, esize);
+        else if (eid == EBML_COMPRESSION) {
+          size_t c = in;
+          const size_t cstop = in + (size_t)esize;
+          while (c < cstop) {
+            uint32_t cid = 0;
+            uint64_t csize = 0;
+            if (!ebml_id(b, cstop, &c, &cid) || !ebml_vint(b, cstop, &c, &csize, NULL, NULL) || csize > cstop - c) break;
+            if (cid == EBML_COMPRESSION_ALGO) t->compression = ebml_uint(b + c, csize);
+            else if (cid == EBML_COMPRESSION_SETTINGS) {
+              t->strip = b + c;
+              t->strip_len = (size_t)csize;
+            }
+            c += csize;
+          }
+        }
+        in += esize;
+      }
+    }
+    at += size;
+  }
+}
+
+// A `TrackEntry` with the defaults FFmpeg's syntax table gives what it
+// leaves out: 8000 Hz, one channel, and an encoding that is zlib over the
+// frames.
+static void webm_track(const uint8_t *b, size_t at, size_t end, Webm *w) {
+  WebmTrack t = {.rate = 8000.0, .channels = 1, .encoding_scope = 1};
+  while (at < end) {
+    uint32_t id = 0;
+    uint64_t size = 0;
+    bool unknown = false;
+    if (!ebml_id(b, end, &at, &id) || !ebml_vint(b, end, &at, &size, NULL, &unknown) || unknown || size > end - at) return;
+    const uint8_t *p = b + at;
+    switch (id) {
+      case EBML_TRACK_NUMBER: t.number = ebml_uint(p, size); break;
+      case EBML_TRACK_TYPE: t.type = ebml_uint(p, size); break;
+      case EBML_CODEC_ID: {
+        const size_t len = size < sizeof t.codec - 1 ? (size_t)size : sizeof t.codec - 1;
+        memcpy(t.codec, p, len);
+        t.codec[len] = 0;
+        t.has_codec = true;
+        break;
+      }
+      case EBML_CODEC_PRIVATE: t.private_data = p; t.private_len = (size_t)size; break;
+      case EBML_CODEC_DELAY: t.delay_ns = ebml_uint(p, size); break;
+      case EBML_CONTENT_ENCODINGS: webm_encodings(b, at, at + (size_t)size, &t); break;
+      case EBML_AUDIO: {
+        size_t in = at;
+        while (in < at + size) {
+          uint32_t aid = 0;
+          uint64_t asize = 0;
+          if (!ebml_id(b, at + size, &in, &aid) || !ebml_vint(b, at + size, &in, &asize, NULL, NULL) || asize > at + size - in) break;
+          if (aid == EBML_RATE) t.rate = ebml_float(b + in, asize);
+          else if (aid == EBML_OUTPUT_RATE) t.output_rate = ebml_float(b + in, asize);
+          else if (aid == EBML_CHANNELS) t.channels = ebml_uint(b + in, asize);
+          else if (aid == EBML_BIT_DEPTH) t.bit_depth = ebml_uint(b + in, asize);
+          in += asize;
+        }
+        break;
+      }
+      default: break;
+    }
+    at += size;
+  }
+  // FFmpeg passes over a track with no codec, or an audio track whose codec
+  // is not an audio one, and Chrome takes the first audio stream left.
+  if (t.type == 2 && t.has_codec && t.codec[0] == 'A' && !w->found) {
+    if (t.rate < 0 || t.rate > INT32_MAX || isnan(t.rate)) t.rate = 8000;
+    if (t.output_rate == 0) t.output_rate = t.rate;
+    w->track = t;
+    w->found = true;
+  }
+}
+
+// Header stripping put back: the settings' bytes before every frame and,
+// where its scope says so, before `CodecPrivate`.
+static bool webm_restore(Webm *w, const uint8_t *b) {
+  w->base = b;
+  WebmTrack *t = &w->track;
+  if (t->encodings != 1 || t->encoding_type != 0 || t->compression != 3 || !t->strip_len) return true;
+  if ((t->encoding_scope & 2) && t->private_len) {
+    w->restored_private = malloc(t->strip_len + t->private_len);
+    if (!w->restored_private) return false;
+    memcpy(w->restored_private, t->strip, t->strip_len);
+    memcpy(w->restored_private + t->strip_len, t->private_data, t->private_len);
+    t->private_data = w->restored_private;
+    t->private_len += t->strip_len;
+  }
+  if (!(t->encoding_scope & 1)) return true;
+  size_t total = 0;
+  for (int32_t i = 0; i < w->count; i++) total += t->strip_len + w->frames[i].len;
+  w->restored = malloc(total ? total : 1);
+  if (!w->restored) return false;
+  size_t at = 0;
+  for (int32_t i = 0; i < w->count; i++) {
+    memcpy(w->restored + at, t->strip, t->strip_len);
+    memcpy(w->restored + at + t->strip_len, b + w->frames[i].at, w->frames[i].len);
+    w->frames[i].at = at;
+    w->frames[i].len += t->strip_len;
+    at += w->frames[i].len;
+  }
+  w->base = w->restored;
+  return true;
+}
+
+static bool webm_read(const uint8_t *b, size_t n, Webm *w) {
+  size_t at = 0;
+  uint32_t id = 0;
+  uint64_t size = 0;
+  bool unknown = false;
+  // The EBML header, then the segment, whose size may be unknown.
+  if (!ebml_id(b, n, &at, &id) || id != 0x1A45DFA3 || !ebml_vint(b, n, &at, &size, NULL, NULL) || size > n - at) return false;
+  at += size;
+  if (!ebml_id(b, n, &at, &id) || id != EBML_SEGMENT || !ebml_vint(b, n, &at, &size, NULL, &unknown)) return false;
+  const size_t segment_end = unknown || size > n - at ? n : at + (size_t)size;
+  while (at < segment_end) {
+    if (!ebml_id(b, segment_end, &at, &id) || !ebml_vint(b, segment_end, &at, &size, NULL, &unknown)) break;
+    const size_t end = unknown || size > segment_end - at ? segment_end : at + (size_t)size;
+    if (id == EBML_TRACKS) {
+      size_t in = at;
+      while (in < end) {
+        uint32_t tid = 0;
+        uint64_t tsize = 0;
+        if (!ebml_id(b, end, &in, &tid) || !ebml_vint(b, end, &in, &tsize, NULL, NULL) || tsize > end - in) break;
+        if (tid == EBML_TRACK) webm_track(b, in, in + (size_t)tsize, w);
+        in += tsize;
+      }
+      at = end;
+    } else if (id == EBML_CLUSTER) {
+      size_t in = at;
+      while (in < end) {
+        const size_t element = in;
+        uint32_t cid = 0;
+        uint64_t csize = 0;
+        bool cunknown = false;
+        if (!ebml_id(b, end, &in, &cid)) break;
+        if (unknown && ebml_top_level(cid)) {
+          in = element;
+          break;
+        }
+        if (!ebml_vint(b, end, &in, &csize, NULL, &cunknown) || cunknown || csize > end - in) {
+          in = end;
+          break;
+        }
+        if (cid == EBML_SIMPLE_BLOCK) {
+          if (!webm_block(b, in, in + (size_t)csize, w, 0)) return false;
+        } else if (cid == EBML_BLOCK_GROUP) {
+          size_t g = in;
+          const size_t gend = in + (size_t)csize;
+          size_t block_at = 0, block_end = 0;
+          int64_t discard = 0;
+          while (g < gend) {
+            uint32_t gid = 0;
+            uint64_t gsize = 0;
+            if (!ebml_id(b, gend, &g, &gid) || !ebml_vint(b, gend, &g, &gsize, NULL, NULL) || gsize > gend - g) break;
+            if (gid == EBML_BLOCK) {
+              block_at = g;
+              block_end = g + (size_t)gsize;
+            } else if (gid == EBML_DISCARD_PADDING) {
+              discard = ebml_sint(b + g, gsize);
+            }
+            g += gsize;
+          }
+          if (block_end && !webm_block(b, block_at, block_end, w, discard)) return false;
+        }
+        in += csize;
+      }
+      at = unknown ? in : end;
+    } else {
+      at = end;
+    }
+  }
+  return w->found && webm_restore(w, b);
+}
+
+
+// Nanoseconds as samples at `rate`, rounded half away from zero, which is
+// `av_rescale_q`'s default.
+static int64_t ns_samples(int64_t ns, double rate) {
+  const double v = (double)ns * rate / 1e9;
+  return (int64_t)(v < 0 ? v - 0.5 : v + 0.5);
+}
+
+// Vorbis in Matroska, decoded by writing its packets back out as the Ogg stream
+// stb_vorbis reads: the identification header on a page of its own, the other
+// two on the next, and a page a packet after them. Every page's checksum is
+// made, since a reader may check it.
+static uint32_t ogg_crc(const uint8_t *p, size_t len) {
+  static uint32_t table[256];
+  static bool ready = false;
+  if (!ready) {
+    for (uint32_t i = 0; i < 256; i++) {
+      uint32_t r = i << 24;
+      for (int k = 0; k < 8; k++) r = r & 0x80000000u ? (r << 1) ^ 0x04c11db7u : r << 1;
+      table[i] = r;
+    }
+    ready = true;
+  }
+  uint32_t crc = 0;
+  for (size_t i = 0; i < len; i++) crc = (crc << 8) ^ table[((crc >> 24) ^ p[i]) & 0xff];
+  return crc;
+}
+
+static bool ogg_page_out(OggStream *out, uint32_t sequence, int64_t granule, uint8_t flags, const uint8_t *const *packets,
+                         const size_t *lens, int32_t count) {
+  uint8_t lacing[255];
+  int32_t segments = 0;
+  size_t body = 0;
+  for (int32_t i = 0; i < count; i++) {
+    size_t left = lens[i];
+    for (;;) {
+      if (segments == 255) return false;
+      const uint8_t v = left >= 255 ? 255 : (uint8_t)left;
+      lacing[segments++] = v;
+      if (v < 255) break;
+      left -= 255;
+    }
+    body += lens[i];
+  }
+  uint8_t header[27];
+  memcpy(header, "OggS", 4);
+  header[4] = 0;
+  header[5] = flags;
+  for (int i = 0; i < 8; i++) header[6 + i] = (uint8_t)((uint64_t)granule >> (8 * i));
+  memset(header + 14, 0x5a, 4);
+  for (int i = 0; i < 4; i++) header[18 + i] = (uint8_t)(sequence >> (8 * i));
+  memset(header + 22, 0, 4);
+  header[26] = (uint8_t)segments;
+  const size_t start = out->len;
+  if (!ogg_append(out, header, 27) || !ogg_append(out, lacing, (size_t)segments)) return false;
+  for (int32_t i = 0; i < count; i++)
+    if (!ogg_append(out, packets[i], lens[i])) return false;
+  const uint32_t crc = ogg_crc(out->bytes + start, 27 + (size_t)segments + body);
+  for (int i = 0; i < 4; i++) out->bytes[start + 22 + (size_t)i] = (uint8_t)(crc >> (8 * i));
+  return true;
+}
+
+static bool webm_vorbis(const Webm *w, Pcm *out) {
+  // `CodecPrivate` is the three headers under Xiph lacing.
+  const uint8_t *p = w->track.private_data;
+  size_t left = (size_t)w->track.private_len;
+  if (!p || left < 3 || p[0] != 2) return false;
+  size_t at = 1;
+  size_t sizes[3];
+  for (int32_t i = 0; i < 2; i++) {
+    size_t size = 0;
+    for (;;) {
+      if (at >= left) return false;
+      const uint8_t v = p[at++];
+      size += v;
+      if (v != 255) break;
+    }
+    sizes[i] = size;
+  }
+  if (at + sizes[0] + sizes[1] > left) return false;
+  sizes[2] = left - at - sizes[0] - sizes[1];
+  const uint8_t *headers[3] = {p + at, p + at + sizes[0], p + at + sizes[0] + sizes[1]};
+  if (sizes[0] < 30 || headers[0][0] != 1) return false;
+  VorbisParse v = {0};
+  v.blocksize[0] = 1 << (headers[0][28] & 0xf);
+  v.blocksize[1] = 1 << (headers[0][28] >> 4);
+  if (!vorbis_parse_setup(&v, headers[2], sizes[2])) return false;
+  v.previous = v.blocksize[0];
+
+  // No page says where it is, which is the granule of all bits set: a
+  // position stb_vorbis would believe would have it trim the last packet.
+  OggStream ogg = {0};
+  bool ok = ogg_page_out(&ogg, 0, 0, 2, headers, sizes, 1) && ogg_page_out(&ogg, 1, 0, 0, headers + 1, sizes + 1, 2);
+  int64_t total = 0;
+  for (int32_t i = 0; ok && i < w->count; i++) {
+    const uint8_t *packet = w->base + w->frames[i].at;
+    const size_t len = w->frames[i].len;
+    const int32_t d = len ? vorbis_duration(&v, packet[0]) : 0;
+    if (d > 0) total += d;
+    ok = ogg_page_out(&ogg, (uint32_t)i + 2, -1, i == w->count - 1 ? 4 : 0, &packet, &len, 1);
+  }
+  if (!ok || ogg.len > INT32_MAX) {
+    ogg_stream_free(&ogg);
+    return false;
+  }
+  int error = 0;
+  stb_vorbis *dec = stb_vorbis_open_memory(ogg.bytes, (int)ogg.len, &error, NULL);
+  if (!dec) {
+    ogg_stream_free(&ogg);
+    return false;
+  }
+  const stb_vorbis_info info = stb_vorbis_get_info(dec);
+  ok = info.channels >= 1 && info.channels <= AUDIO_MAX_CHANNELS;
+  out->channels = info.channels;
+  out->rate = info.sample_rate;
+  while (ok) {
+    int channels = 0;
+    float **frame = NULL;
+    const int got = stb_vorbis_get_frame_float(dec, &channels, &frame);
+    if (got <= 0) break;
+    if (!pcm_reserve(out, out->frames + got)) {
+      ok = false;
+      break;
+    }
+    for (int32_t c = 0; c < out->channels; c++) memcpy(out->ch[c] + out->frames, frame[c], (size_t)got * sizeof(float));
+    out->frames += got;
+  }
+  stb_vorbis_close(dec);
+  ogg_stream_free(&ogg);
+  if (!ok) return false;
+  // FFmpeg's decoder answers every packet's duration, the first's included,
+  // and stb_vorbis the same samples up to where its last window closes. The
+  // end is measured from FFmpeg's count, which the padding is relative to.
+  const int64_t front = ns_samples((int64_t)w->track.delay_ns, info.sample_rate);
+  const int64_t back = w->discard_ns > 0 ? ns_samples(w->discard_ns, info.sample_rate) : 0;
+  int64_t keep = total - front - back;
+  if (keep > out->frames - front) keep = out->frames - front;
+  if (keep < 0) keep = 0;
+  pcm_trim(out, front, out->frames - front - keep);
+  return true;
+}
+
+static bool webm_opus(const Webm *w, Pcm *out) {
+  int32_t channels = 0, pre_skip = 0;
+  OpusMSDecoder *dec = opus_open(w->track.private_data, (size_t)w->track.private_len, &channels, &pre_skip);
+  if (!dec) return false;
+  out->channels = channels;
+  out->rate = 48000;
+  float *frame = malloc((size_t)5760 * (size_t)channels * sizeof(float));
+  bool ok = frame != NULL;
+  for (int32_t i = 0; ok && i < w->count; i++) ok = opus_append(dec, w->base + w->frames[i].at, w->frames[i].len, frame, out);
+  free(frame);
+  opus_multistream_decoder_destroy(dec);
+  if (!ok) return false;
+  pcm_trim(out, pre_skip, w->discard_ns > 0 ? ns_samples(w->discard_ns, 48000) : 0);
+  return true;
+}
+
+// ---- what Chrome trims ------------------------------------------------------------------------------
+//
+// `AudioDiscardHelper` as a decode through Chrome's FFmpeg decoder meets it,
+// one decoded packet at a time. The codec's delay, which is the track's
+// `CodecDelay`, comes off the front of the stream; a packet's padding comes
+// off its own front, on the first packet only, or its end. With a delay an
+// end is taken that many frames later, and where the stream stops first it
+// is not taken at all, which is how a page's MP3 in Matroska keeps its
+// encoder's padding.
+
+typedef struct {
+  int64_t frames;
+  int64_t front;
+  int64_t end;
+} Buffer;
+
+typedef struct {
+  Buffer *items;
+  int32_t count, room;
+} Buffers;
+
+static bool buffers_push(Buffers *b, int64_t frames, int64_t front, int64_t end) {
+  if (b->count == b->room) {
+    int32_t room = b->room ? b->room * 2 : 64;
+    Buffer *grown = realloc(b->items, (size_t)room * sizeof *grown);
+    if (!grown) return false;
+    b->items = grown;
+    b->room = room;
+  }
+  b->items[b->count++] = (Buffer){frames, front, end};
+  return true;
+}
+
+// A count of frames through the microseconds a `base::TimeDelta` holds and
+// back, which is the way a packet's padding reaches the helper.
+static int64_t through_time(int64_t frames, int32_t rate) {
+  const int64_t us = frames * 1000000 / rate;
+  return (int64_t)((double)us / 1e6 * rate + 0.5);
+}
+
+typedef struct {
+  int64_t delay;
+  int64_t discard;
+  int64_t delayed_end;
+} Discard;
+
+// Frames `from` to `to` of the `n` at `at` taken out, those after them
+// closing the gap.
+static void region_cut(Pcm *out, int64_t at, int64_t n, int64_t from, int64_t to) {
+  if (to > n) to = n;
+  if (from >= to) return;
+  for (int32_t c = 0; c < out->channels; c++)
+    memmove(out->ch[c] + at + from, out->ch[c] + at + to, (size_t)(n - to) * sizeof(float));
+}
+
+// `ProcessBuffers` over the `n` frames at `at`, answering how many are left;
+// none where Chrome would not hand the buffer on at all.
+static int64_t discard_buffer(Discard *d, Pcm *out, int64_t at, int64_t n, int64_t front, int64_t end) {
+  const int64_t original = n;
+  if (d->discard > 0) {
+    const int64_t k = d->discard < n ? d->discard : n;
+    d->discard -= k;
+    if (k == n) return 0;
+    region_cut(out, at, n, 0, k);
+    n -= k;
+  }
+  if (d->delayed_end > 0) {
+    const int64_t from = d->delay - d->delayed_end;
+    region_cut(out, at, n, from, from + d->delayed_end);
+    n -= d->delayed_end < n - from ? d->delayed_end : n - from;
+    d->delayed_end = 0;
+  }
+  if (front > 0) {
+    const int64_t start = d->delay > 0 ? d->delay - (original - n) : 0;
+    if (start >= n) return 0;
+    const int64_t k = front < n - start ? front : n - start;
+    d->discard = front - k;
+    if (k == n) return 0;
+    region_cut(out, at, n, start, start + k);
+    n -= k;
+  }
+  if (end > 0) {
+    if (d->delay) {
+      if (d->delay >= original) return 0;
+      if (end >= d->delay) {
+        d->discard = d->delay;
+        end -= d->delay;
+      } else {
+        d->delayed_end = end;
+        end = 0;
+      }
+    }
+    if (end >= n) return 0;
+    n -= end;
+  }
+  return n;
+}
+
+// The helper over every buffer `out` holds, in order, closing it up.
+static void discard_all(Pcm *out, const Buffers *buffers, int64_t delay) {
+  Discard d = {delay, delay, 0};
+  int64_t from = 0, to = 0;
+  for (int32_t i = 0; i < buffers->count; i++) {
+    const Buffer *b = &buffers->items[i];
+    int64_t n = b->frames;
+    if (n > out->frames - from) n = out->frames - from;
+    if (n <= 0) break;
+    if (to != from)
+      for (int32_t c = 0; c < out->channels; c++) memmove(out->ch[c] + to, out->ch[c] + from, (size_t)n * sizeof(float));
+    to += discard_buffer(&d, out, to, n, b->front, b->end);
+    from += n;
+  }
+  out->frames = to;
+}
+
+// A packet's `DiscardPadding` as the side data FFmpeg writes of it, in
+// frames at the stream's rate, and as the helper then reads it.
+static void padding_of(int64_t discard_ns, int32_t rate, bool first, int64_t *front, int64_t *end) {
+  *front = *end = 0;
+  const int64_t samples = ns_samples(discard_ns, rate);
+  if (samples > 0) *end = through_time(samples, rate);
+  else if (samples < 0 && first) *front = through_time(-samples, rate);
+}
+
+// The helper's delay, `CodecDelay` at the rate FFmpeg gives the stream.
+static int64_t codec_delay(const Webm *w, int32_t rate) {
+  return w->track.delay_ns ? ns_samples((int64_t)w->track.delay_ns, rate) : 0;
+}
+
+// ---- Matroska's codecs ------------------------------------------------------------------------------
+
+enum {
+  MKA_UNKNOWN,
+  MKA_OPUS,
+  MKA_VORBIS,
+  MKA_FLAC,
+  MKA_MP3,
+  MKA_PCM_LIT,
+  MKA_PCM_BIG,
+  MKA_PCM_FLOAT,
+  MKA_ACM,
+  MKA_AAC,
+  MKA_QUICKTIME,
+};
+
+// `ff_mkv_codec_tags`, which FFmpeg matches by prefix, and the two ids its
+// audio parser compares whole and reads `CodecPrivate` for.
+static int32_t mka_codec(const WebmTrack *t) {
+  if (strcmp(t->codec, "A_MS/ACM") == 0) return t->private_len >= 14 ? MKA_ACM : MKA_UNKNOWN;
+  if (strcmp(t->codec, "A_QUICKTIME") == 0) return t->private_len >= 32 ? MKA_QUICKTIME : MKA_UNKNOWN;
+  static const struct {
+    const char *prefix;
+    int32_t codec;
+  } TAGS[] = {
+      {"A_AAC", MKA_AAC},
+      {"A_FLAC", MKA_FLAC},
+      {"A_MPEG/L3", MKA_MP3},
+      {"A_OPUS", MKA_OPUS},
+      {"A_PCM/FLOAT/IEEE", MKA_PCM_FLOAT},
+      {"A_PCM/INT/BIG", MKA_PCM_BIG},
+      {"A_PCM/INT/LIT", MKA_PCM_LIT},
+      {"A_VORBIS", MKA_VORBIS},
+  };
+  for (size_t i = 0; i < sizeof TAGS / sizeof *TAGS; i++)
+    if (strncmp(t->codec, TAGS[i].prefix, strlen(TAGS[i].prefix)) == 0) return TAGS[i].codec;
+  return MKA_UNKNOWN;
+}
+
+// PCM a packet at a time, as FFmpeg's decoder takes it: the whole frames a
+// packet holds, and the decode ending at one too short to hold any.
+static bool mka_pcm(const Webm *w, PcmFormat f, int32_t channels, int32_t rate, Pcm *out) {
+  if (channels < 1 || channels > AUDIO_MAX_CHANNELS) return false;
+  out->channels = channels;
+  out->rate = rate;
+  const size_t stride = (size_t)pcm_width(f) * (size_t)channels;
+  Buffers buffers = {0};
+  bool ok = true;
+  for (int32_t i = 0; ok && i < w->count; i++) {
+    const size_t len = w->frames[i].len;
+    if (len < stride) break;
+    int64_t front, end;
+    padding_of(w->frames[i].discard_ns, rate, i == 0, &front, &end);
+    const int64_t frames = (int64_t)(len / stride);
+    ok = pcm_append(out, f, w->base + w->frames[i].at, frames, stride) && buffers_push(&buffers, frames, front, end);
+  }
+  if (ok) discard_all(out, &buffers, codec_delay(w, rate));
+  free(buffers.items);
+  return ok;
+}
+
+// `A_PCM/...`, whose `BitDepth` picks among the decoders the id names.
+static bool mka_pcm_track(const Webm *w, int32_t codec, Pcm *out) {
+  const uint64_t depth = w->track.bit_depth;
+  PcmFormat f;
+  if (codec == MKA_PCM_FLOAT) {
+    // Sixty-four bits is `pcm_f64le`, which Chrome does not allow.
+    if (depth == 64) return false;
+    f = PCM_F32LE;
+  } else if (codec == MKA_PCM_LIT) {
+    f = depth == 8 ? PCM_U8 : depth == 24 ? PCM_S24LE : depth == 32 ? PCM_S32LE : PCM_S16LE;
+  } else {
+    // Big-endian 32-bit is `pcm_s32be`, which Chrome does not allow either.
+    if (depth == 32) return false;
+    f = depth == 8 ? PCM_U8 : depth == 24 ? PCM_S24BE : PCM_S16BE;
+  }
+  if (w->track.channels > AUDIO_MAX_CHANNELS) return false;
+  return mka_pcm(w, f, (int32_t)w->track.channels, (int32_t)w->track.output_rate, out);
+}
+
+// `A_MS/ACM`: a `WAVEFORMATEX` in `CodecPrivate`, read as FFmpeg's
+// `ff_get_wav_header` reads one, whose channel count stands and whose rate
+// the track's replaces.
+static bool mka_acm(const Webm *w, Pcm *out) {
+  const uint8_t *p = w->track.private_data;
+  const size_t len = w->track.private_len;
+  int32_t format = le16(p);
+  const int32_t channels = le16(p + 2);
+  const int32_t bits = len >= 16 ? le16(p + 14) : 8;
+  if (format == WAV_EXTENSIBLE && !extensible(p, (uint32_t)len, len, &format, bits)) return false;
+  PcmFormat f;
+  if (!wave_format(format, bits, &f)) return false;
+  return mka_pcm(w, f, channels ? channels : (int32_t)w->track.channels, (int32_t)w->track.output_rate, out);
+}
+
+// The frames a FLAC frame header says its block holds.
+static int64_t flac_block_frames(const uint8_t *p, size_t len) {
+  if (len < 5 || p[0] != 0xff || (p[1] & 0xfe) != 0xf8) return -1;
+  const int32_t code = p[2] >> 4;
+  size_t at = 4;
+  int32_t extra = 0;
+  for (uint8_t lead = p[4]; lead & 0x80; lead = (uint8_t)(lead << 1)) extra++;
+  at += extra ? (size_t)extra : 1;
+  if (code == 1) return 192;
+  if (code >= 2 && code <= 5) return 576 << (code - 2);
+  if (code >= 8) return 256 << (code - 8);
+  if (code == 6 && at < len) return p[at] + 1;
+  if (code == 7 && at + 1 < len) return (p[at] << 8 | p[at + 1]) + 1;
+  return -1;
+}
+
+// FLAC's frames behind the `CodecPrivate` metadata, as a native stream
+// dr_flac reads. The stream's length in `STREAMINFO` is cleared, since
+// FFmpeg decodes every packet whatever it says.
+static bool mka_flac(const Webm *w, Pcm *out) {
+  static const uint8_t HEADER[8] = {'f', 'L', 'a', 'C', 0x80, 0x00, 0x00, 0x22};
+  const uint8_t *p = w->track.private_data;
+  size_t plen = w->track.private_len;
+  const bool bare = plen == 34;
+  if (!bare && (plen < 42 || memcmp(p, "fLaC", 4) != 0 || (p[4] & 0x7f) != 0)) return false;
+  size_t total = (bare ? 8 : 0) + plen;
+  for (int32_t i = 0; i < w->count; i++) total += w->frames[i].len;
+  uint8_t *stream = malloc(total);
+  if (!stream) return false;
+  size_t at = 0;
+  if (bare) {
+    memcpy(stream, HEADER, 8);
+    at = 8;
+  }
+  memcpy(stream + at, p, plen);
+  stream[at + (bare ? 0 : 8) + 13] &= 0xf0;
+  memset(stream + at + (bare ? 0 : 8) + 14, 0, 4);
+  at += plen;
+  Buffers buffers = {0};
+  bool ok = true;
+  for (int32_t i = 0; ok && i < w->count; i++) {
+    const uint8_t *frame = w->base + w->frames[i].at;
+    memcpy(stream + at, frame, w->frames[i].len);
+    at += w->frames[i].len;
+    int64_t front, end;
+    padding_of(w->frames[i].discard_ns, (int32_t)w->track.output_rate, i == 0, &front, &end);
+    const int64_t frames = flac_block_frames(frame, w->frames[i].len);
+    ok = frames < 0 || buffers_push(&buffers, frames, front, end);
+  }
+  ok = ok && decode_flac(stream, total, out);
+  free(stream);
+  if (ok) discard_all(out, &buffers, codec_delay(w, (int32_t)out->rate));
+  free(buffers.items);
+  return ok;
+}
+
+// MP3 a frame at a time over the packets laid end to end, which is what
+// FFmpeg's parser makes of them: a packet's padding goes to the first frame
+// that starts in it. No LAME tag is read, since FFmpeg's decoder reads none.
+static bool mka_mp3(const Webm *w, Pcm *out) {
+  size_t total = 0;
+  for (int32_t i = 0; i < w->count; i++) total += w->frames[i].len;
+  uint8_t *stream = malloc(total ? total : 1);
+  size_t *starts = malloc((size_t)(w->count + 1) * sizeof *starts);
+  drmp3dec *dec = malloc(sizeof *dec);
+  float *pcm = malloc(sizeof(float) * DRMP3_MAX_SAMPLES_PER_FRAME);
+  Buffers buffers = {0};
+  bool ok = stream && starts && dec && pcm;
+  if (ok) {
+    size_t at = 0;
+    for (int32_t i = 0; i < w->count; i++) {
+      starts[i] = at;
+      memcpy(stream + at, w->base + w->frames[i].at, w->frames[i].len);
+      at += w->frames[i].len;
+    }
+    starts[w->count] = at;
+    drmp3dec_init(dec);
+  }
+  size_t at = 0;
+  int32_t packet = 0, padded = -1;
+  while (ok && at < total) {
+    drmp3dec_frame_info info = {0};
+    const int got = drmp3dec_decode_frame(dec, stream + at, (int)(total - at > INT32_MAX ? INT32_MAX : total - at), pcm, &info);
+    if (info.frame_bytes <= 0) break;
+    const size_t frame_start = at;
+    at += (size_t)info.frame_bytes;
+    if (got <= 0) continue;
+    if (out->channels == 0) {
+      if (info.channels < 1 || info.channels > 2) {
+        ok = false;
+        break;
+      }
+      out->channels = info.channels;
+      out->rate = info.sample_rate;
+    }
+    while (packet + 1 < w->count && starts[packet + 1] <= frame_start) packet++;
+    int64_t front = 0, end = 0;
+    if (packet != padded) {
+      padded = packet;
+      padding_of(w->frames[packet].discard_ns, (int32_t)out->rate, packet == 0, &front, &end);
+    }
+    ok = pcm_reserve(out, out->frames + got) && buffers_push(&buffers, got, front, end);
+    for (int f = 0; ok && f < got; f++)
+      for (int32_t c = 0; c < out->channels; c++)
+        out->ch[c][out->frames + f] = pcm[(size_t)f * (size_t)info.channels + (size_t)(c < info.channels ? c : 0)];
+    if (ok) out->frames += got;
+  }
+  if (ok && out->frames) discard_all(out, &buffers, codec_delay(w, (int32_t)out->rate));
+  free(stream);
+  free(starts);
+  free(dec);
+  free(pcm);
+  free(buffers.items);
+  return ok && out->frames > 0;
+}
+
+static bool decode_webm(const uint8_t *b, size_t n, Pcm *out) {
+  Webm w = {0};
+  bool ok = webm_read(b, n, &w) && w.count > 0;
+  if (ok) {
+    switch (mka_codec(&w.track)) {
+      case MKA_OPUS: ok = webm_opus(&w, out); break;
+      case MKA_VORBIS: ok = webm_vorbis(&w, out); break;
+      case MKA_FLAC: ok = mka_flac(&w, out); break;
+      case MKA_MP3: ok = mka_mp3(&w, out); break;
+      case MKA_PCM_LIT:
+      case MKA_PCM_BIG:
+      case MKA_PCM_FLOAT: ok = mka_pcm_track(&w, mka_codec(&w.track), out); break;
+      case MKA_ACM: ok = mka_acm(&w, out); break;
+      default: ok = false; break;
+    }
+  }
+  webm_free(&w);
+  return ok;
 }
 
 // ---- media::SincResampler ---------------------------------------------------------------------------
@@ -916,14 +1907,25 @@ typedef struct DecodeJob {
 } DecodeJob;
 
 // Formats a page decodes that this does not yet, told apart so the
-// rejection can say which: WebM, and MP4 or ADTS, which is AAC. The numbers
-// are the TypeScript side's `UNBUILT` table's.
-enum { UNBUILT_NONE = 0, UNBUILT_WEBM, UNBUILT_MP4 };
+// rejection can say which: the MP4 container, AAC in whichever container
+// carries it, and the QuickTime sample descriptions Matroska can wrap. The
+// numbers are the TypeScript side's `UNBUILT` table's.
+enum { UNBUILT_NONE = 0, UNBUILT_MP4, UNBUILT_AAC, UNBUILT_QUICKTIME };
 
 static int32_t unbuilt_format(const uint8_t *b, size_t n) {
-  if (n >= 4 && b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) return UNBUILT_WEBM;
+  if (n >= 4 && b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) {
+    Webm w = {0};
+    int32_t unbuilt = UNBUILT_NONE;
+    if (webm_read(b, n, &w)) {
+      const int32_t codec = mka_codec(&w.track);
+      if (codec == MKA_AAC) unbuilt = UNBUILT_AAC;
+      else if (codec == MKA_QUICKTIME) unbuilt = UNBUILT_QUICKTIME;
+    }
+    webm_free(&w);
+    return unbuilt;
+  }
   if (n >= 8 && memcmp(b + 4, "ftyp", 4) == 0) return UNBUILT_MP4;
-  if (n >= 2 && b[0] == 0xff && (b[1] & 0xf6) == 0xf0) return UNBUILT_MP4;
+  if (n >= 2 && b[0] == 0xff && (b[1] & 0xf6) == 0xf0) return UNBUILT_AAC;
   return UNBUILT_NONE;
 }
 
@@ -951,6 +1953,7 @@ AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate) {
   else if (n >= 33 && memcmp(b, "OggS", 4) == 0 && memcmp(b + 28, "\x7f" "FLAC", 5) == 0) ok = decode_flac(b, n, &pcm);
   else if (n >= 35 && memcmp(b, "OggS", 4) == 0 && memcmp(b + 28, "\x01" "vorbis", 7) == 0) ok = decode_vorbis(b, n, &pcm);
   else if (n >= 36 && memcmp(b, "OggS", 4) == 0 && memcmp(b + 28, "OpusHead", 8) == 0) ok = decode_opus(b, n, &pcm);
+  else if (n >= 4 && b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) ok = decode_webm(b, n, &pcm);
   else if (is_mp3(b, n)) ok = decode_mp3(b, n, &pcm);
   if (!ok || pcm.frames == 0 || pcm.channels < 1 || pcm.rate < MIN_RATE || pcm.rate > MAX_RATE) {
     pcm_free(&pcm);
