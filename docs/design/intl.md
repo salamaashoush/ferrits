@@ -19,7 +19,7 @@ built, sixty members over twenty-one surfaces in
 Read off the binaries on this machine rather than remembered:
 
 ```
-node 26.9.0   142 MB   ICU 78.3, CLDR 48.0, Unicode 17.0, tz 2026c, full data
+node 26.10.0  143 MB   ICU 78.3, CLDR 48.0, Unicode 17.0, tz 2026c, full data
 bun 1.4.0      77 MB   JavaScriptCore, ICU4C, full data
 deno 2.9.5    104 MB   V8, ICU4C, small data: English only
 tsllvm         36 MB   ICU 78.3 vendored, sliced per program

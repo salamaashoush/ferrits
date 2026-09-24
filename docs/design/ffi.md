@@ -93,13 +93,13 @@ them.
 One behaviour exceeds node's rather than diverging from it, and no fixture
 may rely on it: the argument order above. A `pointer` parameter of a
 registered callback arrives as the address on both sides, so a comparator
-handed to `qsort` can read what it is comparing; node 26.9.0 sorts four
+handed to `qsort` can read what it is comparing; node 26.10.0 sorts four
 `i32`s through `getInt32` in one.
 
 ## What is left
 
 The ledger counts `node:ffi`'s surface member by member; most of what node
 exports beyond `dlopen`, `dlsym`, `registerCallback` and the typed reads and
-writes is undeclared here. `node:ffi` needs no flag from node 26.9, which
+writes is undeclared here. `node:ffi` needs no flag from node 26.10, which
 still prints an `ExperimentalWarning` for it, and it is prefix-only, which
 `PREFIX_ONLY` in `crates/tsllvm/src/api/mod.rs` records.

@@ -321,7 +321,7 @@ of node's own rather than the syscall's for `rm` and `cp` on a directory and
 for any operation on a closed handle, which answers "file closed".
 `tests/conformance/fs_promises.ts` checks every one of them.
 
-Which node is the reference is pinned in `mise.toml`, at 26.9.0, because the
+Which node is the reference is pinned in `mise.toml`, at 26.10.0, because the
 answer moved: node 26 names the path in a failed `read` and node 22 does not,
 so the same program was identical to one and not the other. The gate resolves
 that pin itself rather than trusting the shell's `PATH`.
