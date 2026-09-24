@@ -175,7 +175,15 @@ front of it that two shapes would be. `Analysis::layout_id` is the one
 numbering both halves read, a shape being its own index and a class taking one
 past every shape, because the builder writes the constant a tag is compared
 against and the collector writes the table that number indexes, in two
-different passes. Anything else that is a union of types
+different passes. One discriminated union goes into another told apart by the
+same field where each member goes into the one its literal names, as itself
+or by the prefix rule: `{ kind: "num"; value: 1 | 2 }` into `{ kind: "num";
+value: number }` is the same object, so the wider union's switch takes the
+narrower layout's number as an arm of the member it widened into, which
+`Analysis::union_arms` reads out of `widened`. A member whose field changes
+representation, `v: undefined` into `v: unknown`, would have to be copied to
+go in, and node hands over the same object, so that one is refused by name.
+Anything else that is a union of types
 with no layout in common is a **sum**, `Ty::Sum`: a word whose low three bits
 carry which member is inside, over a pointer or an inline value. `typeof x ===
 "string"` on one fuses to a compare against the tag, which took 45,000 lines
