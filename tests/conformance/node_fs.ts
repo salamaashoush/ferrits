@@ -156,6 +156,16 @@ try {
 } catch (e) {
   console.log((e as Error).message.replaceAll(base, "<dir>"));
 }
+// A file already there is kept without `force`, and refused with
+// `errorOnExist` by the check node makes before it copies anything.
+fs.writeFileSync(join(base, "kept.txt"), "old");
+fs.cpSync(join(base, "tree/one.txt"), join(base, "kept.txt"), { force: false });
+console.log(fs.readFileSync(join(base, "kept.txt"), "utf8"));
+try {
+  fs.cpSync(join(base, "tree/one.txt"), join(base, "kept.txt"), { force: false, errorOnExist: true });
+} catch (e) {
+  console.log((e as Error).message.replaceAll(base, "<dir>"));
+}
 // An option this does not read is a compile error naming it, not one dropped.
 
 // `{ withFileTypes: true }`, which answers a `Dirent` each rather than a name.

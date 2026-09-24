@@ -767,6 +767,9 @@ enum FsForm {
   FS_RM_DIR,
   FS_CP_DIR,
   FS_CP_EXISTS,
+  // `errorOnExist` met where node's own JavaScript checks it rather than its
+  // C++ walk: a file, or the destination directory itself.
+  FS_CP_TARGET,
   FS_CP_CYCLE,
   FS_CLOSED
 };
@@ -2327,6 +2330,11 @@ TsPromise *ts_fh_sync(TsFileHandle *h, int32_t data_only) {
                "[ERR_FS_CP_EEXIST]: Target already exists: cp returned EEXIST "
                "(%s already exists)",
                dest ? dest : path);
+      break;
+    case FS_CP_TARGET:
+      snprintf(msg, sizeof msg,
+               "Target already exists: cp returned EEXIST (%s already exists) %s",
+               path, path);
       break;
     // A link in the destination pointing at somewhere the source is inside of.
     // Replacing it would put the copy under its own source, which is a cycle,
@@ -4244,6 +4252,17 @@ void ts_cp(TsString *from, TsString *to, int32_t recursive, int32_t force,
   if (lstat(a, &st) != 0) FS_FAIL("lstat", a);
   if (S_ISDIR(st.st_mode) && !recursive) {
     fs_throw(EISDIR, "cp", FS_CP_DIR, a, NULL);
+  }
+  // What is already at the destination, asked first as node asks it. A file
+  // there is kept without `force` and refused with `errorOnExist`; from node
+  // 26.10 a directory there is refused as well before anything is copied into
+  // it, where the refusal used to come from the first file inside.
+  struct stat there;
+  if (!force && lstat(b, &there) == 0) {
+    if (error_on_exist && (S_ISDIR(st.st_mode) || !S_ISLNK(st.st_mode))) {
+      fs_throw(EEXIST, "cp", FS_CP_TARGET, b, NULL);
+    }
+    if (!S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) return;
   }
   if (!S_ISDIR(st.st_mode) && !recursive) {
     ts_copy_file(from, to, 0);
