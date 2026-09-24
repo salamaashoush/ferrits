@@ -1176,10 +1176,12 @@ value; `runtime/json.c` owns the punctuation and nothing else. Key order is
 observable and the layout does not hold it, two literals spelling the same
 fields in different orders sharing one set of offsets, so the walk reads the
 order each spelling was written in, which the checker already recorded for
-`for...in`, and a layout written two ways is refused by name. `merge_keys` is
-what lets `{ a: 1 }` against `{ a: number; b?: string }` not conflict, since
-one is the other with an optional left out; what conflicts is two orders
-disagreeing about a property they both have. A type the walk cannot write is
+`for...in`. `{ a: 1 }` against `{ a: number; b?: string }` does not conflict,
+one being the other with an optional left out, and a declaration's own order
+decides only what no literal orders. Two literals disagreeing about a property
+they both have make two orders, and a value of that layout carries a word
+saying which it was made in: the walk is emitted once per order under a switch
+on it, which costs nothing on the layouts made in one. A type the walk cannot write is
 refused by name: a `Map` and a `Set` are `{}` in the standard, a function and
 `undefined` disappear, a promise is its own empty object, and a layout that
 contains itself has nowhere to stop, since the walk is emitted where the call

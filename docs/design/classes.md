@@ -469,8 +469,9 @@ field that captured the target; an event's is not walked, events not being.
 ## What is left
 
 `for...in` and `in` over an optional property are refused and are now
-answerable from the presence word; neither is a divergence. `Object.keys`
-over a layout whose spellings disagree about property order is a refusal that
-one layout having one order makes unavoidable, since per-object key order is
-a hash table. Nothing else: an open world is costed at 7.6x on every method
+answerable from the presence word; neither is a divergence. A layout whose
+values were made in orders that disagree carries one word per value saying
+which, and `Object.keys` reads it; what it cannot answer is `console.table`
+and `Object.assign` into a new object, whose order would be the source's, and
+both are refused by name. Nothing else: an open world is costed at 7.6x on every method
 call in every program, for a feature no reachable file in 518 packages uses.

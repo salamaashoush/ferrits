@@ -164,13 +164,19 @@ the answer.
   Symbol-key metadata still uses reserved names; separate string and Symbol
   enumeration is incomplete. `tests/types/y_symbol.ts` covers values,
   not complete property-key behavior.
-- A layout enumerates in one order for every value of it: the order its
-  literals wrote their properties in, with the declaration placing what no
-  literal orders. So `{ x?: number; y: number }` built as `{ y: 2 }` and then
-  written to answers `["x", "y"]` where node answers `["y", "x"]`; the set of
-  names is exact either way. A declaration makes no object, so
+- A value enumerates in the order the literal that made it wrote, with the
+  declaration placing what no literal orders, so a property written after the
+  object was made takes its place in that order rather than the end:
+  `{ x?: number; y: number }` built as `{ y: 2 }` and then written to answers
+  `["x", "y"]` where node answers `["y", "x"]`. The set of names is exact
+  either way. A declaration makes no object, so
   `const t: { b: number; a: number } = { a: 1, b: 2 }` enumerates `a` first,
-  as node does. `tests/conformance/declared_property_order.ts`.
+  as node does, and two literals of one layout in orders that disagree are two
+  orders, each value carrying which it was made in and a spread or a rest
+  carrying its source's. `console.table` over such values and `Object.assign`
+  into a new object from one are refused by name.
+  `tests/conformance/declared_property_order.ts`,
+  `tests/conformance/property_order_per_value.ts`.
 - `delete` removes nothing but an optional property's presence bit, every
   other property having a fixed offset, and is a compile error elsewhere.
 - An iterator helper chain runs where it is written, as one loop over the
