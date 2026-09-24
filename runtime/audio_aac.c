@@ -13,6 +13,7 @@
 
 #include "audio_aac.h"
 
+#include <float.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -71,7 +72,7 @@ static void bits_align(Bits *b) { b->at = (b->at + 7) & ~(int64_t)7; }
 
 #include "audio_aac_books.h"
 
-enum { ROOT_BITS = 9, SLOT_POOL = 8192 };
+enum { ROOT_BITS = 9, SLOT_POOL = 29696 };
 
 // A root slot holds a codeword of up to `ROOT_BITS` or, with `len` zero, the
 // subtable its longer codewords continue in, indexed by the next `sub` bits.
@@ -82,9 +83,12 @@ typedef struct {
 } Slot;
 
 static Slot SLOTS[SLOT_POOL];
-static const Slot *BOOKS[12];
+static const Slot *BOOKS[32];
 
+// Answers the pool's next free slot, or past its end where the book did not
+// fit, which `TABLES_OK` refuses every stream for.
 static int32_t book_build(int32_t used, const uint32_t *codes, int32_t count) {
+  if (used + (1 << ROOT_BITS) > SLOT_POOL) return SLOT_POOL + 1;
   Slot *root = SLOTS + used;
   used += 1 << ROOT_BITS;
   uint8_t deepest[1 << ROOT_BITS] = {0};
@@ -97,6 +101,7 @@ static int32_t book_build(int32_t used, const uint32_t *codes, int32_t count) {
   }
   for (int32_t prefix = 0; prefix < 1 << ROOT_BITS; prefix++) {
     if (!deepest[prefix]) continue;
+    if (used + (1 << deepest[prefix]) > SLOT_POOL) return SLOT_POOL + 1;
     root[prefix] = (Slot){(uint16_t)used, 0, deepest[prefix]};
     used += 1 << deepest[prefix];
   }
@@ -208,6 +213,8 @@ typedef struct {
 } Framing;
 
 static float POW43_TABLE[POW43];
+// The QMF banks' prototype, all 640 of it.
+static float SBR_WINDOW[640];
 // 2^(i/4) for i from -200.
 static float POW2_QUARTER[512];
 // TNS's coefficients, the sines of section 4.6.9.3 to the eight decimals
@@ -227,8 +234,12 @@ static Framing FRAMINGS[2];
 // LTP's forward MDCT, as a DCT-IV at the standard's scale for samples the
 // sixteen-bit range would hold.
 static Imdct LTP_MDCT;
-static Cpx TWIDDLE_POOL[512 + 64 + 480 + 60];
-static Cpx IMDCT_POOL[2 * (512 + 64 + 480 + 60) + 1024];
+// The QMF banks' DCT-IVs: the analysis at the sixteen-bit scale the
+// standard's arithmetic assumes, times two and negated as FFmpeg folds it,
+// and the synthesis back down by 64 and that scale.
+static Imdct QMF_ANALYSIS, QMF_SYNTHESIS;
+static Cpx TWIDDLE_POOL[512 + 64 + 480 + 60 + 32];
+static Cpx IMDCT_POOL[2 * (512 + 64 + 480 + 60) + 1024 + 2 * 64];
 static bool TABLES_OK;
 static pthread_once_t TABLES_ONCE = PTHREAD_ONCE_INIT;
 
@@ -318,6 +329,9 @@ static void tables_build(void) {
   framing_build(&FRAMINGS[0], 1024, &twiddles, &pool);
   framing_build(&FRAMINGS[1], 960, &twiddles, &pool);
   dct4_plan(&LTP_MDCT, 1024, 2.0 * 32768.0, TWIDDLE_POOL, pool);
+  pool += 1024;
+  dct4_plan(&QMF_ANALYSIS, 64, -2.0 * 32768.0, twiddles, pool);
+  dct4_plan(&QMF_SYNTHESIS, 64, 1.0 / (64.0 * 32768.0), twiddles, pool + 64);
   static const uint32_t *const SPECTRUM[11] = {SPECTRUM_1, SPECTRUM_2, SPECTRUM_3, SPECTRUM_4,  SPECTRUM_5, SPECTRUM_6,
                                                SPECTRUM_7, SPECTRUM_8, SPECTRUM_9, SPECTRUM_10, SPECTRUM_11};
   static const int32_t COUNTS[11] = {81, 81, 81, 81, 81, 81, 64, 64, 169, 169, 289};
@@ -328,6 +342,22 @@ static void tables_build(void) {
   }
   BOOKS[11] = SLOTS + used;
   used = book_build(used, SCALEFACTOR, 121);
+  static const uint32_t *const DELTAS[20] = {
+      SBR_ENV_15_TIME,     SBR_ENV_15_FREQ, SBR_BALANCE_15_TIME, SBR_BALANCE_15_FREQ, SBR_ENV_30_TIME, SBR_ENV_30_FREQ,
+      SBR_BALANCE_30_TIME, SBR_BALANCE_30_FREQ, SBR_NOISE_TIME,  SBR_NOISE_BALANCE_TIME, PS_IID_TIME,   PS_IID_FREQ,
+      PS_ICC_TIME,         PS_ICC_FREQ,     PS_IID_FINE_TIME,    PS_IID_FINE_FREQ,       PS_IPD_TIME,   PS_IPD_FREQ,
+      PS_OPD_TIME,         PS_OPD_FREQ,
+  };
+  static const int32_t DELTA_COUNTS[20] = {121, 121, 49, 49, 63, 63, 25, 25, 63, 25, 29, 29, 15, 15, 61, 61, 8, 8, 8, 8};
+  for (int32_t i = 0; i < 20; i++) {
+    BOOKS[12 + i] = SLOTS + used;
+    used = book_build(used, DELTAS[i], DELTA_COUNTS[i]);
+  }
+  for (int32_t i = 0; i <= 320; i++) SBR_WINDOW[i] = SBR_WINDOW_HALF[i];
+  for (int32_t i = 321; i < 640; i++) SBR_WINDOW[i] = SBR_WINDOW_HALF[640 - i];
+  // The two coefficients the mirror negates.
+  SBR_WINDOW[384] = -SBR_WINDOW[384];
+  SBR_WINDOW[512] = -SBR_WINDOW[512];
   TABLES_OK = used <= SLOT_POOL;
 }
 
@@ -517,7 +547,17 @@ typedef struct {
   uint8_t ms_mask[MAX_BANDS];
   bool present;
   Coupling coupling;
+  // Made the first time SBR reaches the element.
+  struct Sbr *sbr;
 } Element;
+
+static void sbr_free(struct Sbr *s);
+
+static void element_free(Element *e) {
+  if (!e) return;
+  sbr_free(e->sbr);
+  free(e);
+}
 
 // Where output channel `i` comes from: an element's first or second channel.
 typedef struct {
@@ -541,6 +581,9 @@ struct AacDecoder {
   bool configured;
   // -1 where the stream may still turn out to carry it, as FFmpeg keeps it.
   int32_t sbr, ps;
+  // The rate SBR doubles the core's to, and the rate the last frame came
+  // out at.
+  int32_t ext_rate, out_rate;
   // Whether a frame has decoded under this configuration, after which SBR
   // first met in a frame is too late to change the output's rate.
   bool locked;
@@ -738,7 +781,7 @@ static bool layout_apply(AacDecoder *d, const Placed *given, int32_t count) {
     const Placed p = layout[i];
     const uint8_t at = index[p.type][p.tag];
     if (p.position == POS_OFF) {
-      free(d->elements[p.type][at]);
+      element_free(d->elements[p.type][at]);
       d->elements[p.type][at] = NULL;
       continue;
     }
@@ -961,9 +1004,18 @@ static bool config_read(AacDecoder *d, const uint8_t *p, size_t len) {
   d->rate = rate_read(&b, &d->rate_index);
   const int32_t config = (int32_t)bits_get(&b, 4);
   d->sbr = d->ps = -1;
-  if (d->object_type == AOT_SBR || d->object_type == AOT_PS) {
-    d->unbuilt = d->object_type == AOT_PS ? "HE-AAC v2" : "HE-AAC";
-    return false;
+  d->ext_rate = 0;
+  bool explicit = false;
+  // An MP3 in an MP4 under object type 29 looks like this, and FFmpeg
+  // reads that as not parametric stereo.
+  const uint64_t w = bits_window(&b);
+  if (d->object_type == AOT_SBR || (d->object_type == AOT_PS && !((w >> 61) & 3 && !((w >> 55) & 0x3f)))) {
+    if (d->object_type == AOT_PS) d->ps = 1;
+    d->sbr = 1;
+    explicit = true;
+    int32_t index;
+    d->ext_rate = rate_read(&b, &index);
+    d->object_type = object_type_read(&b);
   }
   if (d->object_type == 17 || d->object_type == 19 || d->object_type == 23 || d->object_type == 39) {
     d->unbuilt = "ER AAC";
@@ -973,7 +1025,7 @@ static bool config_read(AacDecoder *d, const uint8_t *p, size_t len) {
   if (d->rate_index > 12) return false;
   const int64_t general = b.at;
   bits_bit(&b);
-  while (bits_left(&b) > 15) {
+  while (!explicit && bits_left(&b) > 15) {
     if ((bits_window(&b) >> 53) != 0x2b7) {
       b.at++;
       continue;
@@ -981,7 +1033,7 @@ static bool config_read(AacDecoder *d, const uint8_t *p, size_t len) {
     bits_get(&b, 11);
     if (object_type_read(&b) == AOT_SBR && (d->sbr = bits_bit(&b)) == 1) {
       int32_t index;
-      if (rate_read(&b, &index) == d->rate) d->sbr = -1;
+      if ((d->ext_rate = rate_read(&b, &index)) == d->rate) d->sbr = -1;
     }
     if (bits_left(&b) > 11 && bits_get(&b, 11) == 0x548) d->ps = bits_bit(&b);
     break;
@@ -1717,6 +1769,1952 @@ static void ltp_update(Channel *c, const float *buf) {
   memcpy(state + 1024, c->out, 1024 * sizeof(float));
 }
 
+// ---- SBR: the bitstream -----------------------------------------------------------------------------
+//
+// Section 4.6.18's spectral band replication, which FFmpeg decodes in its
+// own float arithmetic and whose numbers a page has: every constant below
+// that is not the standard's is FFmpeg's, and says so where it is.
+
+enum { SBR_FIXFIX, SBR_FIXVAR, SBR_VARFIX, SBR_VARVAR };
+enum { SBR_SYNTHESIS_SIZE = (1280 - 128) * 2, SBR_ANALYSIS_SIZE = 1312 };
+
+typedef struct {
+  uint8_t start_freq, stop_freq, xover_band, freq_scale, alter_scale, noise_bands;
+} SbrSpectrum;
+
+typedef struct {
+  int32_t frame_class, num_env, num_noise;
+  bool add_harmonic_flag, amp_res;
+  uint8_t freq_res[9], df_env[9], df_noise[2], invf[2][5], add_harmonic[48];
+  // The last frame's l_A and this frame's.
+  int32_t e_a[2];
+  float bw[5];
+  float analysis[SBR_ANALYSIS_SIZE];
+  float synthesis[SBR_SYNTHESIS_SIZE];
+  int32_t synthesis_offset;
+  float W[2][32][32][2];
+  int32_t y_pos;
+  float Y[2][38][64][2];
+  float g_temp[42][48], q_temp[42][48];
+  uint8_t s_indexmapped[9][48];
+  uint8_t env_q[9][48];
+  float env[9][48];
+  uint8_t noise_q[3][5];
+  float noise[3][5];
+  uint8_t t_env[9], t_env_old, t_q[3];
+  uint32_t index_noise, index_sine;
+} SbrChannel;
+
+typedef struct Sbr {
+  int32_t sample_rate;
+  bool start, ready, reset, kx_m_pushed;
+  int32_t id_aac, coupling;
+  bool amp_res_header;
+  SbrSpectrum spectrum;
+  uint32_t limiter_bands, limiter_gains, interpol_freq, smoothing_mode;
+  int32_t k[3], kx[2], m[2], n_master, n[2], n_q, n_lim;
+  uint16_t f_master[49], f_low[25], f_high[49], f_noise[6], f_lim[30];
+  int32_t patches;
+  uint8_t patch_width[6], patch_start[6];
+  SbrChannel ch[2];
+  float X_low[32][40][2], X_high[64][40][2], X[2][2][38][64];
+  float alpha0[64][2], alpha1[64][2];
+  float e_origmapped[8][48], q_mapped[8][48], e_curr[8][48], q_m[8][48], s_m[8][48], gain[8][48];
+  uint8_t s_mapped[8][48];
+  // Made the first time a stream that may carry parametric stereo does.
+  struct Ps *ps;
+} Sbr;
+
+static void sbr_free(Sbr *s) {
+  if (!s) return;
+  free(s->ps);
+  free(s);
+}
+
+// Pure upsampling until the next header: the QMF banks and nothing between.
+static void sbr_off(Sbr *s) {
+  s->start = false;
+  s->ready = false;
+  s->kx[1] = 32;
+  s->m[1] = 0;
+  s->ch[0].e_a[1] = s->ch[1].e_a[1] = -1;
+  memset(&s->spectrum, 0xff, sizeof s->spectrum);
+}
+
+static Sbr *sbr_new(void) {
+  Sbr *s = calloc(1, sizeof *s);
+  if (!s) return NULL;
+  s->kx[0] = s->kx[1];
+  sbr_off(s);
+  s->ch[0].synthesis_offset = s->ch[1].synthesis_offset = SBR_SYNTHESIS_SIZE - (1280 - 128);
+  return s;
+}
+
+static int cmp_u16(const void *a, const void *b) {
+  return (int32_t)*(const uint16_t *)a - (int32_t)*(const uint16_t *)b;
+}
+
+static int cmp_i16(const void *a, const void *b) { return *(const int16_t *)a - *(const int16_t *)b; }
+
+// Section 4.6.18.3.2's limiter bands, in FFmpeg's float comparison.
+static void sbr_limiter_table(Sbr *s) {
+  if (!s->limiter_bands) {
+    s->f_lim[0] = s->f_low[0];
+    s->f_lim[1] = s->f_low[s->n[0]];
+    s->n_lim = 1;
+    return;
+  }
+  static const float WARPED[3] = {1.32715174233856803909f, 1.18509277094158210129f, 1.11987160404675912501f};
+  const float per_octave = WARPED[s->limiter_bands - 1];
+  int16_t borders[7];
+  borders[0] = (int16_t)s->kx[1];
+  for (int32_t k = 1; k <= s->patches; k++) borders[k] = (int16_t)(borders[k - 1] + s->patch_width[k - 1]);
+  memcpy(s->f_lim, s->f_low, (size_t)(s->n[0] + 1) * sizeof *s->f_lim);
+  for (int32_t k = 1; k < s->patches; k++) s->f_lim[s->n[0] + k] = (uint16_t)borders[k];
+  qsort(s->f_lim, (size_t)(s->patches + s->n[0]), sizeof *s->f_lim, cmp_u16);
+  s->n_lim = s->n[0] + s->patches - 1;
+  uint16_t *in = s->f_lim + 1, *out = s->f_lim;
+  while (out < s->f_lim + s->n_lim) {
+    bool in_border = false, out_border = false;
+    for (int32_t k = 0; k <= s->patches; k++) {
+      in_border |= borders[k] == *in;
+      out_border |= borders[k] == *out;
+    }
+    if (*in >= *out * per_octave) {
+      *++out = *in++;
+    } else if (*in == *out || !in_border) {
+      in++;
+      s->n_lim--;
+    } else if (!out_border) {
+      *out = *in++;
+      s->n_lim--;
+    } else {
+      *++out = *in++;
+    }
+  }
+}
+
+static bool sbr_header_read(Sbr *s, Bits *b) {
+  const SbrSpectrum old = s->spectrum;
+  const uint32_t old_limiter = s->limiter_bands;
+  s->start = true;
+  s->ready = false;
+  s->amp_res_header = bits_bit(b);
+  s->spectrum.start_freq = (uint8_t)bits_get(b, 4);
+  s->spectrum.stop_freq = (uint8_t)bits_get(b, 4);
+  s->spectrum.xover_band = (uint8_t)bits_get(b, 3);
+  bits_get(b, 2);
+  const bool extra_1 = bits_bit(b), extra_2 = bits_bit(b);
+  if (extra_1) {
+    s->spectrum.freq_scale = (uint8_t)bits_get(b, 2);
+    s->spectrum.alter_scale = (uint8_t)bits_bit(b);
+    s->spectrum.noise_bands = (uint8_t)bits_get(b, 2);
+  } else {
+    s->spectrum.freq_scale = 2;
+    s->spectrum.alter_scale = 1;
+    s->spectrum.noise_bands = 2;
+  }
+  if (memcmp(&old, &s->spectrum, sizeof old)) s->reset = true;
+  if (extra_2) {
+    s->limiter_bands = bits_get(b, 2);
+    s->limiter_gains = bits_get(b, 2);
+    s->interpol_freq = bits_get(b, 1);
+    s->smoothing_mode = bits_get(b, 1);
+  } else {
+    s->limiter_bands = 2;
+    s->limiter_gains = 2;
+    s->interpol_freq = 1;
+    s->smoothing_mode = 1;
+  }
+  if (s->limiter_bands != old_limiter && !s->reset) sbr_limiter_table(s);
+  return true;
+}
+
+// `num` band widths from `start` to `stop` on a logarithmic scale, as
+// FFmpeg computes them in float.
+static void sbr_bands(int16_t *bands, int32_t start, int32_t stop, int32_t num) {
+  const float base = powf((float)stop / (float)start, 1.0f / (float)num);
+  float product = (float)start;
+  int32_t previous = start;
+  for (int32_t k = 0; k < num - 1; k++) {
+    product *= base;
+    const int32_t present = (int32_t)lrintf(product);
+    bands[k] = (int16_t)(present - previous);
+    previous = present;
+  }
+  bands[num - 1] = (int16_t)(stop - previous);
+}
+
+// Section 4.6.18.3.2's master table.
+static bool sbr_master(Sbr *s) {
+  static const int8_t OFFSETS[6][16] = {
+      {-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7},    {-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13},
+      {-5, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16},     {-6, -4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16},
+      {-4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20},     {-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20, 24},
+  };
+  const SbrSpectrum *sp = &s->spectrum;
+  const int32_t rate = s->sample_rate;
+  const int8_t *offset;
+  switch (rate) {
+    case 16000: offset = OFFSETS[0]; break;
+    case 22050: offset = OFFSETS[1]; break;
+    case 24000: offset = OFFSETS[2]; break;
+    case 32000: offset = OFFSETS[3]; break;
+    case 44100: case 48000: case 64000: offset = OFFSETS[4]; break;
+    case 88200: case 96000: case 128000: case 176400: case 192000: offset = OFFSETS[5]; break;
+    default: return false;
+  }
+  const int32_t floor_hz = rate < 32000 ? 3000 : rate < 64000 ? 4000 : 5000;
+  const int32_t start_min = ((floor_hz << 7) + (rate >> 1)) / rate, stop_min = ((floor_hz << 8) + (rate >> 1)) / rate;
+  s->k[0] = start_min + offset[sp->start_freq];
+  if (sp->stop_freq < 14) {
+    int16_t stop_dk[13];
+    s->k[2] = stop_min;
+    sbr_bands(stop_dk, stop_min, 64, 13);
+    qsort(stop_dk, 13, sizeof *stop_dk, cmp_i16);
+    for (int32_t k = 0; k < sp->stop_freq; k++) s->k[2] += stop_dk[k];
+  } else if (sp->stop_freq == 14) {
+    s->k[2] = 2 * s->k[0];
+  } else {
+    s->k[2] = 3 * s->k[0];
+  }
+  if (s->k[2] > 64) s->k[2] = 64;
+  const int32_t most = rate <= 32000 ? 48 : rate == 44100 ? 35 : rate >= 48000 ? 32 : 0;
+  if (s->k[2] - s->k[0] > most) return false;
+  if (!sp->freq_scale) {
+    const int32_t dk = sp->alter_scale + 1;
+    s->n_master = ((s->k[2] - s->k[0] + (dk & 2)) >> dk) << 1;
+    if (s->n_master <= 0 || sp->xover_band >= s->n_master) return false;
+    for (int32_t k = 1; k <= s->n_master; k++) s->f_master[k] = (uint16_t)dk;
+    const int32_t left = s->k[2] - s->k[0] - s->n_master * dk;
+    if (left < 0) {
+      s->f_master[1]--;
+      s->f_master[2] = (uint16_t)(s->f_master[2] - (left < -1));
+    } else if (left) {
+      s->f_master[s->n_master]++;
+    }
+    s->f_master[0] = (uint16_t)s->k[0];
+    for (int32_t k = 1; k <= s->n_master; k++) s->f_master[k] = (uint16_t)(s->f_master[k] + s->f_master[k - 1]);
+    return true;
+  }
+  const int32_t half_bands = 7 - sp->freq_scale;
+  const bool two_regions = 49 * s->k[2] > 110 * s->k[0];
+  s->k[1] = two_regions ? 2 * s->k[0] : s->k[2];
+  const int32_t bands0 = (int32_t)lrintf((float)half_bands * log2f((float)s->k[1] / (float)s->k[0])) * 2;
+  if (bands0 <= 0) return false;
+  int16_t vk0[49];
+  vk0[0] = 0;
+  sbr_bands(vk0 + 1, s->k[0], s->k[1], bands0);
+  qsort(vk0 + 1, (size_t)bands0, sizeof *vk0, cmp_i16);
+  const int32_t vdk0_max = vk0[bands0];
+  vk0[0] = (int16_t)s->k[0];
+  for (int32_t k = 1; k <= bands0; k++) {
+    if (vk0[k] <= 0) return false;
+    vk0[k] = (int16_t)(vk0[k] + vk0[k - 1]);
+  }
+  if (!two_regions) {
+    s->n_master = bands0;
+    if (sp->xover_band >= s->n_master) return false;
+    for (int32_t k = 0; k <= bands0; k++) s->f_master[k] = (uint16_t)vk0[k];
+    return true;
+  }
+  const float invwarp = sp->alter_scale ? 0.76923076923076923077f : 1.0f;
+  const int32_t bands1 = (int32_t)lrintf((float)half_bands * invwarp * log2f((float)s->k[2] / (float)s->k[1])) * 2;
+  int16_t vk1[49];
+  sbr_bands(vk1 + 1, s->k[1], s->k[2], bands1);
+  int32_t vdk1_min = vk1[1];
+  for (int32_t k = 2; k <= bands1; k++)
+    if (vk1[k] < vdk1_min) vdk1_min = vk1[k];
+  if (vdk1_min < vdk0_max) {
+    qsort(vk1 + 1, (size_t)bands1, sizeof *vk1, cmp_i16);
+    const int32_t move = vdk0_max - vk1[1] < (vk1[bands1] - vk1[1]) >> 1 ? vdk0_max - vk1[1] : (vk1[bands1] - vk1[1]) >> 1;
+    vk1[1] = (int16_t)(vk1[1] + move);
+    vk1[bands1] = (int16_t)(vk1[bands1] - move);
+  }
+  qsort(vk1 + 1, (size_t)bands1, sizeof *vk1, cmp_i16);
+  vk1[0] = (int16_t)s->k[1];
+  for (int32_t k = 1; k <= bands1; k++) {
+    if (vk1[k] <= 0) return false;
+    vk1[k] = (int16_t)(vk1[k] + vk1[k - 1]);
+  }
+  s->n_master = bands0 + bands1;
+  if (sp->xover_band >= s->n_master) return false;
+  for (int32_t k = 0; k <= bands0; k++) s->f_master[k] = (uint16_t)vk0[k];
+  for (int32_t k = 1; k <= bands1; k++) s->f_master[bands0 + k] = (uint16_t)vk1[k];
+  return true;
+}
+
+// Section 4.6.18.6.3's patches.
+static bool sbr_patches(Sbr *s) {
+  int32_t msb = s->k[0], usb = s->kx[1], k, sb = 0, last_k = -1, last_msb = -1;
+  const int32_t goal = ((1000 << 11) + (s->sample_rate >> 1)) / s->sample_rate;
+  s->patches = 0;
+  if (goal < s->kx[1] + s->m[1]) {
+    for (k = 0; s->f_master[k] < goal; k++) {}
+  } else {
+    k = s->n_master;
+  }
+  do {
+    int32_t odd = 0;
+    if (k == last_k && msb == last_msb) return false;
+    last_k = k;
+    last_msb = msb;
+    for (int32_t i = k; i == k || sb > s->k[0] - 1 + msb - odd; i--) {
+      sb = s->f_master[i];
+      odd = (sb + s->k[0]) & 1;
+    }
+    // Six patches is one more than the standard allows, and a conformance
+    // stream has them, so FFmpeg refuses only a seventh.
+    if (s->patches > 5) return false;
+    s->patch_width[s->patches] = (uint8_t)(sb - usb > 0 ? sb - usb : 0);
+    s->patch_start[s->patches] = (uint8_t)(s->k[0] - odd - s->patch_width[s->patches]);
+    if (s->patch_width[s->patches] > 0) {
+      usb = sb;
+      msb = sb;
+      s->patches++;
+    } else {
+      msb = s->kx[1];
+    }
+    if (s->f_master[k] - sb < 3) k = s->n_master;
+  } while (sb != s->kx[1] + s->m[1]);
+  if (s->patches > 1 && s->patch_width[s->patches - 1] < 3) s->patches--;
+  return true;
+}
+
+// Section 4.6.18.3.2's derived tables.
+static bool sbr_derived(Sbr *s) {
+  const int32_t xover = s->spectrum.xover_band;
+  s->n[1] = s->n_master - xover;
+  s->n[0] = (s->n[1] + 1) >> 1;
+  memcpy(s->f_high, &s->f_master[xover], (size_t)(s->n[1] + 1) * sizeof *s->f_high);
+  s->m[1] = s->f_high[s->n[1]] - s->f_high[0];
+  s->kx[1] = s->f_high[0];
+  if (s->kx[1] + s->m[1] > 64 || s->kx[1] > 32) return false;
+  s->f_low[0] = s->f_high[0];
+  const int32_t odd = s->n[1] & 1;
+  for (int32_t k = 1; k <= s->n[0]; k++) s->f_low[k] = s->f_high[2 * k - odd];
+  s->n_q = (int32_t)lrintf((float)s->spectrum.noise_bands * log2f((float)s->k[2] / (float)s->kx[1]));
+  if (s->n_q < 1) s->n_q = 1;
+  if (s->n_q > 5) {
+    s->n_q = 1;
+    return false;
+  }
+  s->f_noise[0] = s->f_low[0];
+  for (int32_t k = 1, at = 0; k <= s->n_q; k++) {
+    at += (s->n[0] - at) / (s->n_q + 1 - k);
+    s->f_noise[k] = s->f_low[at];
+  }
+  if (!sbr_patches(s)) return false;
+  sbr_limiter_table(s);
+  s->ch[0].index_noise = s->ch[1].index_noise = 0;
+  return true;
+}
+
+static void sbr_reset(Sbr *s) {
+  if (!sbr_master(s) || !sbr_derived(s)) sbr_off(s);
+}
+
+// Section 4.6.18.3.3's time grid.
+static bool sbr_grid_read(Sbr *s, Bits *b, SbrChannel *c, int32_t slots) {
+  static const uint8_t CEIL_LOG2[6] = {0, 1, 2, 2, 3, 3};
+  int32_t pointer = 0, trail = slots, lead, trailing;
+  const int32_t num_env_old = c->num_env;
+  c->freq_res[0] = c->freq_res[c->num_env];
+  c->amp_res = s->amp_res_header;
+  c->t_env_old = c->t_env[num_env_old];
+  const int32_t frame_class = (int32_t)bits_get(b, 2);
+  switch (frame_class) {
+    case SBR_FIXFIX: {
+      const int32_t num_env = 1 << bits_get(b, 2);
+      if (num_env > 5) return false;
+      c->num_env = num_env;
+      lead = num_env - 1;
+      if (num_env == 1) c->amp_res = false;
+      c->t_env[0] = 0;
+      c->t_env[num_env] = (uint8_t)trail;
+      trail = (trail + (num_env >> 1)) / num_env;
+      for (int32_t i = 0; i < lead; i++) c->t_env[i + 1] = (uint8_t)(c->t_env[i] + trail);
+      c->freq_res[1] = (uint8_t)bits_bit(b);
+      for (int32_t i = 1; i < num_env; i++) c->freq_res[i + 1] = c->freq_res[1];
+      break;
+    }
+    case SBR_FIXVAR:
+      trail += (int32_t)bits_get(b, 2);
+      trailing = (int32_t)bits_get(b, 2);
+      c->num_env = trailing + 1;
+      c->t_env[0] = 0;
+      c->t_env[c->num_env] = (uint8_t)trail;
+      for (int32_t i = 0; i < trailing; i++)
+        c->t_env[c->num_env - 1 - i] = (uint8_t)(c->t_env[c->num_env - i] - 2 * (int32_t)bits_get(b, 2) - 2);
+      pointer = (int32_t)bits_get(b, CEIL_LOG2[c->num_env]);
+      for (int32_t i = 0; i < c->num_env; i++) c->freq_res[c->num_env - i] = (uint8_t)bits_bit(b);
+      break;
+    case SBR_VARFIX:
+      c->t_env[0] = (uint8_t)bits_get(b, 2);
+      lead = (int32_t)bits_get(b, 2);
+      c->num_env = lead + 1;
+      c->t_env[c->num_env] = (uint8_t)trail;
+      for (int32_t i = 0; i < lead; i++) c->t_env[i + 1] = (uint8_t)(c->t_env[i] + 2 * (int32_t)bits_get(b, 2) + 2);
+      pointer = (int32_t)bits_get(b, CEIL_LOG2[c->num_env]);
+      for (int32_t i = 0; i < c->num_env; i++) c->freq_res[i + 1] = (uint8_t)bits_bit(b);
+      break;
+    default: {
+      c->t_env[0] = (uint8_t)bits_get(b, 2);
+      trail += (int32_t)bits_get(b, 2);
+      lead = (int32_t)bits_get(b, 2);
+      trailing = (int32_t)bits_get(b, 2);
+      const int32_t num_env = lead + trailing + 1;
+      if (num_env > 5) return false;
+      c->num_env = num_env;
+      c->t_env[num_env] = (uint8_t)trail;
+      for (int32_t i = 0; i < lead; i++) c->t_env[i + 1] = (uint8_t)(c->t_env[i] + 2 * (int32_t)bits_get(b, 2) + 2);
+      for (int32_t i = 0; i < trailing; i++)
+        c->t_env[num_env - 1 - i] = (uint8_t)(c->t_env[num_env - i] - 2 * (int32_t)bits_get(b, 2) - 2);
+      pointer = (int32_t)bits_get(b, CEIL_LOG2[num_env]);
+      for (int32_t i = 0; i < num_env; i++) c->freq_res[i + 1] = (uint8_t)bits_bit(b);
+      break;
+    }
+  }
+  c->frame_class = frame_class;
+  if (pointer > c->num_env + 1) return false;
+  for (int32_t i = 1; i <= c->num_env; i++)
+    if (c->t_env[i - 1] >= c->t_env[i]) return false;
+  c->num_noise = (c->num_env > 1) + 1;
+  c->t_q[0] = c->t_env[0];
+  c->t_q[c->num_noise] = c->t_env[c->num_env];
+  if (c->num_noise > 1) {
+    int32_t at;
+    if (frame_class == SBR_FIXFIX) at = c->num_env >> 1;
+    else if (frame_class & 1) at = c->num_env - (pointer - 1 > 1 ? pointer - 1 : 1);
+    else at = !pointer ? 1 : pointer == 1 ? c->num_env - 1 : pointer - 1;
+    c->t_q[1] = c->t_env[at];
+  }
+  c->e_a[0] = -(c->e_a[1] != num_env_old);
+  c->e_a[1] = -1;
+  if ((frame_class & 1) && pointer) c->e_a[1] = c->num_env + 1 - pointer;
+  else if (frame_class == SBR_VARFIX && pointer > 1) c->e_a[1] = pointer - 1;
+  return true;
+}
+
+// The second channel's grid where coupling shares the first's; what was
+// the last frame's stays the second channel's own.
+static void sbr_grid_copy(SbrChannel *to, const SbrChannel *from) {
+  to->freq_res[0] = to->freq_res[to->num_env];
+  to->t_env_old = to->t_env[to->num_env];
+  to->e_a[0] = -(to->e_a[1] != to->num_env);
+  memcpy(to->freq_res + 1, from->freq_res + 1, sizeof to->freq_res - 1);
+  memcpy(to->t_env, from->t_env, sizeof to->t_env);
+  memcpy(to->t_q, from->t_q, sizeof to->t_q);
+  to->num_env = from->num_env;
+  to->amp_res = from->amp_res;
+  to->num_noise = from->num_noise;
+  to->frame_class = from->frame_class;
+  to->e_a[1] = from->e_a[1];
+}
+
+static void sbr_dtdf_read(Bits *b, SbrChannel *c) {
+  for (int32_t i = 0; i < c->num_env; i++) c->df_env[i] = (uint8_t)bits_bit(b);
+  for (int32_t i = 0; i < c->num_noise; i++) c->df_noise[i] = (uint8_t)bits_bit(b);
+}
+
+static void sbr_invf_read(const Sbr *s, Bits *b, SbrChannel *c) {
+  memcpy(c->invf[1], c->invf[0], 5);
+  for (int32_t i = 0; i < s->n_q; i++) c->invf[0][i] = (uint8_t)bits_get(b, 2);
+}
+
+enum {
+  BOOK_ENV_15_TIME = 12, BOOK_ENV_15_FREQ, BOOK_BALANCE_15_TIME, BOOK_BALANCE_15_FREQ, BOOK_ENV_30_TIME,
+  BOOK_ENV_30_FREQ, BOOK_BALANCE_30_TIME, BOOK_BALANCE_30_FREQ, BOOK_NOISE_TIME, BOOK_NOISE_BALANCE_TIME,
+  BOOK_PS_IID_TIME, BOOK_PS_IID_FREQ, BOOK_PS_ICC_TIME, BOOK_PS_ICC_FREQ, BOOK_PS_IID_FINE_TIME,
+  BOOK_PS_IID_FINE_FREQ, BOOK_PS_IPD_TIME, BOOK_PS_IPD_FREQ, BOOK_PS_OPD_TIME, BOOK_PS_OPD_FREQ, BOOK_COUNT,
+};
+
+// The least delta each book codes, which its index is offset by.
+static const int8_t BOOK_LEAST[BOOK_COUNT] = {
+    [BOOK_ENV_15_TIME] = -60, [BOOK_ENV_15_FREQ] = -60, [BOOK_BALANCE_15_TIME] = -24, [BOOK_BALANCE_15_FREQ] = -24,
+    [BOOK_ENV_30_TIME] = -31, [BOOK_ENV_30_FREQ] = -31, [BOOK_BALANCE_30_TIME] = -12, [BOOK_BALANCE_30_FREQ] = -12,
+    [BOOK_NOISE_TIME] = -31,  [BOOK_NOISE_BALANCE_TIME] = -12, [BOOK_PS_IID_TIME] = -14, [BOOK_PS_IID_FREQ] = -14,
+    [BOOK_PS_ICC_TIME] = -7,  [BOOK_PS_ICC_FREQ] = -7, [BOOK_PS_IID_FINE_TIME] = -30, [BOOK_PS_IID_FINE_FREQ] = -30,
+};
+
+static inline int32_t delta_read(Bits *b, int32_t book) { return book_read(b, BOOKS[book]) + BOOK_LEAST[book]; }
+
+// Section 4.6.18.3.4's envelope, each value in FFmpeg's unsigned byte and
+// held to 0..127.
+static bool sbr_envelope_read(Sbr *s, Bits *b, SbrChannel *c, int32_t ch) {
+  const bool balance = s->coupling && ch;
+  const int32_t delta = balance + 1, odd = s->n[1] & 1;
+  int32_t bits, time, freq;
+  if (balance) {
+    bits = c->amp_res ? 5 : 6;
+    time = c->amp_res ? BOOK_BALANCE_30_TIME : BOOK_BALANCE_15_TIME;
+    freq = c->amp_res ? BOOK_BALANCE_30_FREQ : BOOK_BALANCE_15_FREQ;
+  } else {
+    bits = c->amp_res ? 6 : 7;
+    time = c->amp_res ? BOOK_ENV_30_TIME : BOOK_ENV_15_TIME;
+    freq = c->amp_res ? BOOK_ENV_30_FREQ : BOOK_ENV_15_FREQ;
+  }
+  for (int32_t i = 0; i < c->num_env; i++) {
+    const int32_t count = s->n[c->freq_res[i + 1]];
+    if (c->df_env[i]) {
+      for (int32_t j = 0; j < count; j++) {
+        int32_t k = j;
+        if (c->freq_res[i + 1] != c->freq_res[i]) k = c->freq_res[i + 1] ? (j + odd) >> 1 : j ? 2 * j - odd : 0;
+        const int32_t v = c->env_q[i][k] + delta * delta_read(b, time);
+        if ((uint32_t)(uint8_t)v > 127) return false;
+        c->env_q[i + 1][j] = (uint8_t)v;
+      }
+    } else {
+      c->env_q[i + 1][0] = (uint8_t)(delta * (int32_t)bits_get(b, bits));
+      for (int32_t j = 1; j < count; j++) {
+        const int32_t v = c->env_q[i + 1][j - 1] + delta * delta_read(b, freq);
+        if ((uint32_t)(uint8_t)v > 127) return false;
+        c->env_q[i + 1][j] = (uint8_t)v;
+      }
+    }
+  }
+  memcpy(c->env_q[0], c->env_q[c->num_env], sizeof c->env_q[0]);
+  return true;
+}
+
+static bool sbr_noise_read(Sbr *s, Bits *b, SbrChannel *c, int32_t ch) {
+  const bool balance = s->coupling && ch;
+  const int32_t delta = balance + 1;
+  const int32_t time = balance ? BOOK_NOISE_BALANCE_TIME : BOOK_NOISE_TIME;
+  const int32_t freq = balance ? BOOK_BALANCE_30_FREQ : BOOK_ENV_30_FREQ;
+  for (int32_t i = 0; i < c->num_noise; i++) {
+    if (c->df_noise[i]) {
+      for (int32_t j = 0; j < s->n_q; j++) {
+        const int32_t v = c->noise_q[i][j] + delta * delta_read(b, time);
+        if ((uint32_t)(uint8_t)v > 30) return false;
+        c->noise_q[i + 1][j] = (uint8_t)v;
+      }
+    } else {
+      c->noise_q[i + 1][0] = (uint8_t)(delta * (int32_t)bits_get(b, 5));
+      for (int32_t j = 1; j < s->n_q; j++) {
+        const int32_t v = c->noise_q[i + 1][j - 1] + delta * delta_read(b, freq);
+        if ((uint32_t)(uint8_t)v > 30) return false;
+        c->noise_q[i + 1][j] = (uint8_t)v;
+      }
+    }
+  }
+  memcpy(c->noise_q[0], c->noise_q[c->num_noise], sizeof c->noise_q[0]);
+  return true;
+}
+
+static void sbr_harmonics_read(const Sbr *s, Bits *b, SbrChannel *c) {
+  if ((c->add_harmonic_flag = bits_bit(b)))
+    for (int32_t i = 0; i < s->n[1]; i++) c->add_harmonic[i] = (uint8_t)bits_bit(b);
+}
+
+// ---- SBR: the processing ----------------------------------------------------------------------------
+
+// Section 4.6.18.3.5's dequantisation, each power of two exact and each
+// odd half-step FFmpeg's float times a double root of two.
+static void sbr_dequantise(Sbr *s, int32_t id) {
+  static const double HALF_STEP[2] = {1.0, 1.41421356237309504880};
+  if (id == EL_CPE && s->coupling) {
+    SbrChannel *l = &s->ch[0], *r = &s->ch[1];
+    const int32_t pan = l->amp_res ? 12 : 24;
+    for (int32_t e = 1; e <= l->num_env; e++)
+      for (int32_t k = 0; k < s->n[l->freq_res[e]]; k++) {
+        float t1, t2;
+        const int32_t q0 = l->env_q[e][k], q1 = r->env_q[e][k];
+        if (l->amp_res) {
+          t1 = ldexpf(1.0f, q0 + 7);
+          t2 = ldexpf(1.0f, pan - q1);
+        } else {
+          t1 = (float)((double)ldexpf(1.0f, (q0 >> 1) + 7) * HALF_STEP[q0 & 1]);
+          t2 = (float)((double)ldexpf(1.0f, (pan - q1) >> 1) * HALF_STEP[(pan - q1) & 1]);
+        }
+        if (t1 > 1e20f) t1 = 1;
+        const float f = t1 / (1.0f + t2);
+        l->env[e][k] = f;
+        r->env[e][k] = f * t2;
+      }
+    for (int32_t e = 1; e <= l->num_noise; e++)
+      for (int32_t k = 0; k < s->n_q; k++) {
+        const float t1 = ldexpf(1.0f, 6 - l->noise_q[e][k] + 1), t2 = ldexpf(1.0f, 12 - r->noise_q[e][k]);
+        const float f = t1 / (1.0f + t2);
+        l->noise[e][k] = f;
+        r->noise[e][k] = f * t2;
+      }
+    return;
+  }
+  for (int32_t ch = 0; ch < (id == EL_CPE) + 1; ch++) {
+    SbrChannel *c = &s->ch[ch];
+    for (int32_t e = 1; e <= c->num_env; e++)
+      for (int32_t k = 0; k < s->n[c->freq_res[e]]; k++) {
+        const int32_t q = c->env_q[e][k];
+        float v = c->amp_res ? ldexpf(1.0f, q + 6) : (float)((double)ldexpf(1.0f, (q >> 1) + 6) * HALF_STEP[q & 1]);
+        if (v > 1e20f) v = 1;
+        c->env[e][k] = v;
+      }
+    for (int32_t e = 1; e <= c->num_noise; e++)
+      for (int32_t k = 0; k < s->n_q; k++) c->noise[e][k] = ldexpf(1.0f, 6 - c->noise_q[e][k]);
+  }
+}
+
+// Section 4.6.18.4.1's analysis bank over one channel's slots of input,
+// arranged as FFmpeg arranges it: the window, the five-fold sum, a shuffle
+// into a DCT-IV, and the complex subbands shuffled back out.
+static void sbr_analysis(SbrChannel *c, const float *in, int32_t slots) {
+  float *x = c->analysis;
+  const int32_t n = slots * 64;
+  memmove(x, x + n, (320 - 32) * sizeof(float));
+  memcpy(x + 288, in, (size_t)n * sizeof(float));
+  float(*W)[32][2] = c->W[c->y_pos];
+  for (int32_t l = 0; l < slots * 2; l++, x += 32) {
+    float z[128], u[64], windowed[320];
+    for (int32_t i = 0; i < 320; i++) windowed[i] = SBR_WINDOW[2 * i] * x[319 - i];
+    for (int32_t k = 0; k < 64; k++)
+      z[k] = windowed[k] + windowed[k + 64] + windowed[k + 128] + windowed[k + 192] + windowed[k + 256];
+    z[64] = z[0];
+    z[65] = z[1];
+    for (int32_t k = 1; k < 31; k += 2) {
+      z[64 + 2 * k] = -z[64 - k];
+      z[64 + 2 * k + 1] = z[k + 1];
+      z[64 + 2 * k + 2] = -z[63 - k];
+      z[64 + 2 * k + 3] = z[k + 2];
+    }
+    z[64 + 62] = -z[64 - 31];
+    z[64 + 63] = z[32];
+    dct4(&QMF_ANALYSIS, u, z + 64);
+    for (int32_t k = 0; k < 32; k++) {
+      W[l][k][0] = -u[k];
+      W[l][k][1] = u[63 - k];
+    }
+  }
+}
+
+// The low band the HF generator reads: this frame's slots from 8 on, and
+// the last frame's last eight before them.
+static void sbr_low_band(Sbr *s, const SbrChannel *c, int32_t slots) {
+  const int32_t frame = slots * 2;
+  memset(s->X_low, 0, sizeof s->X_low);
+  for (int32_t k = 0; k < s->kx[1]; k++)
+    for (int32_t i = 8; i < frame + 8; i++) {
+      s->X_low[k][i][0] = c->W[c->y_pos][i - 8][k][0];
+      s->X_low[k][i][1] = c->W[c->y_pos][i - 8][k][1];
+    }
+  for (int32_t k = 0; k < s->kx[0]; k++)
+    for (int32_t i = 0; i < 8; i++) {
+      s->X_low[k][i][0] = c->W[1 - c->y_pos][i + frame - 8][k][0];
+      s->X_low[k][i][1] = c->W[1 - c->y_pos][i + frame - 8][k][1];
+    }
+}
+
+// Section 4.6.18.6.2's covariance, summed as FFmpeg's SSE kernel sums it:
+// each product's real and imaginary halves in lanes of their own, the edge
+// terms added lane by lane, and the lanes combined last. SBR's prediction
+// amplifies a change in the last bit of these to the sixth decimal of the
+// output, so the order is kept rather than the C one.
+static void sbr_covariance(const float x[40][2], float phi[3][2][2]) {
+  float s0[2], s1[4], s2[4];
+  s2[0] = x[0][0] * x[2][0];
+  s2[1] = x[0][1] * x[2][1];
+  s2[2] = x[0][0] * x[2][1];
+  s2[3] = x[0][1] * x[2][0];
+  s1[0] = x[1][0] * x[2][0];
+  s1[1] = x[1][1] * x[2][1];
+  s1[2] = x[1][0] * x[2][1];
+  s1[3] = x[1][1] * x[2][0];
+  s2[0] += x[1][0] * x[3][0];
+  s2[1] += x[1][1] * x[3][1];
+  s2[2] += x[1][0] * x[3][1];
+  s2[3] += x[1][1] * x[3][0];
+  s0[0] = x[1][0] * x[1][0];
+  s0[1] = x[1][1] * x[1][1];
+  for (int32_t i = 2; i < 38; i++) {
+    s1[0] += x[i][0] * x[i + 1][0];
+    s1[1] += x[i][1] * x[i + 1][1];
+    s1[2] += x[i][0] * x[i + 1][1];
+    s1[3] += x[i][1] * x[i + 1][0];
+    s2[0] += x[i][0] * x[i + 2][0];
+    s2[1] += x[i][1] * x[i + 2][1];
+    s2[2] += x[i][0] * x[i + 2][1];
+    s2[3] += x[i][1] * x[i + 2][0];
+    s0[0] += x[i][0] * x[i][0];
+    s0[1] += x[i][1] * x[i][1];
+  }
+  phi[0][0][0] = (s1[0] + x[38][0] * x[39][0]) + (s1[1] + x[38][1] * x[39][1]);
+  phi[0][0][1] = (s1[2] + x[38][0] * x[39][1]) - (s1[3] + x[38][1] * x[39][0]);
+  phi[0][1][0] = s2[0] + s2[1];
+  phi[0][1][1] = s2[2] - s2[3];
+  phi[1][1][0] = (s1[0] + x[0][0] * x[1][0]) + (s1[1] + x[0][1] * x[1][1]);
+  phi[1][1][1] = (s1[2] + x[0][0] * x[1][1]) - (s1[3] + x[0][1] * x[1][0]);
+  phi[2][1][0] = (s0[0] + x[0][0] * x[0][0]) + (s0[1] + x[0][1] * x[0][1]);
+  phi[1][0][0] = (s0[0] + x[38][0] * x[38][0]) + (s0[1] + x[38][1] * x[38][1]);
+}
+
+// The prediction coefficients for each low subband. FFmpeg divides the
+// determinant's second term by 1.000001 and drops a filter whose
+// coefficients reach a magnitude of four.
+static void sbr_inverse_filter(Sbr *s) {
+  for (int32_t k = 0; k < s->k[0]; k++) {
+    float phi[3][2][2];
+    sbr_covariance((const float(*)[2])s->X_low[k], phi);
+    float *a0 = s->alpha0[k], *a1 = s->alpha1[k];
+    const float dk = phi[2][1][0] * phi[1][0][0] - (phi[1][1][0] * phi[1][1][0] + phi[1][1][1] * phi[1][1][1]) / 1.000001f;
+    if (!dk) {
+      a1[0] = a1[1] = 0;
+    } else {
+      const float re = phi[0][0][0] * phi[1][1][0] - phi[0][0][1] * phi[1][1][1] - phi[0][1][0] * phi[1][0][0];
+      const float im = phi[0][0][0] * phi[1][1][1] + phi[0][0][1] * phi[1][1][0] - phi[0][1][1] * phi[1][0][0];
+      a1[0] = re / dk;
+      a1[1] = im / dk;
+    }
+    if (!phi[1][0][0]) {
+      a0[0] = a0[1] = 0;
+    } else {
+      const float re = phi[0][0][0] + a1[0] * phi[1][1][0] + a1[1] * phi[1][1][1];
+      const float im = phi[0][0][1] + a1[1] * phi[1][1][0] - a1[0] * phi[1][1][1];
+      a0[0] = -re / phi[1][0][0];
+      a0[1] = -im / phi[1][0][0];
+    }
+    if (a1[0] * a1[0] + a1[1] * a1[1] >= 16.0f || a0[0] * a0[0] + a0[1] * a0[1] >= 16.0f) a1[0] = a1[1] = a0[0] = a0[1] = 0;
+  }
+}
+
+static void sbr_chirp(const Sbr *s, SbrChannel *c) {
+  static const float LEVELS[4] = {0.0f, 0.75f, 0.9f, 0.98f};
+  for (int32_t i = 0; i < s->n_q; i++) {
+    float bw = c->invf[0][i] + c->invf[1][i] == 1 ? 0.6f : LEVELS[c->invf[0][i]];
+    bw = bw < c->bw[i] ? 0.75f * bw + 0.25f * c->bw[i] : 0.90625f * bw + 0.09375f * c->bw[i];
+    c->bw[i] = bw < 0.015625f ? 0.0f : bw;
+  }
+}
+
+// Section 4.6.18.6.3's high band: each patch's subbands filtered from the
+// low band over the frame's envelopes.
+static bool sbr_high_band(Sbr *s, const SbrChannel *c) {
+  int32_t k = s->kx[1], g = 0;
+  const int32_t start = 2 * c->t_env[0] + 2, end = 2 * c->t_env[c->num_env] + 2;
+  for (int32_t j = 0; j < s->patches; j++)
+    for (int32_t x = 0; x < s->patch_width[j]; x++, k++) {
+      const int32_t p = s->patch_start[j] + x;
+      while (g <= s->n_q && k >= s->f_noise[g]) g++;
+      g--;
+      if (g < 0) return false;
+      const float bw = c->bw[g];
+      const float a[4] = {s->alpha1[p][0] * bw * bw, s->alpha1[p][1] * bw * bw, s->alpha0[p][0] * bw, s->alpha0[p][1] * bw};
+      float(*hi)[2] = s->X_high[k];
+      const float(*lo)[2] = (const float(*)[2])s->X_low[p];
+      // Associated as FFmpeg's SSE kernel associates it.
+      for (int32_t i = start; i < end; i++) {
+        hi[i][0] = ((-lo[i - 1][1] * a[3] + -lo[i - 2][1] * a[1]) + lo[i][0]) + (lo[i - 2][0] * a[0] + lo[i - 1][0] * a[2]);
+        hi[i][1] = ((lo[i - 1][0] * a[3] + lo[i - 2][0] * a[1]) + lo[i][1]) + (lo[i - 2][1] * a[0] + lo[i - 1][1] * a[2]);
+      }
+    }
+  if (k < s->m[1] + s->kx[1]) memset(s->X_high + k, 0, (size_t)(s->m[1] + s->kx[1] - k) * sizeof *s->X_high);
+  return true;
+}
+
+// Section 4.6.18.7.2's mapping of the envelopes, noise floors and added
+// sinusoids onto the high band's subbands.
+static bool sbr_map(Sbr *s, SbrChannel *c) {
+  memset(c->s_indexmapped[1], 0, 7 * sizeof c->s_indexmapped[1]);
+  for (int32_t e = 0; e < c->num_env; e++) {
+    const int32_t count = s->n[c->freq_res[e + 1]];
+    const uint16_t *table = c->freq_res[e + 1] ? s->f_high : s->f_low;
+    if (s->kx[1] != table[0]) {
+      sbr_off(s);
+      return false;
+    }
+    for (int32_t i = 0; i < count; i++)
+      for (int32_t m = table[i]; m < table[i + 1]; m++) s->e_origmapped[e][m - s->kx[1]] = c->env[e + 1][i];
+    const int32_t k = c->num_noise > 1 && c->t_env[e] >= c->t_q[1];
+    for (int32_t i = 0; i < s->n_q; i++)
+      for (int32_t m = s->f_noise[i]; m < s->f_noise[i + 1]; m++) s->q_mapped[e][m - s->kx[1]] = c->noise[k + 1][i];
+    for (int32_t i = 0; i < s->n[1]; i++)
+      if (c->add_harmonic_flag) {
+        const int32_t mid = (s->f_high[i] + s->f_high[i + 1]) >> 1;
+        c->s_indexmapped[e + 1][mid - s->kx[1]] =
+            (uint8_t)(c->add_harmonic[i] * (e >= c->e_a[1] || c->s_indexmapped[0][mid - s->kx[1]] == 1));
+      }
+    for (int32_t i = 0; i < count; i++) {
+      uint8_t present = 0;
+      for (int32_t m = table[i]; m < table[i + 1]; m++)
+        if (c->s_indexmapped[e + 1][m - s->kx[1]]) {
+          present = 1;
+          break;
+        }
+      memset(&s->s_mapped[e][table[i] - s->kx[1]], present, (size_t)(table[i + 1] - table[i]));
+    }
+  }
+  memcpy(c->s_indexmapped[0], c->s_indexmapped[c->num_env], sizeof c->s_indexmapped[0]);
+  return true;
+}
+
+// The energy of `n` complex values, in the four lanes and two accumulators
+// FFmpeg's SSE kernel sums them in.
+static float sum_square(const float (*x)[2], int32_t n) {
+  const float *f = &x[0][0];
+  float a[4] = {0}, b[4] = {0};
+  int32_t at = 0;
+  for (int32_t block = 0; block < n >> 3; block++, at += 16)
+    for (int32_t j = 0; j < 4; j++) {
+      a[j] += f[at + j] * f[at + j];
+      b[j] += f[at + 4 + j] * f[at + 4 + j];
+      a[j] += f[at + 8 + j] * f[at + 8 + j];
+      b[j] += f[at + 12 + j] * f[at + 12 + j];
+    }
+  for (int32_t rest = (n & 7) >> 1; rest > 0; rest--, at += 4)
+    for (int32_t j = 0; j < 4; j++) a[j] += f[at + j] * f[at + j];
+  for (int32_t j = 0; j < 4; j++) a[j] += b[j];
+  return (a[1] + a[3]) + (a[0] + a[2]);
+}
+
+// Section 4.6.18.7.3's estimate of the high band's energy.
+static void sbr_estimate(Sbr *s, const SbrChannel *c) {
+  const int32_t kx = s->kx[1];
+  for (int32_t e = 0; e < c->num_env; e++) {
+    const int32_t lo = c->t_env[e] * 2 + 2, hi = c->t_env[e + 1] * 2 + 2;
+    if (lo >= 40) return;
+    if (s->interpol_freq) {
+      const float per = 0.5f / (float)(c->t_env[e + 1] - c->t_env[e]);
+      for (int32_t m = 0; m < s->m[1]; m++) s->e_curr[e][m] = sum_square((const float(*)[2])s->X_high[m + kx] + lo, hi - lo) * per;
+    } else {
+      const uint16_t *table = c->freq_res[e + 1] ? s->f_high : s->f_low;
+      const int32_t size = 2 * (c->t_env[e + 1] - c->t_env[e]);
+      for (int32_t p = 0; p < s->n[c->freq_res[e + 1]]; p++) {
+        float sum = 0.0f;
+        const int32_t den = size * (table[p + 1] - table[p]);
+        for (int32_t k = table[p]; k < table[p + 1]; k++) sum += sum_square((const float(*)[2])s->X_high[k] + lo, hi - lo);
+        sum /= (float)den;
+        for (int32_t k = table[p]; k < table[p + 1]; k++) s->e_curr[e][k - kx] = sum;
+      }
+    }
+  }
+}
+
+// Section 4.6.18.7.4's gains, with FFmpeg's guards: FLT_MIN added to each
+// gain, FLT_EPSILON either side of a limiter band's ratio, and the limit
+// held under 100000.
+static void sbr_gains(Sbr *s, const SbrChannel *c) {
+  static const float LIMITS[4] = {0.70795f, 1.0f, 1.41254f, 10000000000.0f};
+  for (int32_t e = 0; e < c->num_env; e++) {
+    const bool delta = !(e == c->e_a[1] || e == c->e_a[0]);
+    for (int32_t k = 0; k < s->n_lim; k++) {
+      const int32_t from = s->f_lim[k] - s->kx[1], to = s->f_lim[k + 1] - s->kx[1];
+      for (int32_t m = from; m < to; m++) {
+        const float t = s->e_origmapped[e][m] / (1.0f + s->q_mapped[e][m]);
+        s->q_m[e][m] = sqrtf(t * s->q_mapped[e][m]);
+        s->s_m[e][m] = sqrtf(t * (float)c->s_indexmapped[e + 1][m]);
+        if (!s->s_mapped[e][m])
+          s->gain[e][m] = sqrtf(s->e_origmapped[e][m] / ((1.0f + s->e_curr[e][m]) * (1.0f + s->q_mapped[e][m] * (float)delta)));
+        else
+          s->gain[e][m] = sqrtf(s->e_origmapped[e][m] * s->q_mapped[e][m] / ((1.0f + s->e_curr[e][m]) * (1.0f + s->q_mapped[e][m])));
+        s->gain[e][m] += FLT_MIN;
+      }
+      float orig = 0.0f, curr = 0.0f;
+      for (int32_t m = from; m < to; m++) {
+        orig += s->e_origmapped[e][m];
+        curr += s->e_curr[e][m];
+      }
+      float gain_max = LIMITS[s->limiter_gains] * sqrtf((FLT_EPSILON + orig) / (FLT_EPSILON + curr));
+      if (gain_max > 100000.f) gain_max = 100000.f;
+      for (int32_t m = from; m < to; m++) {
+        const float q_max = s->q_m[e][m] * gain_max / s->gain[e][m];
+        if (q_max < s->q_m[e][m]) s->q_m[e][m] = q_max;
+        if (gain_max < s->gain[e][m]) s->gain[e][m] = gain_max;
+      }
+      orig = curr = 0.0f;
+      for (int32_t m = from; m < to; m++) {
+        orig += s->e_origmapped[e][m];
+        curr += s->e_curr[e][m] * s->gain[e][m] * s->gain[e][m] + s->s_m[e][m] * s->s_m[e][m] +
+                (float)(delta && !s->s_m[e][m]) * s->q_m[e][m] * s->q_m[e][m];
+      }
+      float boost = sqrtf((FLT_EPSILON + orig) / (FLT_EPSILON + curr));
+      if (boost > 1.584893192f) boost = 1.584893192f;
+      for (int32_t m = from; m < to; m++) {
+        s->gain[e][m] *= boost;
+        s->q_m[e][m] *= boost;
+        s->s_m[e][m] *= boost;
+      }
+    }
+  }
+}
+
+// Section 4.6.18.7.5's assembly: the gains smoothed over time where the
+// smoothing mode asks, the high band scaled by them, and noise or a
+// sinusoid added in each subband.
+static void sbr_assemble(Sbr *s, SbrChannel *c) {
+  static const float SMOOTH[5] = {0.33333333333333f, 0.30150283239582f, 0.21816949906249f, 0.11516383427084f,
+                                  0.03183050093751f};
+  const int32_t h_sl = 4 * !s->smoothing_mode, kx = s->kx[1], m_max = s->m[1];
+  float(*Y)[64][2] = c->Y[c->y_pos];
+  uint32_t noise = c->index_noise, sine = c->index_sine;
+  if (s->reset) {
+    for (int32_t i = 0; i < h_sl; i++) {
+      memcpy(c->g_temp[i + 2 * c->t_env[0]], s->gain[0], (size_t)m_max * sizeof(float));
+      memcpy(c->q_temp[i + 2 * c->t_env[0]], s->q_m[0], (size_t)m_max * sizeof(float));
+    }
+  } else if (h_sl) {
+    for (int32_t i = 0; i < 4; i++) {
+      memcpy(c->g_temp[i + 2 * c->t_env[0]], c->g_temp[i + 2 * c->t_env_old], sizeof c->g_temp[0]);
+      memcpy(c->q_temp[i + 2 * c->t_env[0]], c->q_temp[i + 2 * c->t_env_old], sizeof c->q_temp[0]);
+    }
+  }
+  for (int32_t e = 0; e < c->num_env; e++)
+    for (int32_t i = 2 * c->t_env[e]; i < 2 * c->t_env[e + 1]; i++) {
+      memcpy(c->g_temp[h_sl + i], s->gain[e], (size_t)m_max * sizeof(float));
+      memcpy(c->q_temp[h_sl + i], s->q_m[e], (size_t)m_max * sizeof(float));
+    }
+  for (int32_t e = 0; e < c->num_env; e++)
+    for (int32_t i = 2 * c->t_env[e]; i < 2 * c->t_env[e + 1]; i++) {
+      float g_smooth[48], q_smooth[48];
+      const float *g_filt, *q_filt;
+      const bool edge = e == c->e_a[0] || e == c->e_a[1];
+      if (h_sl && !edge) {
+        for (int32_t m = 0; m < m_max; m++) {
+          g_smooth[m] = q_smooth[m] = 0.0f;
+          for (int32_t j = 0; j <= h_sl; j++) {
+            g_smooth[m] += c->g_temp[i + h_sl - j][m] * SMOOTH[j];
+            q_smooth[m] += c->q_temp[i + h_sl - j][m] * SMOOTH[j];
+          }
+        }
+        g_filt = g_smooth;
+        q_filt = q_smooth;
+      } else {
+        g_filt = c->g_temp[i + h_sl];
+        q_filt = c->q_temp[i];
+      }
+      for (int32_t m = 0; m < m_max; m++) {
+        Y[i][kx + m][0] = s->X_high[kx + m][i + 2][0] * g_filt[m];
+        Y[i][kx + m][1] = s->X_high[kx + m][i + 2][1] * g_filt[m];
+      }
+      if (!edge) {
+        // The sinusoid's phase turns a quarter each slot, and its imaginary
+        // half alternates sign with the subband.
+        static const float PHASE[4][2] = {{1.0f, 0.0f}, {0.0f, 1.0f}, {-1.0f, 0.0f}, {0.0f, -1.0f}};
+        const float sign0 = PHASE[sine][0];
+        float sign1 = PHASE[sine][1] * (float)(1 - 2 * (kx & 1));
+        uint32_t at = noise;
+        for (int32_t m = 0; m < m_max; m++) {
+          at = (at + 1) & 0x1ff;
+          if (s->s_m[e][m]) {
+            Y[i][kx + m][0] += s->s_m[e][m] * sign0;
+            Y[i][kx + m][1] += s->s_m[e][m] * sign1;
+          } else {
+            Y[i][kx + m][0] += q_filt[m] * SBR_NOISE[at][0];
+            Y[i][kx + m][1] += q_filt[m] * SBR_NOISE[at][1];
+          }
+          sign1 = -sign1;
+        }
+      } else {
+        const int32_t odd = (int32_t)(sine & 1);
+        const int32_t a = 1 - (((int32_t)sine + (kx & 1)) & 2);
+        const int32_t b = (a ^ -odd) + odd;
+        float *out = &Y[i][kx][odd];
+        const float *in = s->s_m[e];
+        int32_t m = 0;
+        for (; m + 1 < m_max; m += 2) {
+          out[2 * m] += in[m] * (float)a;
+          out[2 * m + 2] += in[m + 1] * (float)b;
+        }
+        if (m_max & 1) out[2 * m] += in[m] * (float)a;
+      }
+      noise = (noise + (uint32_t)m_max) & 0x1ff;
+      sine = (sine + 1) & 3;
+    }
+  c->index_noise = noise;
+  c->index_sine = sine;
+}
+
+// The subbands the synthesis bank takes: the low band, and the high band
+// from the last frame's output until its envelopes end and this frame's
+// after.
+static void sbr_combine(Sbr *s, int32_t ch, int32_t slots) {
+  const SbrChannel *c = &s->ch[ch];
+  float(*X)[38][64] = s->X[ch];
+  const float(*Y0)[64][2] = (const float(*)[64][2])c->Y[1 - c->y_pos];
+  const float(*Y1)[64][2] = (const float(*)[64][2])c->Y[c->y_pos];
+  const int32_t frame = slots * 2;
+  const int32_t carried = 2 * c->t_env_old - frame > 0 ? 2 * c->t_env_old - frame : 0;
+  memset(X, 0, 2 * sizeof *X);
+  int32_t k = 0;
+  for (; k < s->kx[0]; k++)
+    for (int32_t i = 0; i < carried; i++) {
+      X[0][i][k] = s->X_low[k][i + 2][0];
+      X[1][i][k] = s->X_low[k][i + 2][1];
+    }
+  for (; k < s->kx[0] + s->m[0]; k++)
+    for (int32_t i = 0; i < carried; i++) {
+      X[0][i][k] = Y0[i + frame][k][0];
+      X[1][i][k] = Y0[i + frame][k][1];
+    }
+  for (k = 0; k < s->kx[1]; k++)
+    for (int32_t i = carried; i < 38; i++) {
+      X[0][i][k] = s->X_low[k][i + 2][0];
+      X[1][i][k] = s->X_low[k][i + 2][1];
+    }
+  for (; k < s->kx[1] + s->m[1]; k++)
+    for (int32_t i = carried; i < frame; i++) {
+      X[0][i][k] = Y1[i][k][0];
+      X[1][i][k] = Y1[i][k][1];
+    }
+}
+
+// Section 4.6.18.4.2's synthesis bank, 64 subbands to 64 samples a slot,
+// or 32 to 32 where the output stays at the core's rate, each through
+// DCT-IVs arranged as FFmpeg arranges them, whose downsampled bank sits
+// half a sample from the standard's.
+static void sbr_synthesis(SbrChannel *c, float *out, float X[2][38][64], int32_t slots, bool half) {
+  const int32_t bands = half ? 32 : 64, step = 2 * bands;
+  for (int32_t l = 0; l < slots * 2; l++) {
+    if (c->synthesis_offset < step) {
+      const int32_t saved = (1280 - 128) >> half;
+      memcpy(&c->synthesis[SBR_SYNTHESIS_SIZE - saved], c->synthesis, (size_t)saved * sizeof(float));
+      c->synthesis_offset = SBR_SYNTHESIS_SIZE - saved - step;
+    } else {
+      c->synthesis_offset -= step;
+    }
+    float *v = c->synthesis + c->synthesis_offset;
+    if (half) {
+      float h[64], u[64];
+      for (int32_t n = 0; n < 32; n++) {
+        h[n] = -X[0][l][n];
+        h[32 + n] = X[1][l][31 - n];
+      }
+      dct4(&QMF_SYNTHESIS, u, h);
+      for (int32_t i = 0; i < 32; i++) {
+        v[i] = u[2 * i];
+        v[63 - i] = -u[2 * i + 1];
+      }
+    } else {
+      float odd[64], re[64], im[64];
+      for (int32_t k = 0; k < 64; k++) odd[k] = k & 1 ? -X[1][l][k] : X[1][l][k];
+      dct4(&QMF_SYNTHESIS, re, X[0][l]);
+      dct4(&QMF_SYNTHESIS, im, odd);
+      for (int32_t i = 0; i < 64; i++) {
+        v[i] = im[63 - i] - re[i];
+        v[127 - i] = im[63 - i] + re[i];
+      }
+    }
+    static const int32_t OFFSETS[10] = {0, 192, 256, 448, 512, 704, 768, 960, 1024, 1216};
+    const int32_t wstep = half ? 2 : 1;
+    for (int32_t n = 0; n < bands; n++) {
+      float sum = v[n] * SBR_WINDOW[n * wstep];
+      for (int32_t j = 1; j < 10; j++) sum = v[(OFFSETS[j] >> half) + n] * SBR_WINDOW[64 * j + n * wstep] + sum;
+      out[n] = sum;
+    }
+    out += bands;
+  }
+}
+
+// ---- parametric stereo ------------------------------------------------------------------------------
+
+enum {
+  PS_ENVELOPES = 5, PS_PARAMETERS = 34, PS_SUBBANDS = 91, PS_ALLPASS = 50, PS_SLOTS = 32, PS_DELAY = 14,
+  PS_LINKS = 3, PS_LINK_DELAY = 5,
+};
+
+// Section 8.6.4, with every choice the baseline decoder is allowed made the
+// way FFmpeg makes it: 34 stereo bands, mixing procedure B and the phase
+// parameters are all built, and a frame's parameters persist into the next
+// frame's where the bitstream leaves them unsaid.
+typedef struct Ps {
+  bool start, iid_on, icc_on, ext_on, phase_on, is34, is34_old;
+  int32_t iid_fine, iid_count, phase_count, icc_mode, icc_count;
+  int32_t envelopes, envelopes_old;
+  int32_t border[PS_ENVELOPES + 1];
+  int8_t iid[PS_ENVELOPES][PS_PARAMETERS], icc[PS_ENVELOPES][PS_PARAMETERS];
+  int8_t ipd[PS_ENVELOPES][PS_PARAMETERS], opd[PS_ENVELOPES][PS_PARAMETERS];
+  int8_t ipd_hist[PS_PARAMETERS], opd_hist[PS_PARAMETERS];
+  float in[5][44][2];
+  float delay[PS_SUBBANDS][PS_SLOTS + PS_DELAY][2];
+  float ap_delay[PS_ALLPASS][PS_LINKS][PS_SLOTS + PS_LINK_DELAY][2];
+  float peak_decay[PS_PARAMETERS], power_smooth[PS_PARAMETERS], peak_diff_smooth[PS_PARAMETERS];
+  // H11, H12, H21 and H22, real and imaginary, at the end of each envelope,
+  // the first being the last frame's last.
+  float H[4][2][PS_ENVELOPES + 1][PS_PARAMETERS];
+  float L[PS_SUBBANDS][PS_SLOTS][2], R[PS_SUBBANDS][PS_SLOTS][2];
+} Ps;
+
+static float PS_PD_RE[512], PS_PD_IM[512];
+static float PS_HA[46][8][4], PS_HB[46][8][4];
+static float PS_Q_FRACT[2][PS_ALLPASS][PS_LINKS][2], PS_PHI_FRACT[2][PS_ALLPASS][2];
+static float PS_F20[8][8][2], PS_F34_12[12][8][2], PS_F34_8[8][8][2], PS_F34_4[4][8][2];
+
+static const float PS_G1_Q2[7] = {0.0f, 0.01899487526049f, 0.0f, -0.07293139167538f, 0.0f, 0.30596630545168f, 0.5f};
+
+// Tables 8.48 and 8.49: the stereo band each hybrid subband takes its
+// parameters from.
+static const int8_t PS_K_TO_I_20[71] = {
+    1,  0,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 14, 15, 15, 15, 16, 16, 16,
+    16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19,
+    19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+};
+static const int8_t PS_K_TO_I_34[91] = {
+    0,  1,  2,  3,  4,  5,  6,  6,  7,  2,  1,  0,  10, 10, 4,  5,  6,  7,  8,  9,  10, 11, 12,
+    9,  14, 11, 12, 13, 14, 15, 16, 13, 16, 17, 18, 19, 20, 21, 22, 22, 23, 23, 24, 24, 25, 25,
+    26, 26, 27, 27, 27, 28, 28, 28, 29, 29, 29, 30, 30, 30, 31, 31, 31, 31, 32, 32, 32, 32, 33,
+    33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33,
+};
+
+static void ps_filters(float (*filter)[8][2], const float *proto, int32_t bands) {
+  for (int32_t q = 0; q < bands; q++)
+    for (int32_t n = 0; n < 7; n++) {
+      const double theta = 2 * M_PI * (q + 0.5) * (n - 6) / bands;
+      filter[q][n][0] = (float)((double)proto[n] * cos(theta));
+      filter[q][n][1] = (float)((double)proto[n] * -sin(theta));
+    }
+}
+
+typedef void PsHybrid(float (*out)[2], ptrdiff_t stride, const float (*in)[2], const float (*filter)[8][2], int32_t n);
+static PsHybrid *PS_HYBRID;
+
+// FFmpeg's SSE kernel for the complex hybrid filters: each tap folded with
+// its mirror, the even taps and the odd summed in lanes of their own, the
+// two combined, and the centre tap added last. Its FMA3 kernel fuses each
+// multiply after the first into the add that follows, and a page on a
+// machine with FMA3 runs that one.
+__attribute__((always_inline)) static inline void ps_hybrid_lanes(float (*out)[2], ptrdiff_t stride,
+                                                                  const float (*in)[2], const float (*filter)[8][2],
+                                                                  int32_t n, bool fused) {
+  float re0[6], re1[6], im0[6], im1[6];
+  for (int32_t j = 0; j < 6; j++) {
+    re0[j] = in[j][0] + in[12 - j][0];
+    re1[j] = in[j][1] - in[12 - j][1];
+    im0[j] = in[j][1] + in[12 - j][1];
+    im1[j] = in[j][0] - in[12 - j][0];
+  }
+  for (int32_t i = 0; i < n; i++) {
+    const float(*f)[2] = filter[i];
+    float re[2], im[2];
+    for (int32_t p = 0; p < 2; p++) {
+      float a = f[p][1] * re1[p], b = f[p][0] * re0[p], c = f[p][1] * im1[p], d = f[p][0] * im0[p];
+      for (int32_t j = p + 2; j < 6; j += 2) {
+        if (fused) {
+          a = __builtin_fmaf(f[j][1], re1[j], a);
+          b = __builtin_fmaf(f[j][0], re0[j], b);
+          c = __builtin_fmaf(f[j][1], im1[j], c);
+          d = __builtin_fmaf(f[j][0], im0[j], d);
+        } else {
+          a = a + f[j][1] * re1[j];
+          b = b + f[j][0] * re0[j];
+          c = c + f[j][1] * im1[j];
+          d = d + f[j][0] * im0[j];
+        }
+      }
+      re[p] = b - a;
+      im[p] = d + c;
+    }
+    const float r = re[1] + re[0], m = im[1] + im[0];
+    out[i * stride][0] = fused ? __builtin_fmaf(in[6][0], f[6][0], r) : r + in[6][0] * f[6][0];
+    out[i * stride][1] = fused ? __builtin_fmaf(in[6][1], f[6][0], m) : m + in[6][1] * f[6][0];
+  }
+}
+
+static void ps_hybrid_plain(float (*out)[2], ptrdiff_t stride, const float (*in)[2], const float (*filter)[8][2],
+                            int32_t n) {
+  ps_hybrid_lanes(out, stride, in, filter, n, false);
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("fma"))) static void ps_hybrid_fused(float (*out)[2], ptrdiff_t stride, const float (*in)[2],
+                                                           const float (*filter)[8][2], int32_t n) {
+  ps_hybrid_lanes(out, stride, in, filter, n, true);
+}
+#endif
+
+// FFmpeg's tables, computed in the precision and the order FFmpeg computes
+// them in, since the mixing matrices reach the output unrounded.
+static void ps_tables_build(void) {
+#if defined(__x86_64__) || defined(__i386__)
+  PS_HYBRID = __builtin_cpu_supports("fma") ? ps_hybrid_fused : ps_hybrid_plain;
+#else
+  PS_HYBRID = ps_hybrid_plain;
+#endif
+  static const float SIN8[8] = {0, M_SQRT1_2, 1, M_SQRT1_2, 0, -M_SQRT1_2, -1, -M_SQRT1_2};
+  static const float COS8[8] = {1, M_SQRT1_2, 0, -M_SQRT1_2, -1, -M_SQRT1_2, 0, M_SQRT1_2};
+  for (int32_t p0 = 0; p0 < 8; p0++)
+    for (int32_t p1 = 0; p1 < 8; p1++)
+      for (int32_t p2 = 0; p2 < 8; p2++) {
+        const float re = 0.25f * COS8[p0] + 0.5f * COS8[p1] + COS8[p2];
+        const float im = 0.25f * SIN8[p0] + 0.5f * SIN8[p1] + SIN8[p2];
+        const float mag = (float)(1 / hypot((double)im, (double)re));
+        PS_PD_RE[p0 * 64 + p1 * 8 + p2] = re * mag;
+        PS_PD_IM[p0 * 64 + p1 * 8 + p2] = im * mag;
+      }
+  // Table 8.25's dequantised intensity differences, coarse then fine, and
+  // table 8.28's coherences.
+  static const float IID[46] = {
+      0.05623413251903, 0.12589254117942, 0.19952623149689, 0.31622776601684, 0.44668359215096, 0.63095734448019,
+      0.79432823472428, 1,                1.25892541179417, 1.58489319246111, 2.23872113856834, 3.16227766016838,
+      5.01187233627272, 7.94328234724282, 17.7827941003892, 0.00316227766017, 0.00562341325190, 0.01,
+      0.01778279410039, 0.03162277660168, 0.05623413251903, 0.07943282347243, 0.11220184543020, 0.15848931924611,
+      0.22387211385683, 0.31622776601684, 0.39810717055350, 0.50118723362727, 0.63095734448019, 0.79432823472428,
+      1,                1.25892541179417, 1.58489319246111, 1.99526231496888, 2.51188643150958, 3.16227766016838,
+      4.46683592150963, 6.30957344480193, 8.91250938133745, 12.5892541179417, 17.7827941003892, 31.6227766016838,
+      56.2341325190349, 100,              177.827941003892, 316.227766016837,
+  };
+  static const float ICC[8] = {1, 0.937, 0.84118, 0.60092, 0.36764, 0, -0.589, -1};
+  static const float ACOS_ICC[8] = {0, 0.35685527, 0.57133466, 0.92614472, 1.1943263, M_PI / 2, 2.2006171, M_PI};
+  for (int32_t iid = 0; iid < 46; iid++) {
+    const float c = IID[iid];
+    const float c1 = (float)M_SQRT2 / sqrtf(1.0f + c * c);
+    const float c2 = c * c1;
+    for (int32_t icc = 0; icc < 8; icc++) {
+      const float alpha_a = 0.5f * ACOS_ICC[icc];
+      const float beta = alpha_a * (c1 - c2) * (float)M_SQRT1_2;
+      PS_HA[iid][icc][0] = c2 * cosf(beta + alpha_a);
+      PS_HA[iid][icc][1] = c1 * cosf(beta - alpha_a);
+      PS_HA[iid][icc][2] = c2 * sinf(beta + alpha_a);
+      PS_HA[iid][icc][3] = c1 * sinf(beta - alpha_a);
+      const float rho = ICC[icc] > 0.05f ? ICC[icc] : 0.05f;
+      float alpha_b = 0.5f * atan2f(2.0f * c * rho, c * c - 1.0f);
+      float mu = c + 1.0f / c;
+      mu = sqrtf(1 + (4 * rho * rho - 4) / (mu * mu));
+      const float gamma = atanf(sqrtf((1.0f - mu) / (1.0f + mu)));
+      if (alpha_b < 0) alpha_b = (float)((double)alpha_b + M_PI / 2);
+      const double ac = (double)cosf(alpha_b), as = (double)sinf(alpha_b);
+      const double gc = (double)cosf(gamma), gs = (double)sinf(gamma);
+      PS_HB[iid][icc][0] = (float)(M_SQRT2 * ac * gc);
+      PS_HB[iid][icc][1] = (float)(M_SQRT2 * as * gc);
+      PS_HB[iid][icc][2] = (float)(-M_SQRT2 * as * gs);
+      PS_HB[iid][icc][3] = (float)(M_SQRT2 * ac * gs);
+    }
+  }
+  static const int8_t CENTER_20[10] = {-3, -1, 1, 3, 5, 7, 10, 14, 18, 22};
+  static const int8_t CENTER_34[32] = {2,  6,  10, 14, 18, 22, 26, 30, 34, -10, -6, -2, 51, 57,  15, 21,
+                                       27, 33, 39, 45, 54, 66, 78, 42, 102, 66, 78, 90, 102, 114, 126, 90};
+  static const float LINKS[PS_LINKS] = {0.43f, 0.75f, 0.347f};
+  const float gain = 0.39f;
+  for (int32_t is34 = 0; is34 < 2; is34++)
+    for (int32_t k = 0; k < (is34 ? 50 : 30); k++) {
+      double centre;
+      if (!is34)
+        centre = k < 10 ? CENTER_20[k] * 0.125 : (double)((float)k - 6.5f);
+      else
+        centre = k < 32 ? CENTER_34[k] / 24.0 : (double)((float)k - 26.5f);
+      for (int32_t m = 0; m < PS_LINKS; m++) {
+        const double theta = -M_PI * (double)LINKS[m] * centre;
+        PS_Q_FRACT[is34][k][m][0] = (float)cos(theta);
+        PS_Q_FRACT[is34][k][m][1] = (float)sin(theta);
+      }
+      const double theta = -M_PI * (double)gain * centre;
+      PS_PHI_FRACT[is34][k][0] = (float)cos(theta);
+      PS_PHI_FRACT[is34][k][1] = (float)sin(theta);
+    }
+  static const float G0_Q8[7] = {0.00746082949812f, 0.02270420949825f, 0.04546865930473f, 0.07266113929591f,
+                                 0.09885108575264f, 0.11793710567217f, 0.125f};
+  static const float G0_Q12[7] = {0.04081179924692f, 0.03812810994926f, 0.05144908135699f, 0.06399831151592f,
+                                  0.07428313801106f, 0.08100347892914f, 0.08333333333333f};
+  static const float G1_Q8[7] = {0.01565675600122f, 0.03752716391991f, 0.05417891378782f, 0.08417044116767f,
+                                 0.10307344158036f, 0.12222452249753f, 0.125f};
+  static const float G2_Q4[7] = {-0.05908211155639f, -0.04871498374946f, 0.0f, 0.07778723915851f,
+                                 0.16486303567403f,  0.23279856662996f,  0.25f};
+  ps_filters(PS_F20, G0_Q8, 8);
+  ps_filters(PS_F34_12, G0_Q12, 12);
+  ps_filters(PS_F34_8, G1_Q8, 8);
+  ps_filters(PS_F34_4, G2_Q4, 4);
+}
+
+// ---- parametric stereo: the bitstream ----
+
+// One envelope's parameters, each coded as a delta from the band below it
+// or from the same band in the envelope before, which for the first
+// envelope is the last frame's last.
+static bool ps_par_read(Ps *ps, Bits *b, int8_t (*par)[PS_PARAMETERS], int32_t count, int32_t book, int32_t e,
+                        bool dt, int32_t kind) {
+  int32_t prev = e ? e - 1 : ps->envelopes_old - 1;
+  if (prev < 0) prev = 0;
+  int32_t val = 0;
+  for (int32_t k = 0; k < count; k++) {
+    const int32_t delta = delta_read(b, book);
+    val = dt ? par[prev][k] + delta : val + delta;
+    if (kind == 2) val &= 7;
+    par[e][k] = (int8_t)val;
+    if (kind == 0 && abs(par[e][k]) > 7 + 8 * ps->iid_fine) return false;
+    if (kind == 1 && (uint32_t)par[e][k] > 7u) return false;
+  }
+  return true;
+}
+
+static int32_t ps_extension_read(Ps *ps, Bits *b, int32_t id) {
+  if (id) return 0;
+  const int64_t start = b->at;
+  ps->phase_on = bits_bit(b);
+  if (ps->phase_on)
+    for (int32_t e = 0; e < ps->envelopes; e++) {
+      bool dt = bits_bit(b);
+      ps_par_read(ps, b, ps->ipd, ps->phase_count, dt ? BOOK_PS_IPD_TIME : BOOK_PS_IPD_FREQ, e, dt, 2);
+      dt = bits_bit(b);
+      ps_par_read(ps, b, ps->opd, ps->phase_count, dt ? BOOK_PS_OPD_TIME : BOOK_PS_OPD_FREQ, e, dt, 2);
+    }
+  bits_bit(b);
+  return (int32_t)(b->at - start);
+}
+
+static void ps_clear(Ps *ps) {
+  memset(ps->iid, 0, sizeof ps->iid);
+  memset(ps->icc, 0, sizeof ps->icc);
+  memset(ps->ipd, 0, sizeof ps->ipd);
+  memset(ps->opd, 0, sizeof ps->opd);
+}
+
+// Section 8.4.2's ps_data, read from a copy of the host's reader so that a
+// payload that overruns what the SBR extension said it held is taken back
+// and skipped whole. Answers the bits it took.
+static int64_t ps_read(Ps *ps, Bits *host, int64_t left) {
+  static const int8_t ENVELOPES[2][4] = {{0, 1, 2, 4}, {1, 2, 3, 4}};
+  static const int8_t PARAMETERS[6] = {10, 20, 34, 10, 20, 34};
+  static const int8_t PHASES[6] = {5, 11, 17, 5, 11, 17};
+  Bits bits = *host, *b = &bits;
+  const bool header = bits_bit(b);
+  if (header) {
+    ps->iid_on = bits_bit(b);
+    if (ps->iid_on) {
+      const int32_t mode = (int32_t)bits_get(b, 3);
+      if (mode > 5) goto fail;
+      ps->iid_count = PARAMETERS[mode];
+      ps->iid_fine = mode > 2;
+      ps->phase_count = PHASES[mode];
+    }
+    ps->icc_on = bits_bit(b);
+    if (ps->icc_on) {
+      ps->icc_mode = (int32_t)bits_get(b, 3);
+      if (ps->icc_mode > 5) goto fail;
+      ps->icc_count = PARAMETERS[ps->icc_mode];
+    }
+    ps->ext_on = bits_bit(b);
+  }
+  const bool variable = bits_bit(b);
+  ps->envelopes_old = ps->envelopes;
+  ps->envelopes = ENVELOPES[variable][bits_get(b, 2)];
+  ps->border[0] = -1;
+  if (variable) {
+    for (int32_t e = 1; e <= ps->envelopes; e++) {
+      ps->border[e] = (int32_t)bits_get(b, 5);
+      if (ps->border[e] < ps->border[e - 1]) goto fail;
+    }
+  } else {
+    static const int8_t LOG2[5] = {0, 0, 1, 1, 2};
+    for (int32_t e = 1; e <= ps->envelopes; e++) ps->border[e] = (e * PS_SLOTS >> LOG2[ps->envelopes]) - 1;
+  }
+  if (ps->iid_on) {
+    for (int32_t e = 0; e < ps->envelopes; e++) {
+      const bool dt = bits_bit(b);
+      const int32_t book = dt ? (ps->iid_fine ? BOOK_PS_IID_FINE_TIME : BOOK_PS_IID_TIME)
+                              : (ps->iid_fine ? BOOK_PS_IID_FINE_FREQ : BOOK_PS_IID_FREQ);
+      if (!ps_par_read(ps, b, ps->iid, ps->iid_count, book, e, dt, 0)) goto fail;
+    }
+  } else {
+    memset(ps->iid, 0, sizeof ps->iid);
+  }
+  if (ps->icc_on) {
+    for (int32_t e = 0; e < ps->envelopes; e++) {
+      const bool dt = bits_bit(b);
+      if (!ps_par_read(ps, b, ps->icc, ps->icc_count, dt ? BOOK_PS_ICC_TIME : BOOK_PS_ICC_FREQ, e, dt, 1)) goto fail;
+    }
+  } else {
+    memset(ps->icc, 0, sizeof ps->icc);
+  }
+  if (ps->ext_on) {
+    int32_t count = (int32_t)bits_get(b, 4);
+    if (count == 15) count += (int32_t)bits_get(b, 8);
+    count *= 8;
+    while (count > 7) {
+      const int32_t id = (int32_t)bits_get(b, 2);
+      count -= 2 + ps_extension_read(ps, b, id);
+    }
+    if (count < 0) goto fail;
+    b->at += count;
+  }
+  // An envelope ending before the frame does is carried to its end by a
+  // copy of the last one, or of the last frame's where there are none.
+  if (!ps->envelopes || ps->border[ps->envelopes] < PS_SLOTS - 1) {
+    const int32_t source = ps->envelopes ? ps->envelopes - 1 : ps->envelopes_old - 1;
+    if (source >= 0 && source != ps->envelopes) {
+      if (ps->iid_on) memcpy(ps->iid[ps->envelopes], ps->iid[source], sizeof ps->iid[0]);
+      if (ps->icc_on) memcpy(ps->icc[ps->envelopes], ps->icc[source], sizeof ps->icc[0]);
+      if (ps->phase_on) {
+        memcpy(ps->ipd[ps->envelopes], ps->ipd[source], sizeof ps->ipd[0]);
+        memcpy(ps->opd[ps->envelopes], ps->opd[source], sizeof ps->opd[0]);
+      }
+    }
+    if (ps->iid_on)
+      for (int32_t k = 0; k < ps->iid_count; k++)
+        if (abs(ps->iid[ps->envelopes][k]) > 7 + 8 * ps->iid_fine) goto fail;
+    // FFmpeg bounds the coherences by the count of intensity parameters.
+    if (ps->icc_on)
+      for (int32_t k = 0; k < ps->iid_count; k++)
+        if ((uint32_t)ps->icc[ps->envelopes][k] > 7u) goto fail;
+    ps->envelopes++;
+    ps->border[ps->envelopes] = PS_SLOTS - 1;
+  }
+  ps->is34_old = ps->is34;
+  if (ps->iid_on || ps->icc_on) ps->is34 = (ps->iid_on && ps->iid_count == 34) || (ps->icc_on && ps->icc_count == 34);
+  if (!ps->phase_on) {
+    memset(ps->ipd, 0, sizeof ps->ipd);
+    memset(ps->opd, 0, sizeof ps->opd);
+  }
+  if (header) ps->start = true;
+  const int64_t used = b->at - host->at;
+  if (used <= left) {
+    host->at += used;
+    return used;
+  }
+fail:
+  ps->start = false;
+  host->at += left;
+  ps_clear(ps);
+  return left;
+}
+
+// ---- parametric stereo: the signal ----
+
+static void ps_hybrid2(const float (*in)[2], float (*out)[PS_SLOTS][2], int32_t reverse) {
+  for (int32_t i = 0; i < PS_SLOTS; i++, in++) {
+    const float re_in = PS_G1_Q2[6] * in[6][0], im_in = PS_G1_Q2[6] * in[6][1];
+    float re_op = 0.0f, im_op = 0.0f;
+    for (int32_t j = 0; j < 6; j += 2) {
+      re_op += PS_G1_Q2[j + 1] * (in[j + 1][0] + in[11 - j][0]);
+      im_op += PS_G1_Q2[j + 1] * (in[j + 1][1] + in[11 - j][1]);
+    }
+    out[reverse][i][0] = re_in + re_op;
+    out[reverse][i][1] = im_in + im_op;
+    out[!reverse][i][0] = re_in - re_op;
+    out[!reverse][i][1] = im_in - im_op;
+  }
+}
+
+// Section 8.6.4.3's hybrid analysis: the lowest QMF subbands split again,
+// and the rest passed through, each delayed by the filters' six slots.
+static void ps_hybrid_analysis(Ps *ps, float L[2][38][64], bool is34) {
+  float(*out)[PS_SLOTS][2] = ps->L;
+  for (int32_t i = 0; i < 5; i++)
+    for (int32_t j = 0; j < 38; j++) {
+      ps->in[i][j + 6][0] = L[0][j][i];
+      ps->in[i][j + 6][1] = L[1][j][i];
+    }
+  const float(*in[5])[2] = {ps->in[0], ps->in[1], ps->in[2], ps->in[3], ps->in[4]};
+  int32_t first;
+  if (is34) {
+    for (int32_t i = 0; i < PS_SLOTS; i++) {
+      PS_HYBRID(&out[0][i], PS_SLOTS, in[0] + i, (const float(*)[8][2])PS_F34_12, 12);
+      PS_HYBRID(&out[12][i], PS_SLOTS, in[1] + i, (const float(*)[8][2])PS_F34_8, 8);
+      PS_HYBRID(&out[20][i], PS_SLOTS, in[2] + i, (const float(*)[8][2])PS_F34_4, 4);
+      PS_HYBRID(&out[24][i], PS_SLOTS, in[3] + i, (const float(*)[8][2])PS_F34_4, 4);
+      PS_HYBRID(&out[28][i], PS_SLOTS, in[4] + i, (const float(*)[8][2])PS_F34_4, 4);
+    }
+    first = 5;
+    out += 27;
+  } else {
+    for (int32_t i = 0; i < PS_SLOTS; i++) {
+      float t[8][2];
+      PS_HYBRID(t, 1, in[0] + i, (const float(*)[8][2])PS_F20, 8);
+      static const int8_t FROM[4] = {6, 7, 0, 1};
+      for (int32_t q = 0; q < 4; q++) {
+        out[q][i][0] = t[FROM[q]][0];
+        out[q][i][1] = t[FROM[q]][1];
+      }
+      out[4][i][0] = t[2][0] + t[5][0];
+      out[4][i][1] = t[2][1] + t[5][1];
+      out[5][i][0] = t[3][0] + t[4][0];
+      out[5][i][1] = t[3][1] + t[4][1];
+    }
+    ps_hybrid2(in[1], out + 6, 1);
+    ps_hybrid2(in[2], out + 8, 0);
+    first = 3;
+    out += 7;
+  }
+  for (int32_t k = first; k < 64; k++)
+    for (int32_t j = 0; j < PS_SLOTS; j++) {
+      out[k][j][0] = L[0][j][k];
+      out[k][j][1] = L[1][j][k];
+    }
+  for (int32_t i = 0; i < 5; i++) memcpy(ps->in[i], ps->in[i] + PS_SLOTS, 6 * sizeof ps->in[i][0]);
+}
+
+static void ps_hybrid_synthesis(float out[2][38][64], const float (*in)[PS_SLOTS][2], bool is34) {
+  int32_t first;
+  if (is34) {
+    for (int32_t n = 0; n < PS_SLOTS; n++) {
+      for (int32_t q = 0; q < 5; q++) out[0][n][q] = out[1][n][q] = 0.0f;
+      for (int32_t i = 0; i < 12; i++) {
+        out[0][n][0] += in[i][n][0];
+        out[1][n][0] += in[i][n][1];
+      }
+      for (int32_t i = 0; i < 8; i++) {
+        out[0][n][1] += in[12 + i][n][0];
+        out[1][n][1] += in[12 + i][n][1];
+      }
+      for (int32_t i = 0; i < 4; i++)
+        for (int32_t q = 2; q < 5; q++) {
+          out[0][n][q] += in[20 + 4 * (q - 2) + i][n][0];
+          out[1][n][q] += in[20 + 4 * (q - 2) + i][n][1];
+        }
+    }
+    first = 5;
+    in += 27;
+  } else {
+    for (int32_t n = 0; n < PS_SLOTS; n++)
+      for (int32_t c = 0; c < 2; c++) {
+        out[c][n][0] = in[0][n][c] + in[1][n][c] + in[2][n][c] + in[3][n][c] + in[4][n][c] + in[5][n][c];
+        out[c][n][1] = in[6][n][c] + in[7][n][c];
+        out[c][n][2] = in[8][n][c] + in[9][n][c];
+      }
+    first = 3;
+    in += 7;
+  }
+  for (int32_t k = first; k < 64; k++)
+    for (int32_t n = 0; n < PS_SLOTS; n++) {
+      out[0][n][k] = in[k][n][0];
+      out[1][n][k] = in[k][n][1];
+    }
+}
+
+// Section 8.6.4.5.2's all-pass chain for one hybrid subband: a fractional
+// delay, then three links, each a delay line fed back through its own
+// fraction and attenuated as the band rises.
+static void ps_allpass(float (*out)[2], const float (*delay)[2], float (*ap)[PS_SLOTS + PS_LINK_DELAY][2],
+                       const float phi[2], const float (*q)[2], const float *gain, float slope) {
+  static const float A[PS_LINKS] = {0.65143905753106f, 0.56471812200776f, 0.48954165955695f};
+  float ag[PS_LINKS];
+  for (int32_t m = 0; m < PS_LINKS; m++) ag[m] = A[m] * slope;
+  for (int32_t n = 0; n < PS_SLOTS; n++) {
+    float re = delay[n][0] * phi[0] - delay[n][1] * phi[1];
+    float im = delay[n][0] * phi[1] + delay[n][1] * phi[0];
+    for (int32_t m = 0; m < PS_LINKS; m++) {
+      const float a_re = ag[m] * re, a_im = ag[m] * im;
+      const float link_re = ap[m][n + 2 - m][0], link_im = ap[m][n + 2 - m][1];
+      const float apd_re = re, apd_im = im;
+      re = link_re * q[m][0] - link_im * q[m][1];
+      re -= a_re;
+      im = link_re * q[m][1] + link_im * q[m][0];
+      im -= a_im;
+      ap[m][n + 5][0] = apd_re + ag[m] * re;
+      ap[m][n + 5][1] = apd_im + ag[m] * im;
+    }
+    out[n][0] = gain[n] * re;
+    out[n][1] = gain[n] * im;
+  }
+}
+
+// Section 8.6.4.5's decorrelated signal, with transients in it attenuated
+// so the decorrelator's tail does not smear them.
+static void ps_decorrelate(Ps *ps, bool is34) {
+  float power[PS_PARAMETERS][PS_SLOTS], gain[PS_PARAMETERS][PS_SLOTS];
+  memset(power, 0, sizeof power);
+  if (is34 != ps->is34_old) {
+    memset(ps->peak_decay, 0, sizeof ps->peak_decay);
+    memset(ps->power_smooth, 0, sizeof ps->power_smooth);
+    memset(ps->peak_diff_smooth, 0, sizeof ps->peak_diff_smooth);
+    memset(ps->delay, 0, sizeof ps->delay);
+    memset(ps->ap_delay, 0, sizeof ps->ap_delay);
+  }
+  const int8_t *k_to_i = is34 ? PS_K_TO_I_34 : PS_K_TO_I_20;
+  const int32_t bands = is34 ? 91 : 71, params = is34 ? 34 : 20, allpass = is34 ? 50 : 30;
+  const int32_t short_delay = is34 ? 62 : 42, cutoff = is34 ? 32 : 10;
+  const float(*s)[PS_SLOTS][2] = (const float(*)[PS_SLOTS][2])ps->L;
+  float(*out)[PS_SLOTS][2] = ps->R;
+  for (int32_t k = 0; k < bands; k++) {
+    float *p = power[k_to_i[k]];
+    for (int32_t n = 0; n < PS_SLOTS; n++) p[n] = (s[k][n][0] * s[k][n][0] + s[k][n][1] * s[k][n][1]) + p[n];
+  }
+  for (int32_t i = 0; i < params; i++)
+    for (int32_t n = 0; n < PS_SLOTS; n++) {
+      const float decayed = 0.76592833836465f * ps->peak_decay[i];
+      ps->peak_decay[i] = decayed > power[i][n] ? decayed : power[i][n];
+      ps->power_smooth[i] += 0.25f * (power[i][n] - ps->power_smooth[i]);
+      ps->peak_diff_smooth[i] += 0.25f * (ps->peak_decay[i] - power[i][n] - ps->peak_diff_smooth[i]);
+      const float denom = 1.5f * ps->peak_diff_smooth[i];
+      gain[i][n] = denom > ps->power_smooth[i] ? ps->power_smooth[i] / denom : 1.0f;
+    }
+  for (int32_t k = 0; k < bands; k++) {
+    memcpy(ps->delay[k], ps->delay[k] + PS_SLOTS, PS_DELAY * sizeof ps->delay[k][0]);
+    memcpy(ps->delay[k] + PS_DELAY, s[k], PS_SLOTS * sizeof ps->delay[k][0]);
+    const float *g = gain[k_to_i[k]];
+    if (k < allpass) {
+      float slope = 1.f - 0.05f * (float)(k - cutoff);
+      slope = slope < 0.f ? 0.f : slope > 1.f ? 1.f : slope;
+      for (int32_t m = 0; m < PS_LINKS; m++)
+        memcpy(ps->ap_delay[k][m], ps->ap_delay[k][m] + PS_SLOTS, PS_LINK_DELAY * sizeof ps->ap_delay[k][m][0]);
+      ps_allpass(out[k], (const float(*)[2])ps->delay[k] + PS_DELAY - 2, ps->ap_delay[k], PS_PHI_FRACT[is34][k],
+                 (const float(*)[2])PS_Q_FRACT[is34][k], g, slope);
+    } else {
+      // A delay of 14 slots, then of one from the short-delay band up.
+      const float(*d)[2] = (const float(*)[2])ps->delay[k] + (k < short_delay ? 0 : PS_DELAY - 1);
+      for (int32_t n = 0; n < PS_SLOTS; n++) {
+        out[k][n][0] = d[n][0] * g[n];
+        out[k][n][1] = d[n][1] * g[n];
+      }
+    }
+  }
+}
+
+// Table 8.46's and 8.47's mappings between 10, 20 and 34 stereo bands.
+static void ps_map_10_to_20(int8_t *to, const int8_t *par, bool full) {
+  int32_t b = 9;
+  if (!full) {
+    b = 4;
+    to[10] = 0;
+  }
+  for (; b >= 0; b--) to[2 * b + 1] = to[2 * b] = par[b];
+}
+
+static void ps_map_34_to_20(int8_t *to, const int8_t *par, bool full) {
+  to[0] = (int8_t)((2 * par[0] + par[1]) / 3);
+  to[1] = (int8_t)((par[1] + 2 * par[2]) / 3);
+  to[2] = (int8_t)((2 * par[3] + par[4]) / 3);
+  to[3] = (int8_t)((par[4] + 2 * par[5]) / 3);
+  to[4] = (int8_t)((par[6] + par[7]) / 2);
+  to[5] = (int8_t)((par[8] + par[9]) / 2);
+  to[6] = par[10];
+  to[7] = par[11];
+  to[8] = (int8_t)((par[12] + par[13]) / 2);
+  to[9] = (int8_t)((par[14] + par[15]) / 2);
+  to[10] = par[16];
+  if (full) {
+    to[11] = par[17];
+    to[12] = par[18];
+    to[13] = par[19];
+    to[14] = (int8_t)((par[20] + par[21]) / 2);
+    to[15] = (int8_t)((par[22] + par[23]) / 2);
+    to[16] = (int8_t)((par[24] + par[25]) / 2);
+    to[17] = (int8_t)((par[26] + par[27]) / 2);
+    to[18] = (int8_t)((par[28] + par[29] + par[30] + par[31]) / 4);
+    to[19] = (int8_t)((par[32] + par[33]) / 2);
+  }
+}
+
+static void ps_map_10_to_34(int8_t *to, const int8_t *par, bool full) {
+  static const int8_t FROM[34] = {0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 4, 4, 4, 5,
+                                  5, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9};
+  if (!full) to[16] = 0;
+  for (int32_t k = full ? 33 : 15; k >= 0; k--) to[k] = par[FROM[k]];
+}
+
+static void ps_map_20_to_34(int8_t *to, const int8_t *par, bool full) {
+  static const int8_t FROM[34] = {0,  0,  1,  2,  2,  3,  4,  4,  5,  5,  6,  7,  8,  8,  9,  9,  10,
+                                  11, 12, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 18, 18, 19, 19};
+  for (int32_t k = full ? 33 : 16; k >= 0; k--) to[k] = par[FROM[k]];
+  to[1] = (int8_t)((par[0] + par[1]) / 2);
+  to[4] = (int8_t)((par[2] + par[3]) / 2);
+}
+
+static void ps_val_20_to_34(float *par) {
+  static const int8_t FROM[34] = {0,  0,  1,  2,  2,  3,  4,  4,  5,  5,  6,  7,  8,  8,  9,  9,  10,
+                                  11, 12, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 18, 18, 19, 19};
+  for (int32_t k = 33; k > 4; k--) par[k] = par[FROM[k]];
+  par[4] = (par[2] + par[3]) * 0.5f;
+  par[3] = par[2];
+  par[2] = par[1];
+  par[1] = (par[0] + par[1]) * 0.5f;
+}
+
+static void ps_val_34_to_20(float *par) {
+  par[0] = (2 * par[0] + par[1]) * 0.33333333f;
+  par[1] = (par[1] + 2 * par[2]) * 0.33333333f;
+  par[2] = (2 * par[3] + par[4]) * 0.33333333f;
+  par[3] = (par[4] + 2 * par[5]) * 0.33333333f;
+  par[4] = (par[6] + par[7]) * 0.5f;
+  par[5] = (par[8] + par[9]) * 0.5f;
+  par[6] = par[10];
+  par[7] = par[11];
+  par[8] = (par[12] + par[13]) * 0.5f;
+  par[9] = (par[14] + par[15]) * 0.5f;
+  par[10] = par[16];
+  par[11] = par[17];
+  par[12] = par[18];
+  par[13] = par[19];
+  par[14] = (par[20] + par[21]) * 0.5f;
+  par[15] = (par[22] + par[23]) * 0.5f;
+  par[16] = (par[24] + par[25]) * 0.5f;
+  par[17] = (par[26] + par[27]) * 0.5f;
+  par[18] = (par[28] + par[29] + par[30] + par[31]) * 0.25f;
+  par[19] = (par[32] + par[33]) * 0.5f;
+}
+
+// A frame's parameters at the resolution it is mixed at, or the parameters
+// themselves where they already are.
+static const int8_t (*ps_remap(int8_t (*to)[PS_PARAMETERS], const int8_t (*par)[PS_PARAMETERS], int32_t count,
+                               int32_t envelopes, bool full, bool is34))[PS_PARAMETERS] {
+  if (is34 ? count == 20 || count == 11 : count == 34 || count == 17) {
+    for (int32_t e = 0; e < envelopes; e++) (is34 ? ps_map_20_to_34 : ps_map_34_to_20)(to[e], par[e], full);
+  } else if (count == 10 || count == 5) {
+    for (int32_t e = 0; e < envelopes; e++) (is34 ? ps_map_10_to_34 : ps_map_10_to_20)(to[e], par[e], full);
+  } else {
+    return par;
+  }
+  return (const int8_t(*)[PS_PARAMETERS])to;
+}
+
+static void ps_interpolate(float (*l)[2], float (*r)[2], const float h[2][4], const float step[2][4], int32_t len,
+                           bool phase) {
+  float h0 = h[0][0], h1 = h[0][1], h2 = h[0][2], h3 = h[0][3];
+  float i0 = h[1][0], i1 = h[1][1], i2 = h[1][2], i3 = h[1][3];
+  for (int32_t n = 0; n < len; n++) {
+    const float l_re = l[n][0], l_im = l[n][1], r_re = r[n][0], r_im = r[n][1];
+    h0 += step[0][0];
+    h1 += step[0][1];
+    h2 += step[0][2];
+    h3 += step[0][3];
+    if (!phase) {
+      l[n][0] = h0 * l_re + h2 * r_re;
+      l[n][1] = h0 * l_im + h2 * r_im;
+      r[n][0] = h1 * l_re + h3 * r_re;
+      r[n][1] = h1 * l_im + h3 * r_im;
+      continue;
+    }
+    i0 += step[1][0];
+    i1 += step[1][1];
+    i2 += step[1][2];
+    i3 += step[1][3];
+    l[n][0] = h0 * l_re + h2 * r_re - i0 * l_im - i2 * r_im;
+    l[n][1] = h0 * l_im + h2 * r_im + i0 * l_re + i2 * r_re;
+    r[n][0] = h1 * l_re + h3 * r_re - i1 * l_im - i3 * r_im;
+    r[n][1] = h1 * l_im + h3 * r_im + i1 * l_re + i3 * r_re;
+  }
+}
+
+// Section 8.6.4.6's mixing: each envelope's matrix from its intensity
+// difference and coherence, rotated by the phase parameters where there are
+// any, and interpolated from the envelope before across the slots between.
+static void ps_stereo(Ps *ps, bool is34) {
+  int8_t iid_buf[PS_ENVELOPES][PS_PARAMETERS], icc_buf[PS_ENVELOPES][PS_PARAMETERS];
+  int8_t ipd_buf[PS_ENVELOPES][PS_PARAMETERS], opd_buf[PS_ENVELOPES][PS_PARAMETERS];
+  const int8_t(*ipd)[PS_PARAMETERS] = (const int8_t(*)[PS_PARAMETERS])ipd_buf;
+  const int8_t(*opd)[PS_PARAMETERS] = (const int8_t(*)[PS_PARAMETERS])opd_buf;
+  const float(*lut)[8][4] = (const float(*)[8][4])(ps->icc_mode < 3 ? PS_HA : PS_HB);
+  float(*H)[2][PS_ENVELOPES + 1][PS_PARAMETERS] = ps->H;
+  if (ps->envelopes_old)
+    for (int32_t q = 0; q < 4; q++)
+      for (int32_t part = 0; part < 2; part++) memcpy(H[q][part][0], H[q][part][ps->envelopes_old], sizeof H[q][part][0]);
+  const int8_t(*iid)[PS_PARAMETERS] = ps_remap(iid_buf, (const int8_t(*)[PS_PARAMETERS])ps->iid, ps->iid_count,
+                                               ps->envelopes, true, is34);
+  const int8_t(*icc)[PS_PARAMETERS] = ps_remap(icc_buf, (const int8_t(*)[PS_PARAMETERS])ps->icc, ps->icc_count,
+                                               ps->envelopes, true, is34);
+  if (ps->phase_on) {
+    ipd = ps_remap(ipd_buf, (const int8_t(*)[PS_PARAMETERS])ps->ipd, ps->phase_count, ps->envelopes, false, is34);
+    opd = ps_remap(opd_buf, (const int8_t(*)[PS_PARAMETERS])ps->opd, ps->phase_count, ps->envelopes, false, is34);
+  }
+  if (is34 != ps->is34_old) {
+    for (int32_t q = 0; q < 4; q++)
+      for (int32_t part = 0; part < 2; part++) (is34 ? ps_val_20_to_34 : ps_val_34_to_20)(H[q][part][0]);
+    memset(ps->ipd_hist, 0, 17);
+    memset(ps->opd_hist, 0, 17);
+  }
+  const int8_t *k_to_i = is34 ? PS_K_TO_I_34 : PS_K_TO_I_20;
+  const int32_t params = is34 ? 34 : 20, phases = is34 ? 17 : 11, bands = is34 ? 91 : 71;
+  for (int32_t e = 0; e < ps->envelopes; e++) {
+    for (int32_t b = 0; b < params; b++) {
+      const float *h = lut[iid[e][b] + 7 + 23 * ps->iid_fine][icc[e][b]];
+      float h11 = h[0], h12 = h[1], h21 = h[2], h22 = h[3];
+      if (ps->phase_on && b < phases) {
+        const int32_t o = ps->opd_hist[b] * 8 + opd[e][b], i = ps->ipd_hist[b] * 8 + ipd[e][b];
+        const float opd_re = PS_PD_RE[o], opd_im = PS_PD_IM[o], ipd_re = PS_PD_RE[i], ipd_im = PS_PD_IM[i];
+        ps->opd_hist[b] = (int8_t)(o & 0x3f);
+        ps->ipd_hist[b] = (int8_t)(i & 0x3f);
+        const float adj_re = opd_re * ipd_re + opd_im * ipd_im;
+        const float adj_im = opd_im * ipd_re - opd_re * ipd_im;
+        H[0][1][e + 1][b] = h11 * opd_im;
+        h11 = h11 * opd_re;
+        H[1][1][e + 1][b] = h12 * adj_im;
+        h12 = h12 * adj_re;
+        H[2][1][e + 1][b] = h21 * opd_im;
+        h21 = h21 * opd_re;
+        H[3][1][e + 1][b] = h22 * adj_im;
+        h22 = h22 * adj_re;
+      }
+      H[0][0][e + 1][b] = h11;
+      H[1][0][e + 1][b] = h12;
+      H[2][0][e + 1][b] = h21;
+      H[3][0][e + 1][b] = h22;
+    }
+    const int32_t start = ps->border[e], stop = ps->border[e + 1];
+    if (stop == start) continue;
+    const float width = 1.f / (float)(stop - start);
+    for (int32_t k = 0; k < bands; k++) {
+      const int32_t b = k_to_i[k];
+      float h[2][4] = {{0}}, step[2][4] = {{0}};
+      // FFmpeg negates the imaginary half of the lowest bands' matrices,
+      // which the reference decoder's output agrees with.
+      const bool negate = is34 ? k >= 9 && k <= 13 : k <= 1;
+      for (int32_t q = 0; q < 4; q++) {
+        h[0][q] = H[q][0][e][b];
+        step[0][q] = (H[q][0][e + 1][b] - h[0][q]) * width;
+        if (ps->phase_on) {
+          h[1][q] = negate ? -H[q][1][e][b] : H[q][1][e][b];
+          step[1][q] = (H[q][1][e + 1][b] - h[1][q]) * width;
+        }
+      }
+      ps_interpolate(ps->L[k] + 1 + start, ps->R[k] + 1 + start, (const float(*)[4])h, (const float(*)[4])step,
+                     stop - start, ps->phase_on);
+    }
+  }
+}
+
+// Section 8.6.4's stereo from one channel: `L` in and both out, over the
+// frame's 32 slots whatever its length, as FFmpeg runs it.
+static void ps_apply(Ps *ps, float L[2][38][64], float R[2][38][64], int32_t top) {
+  const bool is34 = ps->is34;
+  const int32_t bands = is34 ? 91 : 71, allpass = is34 ? 50 : 30;
+  top += bands - 64;
+  memset(ps->delay + top, 0, (size_t)(bands - top) * sizeof ps->delay[0]);
+  if (top < allpass) memset(ps->ap_delay + top, 0, (size_t)(allpass - top) * sizeof ps->ap_delay[0]);
+  ps_hybrid_analysis(ps, L, is34);
+  ps_decorrelate(ps, is34);
+  ps_stereo(ps, is34);
+  ps_hybrid_synthesis(L, (const float(*)[PS_SLOTS][2])ps->L, is34);
+  ps_hybrid_synthesis(R, (const float(*)[PS_SLOTS][2])ps->R, is34);
+}
+
+// ---- SBR: a frame's payload and its application -----------------------------------------------------
+
+static bool sbr_single_read(Sbr *s, Bits *b, int32_t slots) {
+  SbrChannel *c = &s->ch[0];
+  if (bits_bit(b)) bits_get(b, 4);
+  if (!sbr_grid_read(s, b, c, slots)) return false;
+  sbr_dtdf_read(b, c);
+  sbr_invf_read(s, b, c);
+  if (!sbr_envelope_read(s, b, c, 0) || !sbr_noise_read(s, b, c, 0)) return false;
+  sbr_harmonics_read(s, b, c);
+  return true;
+}
+
+static bool sbr_pair_read(Sbr *s, Bits *b, int32_t slots) {
+  SbrChannel *l = &s->ch[0], *r = &s->ch[1];
+  if (bits_bit(b)) bits_get(b, 8);
+  if ((s->coupling = bits_bit(b))) {
+    if (!sbr_grid_read(s, b, l, slots)) return false;
+    sbr_grid_copy(r, l);
+    sbr_dtdf_read(b, l);
+    sbr_dtdf_read(b, r);
+    sbr_invf_read(s, b, l);
+    memcpy(r->invf[1], r->invf[0], 5);
+    memcpy(r->invf[0], l->invf[0], 5);
+    if (!sbr_envelope_read(s, b, l, 0) || !sbr_noise_read(s, b, l, 0)) return false;
+    if (!sbr_envelope_read(s, b, r, 1) || !sbr_noise_read(s, b, r, 1)) return false;
+  } else {
+    if (!sbr_grid_read(s, b, l, slots) || !sbr_grid_read(s, b, r, slots)) return false;
+    sbr_dtdf_read(b, l);
+    sbr_dtdf_read(b, r);
+    sbr_invf_read(s, b, l);
+    sbr_invf_read(s, b, r);
+    if (!sbr_envelope_read(s, b, l, 0) || !sbr_envelope_read(s, b, r, 1)) return false;
+    if (!sbr_noise_read(s, b, l, 0) || !sbr_noise_read(s, b, r, 1)) return false;
+  }
+  sbr_harmonics_read(s, b, l);
+  sbr_harmonics_read(s, b, r);
+  return true;
+}
+
+enum { SBR_EXTENSION_PS = 2 };
+
+// Section 4.4.2.8's sbr_data, answering the bits it took.
+static int64_t sbr_data_read(AacDecoder *d, Sbr *s, Bits *b, int32_t id, int32_t slots) {
+  const int64_t start = b->at;
+  s->id_aac = id;
+  s->ready = true;
+  const bool ok = id == EL_SCE || id == EL_CCE ? sbr_single_read(s, b, slots) : id == EL_CPE && sbr_pair_read(s, b, slots);
+  if (!ok) {
+    sbr_off(s);
+    return b->at - start;
+  }
+  if (bits_bit(b)) {
+    int32_t size = (int32_t)bits_get(b, 4);
+    if (size == 15) size += (int32_t)bits_get(b, 8);
+    int64_t left = 8 * (int64_t)size;
+    while (left > 7) {
+      left -= 2;
+      const int32_t extension = (int32_t)bits_get(b, 2);
+      if (extension == SBR_EXTENSION_PS && d->ps) {
+        if (!s->ps && !(s->ps = calloc(1, sizeof *s->ps))) return -1;
+        left -= ps_read(s->ps, b, left);
+        continue;
+      }
+      b->at += left;
+      left = 0;
+    }
+    if (left > 0) b->at += left;
+  }
+  return b->at - start;
+}
+
+// The SBR payload of a fill element after `e`: the host reads past all of
+// it, and a payload that ran over its count turns SBR off.
+static bool sbr_extension_read(AacDecoder *d, Element *e, int32_t type, Bits *host, bool crc, int32_t count) {
+  if (!e->sbr && !(e->sbr = sbr_new())) return false;
+  Sbr *s = e->sbr;
+  Bits b = *host;
+  host->at += 8 * (int64_t)count - 4;
+  s->reset = false;
+  if (!s->sample_rate) s->sample_rate = 2 * d->rate;
+  if (!d->ext_rate) d->ext_rate = 2 * d->rate;
+  int64_t used = 0;
+  if (crc) {
+    bits_get(&b, 10);
+    used += 10;
+  }
+  s->kx[0] = s->kx[1];
+  s->m[0] = s->m[1];
+  s->kx_m_pushed = true;
+  used++;
+  if (bits_bit(&b)) {
+    const int64_t at = b.at;
+    sbr_header_read(s, &b);
+    used += b.at - at;
+  }
+  if (s->reset) sbr_reset(s);
+  if (s->start) {
+    const int64_t took = sbr_data_read(d, s, &b, type, d->framing->n == 960 ? 15 : 16);
+    if (took < 0) return false;
+    used += took;
+  }
+  const int64_t align = ((int64_t)count * 8 - 4 - used) & 7;
+  if ((used + align + 4) >> 3 > count) sbr_off(s);
+  return true;
+}
+
+static void sbr_apply(AacDecoder *d, Element *e, int32_t type) {
+  if (!e->sbr && !(e->sbr = sbr_new())) return;
+  Sbr *s = e->sbr;
+  const bool half = d->ext_rate < s->sample_rate;
+  const int32_t slots = d->framing->n == 960 ? 15 : 16;
+  int32_t channels = type == EL_CPE ? 2 : 1;
+  if (type != s->id_aac || (s->start && !s->ready)) sbr_off(s);
+  if (!s->kx_m_pushed) {
+    s->kx[0] = s->kx[1];
+    s->m[0] = s->m[1];
+  } else {
+    s->kx_m_pushed = false;
+  }
+  if (s->start) {
+    sbr_dequantise(s, type);
+    s->ready = false;
+  }
+  for (int32_t ch = 0; ch < channels; ch++) {
+    SbrChannel *c = &s->ch[ch];
+    sbr_analysis(c, e->ch[ch].out, slots);
+    sbr_low_band(s, c, slots);
+    c->y_pos ^= 1;
+    if (s->start) {
+      sbr_inverse_filter(s);
+      sbr_chirp(s, c);
+      sbr_high_band(s, c);
+      if (sbr_map(s, c)) {
+        sbr_estimate(s, c);
+        sbr_gains(s, c);
+        sbr_assemble(s, c);
+      }
+    }
+    sbr_combine(s, ch, slots);
+  }
+  if (d->ps == 1) {
+    if (s->ps && s->ps->start)
+      ps_apply(s->ps, s->X[0], s->X[1], s->kx[1] + s->m[1]);
+    else
+      memcpy(s->X[1], s->X[0], sizeof s->X[0]);
+    channels = 2;
+  }
+  sbr_synthesis(&s->ch[0], e->ch[0].out, s->X[0], slots, half);
+  if (channels == 2) sbr_synthesis(&s->ch[1], e->ch[1].out, s->X[1], slots, half);
+}
+
 // ---- a frame ----------------------------------------------------------------------------------------
 
 enum { EXT_FILL = 0, EXT_DYNAMIC_RANGE = 11, EXT_SBR_DATA = 13, EXT_SBR_DATA_CRC = 14 };
@@ -1779,9 +3777,10 @@ static void fill_read(AacDecoder *d, Bits *b, int64_t len) {
   b->at += len;
 }
 
-// One payload of a fill element that has `count` bytes left: the bytes it
-// took, or -1 where it stops the frame.
-static int32_t extension_read(AacDecoder *d, Bits *b, int32_t count, bool after_audio) {
+// One payload of a fill element that has `count` bytes left, after the
+// channel element `prev` of `prev_type`: the bytes it took, or -1 where it
+// stops the frame.
+static int32_t extension_read(AacDecoder *d, Bits *b, int32_t count, Element *prev, int32_t prev_type) {
   const int32_t type = (int32_t)bits_get(b, 4);
   switch (type) {
     case EXT_SBR_DATA:
@@ -1789,13 +3788,22 @@ static int32_t extension_read(AacDecoder *d, Bits *b, int32_t count, bool after_
       // Before any channel element FFmpeg reads nothing past the type; a
       // stream saying it has no SBR, or one whose SBR starts after its first
       // frame, has it passed over.
-      if (!after_audio) return count;
+      if (!prev) return count;
       if (d->sbr == 0 || (d->sbr == -1 && d->locked)) {
         b->at += 8 * (int64_t)count - 4;
         return count;
       }
-      d->unbuilt = "HE-AAC";
-      return -1;
+      if (d->ps == -1 && !d->locked && d->output_count == 1) {
+        // Mono HE-AAC comes out as parametric stereo, two channels, whether
+        // or not the stream carries any.
+        d->sbr = d->ps = 1;
+        Placed layout[MAX_LAYOUT];
+        memcpy(layout, d->layout, sizeof layout);
+        if (!layout_apply(d, layout, d->layout_count)) return -1;
+      } else {
+        d->sbr = 1;
+      }
+      return sbr_extension_read(d, prev, prev_type, b, type == EXT_SBR_DATA_CRC, count) ? count : -1;
     case EXT_DYNAMIC_RANGE: return drc_read(b);
     case EXT_FILL: fill_read(d, b, 8 * (int64_t)count - 4); return count;
     default: b->at += 8 * (int64_t)count - 4; return count;
@@ -1819,6 +3827,8 @@ static bool dse_skip(Bits *b) {
 static bool block_decode(AacDecoder *d, Bits *b) {
   const int64_t frame_start = b->at;
   bool audio = false, pce = false;
+  Element *prev = NULL;
+  int32_t prev_type = EL_END;
   d->mapped = 0;
   for (;;) {
     const int32_t type = (int32_t)bits_get(b, 3);
@@ -1835,12 +3845,16 @@ static bool block_decode(AacDecoder *d, Bits *b) {
         const bool ok = type == EL_CPE ? cpe_read(d, b, e) : ics_read(d, b, &e->ch[0], false);
         if (!ok) return false;
         e->present = true;
+        prev = e;
+        prev_type = type;
         break;
       }
       case EL_CCE: {
         Element *e = element_for(d, type, tag);
         if (!e || !cce_read(d, b, e)) return false;
         e->present = true;
+        prev = e;
+        prev_type = type;
         break;
       }
       case EL_DSE:
@@ -1861,7 +3875,7 @@ static bool block_decode(AacDecoder *d, Bits *b) {
         if (count == 15) count += (int32_t)bits_get(b, 8) - 1;
         if (bits_left(b) < 8 * (int64_t)count) return false;
         while (count > 0) {
-          const int32_t took = extension_read(d, b, count, audio);
+          const int32_t took = extension_read(d, b, count, prev, prev_type);
           if (took < 0) return false;
           count -= took;
         }
@@ -1871,7 +3885,9 @@ static bool block_decode(AacDecoder *d, Bits *b) {
     if (bits_left(b) < 3) return false;
   }
   if (!audio) return true;
-  d->frame_samples = d->framing->n;
+  const int32_t doubled = d->sbr == 1 && d->ext_rate > d->rate;
+  d->frame_samples = d->framing->n << doubled;
+  d->out_rate = d->rate << doubled;
   d->locked = true;
   for (int32_t type = EL_LFE; type >= EL_SCE; type--)
     for (int32_t index = 0; index < MAX_TAGS; index++) {
@@ -1890,6 +3906,7 @@ static bool block_decode(AacDecoder *d, Bits *b) {
           filter_bank(d->framing, &e->ch[c], d->mdct);
           if (d->object_type == AOT_LTP) ltp_update(&e->ch[c], d->mdct);
         }
+        if (d->sbr > 0) sbr_apply(d, e, type);
       }
       if (type <= EL_CCE) couple(d, e, type, index, COUPLE_AFTER_IMDCT);
       e->present = false;
@@ -1930,7 +3947,10 @@ static bool adts_read(AacDecoder *d, Bits *b) {
 
 // ---- the interface ----------------------------------------------------------------------------------
 
-static void tables_once(void) { tables_build(); }
+static void tables_once(void) {
+  tables_build();
+  ps_tables_build();
+}
 
 // The sampling frequency index whose tables a rate uses, by the ranges of
 // ISO/IEC 14496-3 table 4.82.
@@ -1964,7 +3984,7 @@ AacDecoder *tsi_aac_open(const uint8_t *config, size_t len, int32_t rate, int32_
 void tsi_aac_close(AacDecoder *d) {
   if (!d) return;
   for (int32_t type = 0; type < 4; type++)
-    for (int32_t tag = 0; tag < MAX_TAGS; tag++) free(d->elements[type][tag]);
+    for (int32_t tag = 0; tag < MAX_TAGS; tag++) element_free(d->elements[type][tag]);
   free(d);
 }
 
@@ -1993,5 +4013,5 @@ const float *tsi_aac_channel(const AacDecoder *d, int32_t channel) {
 }
 
 int32_t tsi_aac_channels(const AacDecoder *d) { return d->output_count; }
-int32_t tsi_aac_rate(const AacDecoder *d) { return d->rate; }
+int32_t tsi_aac_rate(const AacDecoder *d) { return d->out_rate ? d->out_rate : d->rate; }
 const char *tsi_aac_unbuilt(const AacDecoder *d) { return d->unbuilt; }
