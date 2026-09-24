@@ -153,6 +153,7 @@ int32_t tsi_promise_ended(TsPromise *p);
 // turn, which is what a descriptor no poller will take needs: the read has to
 // happen on the loop rather than inside the call that asked for a line.
 void tsi_defer(void (*run)(void *), void *ctx, void (*drop)(void *));
+void tsi_defer_tick(void (*run)(void *), void *ctx, void (*drop)(void *));
 
 // The outcome of an `await`, reported rather than raised, for a caller whose
 // handler is in its own frame. `tsi_exc` and `tsi_exc_ops` carry the failure,

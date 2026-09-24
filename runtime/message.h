@@ -207,10 +207,17 @@ typedef struct SrvRes {
   // Node's framing follows from when the head has to go out. `end(body)` alone
   // knows the length, so it sends a `content-length`; a `write` before it does
   // not, so the head is already gone by the time the length is known and the
-  // body has to be chunked. The chunks are framed as they are written here
-  // rather than at the end, so the boundaries are the ones the program made
-  // and the bytes on the wire are node's.
+  // body has to be chunked.
   int32_t chunked;
+  // What has been written since the first `write` of this tick. Node corks
+  // the message at that write and uncorks it from the tick queue, and every
+  // chunk written while it is corked, `end`'s own included, goes out as one:
+  // `write("a"); end("b")` is the chunk `ab`. `corked` is whether the uncork
+  // is queued, and a reference to the message goes with it.
+  char *pend;
+  int64_t pend_len;
+  int64_t pend_cap;
+  int32_t corked;
   // The request this answers, one reference, for `res.req`.
   TsMessage *req;
   // Node writes `Date` unless `sendDate` was turned off.

@@ -542,6 +542,7 @@ void ts_msg_drop(void *p) {
   free(m->status_text);
   if (m->srv) {
     free(m->srv->out);
+    free(m->srv->pend);
     free(m->srv->early);
     if (m->srv->done) ts_promise_drop(m->srv->done);
     if (m->srv->req) ts_msg_drop(m->srv->req);

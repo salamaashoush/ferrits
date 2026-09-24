@@ -3251,6 +3251,20 @@ void tsi_defer(void (*run)(void *), void *ctx, void (*drop)(void *)) {
   ready_push(t);
 }
 
+// The same on the tick queue, which runs ahead of every promise reaction: a
+// message node corks at a `write` is uncorked from there.
+void tsi_defer_tick(void (*run)(void *), void *ctx, void (*drop)(void *)) {
+  TsTask *t = tsi_bump_k(sizeof(TsTask), TS_K_TASK);
+  memset(t, 0, sizeof(TsTask));
+  t->als_ctx = tsi_als_capture();
+  t->resume = run;
+  t->frame = ctx;
+  t->drop_frame = drop;
+  task_register(t);
+  cur_loop()->live_tasks++;
+  tick_push(t);
+}
+
 // `queueMicrotask(cb)`.
 //
 // The ready queue, because that is this loop's microtask queue: a promise

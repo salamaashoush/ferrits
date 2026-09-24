@@ -786,7 +786,7 @@ static int render(TsHttp *c, TsMessage *res, int keep_alive) {
   // framed: the chunk headers went into the buffer as each `write` made one.
   int pre_chunked = res->srv && res->srv->chunked;
   if (res->body) {
-    body = ts_str_flatten(res->body);
+    body = tsi_utf8(res->body);
     body_len = (size_t)res->body->len;
   } else if (res->raw) {
     body = res->raw;
@@ -2169,15 +2169,16 @@ static void handler_settled(void *ctx) {
   c->request_started = 0;
   c->served = 1;
   // Node's order once the response has left for the socket, which is now:
-  // the callbacks `end` was given, `finish`, the response's `close`, and
-  // then the request's, its body having ended before its answer did.
+  // the callbacks `end` was given, `finish`, the request's `close` and then
+  // the response's. From node 26.9 a request that arrived whole is destroyed
+  // at once rather than a tick later, so its `close` comes first.
   if (ok > 0 && res->srv) {
     res->srv->finished = 1;
     tsi_emit0(&res->srv->end_callbacks);
     tsi_listeners_free(&res->srv->end_callbacks);
     tsi_emit0(&res->on_finish);
-    tsi_msg_closed(res);
     if (res->srv->req) tsi_msg_closed(res->srv->req);
+    tsi_msg_closed(res);
   }
   ts_msg_drop(res);
   if (ok <= 0) {
@@ -2642,12 +2643,9 @@ void ts_res_status(TsMessage *m, double status) {
   m->status = code;
 }
 
-// One chunk, framed. A zero-length `write` sends nothing, because a
-// zero-length chunk is what ends the body.
-static void srv_chunk(TsMessage *m, const char *data, int64_t n) {
-  SrvRes *r = srv_of(m);
-  r->chunked = 1;
-  r->head_sent = 1;
+// One chunk, framed. A zero-length chunk is what ends the body, so there is
+// never one before that.
+static void srv_frame(TsMessage *m, const char *data, int64_t n) {
   if (n <= 0) return;
   char head[24];
   int k = snprintf(head, sizeof head, "%llx\r\n", (unsigned long long)n);
@@ -2656,14 +2654,63 @@ static void srv_chunk(TsMessage *m, const char *data, int64_t n) {
   srv_append(m, "\r\n", 2);
 }
 
+// What was written while the message was corked, as the one chunk node sends
+// for it.
+static void srv_uncork(TsMessage *m) {
+  SrvRes *r = srv_of(m);
+  srv_frame(m, r->pend, r->pend_len);
+  r->pend_len = 0;
+}
+
+static void srv_uncork_tick(void *ctx) {
+  TsMessage *m = ctx;
+  SrvRes *r = srv_of(m);
+  if (r->corked) {
+    r->corked = 0;
+    srv_uncork(m);
+  }
+}
+
+static void srv_uncork_drop(void *ctx) { ts_msg_drop(ctx); }
+
+static void srv_pend(TsMessage *m, const char *data, int64_t n) {
+  SrvRes *r = srv_of(m);
+  if (n <= 0) return;
+  if (r->pend_len + n > r->pend_cap) {
+    int64_t want = r->pend_cap ? r->pend_cap * 2 : 256;
+    while (want < r->pend_len + n) want *= 2;
+    char *grown = realloc(r->pend, (size_t)want);
+    if (!grown) trap("out of memory building a response");
+    r->pend = grown;
+    r->pend_cap = want;
+  }
+  memcpy(r->pend + r->pend_len, data, (size_t)n);
+  r->pend_len += n;
+}
+
+// A `write`, which corks the message if nothing has this tick: what follows
+// in the same tick joins its chunk, and the tick queue sends it.
+static void srv_write(TsMessage *m, const char *data, int64_t n) {
+  SrvRes *r = srv_of(m);
+  r->chunked = 1;
+  r->head_sent = 1;
+  if (r->ended) return;
+  if (!r->corked) {
+    r->corked = 1;
+    ts_msg_dup(m);
+    tsi_defer_tick(srv_uncork_tick, m, srv_uncork_drop);
+  }
+  srv_pend(m, data, n);
+}
+
 void ts_res_write(TsMessage *m, TsString *chunk) {
   if (!chunk) return;
-  srv_chunk(m, ts_str_flatten(chunk), chunk->len);
+  srv_write(m, tsi_utf8(chunk), chunk->len);
 }
 
 void ts_res_write_bytes(TsMessage *m, TsArray *chunk) {
   if (!chunk) return;
-  srv_chunk(m, chunk->data, chunk->len);
+  srv_write(m, chunk->data, chunk->len);
 }
 
 // The end of the response, which is what settles the promise the handler
@@ -2677,6 +2724,12 @@ static void res_finish(TsMessage *m) {
   SrvRes *r = srv_of(m);
   if (r->ended) return;
   r->ended = 1;
+  // Whatever this tick wrote goes out first, as its one chunk; the uncork
+  // still queued finds nothing left.
+  if (r->corked) {
+    r->corked = 0;
+    srv_uncork(m);
+  }
   // The last chunk, which is what says the body is over when there is no
   // length to have said it, and the trailers between it and the blank
   // line where `addTrailers` gave some. Node drops them from a response
@@ -2714,19 +2767,23 @@ void ts_res_end(TsMessage *m) { res_finish(m); }
 // `end(body)` on its own knows the length, so it is not a chunk: node sends a
 // `content-length` for exactly this case. After a `write` it is one more chunk
 // like any other.
+// `end`'s chunk after a `write`, which joins that tick's chunk while the
+// message is still corked and is a chunk of its own after the tick has sent
+// it.
+static void srv_end_chunk(TsMessage *m, const char *data, int64_t n) {
+  SrvRes *r = srv_of(m);
+  if (!r->chunked) srv_append(m, data, n);
+  else if (r->corked) srv_pend(m, data, n);
+  else srv_frame(m, data, n);
+}
+
 void ts_res_end_str(TsMessage *m, TsString *chunk) {
-  if (chunk) {
-    if (srv_of(m)->chunked) srv_chunk(m, ts_str_flatten(chunk), chunk->len);
-    else srv_append(m, ts_str_flatten(chunk), chunk->len);
-  }
+  if (chunk && !srv_of(m)->ended) srv_end_chunk(m, tsi_utf8(chunk), chunk->len);
   res_finish(m);
 }
 
 void ts_res_end_bytes(TsMessage *m, TsArray *chunk) {
-  if (chunk) {
-    if (srv_of(m)->chunked) srv_chunk(m, chunk->data, chunk->len);
-    else srv_append(m, chunk->data, chunk->len);
-  }
+  if (chunk && !srv_of(m)->ended) srv_end_chunk(m, chunk->data, chunk->len);
   res_finish(m);
 }
 // The listeners, whose lists and rules are `emitter.h`'s. What is here is
@@ -2857,7 +2914,15 @@ TsArray *ts_res_raw_header_names(TsMessage *m) {
 }
 
 double ts_res_writable_length(TsMessage *m) {
-  return m->srv ? (double)m->srv->len : 0;
+  if (!m->srv) return 0;
+  const SrvRes *r = m->srv;
+  // A corked chunk counts as the framed chunk it will be, as node counts it.
+  int64_t pending = 0;
+  if (r->pend_len) {
+    char head[24];
+    pending = r->pend_len + snprintf(head, sizeof head, "%llx", (unsigned long long)r->pend_len) + 4;
+  }
+  return (double)(r->len + pending);
 }
 
 TsMessage *ts_res_req(TsMessage *m) {

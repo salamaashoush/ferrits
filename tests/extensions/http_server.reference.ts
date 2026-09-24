@@ -11,8 +11,10 @@
 // half of what is being pinned. Node's rule follows from when the head has to
 // go out: `end(body)` on its own knows the length and sends a
 // `content-length`, and a `write` before it does not, so the head is already
-// gone by the time the length is known and the body is chunked, one chunk per
-// `write`. Reading it through an HTTP client would hide exactly that.
+// gone by the time the length is known and the body is chunked. A `write`
+// corks the message until the tick queue runs, so everything written in that
+// tick, `end`'s own chunk included, is one chunk. Reading it through an HTTP
+// client would hide exactly that.
 //
 // The `date` header and the port are not printed: one is the clock and the
 // other is the kernel's.
