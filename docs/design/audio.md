@@ -109,10 +109,28 @@ or its front on the first packet. With a delay the end is taken that many
 frames later, from a packet that never comes when the stream stops, so an
 MP3 muxed by FFmpeg keeps its encoder's padding in a page; a delay of a
 packet or more drops the last packet whole. AAC, in ADTS, Matroska or MP4,
-the MP4 container itself, and a QuickTime sample description inside
-Matroska are refused with a message naming them. MP3's samples are dr_mp3's
-and Vorbis's stb_vorbis's, within 1.5e-7 of FFmpeg's `mp3float` and
-`vorbis`, which differ in their order of summation.
+and a QuickTime sample description inside Matroska are refused with a
+message naming them. MP3's samples are dr_mp3's and Vorbis's stb_vorbis's,
+within 1.5e-7 of FFmpeg's `mp3float` and `vorbis`, which differ in their
+order of summation, and of the Symphonia decoder Chrome 152 decodes MP3 and
+FLAC with on Linux.
+
+MP4 and QuickTime are FFmpeg's `mov.c` for the first audio track: MP3,
+Opus, FLAC, Vorbis under its `esds` object type, and the PCM sample
+descriptions Chrome has a decoder for, `ipcm`, `lpcm` and QuickTime's with
+`enda` among them; a big-endian `in32` and an `fl64` are refused as a page
+refuses them. A raw PCM track is read in runs of at most 1024 frames, which
+is how FFmpeg cuts its chunks. The edit list is `mov_fix_index`'s: a packet
+wholly before the edit is marked for discard and counted into the first
+packet's skip along with the rest of the way into the edit, and the last
+packet carries what runs past the edit's end, from its sample table
+duration and, for MP3, the parser's frame. Chrome's helper takes the skip
+twice, as the codec's delay and as the first packet's front, except that a
+delay covering the whole first packet drops that front, and a delay of a
+packet or more drops the last packet where it carries an end. Opus loses its
+pre-skip inside FFmpeg's decoder and the skip in the helper, and Vorbis's
+first packet answers nothing. A fragmented file's samples carry no edit.
+`tests/audio/decode_mp4.ts` holds thirty-six files and edits to Chrome 152.
 
 The HRTF database is Chrome's `Composite.flac`, decoded and resampled the
 same way and built into 3840 kernels on a thread of its own the first time
@@ -288,16 +306,17 @@ every automation, `GainNode`,
 `WaveShaperNode`, `DynamicsCompressorNode`, `AnalyserNode`, `ConvolverNode`,
 `PannerNode` with both models and the listener, the destination,
 `ScriptProcessorNode`, and `decodeAudioData` over WAV, FLAC, MP3, Ogg Vorbis,
-Ogg Opus, and Matroska and WebM with each codec a page decodes from them
-but AAC.
+Ogg Opus, and Matroska, WebM, MP4 and QuickTime with each codec a page
+decodes from them but AAC.
 
 A `ScriptProcessorNode` is Chrome's double buffer: the program's event is
 told on the loop when a buffer fills, an offline render waits for its
 answer and a realtime one does not, and the node is silent and says
 nothing unless the destination pulls it, which is Chrome's too.
 
-Next, in order: `decodeAudioData` over AAC and the MP4 container, which
-reject with a message naming them until then;
+Next, in order: `decodeAudioData` over AAC, LC and then HE-AAC with its SBR
+and parametric stereo, written from ISO/IEC 14496-3 rather than taken from
+FFmpeg, which rejects with a message naming it until then;
 `startRendering(chunkSize)` and unbounded offline length. The media element
 and media stream
 nodes need an element and a stream this runtime does not have. The IDL
