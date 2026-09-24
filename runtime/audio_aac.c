@@ -48,9 +48,10 @@ static inline uint64_t bits_window(const Bits *b) {
   const int64_t byte = b->at >> 3;
   uint64_t w = 0;
   if (byte >= 0 && byte + 8 <= b->bytes) {
-    const uint8_t *q = b->p + byte;
-    w = (uint64_t)q[0] << 56 | (uint64_t)q[1] << 48 | (uint64_t)q[2] << 40 | (uint64_t)q[3] << 32 |
-        (uint64_t)q[4] << 24 | (uint64_t)q[5] << 16 | (uint64_t)q[6] << 8 | q[7];
+    memcpy(&w, b->p + byte, sizeof w);
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
+    w = __builtin_bswap64(w);
+#endif
   } else {
     for (int64_t i = byte; i < byte + 8; i++) w = w << 8 | (i >= 0 && i < b->bytes ? b->p[i] : 0);
   }
@@ -181,23 +182,26 @@ static const float LTP_COEFS[8] = {0.570829f, 0.696616f, 0.813004f, 0.911304f, 0
 
 enum { POW43 = 8192 };
 
-typedef struct {
-  float re, im;
-} Cpx;
+enum { FFT_STAGES = 8 };
 
+// A Stockham FFT: each stage reads one pair of buffers and writes the other
+// in the order the next stage reads, so the output comes out in natural
+// order with no reversal pass and every stage but the first runs its inner
+// loop over contiguous points.
 typedef struct {
-  int32_t n;
-  int32_t factors[16];
-  Cpx *twiddles;
+  int32_t n, stages;
+  uint8_t radix[FFT_STAGES];
+  // A stage's twiddles for its outputs 1 to radix - 1: an output's real
+  // parts, then its imaginary ones.
+  const float *twiddles[FFT_STAGES];
 } Fft;
 
 // The middle half of an inverse MDCT, as a DCT-IV of `m` coefficients
 // through an FFT of half as many points.
 typedef struct {
   int32_t m;
-  Fft fft;
-  Cpx *pre;
-  Cpx *post;
+  const Fft *fft;
+  const float *pre_re, *pre_im, *post_re, *post_im;
 } Imdct;
 
 // A frame's transforms and windows: 1024 samples, or the 960 a stream
@@ -213,8 +217,9 @@ typedef struct {
 } Framing;
 
 static float POW43_TABLE[POW43];
-// The QMF banks' prototype, all 640 of it.
-static float SBR_WINDOW[640];
+// The QMF banks' prototype, all 640 of it, and every other coefficient of
+// it for the synthesis bank that stays at the core's rate.
+static float SBR_WINDOW[640], SBR_WINDOW_HALF_RATE[320];
 // 2^(i/4) for i from -200.
 static float POW2_QUARTER[512];
 // TNS's coefficients, the sines of section 4.6.9.3 to the eight decimals
@@ -238,41 +243,80 @@ static Imdct LTP_MDCT;
 // standard's arithmetic assumes, times two and negated as FFmpeg folds it,
 // and the synthesis back down by 64 and that scale.
 static Imdct QMF_ANALYSIS, QMF_SYNTHESIS;
-static Cpx TWIDDLE_POOL[512 + 64 + 480 + 60 + 32];
-static Cpx IMDCT_POOL[2 * (512 + 64 + 480 + 60) + 1024 + 2 * 64];
+static Fft FFT_512, FFT_480, FFT_64, FFT_60, FFT_32;
+// The FFTs' twiddles and the DCT-IVs' rotations, each taken once.
+enum { TRANSFORM_POOL = 9216 };
+static float TRANSFORM_FLOATS[TRANSFORM_POOL];
+static int32_t transform_used;
 static bool TABLES_OK;
 static pthread_once_t TABLES_ONCE = PTHREAD_ONCE_INIT;
 
-static void fft_plan(Fft *f, int32_t n, Cpx *twiddles) {
+static float *transform_take(int32_t n) {
+  if (transform_used + n > TRANSFORM_POOL) return NULL;
+  float *p = TRANSFORM_FLOATS + transform_used;
+  transform_used += n;
+  return p;
+}
+
+// Radix 4 first, so the first stage is the one with a kernel of its own.
+static bool fft_plan(Fft *f, int32_t n) {
   f->n = n;
-  f->twiddles = twiddles;
-  int32_t i = 0, rest = n;
-  while (rest % 4 == 0) f->factors[i++] = 4, rest /= 4;
-  while (rest % 2 == 0) f->factors[i++] = 2, rest /= 2;
-  while (rest % 3 == 0) f->factors[i++] = 3, rest /= 3;
-  while (rest % 5 == 0) f->factors[i++] = 5, rest /= 5;
-  f->factors[i] = 0;
-  for (int32_t k = 0; k < n; k++) {
-    const double a = -2.0 * M_PI * k / n;
-    twiddles[k] = (Cpx){(float)cos(a), (float)sin(a)};
+  f->stages = 0;
+  int32_t rest = n;
+  static const uint8_t RADICES[4] = {4, 2, 3, 5};
+  for (int32_t i = 0; i < 4; i++)
+    while (rest % RADICES[i] == 0 && f->stages < FFT_STAGES) f->radix[f->stages++] = RADICES[i], rest /= RADICES[i];
+  if (rest != 1) return false;
+  int32_t len = n;
+  for (int32_t st = 0; st < f->stages; st++) {
+    const int32_t r = f->radix[st], m = len / r;
+    float *tw = transform_take(2 * (r - 1) * m);
+    if (!tw) return false;
+    for (int32_t k = 1; k < r; k++)
+      for (int32_t p = 0; p < m; p++) {
+        const double a = -2.0 * M_PI * k * p / len;
+        tw[(k - 1) * 2 * m + p] = (float)cos(a);
+        tw[(k - 1) * 2 * m + m + p] = (float)sin(a);
+      }
+    f->twiddles[st] = tw;
+    len = m;
+  }
+  return true;
+}
+
+static const Fft *fft_for(int32_t n) {
+  switch (n) {
+    case 512: return &FFT_512;
+    case 480: return &FFT_480;
+    case 64: return &FFT_64;
+    case 60: return &FFT_60;
+    default: return &FFT_32;
   }
 }
 
-static void dct4_plan(Imdct *t, int32_t m, double scale, Cpx *twiddles, Cpx *pool) {
+static bool dct4_plan(Imdct *t, int32_t m, double scale) {
+  const int32_t h = m / 2;
+  float *pool = transform_take(4 * h);
+  if (!pool) return false;
   t->m = m;
-  fft_plan(&t->fft, m / 2, twiddles);
-  t->pre = pool;
-  t->post = pool + m / 2;
-  for (int32_t p = 0; p < m / 2; p++) {
+  t->fft = fft_for(h);
+  t->pre_re = pool;
+  t->pre_im = pool + h;
+  t->post_re = pool + 2 * h;
+  t->post_im = pool + 3 * h;
+  for (int32_t p = 0; p < h; p++) {
     const double a = -M_PI * (p + 0.25) / m, b = -M_PI * p / m;
-    t->pre[p] = (Cpx){(float)(scale * cos(a)), (float)(scale * sin(a))};
-    t->post[p] = (Cpx){(float)cos(b), (float)sin(b)};
+    pool[p] = (float)(scale * cos(a));
+    pool[h + p] = (float)(scale * sin(a));
+    pool[2 * h + p] = (float)cos(b);
+    pool[3 * h + p] = (float)sin(b);
   }
+  return true;
 }
 
 // Folded into the rotation: the standard's 2/N, and 1/32768 because the
 // standard's output is sixteen-bit and a page's is -1 to 1.
-static void imdct_plan(Imdct *t, int32_t m, Cpx *twiddles, Cpx *pool) { dct4_plan(t, m, 1.0 / m / 32768.0, twiddles, pool); }
+static bool imdct_plan(Imdct *t, int32_t m) { return dct4_plan(t, m, 1.0 / m / 32768.0); }
 
 static double bessel_i0(double x) {
   double sum = 1.0, term = 1.0;
@@ -299,13 +343,10 @@ static void kbd_window(float *w, int32_t half, double alpha) {
   }
 }
 
-static void framing_build(Framing *f, int32_t n, Cpx **twiddles, Cpx **pool) {
+static bool framing_build(Framing *f, int32_t n) {
   const int32_t s = n / 8;
   f->n = n;
-  imdct_plan(&f->long_t, n, *twiddles, *pool);
-  *twiddles += n / 2, *pool += n;
-  imdct_plan(&f->short_t, s, *twiddles, *pool);
-  *twiddles += s / 2, *pool += s;
+  if (!imdct_plan(&f->long_t, n) || !imdct_plan(&f->short_t, s)) return false;
   for (int32_t i = 0; i < n; i++) f->sine_long[i] = (float)sin(M_PI / (2.0 * n) * (i + 0.5));
   for (int32_t i = 0; i < s; i++) f->sine_short[i] = (float)sin(M_PI / (2.0 * s) * (i + 0.5));
   kbd_window(f->kbd_long, n, 4.0);
@@ -320,18 +361,17 @@ static void framing_build(Framing *f, int32_t n, Cpx **twiddles, Cpx **pool) {
     f->swb_short[r][k] = (uint16_t)s;
     f->short_count[r] = (uint8_t)k;
   }
+  return true;
 }
 
 static void tables_build(void) {
   for (int32_t i = 0; i < POW43; i++) POW43_TABLE[i] = (float)(i * cbrt((double)i));
   for (int32_t i = 0; i < 512; i++) POW2_QUARTER[i] = (float)exp2((i - 200) / 4.0);
-  Cpx *twiddles = TWIDDLE_POOL, *pool = IMDCT_POOL;
-  framing_build(&FRAMINGS[0], 1024, &twiddles, &pool);
-  framing_build(&FRAMINGS[1], 960, &twiddles, &pool);
-  dct4_plan(&LTP_MDCT, 1024, 2.0 * 32768.0, TWIDDLE_POOL, pool);
-  pool += 1024;
-  dct4_plan(&QMF_ANALYSIS, 64, -2.0 * 32768.0, twiddles, pool);
-  dct4_plan(&QMF_SYNTHESIS, 64, 1.0 / (64.0 * 32768.0), twiddles, pool + 64);
+  const bool transforms = fft_plan(&FFT_512, 512) && fft_plan(&FFT_480, 480) && fft_plan(&FFT_64, 64) &&
+                          fft_plan(&FFT_60, 60) && fft_plan(&FFT_32, 32) && framing_build(&FRAMINGS[0], 1024) &&
+                          framing_build(&FRAMINGS[1], 960) && dct4_plan(&LTP_MDCT, 1024, 2.0 * 32768.0) &&
+                          dct4_plan(&QMF_ANALYSIS, 64, -2.0 * 32768.0) &&
+                          dct4_plan(&QMF_SYNTHESIS, 64, 1.0 / (64.0 * 32768.0));
   static const uint32_t *const SPECTRUM[11] = {SPECTRUM_1, SPECTRUM_2, SPECTRUM_3, SPECTRUM_4,  SPECTRUM_5, SPECTRUM_6,
                                                SPECTRUM_7, SPECTRUM_8, SPECTRUM_9, SPECTRUM_10, SPECTRUM_11};
   static const int32_t COUNTS[11] = {81, 81, 81, 81, 81, 81, 64, 64, 169, 169, 289};
@@ -358,93 +398,299 @@ static void tables_build(void) {
   // The two coefficients the mirror negates.
   SBR_WINDOW[384] = -SBR_WINDOW[384];
   SBR_WINDOW[512] = -SBR_WINDOW[512];
-  TABLES_OK = used <= SLOT_POOL;
+  for (int32_t i = 0; i < 320; i++) SBR_WINDOW_HALF_RATE[i] = SBR_WINDOW[2 * i];
+  TABLES_OK = transforms && used <= SLOT_POOL;
 }
 
 // ---- the transforms ---------------------------------------------------------------------------------
 
-static inline Cpx cmul(Cpx a, Cpx b) { return (Cpx){a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re}; }
-static inline Cpx cadd(Cpx a, Cpx b) { return (Cpx){a.re + b.re, a.im + b.im}; }
-static inline Cpx csub(Cpx a, Cpx b) { return (Cpx){a.re - b.re, a.im - b.im}; }
-// -i times.
-static inline Cpx cnegi(Cpx a) { return (Cpx){a.im, -a.re}; }
+typedef float V4 __attribute__((vector_size(16)));
 
-// A decimation in time over `n` points `stride` apart, into `out`, the
-// twiddles of an `f->n` point transform read `f->n / n` apart.
-static void fft_step(const Fft *f, Cpx *out, const Cpx *in, int32_t n, int32_t stride, const int32_t *factor) {
-  const int32_t p = *factor, m = n / p;
-  if (m == 1)
-    for (int32_t i = 0; i < p; i++) out[i] = in[(size_t)i * (size_t)stride];
-  else
-    for (int32_t i = 0; i < p; i++) fft_step(f, out + i * m, in + (size_t)i * (size_t)stride, m, stride * p, factor + 1);
-  const Cpx *w = f->twiddles;
-  const int32_t s = stride;
-  switch (p) {
-    case 2:
-      for (int32_t k = 0; k < m; k++) {
-        const Cpx a = out[k], b = cmul(out[k + m], w[k * s]);
-        out[k] = cadd(a, b);
-        out[k + m] = csub(a, b);
+static inline V4 v4_load(const float *p) {
+  V4 v;
+  memcpy(&v, p, sizeof v);
+  return v;
+}
+
+static inline void v4_store(float *p, V4 v) { memcpy(p, &v, sizeof v); }
+
+// Four rows of four made four columns.
+static inline void v4_transpose(V4 r[4]) {
+  const V4 lo01 = __builtin_shufflevector(r[0], r[1], 0, 4, 1, 5), lo23 = __builtin_shufflevector(r[2], r[3], 0, 4, 1, 5);
+  const V4 hi01 = __builtin_shufflevector(r[0], r[1], 2, 6, 3, 7), hi23 = __builtin_shufflevector(r[2], r[3], 2, 6, 3, 7);
+  r[0] = __builtin_shufflevector(lo01, lo23, 0, 1, 4, 5);
+  r[1] = __builtin_shufflevector(lo01, lo23, 2, 3, 6, 7);
+  r[2] = __builtin_shufflevector(hi01, hi23, 0, 1, 4, 5);
+  r[3] = __builtin_shufflevector(hi01, hi23, 2, 3, 6, 7);
+}
+
+// Four rows of four, written out as four columns.
+static inline void v4_store_columns(float *p, V4 r0, V4 r1, V4 r2, V4 r3) {
+  const V4 lo01 = __builtin_shufflevector(r0, r1, 0, 4, 1, 5), lo23 = __builtin_shufflevector(r2, r3, 0, 4, 1, 5);
+  const V4 hi01 = __builtin_shufflevector(r0, r1, 2, 6, 3, 7), hi23 = __builtin_shufflevector(r2, r3, 2, 6, 3, 7);
+  v4_store(p, __builtin_shufflevector(lo01, lo23, 0, 1, 4, 5));
+  v4_store(p + 4, __builtin_shufflevector(lo01, lo23, 2, 3, 6, 7));
+  v4_store(p + 8, __builtin_shufflevector(hi01, hi23, 0, 1, 4, 5));
+  v4_store(p + 12, __builtin_shufflevector(hi01, hi23, 2, 3, 6, 7));
+}
+
+// The first radix-4 stage's butterflies for four points at once, whose
+// outputs for one point are four apart: turned into columns on the way out.
+static inline void fft_first4_block(float *restrict yr, float *restrict yi, const float *restrict tw, int32_t m,
+                                    int32_t p, V4 ar, V4 ai, V4 br, V4 bi, V4 cr, V4 ci, V4 dr, V4 di) {
+  const V4 t0r = ar + cr, t0i = ai + ci, t1r = ar - cr, t1i = ai - ci;
+  const V4 t2r = br + dr, t2i = bi + di, t3r = br - dr, t3i = bi - di;
+  const V4 u1r = t1r + t3i, u1i = t1i - t3r, u2r = t0r - t2r, u2i = t0i - t2i, u3r = t1r - t3i, u3i = t1i + t3r;
+  const V4 w1r = v4_load(tw + p), w1i = v4_load(tw + m + p), w2r = v4_load(tw + 2 * m + p);
+  const V4 w2i = v4_load(tw + 3 * m + p), w3r = v4_load(tw + 4 * m + p), w3i = v4_load(tw + 5 * m + p);
+  v4_store_columns(yr + 4 * p, t0r + t2r, u1r * w1r - u1i * w1i, u2r * w2r - u2i * w2i, u3r * w3r - u3i * w3i);
+  v4_store_columns(yi + 4 * p, t0i + t2i, u1r * w1i + u1i * w1r, u2r * w2i + u2i * w2r, u3r * w3i + u3i * w3r);
+}
+
+static void fft_first4(const float *restrict xr, const float *restrict xi, float *restrict yr, float *restrict yi,
+                       const float *restrict tw, int32_t m) {
+  for (int32_t p = 0; p < m; p += 4)
+    fft_first4_block(yr, yi, tw, m, p, v4_load(xr + p), v4_load(xi + p), v4_load(xr + m + p), v4_load(xi + m + p),
+                     v4_load(xr + 2 * m + p), v4_load(xi + 2 * m + p), v4_load(xr + 3 * m + p),
+                     v4_load(xi + 3 * m + p));
+}
+
+static inline void v4_turn(V4 ur, V4 ui, float wr, float wi, float *yr, float *yi) {
+  v4_store(yr, ur * wr - ui * wi);
+  v4_store(yi, ur * wi + ui * wr);
+}
+
+// A radix-4 or radix-2 stage whose sub-transforms are interleaved four or
+// more apart, so four of them go through each butterfly at once. The last
+// stage turns nothing: its only twiddle is one.
+static void fft_stage_wide(int32_t r, const float *restrict xr, const float *restrict xi, float *restrict yr,
+                           float *restrict yi, const float *restrict tw, int32_t m, int32_t s) {
+  const int32_t in = s * m;
+  for (int32_t p = 0; p < m; p++) {
+    const float *ar = xr + s * p, *ai = xi + s * p;
+    float *yr0 = yr + s * r * p, *yi0 = yi + s * r * p;
+    if (r == 2) {
+      const float wr = tw[p], wi = tw[m + p];
+      for (int32_t q = 0; q < s; q += 4) {
+        const V4 a_r = v4_load(ar + q), a_i = v4_load(ai + q), b_r = v4_load(ar + in + q), b_i = v4_load(ai + in + q);
+        v4_store(yr0 + q, a_r + b_r);
+        v4_store(yi0 + q, a_i + b_i);
+        if (m == 1) {
+          v4_store(yr0 + s + q, a_r - b_r);
+          v4_store(yi0 + s + q, a_i - b_i);
+        } else {
+          v4_turn(a_r - b_r, a_i - b_i, wr, wi, yr0 + s + q, yi0 + s + q);
+        }
       }
-      break;
-    case 4:
-      for (int32_t k = 0; k < m; k++) {
-        const Cpx a0 = out[k], a1 = cmul(out[k + m], w[k * s]), a2 = cmul(out[k + 2 * m], w[2 * k * s]),
-                  a3 = cmul(out[k + 3 * m], w[3 * k * s]);
-        const Cpx t0 = cadd(a0, a2), t1 = csub(a0, a2), t2 = cadd(a1, a3), t3 = cnegi(csub(a1, a3));
-        out[k] = cadd(t0, t2);
-        out[k + m] = cadd(t1, t3);
-        out[k + 2 * m] = csub(t0, t2);
-        out[k + 3 * m] = csub(t1, t3);
-      }
-      break;
-    case 3: {
-      const float h = 0.866025403784438647f;
-      for (int32_t k = 0; k < m; k++) {
-        const Cpx a0 = out[k], a1 = cmul(out[k + m], w[k * s]), a2 = cmul(out[k + 2 * m], w[2 * k * s]);
-        const Cpx sum = cadd(a1, a2), diff = csub(a1, a2);
-        const Cpx mid = {a0.re - 0.5f * sum.re, a0.im - 0.5f * sum.im};
-        const Cpx rot = {h * diff.im, -h * diff.re};
-        out[k] = cadd(a0, sum);
-        out[k + m] = cadd(mid, rot);
-        out[k + 2 * m] = csub(mid, rot);
-      }
-      break;
+      continue;
     }
-    case 5: {
-      const float c1 = 0.309016994374947424f, c2 = -0.809016994374947424f;
-      const float s1 = 0.951056516295153572f, s2 = 0.587785252292473129f;
-      for (int32_t k = 0; k < m; k++) {
-        const Cpx a0 = out[k], a1 = cmul(out[k + m], w[k * s]), a2 = cmul(out[k + 2 * m], w[2 * k * s]),
-                  a3 = cmul(out[k + 3 * m], w[3 * k * s]), a4 = cmul(out[k + 4 * m], w[4 * k * s]);
-        const Cpx p14 = cadd(a1, a4), m14 = csub(a1, a4), p23 = cadd(a2, a3), m23 = csub(a2, a3);
-        const Cpx r1 = {a0.re + c1 * p14.re + c2 * p23.re, a0.im + c1 * p14.im + c2 * p23.im};
-        const Cpx r2 = {a0.re + c2 * p14.re + c1 * p23.re, a0.im + c2 * p14.im + c1 * p23.im};
-        // -i times the odd parts.
-        const Cpx q1 = {s1 * m14.im + s2 * m23.im, -(s1 * m14.re + s2 * m23.re)};
-        const Cpx q2 = {s2 * m14.im - s1 * m23.im, -(s2 * m14.re - s1 * m23.re)};
-        out[k] = cadd(a0, cadd(p14, p23));
-        out[k + m] = cadd(r1, q1);
-        out[k + 4 * m] = csub(r1, q1);
-        out[k + 2 * m] = cadd(r2, q2);
-        out[k + 3 * m] = csub(r2, q2);
+    const float w1r = tw[p], w1i = tw[m + p], w2r = tw[2 * m + p], w2i = tw[3 * m + p];
+    const float w3r = tw[4 * m + p], w3i = tw[5 * m + p];
+    for (int32_t q = 0; q < s; q += 4) {
+      const V4 a_r = v4_load(ar + q), a_i = v4_load(ai + q), b_r = v4_load(ar + in + q), b_i = v4_load(ai + in + q);
+      const V4 c_r = v4_load(ar + 2 * in + q), c_i = v4_load(ai + 2 * in + q);
+      const V4 d_r = v4_load(ar + 3 * in + q), d_i = v4_load(ai + 3 * in + q);
+      const V4 t0r = a_r + c_r, t0i = a_i + c_i, t1r = a_r - c_r, t1i = a_i - c_i;
+      const V4 t2r = b_r + d_r, t2i = b_i + d_i, t3r = b_r - d_r, t3i = b_i - d_i;
+      const V4 u1r = t1r + t3i, u1i = t1i - t3r, u2r = t0r - t2r, u2i = t0i - t2i, u3r = t1r - t3i, u3i = t1i + t3r;
+      v4_store(yr0 + q, t0r + t2r);
+      v4_store(yi0 + q, t0i + t2i);
+      if (m == 1) {
+        v4_store(yr0 + s + q, u1r);
+        v4_store(yi0 + s + q, u1i);
+        v4_store(yr0 + 2 * s + q, u2r);
+        v4_store(yi0 + 2 * s + q, u2i);
+        v4_store(yr0 + 3 * s + q, u3r);
+        v4_store(yi0 + 3 * s + q, u3i);
+      } else {
+        v4_turn(u1r, u1i, w1r, w1i, yr0 + s + q, yi0 + s + q);
+        v4_turn(u2r, u2i, w2r, w2i, yr0 + 2 * s + q, yi0 + 2 * s + q);
+        v4_turn(u3r, u3i, w3r, w3i, yr0 + 3 * s + q, yi0 + 3 * s + q);
       }
-      break;
     }
   }
 }
 
-// The DCT-IV of `in`, scaled as its plan says.
-static void dct4(const Imdct *t, float *out, const float *in) {
-  const int32_t m = t->m, h = m / 2;
-  Cpx z[512], spectrum[512];
-  for (int32_t p = 0; p < h; p++) z[p] = cmul((Cpx){in[2 * p], in[m - 1 - 2 * p]}, t->pre[p]);
-  fft_step(&t->fft, spectrum, z, h, 1, t->fft.factors);
-  for (int32_t q = 0; q < h; q++) {
-    const Cpx r = cmul(spectrum[q], t->post[q]);
-    out[2 * q] = r.re;
-    out[m - 1 - 2 * q] = -r.im;
+// One stage of radix `r` over sub-transforms `len = r * m` points long,
+// `s` of them interleaved: point `p + j * m` of each is read, its outputs
+// `r * p + k` written, each turned by the twiddle for `k * p`.
+static void fft_stage(int32_t r, const float *restrict xr, const float *restrict xi, float *restrict yr,
+                      float *restrict yi, const float *restrict tw, int32_t m, int32_t s) {
+  if (r == 4 && s == 1 && m % 4 == 0) {
+    fft_first4(xr, xi, yr, yi, tw, m);
+    return;
   }
+  if ((r == 4 || r == 2) && s % 4 == 0) {
+    fft_stage_wide(r, xr, xi, yr, yi, tw, m, s);
+    return;
+  }
+  const int32_t in = s * m;
+  for (int32_t p = 0; p < m; p++) {
+    const float *ar = xr + s * p, *ai = xi + s * p;
+    float *o0r = yr + s * r * p, *o0i = yi + s * r * p;
+    float wr[4] = {1.0f, 1.0f, 1.0f, 1.0f}, wi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int32_t k = 1; k < r; k++) {
+      wr[k - 1] = tw[(k - 1) * 2 * m + p];
+      wi[k - 1] = tw[(k - 1) * 2 * m + m + p];
+    }
+    switch (r) {
+      case 4:
+        for (int32_t q = 0; q < s; q++) {
+          const float t0r = ar[q] + ar[2 * in + q], t0i = ai[q] + ai[2 * in + q];
+          const float t1r = ar[q] - ar[2 * in + q], t1i = ai[q] - ai[2 * in + q];
+          const float t2r = ar[in + q] + ar[3 * in + q], t2i = ai[in + q] + ai[3 * in + q];
+          const float t3r = ar[in + q] - ar[3 * in + q], t3i = ai[in + q] - ai[3 * in + q];
+          const float u1r = t1r + t3i, u1i = t1i - t3r, u2r = t0r - t2r, u2i = t0i - t2i;
+          const float u3r = t1r - t3i, u3i = t1i + t3r;
+          o0r[q] = t0r + t2r;
+          o0i[q] = t0i + t2i;
+          o0r[s + q] = u1r * wr[0] - u1i * wi[0];
+          o0i[s + q] = u1r * wi[0] + u1i * wr[0];
+          o0r[2 * s + q] = u2r * wr[1] - u2i * wi[1];
+          o0i[2 * s + q] = u2r * wi[1] + u2i * wr[1];
+          o0r[3 * s + q] = u3r * wr[2] - u3i * wi[2];
+          o0i[3 * s + q] = u3r * wi[2] + u3i * wr[2];
+        }
+        break;
+      case 2:
+        for (int32_t q = 0; q < s; q++) {
+          const float ur = ar[q] - ar[in + q], ui = ai[q] - ai[in + q];
+          o0r[q] = ar[q] + ar[in + q];
+          o0i[q] = ai[q] + ai[in + q];
+          o0r[s + q] = ur * wr[0] - ui * wi[0];
+          o0i[s + q] = ur * wi[0] + ui * wr[0];
+        }
+        break;
+      case 3: {
+        const float h = 0.866025403784438647f;
+        for (int32_t q = 0; q < s; q++) {
+          const float sr = ar[in + q] + ar[2 * in + q], si = ai[in + q] + ai[2 * in + q];
+          const float dr = ar[in + q] - ar[2 * in + q], di = ai[in + q] - ai[2 * in + q];
+          const float mr = ar[q] - 0.5f * sr, mi = ai[q] - 0.5f * si;
+          const float rr = h * di, ri = -h * dr;
+          const float b1r = mr + rr, b1i = mi + ri, b2r = mr - rr, b2i = mi - ri;
+          o0r[q] = ar[q] + sr;
+          o0i[q] = ai[q] + si;
+          o0r[s + q] = b1r * wr[0] - b1i * wi[0];
+          o0i[s + q] = b1r * wi[0] + b1i * wr[0];
+          o0r[2 * s + q] = b2r * wr[1] - b2i * wi[1];
+          o0i[2 * s + q] = b2r * wi[1] + b2i * wr[1];
+        }
+        break;
+      }
+      default: {
+        const float c1 = 0.309016994374947424f, c2 = -0.809016994374947424f;
+        const float s1 = 0.951056516295153572f, s2 = 0.587785252292473129f;
+        for (int32_t q = 0; q < s; q++) {
+          const float a0r = ar[q], a0i = ai[q];
+          const float p14r = ar[in + q] + ar[4 * in + q], p14i = ai[in + q] + ai[4 * in + q];
+          const float m14r = ar[in + q] - ar[4 * in + q], m14i = ai[in + q] - ai[4 * in + q];
+          const float p23r = ar[2 * in + q] + ar[3 * in + q], p23i = ai[2 * in + q] + ai[3 * in + q];
+          const float m23r = ar[2 * in + q] - ar[3 * in + q], m23i = ai[2 * in + q] - ai[3 * in + q];
+          const float r1r = a0r + c1 * p14r + c2 * p23r, r1i = a0i + c1 * p14i + c2 * p23i;
+          const float r2r = a0r + c2 * p14r + c1 * p23r, r2i = a0i + c2 * p14i + c1 * p23i;
+          // -i times the odd parts.
+          const float q1r = s1 * m14i + s2 * m23i, q1i = -(s1 * m14r + s2 * m23r);
+          const float q2r = s2 * m14i - s1 * m23i, q2i = -(s2 * m14r - s1 * m23r);
+          const float b[4][2] = {{r1r + q1r, r1i + q1i}, {r2r + q2r, r2i + q2i}, {r2r - q2r, r2i - q2i}, {r1r - q1r, r1i - q1i}};
+          o0r[q] = a0r + (p14r + p23r);
+          o0i[q] = a0i + (p14i + p23i);
+          for (int32_t k = 0; k < 4; k++) {
+            o0r[(k + 1) * s + q] = b[k][0] * wr[k] - b[k][1] * wi[k];
+            o0i[(k + 1) * s + q] = b[k][0] * wi[k] + b[k][1] * wr[k];
+          }
+        }
+        break;
+      }
+    }
+  }
+}
+
+// Stages `from` on of the FFT of the points in `re` and `im`, with `re2`
+// and `im2` the buffers every other stage writes: answers the real half of
+// the pair holding the result, and puts the imaginary half in `*out_im`.
+static float *fft_run(const Fft *f, int32_t from, float *re, float *im, float *re2, float *im2, float **out_im) {
+  int32_t s = 1, len = f->n;
+  for (int32_t st = 0; st < from; st++) s *= f->radix[st], len /= f->radix[st];
+  for (int32_t st = from; st < f->stages; st++) {
+    const int32_t r = f->radix[st], m = len / r;
+    fft_stage(r, re, im, re2, im2, f->twiddles[st], m, s);
+    float *t = re;
+    re = re2, re2 = t;
+    t = im;
+    im = im2, im2 = t;
+    s *= r;
+    len = m;
+  }
+  *out_im = im;
+  return re;
+}
+
+// The rotation into the FFT, `in[2p] + i in[m - 1 - 2p]` turned by the
+// plan's `pre`, four points at once at `j`.
+static inline void dct4_rotate(const Imdct *t, const float *in, int32_t j, V4 *zr, V4 *zi) {
+  const int32_t m = t->m;
+  const V4 a = __builtin_shufflevector(v4_load(in + 2 * j), v4_load(in + 2 * j + 4), 0, 2, 4, 6);
+  const V4 b = __builtin_shufflevector(v4_load(in + m - 8 - 2 * j), v4_load(in + m - 4 - 2 * j), 7, 5, 3, 1);
+  const V4 pr = v4_load(t->pre_re + j), pi = v4_load(t->pre_im + j);
+  *zr = a * pr - b * pi;
+  *zi = a * pi + b * pr;
+}
+
+// The DCT-IV of `in`, scaled as its plan says, before it is unfolded: the
+// real parts are its even outputs and the imaginary ones its odd outputs
+// read backwards and negated. The rotation in is folded into the FFT's
+// first stage where that stage has a kernel of its own.
+static inline void dct4_run(const Imdct *t, const float *in, float *zr, float *zi, float *wr, float *wi,
+                            float **ur, float **ui) {
+  const int32_t m = t->m, h = m / 2;
+  const Fft *f = t->fft;
+  float *sr, *si;
+  if (f->radix[0] == 4 && h % 16 == 0) {
+    const int32_t q = h / 4;
+    for (int32_t p = 0; p < q; p += 4) {
+      V4 ar, ai, br, bi, cr, ci, dr, di;
+      dct4_rotate(t, in, p, &ar, &ai);
+      dct4_rotate(t, in, q + p, &br, &bi);
+      dct4_rotate(t, in, 2 * q + p, &cr, &ci);
+      dct4_rotate(t, in, 3 * q + p, &dr, &di);
+      fft_first4_block(wr, wi, f->twiddles[0], q, p, ar, ai, br, bi, cr, ci, dr, di);
+    }
+    sr = fft_run(f, 1, wr, wi, zr, zi, &si);
+  } else {
+    for (int32_t p = 0; p < h; p++) {
+      const float a = in[2 * p], b = in[m - 1 - 2 * p];
+      zr[p] = a * t->pre_re[p] - b * t->pre_im[p];
+      zi[p] = a * t->pre_im[p] + b * t->pre_re[p];
+    }
+    sr = fft_run(f, 0, zr, zi, wr, wi, &si);
+  }
+  for (int32_t q = 0; q < h; q++) {
+    const float rr = sr[q] * t->post_re[q] - si[q] * t->post_im[q];
+    const float ri = sr[q] * t->post_im[q] + si[q] * t->post_re[q];
+    sr[q] = rr;
+    si[q] = ri;
+  }
+  *ur = sr;
+  *ui = si;
+}
+
+// `out[2q]` is `even[q]` and `out[m - 1 - 2q]` is `-odd[q]`, eight outputs at
+// a time.
+static void dct4_unfold(float *out, const float *even, const float *odd, int32_t m) {
+  const int32_t h = m / 2;
+  for (int32_t q = 0; q < h; q += 4) {
+    const V4 e = v4_load(even + q);
+    const V4 o = -__builtin_shufflevector(v4_load(odd + h - 4 - q), v4_load(odd + h - 4 - q), 3, 2, 1, 0);
+    v4_store(out + 2 * q, __builtin_shufflevector(e, o, 0, 4, 1, 5));
+    v4_store(out + 2 * q + 4, __builtin_shufflevector(e, o, 2, 6, 3, 7));
+  }
+}
+
+static void dct4(const Imdct *t, float *out, const float *in) {
+  float zr[512], zi[512], wr[512], wi[512], *ur, *ui;
+  dct4_run(t, in, zr, zi, wr, wi, &ur, &ui);
+  dct4_unfold(out, ur, ui, t->m);
 }
 
 // A forward MDCT of the 2048 samples at `in`, folded into a DCT-IV.
@@ -461,15 +707,9 @@ static void mdct_forward(float *out, const float *in) {
 // half of the standard's inverse MDCT: its first and last quarters follow by
 // symmetry, and the windowing reads them that way.
 static void imdct_half(const Imdct *t, float *out, const float *in) {
-  const int32_t m = t->m, h = m / 2;
-  Cpx z[512], spectrum[512];
-  for (int32_t p = 0; p < h; p++) z[p] = cmul((Cpx){in[2 * p], in[m - 1 - 2 * p]}, t->pre[p]);
-  fft_step(&t->fft, spectrum, z, h, 1, t->fft.factors);
-  for (int32_t q = 0; q < h; q++) {
-    const Cpx r = cmul(spectrum[q], t->post[q]);
-    out[m - 1 - 2 * q] = -r.re;
-    out[2 * q] = r.im;
-  }
+  float zr[512], zi[512], wr[512], wi[512], *ur, *ui;
+  dct4_run(t, in, zr, zi, wr, wi, &ur, &ui);
+  dct4_unfold(out, ui, ur, t->m);
 }
 
 // ---- the decoder's state ----------------------------------------------------------------------------
@@ -1249,6 +1489,91 @@ static void gain_control_skip(Bits *b, const Ics *ics) {
 
 static inline uint32_t lcg(uint32_t x) { return x * 1664525u + 1013904223u; }
 
+// Each spectral book's codeword unpacked: its four or two values, signed
+// for the books that carry the sign in the codeword and magnitudes for the
+// rest, and how many of them are not zero, which is how many sign bits
+// follow it.
+static int8_t SPECTRUM_VALUES[11][289][4];
+static uint8_t SPECTRUM_NONZERO[11][289];
+
+static void spectrum_unpack_build(void) {
+  static const int16_t COUNTS[11] = {81, 81, 81, 81, 81, 81, 64, 64, 169, 169, 289};
+  for (int32_t book = 0; book < 11; book++)
+    for (int32_t index = 0; index < COUNTS[book]; index++) {
+      int8_t *q = SPECTRUM_VALUES[book][index];
+      switch (book + 1) {
+        case 1:
+        case 2:
+          q[0] = (int8_t)(index / 27 - 1), q[1] = (int8_t)(index / 9 % 3 - 1), q[2] = (int8_t)(index / 3 % 3 - 1);
+          q[3] = (int8_t)(index % 3 - 1);
+          break;
+        case 3:
+        case 4:
+          q[0] = (int8_t)(index / 27), q[1] = (int8_t)(index / 9 % 3), q[2] = (int8_t)(index / 3 % 3);
+          q[3] = (int8_t)(index % 3);
+          break;
+        case 5:
+        case 6: q[0] = (int8_t)(index / 9 - 4), q[1] = (int8_t)(index % 9 - 4); break;
+        case 7:
+        case 8: q[0] = (int8_t)(index / 8), q[1] = (int8_t)(index % 8); break;
+        case 9:
+        case 10: q[0] = (int8_t)(index / 13), q[1] = (int8_t)(index % 13); break;
+        default: q[0] = (int8_t)(index / 17), q[1] = (int8_t)(index % 17); break;
+      }
+      for (int32_t j = 0; j < 4; j++) SPECTRUM_NONZERO[book][index] += q[j] != 0;
+    }
+}
+
+static inline void band_put(float *out, int32_t q, float gain) {
+  const float m = POW43_TABLE[q < 0 ? -q : q] * gain;
+  *out = q < 0 ? -m : m;
+}
+
+// One band of one window through spectral book `type`: each codeword's
+// values, then the sign bits of those not zero, first value first, then an
+// escape for each value of 16 in book 11.
+static bool band_read(Bits *b, const Slot *book, int32_t type, float gain, float *band, int32_t width) {
+  const int8_t(*values)[4] = SPECTRUM_VALUES[type - 1];
+  const uint8_t *nonzero = SPECTRUM_NONZERO[type - 1];
+  const bool signs = type >= 3 && type != 5 && type != 6;
+  if (type < 5) {
+    for (int32_t k = 0; k < width; k += 4) {
+      const int32_t index = book_read(b, book);
+      int32_t q[4] = {values[index][0], values[index][1], values[index][2], values[index][3]};
+      if (signs && nonzero[index]) {
+        int32_t left = nonzero[index];
+        const uint32_t bits = bits_get(b, left);
+        for (int32_t j = 0; j < 4; j++)
+          if (q[j] && (bits >> --left) & 1) q[j] = -q[j];
+      }
+      for (int32_t j = 0; j < 4; j++) band_put(band + k + j, q[j], gain);
+    }
+    return true;
+  }
+  for (int32_t k = 0; k < width; k += 2) {
+    const int32_t index = book_read(b, book);
+    int32_t q[2] = {values[index][0], values[index][1]};
+    if (signs && nonzero[index]) {
+      int32_t left = nonzero[index];
+      const uint32_t bits = bits_get(b, left);
+      for (int32_t j = 0; j < 2; j++)
+        if (q[j] && (bits >> --left) & 1) q[j] = -q[j];
+    }
+    if (type == BAND_ESCAPE)
+      for (int32_t j = 0; j < 2; j++) {
+        if (q[j] != 16 && q[j] != -16) continue;
+        int32_t ones = 0;
+        while (bits_bit(b)) ones++;
+        if (ones > 8) return false;
+        const int32_t v = (1 << (ones + 4)) + (int32_t)bits_get(b, ones + 4);
+        q[j] = q[j] < 0 ? -v : v;
+      }
+    band_put(band + k, q[0], gain);
+    band_put(band + k + 1, q[1], gain);
+  }
+  return true;
+}
+
 // The spectrum, dequantised and scaled, with PNS's noise drawn in as its
 // bands are met, and the pulses added back in.
 static bool spectrum_read(AacDecoder *d, Bits *b, Channel *c, const Pulses *pulses) {
@@ -1277,46 +1602,7 @@ static bool spectrum_read(AacDecoder *d, Bits *b, Channel *c, const Pulses *puls
           const float scale = c->sf[i] / sqrtf(energy);
           for (int32_t k = 0; k < width; k++) band[k] *= scale;
         } else {
-          const Slot *book = BOOKS[type - 1];
-          const float gain = c->sf[i];
-          for (int32_t k = 0; k < width;) {
-            const int32_t index = book_read(b, book);
-            int32_t q[4], n;
-            switch (type) {
-              case 1:
-              case 2:
-                q[0] = index / 27 - 1, q[1] = index / 9 % 3 - 1, q[2] = index / 3 % 3 - 1, q[3] = index % 3 - 1, n = 4;
-                break;
-              case 3:
-              case 4:
-                q[0] = index / 27, q[1] = index / 9 % 3, q[2] = index / 3 % 3, q[3] = index % 3, n = 4;
-                break;
-              case 5:
-              case 6: q[0] = index / 9 - 4, q[1] = index % 9 - 4, n = 2; break;
-              case 7:
-              case 8: q[0] = index / 8, q[1] = index % 8, n = 2; break;
-              case 9:
-              case 10: q[0] = index / 13, q[1] = index % 13, n = 2; break;
-              default: q[0] = index / 17, q[1] = index % 17, n = 2; break;
-            }
-            if (type >= 3 && type != 5 && type != 6)
-              for (int32_t j = 0; j < n; j++)
-                if (q[j] && bits_bit(b)) q[j] = -q[j];
-            if (type == BAND_ESCAPE)
-              for (int32_t j = 0; j < 2; j++) {
-                if (q[j] != 16 && q[j] != -16) continue;
-                int32_t ones = 0;
-                while (bits_bit(b)) ones++;
-                if (ones > 8) return false;
-                const int32_t v = (1 << (ones + 4)) + (int32_t)bits_get(b, ones + 4);
-                q[j] = q[j] < 0 ? -v : v;
-              }
-            for (int32_t j = 0; j < n; j++) {
-              const float m = POW43_TABLE[q[j] < 0 ? -q[j] : q[j]] * gain;
-              band[k + j] = q[j] < 0 ? -m : m;
-            }
-            k += n;
-          }
+          if (!band_read(b, BOOKS[type - 1], type, c->sf[i], band, width)) return false;
         }
       }
     }
@@ -1640,8 +1926,11 @@ static void tns_filter(float *coef, const Ics *ics, const Tns *t, bool decode) {
       }
       float *x = coef + w * 128;
       if (decode) {
-        for (int32_t m = 0; m < size; m++, start += step)
-          for (int32_t i = 1; i <= (m < order ? m : order); i++) x[start] -= x[start - i * step] * lpc[i - 1];
+        for (int32_t m = 0; m < size; m++, start += step) {
+          float acc = x[start];
+          for (int32_t i = 1; i <= (m < order ? m : order); i++) acc -= x[start - i * step] * lpc[i - 1];
+          x[start] = acc;
+        }
       } else {
         float past[21];
         for (int32_t m = 0; m < size; m++, start += step) {
@@ -2365,10 +2654,16 @@ static void sbr_analysis(SbrChannel *c, const float *in, int32_t slots) {
   memcpy(x + 288, in, (size_t)n * sizeof(float));
   float(*W)[32][2] = c->W[c->y_pos];
   for (int32_t l = 0; l < slots * 2; l++, x += 32) {
-    float z[128], u[64], windowed[320];
-    for (int32_t i = 0; i < 320; i++) windowed[i] = SBR_WINDOW[2 * i] * x[319 - i];
-    for (int32_t k = 0; k < 64; k++)
-      z[k] = windowed[k] + windowed[k + 64] + windowed[k + 128] + windowed[k + 192] + windowed[k + 256];
+    float z[128], u[64];
+    for (int32_t k = 0; k < 64; k += 4) {
+      V4 sum = {0};
+      for (int32_t t = 0; t < 5; t++) {
+        const V4 back = v4_load(x + 316 - k - 64 * t);
+        const V4 w = v4_load(SBR_WINDOW_HALF_RATE + k + 64 * t) * __builtin_shufflevector(back, back, 3, 2, 1, 0);
+        sum = t ? sum + w : w;
+      }
+      v4_store(z + k, sum);
+    }
     z[64] = z[0];
     z[65] = z[1];
     for (int32_t k = 1; k < 31; k += 2) {
@@ -2392,10 +2687,20 @@ static void sbr_analysis(SbrChannel *c, const float *in, int32_t slots) {
 static void sbr_low_band(Sbr *s, const SbrChannel *c, int32_t slots) {
   const int32_t frame = slots * 2;
   memset(s->X_low, 0, sizeof s->X_low);
-  for (int32_t k = 0; k < s->kx[1]; k++)
+  const float(*W)[32][2] = (const float(*)[32][2])c->W[c->y_pos];
+  // Two subbands of two slots at a time, turned from slot-major to
+  // subband-major.
+  int32_t band = 0;
+  for (; band + 1 < s->kx[1]; band += 2)
+    for (int32_t i = 8; i < frame + 8; i += 2) {
+      const V4 a = v4_load(W[i - 8][band]), b = v4_load(W[i - 7][band]);
+      v4_store(s->X_low[band][i], __builtin_shufflevector(a, b, 0, 1, 4, 5));
+      v4_store(s->X_low[band + 1][i], __builtin_shufflevector(a, b, 2, 3, 6, 7));
+    }
+  for (; band < s->kx[1]; band++)
     for (int32_t i = 8; i < frame + 8; i++) {
-      s->X_low[k][i][0] = c->W[c->y_pos][i - 8][k][0];
-      s->X_low[k][i][1] = c->W[c->y_pos][i - 8][k][1];
+      s->X_low[band][i][0] = W[i - 8][band][0];
+      s->X_low[band][i][1] = W[i - 8][band][1];
     }
   for (int32_t k = 0; k < s->kx[0]; k++)
     for (int32_t i = 0; i < 8; i++) {
@@ -2500,10 +2805,12 @@ static bool sbr_high_band(Sbr *s, const SbrChannel *c) {
       const float a[4] = {s->alpha1[p][0] * bw * bw, s->alpha1[p][1] * bw * bw, s->alpha0[p][0] * bw, s->alpha0[p][1] * bw};
       float(*hi)[2] = s->X_high[k];
       const float(*lo)[2] = (const float(*)[2])s->X_low[p];
-      // Associated as FFmpeg's SSE kernel associates it.
-      for (int32_t i = start; i < end; i++) {
-        hi[i][0] = ((-lo[i - 1][1] * a[3] + -lo[i - 2][1] * a[1]) + lo[i][0]) + (lo[i - 2][0] * a[0] + lo[i - 1][0] * a[2]);
-        hi[i][1] = ((lo[i - 1][0] * a[3] + lo[i - 2][0] * a[1]) + lo[i][1]) + (lo[i - 2][1] * a[0] + lo[i - 1][1] * a[2]);
+      // Associated as FFmpeg's SSE kernel associates it, two slots at a
+      // time: the envelopes' borders are whole QMF slot pairs.
+      for (int32_t i = start; i < end; i += 2) {
+        const V4 l0 = v4_load(lo[i]), l1 = v4_load(lo[i - 1]), l2 = v4_load(lo[i - 2]);
+        const V4 s1 = __builtin_shufflevector(l1, -l1, 5, 0, 7, 2), s2 = __builtin_shufflevector(l2, -l2, 5, 0, 7, 2);
+        v4_store(hi[i], ((s1 * a[3] + s2 * a[1]) + l0) + (l2 * a[0] + l1 * a[2]));
       }
     }
   if (k < s->m[1] + s->kx[1]) memset(s->X_high + k, 0, (size_t)(s->m[1] + s->kx[1] - k) * sizeof *s->X_high);
@@ -2744,17 +3051,68 @@ static void sbr_combine(Sbr *s, int32_t ch, int32_t slots) {
       X[0][i][k] = Y0[i + frame][k][0];
       X[1][i][k] = Y0[i + frame][k][1];
     }
-  for (k = 0; k < s->kx[1]; k++)
+  // Four subbands of two slots at a time: each subband's two slots are a
+  // row of real and imaginary halves, and a transpose makes the columns the
+  // rows of X.
+  for (k = 0; k + 3 < s->kx[1]; k += 4)
+    for (int32_t i = carried; i < 38; i += 2) {
+      V4 r[4];
+      for (int32_t j = 0; j < 4; j++) r[j] = v4_load(s->X_low[k + j][i + 2]);
+      v4_transpose(r);
+      v4_store(X[0][i] + k, r[0]);
+      v4_store(X[1][i] + k, r[1]);
+      v4_store(X[0][i + 1] + k, r[2]);
+      v4_store(X[1][i + 1] + k, r[3]);
+    }
+  for (; k < s->kx[1]; k++)
     for (int32_t i = carried; i < 38; i++) {
       X[0][i][k] = s->X_low[k][i + 2][0];
       X[1][i][k] = s->X_low[k][i + 2][1];
     }
-  for (; k < s->kx[1] + s->m[1]; k++)
-    for (int32_t i = carried; i < frame; i++) {
-      X[0][i][k] = Y1[i][k][0];
-      X[1][i][k] = Y1[i][k][1];
+  const int32_t top = s->kx[1] + s->m[1];
+  for (int32_t i = carried; i < frame; i++) {
+    int32_t j = k;
+    for (; j + 3 < top; j += 4) {
+      const V4 a = v4_load(Y1[i][j]), b = v4_load(Y1[i][j + 2]);
+      v4_store(X[0][i] + j, __builtin_shufflevector(a, b, 0, 2, 4, 6));
+      v4_store(X[1][i] + j, __builtin_shufflevector(a, b, 1, 3, 5, 7));
     }
+    for (; j < top; j++) {
+      X[0][i][j] = Y1[i][j][0];
+      X[1][i][j] = Y1[i][j][1];
+    }
+  }
 }
+
+typedef void QmfWindow(float *out, const float *v, const float *window, int32_t bands, int32_t half);
+static QmfWindow *QMF_WINDOW;
+
+// The synthesis bank's window over the ten taps each output sums, the first
+// a product and the rest added to it the way FFmpeg's `vector_fmul_add`
+// adds them, which on a machine with FMA3 is fused.
+__attribute__((always_inline)) static inline void qmf_window_lanes(float *out, const float *v, const float *window,
+                                                                   int32_t bands, int32_t half, bool fused) {
+  static const int32_t OFFSETS[10] = {0, 192, 256, 448, 512, 704, 768, 960, 1024, 1216};
+  for (int32_t n = 0; n < bands; n += 4) {
+    V4 sum = v4_load(v + n) * v4_load(window + n);
+    for (int32_t j = 1; j < 10; j++) {
+      const V4 a = v4_load(v + (OFFSETS[j] >> half) + n), w = v4_load(window + bands * j + n);
+      sum = fused ? __builtin_elementwise_fma(a, w, sum) : a * w + sum;
+    }
+    v4_store(out + n, sum);
+  }
+}
+
+static void qmf_window_plain(float *out, const float *v, const float *window, int32_t bands, int32_t half) {
+  qmf_window_lanes(out, v, window, bands, half, false);
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("fma"))) static void qmf_window_fused(float *out, const float *v, const float *window,
+                                                            int32_t bands, int32_t half) {
+  qmf_window_lanes(out, v, window, bands, half, true);
+}
+#endif
 
 // Section 4.6.18.4.2's synthesis bank, 64 subbands to 64 samples a slot,
 // or 32 to 32 where the output stays at the core's rate, each through
@@ -2784,21 +3142,18 @@ static void sbr_synthesis(SbrChannel *c, float *out, float X[2][38][64], int32_t
       }
     } else {
       float odd[64], re[64], im[64];
-      for (int32_t k = 0; k < 64; k++) odd[k] = k & 1 ? -X[1][l][k] : X[1][l][k];
+      const V4 alternate = {1.0f, -1.0f, 1.0f, -1.0f};
+      for (int32_t k = 0; k < 64; k += 4) v4_store(odd + k, v4_load(X[1][l] + k) * alternate);
       dct4(&QMF_SYNTHESIS, re, X[0][l]);
       dct4(&QMF_SYNTHESIS, im, odd);
-      for (int32_t i = 0; i < 64; i++) {
-        v[i] = im[63 - i] - re[i];
-        v[127 - i] = im[63 - i] + re[i];
+      for (int32_t i = 0; i < 64; i += 4) {
+        const V4 back = v4_load(im + 60 - i), r = v4_load(re + i);
+        const V4 m = __builtin_shufflevector(back, back, 3, 2, 1, 0), sum = m + r;
+        v4_store(v + i, m - r);
+        v4_store(v + 124 - i, __builtin_shufflevector(sum, sum, 3, 2, 1, 0));
       }
     }
-    static const int32_t OFFSETS[10] = {0, 192, 256, 448, 512, 704, 768, 960, 1024, 1216};
-    const int32_t wstep = half ? 2 : 1;
-    for (int32_t n = 0; n < bands; n++) {
-      float sum = v[n] * SBR_WINDOW[n * wstep];
-      for (int32_t j = 1; j < 10; j++) sum = v[(OFFSETS[j] >> half) + n] * SBR_WINDOW[64 * j + n * wstep] + sum;
-      out[n] = sum;
-    }
+    QMF_WINDOW(out, v, half ? SBR_WINDOW_HALF_RATE : SBR_WINDOW, bands, half);
     out += bands;
   }
 }
@@ -2808,6 +3163,8 @@ static void sbr_synthesis(SbrChannel *c, float *out, float X[2][38][64], int32_t
 enum {
   PS_ENVELOPES = 5, PS_PARAMETERS = 34, PS_SUBBANDS = 91, PS_ALLPASS = 50, PS_SLOTS = 32, PS_DELAY = 14,
   PS_LINKS = 3, PS_LINK_DELAY = 5,
+  // The all-pass bands rounded up to a whole number of four-band lanes.
+  PS_ALLPASS_LANES = 52,
 };
 
 // Section 8.6.4, with every choice the baseline decoder is allowed made the
@@ -2824,7 +3181,10 @@ typedef struct Ps {
   int8_t ipd_hist[PS_PARAMETERS], opd_hist[PS_PARAMETERS];
   float in[5][44][2];
   float delay[PS_SUBBANDS][PS_SLOTS + PS_DELAY][2];
-  float ap_delay[PS_ALLPASS][PS_LINKS][PS_SLOTS + PS_LINK_DELAY][2];
+  // The all-pass links' delay lines with the band innermost, so that four
+  // bands go through a link at once.
+  float ap_re[PS_LINKS][PS_SLOTS + PS_LINK_DELAY][PS_ALLPASS_LANES];
+  float ap_im[PS_LINKS][PS_SLOTS + PS_LINK_DELAY][PS_ALLPASS_LANES];
   float peak_decay[PS_PARAMETERS], power_smooth[PS_PARAMETERS], peak_diff_smooth[PS_PARAMETERS];
   // H11, H12, H21 and H22, real and imaginary, at the end of each envelope,
   // the first being the last frame's last.
@@ -2834,7 +3194,7 @@ typedef struct Ps {
 
 static float PS_PD_RE[512], PS_PD_IM[512];
 static float PS_HA[46][8][4], PS_HB[46][8][4];
-static float PS_Q_FRACT[2][PS_ALLPASS][PS_LINKS][2], PS_PHI_FRACT[2][PS_ALLPASS][2];
+static float PS_Q_FRACT[2][PS_ALLPASS_LANES][PS_LINKS][2], PS_PHI_FRACT[2][PS_ALLPASS_LANES][2];
 static float PS_F20[8][8][2], PS_F34_12[12][8][2], PS_F34_8[8][8][2], PS_F34_4[4][8][2];
 
 static const float PS_G1_Q2[7] = {0.0f, 0.01899487526049f, 0.0f, -0.07293139167538f, 0.0f, 0.30596630545168f, 0.5f};
@@ -2922,11 +3282,6 @@ __attribute__((target("fma"))) static void ps_hybrid_fused(float (*out)[2], ptrd
 // FFmpeg's tables, computed in the precision and the order FFmpeg computes
 // them in, since the mixing matrices reach the output unrounded.
 static void ps_tables_build(void) {
-#if defined(__x86_64__) || defined(__i386__)
-  PS_HYBRID = __builtin_cpu_supports("fma") ? ps_hybrid_fused : ps_hybrid_plain;
-#else
-  PS_HYBRID = ps_hybrid_plain;
-#endif
   static const float SIN8[8] = {0, M_SQRT1_2, 1, M_SQRT1_2, 0, -M_SQRT1_2, -1, -M_SQRT1_2};
   static const float COS8[8] = {1, M_SQRT1_2, 0, -M_SQRT1_2, -1, -M_SQRT1_2, 0, M_SQRT1_2};
   for (int32_t p0 = 0; p0 < 8; p0++)
@@ -3221,7 +3576,14 @@ static void ps_hybrid_analysis(Ps *ps, float L[2][38][64], bool is34) {
     first = 3;
     out += 7;
   }
-  for (int32_t k = first; k < 64; k++)
+  int32_t k = first;
+  for (; k + 3 < 64; k += 4)
+    for (int32_t j = 0; j < PS_SLOTS; j += 2) {
+      V4 r[4] = {v4_load(L[0][j] + k), v4_load(L[1][j] + k), v4_load(L[0][j + 1] + k), v4_load(L[1][j + 1] + k)};
+      v4_transpose(r);
+      for (int32_t t = 0; t < 4; t++) v4_store(out[k + t][j], r[t]);
+    }
+  for (; k < 64; k++)
     for (int32_t j = 0; j < PS_SLOTS; j++) {
       out[k][j][0] = L[0][j][k];
       out[k][j][1] = L[1][j][k];
@@ -3260,37 +3622,79 @@ static void ps_hybrid_synthesis(float out[2][38][64], const float (*in)[PS_SLOTS
     first = 3;
     in += 7;
   }
-  for (int32_t k = first; k < 64; k++)
+  int32_t k = first;
+  for (; k + 3 < 64; k += 4)
+    for (int32_t n = 0; n < PS_SLOTS; n += 2) {
+      V4 r[4];
+      for (int32_t t = 0; t < 4; t++) r[t] = v4_load(in[k + t][n]);
+      v4_transpose(r);
+      v4_store(out[0][n] + k, r[0]);
+      v4_store(out[1][n] + k, r[1]);
+      v4_store(out[0][n + 1] + k, r[2]);
+      v4_store(out[1][n + 1] + k, r[3]);
+    }
+  for (; k < 64; k++)
     for (int32_t n = 0; n < PS_SLOTS; n++) {
       out[0][n][k] = in[k][n][0];
       out[1][n][k] = in[k][n][1];
     }
 }
 
-// Section 8.6.4.5.2's all-pass chain for one hybrid subband: a fractional
-// delay, then three links, each a delay line fed back through its own
-// fraction and attenuated as the band rises.
-static void ps_allpass(float (*out)[2], const float (*delay)[2], float (*ap)[PS_SLOTS + PS_LINK_DELAY][2],
-                       const float phi[2], const float (*q)[2], const float *gain, float slope) {
+// Section 8.6.4.5.2's all-pass chain for the four hybrid subbands from `k`,
+// one to a lane, of which the first `real` are subbands and the rest are
+// computed and thrown away: a fractional delay, then three links, each a
+// delay line fed back through its own fraction and attenuated as the band
+// rises.
+static void ps_allpass(Ps *ps, bool is34, int32_t k, int32_t real, const float (*gain)[PS_SLOTS]) {
   static const float A[PS_LINKS] = {0.65143905753106f, 0.56471812200776f, 0.48954165955695f};
-  float ag[PS_LINKS];
+  const int8_t *k_to_i = is34 ? PS_K_TO_I_34 : PS_K_TO_I_20;
+  const int32_t cutoff = is34 ? 32 : 10;
+  V4 in_re[PS_SLOTS], in_im[PS_SLOTS], g[PS_SLOTS], out_re[PS_SLOTS], out_im[PS_SLOTS];
+  for (int32_t n = 0; n < PS_SLOTS; n += 2) {
+    V4 r[4];
+    for (int32_t j = 0; j < 4; j++) r[j] = v4_load(ps->delay[k + j][PS_DELAY - 2 + n]);
+    v4_transpose(r);
+    in_re[n] = r[0], in_im[n] = r[1], in_re[n + 1] = r[2], in_im[n + 1] = r[3];
+  }
+  for (int32_t n = 0; n < PS_SLOTS; n += 4) {
+    V4 r[4];
+    for (int32_t j = 0; j < 4; j++) r[j] = v4_load(gain[k_to_i[k + j]] + n);
+    v4_transpose(r);
+    for (int32_t t = 0; t < 4; t++) g[n + t] = r[t];
+  }
+  V4 slope, phi_re, phi_im, q_re[PS_LINKS], q_im[PS_LINKS], ag[PS_LINKS];
+  for (int32_t j = 0; j < 4; j++) {
+    const float sl = 1.f - 0.05f * (float)(k + j - cutoff);
+    slope[j] = sl < 0.f ? 0.f : sl > 1.f ? 1.f : sl;
+    phi_re[j] = PS_PHI_FRACT[is34][k + j][0];
+    phi_im[j] = PS_PHI_FRACT[is34][k + j][1];
+    for (int32_t m = 0; m < PS_LINKS; m++) {
+      q_re[m][j] = PS_Q_FRACT[is34][k + j][m][0];
+      q_im[m][j] = PS_Q_FRACT[is34][k + j][m][1];
+    }
+  }
   for (int32_t m = 0; m < PS_LINKS; m++) ag[m] = A[m] * slope;
   for (int32_t n = 0; n < PS_SLOTS; n++) {
-    float re = delay[n][0] * phi[0] - delay[n][1] * phi[1];
-    float im = delay[n][0] * phi[1] + delay[n][1] * phi[0];
+    V4 re = in_re[n] * phi_re - in_im[n] * phi_im;
+    V4 im = in_re[n] * phi_im + in_im[n] * phi_re;
     for (int32_t m = 0; m < PS_LINKS; m++) {
-      const float a_re = ag[m] * re, a_im = ag[m] * im;
-      const float link_re = ap[m][n + 2 - m][0], link_im = ap[m][n + 2 - m][1];
-      const float apd_re = re, apd_im = im;
-      re = link_re * q[m][0] - link_im * q[m][1];
+      const V4 a_re = ag[m] * re, a_im = ag[m] * im;
+      const V4 link_re = v4_load(ps->ap_re[m][n + 2 - m] + k), link_im = v4_load(ps->ap_im[m][n + 2 - m] + k);
+      const V4 apd_re = re, apd_im = im;
+      re = link_re * q_re[m] - link_im * q_im[m];
       re -= a_re;
-      im = link_re * q[m][1] + link_im * q[m][0];
+      im = link_re * q_im[m] + link_im * q_re[m];
       im -= a_im;
-      ap[m][n + 5][0] = apd_re + ag[m] * re;
-      ap[m][n + 5][1] = apd_im + ag[m] * im;
+      v4_store(ps->ap_re[m][n + 5] + k, apd_re + ag[m] * re);
+      v4_store(ps->ap_im[m][n + 5] + k, apd_im + ag[m] * im);
     }
-    out[n][0] = gain[n] * re;
-    out[n][1] = gain[n] * im;
+    out_re[n] = g[n] * re;
+    out_im[n] = g[n] * im;
+  }
+  for (int32_t n = 0; n < PS_SLOTS; n += 2) {
+    V4 r[4] = {out_re[n], out_im[n], out_re[n + 1], out_im[n + 1]};
+    v4_transpose(r);
+    for (int32_t j = 0; j < real; j++) v4_store(ps->R[k + j][n], r[j]);
   }
 }
 
@@ -3304,11 +3708,12 @@ static void ps_decorrelate(Ps *ps, bool is34) {
     memset(ps->power_smooth, 0, sizeof ps->power_smooth);
     memset(ps->peak_diff_smooth, 0, sizeof ps->peak_diff_smooth);
     memset(ps->delay, 0, sizeof ps->delay);
-    memset(ps->ap_delay, 0, sizeof ps->ap_delay);
+    memset(ps->ap_re, 0, sizeof ps->ap_re);
+    memset(ps->ap_im, 0, sizeof ps->ap_im);
   }
   const int8_t *k_to_i = is34 ? PS_K_TO_I_34 : PS_K_TO_I_20;
   const int32_t bands = is34 ? 91 : 71, params = is34 ? 34 : 20, allpass = is34 ? 50 : 30;
-  const int32_t short_delay = is34 ? 62 : 42, cutoff = is34 ? 32 : 10;
+  const int32_t short_delay = is34 ? 62 : 42;
   const float(*s)[PS_SLOTS][2] = (const float(*)[PS_SLOTS][2])ps->L;
   float(*out)[PS_SLOTS][2] = ps->R;
   for (int32_t k = 0; k < bands; k++) {
@@ -3327,21 +3732,20 @@ static void ps_decorrelate(Ps *ps, bool is34) {
   for (int32_t k = 0; k < bands; k++) {
     memcpy(ps->delay[k], ps->delay[k] + PS_SLOTS, PS_DELAY * sizeof ps->delay[k][0]);
     memcpy(ps->delay[k] + PS_DELAY, s[k], PS_SLOTS * sizeof ps->delay[k][0]);
+  }
+  for (int32_t m = 0; m < PS_LINKS; m++) {
+    memcpy(ps->ap_re[m], ps->ap_re[m] + PS_SLOTS, PS_LINK_DELAY * sizeof ps->ap_re[m][0]);
+    memcpy(ps->ap_im[m], ps->ap_im[m] + PS_SLOTS, PS_LINK_DELAY * sizeof ps->ap_im[m][0]);
+  }
+  for (int32_t k = 0; k < allpass; k += 4)
+    ps_allpass(ps, is34, k, allpass - k < 4 ? allpass - k : 4, (const float(*)[PS_SLOTS])gain);
+  for (int32_t k = allpass; k < bands; k++) {
+    // A delay of 14 slots, then of one from the short-delay band up.
     const float *g = gain[k_to_i[k]];
-    if (k < allpass) {
-      float slope = 1.f - 0.05f * (float)(k - cutoff);
-      slope = slope < 0.f ? 0.f : slope > 1.f ? 1.f : slope;
-      for (int32_t m = 0; m < PS_LINKS; m++)
-        memcpy(ps->ap_delay[k][m], ps->ap_delay[k][m] + PS_SLOTS, PS_LINK_DELAY * sizeof ps->ap_delay[k][m][0]);
-      ps_allpass(out[k], (const float(*)[2])ps->delay[k] + PS_DELAY - 2, ps->ap_delay[k], PS_PHI_FRACT[is34][k],
-                 (const float(*)[2])PS_Q_FRACT[is34][k], g, slope);
-    } else {
-      // A delay of 14 slots, then of one from the short-delay band up.
-      const float(*d)[2] = (const float(*)[2])ps->delay[k] + (k < short_delay ? 0 : PS_DELAY - 1);
-      for (int32_t n = 0; n < PS_SLOTS; n++) {
-        out[k][n][0] = d[n][0] * g[n];
-        out[k][n][1] = d[n][1] * g[n];
-      }
+    const float(*d)[2] = (const float(*)[2])ps->delay[k] + (k < short_delay ? 0 : PS_DELAY - 1);
+    for (int32_t n = 0; n < PS_SLOTS; n++) {
+      out[k][n][0] = d[n][0] * g[n];
+      out[k][n][1] = d[n][1] * g[n];
     }
   }
 }
@@ -3555,7 +3959,12 @@ static void ps_apply(Ps *ps, float L[2][38][64], float R[2][38][64], int32_t top
   const int32_t bands = is34 ? 91 : 71, allpass = is34 ? 50 : 30;
   top += bands - 64;
   memset(ps->delay + top, 0, (size_t)(bands - top) * sizeof ps->delay[0]);
-  if (top < allpass) memset(ps->ap_delay + top, 0, (size_t)(allpass - top) * sizeof ps->ap_delay[0]);
+  if (top < allpass)
+    for (int32_t m = 0; m < PS_LINKS; m++)
+      for (int32_t n = 0; n < PS_SLOTS + PS_LINK_DELAY; n++) {
+        memset(ps->ap_re[m][n] + top, 0, (size_t)(allpass - top) * sizeof(float));
+        memset(ps->ap_im[m][n] + top, 0, (size_t)(allpass - top) * sizeof(float));
+      }
   ps_hybrid_analysis(ps, L, is34);
   ps_decorrelate(ps, is34);
   ps_stereo(ps, is34);
@@ -3947,8 +4356,23 @@ static bool adts_read(AacDecoder *d, Bits *b) {
 
 // ---- the interface ----------------------------------------------------------------------------------
 
+// The kernels FFmpeg has an FMA3 version of, chosen as the page's FFmpeg
+// chooses them on the same machine.
+static void kernels_pick(void) {
+#if defined(__x86_64__) || defined(__i386__)
+  const bool fma = __builtin_cpu_supports("fma");
+  PS_HYBRID = fma ? ps_hybrid_fused : ps_hybrid_plain;
+  QMF_WINDOW = fma ? qmf_window_fused : qmf_window_plain;
+#else
+  PS_HYBRID = ps_hybrid_plain;
+  QMF_WINDOW = qmf_window_plain;
+#endif
+}
+
 static void tables_once(void) {
+  kernels_pick();
   tables_build();
+  spectrum_unpack_build();
   ps_tables_build();
 }
 
