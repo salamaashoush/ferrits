@@ -19,6 +19,8 @@
 #include "vendor/dr_libs/dr_flac.h"
 #include "vendor/dr_libs/dr_mp3.h"
 
+#include "opus_multistream.h"
+
 #define STB_VORBIS_HEADER_ONLY
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PUSHDATA_API
@@ -534,6 +536,226 @@ static bool decode_vorbis(const uint8_t *b, size_t n, Pcm *out) {
   return ok;
 }
 
+// ---- Ogg Opus ---------------------------------------------------------------------------------------
+//
+// libopus at the commit Chromium pins, which is what Chrome decodes Opus with.
+// How many frames come out is FFmpeg's `oggparseopus.c`: the packets of the
+// first data page place the stream's start below that page's granule, the
+// header's pre-skip is dropped from the front, and the page that ends the
+// stream trims its last packet by what the running total overshoots the
+// granule, never by more than that packet. The header's output gain is the
+// decoder's, and more than two channels come out in the order FFmpeg's wrapper
+// asks for, which is Vorbis's mapped onto its own.
+
+typedef struct {
+  size_t at, len;
+  int64_t granule;
+  int32_t page;
+  bool eos;
+} OggPacket;
+
+typedef struct {
+  uint8_t *bytes;
+  size_t len, cap;
+  OggPacket *packets;
+  int32_t count, room;
+} OggStream;
+
+static void ogg_stream_free(OggStream *s) {
+  free(s->bytes);
+  free(s->packets);
+}
+
+static bool ogg_append(OggStream *s, const uint8_t *from, size_t len) {
+  if (s->len + len > s->cap) {
+    size_t cap = (s->len + len) * 2;
+    uint8_t *grown = realloc(s->bytes, cap);
+    if (!grown) return false;
+    s->bytes = grown;
+    s->cap = cap;
+  }
+  memcpy(s->bytes + s->len, from, len);
+  s->len += len;
+  return true;
+}
+
+// Every complete packet of the first logical stream, each with the granule
+// and the end-of-stream flag of the page it completes on.
+static bool ogg_packets(const uint8_t *b, size_t n, OggStream *s) {
+  uint32_t serial = 0;
+  bool have_serial = false;
+  size_t start = 0;
+  int32_t page_no = 0;
+  size_t at = 0;
+  while (at + 27 <= n) {
+    if (memcmp(b + at, "OggS", 4) != 0) break;
+    const uint8_t flags = b[at + 5];
+    int64_t granule = 0;
+    for (size_t i = 8; i-- > 0;) granule = granule << 8 | b[at + 6 + i];
+    const uint32_t page_serial = le32(b + at + 14);
+    const uint8_t segments = b[at + 26];
+    if (at + 27 + segments > n) break;
+    const uint8_t *lacing = b + at + 27;
+    size_t body = at + 27 + segments;
+    size_t page_len = 0;
+    for (int i = 0; i < segments; i++) page_len += lacing[i];
+    if (body + page_len > n) break;
+    if (!have_serial) {
+      serial = page_serial;
+      have_serial = true;
+    }
+    if (page_serial != serial) {
+      at = body + page_len;
+      continue;
+    }
+    if (!(flags & 1)) {
+      s->len = start;
+    }
+    for (int i = 0; i < segments; i++) {
+      if (!ogg_append(s, b + body, lacing[i])) return false;
+      body += lacing[i];
+      if (lacing[i] == 255) continue;
+      if (s->count == s->room) {
+        int32_t room = s->room ? s->room * 2 : 64;
+        OggPacket *grown = realloc(s->packets, (size_t)room * sizeof *grown);
+        if (!grown) return false;
+        s->packets = grown;
+        s->room = room;
+      }
+      s->packets[s->count++] = (OggPacket){start, s->len - start, granule, page_no, (flags & 4) != 0};
+      start = s->len;
+    }
+    page_no++;
+    at = body;
+    if (flags & 4) break;
+  }
+  return true;
+}
+
+// `opus_duration` in `oggparseopus.c`: the frames a packet decodes to, read
+// off its table-of-contents byte.
+static int32_t opus_frames(const uint8_t *p, size_t len) {
+  if (len < 1) return -1;
+  const uint32_t toc = p[0];
+  const uint32_t config = toc >> 3;
+  const uint32_t count = toc & 3;
+  const uint32_t size = config < 12   ? (960 * (config & 3) > 480 ? 960 * (config & 3) : 480)
+                        : config < 16 ? 480u << (config & 1)
+                                      : 120u << (config & 3);
+  uint32_t frames = 1;
+  if (count == 3) {
+    if (len < 2) return -1;
+    frames = p[1] & 0x3f;
+  } else if (count) {
+    frames = 2;
+  }
+  return (int32_t)(size * frames);
+}
+
+// FFmpeg's `ff_vorbis_channel_layout_offsets`, by which its wrapper reorders
+// a mapping-family-one stream of up to eight channels.
+static const uint8_t VORBIS_ORDER[8][8] = {
+    {0}, {0, 1}, {0, 2, 1}, {0, 1, 2, 3}, {0, 2, 1, 3, 4}, {0, 2, 1, 5, 3, 4}, {0, 2, 1, 6, 5, 3, 4}, {0, 2, 1, 7, 5, 6, 3, 4},
+};
+
+static bool decode_opus(const uint8_t *b, size_t n, Pcm *out) {
+  OggStream s = {0};
+  bool ok = ogg_packets(b, n, &s) && s.count >= 3;
+  const uint8_t *head = ok ? s.bytes + s.packets[0].at : NULL;
+  const size_t head_len = ok ? s.packets[0].len : 0;
+  if (!ok || head_len < 19 || memcmp(head, "OpusHead", 8) != 0 || (head[8] & 0xf0) != 0) {
+    ogg_stream_free(&s);
+    return false;
+  }
+  const int32_t channels = head[9];
+  const int32_t pre_skip = (int32_t)le16(head + 10);
+  const int16_t gain = (int16_t)le16(head + 16);
+  const int32_t family = head[18];
+  int32_t streams = 1, coupled = channels > 1 ? 1 : 0;
+  uint8_t mapping[255] = {0, 1};
+  if (family != 0) {
+    if (head_len < (size_t)21 + (size_t)channels) ok = false;
+    else {
+      streams = head[19];
+      coupled = head[20];
+      memcpy(mapping, head + 21, (size_t)channels);
+    }
+  } else if (channels > 2) {
+    ok = false;
+  }
+  if (!ok || channels < 1 || channels > AUDIO_MAX_CHANNELS) {
+    ogg_stream_free(&s);
+    return false;
+  }
+  if (family == 1 && channels > 2 && channels <= 8) {
+    uint8_t reordered[8];
+    for (int32_t c = 0; c < channels; c++) reordered[c] = mapping[VORBIS_ORDER[channels - 1][c]];
+    memcpy(mapping, reordered, (size_t)channels);
+  }
+  int err = 0;
+  OpusMSDecoder *dec = opus_multistream_decoder_create(48000, channels, streams, coupled, mapping, &err);
+  if (!dec || err != OPUS_OK) {
+    ogg_stream_free(&s);
+    return false;
+  }
+  if (gain) opus_multistream_decoder_ctl(dec, OPUS_SET_GAIN(gain));
+  out->channels = channels;
+  out->rate = 48000;
+  float *frame = malloc((size_t)5760 * (size_t)channels * sizeof(float));
+  ok = frame != NULL;
+
+  // The stream's start, from the packets that complete on the first data
+  // page, and the running total the end-of-stream page is measured against.
+  int32_t first = 2;
+  while (first < s.count && s.packets[first].page == s.packets[1].page) first++;
+  int64_t start = 0;
+  if (first < s.count && !s.packets[first].eos) {
+    int64_t on_page = 0;
+    for (int32_t i = first; i < s.count && s.packets[i].page == s.packets[first].page; i++) {
+      const int32_t d = opus_frames(s.bytes + s.packets[i].at, s.packets[i].len);
+      if (d > 0) on_page += d;
+    }
+    start = s.packets[first].granule - on_page;
+  }
+  int64_t dts = start - pre_skip;
+  int64_t trim = 0;
+  for (int32_t i = first; ok && i < s.count; i++) {
+    const uint8_t *p = s.bytes + s.packets[i].at;
+    const size_t len = s.packets[i].len;
+    const int32_t duration = opus_frames(p, len);
+    if (duration < 0 || len > INT32_MAX) continue;
+    dts += duration;
+    if (s.packets[i].eos) {
+      int64_t skip = dts - s.packets[i].granule + pre_skip;
+      if (skip > duration) skip = duration;
+      trim = skip > 0 ? skip : 0;
+    }
+    const int got = opus_multistream_decode_float(dec, p, (opus_int32)len, frame, 5760, 0);
+    if (got < 0) continue;
+    if (!pcm_reserve(out, out->frames + got)) {
+      ok = false;
+      break;
+    }
+    for (int32_t c = 0; c < channels; c++) {
+      float *dst = out->ch[c] + out->frames;
+      for (int f = 0; f < got; f++) dst[f] = frame[(size_t)f * (size_t)channels + (size_t)c];
+    }
+    out->frames += got;
+  }
+  free(frame);
+  opus_multistream_decoder_destroy(dec);
+  ogg_stream_free(&s);
+  if (!ok) return false;
+  int64_t keep = out->frames - pre_skip - trim;
+  if (keep < 0) keep = 0;
+  const int64_t drop = out->frames - keep < pre_skip ? out->frames - keep : pre_skip;
+  if (drop > 0) {
+    for (int32_t c = 0; c < channels; c++) memmove(out->ch[c], out->ch[c] + drop, (size_t)keep * sizeof(float));
+  }
+  out->frames = keep;
+  return true;
+}
+
 // ---- media::SincResampler ---------------------------------------------------------------------------
 //
 // With the request size of 64 frames `AudioBus::CreateBySampleRateConverting`
@@ -694,11 +916,11 @@ typedef struct DecodeJob {
 } DecodeJob;
 
 // Formats a page decodes that this does not yet, told apart so the
-// rejection can say which: Opus in Ogg, WebM, and MP4 or ADTS, which is AAC.
-enum { UNBUILT_NONE = 0, UNBUILT_OPUS, UNBUILT_WEBM, UNBUILT_MP4 };
+// rejection can say which: WebM, and MP4 or ADTS, which is AAC. The numbers
+// are the TypeScript side's `UNBUILT` table's.
+enum { UNBUILT_NONE = 0, UNBUILT_WEBM, UNBUILT_MP4 };
 
 static int32_t unbuilt_format(const uint8_t *b, size_t n) {
-  if (n >= 36 && memcmp(b, "OggS", 4) == 0 && memcmp(b + 28, "OpusHead", 8) == 0) return UNBUILT_OPUS;
   if (n >= 4 && b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) return UNBUILT_WEBM;
   if (n >= 8 && memcmp(b + 4, "ftyp", 4) == 0) return UNBUILT_MP4;
   if (n >= 2 && b[0] == 0xff && (b[1] & 0xf6) == 0xf0) return UNBUILT_MP4;
@@ -728,6 +950,7 @@ AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate) {
   else if (n >= 4 && memcmp(b, "fLaC", 4) == 0) ok = decode_flac(b, n, &pcm);
   else if (n >= 33 && memcmp(b, "OggS", 4) == 0 && memcmp(b + 28, "\x7f" "FLAC", 5) == 0) ok = decode_flac(b, n, &pcm);
   else if (n >= 35 && memcmp(b, "OggS", 4) == 0 && memcmp(b + 28, "\x01" "vorbis", 7) == 0) ok = decode_vorbis(b, n, &pcm);
+  else if (n >= 36 && memcmp(b, "OggS", 4) == 0 && memcmp(b + 28, "OpusHead", 8) == 0) ok = decode_opus(b, n, &pcm);
   else if (is_mp3(b, n)) ok = decode_mp3(b, n, &pcm);
   if (!ok || pcm.frames == 0 || pcm.channels < 1 || pcm.rate < MIN_RATE || pcm.rate > MAX_RATE) {
     pcm_free(&pcm);

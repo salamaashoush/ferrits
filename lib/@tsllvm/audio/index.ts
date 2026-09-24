@@ -229,7 +229,7 @@ const EVENT_PROCESSORERROR = 9;
 const EVENT_REGISTERED = 10;
 const EVENT_PROCESSORDONE = 11;
 
-const UNBUILT: (string | undefined)[] = [undefined, "Opus", "WebM", "MP4"];
+const UNBUILT: (string | undefined)[] = [undefined, "WebM", "MP4"];
 
 const STATE_SUSPENDED = 0;
 const STATE_RUNNING = 1;

@@ -337,9 +337,26 @@ pub fn runtime_units(
     // stb_vorbis for `decodeAudioData`, which carries the same tautological
     // pointer comparison raylib's copy does and is quieted for the same reason.
     let stb_flags: Vec<String> = vendor_flags.iter().cloned().chain(["-w".to_string()]).collect();
+    // libopus as Chromium builds it, less the x86 dispatch: float, `alloca`
+    // for its scratch, and the hardening checks on. Its own directories come
+    // first on the search path, because its headers have names as plain as
+    // `arch.h` and `main.h`, and its configuration is these defines rather
+    // than a `config.h`, which would find nghttp2's.
+    let opus_dir = super::pack::runtime_dir().join("vendor/opus");
+    let opus_flags: Vec<String> = ["include", "celt", "silk", "src"]
+        .iter()
+        .map(|d| format!("-I{}", opus_dir.join(d).display()))
+        .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
+        .chain(
+            ["-DOPUS_BUILD", "-DUSE_ALLOCA", "-DHAVE_ALLOCA_H", "-DHAVE_LRINT", "-DHAVE_LRINTF", "-DENABLE_HARDENING", "-DOPUS_EXPORT=", "-w"]
+                .into_iter()
+                .map(String::from),
+        )
+        .collect();
     for (i, p) in vendored.iter().enumerate() {
         let name = VENDOR_UNITS[i];
         let flags = match name {
+            n if n.starts_with("vendor/opus/") => &opus_flags,
             n if n.starts_with("vendor/raylib/") || n.starts_with("vendor/raygui/") => {
                 &raylib_flags
             }
@@ -570,12 +587,14 @@ pub const BROWSER_ABSENT: &[(&str, &str)] = &[
 pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "ws_web.c", "dom.c", "dom_api.c", "webgpu_web.c"];
 
 /// The vendored directories no WASI build carries.
-pub const WASM_ABSENT_VENDOR: &[&str] = &["vendor/raylib/", "vendor/raygui/", "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/"];
+pub const WASM_ABSENT_VENDOR: &[&str] =
+    &["vendor/raylib/", "vendor/raygui/", "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/"];
 
 /// The ones a browser build leaves out too: a page has no terminal, and Web
 /// Audio's transforms and decoders go with the engine, which a page build
 /// does not carry.
-pub const BROWSER_ABSENT_VENDOR: &[&str] = &["vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/"];
+pub const BROWSER_ABSENT_VENDOR: &[&str] =
+    &["vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/"];
 
 /// The two that only the socket units read.
 pub const WASIP1_ABSENT_VENDOR: &[&str] = &["vendor/nghttp2/", "vendor/picohttpparser/"];
@@ -687,7 +706,7 @@ pub const RUNTIME_UNITS: [&str; 106] = [
 /// turning a single warning off for everyone to accommodate it would be worse.
 /// The standard, the optimisation level and `-flto` are still the same, so the
 /// object is the same kind of object every other unit produces.
-pub const VENDOR_UNITS: [&str; 67] = [
+pub const VENDOR_UNITS: [&str; 137] = [
     "vendor/picohttpparser/picohttpparser.c",
     // PFFFT, Chromium's copy: Web Audio's periodic waves, and the analyser's
     // and convolver's transforms.
@@ -697,6 +716,40 @@ pub const VENDOR_UNITS: [&str; 67] = [
     "vendor/dr_libs/dr_flac.c",
     "vendor/dr_libs/dr_mp3.c",
     "vendor/stb/vorbis.c",
+    // libopus, which is `decodeAudioData` over Opus and the library Chrome
+    // decodes it with, at the commit Chromium pins. The decoder alone: these
+    // seventy files link a decoder with nothing undefined, and the encoder
+    // is the other hundred.
+    "vendor/opus/src/opus.c", "vendor/opus/src/opus_decoder.c", "vendor/opus/src/extensions.c",
+    "vendor/opus/src/opus_multistream.c", "vendor/opus/src/opus_multistream_decoder.c",
+    "vendor/opus/src/opus_projection_decoder.c", "vendor/opus/src/mapping_matrix.c",
+    "vendor/opus/celt/bands.c", "vendor/opus/celt/celt.c", "vendor/opus/celt/celt_decoder.c",
+    "vendor/opus/celt/cwrs.c", "vendor/opus/celt/entcode.c", "vendor/opus/celt/entdec.c",
+    "vendor/opus/celt/entenc.c", "vendor/opus/celt/kiss_fft.c", "vendor/opus/celt/laplace.c",
+    "vendor/opus/celt/mathops.c", "vendor/opus/celt/mdct.c", "vendor/opus/celt/modes.c",
+    "vendor/opus/celt/pitch.c", "vendor/opus/celt/celt_lpc.c", "vendor/opus/celt/quant_bands.c",
+    "vendor/opus/celt/rate.c", "vendor/opus/celt/vq.c", "vendor/opus/silk/CNG.c",
+    "vendor/opus/silk/code_signs.c", "vendor/opus/silk/init_decoder.c",
+    "vendor/opus/silk/decode_core.c", "vendor/opus/silk/decode_frame.c",
+    "vendor/opus/silk/decode_parameters.c", "vendor/opus/silk/decode_indices.c",
+    "vendor/opus/silk/decode_pulses.c", "vendor/opus/silk/decoder_set_fs.c",
+    "vendor/opus/silk/dec_API.c", "vendor/opus/silk/gain_quant.c", "vendor/opus/silk/NLSF_decode.c",
+    "vendor/opus/silk/PLC.c", "vendor/opus/silk/shell_coder.c", "vendor/opus/silk/tables_gain.c",
+    "vendor/opus/silk/tables_LTP.c", "vendor/opus/silk/tables_NLSF_CB_NB_MB.c",
+    "vendor/opus/silk/tables_NLSF_CB_WB.c", "vendor/opus/silk/tables_other.c",
+    "vendor/opus/silk/tables_pitch_lag.c", "vendor/opus/silk/tables_pulses_per_block.c",
+    "vendor/opus/silk/NLSF_unpack.c", "vendor/opus/silk/stereo_MS_to_LR.c",
+    "vendor/opus/silk/bwexpander_32.c", "vendor/opus/silk/bwexpander.c",
+    "vendor/opus/silk/decode_pitch.c", "vendor/opus/silk/lin2log.c", "vendor/opus/silk/log2lin.c",
+    "vendor/opus/silk/LPC_analysis_filter.c", "vendor/opus/silk/LPC_inv_pred_gain.c",
+    "vendor/opus/silk/table_LSF_cos.c", "vendor/opus/silk/NLSF2A.c",
+    "vendor/opus/silk/NLSF_stabilize.c", "vendor/opus/silk/pitch_est_tables.c",
+    "vendor/opus/silk/resampler.c", "vendor/opus/silk/resampler_down2_3.c",
+    "vendor/opus/silk/resampler_down2.c", "vendor/opus/silk/resampler_private_AR2.c",
+    "vendor/opus/silk/resampler_private_down_FIR.c", "vendor/opus/silk/resampler_private_IIR_FIR.c",
+    "vendor/opus/silk/resampler_private_up2_HQ.c", "vendor/opus/silk/resampler_rom.c",
+    "vendor/opus/silk/sort.c", "vendor/opus/silk/sum_sqr_shift.c",
+    "vendor/opus/silk/stereo_decode_pred.c", "vendor/opus/silk/LPC_fit.c",
     // zlib-ng, which is `node:zlib` and HTTP content encoding.
     //
     // The portable half of it: no runtime dispatch, no per-file vector flags
