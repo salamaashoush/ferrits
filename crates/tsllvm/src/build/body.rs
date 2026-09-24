@@ -921,6 +921,18 @@ impl<'a> Builder<'a> {
                                 m.span,
                             )?);
                         }
+                        // What a call with no receiver runs, where this
+                        // method was read as a value through a class it is
+                        // an implementation for.
+                        let read_as_value = self.a.detached_reads.iter().any(|(class, member)| {
+                            *member == mname && crate::infer::Infer::derives_from(self.a, &cname, class)
+                        });
+                        if read_as_value && !sig.is_async && !sig.is_generator {
+                            self.detached = true;
+                            let built = self.build_method(&cname, &sig, &m.value.params, fbody, m.span);
+                            self.detached = false;
+                            out.push(built?);
+                        }
                     }
                     // An accessor is an ordinary method under a mangled name.
                     // Reading or writing the property becomes a call to it.
@@ -1208,6 +1220,7 @@ impl<'a> Builder<'a> {
         } else {
             (name, (sig.ret.clone(), sig.ret_repr))
         };
+        let name = if self.detached { format!("{name}.detached") } else { name };
         self.body = Body::new(name, ret);
         self.body.self_class = Some(cname.to_string());
         self.body.is_async = sig.is_async;

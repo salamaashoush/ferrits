@@ -83,6 +83,9 @@ impl<'a> Builder<'a> {
         let Some(lam) = self.a.lambdas.get(&(self.scope, node)).cloned() else {
             return err(self.file, span, "this function value is not supported yet in the MIR builder");
         };
+        if self.detached && lam.captures_this.is_some() {
+            return Err(Self::detached_refusal(self.file, span, "an arrow that reads `this`"));
+        }
 
         let (env_shape, env_values) = self.capture_environment(
             &lam.captures, lam.captures_this.as_ref(), lam.captures_arguments, false, span,
@@ -1145,6 +1148,7 @@ impl<'a> Builder<'a> {
             unwind: std::mem::take(&mut self.unwind),
             cleanups: std::mem::take(&mut self.cleanups),
             this_local: self.this_local.take(),
+            detached: std::mem::take(&mut self.detached),
             arguments_local: self.arguments_local.take(),
             ret_slot: self.ret_slot.take(),
             ret_slot_optional: std::mem::take(&mut self.ret_slot_optional),
@@ -1162,6 +1166,7 @@ impl<'a> Builder<'a> {
         self.unwind = s.unwind;
         self.cleanups = s.cleanups;
         self.this_local = s.this_local;
+        self.detached = s.detached;
         self.arguments_local = s.arguments_local;
         self.ret_slot = s.ret_slot;
         self.ret_slot_optional = s.ret_slot_optional;

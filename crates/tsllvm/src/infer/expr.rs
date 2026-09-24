@@ -4040,23 +4040,21 @@ impl<'a> Infer<'a> {
                     Some((_, f)) => self.inferred_field_type(f.ty.clone()),
                     // A method read rather than called. JavaScript hands back
                     // the function with no receiver, which is what this is:
-                    // looked up on the object and called with `this`
-                    // undefined. A body that reads its receiver throws in node
-                    // where it does, so reading one of those is refused with
-                    // the spellings that do carry the receiver.
+                    // looked up on the object, and called with whatever
+                    // receiver the call names, `undefined` where it names
+                    // none. A body that reads its receiver takes it as its
+                    // first argument, `call` and `bind` being what name one,
+                    // and one called without throws where node's does.
                     None if self.a.classes.get(c).is_some_and(|ci| ci.methods.contains_key(prop)) => {
-                        if let Some(reader) = self.a.receiver_readers(c, prop).into_iter().next() {
-                            self.err(
-                                m_span,
-                                format!(
-                                    "`{reader}.{prop}` reads `this`, and a method read as a value \
-                                     loses its receiver: write `.{prop}.bind(...)` or an arrow that \
-                                     calls it"
-                                ),
-                            );
-                            return Ty::Never;
+                        let Some(sig) = self.a.classes.get(c).and_then(|ci| ci.methods.get(prop)) else {
+                            return Ty::Error;
+                        };
+                        let mut value = sig.as_value();
+                        if !self.a.receiver_readers(c, prop).is_empty() {
+                            value.this_param = Some(Box::new(Ty::Class(c.clone())));
+                            self.a.detached_reads.insert((c.clone(), prop.to_string()));
                         }
-                        self.a.classes.get(c).and_then(|ci| ci.methods.get(prop)).map(|sig| Ty::Fn(Box::new(sig.as_value()))).unwrap_or(Ty::Error)
+                        Ty::Fn(Box::new(value))
                     }
                     // A prototype slot the program wrote after declaring the
                     // class, read where the instance has no member of the name.

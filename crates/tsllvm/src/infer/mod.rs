@@ -34,7 +34,7 @@ mod generic;
 mod regex;
 pub mod check;
 mod call;
-pub(crate) use call::{asserted_keyed, asserted_member};
+pub(crate) use call::{asserted_keyed, asserted_member, same_receiver};
 mod expr;
 pub use expr::class_constructed;
 mod repr;
@@ -1711,6 +1711,11 @@ pub struct Analysis {
     /// The bodies `stack_call` names, which are emitted a second time taking
     /// that storage as their first parameter.
     pub out_bodies: HashSet<String>,
+    /// Methods read off a class as values whose bodies read `this`, by the
+    /// class read through and the name. Every override of one under that
+    /// class is emitted a second time as `<name>.detached`, the body a call
+    /// with no receiver runs, so that it throws where node's does.
+    pub detached_reads: HashSet<(String, String)>,
     /// Calls whose rest array the callee neither keeps nor resizes, so the
     /// caller packs it in its own frame rather than on the heap.
     pub stack_rest: HashSet<NodeId>,

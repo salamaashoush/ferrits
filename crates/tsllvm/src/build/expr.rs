@@ -475,6 +475,7 @@ impl<'a> Builder<'a> {
                 Some(fb) => self.lambda(f.node_id(), &f.params, LamBody::Block(fb), f.span),
                 None => err(self.file, f.span, "a function expression needs a body"),
             },
+            Expression::ThisExpression(t) if self.detached => self.detached_this(t),
             Expression::ThisExpression(t) => match self.this_local {
                 Some(l) => {
                     let ty = self.body.ty_of(l).clone();
@@ -3872,6 +3873,104 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Unreachable);
         self.start(ok);
         Ok(())
+    }
+
+    /// `this` in a method called with no receiver, which is `undefined`: a
+    /// read or a write through it throws node's `TypeError` naming the
+    /// property, and the code after it is never reached.
+    fn detached_this(&mut self, t: &'a ThisExpression) -> R<(RValue, Ty, Repr)> {
+        let node = t.node_id();
+        let Some(read) = self.read_after(node) else {
+            return Err(Self::detached_refusal(self.file, t.span, "`this` other than to read or write one of its properties"));
+        };
+        let writing = self.written_through(node);
+        let key = match read {
+            ReadAfter::Name(name) => Operand::Const(Const::Str(self.intern(&name))),
+            ReadAfter::Key(key) => {
+                let (rv, kt, kr) = self.expr(key)?;
+                let k = self.materialise(rv, kt.clone(), kr);
+                self.to_string_op(k, &kt, kr, key.span())?
+            }
+        };
+        let helper = if writing { "ts_null_write" } else { "ts_null_read" };
+        let call = self.rt_call(helper, vec![Operand::Const(Const::Int(0)), key], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.terminate(Term::Unreachable);
+        let after = self.fresh();
+        self.start(after);
+        // What follows is never reached, and is built over the receiver's
+        // local so a write through it still has a place to name.
+        let Some(l) = self.this_local else {
+            return err(self.file, t.span, "`this` outside a method");
+        };
+        let ty = self.body.ty_of(l).clone();
+        Ok((RValue::Use(Operand::Copy(Place::Local(l))), ty, Repr::F64))
+    }
+
+    /// What a method read as a value is refused for, where its body does
+    /// something with `this` its `.detached` variant cannot reproduce.
+    pub(in crate::build) fn detached_refusal(file: FileId, span: Span, what: &str) -> Error {
+        Error {
+            file,
+            span,
+            msg: format!(
+                "a method read as a value whose body uses {what} is not built: called with no \
+                 receiver, `this` there is `undefined`"
+            ),
+        }
+    }
+
+    /// `this.x = v` in a method called with no receiver. node evaluates the
+    /// key and the value before the write finds nothing to write to, so both
+    /// run and then the `TypeError` is thrown naming what was being set.
+    pub(in crate::build) fn detached_write(&mut self, a: &'a AssignmentExpression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+        if !self.detached || a.operator != AssignmentOperator::Assign {
+            return Ok(None);
+        }
+        let (object, target) = match &a.left {
+            AssignmentTarget::StaticMemberExpression(m) => (&m.object, ReadAfter::Name(m.property.name.to_string())),
+            AssignmentTarget::PrivateFieldExpression(m) => (&m.object, ReadAfter::Name(format!("#{}", m.field.name))),
+            AssignmentTarget::ComputedMemberExpression(m) => (&m.object, match &m.expression {
+                Expression::StringLiteral(s) => ReadAfter::Name(s.value.to_string()),
+                key => ReadAfter::Key(key),
+            }),
+            _ => return Ok(None),
+        };
+        if !matches!(object.without_parentheses(), Expression::ThisExpression(_)) {
+            return Ok(None);
+        }
+        let key = match target {
+            ReadAfter::Name(name) => Operand::Const(Const::Str(self.intern(&name))),
+            ReadAfter::Key(key) => {
+                let (rv, kt, kr) = self.expr(key)?;
+                let k = self.materialise(rv, kt.clone(), kr);
+                self.to_string_op(k, &kt, kr, key.span())?
+            }
+        };
+        let (rv, t, r) = self.expr(&a.right)?;
+        self.into_temp(rv, t, r);
+        let call = self.rt_call("ts_null_write", vec![Operand::Const(Const::Int(0)), key], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.terminate(Term::Unreachable);
+        let after = self.fresh();
+        self.start(after);
+        Ok(Some((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)))
+    }
+
+    /// Whether the member read at `node`'s parent is the target of a plain
+    /// `=`, which node reports as setting rather than reading.
+    fn written_through(&self, node: NodeId) -> bool {
+        let base = self.graph.unit(self.file).node_base;
+        let local = |id: NodeId| NodeId::from_usize(id.index() - base);
+        let nodes = self.sem().nodes();
+        let mut parent = nodes.parent_node(local(node));
+        while let oxc_ast::AstKind::ParenthesizedExpression(p) = parent.kind() {
+            parent = nodes.parent_node(local(p.node_id()));
+        }
+        let member = parent.kind().span();
+        let above = nodes.parent_node(parent.id());
+        matches!(above.kind(), oxc_ast::AstKind::AssignmentExpression(a)
+            if a.operator == oxc_syntax::operator::AssignmentOperator::Assign && a.left.span() == member)
     }
 
     /// What reads through the `!` at `node`: `x!.p`, `x!["p"]`, `x![k]` or

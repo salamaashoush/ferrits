@@ -59,24 +59,125 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// The receiver a function taking one is handed by `call`, `apply` or
+    /// `bind`: the first argument, converted to what the function declared,
+    /// and `undefined` where none was written. A value of another layout has
+    /// nothing a body over this one could read, so it is refused.
+    pub(in crate::build) fn applied_receiver(&mut self, cx: &Cx<'a>, this: &Ty) -> R<Operand> {
+        let Some(first) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+            return Ok(Operand::Const(Const::Undef));
+        };
+        let (rv, t, r) = self.expr(first)?;
+        if matches!(t.inner(), Ty::Undef | Ty::Null | Ty::Void) {
+            self.into_temp(rv, t, r);
+            return Ok(Operand::Const(Const::Undef));
+        }
+        let (rv, _, _) = self.convert(rv, t, r, this, Repr::F64);
+        Ok(self.materialise(rv, this.clone(), Repr::F64))
+    }
+
+    /// `f.bind(this, a)`: a closure holding `f`, the receiver where `f` takes
+    /// one, and `a`, whose body calls `f` with those in front of the
+    /// arguments it is given.
+    pub(in crate::build) fn function_bind(&mut self, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+        let (callee, sig) = self.applied_callee(&cx)?;
+        let Ty::Fn(out) = cx.ty.inner().clone() else {
+            return err(self.file, cx.span, "`bind` answers a function");
+        };
+        let receiver = match &sig.this_param {
+            Some(this) => Some(self.applied_receiver(&cx, this)?),
+            None => {
+                self.applied_this(&cx)?;
+                None
+            }
+        };
+        let partial = cx.call.arguments.len().saturating_sub(1);
+        let mut values = vec![callee];
+        let mut slots = vec![crate::mir::EnvSlot { ll: "ptr", ty: Ty::Fn(Box::new(sig.clone())), cell: false }];
+        if let (Some(r), Some(this)) = (receiver, &sig.this_param) {
+            values.push(r);
+            slots.push(crate::mir::EnvSlot { ll: "ptr", ty: (**this).clone(), cell: false });
+        }
+        for (arg, want) in cx.call.arguments.iter().skip(1).zip(&sig.params) {
+            let Some(e) = arg.as_expression() else {
+                return err(self.file, cx.span, "a spread into `bind` is not built");
+            };
+            let (rv, t, r) = self.expr_as(e, want, Repr::F64)?;
+            values.push(self.materialise(rv, t, r));
+            slots.push(if want.is_num() {
+                crate::mir::EnvSlot { ll: "double", ty: Ty::Num, cell: false }
+            } else {
+                crate::mir::EnvSlot { ll: want.ll_repr(Repr::F64), ty: want.clone(), cell: false }
+            });
+        }
+        let env_shape = self.envs.len() as u32;
+        self.envs.push(slots);
+        let func = format!("ts.bind.{}.{}.{}", self.file, self.scope, cx.call.node_id().index());
+        if self.bound_thunks.insert(func.clone()) {
+            let saved = self.swap_out();
+            let built = self.bind_body(&func, &sig, &out, env_shape, partial);
+            self.swap_in(saved);
+            self.extra.push(built?);
+        }
+        let closure = RValue::Closure {
+            func,
+            env: values,
+            env_shape,
+            kind: ClosureKind::Fresh,
+            function_kind: crate::ty::FunctionKind::NonConstructor,
+        };
+        Ok((closure, Ty::Fn(out), Repr::F64))
+    }
+
+    fn bind_body(&mut self, func: &str, sig: &crate::ty::FnTy, out: &crate::ty::FnTy, env_shape: u32, partial: usize) -> R<Body> {
+        let (env, taken, count) = self.start_adapter_body(func, out, Ty::Undef, Some(env_shape));
+        let slots = self.envs[env_shape as usize].clone();
+        let mut held: Vec<Operand> = Vec::new();
+        for (index, slot) in slots.iter().enumerate() {
+            held.push(self.into_temp(
+                RValue::Load(Place::Field { base: env, index: index as u32, owner: FieldOwner::Env(env_shape) }),
+                slot.ty.clone(),
+                Repr::F64,
+            ));
+        }
+        let callee = held.remove(0);
+        let mut args = held;
+        args.extend(taken.iter().map(|l| Operand::Copy(Place::Local(*l))));
+        let passed = self.into_temp(
+            RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(count)), Operand::Const(Const::Int(partial as i64))),
+            Ty::Num,
+            Repr::Int,
+        );
+        let ret = sig.ret.clone();
+        let rv = self.closure_call_n(Callee::Closure(callee), args, passed, ret.clone(), Repr::F64);
+        Ok(self.finish_adapter_body(rv, ret, Repr::F64, &out.ret))
+    }
+
     /// `f.call(this, a, b)`, which is `f(a, b)`.
     pub(in crate::build) fn function_call(
         &mut self,
         cx: Cx<'a>,
     ) -> R<(RValue, Ty, Repr)> {
         let (recv, sig) = self.applied_callee(&cx)?;
-        self.applied_this(&cx)?;
+        let receiver = match &sig.this_param {
+            Some(this) => Some(self.applied_receiver(&cx, this)?),
+            None => {
+                self.applied_this(&cx)?;
+                None
+            }
+        };
         let written = cx.call.arguments.len().saturating_sub(1);
         // A rest takes what is left as one array, which is what a direct call
         // through the same signature packs.
         if sig.rest {
-            let rest = self.rest_of_call(&cx, &sig)?;
+            let mut args: Vec<Operand> = receiver.into_iter().collect();
+            args.extend(self.rest_of_call(&cx, &sig)?);
             let ret = sig.ret.clone();
             let rv =
-                self.closure_call(Callee::Closure(recv), rest, written, ret.clone(), Repr::F64);
+                self.closure_call(Callee::Closure(recv), args, written, ret.clone(), Repr::F64);
             return Ok((rv, ret, Repr::F64));
         }
-        let mut args = Vec::new();
+        let mut args: Vec<Operand> = receiver.into_iter().collect();
         for (i, want) in sig.params.iter().enumerate() {
             match cx.call.arguments.get(i + 1).and_then(|a| a.as_expression()) {
                 Some(e) => {
@@ -103,7 +204,13 @@ impl<'a> Builder<'a> {
         cx: Cx<'a>,
     ) -> R<(RValue, Ty, Repr)> {
         let (recv, sig) = self.applied_callee(&cx)?;
-        self.applied_this(&cx)?;
+        let receiver = match &sig.this_param {
+            Some(this) => Some(self.applied_receiver(&cx, this)?),
+            None => {
+                self.applied_this(&cx)?;
+                None
+            }
+        };
         let Some(list) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
             return err(self.file, cx.span, "`apply` takes the arguments as an array");
         };
@@ -129,7 +236,7 @@ impl<'a> Builder<'a> {
         };
         let len = self.into_temp(RValue::Len(held.clone()), Ty::Num, Repr::Int);
         let fixed = sig.params.len() - usize::from(sig.rest);
-        let mut args = Vec::new();
+        let mut args: Vec<Operand> = receiver.into_iter().collect();
         for (i, want) in sig.params[..fixed].iter().enumerate() {
             let slot = self.body.new_local(want.clone(), Repr::F64, Some(format!("ap{i}")));
             let short = self.fresh();
@@ -190,6 +297,10 @@ pub fn call<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
 
 pub fn apply<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.function_apply(cx)
+}
+
+pub fn bind<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    b.function_bind(cx)
 }
 
 impl<'a> Builder<'a> {

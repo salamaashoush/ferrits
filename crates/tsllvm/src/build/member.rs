@@ -368,6 +368,9 @@ impl<'a> Builder<'a> {
         // goes through the vtable, which is the whole point of writing it:
         // `super` names the implementation one level up.
         if matches!(&m.object, Expression::Super(_)) {
+            if self.detached {
+                return Err(Self::detached_refusal(self.file, m.span, "`super`"));
+            }
             let Some(cls) = self.body.self_class.clone() else {
                 return err(self.file, m.span, "`super` outside a class");
             };

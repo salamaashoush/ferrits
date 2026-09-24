@@ -54,14 +54,17 @@ members! {
         // is that the arguments arrive in one array, which is read out by
         // index because the arity says how many to read.
         //
-        // The receiver is dropped. A closure here carries its environment and
-        // nothing else, so there is no `this` for either to rebind, and a
-        // program that passes one other than the receiver it already has is
-        // refused at the lowering by name.
+        // A function that reads a receiver takes it as its first argument,
+        // which is what a method read as a value is, and is handed the one
+        // written here; any other has none, and the argument is evaluated
+        // and dropped.
         fn call(_) -> _ from applied_ty = Lower::Custom(crate::build::lower::function::call);
         fn apply(_, _) -> _ from applied_ty =
             Lower::Custom(crate::build::lower::function::apply);
-        fn bind(_) -> _ = Lower::Todo;
+        // A closure over the function, the receiver where it takes one, and
+        // the arguments written after it, which go in front of whatever the
+        // bound function is later called with.
+        rest bind() -> _ from bind_ty = Lower::Custom(crate::build::lower::function::bind);
         fn toString() -> Str = Lower::Refused(
             "it answers the function's own source text, which this compiler does not keep: \
              a body is compiled and the text it came from is not carried into the binary"
@@ -250,6 +253,39 @@ fn applied_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Err("`call` and `apply` are on a function".into());
     };
     Ok(f.ret.clone())
+}
+
+/// `f.bind(this, ...args)`: `f` less the parameters the written arguments
+/// fill, and with no receiver left to take.
+fn bind_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Ty::Fn(f) = r.recv().inner().clone() else {
+        return Err("`bind` is on a function".into());
+    };
+    let args = r.args().to_vec();
+    if let (Some(this), Some(given)) = (&f.this_param, args.first())
+        && !matches!(given.inner(), Ty::Undef | Ty::Null | Ty::Void)
+        && !r.compatible(given, this)
+    {
+        return Err(format!("`bind` hands this function a `{given}` as `this`, and it reads a `{this}`"));
+    }
+    let partial = args.len().saturating_sub(1);
+    let fixed = f.params.len() - usize::from(f.rest);
+    if partial > fixed {
+        return Err("`bind` with arguments that reach a rest parameter is not built".into());
+    }
+    for (given, want) in args.iter().skip(1).zip(&f.params) {
+        if !r.compatible(given, want) {
+            return Err(format!("`bind` passes a `{given}` where the function takes a `{want}`"));
+        }
+    }
+    let mut out = crate::ty::FnTy::with_rest(
+        f.params[partial..].to_vec(),
+        f.ret.clone(),
+        f.min_args.saturating_sub(partial),
+        f.rest,
+    );
+    out.this_param = None;
+    Ok(Ty::Fn(Box::new(out)))
 }
 
 fn keys_ty(r: &mut dyn Ret) -> Result<Ty, String> {

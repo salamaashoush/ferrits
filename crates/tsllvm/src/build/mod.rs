@@ -48,6 +48,7 @@ struct SavedState<'a> {
     unwind: Vec<BlockId>,
     cleanups: Vec<Cleanup<'a>>,
     this_local: Option<LocalId>,
+    detached: bool,
     arguments_local: Option<LocalId>,
     ret_slot: Option<LocalId>,
     ret_slot_optional: bool,
@@ -251,6 +252,10 @@ pub struct Builder<'a> {
     reachable: HashSet<BlockId>,
     /// The receiver of the method being built, which is its first local.
     this_local: Option<LocalId>,
+    /// The body being built is a method's `.detached` variant, which runs
+    /// only where it was called with no receiver: every read or write
+    /// through `this` throws node's `TypeError` where it is.
+    detached: bool,
     /// Whether the read out of a tagged value being converted has had its
     /// test made already: `checked_narrow` sets it around the read it
     /// guarded, so `convert` does not guard it twice.

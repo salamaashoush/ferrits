@@ -242,11 +242,22 @@ impl<'a> Builder<'a> {
         let Some(sig) = self.a.classes.get(cls).and_then(|ci| ci.methods.get(member)).cloned() else {
             return err(self.file, self.span, format!("`{cls}` has no method `{member}`"));
         };
-        if let Some(reader) = self.a.receiver_readers(cls, member).into_iter().next() {
-            return err(self.file, self.span, format!(
-                "`{reader}.{member}` reads `this`, and a method read as a value loses its receiver: call it as a method"));
-        }
         let env_shape = self.bound_env(cls);
+        // A body that reads its receiver takes the one the call names, which
+        // is `undefined` where it names none.
+        if !self.a.receiver_readers(cls, member).is_empty() {
+            let func = self.detachable_thunk(cls, member, &sig, env_shape)?;
+            let closure = RValue::Closure {
+                func,
+                env: vec![looked_up, Operand::Const(Const::Null)],
+                env_shape,
+                kind: ClosureKind::Fresh,
+                function_kind: crate::ty::FunctionKind::NonConstructor,
+            };
+            let mut value = sig.as_value();
+            value.this_param = Some(Box::new(Ty::Class(cls.to_string())));
+            return Ok((closure, Ty::Fn(Box::new(value)), Repr::F64));
+        }
         let func = self.bound_thunk(cls, member, &sig, env_shape)?;
         let closure = RValue::Closure {
             func,
@@ -256,6 +267,101 @@ impl<'a> Builder<'a> {
             function_kind: crate::ty::FunctionKind::NonConstructor,
         };
         Ok((closure, Ty::Fn(Box::new(sig.as_value())), Repr::F64))
+    }
+
+    /// The body behind a method read as a value whose body reads `this`: the
+    /// receiver the call names is handed to the method looked up on the
+    /// object it was read off, and with none the `.detached` variant of
+    /// that implementation runs, which throws where node's body would.
+    fn detachable_thunk(&mut self, cls: &str, member: &str, sig: &crate::infer::FnSig, env_shape: u32) -> R<String> {
+        let func = format!("ts.{cls}.{}.detachable", crate::infer::symbolic(member));
+        if self.bound_thunks.insert(func.clone()) {
+            let saved = self.swap_out();
+            let built = self.detachable_body(&func, cls, member, sig, env_shape);
+            self.swap_in(saved);
+            self.extra.push(built?);
+        }
+        Ok(func)
+    }
+
+    fn detachable_body(&mut self, func: &str, cls: &str, member: &str, sig: &crate::infer::FnSig, env_shape: u32) -> R<Body> {
+        let class = Ty::Class(cls.to_string());
+        let mut signature = sig.as_value();
+        signature.this_param = Some(Box::new(class.clone()));
+        let (env, this, taken, count) =
+            self.start_adapter_body_with(func, &signature, Ty::Undef, Some(env_shape), Some(class.clone()));
+        let Some(this) = this else {
+            return err(self.file, self.span, "a method read as a value takes its receiver first");
+        };
+        let looked_up = self.into_temp(
+            RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
+            class,
+            Repr::F64,
+        );
+        let input = AdapterInput { sig: &signature, taken: &taken, count };
+        let (ret, repr) = (sig.ret.clone(), sig.ret_repr);
+        let out = (ret != Ty::Void && ret != Ty::Never).then(|| self.temp(ret.clone(), repr));
+        let receiver = Operand::Copy(Place::Local(this));
+        let absent = self.into_temp(RValue::Binary(BinOp::Eq, receiver.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        let (none, some, join) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: absent, then: none, else_: some });
+
+        self.start(some);
+        let (rv, _, _) = self.adapter_method_call(&input, cls, member, looked_up.clone(), receiver);
+        match out {
+            Some(o) => self.emit(StmtKind::Assign(Place::Local(o), rv)),
+            None => self.emit(StmtKind::Eval(rv)),
+        }
+        self.terminate(Term::Goto(join));
+
+        // Which implementation the object it was read off has decides which
+        // body throws, since what runs before the first read of `this` is
+        // that body's own.
+        self.start(none);
+        let slot = crate::infer::VSlot::Method(member.to_string());
+        let mut arms: Vec<(Const, BlockId, String)> = Vec::new();
+        for candidate in self.a.class_order.clone() {
+            if !self.a.instantiated.contains(&candidate) || !crate::infer::Infer::derives_from(self.a, &candidate, cls) {
+                continue;
+            }
+            let Some(chosen) = self.a.slot_sig(&candidate, &slot) else { continue };
+            let Some(id) = self.a.layout_id(&FieldOwner::Class(candidate.clone())) else { continue };
+            let target = format!("{}.detached", chosen.ll_name.trim_start_matches('@'));
+            let block = arms.iter().find(|(_, _, t)| *t == target).map(|(_, b, _)| *b).unwrap_or_else(|| self.fresh());
+            arms.push((Const::Int(i64::from(id)), block, target));
+        }
+        let Some((_, default, _)) = arms.first().cloned() else {
+            return err(self.file, self.span, format!("`{cls}.{member}` has no implementation to run"));
+        };
+        let which = self.into_temp(RValue::UnionIndex(looked_up), Ty::Num, Repr::Int);
+        let switch = arms.iter().map(|(c, b, _)| (c.clone(), *b)).collect();
+        self.terminate(Term::Switch { scrutinee: which, arms: switch, default });
+        let mut done: Vec<BlockId> = Vec::new();
+        for (_, block, target) in arms {
+            if done.contains(&block) {
+                continue;
+            }
+            done.push(block);
+            self.start(block);
+            let mut args = vec![Operand::Const(Const::Undef)];
+            args.extend(self.adapter_arguments(&input, &sig.as_value(), &sig.param_repr));
+            if sig.takes_argc() {
+                args.push(Operand::Copy(Place::Local(count)));
+            }
+            let rv = self.call_with(Callee::Static(target), args, ret.clone(), repr);
+            match out {
+                Some(o) => self.emit(StmtKind::Assign(Place::Local(o), rv)),
+                None => self.emit(StmtKind::Eval(rv)),
+            }
+            self.terminate(Term::Goto(join));
+        }
+
+        self.start(join);
+        let result = match out {
+            Some(o) => RValue::Use(Operand::Copy(Place::Local(o))),
+            None => RValue::Use(Operand::Const(Const::Undef)),
+        };
+        Ok(self.finish_adapter_body(result, ret, repr, &signature.ret))
     }
 
     /// The entry that writes one data member of the value a witness

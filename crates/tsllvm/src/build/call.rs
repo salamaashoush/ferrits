@@ -1676,6 +1676,9 @@ impl<'a> Builder<'a> {
         let Some(first) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return Ok(None);
         };
+        if !crate::infer::same_receiver(&inner.object, first) {
+            return Ok(None);
+        }
         let (rrv, rty, rr) = self.expr(first)?;
         let recv = self.materialise(rrv, rty, rr);
         let packed = if how == "call" {
@@ -1768,6 +1771,9 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let prop = m.property.name.as_str().to_string();
         if matches!(&m.object, Expression::Super(_)) {
+            if self.detached {
+                return Err(Self::detached_refusal(self.file, m.span, "`super`"));
+            }
             // Calling through `super` names the implementation directly, so
             // it never goes through the vtable.
             let Some(cls) = self.body.self_class.clone() else {
@@ -2212,7 +2218,7 @@ impl<'a> Builder<'a> {
         else {
             return Ok(None);
         };
-        let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
+        let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()).filter(|_| c.arguments.len() == 1) else {
             return Ok(None);
         };
         let env_shape = self.bound_env(&cls);

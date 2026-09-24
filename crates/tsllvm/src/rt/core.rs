@@ -43,6 +43,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_null_assert", "void", &["i32"], Flag::COLD),
     // `x!.p` where `x` is not there, naming the property the read was after.
     rt("ts_null_read", "void", &["i32", "ptr"], Flag::COLD),
+    rt("ts_null_write", "void", &["i32", "ptr"], Flag::COLD),
     // `f!()` where `f` is not there, which node throws off the call.
     rt("ts_not_a_function", "void", &["ptr"], Flag::COLD),
     rt("ts_current_exc", "ptr", &[], Flag::NOUNWIND),

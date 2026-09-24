@@ -602,6 +602,7 @@ impl<'a> Builder<'a> {
             self.assign_pattern(&a.left, src.clone(), &ty, repr)?;
             return if discard { Ok(discarded()) } else { Ok((RValue::Use(src), ty, repr)) };
         }
+        if let Some(result) = self.detached_write(a)? { return Ok(result); }
         if let Some(result) = self.assign_property_operation(a)? { return Ok(result); }
         // A property backed by a setter is a call, not a store, so the target
         // is resolved before anything asks for a place it does not have.

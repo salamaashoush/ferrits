@@ -4214,6 +4214,14 @@ impl<'a> Infer<'a> {
                 .get(args.len())
                 .filter(|t| hinted(t) || empty_list(e, t) || declared(t))
                 .cloned();
+            // `f.apply(x, [])`: the list is what the function is called with,
+            // so an empty one is an empty list of what it takes.
+            let hint = match (drops_this && m.name == "apply" && args.len() == 1, recv.inner(), e) {
+                (true, Ty::Fn(f), Expression::ArrayExpression(a)) if a.elements.is_empty() => {
+                    Some(Ty::Array(Box::new(f.params.first().cloned().unwrap_or(Ty::Unknown))))
+                }
+                _ => hint,
+            };
             let prev =
                 std::mem::replace(&mut self.this_dropped, drops_this && args.is_empty());
             let tuple = m.tuple_args.contains(&args.len()).then_some(e.node_id());
@@ -4356,15 +4364,11 @@ impl<'a> Infer<'a> {
         let Ty::Class(cls) = probe.inner().clone() else { return None };
         let name = inner.property.name.as_str().to_string();
         let sig = self.a.classes.get(&cls)?.methods.get(&name)?.clone();
-        let recv = self.tc_expr(&inner.object, None);
+        // Arguments after the receiver are the general `bind`'s, over the
+        // method read as a value.
         let one = c.arguments.first().and_then(|a| a.as_expression());
-        let Some(one) = one.filter(|_| c.arguments.len() == 1) else {
-            self.err(
-                c.span,
-                format!("`{cls}.{name}.bind` takes the receiver and nothing else here"),
-            );
-            return Some(Ty::Never);
-        };
+        let one = one.filter(|_| c.arguments.len() == 1)?;
+        let recv = self.tc_expr(&inner.object, None);
         let got = self.tc_expr(one, Some(&recv));
         if !self.compatible(&got, &recv) {
             self.err(
@@ -5867,14 +5871,16 @@ impl<'a> Infer<'a> {
         Some(t)
     }
 
-    /// `c.m.call(recv, ...)` and `c.m.apply(recv, [...])`, which are the two
-    /// other ways a program names a method and its receiver together.
+    /// `c.m.call(c, ...)` and `c.m.apply(c, [...])`, which name a method and
+    /// its receiver together where the receiver is the object the method was
+    /// read off.
     ///
-    /// Neither is a value: `c.m` on its own is the method with no receiver,
-    /// and what these do is put one back before calling. So they are the same
-    /// call `recv.m(...)` is, written differently, and lower to it. `apply`
-    /// needs its arguments as a tuple, whose length is known here; an array's
-    /// is not, and a variadic call is not a thing this emits.
+    /// That is `c.m(...)` written differently, and it lowers to that call
+    /// with no value made. Any other receiver is the general form over the
+    /// method read as a value, which looks the method up on `c` and runs it
+    /// on the receiver named: `d.get.call(c)` is `d`'s `get` over `c`, which a
+    /// call `c.get()` is not. `apply` needs its arguments as a tuple, whose
+    /// length is known here; an array goes the general way too.
     fn tc_call_apply(&mut self, c: &'a CallExpression<'a>) -> Option<Ty> {
         let Expression::StaticMemberExpression(outer) = &c.callee else { return None };
         let how = outer.property.name.as_str();
@@ -5882,6 +5888,10 @@ impl<'a> Infer<'a> {
             return None;
         }
         let Expression::StaticMemberExpression(inner) = &outer.object else { return None };
+        let first = c.arguments.first().and_then(|a| a.as_expression())?;
+        if !same_receiver(&inner.object, first) {
+            return None;
+        }
         // Quietly first: a receiver that is not a class is not this form, and
         // the ordinary path types it again and reports what is wrong with it.
         let quiet = std::mem::replace(&mut self.quiet, true);
@@ -7577,5 +7587,16 @@ pub(crate) fn asserted_keyed<'b, 'a>(
             Expression::ComputedMemberExpression(m) if asserted => return Some((m, cast)),
             _ => return None,
         };
+    }
+}
+
+/// Whether a receiver written to `call` or `apply` is the object the method
+/// was read off: the same name, or `this` both times. Anything else may be a
+/// different object, or evaluate to one.
+pub(crate) fn same_receiver(object: &Expression<'_>, recv: &Expression<'_>) -> bool {
+    match (object.without_parentheses(), recv.without_parentheses()) {
+        (Expression::Identifier(a), Expression::Identifier(b)) => a.name == b.name,
+        (Expression::ThisExpression(_), Expression::ThisExpression(_)) => true,
+        _ => false,
     }
 }
