@@ -131,6 +131,10 @@ the answer.
   `tests/divergent/surrogates.ts`. An unpaired surrogate a program writes,
   reads out of JSON or builds with `fromCharCode` is kept, as WTF-8, and
   written back the way node writes it. `tests/conformance/json_surrogates.ts`.
+  Two halves that meet, by concatenation, a join, `repeat`, padding or a
+  replacement, are the one code point they spell, and where a string becomes
+  bytes, in a file, a buffer, a hash or the console, a lone half is U+FFFD.
+  `tests/conformance/surrogate_seams.ts`.
 - A builtin function taken as a value is the arrow that calls it, one for each
   place it is written, so `const a = Math.floor, b = Math.floor` are two
   functions and `a === b` is `false` where node says `true`. Comparing the
@@ -289,9 +293,6 @@ the answer.
 - `resolvedOptions().hour` is the pattern's (`2-digit`) where node reports the
   request (`numeric`) for an hour written with no minute in `de-DE` and
   `fr-FR`.
-- `Intl.NumberFormat` writes an astral-digit exponent's digits where node
-  writes interleaved surrogate halves; the printed UTF-8 agrees and
-  `charCodeAt` does not. `tests/divergent/intl_astral_exponent.ts`.
 - The IANA time zone database is the platform's, where node bundles its own
   through ICU; the two agree while the machine is up to date.
 

@@ -257,13 +257,14 @@ unresolved alias, so asking about `nb` for one surface once made it answer
 `{ hour: "numeric", hourCycle: "h24" }` in `de-DE` and `fr-FR`: both engines
 write `05`, and `resolvedOptions().hour` is `2-digit` here and `numeric` in
 node, because the pattern the hour cycle selects is `HH` and node reports the
-request where this reports the pattern. `Intl.NumberFormat` in Chakma and
-Adlam, which number outside the Basic Multilingual Plane: node writes a
-scientific exponent's digits as interleaved surrogate halves and this writes
-the digits; the printed UTF-8 agrees, and what differs is `charCodeAt`,
-because a string here cannot carry an unpaired surrogate
-(`tests/divergent/intl_astral_exponent.ts`). And the option bag written at the
+request where this reports the pattern. And the option bag written at the
 call, above.
+
+`Intl.NumberFormat` in Chakma and Adlam, which number outside the Basic
+Multilingual Plane, is no longer one. ICU writes a scientific exponent's digits
+as interleaved surrogate halves, and a string here holds a lone half as the
+three bytes WTF-8 gives it, so the string is the one node hands over and
+`charCodeAt` reads the same units (`tests/conformance/intl_astral_exponent.ts`).
 
 Two refusals are decisions. The `iso8601` calendar, whether written as
 `-u-ca-iso8601` or as an option: CLDR gives it patterns and almost none of the
