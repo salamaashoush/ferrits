@@ -204,7 +204,7 @@ int32_t ts_stdio_write(TsStdio *s, TsString *chunk) {
   // order the program wrote them.
   tsi_log_flush();
   tsi_stdio_lock(s);
-  tsi_stdio_put(s, ts_str_flatten(chunk), (size_t)chunk->len);
+  tsi_stdio_put(s, tsi_utf8(chunk), (size_t)chunk->len);
   tsi_stdio_flush(s);
   tsi_stdio_unlock(s);
   return 1;

@@ -1784,7 +1784,7 @@ int32_t ts_socket_write_now(TsWatch *w, TsArray *bytes) {
 // same bytes the typed-array form sends.
 int32_t ts_socket_write_str(TsWatch *w, TsString *s) {
   TsArray *bytes = ts_array_new(1, s->len, NULL);
-  memcpy(bytes->data, tsi_bytes(s), (size_t)s->len);
+  memcpy(bytes->data, tsi_utf8(s), (size_t)s->len);
   int32_t ok = ts_socket_write_now(w, bytes);
   ts_array_drop(bytes);
   return ok;

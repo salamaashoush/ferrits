@@ -1042,7 +1042,7 @@ static char *fs_decoded(FsWork *f, char *buf, size_t cap, size_t *got) {
 // thread reads the bytes and nothing else.
 static const char *fs_payload(const FsWork *f) {
   if (f->bytes) return f->bytes->data;
-  return f->payload ? f->payload->data : "";
+  return f->payload ? tsi_utf8(f->payload) : "";
 }
 
 static void read_run(TsWork *w) {
@@ -1288,7 +1288,9 @@ TsPromise *ts_write_file_async(TsString *path, TsString *data, int32_t append) {
   if (data) {
     // Flattened here: a rope has no bytes to point at until it is, and
     // flattening allocates.
-    ts_str_flatten(data);
+    // What is written is UTF-8, made here where the string was handed over
+    // rather than on the thread that writes it.
+    tsi_utf8(data);
     ts_str_dup(data);
     f->payload = data;
   }
@@ -2015,7 +2017,7 @@ static void fh_pwrite_run(TsWork *w) {
   int64_t off = (int64_t)f->a;
   int64_t want = (int64_t)f->b;
   const char *base =
-      f->payload ? f->payload->data + off : f->bytes->data + off;
+      f->payload ? tsi_utf8(f->payload) + off : f->bytes->data + off;
   ssize_t n;
   for (;;) {
     n = f->c < 0 ? write(f->descriptor, base, (size_t)want)
@@ -2115,7 +2117,9 @@ TsPromise *ts_fh_write_text(TsFileHandle *h, TsString *data, double position,
                             const TsElemOps *ops) {
   FsWork *f = fh_work(h, tsi_promise_for(ops));
   if (data) {
-    ts_str_flatten(data);
+    // What is written is UTF-8, made here where the string was handed over
+    // rather than on the thread that writes it.
+    tsi_utf8(data);
     ts_str_dup(data);
     f->payload = data;
   }
@@ -2186,7 +2190,9 @@ TsPromise *ts_fh_write_file(TsFileHandle *h, TsString *data, int32_t append) {
   f->append = append;
   f->len = data ? data->len : 0;
   if (data) {
-    ts_str_flatten(data);
+    // What is written is UTF-8, made here where the string was handed over
+    // rather than on the thread that writes it.
+    tsi_utf8(data);
     ts_str_dup(data);
     f->payload = data;
   }
@@ -2561,7 +2567,7 @@ void ts_write_file_enc(TsString *path, TsString *data, TsString *enc,
 // rather than a second copy of the loop.
 void ts_write_file(TsString *path, TsString *data, int32_t append) {
   const char *p = tsi_cstr(path);
-  write_bytes(p, ts_str_flatten(data), (size_t)data->len, append, NULL);
+  write_bytes(p, tsi_utf8(data), (size_t)data->len, append, NULL);
 }
 
 int32_t ts_exists(TsString *path) { return access(tsi_cstr(path), F_OK) == 0; }

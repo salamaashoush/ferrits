@@ -812,7 +812,7 @@ static int hc_reserved(const char *n, size_t len) {
 // rendering read it.
 static int64_t hc_body_len(const HcReq *r, const char **at) {
   if (r->body_str) {
-    if (at) *at = tsi_bytes(r->body_str);
+    if (at) *at = tsi_utf8(r->body_str);
     return r->body_str->len;
   }
   if (r->body_bytes) {
@@ -2014,7 +2014,7 @@ TsHeaders *ts_creq_headers(HcReq *r) {
 void ts_creq_write(HcReq *r, TsString *chunk) {
   if (!chunk || chunk->len == 0) return;
   if (!r->pending_body) r->pending_body = ts_array_new(1, 0, NULL);
-  hc_put(r->pending_body, tsi_bytes(chunk), (size_t)chunk->len);
+  hc_put(r->pending_body, tsi_utf8(chunk), (size_t)chunk->len);
 }
 
 void ts_creq_write_bytes(HcReq *r, TsArray *chunk) {

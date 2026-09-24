@@ -498,6 +498,45 @@ static inline char *tsi_copy_small(char *o, const char *p, size_t n) {
   return o + n;
 }
 
+// A high surrogate's three WTF-8 bytes, and a low one's. A string holds an
+// unpaired surrogate this way, and two that meet have to be written as the
+// one four-byte code point they are: a JavaScript string is code units, so
+// `"\ud83d" + "\ude00"` is `"\u{1F600}"`, and two spellings of one string
+// would compare, hash and print as two.
+static inline int tsi_wtf8_high(const char *p) {
+  return (unsigned char)p[0] == 0xED && ((unsigned char)p[1] & 0xF0) == 0xA0;
+}
+
+static inline int tsi_wtf8_low(const char *p) {
+  return (unsigned char)p[0] == 0xED && ((unsigned char)p[1] & 0xF0) == 0xB0;
+}
+
+// The code point a high surrogate's bytes at `hi` and a low one's at `lo`
+// make, as the four bytes written at `o`.
+static inline char *tsi_wtf8_pair(char *o, const char *hi, const char *lo) {
+  const uint32_t h = (uint32_t)((unsigned char)hi[1] & 0x0F) << 6 | ((unsigned char)hi[2] & 0x3F);
+  const uint32_t l = (uint32_t)((unsigned char)lo[1] & 0x0F) << 6 | ((unsigned char)lo[2] & 0x3F);
+  const uint32_t cp = 0x10000 + (h << 10) + l;
+  o[0] = (char)(0xF0 | (cp >> 18));
+  o[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+  o[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+  o[3] = (char)(0x80 | (cp & 0x3F));
+  return o + 4;
+}
+
+// `n` bytes of `p` appended at `o` to what has been written since `start`,
+// a high surrogate ending what is there and a low one beginning `p` written
+// as their pair. Answers the new end, which is then two bytes short of
+// `o + n`.
+static inline char *tsi_wtf8_put(char *start, char *o, const char *p, size_t n) {
+  if (n >= 3 && o - start >= 3 && tsi_wtf8_low(p) && tsi_wtf8_high(o - 3)) {
+    o = tsi_wtf8_pair(o - 3, o - 3, p);
+    p += 3;
+    n -= 3;
+  }
+  return tsi_copy_small(o, p, n);
+}
+
 // The bytes that have to be escaped, which is the path a string with any in it
 // takes and no other. It is out of line and unhurried on purpose: a document
 // where this runs often is a document of escapes.

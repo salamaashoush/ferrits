@@ -31,10 +31,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // reserved characters and `encodeURI` does not, and `decodeURI` refuses to
     // decode exactly what `encodeURI` refused to escape.
     //
-    // Only the encoder cannot throw. Every decoder here can: a malformed
-    // escape is a `URIError` and a string that is not base64 is an
-    // `InvalidCharacterError`, and both arrive from outside the program.
-    rt("ts_uri_encode", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
+    // Every one of them can throw: a lone surrogate has no UTF-8 to escape
+    // and a malformed escape nothing to decode, both a `URIError`, and a
+    // string that is not base64 is an `InvalidCharacterError`.
+    rt("ts_uri_encode", "ptr", &["ptr", "i32"], Flag::NONE),
     rt("ts_uri_decode", "ptr", &["ptr", "i32"], Flag::NONE),
     rt("ts_base64_encode", "ptr", &["ptr"], Flag::NONE),
     rt("ts_base64_decode", "ptr", &["ptr"], Flag::NONE),

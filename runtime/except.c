@@ -539,8 +539,11 @@ void *tsi_error_strings(const char *type, TsString *name, TsString *message) {
     fputc('\n', stderr);
     exit(1);
   }
-  TsString *msg = ts_str_new_lit(message);
-  void *err = tsi_error_alloc();
-  memcpy((char *)err + tsi_error_msg_off, &msg, sizeof msg);
+  // Through the one constructor that fills the name as well: an error made
+  // with only its message answered `.name` by reading a null.
+  TsString *msg = ts_str_new_lit(message), *name = ts_str_new_lit("Error");
+  void *err = tsi_error_strings("Error", name, msg);
+  ts_str_drop(msg);
+  ts_str_drop(name);
   ts_throw(err, tsi_error_ops);
 }

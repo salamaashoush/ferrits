@@ -357,12 +357,12 @@ TsString *ts_array_join(TsArray *a, TsString *sep, int32_t kind) {
     char *buf = tsi_bump_k((size_t)total + 1, TS_K_STR_DATA);
     char *o = buf;
     for (int64_t i = 0; i < a->len; i++) {
-      if (i) o = tsi_copy_small(o, sd, (size_t)sep->len);
+      if (i) o = tsi_wtf8_put(buf, o, sd, (size_t)sep->len);
       TsString *e = ts_load_ptr(a->data + i * a->elem_size);
-      o = tsi_copy_small(o, ts_str_flatten(e), (size_t)e->len);
+      o = tsi_wtf8_put(buf, o, ts_str_flatten(e), (size_t)e->len);
     }
     *o = 0;
-    return tsi_str_known(buf, total, u16);
+    return tsi_str_from_buf(buf, (size_t)total + 1, o - buf, u16);
   }
 
   // `false` is the longest of the fixed spellings and `[object]` is eight, so

@@ -63,6 +63,25 @@ TsString *tsi_str_from_buf(char *buf, size_t cap, int64_t len, int64_t u16len) {
   return tsi_str_known(buf, len, u16len);
 }
 
+int64_t tsi_wtf8_canon(char *d, int64_t n) {
+  int64_t r = 0, w = 0;
+  for (;;) {
+    const char *hit = r < n ? memchr(d + r, 0xED, (size_t)(n - r)) : NULL;
+    const int64_t at = hit ? hit - d : n;
+    if (w != r) memmove(d + w, d + r, (size_t)(at - r));
+    w += at - r;
+    r = at;
+    if (!hit) return w;
+    if (n - r >= 6 && tsi_wtf8_high(d + r) && tsi_wtf8_low(d + r + 3)) {
+      tsi_wtf8_pair(d + w, d + r, d + r + 3);
+      w += 4;
+      r += 6;
+    } else {
+      d[w++] = d[r++];
+    }
+  }
+}
+
 TsString *tsi_str_known(char *data, int64_t len, int64_t u16len) {
   TsString *s = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
   s->rc = 1;
@@ -396,6 +415,9 @@ __attribute__((noinline)) static void str_free(TsString *s) {
     // one loop do both.
     if (!tsi_rc_release(&s->rc)) return;
     if (cursor.s == s) cursor.s = NULL;
+    // The UTF-8 copy `tsi_utf8` keeps beside a string that has a lone
+    // surrogate in it, in the slot only a rope uses otherwise.
+    if (s->kind != TS_STR_ROPE && s->right) ts_str_drop(s->right);
     TsString *next = NULL;
     size_t block = sizeof(TsString);
     switch (s->kind) {
@@ -554,6 +576,37 @@ static TsString *tsi_rope(TsString *a, TsString *b) {
   return s;
 }
 
+// Whether `s` ends with a lone high surrogate and whether it begins with a
+// lone low one, read at the leaf at that end rather than by flattening. A
+// leaf is a whole string, so a surrogate's three bytes are never split
+// between two.
+static int str_ends_high(TsString *s) {
+  while (!s->data) s = s->right;
+  return s->len >= 3 && tsi_wtf8_high(s->data + s->len - 3);
+}
+
+static int str_starts_low(TsString *s) {
+  while (!s->data) s = s->left;
+  return s->len >= 3 && tsi_wtf8_low(s->data);
+}
+
+static TsString *tsi_str_flat_of(TsString **parts, int64_t n, int64_t total);
+
+// A rope node over two strings the caller has taken references to, or, where
+// the two halves of a surrogate pair meet between them, the flat string with
+// the pair written as one code point. That is rare and costs a copy; a node
+// over the halves would be a second spelling of the same string.
+static TsString *tsi_join(TsString *a, TsString *b) {
+  if (str_ends_high(a) && str_starts_low(b)) {
+    TsString *parts[2] = {a, b};
+    TsString *s = tsi_str_flat_of(parts, 2, a->len + b->len);
+    ts_str_drop(a);
+    ts_str_drop(b);
+    return s;
+  }
+  return tsi_rope(a, b);
+}
+
 // The bytes of `n` pieces, in order, as one flat string.
 static TsString *tsi_str_flat_of(TsString **parts, int64_t n, int64_t total) {
   char *buf;
@@ -573,13 +626,21 @@ static TsString *tsi_str_flat_of(TsString **parts, int64_t n, int64_t total) {
   int64_t u16 = 0;
   for (int64_t i = 0; i < n; i++) {
     TsString *p = parts[i];
-    o = tsi_copy_small(o, ts_str_flatten(p), (size_t)p->len);
+    o = tsi_wtf8_put(buf, o, ts_str_flatten(p), (size_t)p->len);
     u16 += p->u16len;
   }
   *o = 0;
-  s->len = total;
+  s->len = o - buf;
   s->u16len = u16;
   s->hash = 0;
+  // A flat string's bytes go back at the size its length says, so a pair
+  // written shorter than its halves has to be in a block of that size.
+  if (s->kind == TS_STR_FLAT && TS_ROUND((size_t)total + 1) != TS_ROUND((size_t)s->len + 1)) {
+    char *exact = tsi_bump_k((size_t)s->len + 1, TS_K_STR_DATA);
+    memcpy(exact, buf, (size_t)s->len + 1);
+    tsi_bump_free(buf, (size_t)total + 1);
+    s->data = exact;
+  }
   return s;
 }
 
@@ -601,16 +662,16 @@ TsString *ts_str_concat(TsString *a, TsString *b) {
     char *buf;
     TsString *s = tsi_str_inline(&buf);
     char *o = tsi_copy_small(buf, ts_str_flatten(a), (size_t)a->len);
-    tsi_copy_small(o, ts_str_flatten(b), (size_t)b->len);
-    buf[n] = 0;
-    s->len = n;
+    o = tsi_wtf8_put(buf, o, ts_str_flatten(b), (size_t)b->len);
+    *o = 0;
+    s->len = o - buf;
     s->u16len = a->u16len + b->u16len;
     s->hash = 0;
     return s;
   }
   ts_str_dup(a);
   ts_str_dup(b);
-  return tsi_rope(a, b);
+  return tsi_join(a, b);
 }
 
 // `acc = acc + x`, where the value being read is the one being overwritten.
@@ -670,12 +731,17 @@ TsString *ts_str_append_n(TsString **parts, int64_t n) {
 
   if (acc->kind == TS_STR_BUILD && acc->rc == 1 && !aliased &&
       acc->len + add < tsi_build_cap(acc->data)) {
-    char *o = (char *)ts_owned(acc->data) + acc->len;
+    // A UTF-8 copy of what the bytes were is not a copy of what they are.
+    if (acc->right) {
+      ts_str_drop(acc->right);
+      acc->right = NULL;
+    }
+    char *start = (char *)ts_owned(acc->data), *o = start + acc->len;
     for (int64_t i = 1; i < n; i++) {
-      o = tsi_copy_small(o, ts_str_flatten(parts[i]), (size_t)parts[i]->len);
+      o = tsi_wtf8_put(start, o, ts_str_flatten(parts[i]), (size_t)parts[i]->len);
     }
     *o = 0;
-    acc->len += add;
+    acc->len = o - start;
     acc->u16len += add_u16;
     // The bytes changed, so what was hashed is not what is here. A builder
     // that had been used as a key and then appended to would otherwise be
@@ -695,10 +761,10 @@ TsString *ts_str_append_n(TsString **parts, int64_t n) {
   memcpy(o, ts_str_flatten(acc), (size_t)acc->len);
   o += acc->len;
   for (int64_t i = 1; i < n; i++) {
-    o = tsi_copy_small(o, ts_str_flatten(parts[i]), (size_t)parts[i]->len);
+    o = tsi_wtf8_put(data, o, ts_str_flatten(parts[i]), (size_t)parts[i]->len);
   }
   *o = 0;
-  s->len = acc->len + add;
+  s->len = o - data;
   s->u16len = acc->u16len + add_u16;
   s->hash = 0;
   return s;
@@ -746,13 +812,13 @@ TsString *ts_str_concat_n(TsString **parts, int64_t n) {
       }
       if (j >= i + 3) {
         TsString *chunk = tsi_str_flat_of(parts + i, j - i, run);
-        acc = acc ? tsi_rope(acc, chunk) : chunk;
+        acc = acc ? tsi_join(acc, chunk) : chunk;
         i = j;
         continue;
       }
     }
     ts_str_dup(piece);
-    acc = acc ? tsi_rope(acc, piece) : piece;
+    acc = acc ? tsi_join(acc, piece) : piece;
     i++;
   }
   if (acc) return acc;
@@ -1447,8 +1513,17 @@ TsString *ts_str_repeat(TsString *s, double n) {
     filled += count;
   }
   buf[total] = 0;
+  // A string that begins with a low surrogate and ends with a high one makes
+  // a pair at every seam.
+  if (str_starts_low(s) && str_ends_high(s)) {
+    const int64_t len = tsi_wtf8_canon(buf, total);
+    buf[len] = 0;
+    return tsi_str_from_buf(buf, (size_t)total + 1, len, s->u16len * k);
+  }
   return tsi_str_known(buf, total, s->u16len * k);
 }
+
+static inline int tsi_wtf8_encode(uint32_t cp, char *o);
 
 /// Pads to a target measured in UTF-16 code units, repeating whole code
 /// points from the pad string rather than raw bytes.
@@ -1467,7 +1542,16 @@ TsString *ts_str_pad(TsString *s, double target, TsString *pad, int32_t at_start
   while (produced < fill) {
     int adv = utf8_adv((unsigned char)pad->data[pi]);
     int64_t units = adv == 4 ? 2 : 1;
-    if (produced + units > fill) break;
+    // The fill is code units, so one short of a pair takes its high half,
+    // which is what a page's padding ends with.
+    if (produced + units > fill) {
+      const unsigned char *q = (const unsigned char *)pad->data + pi;
+      const uint32_t cp = (uint32_t)(q[0] & 0x07) << 18 | (uint32_t)(q[1] & 0x3F) << 12 |
+                          (uint32_t)(q[2] & 0x3F) << 6 | (uint32_t)(q[3] & 0x3F);
+      fn += tsi_wtf8_encode(0xD800 + ((cp - 0x10000) >> 10), fillbuf + fn);
+      produced++;
+      break;
+    }
     memcpy(fillbuf + fn, pad->data + pi, (size_t)adv);
     fn += adv;
     produced += units;
@@ -1485,7 +1569,11 @@ TsString *ts_str_pad(TsString *s, double target, TsString *pad, int32_t at_start
   }
   buf[total] = 0;
   tsi_bump_free(fillbuf, (size_t)(fill + 2) * 4);
-  return tsi_str_alloc(buf, total);
+  // The pad repeated can meet itself, and the fill meets the string, and
+  // either seam may be the two halves of a pair.
+  const int64_t len = tsi_wtf8_canon(buf, total);
+  buf[len] = 0;
+  return tsi_str_from_buf(buf, (size_t)total + 1, len, s->u16len + produced);
 }
 
 /// Two passes: count the matches to size the result exactly, then fill it.
@@ -1537,9 +1625,12 @@ TsString *ts_str_replace(TsString *s, TsString *from, TsString *to, int32_t all)
   }
   memcpy(buf + n, h + i, (size_t)(s->len - i));
   n += s->len - i;
-  buf[n] = 0;
+  // A replacement meets what is either side of it, and either seam may be the
+  // two halves of a pair.
+  const int64_t len = tsi_wtf8_canon(buf, n);
+  buf[len] = 0;
   // What went in less what came out, so the result needs no scan of its own.
-  return tsi_str_known(buf, n, s->u16len + hits * (to->u16len - from->u16len));
+  return tsi_str_from_buf(buf, (size_t)total + 1, len, s->u16len + hits * (to->u16len - from->u16len));
 }
 
 /// The UTF-16 code unit at `i`, including the surrogate halves of an
@@ -1794,8 +1885,11 @@ void ts_str_require_implicit(int32_t symbol) {
 // as well as ordinary UTF-8. Locate a lone surrogate without allocating.
 static int64_t lone_surrogate(const char *data, int64_t len, int64_t from) {
   for (int64_t i = from; i + 2 < len; i++) {
+    const char *hit = memchr(data + i, 0xED, (size_t)(len - 2 - i));
+    if (!hit) return -1;
+    i = hit - data;
     const unsigned char *p = (const unsigned char *)data + i;
-    if (p[0] != 0xED || p[1] < 0xA0 || p[1] > 0xBF) continue;
+    if (p[1] < 0xA0 || p[1] > 0xBF) continue;
     // A high followed by a low is a valid UTF-16 pair even if the rope
     // stored the two code units separately instead of a four-byte scalar.
     if (p[1] < 0xB0 && i + 5 < len && p[3] == 0xED && p[4] >= 0xB0 && p[4] <= 0xBF) {
@@ -1805,6 +1899,23 @@ static int64_t lone_surrogate(const char *data, int64_t len, int64_t from) {
     return i;
   }
   return -1;
+}
+
+const char *tsi_utf8(TsString *s) {
+  const char *d = tsi_bytes(s);
+  if (!memchr(d, 0xED, (size_t)s->len) || lone_surrogate(d, s->len, 0) < 0) return d;
+  // A string two threads hold may be asked by both; the first copy made is
+  // the one kept.
+  TsString *kept = __atomic_load_n(&s->right, __ATOMIC_ACQUIRE);
+  if (!kept) {
+    TsString *made = ts_str_to_well_formed(s);
+    if (__atomic_compare_exchange_n(&s->right, &kept, made, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      kept = made;
+    } else {
+      ts_str_drop(made);
+    }
+  }
+  return kept->data;
 }
 
 int32_t ts_str_is_well_formed(TsString *s) {

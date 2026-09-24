@@ -285,7 +285,7 @@ TsRecEncodeInto *ts_encode_into(TsString *src, TsArray *dest) {
   r->read = 0;
   r->written = 0;
   if (!src || !dest || !dest->data) return r;
-  const char *p = tsi_bytes(src);
+  const char *p = tsi_utf8(src);
   int64_t n = src->len;
   int64_t cap = dest->len;
   int64_t at = 0;
@@ -309,7 +309,7 @@ TsRecEncodeInto *ts_encode_into(TsString *src, TsArray *dest) {
 TsArray *ts_encode_utf8(TsString *s) {
   int64_t n = s ? s->len : 0;
   TsArray *a = ts_array_new(1, n, NULL);
-  if (n) memcpy(a->data, ts_str_flatten(s), (size_t)n);
+  if (n) memcpy(a->data, tsi_utf8(s), (size_t)n);
   return a;
 }
 
@@ -728,12 +728,11 @@ static int uri_hex(unsigned char c) {
   return -1;
 }
 
-// A lone surrogate is what the specification throws on here, and a string in
-// this runtime cannot hold one: UTF-8 has no spelling for half a pair, which
-// `tests/divergent/surrogates.ts` records. So the encoder has nothing to
-// check and the decoder has everything to, `%ED%A0%80` being a surrogate
-// written as bytes, which arrives from outside where a literal cannot.
+// A lone surrogate is what the specification throws on here: a string holds
+// one in the three bytes WTF-8 gives it, and there is no UTF-8 to escape. The
+// decoder refuses the same thing arriving as `%ED%A0%80`.
 TsString *ts_uri_encode(TsString *s, int32_t component) {
+  if (!ts_str_is_well_formed(s)) tsi_throw_named("URIError", "URI malformed");
   const char *d = ts_str_flatten(s);
   int64_t n = s->len;
   int64_t len = 0;
@@ -770,10 +769,10 @@ TsString *ts_uri_encode(TsString *s, int32_t component) {
 static int64_t uri_escape(const char *d, int64_t n, int64_t i, int32_t component,
                           unsigned char *out, int *keep) {
   *keep = 0;
-  if (i + 2 >= n) tsi_throw_message("URI malformed");
+  if (i + 2 >= n) tsi_throw_named("URIError", "URI malformed");
   int hi = uri_hex((unsigned char)d[i + 1]);
   int lo = uri_hex((unsigned char)d[i + 2]);
-  if (hi < 0 || lo < 0) tsi_throw_message("URI malformed");
+  if (hi < 0 || lo < 0) tsi_throw_named("URIError", "URI malformed");
   unsigned char b = (unsigned char)(hi << 4 | lo);
   if (b < 0x80) {
     *keep = !component && uri_class(b) == URI_RESERVED;
@@ -786,15 +785,15 @@ static int64_t uri_escape(const char *d, int64_t n, int64_t i, int32_t component
   // rather than a decode.
   int need = 0;
   for (unsigned char m = 0x80; b & m; m >>= 1) need++;
-  if (need < 2 || need > 4) tsi_throw_message("URI malformed");
+  if (need < 2 || need > 4) tsi_throw_named("URIError", "URI malformed");
   unsigned char seq[4];
   seq[0] = b;
   for (int k = 1; k < need; k++) {
     int64_t at = i + 3 * k;
-    if (at + 2 >= n || d[at] != '%') tsi_throw_message("URI malformed");
+    if (at + 2 >= n || d[at] != '%') tsi_throw_named("URIError", "URI malformed");
     int h2 = uri_hex((unsigned char)d[at + 1]);
     int l2 = uri_hex((unsigned char)d[at + 2]);
-    if (h2 < 0 || l2 < 0) tsi_throw_message("URI malformed");
+    if (h2 < 0 || l2 < 0) tsi_throw_named("URIError", "URI malformed");
     seq[k] = (unsigned char)(h2 << 4 | l2);
   }
   // The strict validation, which is the one the decoder above this uses: an
@@ -803,7 +802,7 @@ static int64_t uri_escape(const char *d, int64_t n, int64_t i, int32_t component
   // `TextDecoder` substitutes.
   int ok = 0, units = 0;
   size_t used = tsi_utf8_step(seq, (size_t)need, &ok, &units, NULL);
-  if (!ok || used != (size_t)need) tsi_throw_message("URI malformed");
+  if (!ok || used != (size_t)need) tsi_throw_named("URIError", "URI malformed");
   if (out) memcpy(out, seq, (size_t)need);
   return 3 * need;
 }

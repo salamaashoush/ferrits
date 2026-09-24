@@ -106,7 +106,7 @@ TsString *ts_crypto_hash_hex(TsString *alg, TsArray *data) {
 
 TsString *ts_crypto_hash_str_hex(TsString *alg, TsString *data) {
   unsigned char d[EVP_MAX_MD_SIZE];
-  const char *s = ts_str_flatten(data);
+  const char *s = tsi_utf8(data);
   int64_t n = digest_into(alg, s, (size_t)data->len, d);
   return hex_of(d, n);
 }
@@ -123,7 +123,7 @@ TsArray *ts_crypto_hash_bytes(TsString *alg, TsArray *data) {
 
 TsArray *ts_crypto_hash_str_bytes(TsString *alg, TsString *data) {
   unsigned char d[EVP_MAX_MD_SIZE];
-  const char *s = ts_str_flatten(data);
+  const char *s = tsi_utf8(data);
   int64_t n = digest_into(alg, s, (size_t)data->len, d);
   TsArray *out = ts_array_new(1, n, NULL);
   memcpy(out->data, d, (size_t)n);
@@ -327,7 +327,7 @@ void *ts_hash_update(TsHash *h, TsArray *data) {
 }
 
 void *ts_hash_update_str(TsHash *h, TsString *data) {
-  hash_feed(h, ts_str_flatten(data), (size_t)data->len);
+  hash_feed(h, tsi_utf8(data), (size_t)data->len);
   ts_hash_dup(h);
   return h;
 }

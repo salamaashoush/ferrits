@@ -333,10 +333,12 @@ TsString *ts_fmt_end(void) {
   char *bytes = tsi_bump_k(n + 1, TS_K_STR_DATA);
   if (capture.len) memcpy(bytes, capture.data, capture.len);
   memcpy(bytes + capture.len, cbuf, clen);
-  bytes[n] = 0;
+  // A format's pieces meet, and a seam may be the two halves of a pair.
+  const int64_t len = tsi_wtf8_canon(bytes, (int64_t)n);
+  bytes[len] = 0;
   clen = 0;
   tsi_buf_reset(&capture);
-  return tsi_str_alloc(bytes, (int64_t)n);
+  return tsi_str_from_buf(bytes, n + 1, len, u16_len_of(bytes, len));
 }
 
 static void sep(void) {
@@ -344,9 +346,11 @@ static void sep(void) {
   log_first = 0;
 }
 
+// A line leaves as UTF-8, and a format being captured stays the string it is
+// becoming, lone surrogates and all.
 void ts_log_str(TsString *s) {
   sep();
-  out_put(ts_str_flatten(s), (size_t)s->len);
+  out_put(capturing ? ts_str_flatten(s) : tsi_utf8(s), (size_t)s->len);
 }
 
 void ts_log_num(double x) {
@@ -369,7 +373,7 @@ void ts_log_num(double x) {
 // glues to whatever text is either side of it.
 void ts_log_raw(TsString *s) {
   log_first = 0;
-  out_put(ts_str_flatten(s), (size_t)s->len);
+  out_put(capturing ? ts_str_flatten(s) : tsi_utf8(s), (size_t)s->len);
 }
 
 void ts_log_raw_num(double x) {

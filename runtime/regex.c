@@ -93,6 +93,9 @@ static void re_put(ReBuf *b, const char *p, size_t n) {
 // handed the allocator a smaller block than it took and the difference was
 // lost, forty-eight bytes at a time.
 static TsString *re_take(ReBuf *b) {
+  // A replacement meets what is either side of it, and either seam may be the
+  // two halves of a pair.
+  if (b->len) b->len = (size_t)tsi_wtf8_canon(b->data, (int64_t)b->len);
   char *exact = tsi_bump_k(b->len + 1, TS_K_STR_DATA);
   if (b->len) memcpy(exact, b->data, b->len);
   exact[b->len] = 0;

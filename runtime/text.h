@@ -9,6 +9,11 @@ TsString *tsi_str_alloc(char *data, int64_t len);
 // scan `tsi_str_alloc` does is a pass whose answer is usually arithmetic.
 TsString *tsi_str_known(char *data, int64_t len, int64_t u16len);
 TsString *tsi_str_from_buf(char *buf, size_t cap, int64_t len, int64_t u16len);
+// Every lone high surrogate in `d` followed by a lone low one written as the
+// four-byte code point the two make, in place, for a builder whose pieces meet
+// in more places than it is worth checking one by one. Answers the length,
+// which a merge shortens by two bytes and leaves the UTF-16 length alone.
+int64_t tsi_wtf8_canon(char *d, int64_t n);
 // A string over a buffer that came from `malloc`, with the UTF-16 length
 // already counted. Both halves matter to a file read: the buffer is what a
 // pool thread filled, and the count is what it did while the bytes were still
@@ -90,6 +95,12 @@ static inline const char *tsi_bytes(TsString *s) {
   return s->data ? s->data : ts_str_flatten(s);
 }
 const char *tsi_cstr(TsString *s);
+// The bytes of `s` as the UTF-8 that leaves the program, a lone surrogate in
+// it written as U+FFFD, which is three bytes as the surrogate was, so the
+// length is `s->len` still. What node writes wherever a string becomes bytes:
+// a file, a socket, a buffer, the console. A string with none answers its own
+// bytes, and one with any keeps the copy for as long as it lives.
+const char *tsi_utf8(TsString *s);
 void ts_str_dup(TsString *s);
 void ts_str_drop(TsString *s);
 // Hands a string to the threads: its count moves into the encoding's negative

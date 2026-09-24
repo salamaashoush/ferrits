@@ -146,7 +146,7 @@ TsBlob *ts_blob_from_strings(TsArray *parts, TsString *type) {
   for (int64_t i = 0; i < n; i++) {
     TsString *s = ts_load_ptr(parts->data + i * TS_PTR);
     if (!s) continue;
-    blob_add(b, tsi_bytes(s), s->len);
+    blob_add(b, tsi_utf8(s), s->len);
   }
   return b;
 }

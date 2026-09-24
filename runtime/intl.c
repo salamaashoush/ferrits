@@ -852,10 +852,11 @@ static TsString *tsi_locale_tag(const TsiLocale *loc) {
 /// bytes, so the bound is `3n` and the count is `n`. That is worth having on
 /// a path a program runs in a loop.
 ///
-/// Substituting rather than plain, because ICU can hand back a lone surrogate
-/// and a plain conversion answers nothing at all for one. That happens for the
+/// Written here rather than by ICU's converter, because ICU can hand back a
+/// lone surrogate and a string holds one as the three bytes its unit spells,
+/// where the converter would answer nothing or U+FFFD. That happens for the
 /// exponent of a scientific format in the locales whose digits are astral,
-/// Chakma and Adlam among them, and it is what node writes there too.
+/// Chakma and Adlam among them, and `normalize` leaves one where it finds it.
 static TsString *tsi_from_utf16(const UChar *from, int32_t len) {
   char *bytes;
   TsString *s = tsi_str_grow((int64_t)len * 3 + 1, &bytes);
@@ -872,21 +873,74 @@ static TsString *tsi_from_utf16(const UChar *from, int32_t len) {
     s->u16len = len;
     return s;
   }
-  UErrorCode err = U_ZERO_ERROR;
-  int32_t wrote = 0;
-  u_strToUTF8WithSub(bytes, len * 3 + 1, &wrote, from, len, 0xfffd, NULL, &err);
-  s->len = wrote;
+  char *o = bytes + ascii;
+  for (int32_t i = ascii; i < len; i++) {
+    uint32_t cp = from[i];
+    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len && from[i + 1] >= 0xDC00 && from[i + 1] <= 0xDFFF) {
+      cp = 0x10000 + ((cp - 0xD800) << 10) + (from[i + 1] - 0xDC00u);
+      i++;
+    }
+    if (cp < 0x80) {
+      *o++ = (char)cp;
+    } else if (cp < 0x800) {
+      *o++ = (char)(0xC0 | cp >> 6);
+      *o++ = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+      *o++ = (char)(0xE0 | cp >> 12);
+      *o++ = (char)(0x80 | ((cp >> 6) & 0x3F));
+      *o++ = (char)(0x80 | (cp & 0x3F));
+    } else {
+      *o++ = (char)(0xF0 | cp >> 18);
+      *o++ = (char)(0x80 | ((cp >> 12) & 0x3F));
+      *o++ = (char)(0x80 | ((cp >> 6) & 0x3F));
+      *o++ = (char)(0x80 | (cp & 0x3F));
+    }
+  }
+  *o = 0;
+  s->len = o - bytes;
   s->u16len = len;
   return s;
 }
 
-/// A skeleton, which arrives as UTF-8 and is UTF-16 to ICU.
+/// A string's code units, which is what ICU reads. The bytes are WTF-8, a
+/// lone surrogate among them being the three bytes its unit spells, so they
+/// are read here rather than by ICU's converter, which answers nothing at all
+/// for input that is not UTF-8.
+static int32_t tsi_units_of(const char *text, int64_t n, UChar *out, int32_t cap) {
+  const unsigned char *d = (const unsigned char *)text;
+  int32_t w = 0;
+  for (int64_t i = 0; i < n && w < cap;) {
+    const unsigned char c = d[i];
+    uint32_t cp;
+    if (c < 0x80) {
+      cp = c;
+      i += 1;
+    } else if (c < 0xE0) {
+      cp = (uint32_t)(c & 0x1F) << 6 | (d[i + 1] & 0x3Fu);
+      i += 2;
+    } else if (c < 0xF0) {
+      cp = (uint32_t)(c & 0x0F) << 12 | (uint32_t)(d[i + 1] & 0x3F) << 6 | (d[i + 2] & 0x3Fu);
+      i += 3;
+    } else {
+      cp = (uint32_t)(c & 0x07) << 18 | (uint32_t)(d[i + 1] & 0x3F) << 12 | (uint32_t)(d[i + 2] & 0x3F) << 6 |
+           (d[i + 3] & 0x3Fu);
+      i += 4;
+    }
+    if (cp < 0x10000) {
+      out[w++] = (UChar)cp;
+    } else if (w + 1 < cap) {
+      out[w++] = (UChar)(0xD800 + ((cp - 0x10000) >> 10));
+      out[w++] = (UChar)(0xDC00 + ((cp - 0x10000) & 0x3FF));
+    } else {
+      break;
+    }
+  }
+  return w;
+}
+
 static int32_t tsi_to_utf16(TsString *s, UChar *out, int32_t cap) {
-  UErrorCode err = U_ZERO_ERROR;
-  int32_t wrote = 0;
   if (!s) return 0;
-  u_strFromUTF8(out, cap, &wrote, tsi_cstr(s), (int32_t)ts_str_bytes(s), &err);
-  return U_SUCCESS(err) ? wrote : 0;
+  return tsi_units_of(tsi_bytes(s), s->len, out, cap);
 }
 
 [[noreturn]] static void tsi_icu_failed(UErrorCode err) {
@@ -2107,10 +2161,7 @@ static const UFormattedValue *tsi_list_value(TsListFormat *f, TsArray *items) {
   int32_t *lens = heap ? ts_alloc((int64_t)sizeof(int32_t) * n) : stack_len;
   int32_t used = 0;
   for (int64_t i = 0; i < n; i++) {
-    UErrorCode e = U_ZERO_ERROR;
-    int32_t wrote = 0;
-    u_strFromUTF8(text + used, (int32_t)(room - used), &wrote, at[i]->data,
-                  (int32_t)at[i]->len, &e);
+    const int32_t wrote = tsi_units_of(tsi_bytes(at[i]), at[i]->len, text + used, (int32_t)(room - used));
     parts[i] = text + used;
     lens[i] = wrote;
     used += wrote + 1;
@@ -4076,10 +4127,7 @@ TsSegments *ts_intl_segmenter_segment(TsSegmenter *s, TsString *input) {
   int32_t cap = (int32_t)bytes + 1;
   out->text_cap = cap;
   out->text = ts_alloc((int64_t)sizeof(UChar) * cap);
-  UErrorCode err = U_ZERO_ERROR;
-  int32_t wrote = 0;
-  u_strFromUTF8(out->text, cap, &wrote, input ? tsi_cstr(input) : "", (int32_t)bytes, &err);
-  if (U_FAILURE(err)) tsi_icu_failed(err);
+  const int32_t wrote = input ? tsi_units_of(tsi_bytes(input), bytes, out->text, cap) : 0;
   out->text_len = wrote;
   out->text[wrote] = 0;
   return out;

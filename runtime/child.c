@@ -221,7 +221,7 @@ static ChildRun child_collect(char *const argv[], TsString *cwd,
                               TsString *input) {
   ChildRun r = {{NULL, 0, 0}, {NULL, 0, 0}, 0, 0};
   int status = 0;
-  const char *fed = input ? tsi_bytes(input) : NULL;
+  const char *fed = input ? tsi_utf8(input) : NULL;
   int64_t fed_len = input ? input->len : 0;
   r.why = child_run(argv, cwd && cwd->len ? tsi_cstr(cwd) : NULL, fed, fed_len,
                     &r.out, &r.err, &status, 1);

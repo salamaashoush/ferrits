@@ -1889,7 +1889,7 @@ static void ws_send_message(TsWs *w, int op, const unsigned char *p, size_t n) {
 void ts_ws_send_text(TsWs *w, TsString *s) {
   ws_send_guard(w);
   if (w->state != WS_OPEN) return;
-  ws_send_message(w, WS_TEXT, (const unsigned char *)tsi_bytes(s), (size_t)s->len);
+  ws_send_message(w, WS_TEXT, (const unsigned char *)tsi_utf8(s), (size_t)s->len);
   ws_pump(w);
 }
 
@@ -2804,7 +2804,7 @@ static double ws_server_publish(TsWsServer *s, TsString *topic, int op,
 }
 
 double ts_ws_server_publish_text(TsWsServer *s, TsString *topic, TsString *m) {
-  return ws_server_publish(s, topic, WS_TEXT, (const unsigned char *)tsi_bytes(m),
+  return ws_server_publish(s, topic, WS_TEXT, (const unsigned char *)tsi_utf8(m),
                            (size_t)m->len);
 }
 

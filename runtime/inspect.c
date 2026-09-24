@@ -188,6 +188,7 @@ static int needs_escape(const char *d, size_t n, int q) {
   for (size_t i = 0; i < n; i++) {
     unsigned char c = (unsigned char)d[i];
     if (c < 32 || c == '\\' || (int)c == q || c == 0x7f) return 1;
+    if (c == 0xED && i + 2 < n && ((unsigned char)d[i + 1] & 0xE0) == 0xA0) return 1;
   }
   return 0;
 }
@@ -215,6 +216,15 @@ static size_t quote_into(char *out, const char *d, size_t n) {
       } else if (c == 0x7f) {
         memcpy(o, "\\x7F", 4);
         o += 4;
+      } else if (c == 0xED && i + 2 < n && ((unsigned char)d[i + 1] & 0xE0) == 0xA0) {
+        // A lone surrogate, which is all three bytes like these can be in a
+        // string: node writes the code unit's escape.
+        static const char HEX[] = "0123456789abcdef";
+        const unsigned unit = 0xD000u | ((unsigned)d[i + 1] & 0x3Fu) << 6 | ((unsigned)d[i + 2] & 0x3Fu);
+        o[0] = '\\', o[1] = 'u';
+        for (int k = 0; k < 4; k++) o[2 + k] = HEX[unit >> (12 - 4 * k) & 0xF];
+        o += 6;
+        i += 2;
       } else {
         *o++ = (char)c;
       }
