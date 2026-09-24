@@ -67,7 +67,14 @@ and Chrome's `AudioBuffer` make of the bytes, so that is what this makes:
 WAV in each format FFmpeg reads for it, with the integer ones scaled to
 float differently either side of zero as Chrome scales them and a 64-bit
 float file refused as Chrome refuses it; FLAC through dr_flac, MP3 through
-dr_mp3's float synthesis, Ogg Vorbis through stb_vorbis. How many frames an
+dr_mp3's float synthesis, Ogg Vorbis through stb_vorbis, and Ogg Opus through
+libopus at the commit Chromium pins, which is the library Chrome decodes it
+with. Opus is built as float without Chromium's x86 kernels, and the page's
+samples differ from these in the seventh decimal place, which is the kernels'
+order of summation. How many Opus frames come out is FFmpeg's `oggparseopus.c`:
+the pre-skip off the front, the last page's granule off the end, the header's
+output gain applied, and five-point-one in the order FFmpeg's wrapper asks the
+decoder for. How many frames an
 Ogg Vorbis stream answers is FFmpeg's arithmetic rather than the granule
 position's: its demuxer trims the last packet by what its own timestamps
 overshoot, counting the priming packet when the whole stream is one page,
@@ -250,16 +257,16 @@ every automation, `GainNode`,
 `StereoPannerNode`, `ChannelSplitterNode`, `ChannelMergerNode`,
 `WaveShaperNode`, `DynamicsCompressorNode`, `AnalyserNode`, `ConvolverNode`,
 `PannerNode` with both models and the listener, the destination,
-`ScriptProcessorNode`, and `decodeAudioData` over WAV, FLAC, MP3 and Ogg
-Vorbis.
+`ScriptProcessorNode`, and `decodeAudioData` over WAV, FLAC, MP3, Ogg Vorbis
+and Ogg Opus.
 
 A `ScriptProcessorNode` is Chrome's double buffer: the program's event is
 told on the loop when a buffer fills, an offline render waits for its
 answer and a realtime one does not, and the node is silent and says
 nothing unless the destination pulls it, which is Chrome's too.
 
-Next, in order: `decodeAudioData` over Opus, which is libopus, and the
-WebM and MP4 containers, which reject with a message naming them until then;
+Next, in order: `decodeAudioData` over the WebM and MP4 containers, which
+reject with a message naming them until then;
 `startRendering(chunkSize)` and unbounded offline length. The media element
 and media stream
 nodes need an element and a stream this runtime does not have. The IDL
