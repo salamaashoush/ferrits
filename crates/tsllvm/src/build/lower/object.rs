@@ -251,6 +251,25 @@ impl<'a> Builder<'a> {
             };
             return Ok((rv, ty, repr));
         }
+        // A function's are the properties a program set on it, which the
+        // runtime keeps in a table in the order they were set.
+        if let Ty::Fn(_) = at.inner() {
+            if own_names {
+                return err(
+                    self.file,
+                    c.span,
+                    "`Object.getOwnPropertyNames` of a function is not built: node answers \
+                     `length` and `name` besides what was set, and `arguments`, `caller` and \
+                     `prototype` for a `function`",
+                );
+            }
+            let rv = match prop {
+                "keys" => self.rt_call("ts_function_property_keys", vec![o], ty.clone(), repr),
+                "values" => self.rt_call("ts_function_property_values", vec![o], ty.clone(), repr),
+                _ => self.zip_entries(o, "ts_function_property_keys", "ts_function_property_values", &Ty::Str, &Ty::Any, c.span)?,
+            };
+            return Ok((rv, ty, repr));
+        }
         if let Ty::Class(class) = at.inner()
             && prop == "keys" && !own_names
         {
@@ -758,9 +777,11 @@ impl<'a> Builder<'a> {
             self.require_property_receiver(target.clone());
             for (source, source_ty) in values.into_iter().skip(1) {
                 if matches!(source_ty.inner(), Ty::Null | Ty::Undef | Ty::Void) { continue; }
-                if !matches!(source_ty.inner(), Ty::Dict(value) if **value == *value_ty) {
-                    return err(self.file, span, "record assignment requires matching value representations");
-                }
+                let layout = match source_ty.inner() {
+                    Ty::Dict(value) if **value == *value_ty => None,
+                    Ty::Shape(si) => Some(*si),
+                    _ => return err(self.file, span, "record assignment requires matching value representations"),
+                };
                 let join = if source_ty.is_opt() {
                     let absent = self.is_nullish(source.clone(), &source_ty);
                     let copy = self.fresh();
@@ -769,8 +790,13 @@ impl<'a> Builder<'a> {
                     self.start(copy);
                     Some(join)
                 } else { None };
-                let copy = self.rt_call("ts_map_extend", vec![target.clone(), source], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(copy));
+                match layout {
+                    None => {
+                        let copy = self.rt_call("ts_map_extend", vec![target.clone(), source], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(copy));
+                    }
+                    Some(si) => self.layout_into_record(&target, &source, si, &value_ty, span)?,
+                }
                 if let Some(join) = join {
                     self.terminate(Term::Goto(join));
                     self.start(join);
@@ -904,6 +930,37 @@ impl<'a> Builder<'a> {
             .map(|(i, v)| v.unwrap_or_else(|| zero_of(&out.fields[i].ty, out.fields[i].repr)))
             .collect();
         Ok((RValue::Object { shape: oi, fields, present: written, spread, on_stack: false }, ty, Repr::F64))
+    }
+
+    /// A layout's own properties set on a record, in the order the layout's
+    /// value was made in, a property it records as absent left out.
+    fn layout_into_record(&mut self, target: &Operand, source: &Operand, si: u32, value_ty: &Ty, span: Span) -> R<()> {
+        let Some(base) = source.local() else {
+            return err(self.file, span, "an `Object.assign` source has to be in a local");
+        };
+        let shape = self.a.shapes[si as usize].clone();
+        let owner = FieldOwner::Shape(si);
+        self.each_key_order(base, si, |b, keys| {
+            for name in keys {
+                let Some((i, f)) = shape.field(name) else { continue };
+                let join = b.is_present(base, &owner, i as u32).map(|cond| {
+                    let (copy, join) = (b.fresh(), b.fresh());
+                    b.terminate(Term::If { cond, then: copy, else_: join });
+                    b.start(copy);
+                    join
+                });
+                let load = RValue::Load(Place::Field { base, index: i as u32, owner: owner.clone() });
+                let (rv, t, r) = b.convert(load, f.ty.clone(), f.repr, value_ty, Repr::F64);
+                let value = b.materialise(rv, t, r);
+                let key = Operand::Const(Const::Str(b.intern(name)));
+                b.dict_set(target.clone(), key, value);
+                if let Some(join) = join {
+                    b.terminate(Term::Goto(join));
+                    b.start(join);
+                }
+            }
+            Ok(())
+        })
     }
 
     /// One source written into the target, property by property.

@@ -206,11 +206,17 @@ fn dict_value(r: &dyn Ret) -> Option<Ty> {
 }
 
 /// The one type every field has, for the two members that answer in terms of
-/// the values rather than the names. A layout whose fields disagree has no
-/// single element type for the array to hold.
+/// the values rather than the names. A layout whose fields disagree is `any`,
+/// which is `tsc`'s answer for an interface: its declaration has no index
+/// signature for the values to be read through.
 fn one_field_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
     if let Some(v) = dict_value(r) {
         return Ok(v);
+    }
+    // A function's own properties are whatever a program set on it, which is
+    // `tsc`'s `any` too.
+    if matches!(r.args().first().map(Ty::inner), Some(Ty::Fn(_))) {
+        return Ok(Ty::Any);
     }
     let fields = shape_of(r, what)?;
     match fields.first().map(|f| f.ty.clone()) {
@@ -219,7 +225,7 @@ fn one_field_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
         // type with the absence in it: `{ a: number; b?: number }` holds
         // numbers, and an `undefined` wherever `b` was written as one.
         Some(ft) if fields.iter().all(|f| f.ty.inner() == ft.inner()) => Ok(ft.inner().clone().opt()),
-        _ => Err(format!("`Object.{what}` needs every property to have the same type")),
+        _ => Ok(Ty::Any),
     }
 }
 
@@ -253,7 +259,8 @@ fn keys_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             true
         } else { false }
     } else { false };
-    if dict_value(r).is_none() && !class {
+    let function = matches!(r.args().first().map(Ty::inner), Some(Ty::Fn(_)));
+    if dict_value(r).is_none() && !class && !function {
         shape_of(r, "keys")?;
     }
     Ok(Ty::Array(Box::new(Ty::Str)))
@@ -290,7 +297,10 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             match source.inner() {
                 Ty::Null | Ty::Undef | Ty::Void => {}
                 Ty::Dict(other) if other == value => {}
-                _ => return Err(format!("`Object.assign` into `{target}` needs records with the same value type; got `{source}`")),
+                // A layout's properties are set on the record one at a time,
+                // each converted to what the record holds.
+                Ty::Shape(si) if r.fields_of(*si).iter().all(|f| r.compatible(f.ty.inner(), value)) => {}
+                _ => return Err(format!("`Object.assign` into `{target}` needs records with the same value type, or an object whose properties are values it holds; got `{source}`")),
             }
         }
         return Ok(target.clone());

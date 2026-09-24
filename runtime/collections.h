@@ -204,3 +204,5 @@ int32_t ts_set_is_disjoint_from(TsMap *a, TsMap *b);
 
 void tsi_map_set_enumerable(TsMap *m, TsString *key, int enumerable);
 TsArray *ts_map_own_names(TsMap *m);
+TsArray *ts_record_keys(TsMap *m);
+TsArray *ts_record_values(TsMap *m);

@@ -1118,7 +1118,23 @@ static void function_property_initialize(TsClosureRef *closure, TsString *name) 
     ts_str_drop(key);
   }
   ts_function_property_set(closure, name, tsi_unknown(prototype, TSI_UNK_REC), tsi_unknown_ops);
+  // A function's `prototype` is its own and not enumerable, which is why
+  // `Object.keys` of a function nothing was set on is empty in node.
+  tsi_map_set_enumerable(ts_function_property_map_child(closure), name, 0);
   ts_map_drop(prototype);
+}
+
+// `Object.keys` and `Object.values` of a function: the properties a program
+// set on it, in the order it set them. One nothing was set on has no table,
+// and answers an empty array.
+TsArray *ts_function_property_keys(void *value) {
+  TsMap *own = ts_function_property_map_child(function_property_receiver(value));
+  return own ? ts_record_keys(own) : ts_array_new(tsi_elem_width(&ts_elem_str), 0, &ts_elem_str);
+}
+
+TsArray *ts_function_property_values(void *value) {
+  TsMap *own = ts_function_property_map_child(function_property_receiver(value));
+  return own ? ts_record_values(own) : ts_array_new(tsi_elem_width(tsi_unknown_ops), 0, tsi_unknown_ops);
 }
 
 void *ts_function_property_get(void *value, TsString *name, int64_t argc) {

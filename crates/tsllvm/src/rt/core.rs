@@ -98,6 +98,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_function_property_get", "ptr", &["ptr", "ptr", "i64"], Flag::UNKNOWN),
     rt("ts_function_property_has", "i32", &["ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_function_property_query", "i32", &["ptr", "ptr"], Flag::UNKNOWN),
+    rt("ts_function_property_keys", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_function_property_values", "ptr", &["ptr"], Flag::UNKNOWN),
     rt("ts_function_property_prototype_child", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_function_property_map_child", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_function_property_release_white", "void", &["ptr"], Flag::NOUNWIND),
