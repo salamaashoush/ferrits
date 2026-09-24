@@ -1260,10 +1260,15 @@ Currently refused by name: an index signature beside named properties.
 A structural type with a data member
 satisfied by another layout. A stored property added to a builtin. A write
 through an index into a union of records, where a `string[]` into the map of
-strings is a wrong store rather than a wrong type. A method that reads `this`,
-read as a value (`c.m`, write `c.m.bind(c)`): a method that does not is the
-function JavaScript hands back, looked up on the object and called with no
-receiver, off a class, an interface or a view alike. Called through what the
+strings is a wrong store rather than a wrong type. A method read as a value is
+the function JavaScript hands back, looked up on the object and called with
+the receiver the call names, off a class, an interface or a view alike. One
+whose body reads `this` takes that receiver as its first argument, from
+`call`, `apply` or `bind`, and with none runs a `.detached` copy of the body in
+which each read or write through `this` throws node's `TypeError` where node's
+does; the copy is emitted only for methods a program reads as values, and an
+ordinary method call is the call it was. A body that uses `this` itself, `super`,
+or an arrow over `this` is refused in that copy by name. Called through what the
 types erase, `(c.m)()`, `(c.m as F)()`, `(c.m satisfies F)()` or `c.m!()`, a
 method is the method call JavaScript makes of it, and a function that `!` or
 `as` says is there and is not throws node's `f is not a function` at the call.

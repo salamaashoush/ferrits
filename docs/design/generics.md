@@ -302,9 +302,7 @@ so the shape a versioned bounds check needs is there.
 A static on a generic class is refused by name: `Box` is one class in
 JavaScript and one per set of type arguments here, so a static would not be
 shared the way node's is. `instanceof` of a generic class is refused for the
-same reason, naming no one of the instantiations. `c.m` as a value is refused
-with the sentence that JavaScript hands the method back with no receiver, and
-`c.m.bind(c)` is what to write.
+same reason, naming no one of the instantiations.
 
 Not built: an array whose elements are values rather than pointers, reached
 by the compiler on its own. It is worth the order of magnitude above, the
