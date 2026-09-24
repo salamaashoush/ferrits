@@ -1252,20 +1252,26 @@ Currently refused by name: an index signature beside named properties.
 A structural type with a data member
 satisfied by another layout. A stored property added to a builtin. A write
 through an index into a union of records, where a `string[]` into the map of
-strings is a wrong store rather than a wrong type. A method as a value (`c.m`,
-write `c.m.bind(c)`); called through what the types erase, `(c.m)()`,
-`(c.m as F)()`, `(c.m satisfies F)()` or `c.m!()`, it is the method call
-JavaScript makes of it, and a function that `!` or `as` says is there and is
-not throws node's `f is not a function` at the call. `ArrayBufferView` still has an
-explicit refusal.
-`IteratorResult<T, R>` now uses the ordinary union of `{ done?: false; value: T }`
-and `{ done: true; value: R }`; the two named result variants resolve to those
-object types. Contextual object selection checks literal property values, and
-boolean property tests and strict comparisons narrow through the existing sum
-representation. Missing `done` still reads as `undefined`. Native generator
-return/send types and interoperability with their current step layout remain
-unfinished; the default return type uses the compiler's `unknown` representation
-of `any`. `ArrayBufferLike` now resolves to `ArrayBuffer | SharedArrayBuffer`;
+strings is a wrong store rather than a wrong type. A method that reads `this`,
+read as a value (`c.m`, write `c.m.bind(c)`): a method that does not is the
+function JavaScript hands back, looked up on the object and called with no
+receiver, off a class, an interface or a view alike. Called through what the
+types erase, `(c.m)()`, `(c.m as F)()`, `(c.m satisfies F)()` or `c.m!()`, a
+method is the method call JavaScript makes of it, and a function that `!` or
+`as` says is there and is not throws node's `f is not a function` at the call.
+`ArrayBufferView` still has an explicit refusal.
+`IteratorResult<T, R>` is the ordinary union of `{ done?: false; value: T }`
+and `{ done: true; value: R }`, and it is what a generator's, an iterator's and
+an async generator's `next()` answer, with `R` the `unknown` a generator here
+carries no return value in; a reader's `read()` answers the same union as
+`ReadableStreamReadResult<T>` with `undefined` in the finished variant.
+Contextual object selection checks literal property values, and boolean
+property tests and strict comparisons narrow through the existing sum
+representation; a truth test on a `boolean` narrows it to the literal. Names a
+`const` destructures out of one union of layouts narrow together, which is
+TypeScript's destructured discriminated union: `const { done, value } = r; if
+(done) break;` leaves `value` the yielded one. Missing `done` still reads as
+`undefined`. Native generator return and send types remain unfinished. `ArrayBufferLike` now resolves to `ArrayBuffer | SharedArrayBuffer`;
 the existing tagged representation handles both members, including narrowing
 and reads of their shared `byteLength` property. A default beside a rest
 parameter, the body deciding whether to run a default from the count the call
