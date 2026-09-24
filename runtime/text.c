@@ -267,19 +267,64 @@ char *tsi_utf8_repair(const char *data, size_t n, size_t *out_n, int64_t *u16) {
   return out;
 }
 
-/// Byte offset of a UTF-16 index. Landing inside a surrogate pair yields the
-/// start of that code point.
-static int64_t byte_at(const TsString *s, int64_t idx) {
+// Where the last scan of a string's bytes stopped, at a code point's start:
+// its UTF-16 index and its byte offset. Indexing a string that is not ASCII
+// walks its bytes, so a loop over one in order walked it once per index and
+// took quadratic time; picking up from here walks it once in all.
+//
+// Only a string this thread owns or a literal is remembered, and freeing one
+// forgets it. A string's block goes back to the arena of the thread that
+// frees it, so a block this thread reuses was freed here, through `str_free`,
+// and cannot hand the next string a position that was never its own.
+static _Thread_local struct {
+  const TsString *s;
+  const char *data;
+  int64_t len, unit, byte;
+} cursor;
+
+// The byte offset of the code point holding UTF-16 unit `k` of a flat string
+// that is not ASCII, `k` being inside it, and in `*start` the unit that code
+// point starts at.
+static int64_t unit_seek(const TsString *s, int64_t k, int64_t *start) {
   const char *d = s->data;
-  if (s->u16len == s->len) return idx < 0 ? 0 : (idx > s->len ? s->len : idx);
-  int64_t u = 0;
-  for (int64_t i = 0; i < s->len;) {
-    if (u >= idx) return i;
-    int adv = utf8_adv((unsigned char)d[i]);
-    u += adv == 4 ? 2 : 1;
-    i += adv;
+  const bool keep = tsi_rc_read(&s->rc) >= 0;
+  int64_t u = 0, b = 0;
+  if (keep && cursor.s == s && cursor.data == d && cursor.len == s->len && k >= cursor.unit / 2) {
+    u = cursor.unit;
+    b = cursor.byte;
+    while (u > k) {
+      do b--;
+      while (((unsigned char)d[b] & 0xC0) == 0x80);
+      u -= utf8_adv((unsigned char)d[b]) == 4 ? 2 : 1;
+    }
   }
-  return s->len;
+  for (;;) {
+    const int adv = utf8_adv((unsigned char)d[b]);
+    const int64_t units = adv == 4 ? 2 : 1;
+    if (k < u + units) break;
+    u += units;
+    b += adv;
+  }
+  if (keep) {
+    cursor.s = s;
+    cursor.data = d;
+    cursor.len = s->len;
+    cursor.unit = u;
+    cursor.byte = b;
+  }
+  *start = u;
+  return b;
+}
+
+/// Byte offset of a UTF-16 index. Landing inside a surrogate pair yields the
+/// start of the code point after it.
+static int64_t byte_at(const TsString *s, int64_t idx) {
+  if (s->u16len == s->len) return idx < 0 ? 0 : (idx > s->len ? s->len : idx);
+  if (idx <= 0) return 0;
+  if (idx >= s->u16len) return s->len;
+  int64_t start;
+  const int64_t b = unit_seek(s, idx, &start);
+  return start == idx ? b : b + 4;
 }
 
 static int64_t u16_at(const TsString *s, int64_t byte) {
@@ -350,6 +395,7 @@ __attribute__((noinline)) static void str_free(TsString *s) {
     // A child reached below arrives with the count it has, which is what makes
     // one loop do both.
     if (!tsi_rc_release(&s->rc)) return;
+    if (cursor.s == s) cursor.s = NULL;
     TsString *next = NULL;
     size_t block = sizeof(TsString);
     switch (s->kind) {
@@ -1514,19 +1560,12 @@ static int code_point_at(TsString *s, int64_t k, uint32_t *cp, int *pair) {
     *cp = (unsigned char)d[k];
     return 1;
   }
-  int64_t u = 0;
-  for (int64_t b = 0; b < s->len;) {
-    int adv = utf8_adv((unsigned char)d[b]);
-    int64_t units = adv == 4 ? 2 : 1;
-    if (k < u + units) {
-      *cp = tsi_utf8_decode(d + b, adv);
-      if (units == 2) *pair = k == u ? 1 : 2;
-      return 1;
-    }
-    u += units;
-    b += adv;
-  }
-  return 0;
+  int64_t u;
+  const int64_t b = unit_seek(s, k, &u);
+  const int adv = utf8_adv((unsigned char)d[b]);
+  *cp = tsi_utf8_decode(d + b, adv);
+  if (adv == 4) *pair = k == u ? 1 : 2;
+  return 1;
 }
 
 // `undefined` outside the string, which is what the lib types it as and what
@@ -1545,35 +1584,14 @@ double ts_str_char_code_at(TsString *s, double i) {
   int64_t k = to_integer(i);
   if (k < 0 || k >= s->u16len) return TS_NAN;
   if (s->u16len == s->len) return (double)(unsigned char)s->data[k];
-  const char *d = s->data;
-  int64_t u = 0;
-  for (int64_t b = 0; b < s->len;) {
-    int adv = utf8_adv((unsigned char)d[b]);
-    int64_t units = adv == 4 ? 2 : 1;
-    if (k < u + units) {
-      uint32_t cp = 0;
-      switch (adv) {
-        case 1: cp = (unsigned char)d[b]; break;
-        case 2: cp = ((uint32_t)(unsigned char)d[b] & 0x1Fu) << 6 | ((uint32_t)(unsigned char)d[b + 1] & 0x3Fu); break;
-        case 3:
-          cp = ((uint32_t)(unsigned char)d[b] & 0x0Fu) << 12 | ((uint32_t)(unsigned char)d[b + 1] & 0x3Fu) << 6 |
-               ((unsigned char)d[b + 2] & 0x3F);
-          break;
-        default:
-          cp = ((uint32_t)(unsigned char)d[b] & 0x07u) << 18 | ((uint32_t)(unsigned char)d[b + 1] & 0x3Fu) << 12 |
-               ((uint32_t)(unsigned char)d[b + 2] & 0x3Fu) << 6 | ((uint32_t)(unsigned char)d[b + 3] & 0x3Fu);
-          break;
-      }
-      if (units == 2) {
-        cp -= 0x10000;
-        return (double)(k == u ? 0xD800 + (cp >> 10) : 0xDC00 + (cp & 0x3FF));
-      }
-      return (double)cp;
-    }
-    u += units;
-    b += adv;
+  uint32_t cp;
+  int pair;
+  code_point_at(s, k, &cp, &pair);
+  if (pair) {
+    cp -= 0x10000;
+    return (double)(pair == 1 ? 0xD800 + (cp >> 10) : 0xDC00 + (cp & 0x3FF));
   }
-  return TS_NAN;
+  return (double)cp;
 }
 
 TsString *ts_str_char_at(TsString *s, double i) {
