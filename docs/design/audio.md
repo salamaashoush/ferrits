@@ -170,7 +170,8 @@ full decoder rather than the baseline one, so 34 stereo bands, mixing
 procedure B and the phase parameters are built. It runs over 32 slots
 whether the frame has 30 or 32, and its hybrid analysis is FFmpeg's FMA3
 kernel on a machine with FMA3 and its SSE one otherwise, the choice the
-page makes on the same machine. Mono HE-AAC comes out as two channels of
+page makes on the same machine. The QMF synthesis window is chosen the same
+way, since FFmpeg's `vector_fmul_add` fuses there too. Mono HE-AAC comes out as two channels of
 parametric stereo whether or not the stream carries any, which is FFmpeg's
 too. `tests/audio/decode_he_aac.ts` holds eleven files to Chrome at a
 tolerance of 5e-5, since FFmpeg's C build and its x86 build differ by as
@@ -179,7 +180,20 @@ writes only baseline parametric stereo, so the eleventh is its HE-AAC v2
 with every frame's parametric stereo rewritten to reach each mode, each
 switch between them, a frame with none and one that overruns its extension.
 The conformance streams al_sbr_* and al_sbr_ps_* are within 8e-7 of FFmpeg
-but for two whose prediction is steep, at 4.6e-6 and 5.8e-6.
+but for two whose prediction is steep, at 4.3e-6 and 3.4e-6.
+
+The decoder is faster than FFmpeg's. The FFT is a Stockham transform over
+split real and imaginary halves, its stages four points at a time and the
+DCT-IV's rotation folded into the first. Codewords unpack from tables with
+their sign bits read at once, and SBR's windows and transposes and
+parametric stereo's all-pass links run four lanes wide, the all-pass state
+kept with the band innermost for it. Every lane does the arithmetic the
+scalar code did in the order it did it, so none of that moved a bit of the
+output. On 46 s of stereo, LC takes 81M cycles to FFmpeg's 140M, HE-AAC
+137M to 173M and HE-AAC v2 135M to 172M, FFmpeg's figures being `ffmpeg -f
+null` less its cost on a file of a few frames. Of what is left, the TNS
+filter is the part that cannot go faster without leaving FFmpeg's order:
+every output waits on the one before it through a chain of additions.
 
 The HRTF database is Chrome's `Composite.flac`, decoded and resampled the
 same way and built into 3840 kernels on a thread of its own the first time
