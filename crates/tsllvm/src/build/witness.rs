@@ -76,6 +76,7 @@ impl<'a> Builder<'a> {
             1 if held.is_some() || source.is_none() => {
                 Some(self.witness_getter(&name, &receiver, &field.name, held.as_ref(), &field.ty))
             }
+            1 => Some(self.witness_unbound(&name, &receiver, &field.name, &field.ty)),
             2 => {
                 let unwritable = matches!(receiver.inner(), Ty::Class(c)
                     if self.a.classes.get(c).is_some_and(|ci| ci.field(&field.name).is_none() && !ci.setters.contains_key(&field.name))
@@ -213,6 +214,48 @@ impl<'a> Builder<'a> {
             None => (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64),
         };
         Ok(self.finish_adapter_body(rv, ty, repr, want))
+    }
+
+    /// The entry that reads a method off the value a witness carries as a
+    /// value: JavaScript's `m.hit`, which is the method looked up on the object
+    /// and called later with no receiver. The closure holds the object for the
+    /// lookup and nothing for `this`. A body that reads its receiver throws in
+    /// node where it does, so reading one of those is refused by name.
+    fn witness_unbound(&mut self, symbol: &str, receiver: &Ty, member: &str, want: &Ty) -> R<Body> {
+        let Ty::Class(cls) = receiver.inner().clone() else {
+            return err(self.file, self.span, format!(
+                "`{member}` read as a value off a `{}` is a builtin method with no receiver, which node throws on when it is called",
+                self.a.show(receiver)));
+        };
+        let target = crate::ty::FnTy::new(Vec::new(), want.clone());
+        let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
+        let looked_up = Operand::Copy(Place::Local(data));
+        let (rv, ty, repr) = self.unbound_method(&cls, member, looked_up)?;
+        Ok(self.finish_adapter_body(rv, ty, repr, want))
+    }
+
+    /// `o.m` as a value where `m` is a method of `o`'s class: a closure over
+    /// the object for the lookup and nothing for `this`, which is what
+    /// JavaScript calls a method read off its object with. A body that reads
+    /// its receiver throws in node where it does, so one is refused by name.
+    pub(in crate::build) fn unbound_method(&mut self, cls: &str, member: &str, looked_up: Operand) -> R<(RValue, Ty, Repr)> {
+        let Some(sig) = self.a.classes.get(cls).and_then(|ci| ci.methods.get(member)).cloned() else {
+            return err(self.file, self.span, format!("`{cls}` has no method `{member}`"));
+        };
+        if let Some(reader) = self.a.receiver_readers(cls, member).into_iter().next() {
+            return err(self.file, self.span, format!(
+                "`{reader}.{member}` reads `this`, and a method read as a value loses its receiver: call it as a method"));
+        }
+        let env_shape = self.bound_env(cls);
+        let func = self.bound_thunk(cls, member, &sig, env_shape)?;
+        let closure = RValue::Closure {
+            func,
+            env: vec![looked_up, Operand::Const(Const::Null)],
+            env_shape,
+            kind: ClosureKind::Fresh,
+            function_kind: crate::ty::FunctionKind::NonConstructor,
+        };
+        Ok((closure, Ty::Fn(Box::new(sig.as_value())), Repr::F64))
     }
 
     /// The entry that writes one data member of the value a witness

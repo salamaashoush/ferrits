@@ -589,7 +589,8 @@ impl<'a> Infer<'a> {
                 // this refused while `f32[0]!` was accepted. The nullish part
                 // is the whole of what is being asserted away, so the value in
                 // hand is already a `T` and reading it out is what `!` does.
-                let unwrapping = got.is_opt() && *got.inner() == want;
+                let unwrapping = got.is_opt()
+                    && (*got.inner() == want || (!want.is_opt() && self.compatible(got.inner(), &want)));
                 let indexed = matches!(&want, Ty::Indexed { object, .. } if self.compatible(&got, object));
                 // `event as KeyEvent`: a base narrowed to a class under it,
                 // which the builder tests the way `instanceof` does and stops
@@ -638,6 +639,9 @@ impl<'a> Infer<'a> {
                     }
                     if let Some(t) = self.narrowed.get(&format!("v{}", s.index())) {
                         return t.clone();
+                    }
+                    if let Some(t) = self.destructured_ty(s) {
+                        return t;
                     }
                     if let Some((module, member)) = self.a.imports.get(&s).cloned() {
                         if let Some(t) =
@@ -1013,7 +1017,7 @@ impl<'a> Infer<'a> {
                     }
                 }
                 let lt = self.tc_expr(&l.left, hint);
-                if !(matches!(lt, Ty::Bool | Ty::Num | Ty::Str) || lt.is_opt() || lt.is_ptr())
+                if !(lt.is_bool() || lt.is_num() || lt.is_str() || lt.is_opt() || lt.is_ptr())
                     && lt != Ty::Error
                     && !(lt == Ty::Void && l.operator == LogicalOperator::Coalesce)
                 {
@@ -1994,7 +1998,7 @@ impl<'a> Infer<'a> {
                     }
                     if ok {
                         if let Ty::Shape(idx) = i {
-                            self.note_key_order(*idx, written);
+                            self.note_key_order(*idx, written.clone());
                         }
                         // A branded layout is not one a literal can take: the
                         // brand is a construct signature, and a literal
@@ -2005,7 +2009,9 @@ impl<'a> Infer<'a> {
                         // the refusal it makes.
                         if !w.brands.is_empty() {
                             let (fields, iface) = (w.fields.clone(), w.iface);
-                            return Ty::Shape(self.intern_ordered(fields, iface, Vec::new()));
+                            let unbranded = self.intern_ordered(fields, iface, Vec::new());
+                            self.note_key_order(unbranded, written);
+                            return Ty::Shape(unbranded);
                         }
                         return i.clone();
                     }
@@ -2348,15 +2354,11 @@ impl<'a> Infer<'a> {
             }
             B::Equality | B::StrictEquality | B::Inequality | B::StrictInequality => {
                 let nullish = |t: &Ty| matches!(t, Ty::Null | Ty::Undef);
-                // A test against `null` reads the type the path was declared
-                // with, not the one a store or an earlier test narrowed it to.
-                // `let x: number | null = null; x = 7; x !== null` is legal
-                // TypeScript and the test is what a reader writes to say so;
-                // asking the narrowed type made it an error about `number`.
-                let ld = self.declared_ty(&b.left).unwrap_or_else(|| l.clone());
-                let rd = self.declared_ty(&b.right).unwrap_or_else(|| r.clone());
-                let null_cmp = (nullish(&l) && (rd.is_opt() || rd.is_ptr() || rd == Ty::Void))
-                    || (nullish(&r) && (ld.is_opt() || ld.is_ptr() || ld == Ty::Void));
+                // `tsc` compares anything with `null` and `undefined`, whatever
+                // either side was declared or narrowed to: `x !== null` after
+                // `x = 7` is what a reader writes, and a `number` tested
+                // against `undefined` answers what the value says.
+                let null_cmp = nullish(&l) || nullish(&r);
                 // Comparable rather than assignable, and past the absence on
                 // either side: `tsc` asks whether one is assignable to the
                 // other with `null` and `undefined` taken off, so a
@@ -3943,6 +3945,18 @@ impl<'a> Infer<'a> {
                     .members
                     .iter()
                     .all(|(_, o)| self.a.member_fields(o).iter().any(|f| f.name == prop));
+                // On every member under different types: the read is a switch
+                // over the member, each arm converting its field to the union
+                // of them, which is what `tsc` types it as.
+                if shared {
+                    let mut parts = UnionParts::default();
+                    for (_, o) in &info.members {
+                        if let Some(f) = self.a.member_fields(o).iter().find(|f| f.name == prop) {
+                            self.collect_member(f.ty.clone(), &mut parts);
+                        }
+                    }
+                    return self.assemble_union(m_span, parts);
+                }
                 self.err(
                     m_span,
                     if shared {
@@ -4015,20 +4029,24 @@ impl<'a> Infer<'a> {
                 match self.a.classes.get(c).and_then(|ci| ci.field(prop)) {
                     Some((_, f)) => self.inferred_field_type(f.ty.clone()),
                     // A method read rather than called. JavaScript hands back
-                    // a function with no receiver, so calling it reads `this`
-                    // as `undefined` and throws; answering a bound one here
-                    // would be a different program from node's. The two
-                    // spellings that do carry the receiver are named instead.
+                    // the function with no receiver, which is what this is:
+                    // looked up on the object and called with `this`
+                    // undefined. A body that reads its receiver throws in node
+                    // where it does, so reading one of those is refused with
+                    // the spellings that do carry the receiver.
                     None if self.a.classes.get(c).is_some_and(|ci| ci.methods.contains_key(prop)) => {
-                        self.err(
-                            m_span,
-                            format!(
-                                "`{prop}` is a method of `{c}`, and a method read as a value \
-                                 loses its receiver: write `.{prop}.bind(...)` or an arrow \
-                                 that calls it"
-                            ),
-                        );
-                        Ty::Never
+                        if let Some(reader) = self.a.receiver_readers(c, prop).into_iter().next() {
+                            self.err(
+                                m_span,
+                                format!(
+                                    "`{reader}.{prop}` reads `this`, and a method read as a value \
+                                     loses its receiver: write `.{prop}.bind(...)` or an arrow that \
+                                     calls it"
+                                ),
+                            );
+                            return Ty::Never;
+                        }
+                        self.a.classes.get(c).and_then(|ci| ci.methods.get(prop)).map(|sig| Ty::Fn(Box::new(sig.as_value()))).unwrap_or(Ty::Error)
                     }
                     // A prototype slot the program wrote after declaring the
                     // class, read where the instance has no member of the name.
@@ -4149,6 +4167,51 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// A name destructured with others out of one union of layouts, read
+    /// where a test on one of the others has ruled members out: what the
+    /// members still possible hold under this name.
+    fn destructured_ty(&mut self, s: SymbolId) -> Option<Ty> {
+        let group = *self.destructured_in.get(&s)?;
+        let (source, names) = self.destructure_groups[group].clone();
+        let members = self.a.layout_members(&source)?;
+        let field = |me: &Self, member: &Ty, name: &str| match member {
+            Ty::Shape(i) => me.a.shapes[*i as usize].field(name).map(|(_, f)| f.ty.clone()),
+            Ty::Class(c) => me.a.classes.get(c).and_then(|ci| ci.field(name)).map(|(_, f)| f.ty.clone()),
+            _ => None,
+        };
+        let mut kept = Vec::new();
+        for member in &members {
+            let mut possible = true;
+            for (other, name) in &names {
+                if *other == s {
+                    continue;
+                }
+                let Some(narrowed) = self.narrowed.get(&format!("v{}", other.index())).cloned() else { continue };
+                let Some(held) = field(self, member, name) else {
+                    possible = false;
+                    break;
+                };
+                if !self.compatible(&narrowed, &held) && !self.compatible(&held, &narrowed) {
+                    possible = false;
+                    break;
+                }
+            }
+            if possible {
+                kept.push(member.clone());
+            }
+        }
+        if kept.is_empty() || kept.len() == members.len() {
+            return None;
+        }
+        let mine = names.iter().find(|(o, _)| *o == s)?.1.clone();
+        let mut parts = UnionParts::default();
+        for member in &kept {
+            let held = field(self, member, &mine)?;
+            self.collect_member(held, &mut parts);
+        }
+        Some(self.assemble_union(Span::default(), parts))
+    }
+
     fn truthy_part(&mut self, t: &Ty) -> Option<Ty> {
         match t {
             Ty::Bool => Some(Ty::BoolLit(true)),
@@ -4243,11 +4306,6 @@ impl<'a> Infer<'a> {
         None
     }
 
-    fn declared_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
-        self.path_key(e)?;
-        Some(self.path_ty(e))
-    }
-
     pub(super) fn path_key(&self, e: &Expression<'_>) -> Option<String> {
         match e {
             // A name with no binding is a global, and `process.stdout.columns`
@@ -4314,7 +4372,7 @@ impl<'a> Infer<'a> {
         self.narrow_chain_bases(inner, out);
     }
 
-    fn member_key(&self, m: &StaticMemberExpression<'_>) -> Option<String> {
+    pub(super) fn member_key(&self, m: &StaticMemberExpression<'_>) -> Option<String> {
         let base = self.path_key(&m.object)?;
         Some(format!("{base}.{}", m.property.name))
     }
@@ -4912,6 +4970,26 @@ impl<'a> Infer<'a> {
         // `"object"`.
         //
         let explicit_nullish_test = matches!(test, Expression::BinaryExpression(_));
+        // A truth test on a boolean says which of the two it is: `true` where
+        // it passed and `false`, or whatever absence it may also be, where it
+        // failed. `const { done, value } = r; if (done) return;` is how the
+        // rest of the block knows the result it read was the one with a value.
+        //
+        // Only of a binding nothing writes. The builder takes the literal at
+        // its word, and a property can change under a call between the test
+        // and the read: `window.close()` makes `window.closed` true inside
+        // `while (!window.closed)`.
+        let settled = matches!(target, Expression::Identifier(id)
+            if self.sym_of(id).is_some_and(|s| !self.written(s)));
+        if !explicit_nullish_test && settled && matches!(cur.inner(), Ty::Bool) {
+            let part = if positive { self.truthy_part(&cur) } else { self.falsy_part(&cur) };
+            if let Some(t) = part
+                && t != cur
+            {
+                let prev = self.narrowed.insert(key.clone(), t);
+                return vec![(key, prev)];
+            }
+        }
         // A failed truthiness test can still be zero, false, or an empty
         // string. Only an explicit equality test proves a nullish value.
         let keep_nullish = want_nonnull != positive;
@@ -5642,6 +5720,25 @@ impl<'a> Infer<'a> {
                         .map(|(_, f)| f.ty.clone())
                         .unwrap_or(Ty::Num),
                     Ty::Class(c) => self.class_path_member(c, prop).unwrap_or(Ty::Num),
+                    // A field every member of a union of layouts holds, which
+                    // is any of theirs: `step.value !== undefined` narrows
+                    // what `step.value` reads next.
+                    other if self.a.layout_members(other).is_some() => {
+                        let members = self.a.layout_members(other).unwrap_or_default();
+                        let mut parts = UnionParts::default();
+                        for member in &members {
+                            let held = match member {
+                                Ty::Shape(i) => self.a.shapes[*i as usize].field(prop).map(|(_, f)| f.ty.clone()),
+                                Ty::Class(c) => self.class_path_member(c, prop),
+                                _ => None,
+                            };
+                            match held {
+                                Some(t) => self.collect_member(t, &mut parts),
+                                None => return Ty::Num,
+                            }
+                        }
+                        self.assemble_union(m.span, parts)
+                    }
                     // A property the table declares rather than a field of a
                     // layout: `process.stdout.columns` is one, and answering
                     // `number` for it left `typeof it === "number"` with

@@ -1257,7 +1257,13 @@ impl<'a> Infer<'a> {
                 None => Repr::F64,
             },
             Expression::ParenthesizedExpression(p) => self.rp_expr(&p.expression),
-            Expression::TSNonNullExpression(p) => self.rp_expr(&p.expression),
+            // What an assertion strips may be there after all: an absent
+            // number is `NaN`, which no integer holds, so the value is a
+            // double however the present one would have been kept.
+            Expression::TSNonNullExpression(p) => {
+                let r = self.rp_expr(&p.expression);
+                if self.ty_at_opt(p.expression.node_id()).is_some_and(|t| t.is_opt()) { Repr::F64 } else { r }
+            }
             Expression::TSAsExpression(a) => {
                 if let Some(got) = self.ty_at_opt(a.expression.node_id())
                     && *got.inner() == Ty::Unknown
@@ -1265,7 +1271,10 @@ impl<'a> Infer<'a> {
                 {
                     self.demote_for_read(&want, &mut Vec::new());
                 }
-                self.rp_expr(&a.expression)
+                let r = self.rp_expr(&a.expression);
+                let stripped = self.ty_at_opt(a.expression.node_id()).is_some_and(|t| t.is_opt())
+                    && self.ty_at_opt(e.node_id()).is_some_and(|t| !t.is_opt());
+                if stripped { Repr::F64 } else { r }
             }
             Expression::TSSatisfiesExpression(a) => self.rp_expr(&a.expression),
             Expression::TemplateLiteral(t) => {

@@ -117,6 +117,27 @@ pub(super) fn reads_this(body: &LamBody<'_>) -> bool {
     v.found
 }
 
+/// Whether a method body reads its receiver, through `this` or `super`,
+/// in its own body or an arrow inside it.
+pub(crate) fn reads_receiver(body: &FunctionBody<'_>) -> bool {
+    struct Seen {
+        found: bool,
+    }
+    impl<'b> Visit<'b> for Seen {
+        fn visit_this_expression(&mut self, _: &ThisExpression) {
+            self.found = true;
+        }
+        fn visit_super(&mut self, _: &Super) {
+            self.found = true;
+        }
+        fn visit_function(&mut self, _: &Function<'b>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_class(&mut self, _: &Class<'b>) {}
+    }
+    let mut v = Seen { found: false };
+    v.visit_function_body(body);
+    v.found
+}
+
 impl<'a> Infer<'a> {
     pub(super) fn value_symbol(&self, expression: &Expression<'a>) -> Option<SymbolId> {
         let symbol = match expression.without_parentheses() {
@@ -483,12 +504,30 @@ impl<'a> Infer<'a> {
             // matched no member and went into the cell untagged.
             Some(t @ (Ty::Sum(_) | Ty::Unknown)) => {
                 let members = self.a.tagged_members(t).unwrap_or_default();
-                let mut fns = members.iter().filter_map(|m| match m {
-                    Ty::Fn(f) => Some((**f).clone()),
-                    _ => None,
-                });
-                match (fns.next(), fns.next()) {
-                    (Some(f), None) => Some(f),
+                let fns: Vec<crate::ty::FnTy> = members
+                    .iter()
+                    .filter_map(|m| match m {
+                        Ty::Fn(f) => Some((**f).clone()),
+                        _ => None,
+                    })
+                    .collect();
+                match fns.as_slice() {
+                    [f] => Some(f.clone()),
+                    // Several whose parameters agree are TypeScript's one
+                    // contextual signature, identical but for what each
+                    // answers; which member the lambda is, is its body's to
+                    // say, so the return is left to be inferred.
+                    [first, rest @ ..]
+                        if rest.iter().all(|f| {
+                            f.params == first.params
+                                && f.rest == first.rest
+                                && f.this_param.is_some() == first.this_param.is_some()
+                        }) =>
+                    {
+                        let mut f = first.clone();
+                        f.ret = Ty::Never;
+                        Some(f)
+                    }
                     _ => None,
                 }
             }

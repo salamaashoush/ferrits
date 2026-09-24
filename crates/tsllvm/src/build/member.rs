@@ -163,6 +163,9 @@ impl<'a> Builder<'a> {
         // is on the branch where it is there.
         if call.optional {
             let (callee, cty, _) = self.chain_base(&call.callee, true, bail)?;
+            if self.fn_sum(&cty).is_some() {
+                return self.fn_sum_call(call, callee, &cty);
+            }
             let Ty::Fn(f) = cty.inner().clone() else {
                 return err(self.file, call.span, format!("`{cty}` is not callable"));
             };
@@ -952,9 +955,6 @@ impl<'a> Builder<'a> {
                 return err(self.file, span, format!("this object has no field `{prop}`"));
             };
             let f = shape.fields[index].clone();
-            if shape.iface && matches!(f.ty.inner(), Ty::Fn(_)) {
-                return err(self.file, span, "reading a method through this view requires an unbound function adapter");
-            }
             let rv = self.closure_call(
                 Callee::Bound { witness: o, slot: shape.witness_get_slot(index) },
                 Vec::new(),
@@ -998,7 +998,21 @@ impl<'a> Builder<'a> {
                     let g = Analysis::proto_global(&owner, prop);
                     return Ok(self.convert(RValue::Load(Place::Global(g)), f.ty, f.repr, &ty, repr));
                 }
-                return err(self.file, span, format!("`{name}` has no field `{prop}`"));
+                // A method read as a value, which is how a view the class was
+                // cast to reads one: looked up on this object and called later
+                // with no receiver.
+                if info.methods.contains_key(prop) {
+                    let (rv, t, r) = self.unbound_method(name, prop, o)?;
+                    return Ok(self.convert(rv, t, r, &ty, repr));
+                }
+                // A member neither this class nor any under it has, read
+                // through a view that declares it optional: `undefined` for
+                // every instance the value can be.
+                if let Some(under) = self.a.member_under(name, prop) {
+                    return err(self.file, span, format!(
+                        "`{prop}` read off a `{name}` is `{under}`'s where the value is one and absent otherwise, which needs a test of the class"));
+                }
+                return Ok(self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr));
             };
             let Some(l) = o.local() else {
                 return err(self.file, span, "this field access is not supported yet in the MIR builder");
@@ -1018,6 +1032,12 @@ impl<'a> Builder<'a> {
             let i = self.intern(prop);
             let rv = self.dict_get(o, Operand::Const(Const::Str(i)), &v, ty.clone(), repr);
             return Ok((rv, ty, repr));
+        }
+        // A member the builtin has neither as a property nor as a method,
+        // which a view the value was cast to declares optional: `undefined`,
+        // as it is on the page.
+        if crate::api::property_on(&base, prop).is_none() && crate::api::method(&base, prop).is_none() {
+            return Ok(self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr));
         }
         err(self.file, span, format!("reading `{prop}` off {base} is not supported yet in the MIR builder"))
     }

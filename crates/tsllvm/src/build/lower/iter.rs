@@ -330,13 +330,7 @@ impl<'a> Builder<'a> {
     /// Unlike an iterator, which walks a snapshot the runtime already built,
     /// this runs the program's own code up to the next `yield`. The value
     /// comes back as raw bits because one helper serves every yielded type.
-    pub(in crate::build) fn gen_next(&mut self, recv: Operand, elem: Ty, ty: Ty, span: Span) -> R<(RValue, Ty, Repr)> {
-        let Ty::Shape(idx) = ty.inner().clone() else {
-            return err(self.file, span, "a generator result needs an object type");
-        };
-        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
-            return err(self.file, span, "unknown object layout");
-        };
+    pub(in crate::build) fn gen_next(&mut self, recv: Operand, elem: Ty, ty: Ty) -> R<(RValue, Ty, Repr)> {
         let call = self.rt_call("ts_gen_next", vec![recv.clone()], Ty::Bool, Repr::Int);
         let got = self.into_temp(call, Ty::Bool, Repr::Int);
         let done = self.into_temp(
@@ -360,7 +354,7 @@ impl<'a> Builder<'a> {
         );
         self.used_rt.insert("ts_gen_value");
         let raw = self.unpack_generator_value(recv, bits, &elem, Repr::F64)?;
-        let (conv, _, _) = self.convert(RValue::Use(raw), elem, Repr::F64, &vty, Repr::F64);
+        let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &vty, Repr::F64);
         self.emit(StmtKind::Assign(Place::Local(value), conv));
         self.terminate(Term::Goto(join));
 
@@ -372,18 +366,8 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
 
         self.start(join);
-        let fields: Vec<Operand> = shape
-            .fields
-            .iter()
-            .map(|f| {
-                if f.name == "done" {
-                    done.clone()
-                } else {
-                    Operand::Copy(Place::Local(value))
-                }
-            })
-            .collect();
-        Ok((RValue::Object { shape: idx, fields, present: crate::mir::Presence::all(), spread: Vec::new(), on_stack: false }, ty, Repr::F64))
+        let answer = self.step_answer(&ty, done, value, &elem)?;
+        Ok((answer, ty, Repr::F64))
     }
 
     /// `it.next()` on an async generator: `Promise<{ value, done }>`.
@@ -406,9 +390,6 @@ impl<'a> Builder<'a> {
             return err(self.file, span, "`next` on an async generator answers with a promise");
         };
         let result = *result;
-        let Ty::Shape(idx) = result.inner().clone() else {
-            return err(self.file, span, "an async generator result needs an object type");
-        };
         let step_ty = Ty::Promise(Box::new(elem.clone()));
         let next = self.rt_call(step.next, vec![recv], step_ty.clone(), Repr::F64);
         let next = self.materialise(next, step_ty.clone(), Repr::F64);
@@ -419,7 +400,7 @@ impl<'a> Builder<'a> {
         let name = format!("ts.agen.step.{frame_idx}");
 
         let saved = self.swap_out();
-        let built = self.agen_next_body(&name, frame_idx, &step_ty, &elem, &result, idx, step);
+        let built = self.agen_next_body(&name, frame_idx, &step_ty, &elem, &result, step);
         self.swap_in(saved);
         self.extra.push(built?);
 
@@ -468,12 +449,8 @@ impl<'a> Builder<'a> {
         step_ty: &Ty,
         elem: &Ty,
         result: &Ty,
-        shape_idx: u32,
         step: StepPair,
     ) -> R<Body> {
-        let Some(shape) = self.a.shapes.get(shape_idx as usize).cloned() else {
-            return err(self.file, Span::default(), "unknown object layout");
-        };
         self.body = Body::new(format!("{name}.body"), (result.clone(), Repr::F64));
         self.body.is_async = true;
         self.body.coroutine = Some(Coroutine { frame, param_lls: vec!["ptr"], state_slot: None });
@@ -534,18 +511,8 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
 
         self.start(join);
-        let fields: Vec<Operand> = shape
-            .fields
-            .iter()
-            .map(|f| {
-                if f.name == "done" {
-                    done.clone()
-                } else {
-                    Operand::Copy(Place::Local(value))
-                }
-            })
-            .collect();
-        let obj = self.into_temp(RValue::Object { shape: shape_idx, fields, present: crate::mir::Presence::all(), spread: Vec::new(), on_stack: false }, result.clone(), Repr::F64);
+        let answer = self.step_answer(result, done, value, elem)?;
+        let obj = self.into_temp(answer, result.clone(), Repr::F64);
         self.terminate(Term::Return(Some(obj)));
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
@@ -570,13 +537,7 @@ impl<'a> Builder<'a> {
         (slot, done)
     }
 
-    pub(in crate::build) fn iter_next(&mut self, recv: Operand, elem: Ty, ty: Ty, span: Span) -> R<(RValue, Ty, Repr)> {
-        let Ty::Shape(idx) = ty.inner().clone() else {
-            return err(self.file, span, "an iterator result needs an object type");
-        };
-        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
-            return err(self.file, span, "unknown object layout");
-        };
+    pub(in crate::build) fn iter_next(&mut self, recv: Operand, elem: Ty, ty: Ty) -> R<(RValue, Ty, Repr)> {
         let (slot, done) = self.iterator_step(recv, &elem);
 
         let vty = elem.clone().opt();
@@ -588,7 +549,7 @@ impl<'a> Builder<'a> {
 
         self.start(some);
         let raw = self.into_temp(RValue::Load(Place::Cell(slot)), elem.clone(), Repr::F64);
-        let (conv, _, _) = self.convert(RValue::Use(raw), elem, Repr::F64, &vty, Repr::F64);
+        let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &vty, Repr::F64);
         self.emit(StmtKind::Assign(Place::Local(value), conv));
         self.terminate(Term::Goto(join));
 
@@ -600,18 +561,8 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
 
         self.start(join);
-        let fields: Vec<Operand> = shape
-            .fields
-            .iter()
-            .map(|f| {
-                if f.name == "done" {
-                    done.clone()
-                } else {
-                    Operand::Copy(Place::Local(value))
-                }
-            })
-            .collect();
-        Ok((RValue::Object { shape: idx, fields, present: crate::mir::Presence::all(), spread: Vec::new(), on_stack: false }, ty, Repr::F64))
+        let answer = self.step_answer(&ty, done, value, &elem)?;
+        Ok((answer, ty, Repr::F64))
     }
 }
 
@@ -1012,5 +963,65 @@ fn elem_of(t: &Ty) -> &Ty {
     match t {
         Ty::Array(e) => e,
         other => other,
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// What a step answers, from whether the sequence ended and the value it
+    /// held where it did not: `IteratorResult`, the variant whose `done` is
+    /// `true` or the one whose `done` is `false`, widened to the union.
+    fn step_answer(&mut self, result: &Ty, done: Operand, value: LocalId, elem: &Ty) -> R<RValue> {
+        // A step declared as one layout of `value` and `done`, which a
+        // surface's own table may still name.
+        if let Ty::Shape(idx) = result.inner() {
+            let shape = self.a.shapes[*idx as usize].clone();
+            let fields = shape
+                .fields
+                .iter()
+                .map(|f| if f.name == "done" { done.clone() } else { Operand::Copy(Place::Local(value)) })
+                .collect();
+            return Ok(RValue::Object { shape: *idx, fields, present: crate::mir::Presence::all(), spread: Vec::new(), on_stack: false });
+        }
+        let out = self.temp(result.clone(), Repr::F64);
+        let (ended, going, join) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: done, then: ended, else_: going });
+        for (block, finished) in [(ended, true), (going, false)] {
+            self.start(block);
+            let answer = self.step_variant(result, finished, value, elem)?;
+            self.emit(StmtKind::Assign(Place::Local(out), answer));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(join);
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    }
+
+    fn step_variant(&mut self, result: &Ty, finished: bool, value: LocalId, elem: &Ty) -> R<RValue> {
+        let members = self.a.tagged_members(result.inner()).unwrap_or_default();
+        let found = members.iter().find_map(|m| match m {
+            Ty::Shape(i) => {
+                let done = self.a.shapes[*i as usize].fields.iter().find(|f| f.name == "done")?;
+                (matches!(done.ty.inner(), Ty::BoolLit(true)) == finished).then_some(*i)
+            }
+            _ => None,
+        });
+        let Some(idx) = found else {
+            return err(self.file, self.span, "a step's answer has no variant for where the sequence is");
+        };
+        let shape = self.a.shapes[idx as usize].clone();
+        let mut fields = Vec::new();
+        for f in &shape.fields {
+            let (rv, t, r) = if f.name == "done" {
+                (RValue::Use(Operand::Const(Const::Bool(finished))), Ty::BoolLit(finished), Repr::Int)
+            } else if finished {
+                (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)
+            } else {
+                (RValue::Use(Operand::Copy(Place::Local(value))), elem.clone().opt(), Repr::F64)
+            };
+            let (rv, _, _) = self.convert(rv, t, r, &f.ty, f.repr);
+            fields.push(self.materialise(rv, f.ty.clone(), f.repr));
+        }
+        let object = RValue::Object { shape: idx, fields, present: crate::mir::Presence::all(), spread: Vec::new(), on_stack: false };
+        let (rv, _, _) = self.convert(object, Ty::Shape(idx), Repr::F64, result, Repr::F64);
+        Ok(rv)
     }
 }

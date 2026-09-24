@@ -34,7 +34,7 @@ mod generic;
 mod regex;
 pub mod check;
 mod call;
-pub(crate) use call::asserted_member;
+pub(crate) use call::{asserted_keyed, asserted_member};
 mod expr;
 pub use expr::class_constructed;
 mod repr;
@@ -798,6 +798,60 @@ impl Analysis {
         }
     }
 
+    /// The classes at or under `cls` whose own `member` reads its receiver:
+    /// any of them may be what a lookup on a `cls` finds.
+    pub fn receiver_readers(&self, cls: &str, member: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .classes
+            .iter()
+            .filter(|(name, info)| {
+                let mut at = Some(name.as_str());
+                let mut under = false;
+                while let Some(c) = at {
+                    if c == cls {
+                        under = true;
+                        break;
+                    }
+                    at = self.classes.get(c).and_then(|i| i.base.as_deref());
+                }
+                under
+                    && info.methods.contains_key(member)
+                    && self.methods_reading_this.contains(&format!("@ts.{name}.{}", symbolic(member)))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// A class strictly under `cls` that has a member named `prop` of its own,
+    /// as a field, an accessor or a method.
+    pub fn member_under(&self, cls: &str, prop: &str) -> Option<String> {
+        let mut found: Vec<&String> = self
+            .classes
+            .iter()
+            .filter(|(name, info)| {
+                let mut at = info.base.as_deref();
+                let mut under = false;
+                while let Some(c) = at {
+                    if c == cls {
+                        under = true;
+                        break;
+                    }
+                    at = self.classes.get(c).and_then(|i| i.base.as_deref());
+                }
+                under
+                    && name.as_str() != cls
+                    && (info.field(prop).is_some()
+                        || info.getters.contains_key(prop)
+                        || info.methods.contains_key(prop))
+            })
+            .map(|(name, _)| name)
+            .collect();
+        found.sort();
+        found.first().map(|n| (*n).clone())
+    }
+
     pub fn bound_method(&self, got: &Ty, name: &str) -> Option<crate::ty::FnTy> {
         // Callable data is read through the same member lookup for layouts,
         // views, classes, getters, and function properties.
@@ -1477,6 +1531,16 @@ impl Analysis {
     }
 
     /// The type a union member is, which is the layout it names.
+    /// The members of a union every one of which is a layout: a tagged sum
+    /// of objects, or a union told apart by a discriminant.
+    pub fn layout_members(&self, ty: &Ty) -> Option<Vec<Ty>> {
+        let members = match ty {
+            Ty::Union(u) => self.unions.get(*u as usize)?.members.iter().map(|(_, o)| self.member_ty(o)).collect(),
+            _ => self.tagged_members(ty)?,
+        };
+        members.iter().all(|m| matches!(m, Ty::Shape(_) | Ty::Class(_))).then_some(members)
+    }
+
     pub fn member_ty(&self, owner: &FieldOwner) -> Ty {
         match owner {
             FieldOwner::Class(c) => Ty::Class(c.clone()),
@@ -1738,6 +1802,13 @@ pub struct Analysis {
     /// `(x as any)[k]` read through the cast: the member `x` has under `k`,
     /// which is what the cast was hiding from `tsc` and not from the value.
     pub cast_reads: HashSet<NodeId>,
+    /// Calls through a method under `!` or `as`, `c.m!(x)` and `(c.m as F)(x)`,
+    /// which are the method call once the types are gone.
+    pub asserted_methods: HashSet<(u32, NodeId)>,
+    /// Class methods whose bodies read `this` or `super`, by symbol: a
+    /// method read off an object as a value is called with no receiver, and
+    /// one of these throws in node where it reads it.
+    pub methods_reading_this: HashSet<String>,
     /// `Object.defineProperty(x, k, { value })` calls that store a field of
     /// `x`'s class, which the constructor's pre-scan declared.
     pub own_defines: HashMap<(u32, NodeId), (String, String)>,
@@ -2571,9 +2642,16 @@ pub struct Shape {
     /// is alphabetical, so that two literals written with their keys in
     /// different orders share one set of offsets, and that is not this order.
     pub keys: Vec<String>,
-    /// Two definitions of this layout disagreed about that order. One layout
-    /// can only have one, so a program that asks for it here is asking a
-    /// question with two right answers.
+    /// The orders values of this layout were made in, each once. `keys` is
+    /// the one order every one of them agrees with.
+    pub written_keys: Vec<Vec<String>>,
+    /// The order the layout's declaration names its properties in. A
+    /// declaration makes no object, so this decides only what the orders
+    /// values were made in leave open.
+    pub declared_keys: Vec<String>,
+    /// Two values of this layout were made with their properties in orders
+    /// that disagree. One layout can only have one, so a program that asks
+    /// for it here is asking a question with two right answers.
     pub key_conflict: bool,
     /// Whether this layout stands for an object made without a prototype,
     /// which `console.log` prints `[Object: null prototype]` in front of.
@@ -2985,6 +3063,15 @@ pub struct Infer<'a> {
     /// second look, and reporting it twice would be worse than not reporting
     /// it at all.
     quiet: bool,
+    /// How many arguments the function type a callee was cast to takes,
+    /// while the call under that cast is checked: `(o.m as (x?: number) => T)(1)`
+    /// passes what the cast says and the member hands the rest to nothing.
+    cast_arity: Option<usize>,
+    /// Names a `const` destructured out of one union of layouts, and the
+    /// union: `const { done, value } = r` reads `value` as what the members
+    /// still possible under the test on `done` hold.
+    destructure_groups: Vec<(Ty, Vec<(SymbolId, String)>)>,
+    destructured_in: HashMap<SymbolId, usize>,
     quiet_errors: u64,
     /// The file whose statements are being walked. Every name-keyed scope and
     /// every error reads it, so it is set once per file by each pass rather
@@ -3506,6 +3593,9 @@ fn analyze_once<'a>(
         this_dropped: false,
         binds_arguments: Vec::new(),
         quiet: false,
+        cast_arity: None,
+        destructure_groups: Vec::new(),
+        destructured_in: HashMap::default(),
         quiet_errors: 0,
         runs_elsewhere: false,
         inferring_members: false,

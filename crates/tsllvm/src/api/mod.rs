@@ -1156,6 +1156,21 @@ pub fn constructible(module: &str, name: &str) -> bool {
     matches!((module, name), ("http" | "https", "Agent"))
 }
 
+/// The types a builtin module exports that are not classes.
+///
+/// `tsc` finds them in `@types/node`, and the checker answers each by name
+/// wherever one is written, so an import of one binds a spelling and nothing
+/// else.
+pub static MODULE_TYPES: &[(&str, &[&str])] = &[(
+    "stream/web",
+    &["ReadableStreamReadDoneResult", "ReadableStreamReadResult", "ReadableStreamReadValueResult"],
+)];
+
+/// Whether a builtin module exports this type by name.
+pub fn module_type(module: &str, name: &str) -> bool {
+    MODULE_TYPES.iter().any(|(m, names)| *m == module && names.contains(&name))
+}
+
 /// Whether a builtin module exports this class by name.
 pub fn module_class(module: &str, name: &str) -> bool {
     MODULE_CLASSES

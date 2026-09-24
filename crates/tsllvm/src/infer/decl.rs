@@ -17,6 +17,9 @@ struct LayoutOptions {
     brands: Vec<Ty>,
     ordered: bool,
     index_value: Option<Ty>,
+    /// The fields come from a type the program wrote rather than from a value
+    /// it made, so their order is a declaration's.
+    spelled: bool,
 }
 
 /// Borrowed property metadata; materialize a type only when a projection keeps it.
@@ -301,6 +304,13 @@ impl<'a> Infer<'a> {
                     Some(crate::api::ModuleExport::Namespace(nested)) => Some(nested),
                     _ => None,
                 };
+                if kind.is_none() && crate::api::module_type(module, name) {
+                    if local != name {
+                        let file = self.file as usize;
+                        self.imported_type_origins[file].insert(local.to_string(), (self.file, name.to_string()));
+                    }
+                    return;
+                }
                 if kind.is_none() {
                     if type_only && let Some(declaration) = self.graph.unit(self.file)
                         .dep(&crate::loader::builtin_types_key(module)) {
@@ -1582,7 +1592,7 @@ impl<'a> Infer<'a> {
                 sh.iface = methods;
                 sh.fields = fields;
                 sh.index_value = index_value;
-                sh.keys = keys;
+                record_key_order(sh, keys, false);
                 continue;
             }
             let Statement::TSInterfaceDeclaration(d) = stmt else { continue };
@@ -1609,6 +1619,8 @@ impl<'a> Infer<'a> {
                         let members = self.a.shapes[properties as usize].clone();
                         self.a.shapes[idx as usize].fields = members.fields;
                         self.a.shapes[idx as usize].keys = members.keys;
+                        self.a.shapes[idx as usize].written_keys = members.written_keys;
+                        self.a.shapes[idx as usize].declared_keys = members.declared_keys;
                     }
                     f.properties = Some(idx);
                     if !d.extends.is_empty() {
@@ -1639,10 +1651,10 @@ impl<'a> Infer<'a> {
             // their members, which is how a program adds to an interface it
             // does not own. The second used to overwrite the first, so only
             // the last declaration's properties existed.
-            if sh.fields.is_empty() {
+            let keys = if sh.fields.is_empty() {
                 sh.iface = methods;
                 sh.fields = fields;
-                sh.keys = keys;
+                keys
             } else {
                 sh.iface = sh.iface && methods;
                 for f in fields {
@@ -1651,12 +1663,11 @@ impl<'a> Infer<'a> {
                     }
                 }
                 sh.fields.sort_by(layout_cmp);
-                for k in keys {
-                    if !sh.keys.contains(&k) {
-                        sh.keys.push(k);
-                    }
-                }
-            }
+                let mut merged = sh.keys.clone();
+                merged.extend(keys.into_iter().filter(|k| !sh.keys.contains(k)));
+                merged
+            };
+            record_key_order(sh, keys, false);
             if index_value.is_some() { sh.index_value = index_value; }
             sh.brands = merge_brands(std::mem::take(&mut sh.brands), brands);
             if d.extends.is_empty() {
@@ -1760,7 +1771,7 @@ impl<'a> Infer<'a> {
         let sh = &mut self.a.shapes[idx as usize];
         sh.index_value = index_value;
         sh.fields = fields;
-        sh.keys = keys;
+        record_key_order(sh, keys, false);
         // A brand is inherited the way a member is: the derived interface's
         // construct signatures are its own and its bases'.
         sh.brands = merge_brands(std::mem::take(&mut sh.brands), brands);
@@ -1843,7 +1854,7 @@ impl<'a> Infer<'a> {
             && (!info.fields.is_empty() || !info.methods.is_empty() || info.has_ctor)
         {
             let fields = info.fields.clone();
-            return Some(self.intern_shape(fields));
+            return Some(self.intern_spelled(fields));
         }
         match base.inner() {
             // `Iterable<A>` declares one member, and it is what a derived
@@ -2802,11 +2813,13 @@ impl<'a> Infer<'a> {
 
     /// The standard result variants are ordinary object types. In particular,
     /// an absent yield discriminator remains absent when the field is read.
-    fn iterator_result_variant(&mut self, value: Ty, done: bool) -> Ty {
+    pub(super) fn iterator_result_variant(&mut self, value: Ty, done: bool) -> Ty {
+        // `value` before `done`, which is the order the objects a step makes
+        // have in node, and so the order printing one shows.
         let discriminator = Ty::BoolLit(done);
         Ty::Shape(self.intern_shape(vec![
-            Field { optional: !done, name: "done".into(), ty: if done { discriminator } else { discriminator.opt() }, repr: Repr::F64 },
             Field { optional: false, name: "value".into(), ty: value, repr: Repr::F64 },
+            Field { optional: !done, name: "done".into(), ty: if done { discriminator } else { discriminator.opt() }, repr: Repr::F64 },
         ]))
     }
 
@@ -3804,7 +3817,7 @@ impl<'a> Infer<'a> {
         if fields.is_empty() && let Some(value) = index_value {
             return Ty::Dict(Box::new(value));
         }
-        Ty::Shape(self.intern_layout(fields, LayoutOptions { index_value, ..Default::default() }))
+        Ty::Shape(self.intern_layout(fields, LayoutOptions { index_value, spelled: true, ..Default::default() }))
     }
 
     /// `X<A, B>`, resolved once per set of arguments.    /// `X<A, B>`, resolved once per set of arguments.
@@ -3891,7 +3904,7 @@ impl<'a> Infer<'a> {
                         let sh = &mut self.a.shapes[idx as usize];
                         sh.fields = fields;
                         sh.index_value = index_value;
-                        sh.keys = keys;
+                        record_key_order(sh, keys, false);
                         None
                     }
                 };
@@ -4015,6 +4028,8 @@ impl<'a> Infer<'a> {
                     let members = self.a.shapes[properties as usize].clone();
                     self.a.shapes[idx as usize].fields = members.fields;
                     self.a.shapes[idx as usize].keys = members.keys;
+                    self.a.shapes[idx as usize].written_keys = members.written_keys;
+                    self.a.shapes[idx as usize].declared_keys = members.declared_keys;
                     self.a.shapes[idx as usize].iface = false;
                     f.properties = Some(idx);
                 }
@@ -4074,7 +4089,7 @@ impl<'a> Infer<'a> {
                 sh.iface = methods;
                 sh.fields = fields;
                 sh.index_value = index_value;
-                sh.keys = keys;
+                record_key_order(sh, keys, false);
                 sh.brands = merge_brands(brands, inherited_brands);
                 None
             }
@@ -4519,7 +4534,7 @@ impl<'a> Infer<'a> {
             })
             .collect();
         let _ = span;
-        Ty::Shape(self.intern_shape(fields))
+        Ty::Shape(self.intern_spelled(fields))
     }
 
     /// `Uppercase<T>` and the other three, which rewrite a literal type's text
@@ -4658,7 +4673,7 @@ impl<'a> Infer<'a> {
         for key in missing {
             self.err(span, format!("`{}` has no property `{key}`", self.a.show(&t)));
         }
-        Ty::Shape(self.intern_shape(fields))
+        Ty::Shape(self.intern_spelled(fields))
     }
 
     /// `Exclude<A, B>` and `Extract<A, B>` over a set of literals or the
@@ -4843,6 +4858,11 @@ impl<'a> Infer<'a> {
         self.intern_layout(fields, LayoutOptions::default())
     }
 
+    /// The same, for fields a type the program wrote lists.
+    fn intern_spelled(&mut self, fields: Vec<Field>) -> u32 {
+        self.intern_layout(fields, LayoutOptions { spelled: true, ..Default::default() })
+    }
+
     pub(super) fn intern_runtime_record(&mut self, name: &str, mut fields: Vec<Field>) -> u32 {
         let name = format!("@rec {name}");
         if let Some(index) = self.a.shapes.iter().position(|shape| shape.name.as_ref() == Some(&name)) {
@@ -4870,10 +4890,7 @@ impl<'a> Infer<'a> {
             if shape.name.is_none() && shape.brands.is_empty() && !shape.iface && !shape.null_proto {
                 shape.name = Some(name);
                 shape.fields = fields;
-                match merge_keys(&shape.keys, &keys) {
-                    Some(merged) => shape.keys = merged,
-                    None => shape.key_conflict = true,
-                }
+                record_key_order(shape, keys, true);
                 return existing;
             }
             self.a.shapes.push(Shape { name: Some(name), fields, keys, ..Default::default() });
@@ -4900,7 +4917,7 @@ impl<'a> Infer<'a> {
     /// `Shape::brands` says is part of the key: `{ new (_: never): T }` has
     /// no field and is not the empty layout.
     pub(super) fn intern_branded(&mut self, fields: Vec<Field>, iface: bool, brands: Vec<Ty>) -> u32 {
-        self.intern_layout(fields, LayoutOptions { iface, brands, ..Default::default() })
+        self.intern_layout(fields, LayoutOptions { iface, brands, spelled: true, ..Default::default() })
     }
 
     /// The same, for a layout whose order is already decided.
@@ -4912,7 +4929,7 @@ impl<'a> Infer<'a> {
     /// contributor's order and are not sorted; the key is the sequence, and a
     /// sorted layout that happens to read the same is the same layout.
     pub(super) fn intern_ordered(&mut self, fields: Vec<Field>, iface: bool, brands: Vec<Ty>) -> u32 {
-        self.intern_layout(fields, LayoutOptions { iface, brands, ordered: true, ..Default::default() })
+        self.intern_layout(fields, LayoutOptions { iface, brands, ordered: true, spelled: true, ..Default::default() })
     }
 
     /// The same, for a layout standing for an object made without a
@@ -4941,7 +4958,7 @@ impl<'a> Infer<'a> {
     }
 
     fn intern_layout(&mut self, fields: Vec<Field>, options: LayoutOptions) -> u32 {
-        let LayoutOptions { iface, null_proto, cells, brands, ordered, index_value } = options;
+        let LayoutOptions { iface, null_proto, cells, brands, ordered, index_value, spelled } = options;
         let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
         // The cells travel with the fields through the sort, so what is
         // recorded is in the layout's own order and a statement that writes
@@ -4974,11 +4991,7 @@ impl<'a> Infer<'a> {
         key.extend(brands.iter().map(|b| ("\u{0}new".to_string(), b.clone(), false)));
         if let Some(value) = &index_value { key.push(("\u{0}index".to_string(), value.clone(), false)); }
         if let Some(i) = self.shape_intern.get(&key) {
-            let sh = &mut self.a.shapes[*i as usize];
-            match merge_keys(&sh.keys, &keys) {
-                Some(merged) => sh.keys = merged,
-                None => sh.key_conflict = true,
-            }
+            record_key_order(&mut self.a.shapes[*i as usize], keys, !spelled);
             return *i;
         }
         let idx = self.a.shapes.len() as u32;
@@ -4988,6 +5001,8 @@ impl<'a> Infer<'a> {
             iface,
             fields,
             size: 0,
+            written_keys: if spelled { Vec::new() } else { vec![keys.clone()] },
+            declared_keys: if spelled { keys.clone() } else { Vec::new() },
             keys,
             key_conflict: false,
             null_proto,
@@ -5003,16 +5018,7 @@ impl<'a> Infer<'a> {
     /// Records that a literal spelled this layout's keys in a given order, so
     /// that a second spelling is caught rather than answered wrongly.
     pub(super) fn note_key_order(&mut self, shape: u32, names: Vec<String>) {
-        let keys = js_key_order(names);
-        let sh = &mut self.a.shapes[shape as usize];
-        if sh.keys.is_empty() {
-            sh.keys = keys;
-            return;
-        }
-        match merge_keys(&sh.keys, &keys) {
-            Some(merged) => sh.keys = merged,
-            None => sh.key_conflict = true,
-        }
+        record_key_order(&mut self.a.shapes[shape as usize], js_key_order(names), true);
     }
 
     /// Walks every type the program mentions and gives each tuple a layout.
@@ -5476,13 +5482,19 @@ impl<'a> Infer<'a> {
                 "IteratorResult" => {
                     let value = arg(self, 0);
                     let returned = arg_default(self, 1, Ty::Unknown);
-                    let yielded = self.iterator_result_variant(value, false);
-                    let returned = self.iterator_result_variant(returned, true);
-                    let mut parts = UnionParts::default();
-                    self.collect_member(yielded, &mut parts);
-                    self.collect_member(returned, &mut parts);
-                    return self.assemble_union(span, parts);
+                    return self.native_step_type(&value, returned);
                 }
+                // What a stream reader's `read()` settles with, which is the
+                // same two variants with nothing in the one that ends.
+                "ReadableStreamReadResult" => {
+                    let value = arg(self, 0);
+                    return self.native_step_type(&value, Ty::Undef);
+                }
+                "ReadableStreamReadValueResult" => {
+                    let value = arg(self, 0);
+                    return self.iterator_result_variant(value, false);
+                }
+                "ReadableStreamReadDoneResult" => return self.iterator_result_variant(Ty::Undef, true),
                 // `Generator<T, TReturn, TNext>`: only the yielded type is
                 // carried. A `return` with a value and a `next(v)` that
                 // sends one are both compile errors, so the other two
@@ -6220,7 +6232,7 @@ impl<'a> Infer<'a> {
                 let index_value = self.signature_index(&l.members);
                 let fields = self.signature_fields(&l.members);
                 let brands = self.brands_of(&l.members);
-                let i = self.intern_layout(fields, LayoutOptions { iface: methods, brands, index_value, ..Default::default() });
+                let i = self.intern_layout(fields, LayoutOptions { iface: methods, brands, index_value, spelled: true, ..Default::default() });
                 self.a.shape_ty(i)
             }
             TSType::TSConstructorType(c) => {
@@ -8791,6 +8803,9 @@ impl<'a> Infer<'a> {
                                     }
                                     abstract_members.push(VSlot::Method(mname.clone()));
                                 }
+                                if f.body.as_ref().is_some_and(|b| crate::infer::closure::reads_receiver(b)) {
+                                    self.a.methods_reading_this.insert(format!("@ts.{name}.{}", symbolic(&mname)));
+                                }
                                 methods.insert(
                                     mname.clone(),
                                     FnSig {
@@ -10270,13 +10285,6 @@ pub(super) fn key_index(s: &str) -> Option<u64> {
 
 pub(super) const CONFLICTING_JSON: &str = "this layout was written with more than one property order, so it has no single order to write it as JSON in";
 
-/// Two spellings of one layout's property order, merged where they agree.
-///
-/// An annotation names every property and a literal names the ones it wrote,
-/// so `{ a: 1 }` against `{ a: number; b?: string }` is `[a]` against `[a, b]`
-/// and the two do not conflict: one is the other with an optional left out.
-/// What conflicts is two orders that disagree about a property they both have,
-/// and that is what has no single answer.
 /// Every member of a class that a subclass could replace, in one order.
 ///
 /// Sorted by name within each kind and the kinds in a fixed order, because the
@@ -10419,23 +10427,70 @@ fn literal_ty(e: &Expression<'_>) -> Option<Ty> {
     }
 }
 
-fn merge_keys(a: &[String], b: &[String]) -> Option<Vec<String>> {
-    if a == b {
-        return Some(a.to_vec());
+/// One more order for a layout's properties: one a value was made in when
+/// `written`, and a declaration's otherwise.
+///
+/// Only values can disagree. `type T = { b: number; a: number }` makes no
+/// object, so `const t: T = { a: 1, b: 2 }` enumerates `a` first as node
+/// does. Each value's order is a constraint rather than an answer: `{ f1, tail
+/// }` and `{ f40, tail }` of one layout agree about `tail` and say nothing
+/// about `f1` against `f40`, and what they leave open the declaration
+/// decides. The latest declaration is the one kept, which is what re-reading
+/// a layout once its bases are known relies on.
+fn record_key_order(sh: &mut crate::infer::Shape, keys: Vec<String>, written: bool) {
+    // A layout pushed with its order and nothing more is one a value was
+    // made in: the runtime's records are.
+    if sh.written_keys.is_empty() && sh.declared_keys.is_empty() && !sh.keys.is_empty() {
+        sh.written_keys.push(sh.keys.clone());
     }
-    if subsequence(b, a) {
-        return Some(a.to_vec());
+    if !written {
+        sh.declared_keys = keys;
+    } else if !sh.written_keys.contains(&keys) {
+        sh.written_keys.push(keys);
     }
-    if subsequence(a, b) {
-        return Some(b.to_vec());
+    match settle_key_order(&sh.declared_keys, &sh.written_keys) {
+        Some(order) => sh.keys = order,
+        None => sh.key_conflict = true,
     }
-    None
 }
 
-fn subsequence(small: &[String], big: &[String]) -> bool {
-    let mut it = big.iter();
-    small.iter().all(|n| it.any(|m| m == n))
+/// The one order every written order agrees with, ties going to the
+/// declaration and then to whichever order named a key first; `None` where two
+/// written orders disagree about a pair of keys both have.
+fn settle_key_order(declared: &[String], written: &[Vec<String>]) -> Option<Vec<String>> {
+    let mut names: Vec<&String> = declared.iter().collect();
+    for order in written {
+        for key in order {
+            if !names.contains(&key) {
+                names.push(key);
+            }
+        }
+    }
+    let at = |key: &String| names.iter().position(|n| *n == key).unwrap_or(usize::MAX);
+    let mut before: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+    let mut waiting = vec![0usize; names.len()];
+    for order in written {
+        for pair in order.windows(2) {
+            let (from, to) = (at(&pair[0]), at(&pair[1]));
+            if !before[from].contains(&to) {
+                before[from].push(to);
+                waiting[to] += 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(names.len());
+    let mut done = vec![false; names.len()];
+    while out.len() < names.len() {
+        let next = (0..names.len()).find(|&i| !done[i] && waiting[i] == 0)?;
+        done[next] = true;
+        out.push(names[next].clone());
+        for &to in &before[next] {
+            waiting[to] -= 1;
+        }
+    }
+    Some(js_key_order(out))
 }
+
 
 /// Instance field definitions run even without an explicit constructor.
 fn has_field_inits(class: &Class<'_>) -> bool {

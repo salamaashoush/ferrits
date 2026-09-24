@@ -449,8 +449,15 @@ impl<'a> Builder<'a> {
                     let Some(name) = crate::infer::prop_name(&prop.key) else {
                         return err(self.file, o.span, "a computed key is not supported yet in the MIR builder");
                     };
-                    let (rv, fty, fr) =
-                        self.member_of(src.clone(), src_ty, &name, o.span)?;
+                    let (rv, fty, fr) = match self.pattern_target_ty(&prop.value) {
+                        // A union of objects, `IteratorResult` among them, whose
+                        // members each hold the field: read through the tag at
+                        // the type checking gave the name it is bound to.
+                        Some(want) if matches!(src_ty.inner(), Ty::Sum(_) | Ty::Union(_)) => {
+                            self.sum_member(src.clone(), src_ty, &name, &want, o.span)?
+                        }
+                        _ => self.member_of(src.clone(), src_ty, &name, o.span)?,
+                    };
                     let v = self.materialise(rv, fty.clone(), fr);
                     self.bind_pattern(&prop.value, v, &fty, fr)?;
                 }
@@ -546,6 +553,27 @@ impl<'a> Builder<'a> {
                 )
             }
         }
+    }
+
+    /// The type checking gave the name a pattern binds, where it binds one.
+    fn pattern_target_ty(&self, pattern: &BindingPattern<'a>) -> Option<Ty> {
+        match pattern {
+            BindingPattern::BindingIdentifier(id) => self.sym_of(id).map(|s| self.var_ty(s)),
+            BindingPattern::AssignmentPattern(a) => self.pattern_target_ty(&a.left),
+            _ => None,
+        }
+    }
+
+    /// One field of a union every member of which holds it, read through the
+    /// tag and converted to `want`.
+    fn sum_member(&mut self, src: Operand, src_ty: &Ty, name: &str, want: &Ty, span: Span) -> R<(RValue, Ty, Repr)> {
+        let want = want.clone();
+        let target = want.clone();
+        self.dispatch_members(src, src_ty.inner(), want, Repr::F64, span, move |b, value, member| {
+            let held = b.into_temp(RValue::Use(value), member.clone(), Repr::F64);
+            let (rv, t, r) = b.member_of(held, &member, name, span)?;
+            Ok(b.convert(rv, t, r, &target, Repr::F64))
+        })
     }
 
     /// One named field of a value, for a destructuring binding.

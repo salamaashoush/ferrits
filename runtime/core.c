@@ -1213,6 +1213,26 @@ void ts_check_initialized(void *value, TsString *message) {
   tsi_throw_named("TypeError", is_null ? "Cannot read properties of null" : "Cannot read properties of undefined");
 }
 
+// A read through `!`, `x!.p` or `x![k]`, where `x` is not there: node's
+// `TypeError` is the read's, naming the property it was after. The text is
+// built in a buffer the thread keeps, since a key has no length limit and
+// nothing after the throw could free one made here.
+[[noreturn]] void ts_null_read(int32_t is_null, TsString *key);
+[[noreturn]] void ts_null_read(int32_t is_null, TsString *key) {
+  static _Thread_local char *text = NULL;
+  static _Thread_local size_t room = 0;
+  const char *name = tsi_cstr(key);
+  const size_t need = strlen(name) + 64;
+  if (need > room) {
+    char *grown = realloc(text, need);
+    if (!grown) ts_null_assert(is_null);
+    text = grown;
+    room = need;
+  }
+  snprintf(text, room, "Cannot read properties of %s (reading '%s')", is_null ? "null" : "undefined", name);
+  tsi_throw_named("TypeError", text);
+}
+
 // A call through a function the program said is there, `f!()` or
 // `(o.f as F)()`, which is not: node throws off the call rather than off a
 // read, naming the callee.

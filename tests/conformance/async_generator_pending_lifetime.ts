@@ -90,7 +90,7 @@ strictEqual(ignoredEffects, 1);
 let resumedEntries = 0;
 let reentrantFinally = 0;
 let reentrantIterator: AsyncGenerator<number>;
-const reentrantSteps: Promise<{ value: number | undefined; done: boolean }>[] = [];
+const reentrantSteps: Promise<IteratorResult<number>>[] = [];
 async function* reentrant(): AsyncGenerator<number> {
   try {
     await Promise.resolve();

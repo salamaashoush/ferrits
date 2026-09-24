@@ -208,14 +208,19 @@ impl crate::api::Ret for RetCtx<'_, '_> {
 use super::decl::{CONFLICTING_JSON, Flat};
 
 impl<'a> Infer<'a> {
-    /// The current native step layout used by generators, iterators and readers.
-    /// This is not the discriminated TypeScript `IteratorResult<T, TReturn>`:
-    /// native generators currently carry no distinct return-value type.
-    fn native_step_type(&mut self, value: &Ty) -> Ty {
-        Ty::Shape(self.intern_shape(vec![
-            Field { optional: false, name: "value".into(), ty: value.clone().opt(), repr: Repr::F64 },
-            Field { optional: false, name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
-        ]))
+    /// What a step of a generator, an iterator or a reader answers: the
+    /// discriminated `IteratorResult<T, R>` TypeScript declares, the variant
+    /// whose `done` is `false` holding a `T` and the one whose `done` is `true`
+    /// holding the `R` the sequence ended with. A generator here carries no
+    /// return value, so `R` is `unknown` for one and `undefined` for a reader,
+    /// whose `ReadableStreamReadResult` says so.
+    pub(super) fn native_step_type(&mut self, value: &Ty, returned: Ty) -> Ty {
+        let yielded = self.iterator_result_variant(value.clone(), false);
+        let returned = self.iterator_result_variant(returned, true);
+        let mut parts = UnionParts::default();
+        self.collect_member(yielded, &mut parts);
+        self.collect_member(returned, &mut parts);
+        self.assemble_union(Span::default(), parts)
     }
 
     /// Every `Map` and `Set` type a value of this type can hold.
@@ -4375,21 +4380,1492 @@ impl<'a> Infer<'a> {
         Some(Ty::Fn(Box::new(sig.as_value())))
     }
 
+    /// A call through a member, `o.m(...)`: `m` is the member, which is the
+    /// callee as written or the one under a `!` or an `as` around it.
+    fn tc_member_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        m: &'a StaticMemberExpression<'a>,
+        hint: Option<&Ty>,
+    ) -> Ty {
+        // `super.m(...)` above a class over a runtime value: the call is the
+        // value's own, read at the value's type rather than at `super`'s.
+        let mut super_native: Option<Ty> = None;
+        let prop = m.property.name.as_str().to_string();
+        if matches!(&m.object, Expression::Super(_)) {
+            // `super.m(...)` bypasses the vtable and calls the base body.
+            let cls = match self.cur_fn.clone() {
+                Some(FnKey::Method(c, _)) | Some(FnKey::Ctor(c)) => c,
+                _ => {
+                    self.err(m.span, "`super` is only valid inside a class");
+                    return Ty::Error;
+                }
+            };
+            let base = self.a.classes.get(&cls).and_then(|ci| ci.base.clone());
+            match base {
+                Some(base) => {
+                    let Some(sig) = self.a.classes[&base].methods.get(&prop).cloned() else {
+                        self.err(m.span, format!("`{base}` has no method `{prop}`"));
+                        return Ty::Error;
+                    };
+                    self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super` method");
+                    return self.inferred_call_result(&sig);
+                }
+                // Above a class over a runtime value is the value, whose
+                // member is the runtime's on this same pointer.
+                None => match self.a.classes.get(&cls).and_then(|ci| ci.native.clone()) {
+                    Some(native) => super_native = Some(native),
+                    None => {
+                        self.err(m.span, format!("`{cls}` has no base class"));
+                        return Ty::Error;
+                    }
+                },
+            }
+        }
+        // `util.types.isDate(x)`, whose object is a namespace inside a
+        // module rather than a module. The surface is named for the whole
+        // path, so nothing else has to know it is nested, and the chain is
+        // walked rather than one level of it matched: `os.constants` holds
+        // namespaces of its own.
+        if matches!(&m.object, Expression::StaticMemberExpression(_))
+            && self.global_name(&m.object).is_none()
+            && let Some(nested) = self.namespace_of(&m.object)
+        {
+            return self.tc_surface_call(nested, &prop, c, m.span);
+        }
+        if let Some(dep) = self.module_of(&m.object) {
+            // A `const` holding a function is a value in a module slot,
+            // so a call to it is the indirect one any function value
+            // gets. The export list carries no `func` for one, and this
+            // path knew only that, so `Effect.map(...)` read as `map` is
+            // not a function: that is Effect's whole public surface.
+            if let Dep::File(file) = dep
+                && let Some(symbol) = self.exports[file as usize].get(&prop).and_then(|export| export.var)
+            {
+                self.ensure_const_type(symbol);
+            }
+            // A `const` under a generic annotation is a value too, and a
+            // call by name is the function's: the body compiled for this
+            // call rather than the entry compiled at the bounds.
+            if let Dep::File(file) = dep
+                && let Some(g) = self.exports[file as usize].get(&prop).and_then(|e| e.generic_fn.clone())
+                && g.body.is_some()
+                && matches!(g.decl, GenericSyntax::Sig(_) | GenericSyntax::FnType(_))
+            {
+                return self.tc_generic_call(c, &g, hint);
+            }
+            if crate::infer::module_value_fn(&self.a, dep, &prop) {
+                return self.tc_value_call(c, hint);
+            }
+            return self.tc_module_call(dep, &prop, c, m.span, hint);
+        }
+        if let Some(cls) = self.class_value(&m.object) {
+            // A generic static has no signature until this call says what
+            // its parameters are, which is the ordinary generic path.
+            let gkey = format!("{cls}.static.{prop}");
+            if let Some(g) = self.generic_statics.get(&gkey).cloned() {
+                return self.tc_generic_call(c, &g, hint);
+            }
+            let Some(sg) = self.a.static_method(&cls, &prop) else {
+                // A class the compiler synthesised can also be a surface
+                // in the table: `Error` is both, so `Error.isError` has a
+                // line in `src/api/error.rs` and no static method here.
+                // Without this the table half was unreachable, and every
+                // member of it answered "declared but not implemented"
+                // whether or not it was built.
+                if crate::api::find(&cls, &prop).is_some() {
+                    return self.tc_surface_call(&cls, &prop, c, m.span);
+                }
+                return self.static_member_ty(&cls, &prop, m.span);
+            };
+            let what = format!("`{cls}.{prop}`");
+            if c.arguments.len() < sg.min_args || c.arguments.len() > sg.params.len() {
+                self.err(
+                    c.span,
+                    format!("{what} takes {}..{} argument(s)", sg.min_args, sg.params.len()),
+                );
+            }
+            // `sig_result` rather than `sg.ret`: a generator's body
+            // returns nothing and what a call to one answers is the state
+            // machine, exactly as for a free `function*`.
+            let out = self.inferred_call_result(&sg);
+            let picked =
+                self.matching_overload_set(c, &prop, &format!("{cls}.static.{prop}"));
+            let answered =
+                self.tc_call_args_min(c, &sg.params, sg.min_args, out.clone(), &what);
+            // The overload the call matched answers, as an instance
+            // method's does, and the builder reads the implementation's
+            // answer down to it.
+            if let Some(picked) = picked {
+                let narrow = overload_result(&sg, &picked);
+                if narrow != out {
+                    self.record_narrow_result(c.node_id(), c.span, &out, &narrow);
+                    return narrow;
+                }
+            }
+            return answered;
+        }
+        if let Some(g) = self.global_name(&m.object) {
+            // A static a program added, which is the instance case
+            // pointed at `XConstructor` instead of at `X`. Before the
+            // table's own arms, because those are a `match` on the name
+            // with a refusal at the end of each: an extension is not on
+            // any of them, and a name the table already has was skipped
+            // where it was declared.
+            if let Some(key) = self.static_extension_for(&g, &prop, c) {
+                let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
+                let what = format!("`{g}.{prop}`");
+                return self.tc_sig_call(c, &sig, &what);
+            }
+            // The table is the inventory of the whole surface, including
+            // what is declared and not built. Reaching one of those is an
+            // error naming it rather than a member that is silently not
+            // there, which is the difference between a gap and a mystery.
+            if g == "net" && (prop == "connect" || prop == "createConnection") {
+                self.tc_port_host_callback(c, c.span, &prop);
+                return Ty::NetSocket;
+            }
+            if let Some(entry) = crate::api::find(&g, &prop)
+                && let Some(why) = entry.lower.unbuilt(&g, &prop)
+            {
+                self.err(m.span, why);
+                return (entry.ret)(&Ty::Void);
+            }
+            match g.as_str() {
+                // `Object.assign(C.prototype, proto)`, which is how a
+                // program writes members onto a class after declaring
+                // it: each enumerable property of the source becomes a
+                // prototype slot of the class, held once per class and
+                // read by an instance with no member of the name.
+                "Object" if prop == "assign" && self.prototype_target(c).is_some() => {
+                    return self.tc_proto_assign(c);
+                }
+                // `Symbol.for("s")` with the key written out is one
+                // symbol, the registry's, and its type says which: a
+                // `unique symbol` under the spelling `[k]` names a slot
+                // by. The call still runs; only the answer narrows.
+                "Symbol" if prop == "for" && crate::infer::symbol_for_key(c).is_some() => {
+                    let name = crate::infer::symbol_for_key(c).expect("checked");
+                    self.tc_surface_call(&g, &prop, c, m.span);
+                    return Ty::UniqueSym(name);
+                }
+                // What `stringify` takes is any type at all and what it
+                // answers depends on which, so neither half is a line of
+                // table: this checks the argument is a type the walk can
+                // write, and `build.rs` emits the walk.
+                "JSON" if prop == "stringify" => return self.json_stringify(c, m.span),
+                // The same reading `import { dlopen }` reaches, under the
+                // other spelling. What it answers is a record of the
+                // symbols the call wrote, which no signature can describe.
+                "ffi" if prop == "dlopen" => return self.tc_ffi_dlopen(c, m.span),
+                // The members whose whole job is a counter or a label
+                // table come off the table like any other; only the ones
+                // that print their arguments are checked here, because
+                // what console refuses to print is part of its surface.
+                "console"
+                    if crate::api::find("console", &prop).is_some_and(|m| {
+                        matches!(m.lower, crate::api::Lower::Rt(..))
+                    }) =>
+                {
+                    let entry = crate::api::find("console", &prop).expect("checked");
+                    let sg = self.api_signature(entry, &Ty::Void, c.span);
+                    let n = c.arguments.len();
+                    if !sg.variadic && n > sg.params.len() {
+                        self.err(
+                            c.span,
+                            format!(
+                                "`console.{prop}` takes at most {} argument(s), got {n}",
+                                sg.params.len()
+                            ),
+                        );
+                    }
+                    for (arg, want) in c.arguments.iter().zip(&sg.params) {
+                        if let Some(e) = arg.as_expression() {
+                            self.tc_expr(e, Some(want));
+                        }
+                    }
+                    return sg.ret;
+                }
+                "console"
+                    if matches!(
+                        prop.as_str(),
+                        "log" | "error" | "warn" | "info" | "debug" | "dir"
+                            | "group" | "groupCollapsed" | "assert"
+                            | "table"
+                    ) =>
+                {
+                    for arg in &c.arguments {
+                        // A spread prints what it holds, one value an
+                        // element, so what it has to be is a list of them.
+                        if let Argument::SpreadElement(sp) = arg {
+                            let t = self.tc_expr(&sp.argument, None);
+                            if !matches!(t.inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::Error) {
+                                let shown = self.a.show(&t);
+                                self.err(sp.span, format!("a spread of `{shown}` is not an array or a tuple"));
+                            }
+                            continue;
+                        }
+                        if let Some(e) = arg.as_expression() {
+                            let t = self.tc_expr(e, None);
+                            // An array, an object, a tuple and a typed
+                            // array print through the `util.inspect` walk
+                            // `build.rs` emits. What is left here is what
+                            // has no written form yet, and each says so by
+                            // name.
+                            if matches!(t.inner(), Ty::Class(_)) {
+                                self.err(e.span(), format!("console.log cannot print a `{}`", self.a.show(&t)));
+                            }
+                        }
+                    }
+                    return Ty::Void;
+                }
+                // `Array.isArray(x)` is a test whatever `x` is, which is
+                // why it is here rather than in the table: a table member
+                // declares what its parameter is, and this one accepts
+                // every type there is. What it buys is the narrowing, and
+                // that is where the answer is actually used.
+                // Joint Iteration, which is ES2027. It is here rather
+                // than in the table for the reason `Array.of` is: what it
+                // answers is read off the argument's own elements, one
+                // type per position, and a table line declares one
+                // parameter type and one result. A `from` rule would see
+                // the tuple where the argument is annotated as one, and
+                // nothing where it is the array literal nearly every call
+                // writes: TypeScript does not infer a tuple from
+                // `[nums, strs]` either, it gets one because its signature
+                // asks for it, and asking is what this arm does instead.
+                // An enum is its constants and no object, so what these
+                // three would read off the object JavaScript makes of one
+                // is known here: the lists are constants too.
+                "Object"
+                    if matches!(prop.as_str(), "keys" | "values" | "entries")
+                        && c.arguments.len() == 1
+                        && c.arguments[0].as_expression().and_then(|e| self.enum_value(e)).is_some() =>
+                {
+                    let of = c.arguments[0].as_expression().and_then(|e| self.enum_value(e)).expect("tested by the guard");
+                    let held = self.enum_object_value(&of);
+                    return match prop.as_str() {
+                        "keys" => Ty::Array(Box::new(Ty::Str)),
+                        "values" => Ty::Array(Box::new(held)),
+                        _ => {
+                            let parts = vec![Ty::Str, held];
+                            let shape = self.tuple_shape(&parts);
+                            self.a.tuple_shape.insert(parts.clone(), shape);
+                            Ty::Array(Box::new(Ty::Tuple(crate::ty::TupleTy::required(parts))))
+                        }
+                    };
+                }
+                "Iterator" if prop == "zip" || prop == "zipKeyed" => {
+                    return self.tc_zip(c, prop.as_str(), m.span);
+                }
+                "Array" if prop == "isArray" => {
+                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        self.err(c.span, "`Array.isArray` needs an argument");
+                        return Ty::Bool;
+                    };
+                    self.tc_expr(e, None);
+                    return Ty::Bool;
+                }
+                // `[a, b]` written the other way round. It exists in
+                // JavaScript because `new Array(3)` means a length rather
+                // than an element, and here the two are already spelled
+                // apart; what it buys is that a program ported from
+                // somewhere that used it still compiles.
+                "Array" if prop == "of" => {
+                    let mut inferred = match hint.map(Ty::inner) {
+                        Some(Ty::Array(e)) => Some((**e).clone()),
+                        _ => None,
+                    };
+                    for a in &c.arguments {
+                        let Some(e) = a.as_expression() else {
+                            self.err(c.span, "spreading into `Array.of` is not supported");
+                            continue;
+                        };
+                        let t = self.tc_expr(e, inferred.as_ref());
+                        match &inferred {
+                            Some(w) => self.check(e.span(), &t, w),
+                            None => inferred = Some(t),
+                        }
+                    }
+                    let Some(t) = inferred else {
+                        self.err(c.span, "`Array.of` with no arguments needs a type annotation");
+                        return Ty::Array(Box::new(Ty::Num));
+                    };
+                    return Ty::Array(Box::new(t));
+                }
+                "Array" if prop == "from" => {
+                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        self.err(c.span, "`Array.from` needs an argument");
+                        return Ty::Error;
+                    };
+                    let t = self.tc_expr(e, None);
+                    // `Array.from(xs, f)`, whose answer is what *`f`*
+                    // answers rather than what the source holds. The
+                    // second argument used to be read by neither half of
+                    // this compiler, so the map was silently dropped:
+                    // `Array.from([5, 6], (v, i) => v * 100 + i)` came
+                    // back `5,6`.
+                    if let Some(cb) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+                        let value = match t.inner() {
+                            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => (**x).clone(),
+                            Ty::Str => Ty::Str,
+                            Ty::TypedArray(p) => p.elem_ty(),
+                            // The `{ length: n }` form has no values in
+                            // it: node hands the callback `undefined` and
+                            // the index, which is what makes the idiom a
+                            // range rather than a map.
+                            _ => Ty::Undef,
+                        };
+                        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                            vec![value, Ty::Num],
+                            Ty::Never,
+                        )));
+                        let got = self.tc_expr(cb, Some(&want));
+                        let Ty::Fn(f) = got.inner() else {
+                            self.err(
+                                cb.span(),
+                                format!(
+                                    "`Array.from`'s second argument is the map, and this \
+                                     is a `{}`",
+                                    self.a.show(&got)
+                                ),
+                            );
+                            return Ty::Error;
+                        };
+                        if f.params.len() > 2 {
+                            self.err(cb.span(), "`Array.from`'s map takes a value and an index");
+                        }
+                        return Ty::Array(Box::new(f.ret.clone()));
+                    }
+                    return match t.inner() {
+                        Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => Ty::Array(x.clone()),
+                        Ty::Str => Ty::Array(Box::new(Ty::Str)),
+                        // A typed array is an iterable of its element,
+                        // which for every width but the `BigInt64Array`
+                        // pair is a `number`.
+                        Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
+                        // `Array.from({ length: n })`, which is node's
+                        // array-like form and the one a program writes to
+                        // make a row of a fixed size. What it holds is
+                        // whatever the element type turns out to be, which
+                        // the annotation on the left says; there is
+                        // nothing in the argument to read it from.
+                        Ty::Shape(i)
+                            if self.a.shapes[*i as usize].fields.len() == 1
+                                && self.a.shapes[*i as usize].fields[0].name == "length" =>
+                        {
+                            let elem = match hint.map(Ty::inner) {
+                                Some(Ty::Array(x)) => (**x).clone(),
+                                _ => Ty::Num,
+                            };
+                            Ty::Array(Box::new(elem))
+                        }
+                        other => {
+                            self.err(e.span(), format!("`Array.from` cannot take a `{}`", self.a.show(other)));
+                            Ty::Error
+                        }
+                    };
+                }
+                // `ReadableStream.from(iterable)` takes an iterable of
+                // anything and answers a stream of it, which is a chunk
+                // type this compiler would have to be given rather than
+                // read off a source.
+                "ReadableStream" if prop == "from" => {
+                    self.err(
+                        m.span,
+                        "`ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence",
+                    );
+                    return Ty::ReadableStream(Box::new(Ty::TypedArray(crate::ty::Prim::U8)));
+                }
+                // `URL.canParse` and `URL.parse`, which are the two ways
+                // to ask without a `try`. The second answers `null` rather
+                // than throwing, which is what makes it worth having.
+                "URL" if prop == "canParse" || prop == "parse" => {
+                    for i in 0..2 {
+                        if let Some(e) = c.arguments.get(i).and_then(|a| a.as_expression()) {
+                            let got = self.tc_expr(e, Some(&Ty::Str));
+                            self.check(e.span(), &got, &Ty::Str);
+                        }
+                    }
+                    if c.arguments.is_empty() {
+                        self.err(m.span, format!("`URL.{prop}` needs a URL"));
+                    }
+                    if c.arguments.len() > 2 {
+                        self.err(m.span, format!("`URL.{prop}` takes a URL and a base"));
+                    }
+                    return if prop == "canParse" {
+                        Ty::Bool
+                    } else {
+                        Ty::Url.opt_with(crate::ty::Nullish::NULL)
+                    };
+                }
+                // Every `Date` static off the table, so adding one is
+                // a line in `src/api/date.rs` and nothing here.
+                "Date" => {
+                    let Some(entry) = crate::api::find("Date", &prop) else {
+                        self.err(m.span, format!("`Date.{prop}` is not a member of `Date`"));
+                        return Ty::Error;
+                    };
+                    if let Some(why) = entry.lower.unbuilt("Date", &prop) {
+                        self.err(m.span, why);
+                        return Ty::Error;
+                    }
+                    let sg = self.api_signature(entry, &Ty::Void, c.span);
+                    let n = c.arguments.len();
+                    if n < sg.min || (!sg.variadic && n > sg.params.len()) {
+                        self.err(
+                            c.span,
+                            format!(
+                                "`Date.{prop}` takes {}..{} argument(s), got {n}",
+                                sg.min,
+                                sg.params.len()
+                            ),
+                        );
+                    }
+                    for (arg, want) in c.arguments.iter().zip(&sg.params) {
+                        if let Some(e) = arg.as_expression() {
+                            self.tc_expr(e, Some(want));
+                        }
+                    }
+                    return sg.ret;
+                }
+                // The table is the whole of what these are, arity and
+                // lowering together. `Math` used to be two lists that did
+                // not agree: `log10` was declared as an intrinsic and
+                // refused here, because this one had never heard of it.
+                // Anything else with a static half joins by being declared,
+                // rather than by growing an arm of its own here.
+                other if crate::api::has_surface(other) => {
+                    // The table is the whole of what these are, arity and
+                    // lowering together. `Math` used to be two lists that
+                    // did not agree: `log10` was declared as an intrinsic
+                    // and refused here, because this one had never heard
+                    // of it. Anything else with a static half joins by
+                    // being declared, rather than by growing an arm of its
+                    // own here.
+                    return self.tc_surface_call(other, &prop, c, m.span);
+                }
+                _ => {}
+            }
+        }
+        // A method that answers its receiver passes the position's own
+        // hint down to it: `xs.fill(0)` is whatever `xs` is, so
+        // `const xs: number[] = new Array(n).fill(0)` has the annotation
+        // in hand where `new Array` needs it.
+        let recv_hint = if crate::api::returns_self(&prop) { hint } else { None };
+        let obj = match super_native {
+            Some(native) => native,
+            None => self.tc_expr(&m.object, recv_hint),
+        };
+        let opt_call = m.optional || c.optional;
+        if obj.is_opt() && !matches!(obj, Ty::Null | Ty::Undef) && !opt_call {
+            self.err(m.span, format!("`{}` may be null; use `?.` or narrow it", self.a.show(&obj)));
+        }
+        // `a?.m()` is typed as it is where it runs, on the value that is
+        // there: the `undefined` of a chain that stopped is the whole
+        // chain's, and its `ChainExpression` is what adds it.
+        let recv = Self::member_receiver(&self.a, obj.widen_lits().inner().clone(), &prop);
+        // A receiver an error has already been reported for. Saying so
+        // again at every use is how one undefined name produced four
+        // errors, three of them about the recovery type rather than about
+        // anything the program wrote.
+        if matches!(recv, Ty::Never | Ty::Error) {
+            for a in &c.arguments {
+                if let Some(e) = a.as_expression() {
+                    self.tc_expr(e, None);
+                }
+            }
+            return recv;
+        }
+
+        // Methods whose result type comes from a callback have to type the
+        // callback first, so they are not in the signature table.
+        if let Ty::Array(elem) = &recv {
+            let e = (**elem).clone();
+            match prop.as_str() {
+                "map" => {
+                    // What the call is being read as decides what the
+                    // callback answers. Without it a callback returning
+                    // one of two shapes builds a union, and an array of a
+                    // union is a payload of tagged cells where an array of
+                    // the wider shape is a payload of pointers: sound to
+                    // assign in TypeScript and a different thing at run
+                    // time. With it the literal is built at the wider
+                    // layout in the first place and there is no union.
+                    let want = hint
+                        .and_then(|h| h.inner().clone().into_elem())
+                        .unwrap_or(Ty::Never);
+                    // The array itself is the third parameter, which is
+                    // node's own signature and which a callback declaring
+                    // one reads. The loop passes it only where the
+                    // callback declared it, so nothing costs an argument
+                    // for a parameter it does not have.
+                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![e, Ty::Num, recv.clone()],
+                        want,
+                    )));
+                    let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        self.err(c.span, "`map` needs a callback");
+                        return Ty::Error;
+                    };
+                    let got = self.tc_expr(cb, Some(&hint));
+                    let Ty::Fn(f) = got.inner() else {
+                        self.err(cb.span(), "`map` needs a function");
+                        return Ty::Error;
+                    };
+                    return Ty::Array(Box::new(f.ret.clone()));
+                }
+                "reduce" => {
+                    let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                        self.err(c.span, "`reduce` needs an initial value here");
+                        return Ty::Error;
+                    };
+                    let acc = self.tc_expr(init, None);
+                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![acc.clone(), e, Ty::Num, recv.clone()],
+                        acc.clone(),
+                    )));
+                    if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                        let got = self.tc_expr(cb, Some(&hint));
+                        self.check_assign(cb.span(), &got, &hint);
+                    }
+                    return acc;
+                }
+                "reduceRight" => {
+                    let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                        self.err(c.span, "`reduceRight` needs an initial value here");
+                        return Ty::Error;
+                    };
+                    let acc = self.tc_expr(init, None);
+                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![acc.clone(), e, Ty::Num, recv.clone()],
+                        acc.clone(),
+                    )));
+                    if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                        let got = self.tc_expr(cb, Some(&hint));
+                        self.check_assign(cb.span(), &got, &hint);
+                    }
+                    return acc;
+                }
+                "find" | "findLast" => {
+                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![e.clone(), Ty::Num, recv.clone()],
+                        Ty::Bool,
+                    )));
+                    if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                        let got = self.tc_expr(cb, Some(&hint));
+                        self.check_assign(cb.span(), &got, &hint);
+                    }
+                    return e.opt();
+                }
+                // The callback decides what comes out, and `flatMap`
+                // flattens one level of it. TypeScript's own signature
+                // takes `U | U[]`, and both are answered here: which of
+                // them was written is what the callback's return type
+                // says, so the flatten is decided at compile time and
+                // there is no test at run time.
+                "flatMap" => {
+                    let want = hint
+                        .and_then(|h| h.inner().clone().into_elem())
+                        .unwrap_or(Ty::Never);
+                    let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![e, Ty::Num, recv.clone()],
+                        want,
+                    )));
+                    let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        self.err(c.span, "`flatMap` needs a callback");
+                        return Ty::Error;
+                    };
+                    let got = self.tc_expr(cb, Some(&cbh));
+                    let Ty::Fn(f) = got.inner() else {
+                        self.err(cb.span(), "`flatMap` needs a function");
+                        return Ty::Error;
+                    };
+                    return match f.ret.inner() {
+                        Ty::Array(inner) => Ty::Array(inner.clone()),
+                        other => Ty::Array(Box::new(other.clone())),
+                    };
+                }
+                // The depth has to be written out, because it is what the
+                // result type is: `flat()` of a `T[][]` is a `T[]` and
+                // `flat(2)` of a `T[][][]` is the same `T[]`, and a depth
+                // computed at run time would leave the answer unspellable.
+                "flat" => {
+                    // Read off the syntax rather than off the type,
+                    // because the depth *is* the result type here: a
+                    // number arrived at by arithmetic would leave the
+                    // answer unspellable, so it has to be written out.
+                    let depth = match c.arguments.first().and_then(|a| a.as_expression()) {
+                        None => 1i64,
+                        Some(Expression::NumericLiteral(n)) => n.value as i64,
+                        Some(Expression::Identifier(id)) if id.name == "Infinity" => i64::MAX,
+                        Some(d) => {
+                            self.tc_expr(d, None);
+                            self.err(
+                                d.span(),
+                                "`flat` here needs its depth written out as a number \
+                                 or `Infinity`: what it flattens to is what the depth says",
+                            );
+                            1
+                        }
+                    };
+                    let mut out = Ty::Array(Box::new(e));
+                    for _ in 0..depth {
+                        match out.inner().clone().into_elem() {
+                            Some(inner @ Ty::Array(_)) => out = inner,
+                            Some(_) | None => break,
+                        }
+                    }
+                    return out;
+                }
+                // Two numbers and then elements, which is not a shape one
+                // line of the table can spell.
+                "splice" | "toSpliced" => {
+                    for i in 0..2 {
+                        let Some(a) = c.arguments.get(i).and_then(|a| a.as_expression())
+                        else {
+                            continue;
+                        };
+                        let t = self.tc_expr(a, Some(&Ty::Num));
+                        self.check_assign(a.span(), &t, &Ty::Num);
+                    }
+                    if c.arguments.is_empty() {
+                        self.err(c.span, format!("`{prop}` needs a start index"));
+                    }
+                    for a in c.arguments.iter().skip(2) {
+                        let Some(a) = a.as_expression() else { continue };
+                        let t = self.tc_expr(a, Some(&e));
+                        self.check_assign(a.span(), &t, &e);
+                    }
+                    // `splice` answers what it took out and `toSpliced`
+                    // answers the array it did not change.
+                    return Ty::Array(Box::new(e));
+                }
+                _ => {}
+            }
+        }
+
+        // The four iterator helpers whose result comes from a callback,
+        // which is the same reason the array ones are here rather than in
+        // the table. `filter`, `take`, `drop`, `toArray`, `forEach`,
+        // `some` and `every` say what they answer from the receiver alone
+        // and are lines in `src/api/iterator.rs`.
+        if let Ty::Iter(elem) = &recv {
+            let e = (**elem).clone();
+            match prop.as_str() {
+                "map" => {
+                    let want = match hint.map(crate::api::elem_of) {
+                        Some(t) if t != Ty::Num => t,
+                        _ => Ty::Never,
+                    };
+                    let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
+                    let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        self.err(c.span, "`map` needs a callback");
+                        return Ty::Error;
+                    };
+                    let got = self.tc_expr(cb, Some(&cbh));
+                    let Ty::Fn(f) = got.inner() else {
+                        self.err(cb.span(), "`map` needs a function");
+                        return Ty::Error;
+                    };
+                    return Ty::Iter(Box::new(f.ret.clone()));
+                }
+                // One level, exactly as the array one flattens: a callback
+                // answering `U[]` is flattened and one answering `U` is
+                // not, and which of the two it wrote is what decides it.
+                "flatMap" => {
+                    let want = match hint.map(crate::api::elem_of) {
+                        Some(t) if t != Ty::Num => t,
+                        _ => Ty::Never,
+                    };
+                    let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
+                    let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        self.err(c.span, "`flatMap` needs a callback");
+                        return Ty::Error;
+                    };
+                    let got = self.tc_expr(cb, Some(&cbh));
+                    let Ty::Fn(f) = got.inner() else {
+                        self.err(cb.span(), "`flatMap` needs a function");
+                        return Ty::Error;
+                    };
+                    return match f.ret.inner() {
+                        Ty::Array(inner) => Ty::Iter(inner.clone()),
+                        other => Ty::Iter(Box::new(other.clone())),
+                    };
+                }
+                "reduce" => {
+                    let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                        self.err(c.span, "`reduce` needs an initial value here");
+                        return Ty::Error;
+                    };
+                    let acc = self.tc_expr(init, None);
+                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![acc.clone(), e, Ty::Num],
+                        acc.clone(),
+                    )));
+                    if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                        let got = self.tc_expr(cb, Some(&hint));
+                        self.check_assign(cb.span(), &got, &hint);
+                    }
+                    return acc;
+                }
+                "find" => {
+                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![e.clone(), Ty::Num],
+                        Ty::Bool,
+                    )));
+                    if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                        let got = self.tc_expr(cb, Some(&hint));
+                        self.check_assign(cb.span(), &got, &hint);
+                    }
+                    return e.opt();
+                }
+                _ => {}
+            }
+        }
+
+        // A typed array's element is a `number` whatever its width, so
+        // every callback method it has can be spelled in the table except
+        // these two: an accumulator is the callback's to decide and no
+        // signature can say what it will be.
+        if let Ty::TypedArray(p) = &recv
+            && matches!(prop.as_str(), "reduce" | "reduceRight")
+        {
+            let e = p.elem_ty();
+            let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
+                self.err(c.span, format!("`{prop}` needs an initial value here"));
+                return Ty::Error;
+            };
+            let acc = self.tc_expr(init, None);
+            let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                vec![acc.clone(), e, Ty::Num],
+                acc.clone(),
+            )));
+            if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(cb, Some(&hint));
+                self.check_assign(cb.span(), &got, &hint);
+            }
+            return acc;
+        }
+
+        // `p.then(f)` is `await` through a different door: it becomes a
+        // task that awaits `p` and calls `f`, so there is one suspension
+        // mechanism rather than two. The chained promise is the task's own.
+        if let Ty::Promise(v) = &recv {
+            let value = (**v).clone();
+            if prop == "then" {
+                // A promise that settles with nothing hands its callback
+                // nothing. Offering the parameter anyway made the lambda
+                // take a `void`, which is not a value and not a parameter
+                // LLVM has: `p.then(() => {})` over a `Promise<void>`
+                // emitted a module that did not verify.
+                let params =
+                    if value == Ty::Void { Vec::new() } else { vec![value.clone()] };
+                // `Never` in the hint's result, which is how a position
+                // asks for the body's own answer rather than imposing one.
+                // `Void` was imposing it: `p.then((s) => s.toUpperCase())`
+                // came back a `Promise<void>` whatever the body returned,
+                // and the chained promise then awaited to nothing.
+                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Never)));
+                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                    self.err(m.span, "`then` takes a callback");
+                    return Ty::Error;
+                };
+                if c.arguments.len() > 1 {
+                    self.err(
+                        m.span,
+                        "`then` with a second callback is not supported; use `.catch(...)` after it, which is the same thing and reads better",
+                    );
+                    return Ty::Error;
+                }
+                let got = self.tc_expr(e, Some(&cb));
+                let Ty::Fn(f) = got.inner() else {
+                    self.err(e.span(), format!("`then` takes a function, found `{}`", self.a.show(&got)));
+                    return Ty::Error;
+                };
+                if f.params.len() > 1 {
+                    self.err(e.span(), "`then`'s callback takes one argument");
+                }
+                if value == Ty::Void && !f.params.is_empty() {
+                    self.err(
+                        e.span(),
+                        "`then`'s callback takes no argument here: the promise \
+                         settles with nothing",
+                    );
+                }
+                if let Some(want) = f.params.first()
+                    && !self.compatible(&value, want)
+                {
+                    self.err(
+                        e.span(),
+                        format!("`then`'s callback takes `{}`, but the promise settles with `{value}`", self.a.show(want)),
+                    );
+                }
+                // A callback answering with a promise *chains*: the
+                // promise `then` hands back adopts it rather than settling
+                // with it, so `p.then(step).then(step)` is a
+                // `Promise<number>` at every link where `step` answers
+                // one. Without the flattening the second link was handed a
+                // `Promise<number>` where its parameter said `number`, and
+                // `step(1).then(step).then(step)` did not compile.
+                let ret = match f.ret.inner() {
+                    Ty::Promise(r) => (**r).clone(),
+                    _ => f.ret.clone(),
+                };
+                return Ty::Promise(Box::new(ret));
+            }
+            if prop == "catch" {
+                // `Never` asks for the handler's own answer, as `then`'s
+                // hint does: the promise `catch` hands back settles with
+                // either, so the handler's type is half of it rather
+                // than something the promise's type constrains.
+                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                    vec![Ty::Class("Error".into())],
+                    Ty::Never,
+                )));
+                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                    self.err(m.span, "`catch` takes a handler");
+                    return Ty::Error;
+                };
+                let got = self.tc_expr(e, Some(&cb));
+                let Ty::Fn(f) = got.inner() else {
+                    self.err(e.span(), format!("`catch` takes a function, found `{}`", self.a.show(&got)));
+                    return Ty::Error;
+                };
+                if f.params.len() > 1 {
+                    self.err(e.span(), "`catch`'s handler takes one argument");
+                }
+                // TypeScript answers `Promise<T | U>` here. A union of two
+                // unrelated types has no single representation, so the
+                // handler has to answer with something the promise could
+                // already have settled with, and a mismatch is named.
+                //
+                // A handler answering with nothing used to be let through,
+                // which is how `p.catch(() => {})` on a `Promise<number>`
+                // compiled: the reaction then read a double the handler had
+                // never written and trapped on it. Where the promise itself
+                // settles with nothing there is nothing to answer with and
+                // `compatible` says so, so this needs no exception for it.
+                // A promise that can never fulfil has no value to union
+                // with, and `never | R` is `R`: `Promise.reject(e)` is a
+                // `Promise<never>` and `.catch(() => 1)` is a
+                // `Promise<number>` here as it is in tsc. Comparing the
+                // two instead reported a union with no representation,
+                // which is the right answer for two real types and the
+                // wrong one for the empty one.
+                // A handler answering with a promise chains, exactly as
+                // `then`'s callback does: the promise `catch` hands back
+                // adopts it rather than settling with it.
+                let ret = match f.ret.inner() {
+                    Ty::Promise(r) => (**r).clone(),
+                    _ => f.ret.clone(),
+                };
+                if value == Ty::Never {
+                    return Ty::Promise(Box::new(ret));
+                }
+                if ret != f.ret && self.compatible(&ret, &value) {
+                    return Ty::Promise(Box::new(value));
+                }
+                // Otherwise the answer is either, which is `T | U` as tsc
+                // has it: the reaction converts whichever path ran into
+                // the union. A handler that answers nothing answers
+                // `undefined`, so `p.catch(() => {})`, the usual way to
+                // swallow a failure, is `T | undefined`.
+                if !(value == Ty::Void && f.ret == Ty::Void) && !self.compatible(&f.ret, &value) {
+                    let undefined = |t: &Ty| if *t == Ty::Void { Ty::Undef } else { t.clone() };
+                    let mut parts = super::UnionParts::default();
+                    self.collect_member(undefined(&value), &mut parts);
+                    self.collect_member(undefined(&f.ret), &mut parts);
+                    let joined = self.assemble_union(e.span(), parts);
+                    return Ty::Promise(Box::new(joined));
+                }
+                if !self.compatible(&f.ret, &value) {
+                    let ret = f.ret.clone();
+                    self.err(
+                        e.span(),
+                        format!(
+                            "`catch`'s handler answers with `{ret}`, but the promise settles with `{value}`"
+                        ),
+                    );
+                }
+                return Ty::Promise(Box::new(value));
+            }
+            if prop == "finally" {
+                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
+                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                    self.err(m.span, "`finally` takes a callback");
+                    return Ty::Error;
+                };
+                let got = self.tc_expr(e, Some(&cb));
+                let Ty::Fn(f) = got.inner() else {
+                    self.err(e.span(), format!("`finally` takes a function, found `{}`", self.a.show(&got)));
+                    return Ty::Error;
+                };
+                if !f.params.is_empty() {
+                    self.err(e.span(), "`finally`'s callback takes no arguments");
+                }
+                return Ty::Promise(Box::new(value));
+            }
+        }
+
+        // Only the two names these arms answer. A signal also has a
+        // listener, and that one is in `src/api/signal.rs` because an
+        // event's listener signature is looked up by surface; a guard on
+        // the receiver alone swallowed it before the table was reached.
+        if matches!(recv, Ty::Controller | Ty::Signal)
+            && matches!(prop.as_str(), "abort" | "throwIfAborted")
+        {
+            return self.tc_abort_method(&recv, &prop, c, m.span);
+        }
+
+        if let Ty::Group(t) = &recv {
+            let elem = (**t).clone();
+            match prop.as_str() {
+                "spawn" => {
+                    // A thunk rather than a promise, so the group is what
+                    // decides when the work starts. It starts it now,
+                    // because calling an async function runs it to its
+                    // first suspension point and that is what everything
+                    // else here does.
+                    let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![],
+                        Ty::Promise(Box::new(elem)),
+                    )));
+                    match c.arguments.first().and_then(|a| a.as_expression()) {
+                        Some(e) => {
+                            let got = self.tc_expr(e, Some(&want));
+                            self.check_assign(e.span(), &got, &want);
+                        }
+                        None => self.err(m.span, "`spawn` needs a function to run"),
+                    }
+                    return Ty::Void;
+                }
+                "collect" => {
+                    if !c.arguments.is_empty() {
+                        self.err(m.span, "`collect` takes no arguments");
+                    }
+                    return Ty::Promise(Box::new(Ty::Array(Box::new(elem))));
+                }
+                _ => {
+                    self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
+                || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
+                    return Ty::Error;
+                }
+            }
+        }
+
+        // The same `{ value, done }` an async generator's `next()`
+        // answers, because it is the same question: one more or the end.
+        if let Ty::StreamReader(t) = &recv
+            && prop == "read"
+        {
+            if !c.arguments.is_empty() {
+                self.err(
+                    m.span,
+                    "`read` with a view is the BYOB reader, which is not built yet",
+                );
+            }
+            let step = self.native_step_type(t, Ty::Undef);
+            return Ty::Promise(Box::new(step));
+        }
+
+        if let Ty::ReadableStream(t) = &recv
+            && prop == "getReader" && !c.arguments.is_empty()
+        {
+            self.err(
+                m.span,
+                "`getReader({ mode: \"byob\" })` is the BYOB reader, which is not built yet: `read(view)` answers a view over the caller's own buffer, and that is the aliasing question `subarray` also waits on",
+            );
+            return Ty::StreamReader(t.clone());
+        }
+
+        // `pipeThrough` is the one member of a stream whose answer depends
+        // on its argument rather than on its receiver, so the table cannot
+        // spell it: `ReadableStream<In>` through a `TransformStream<In,
+        // Out>` is a `ReadableStream<Out>`, and the encoding streams are
+        // transforms whose two halves differ.
+        if let Ty::ReadableStream(t) = &recv
+            && prop == "pipeThrough"
+        {
+            let elem = (**t).clone();
+            let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                self.err(m.span, "`pipeThrough` needs a transform to pipe through");
+                return Ty::ReadableStream(Box::new(elem));
+            };
+            let got = self.tc_expr(e, None);
+            let (takes, gives) = match got.inner() {
+                Ty::TransformStream(..) | Ty::TextDecoderStream | Ty::TextEncoderStream => {
+                    (crate::api::in_of(&got), crate::api::out_of(&got))
+                }
+                other => {
+                    self.err(
+                        e.span(),
+                        format!("`pipeThrough` takes a `TransformStream`, a `TextDecoderStream` or a `TextEncoderStream`; this is a {}", self.a.show(other)),
+                    );
+                    return Ty::ReadableStream(Box::new(elem));
+                }
+            };
+            if takes != elem {
+                self.err(
+                    e.span(),
+                    format!("this transform takes a {takes} and the stream carries a {}", self.a.show(&elem)),
+                );
+            }
+            if c.arguments.len() > 1 {
+                self.err(m.span, "`pipeThrough` takes a transform and its options, and the options are not built yet");
+            }
+            return Ty::ReadableStream(Box::new(gives));
+        }
+
+        // `decode(bytes, { stream: true })`. The option is read off the
+        // literal at the call site, exactly as the constructor's two are,
+        // so the second argument is an object here rather than the flag it
+        // becomes.
+        if recv == Ty::TextDecoder && prop == "decode" {
+            if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
+                let want = Ty::TypedArray(crate::ty::Prim::U8);
+                let got = self.tc_expr(e, Some(&want));
+                self.check(e.span(), &got, &want);
+            }
+            if let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.check_flag_options(e, &["stream"], "decode");
+            }
+            if c.arguments.len() > 2 {
+                self.err(m.span, "`decode` takes bytes and its options, and nothing after them");
+            }
+            return Ty::Str;
+        }
+
+        // `db.function(name[, options], fn)`, whose callback's arity is
+        // what the registration declares and so cannot be a table line.
+        if recv.inner() == &Ty::Database && prop == "function" {
+            return self.tc_sqlite_function(c, m.span);
+        }
+        if recv.inner() == &Ty::Database && prop == "aggregate" {
+            return self.tc_sqlite_aggregate(c, m.span);
+        }
+        // The two that read a signature literal, which is `dlopen`'s
+        // reading under other names.
+        if recv.inner() == &Ty::Library && matches!(prop.as_str(), "getFunctions") {
+            return self.tc_ffi_functions(c, m.span, false);
+        }
+        if recv.inner() == &Ty::Library && matches!(prop.as_str(), "getFunction") {
+            return self.tc_ffi_functions(c, m.span, true);
+        }
+        if recv.inner() == &Ty::Library && prop == "registerCallback" {
+            return self.tc_ffi_callback(c, m.span);
+        }
+        if let Ty::AsyncGen(t) | Ty::Gen(t) | Ty::Iter(t) = &recv {
+            if prop == "next" {
+                if !matches!(recv, Ty::Iter(_)) && !c.arguments.is_empty() {
+                    self.err(m.span, "`next` with an argument is not supported: nothing here reads what a `yield` is sent");
+                }
+                let step = self.native_step_type(t, Ty::Undef);
+                return if matches!(recv, Ty::AsyncGen(_)) {
+                    Ty::Promise(Box::new(step))
+                } else {
+                    step
+                };
+            }
+            // Iterator helpers are resolved by the common method table below.
+            if !matches!(recv, Ty::Iter(_)) || crate::api::method(&recv, &prop).is_none() {
+                self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
+                || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
+                return Ty::Error;
+            }
+        }
+        // A pattern's own members, and the string members that take one.
+        // They are not in the table because what they lower to is the
+        // matcher emitted for that pattern rather than a helper with the
+        // arguments rearranged, and because `replace` means two different
+        // things depending on whether its first argument is a pattern.
+        if let Some(t) = self.tc_regex_call(&recv, &prop, c, m.span) {
+            return t;
+        }
+        // A listener's signature is decided by the event name written at
+        // the call, so it cannot come from the member's declared
+        // parameters the way every other callback's does: `data` is handed
+        // bytes and `close` is handed nothing, and one line of table
+        // cannot say both.
+        // Node's five spellings of two operations: `addListener` is `on`
+        // and `removeListener` is `off`, which node documents as aliases
+        // and programs use interchangeably.
+        if matches!(
+            prop.as_str(),
+            "on" | "once"
+                | "off"
+                | "addListener"
+                | "removeListener"
+                | "addEventListener"
+                | "removeEventListener"
+        )
+            && let Some(surface) = crate::api::surface_of(&recv) {
+                let dom = crate::api::event::is_dom_method(&prop);
+                if !crate::api::event::names_on(surface, dom).is_empty() {
+                    return self.tc_listener(surface, &recv, c, &prop, m.span);
+                }
+            }
+        // `listen(port[, host][, callback])`, whose second argument is
+        // either. One line of table cannot declare a parameter that is a
+        // string or a function without making it a union, which would then
+        // accept a string where the callback belongs.
+        if prop == "listen"
+            && matches!(recv.inner(), Ty::NetServer | Ty::HttpServer)
+        {
+            return self.tc_net_listen(&recv, c, m.span);
+        }
+        // `wasi.start(m)` names a module rather than passing a value, so
+        // its argument has no type to check against: what it has to be is
+        // a namespace import of a `.wasm` file, and that is a question
+        // about the specifier.
+        if recv.inner() == &Ty::Wasi && matches!(prop.as_str(), "start" | "initialize") {
+            let want = if prop == "start" { "_start" } else { "_initialize" };
+            match c.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => match self.module_of(e) {
+                    Some(Dep::Wasm(w)) => {
+                        let inst = &self.a.wasm[w as usize];
+                        let path = inst.path.clone();
+                        // A component exports `wasi:cli/run`, which is
+                        // what `start` calls; it has no reactor half.
+                        if inst.entry.is_some() {
+                            if want != "_start" {
+                                self.err(m.span, format!("{path} is a command component, which has a `run` and no `_initialize`"));
+                            }
+                        } else if inst.module.export(want).is_none() {
+                            self.err(m.span, format!("{path} exports no `{want}`"));
+                        }
+                    }
+                    _ => self.err(
+                        e.span(),
+                        format!("`{prop}` takes a `.wasm` module imported as a namespace"),
+                    ),
+                },
+                None => self.err(c.span, format!("`{prop}` needs the module to run")),
+            }
+            return Ty::Void;
+        }
+        // `wasi.handle(m, request)` names a component the same way, and
+        // takes one ordinary argument after it.
+        if recv.inner() == &Ty::Wasi && prop == "handle" {
+            match c.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => match self.module_of(e) {
+                    Some(Dep::Wasm(w)) => {
+                        let inst = &self.a.wasm[w as usize];
+                        if !matches!(&inst.entry, Some(en) if en.kind == crate::wasm::EntryKind::Handle) {
+                            self.err(m.span, format!("{} exports no `wasi:http/handler`", inst.path));
+                        }
+                    }
+                    _ => self.err(e.span(), "`handle` takes a `.wasm` component imported as a namespace"),
+                },
+                None => self.err(c.span, "`handle` needs the component and the request"),
+            }
+            match c.arguments.get(1).and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let got = self.tc_expr(e, Some(&Ty::Request));
+                    if got.inner() != &Ty::Request && got != Ty::Error {
+                        self.err(e.span(), format!("`handle` takes a `Request`; this is a {}", self.a.show(&got)));
+                    }
+                }
+                None => self.err(c.span, "`handle` needs the request to hand the component"),
+            }
+            return Ty::Promise(Box::new(Ty::Response));
+        }
+        // Every receiver surface is in the table now, so this is the only
+        // place a method's signature comes from. A type the table does not
+        // name falls through to the arms below, which is where the
+        // iterator, generator, promise and group methods still are.
+        if let Some(member) = crate::api::method(&recv, &prop) {
+            let sg = self.api_signature(member, &recv, c.span);
+            // A member with a `from` rule declares `_`, which is `void`:
+            // what it answers is what the rule computes. The static half
+            // and the module half both consult this and the method half
+            // did not, so `socket.address()` typed as `void`.
+            if let Some(t) = self.ret_rule_on(member, c, &recv) {
+                return t;
+            }
+            let n = c.arguments.len();
+            if n < sg.min || (!sg.variadic && n > sg.params.len()) {
+                self.err(
+                    c.span,
+                    format!("`{prop}` takes {}..{} argument(s), got {n}", sg.min, sg.params.len()),
+                );
+            }
+            // `f.call(this, ...)` and `f.apply(this, args)` drop the
+            // receiver: a function value here is a code pointer and an
+            // environment, with no slot for one. So the `this` written
+            // there is the one place a `function` expression's own `this`
+            // may be named, nothing being able to observe which value it
+            // was. Every other reading of it there stays refused.
+            let drops_this = matches!(prop.as_str(), "call" | "apply")
+                && matches!(recv.inner(), Ty::Fn(_));
+            for (i, arg) in c.arguments.iter().enumerate() {
+                let Some(e) = arg.as_expression() else { continue };
+                let prev = std::mem::replace(&mut self.this_dropped, drops_this && i == 0);
+                match sg.params.get(i) {
+                    // A `_` parameter is the table saying it has nothing
+                    // true to write in that position, which is what a
+                    // member whose lowering reads the argument's own type
+                    // declares: `res.end` takes a string or bytes and
+                    // `writeHead` a reason or an object. The other two
+                    // paths already read it this way.
+                    Some(want) if *want == Ty::Void => {
+                        self.tc_expr(e, None);
+                    }
+                    Some(want) => {
+                        let got = self.tc_expr(e, Some(want));
+                        self.check_assign(e.span(), &got, want);
+                    }
+                    // Past the declared parameters, which is where a
+                    // variadic member's arguments live. They still have to
+                    // be typed: `build.rs` reads the type of each to decide
+                    // how to write it, and one nobody typed is a literal
+                    // with no layout. The last declared parameter is what
+                    // they are, which is what makes `push` over a set of
+                    // string literals accept one.
+                    None => {
+                        let want = sg.params.last().cloned();
+                        let got = self.tc_expr(e, want.as_ref());
+                        if let Some(w) = &want {
+                            self.check_assign(e.span(), &got, w);
+                        }
+                    }
+                }
+                self.this_dropped = prev;
+            }
+            return sg.ret;
+        }
+
+        // A member the *program* added to that surface, which is the same
+        // lookup one rung down: the table first, so a built member wins a
+        // name a program also declared, and a program that declared one
+        // anyway was refused where it declared it. `extend.rs` has the
+        // whole mechanism.
+        if let Some(key) = self.extension_for(&recv, &prop, c) {
+            let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
+            let what = format!("`{}.{prop}`", self.a.show(&recv));
+            let t = self.tc_sig_call(c, &sig, &what);
+            return t;
+        }
+
+        // A field holding a C function, which `dlopen` is what puts there.
+        // It is not a method and not a closure: the signature travels on
+        // the field's own type, so this is the one call form whose
+        // parameter types are C's rather than TypeScript's.
+        if let Some(sig) = self.foreign_field(&recv, &prop) {
+            return self.tc_foreign_call(c, &sig, c.span);
+        }
+        if let Ty::Class(class) = &recv
+            && !self.a.class_member_visible(class, &prop)
+        {
+            self.err(m.span, format!("`{class}` has no property `{prop}`"));
+            return Ty::Error;
+        }
+        // A field holding a function is callable through the property that
+        // names it. It is not a method: there is no receiver, and the call
+        // goes through the closure the field holds.
+        // A test that decided which member a field holds is what makes
+        // the call legal. `typeof def.valueParser === "function"` proves
+        // the function half of a union the layout still declares both
+        // halves of, so the narrowed type of the path is asked before the
+        // declaration.
+        let proved = self
+            .member_key(m)
+            .and_then(|k| self.narrowed.get(&k).cloned())
+            .and_then(|t| match t.inner() {
+                Ty::Fn(f) => Some((f.clone(), t.is_opt())),
+                _ => None,
+            });
+        if let Some((ft, declared_opt)) = proved.or_else(|| self.callable_field(&recv, &prop)) {
+            if ft.construct && !ft.callable_constructor {
+                self.err(c.span, "a constructor must be invoked with `new`");
+                return Ty::Error;
+            }
+            // A test that ruled the field's `undefined` out is what makes
+            // the call legal, so what decides is the narrowed type of the
+            // path rather than what the layout declares. Reading only the
+            // declaration meant `if (c.f === undefined) return;` did not
+            // let `c.f()` through.
+            let optional = match self.member_key(m).and_then(|k| self.narrowed.get(&k)) {
+                Some(t) => t.nullish().is_some_and(|n| n.undef),
+                None => declared_opt,
+            };
+            // A rest parameter takes everything past the fixed ones, so
+            // the check is the same one a call through a named function
+            // makes. Checking argument against parameter by position
+            // instead read `p.f("x", "y")` on a
+            // `(...args: string[]) => number` as one `string` too many
+            // and the first as a `string[]`, which is what
+            // `Pipeable.pipe` is.
+            let what = format!("`{prop}`");
+            self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, &what);
+            // A field that may not hold a function has to be called with
+            // `?.()`, and then the answer may be `undefined` too.
+            if optional && !c.optional {
+                self.err(c.span, format!("`{prop}` may be undefined; call it with `?.()`"));
+            }
+            // The signature the call matched, which is what it answers.
+            // The same rule a call through a local makes, said here
+            // because a field holding an overload set is reached by a
+            // path of its own: `box.f(2, 3)` answered the widest and
+            // `* 2` on it had a sum where a number was.
+            let mut out = ft.ret.clone();
+            if let Some(set) = ft.overloads
+                && let Ok(Some((i, inst))) = self.overload_call_fits(c, set, None)
+            {
+                let answer = match inst {
+                    Some(inst) => Some(inst.ret),
+                    None => self.a.fn_sets.get(set as usize).and_then(|s| s.get(i)).map(|o| o.ret.clone()),
+                };
+                if let Some(answer) = answer
+                    && answer != ft.ret
+                {
+                    out = answer;
+                    self.record_narrow_result(c.node_id(), c.span, &ft.ret, &out);
+                }
+            }
+            return if optional { out.opt() } else { out };
+        }
+
+        // A method on an object the addon made, whose signature is its
+        // declaration's. The same call the wrapper for a free export is,
+        // with the receiver handed over as `this`.
+        if let Ty::Addon(cname) = &recv {
+            let cname = cname.clone();
+            let own = self.a.addon_classes.clone();
+            let Some(mut sig) =
+                self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
+            else {
+                self.err(m.span, format!("`{cname}` has no method `{prop}`"));
+                return Ty::Error;
+            };
+            for p in sig.params.iter_mut() {
+                *p = crate::infer::decl::addon_ty(p, &own);
+            }
+            sig.ret = crate::infer::decl::addon_ty(&sig.ret, &own);
+            let what = format!("`{cname}.{prop}`");
+            return self.tc_sig_call(c, &sig, &what);
+        }
+        if let Some(methods) = self.a.union_methods(&recv, &prop) {
+            let mut results = Vec::new();
+            for (member, sig) in &methods {
+                let Ty::Class(class) = member else { unreachable!("union_methods returns classes") };
+                self.check_overload_set(c, &prop, &format!("{class}.{prop}"));
+                results.push(self.tc_sig_call(c, sig, &prop));
+            }
+            if let Some(first) = results.first()
+                && results.iter().all(|result| result == first)
+            {
+                return first.clone();
+            }
+            let mut returns = UnionParts::default();
+            for result in results {
+                self.collect_member(result, &mut returns);
+            }
+            let out = self.assemble_union(c.span, returns);
+            return out;
+        }
+        let Ty::Class(cname) = &recv else {
+            self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
+                || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
+            return Ty::Error;
+        };
+        // A method with type parameters of its own has no entry under the
+        // name it was written as: one set of arguments is one member, and
+        // which one this call reaches is what the call decides.
+        let cname = cname.clone();
+        if let Some(t) = self.tc_generic_method_call(c, &cname, &prop, hint) {
+            return t;
+        }
+        let overload_key = self.overload_owner(&cname, &prop);
+        let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
+        else {
+            self.check_overload_set(c, &prop, &overload_key);
+            self.err(m.span, format!("`{cname}` has no method `{prop}`"));
+            return Ty::Error;
+        };
+        let what = format!("`{cname}.{prop}`");
+        // The overload the call matched answers, as a function's does:
+        // `createElement("button")` is an `HTMLButtonElement` by its own
+        // declaration and an `HTMLElement` by the implementation's, and
+        // the implementation's is the one with a body to call. The
+        // arguments are still checked against the implementation, which
+        // is what compiles a callback among them: checking them against
+        // the overload instead gave `node:test`'s sync callback the
+        // async overload's shape and ran its hooks a tick late.
+        let picked = self.matching_overload_set(c, &prop, &overload_key);
+        let answered = self.tc_sig_call(c, &sig, &what);
+        if let Some(picked) = picked {
+            let ret = self.inferred_call_result(&sig);
+            let narrow = overload_result(&sig, &picked);
+            if narrow != ret {
+                self.record_narrow_result(c.node_id(), c.span, &ret, &narrow);
+                return narrow;
+            }
+        }
+        answered
+    }
+
     /// A method called through `!` or `as`, `c.m!(x)` or `(c.m as F)(x)`,
-    /// which is `c.m(x)` once the types are gone: the receiver is `c`, as it
-    /// is for `c.m.call(c, x)`, and the call lowers the same way. Read as a
-    /// value instead, the member was a method torn off its object and refused.
-    fn tc_asserted_method(&mut self, c: &'a CallExpression<'a>) -> Option<Ty> {
-        let inner = asserted_member(&c.callee)?;
+    /// which is `c.m(x)` once the types are gone: the receiver is `c`. A data
+    /// member holding a function is a value, and the value call already reads
+    /// what `!` and `as` assert about it, so only a method comes here.
+    fn tc_asserted_method(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Option<Ty> {
+        if let Some((m, cast)) = asserted_keyed(&c.callee) {
+            return self.tc_asserted_keyed(c, m, cast);
+        }
+        let (m, cast) = asserted_member(&c.callee)?;
         let quiet = std::mem::replace(&mut self.quiet, true);
-        let probe = self.tc_expr(&inner.object, None);
+        let recv = self.tc_expr(&m.object, None);
         self.quiet = quiet;
-        let Ty::Class(cls) = probe.inner().clone() else { return None };
-        let name = inner.property.name.as_str();
-        let sig = self.a.classes.get(&cls)?.methods.get(name)?.clone();
-        self.tc_expr(&inner.object, None);
-        let what = format!("`{cls}.{name}`");
-        Some(self.tc_sig_call(c, &sig, &what))
+        let prop = m.property.name.as_str();
+        let method = match recv.inner() {
+            Ty::Class(cls) => self
+                .a
+                .classes
+                .get(cls)
+                .is_some_and(|ci| ci.methods.contains_key(prop) && ci.field(prop).is_none()),
+            other => crate::api::method(other, prop).is_some(),
+        };
+        if !method {
+            return None;
+        }
+        self.a.asserted_methods.insert((self.scope, c.node_id()));
+        let arity = cast.and_then(|t| match self.resolve(t) {
+            Ty::Fn(f) if !f.rest => Some(f.params.len()),
+            _ => None,
+        });
+        let prev = std::mem::replace(&mut self.cast_arity, arity);
+        let t = self.tc_member_call(c, m, hint);
+        self.cast_arity = prev;
+        Some(t)
+    }
+
+    /// `c["m"]!(x)` or `(c[k] as F)(x)` where the key names a method of the
+    /// class: the call `c[k](x)` is, with the receiver `c`.
+    fn tc_asserted_keyed(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        m: &'a ComputedMemberExpression<'a>,
+        cast: Option<&'a TSType<'a>>,
+    ) -> Option<Ty> {
+        let name = self.key_name_of(&m.expression)?;
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let recv = self.tc_expr(&m.object, None);
+        self.quiet = quiet;
+        let Ty::Class(cls) = recv.inner() else { return None };
+        if !self.a.classes.get(cls).is_some_and(|ci| ci.methods.contains_key(&name) && ci.field(&name).is_none()) {
+            return None;
+        }
+        self.a.asserted_methods.insert((self.scope, c.node_id()));
+        self.set_index_key(m.expression.node_id(), name.clone());
+        let arity = cast.and_then(|t| match self.resolve(t) {
+            Ty::Fn(f) if !f.rest => Some(f.params.len()),
+            _ => None,
+        });
+        let prev = std::mem::replace(&mut self.cast_arity, arity);
+        let t = self.tc_symbol_call(c, &m.object, &name, m.span);
+        self.cast_arity = prev;
+        Some(t)
     }
 
     /// `c.m.call(recv, ...)` and `c.m.apply(recv, [...])`, which are the two
@@ -4668,1428 +6144,14 @@ impl<'a> Infer<'a> {
         if let Some(t) = self.tc_call_apply(c) {
             return t;
         }
-        if let Some(t) = self.tc_asserted_method(c) {
+        if let Some(t) = self.tc_asserted_method(c, hint) {
             return t;
         }
         if let Some(t) = self.tc_bind(c) {
             return t;
         }
-        // `super.m(...)` above a class over a runtime value: the call is the
-        // value's own, read at the value's type rather than at `super`'s.
-        let mut super_native: Option<Ty> = None;
         if let Expression::StaticMemberExpression(m) = &c.callee {
-            let prop = m.property.name.as_str().to_string();
-            if matches!(&m.object, Expression::Super(_)) {
-                // `super.m(...)` bypasses the vtable and calls the base body.
-                let cls = match self.cur_fn.clone() {
-                    Some(FnKey::Method(c, _)) | Some(FnKey::Ctor(c)) => c,
-                    _ => {
-                        self.err(m.span, "`super` is only valid inside a class");
-                        return Ty::Error;
-                    }
-                };
-                let base = self.a.classes.get(&cls).and_then(|ci| ci.base.clone());
-                match base {
-                    Some(base) => {
-                        let Some(sig) = self.a.classes[&base].methods.get(&prop).cloned() else {
-                            self.err(m.span, format!("`{base}` has no method `{prop}`"));
-                            return Ty::Error;
-                        };
-                        self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super` method");
-                        return self.inferred_call_result(&sig);
-                    }
-                    // Above a class over a runtime value is the value, whose
-                    // member is the runtime's on this same pointer.
-                    None => match self.a.classes.get(&cls).and_then(|ci| ci.native.clone()) {
-                        Some(native) => super_native = Some(native),
-                        None => {
-                            self.err(m.span, format!("`{cls}` has no base class"));
-                            return Ty::Error;
-                        }
-                    },
-                }
-            }
-            // `util.types.isDate(x)`, whose object is a namespace inside a
-            // module rather than a module. The surface is named for the whole
-            // path, so nothing else has to know it is nested, and the chain is
-            // walked rather than one level of it matched: `os.constants` holds
-            // namespaces of its own.
-            if matches!(&m.object, Expression::StaticMemberExpression(_))
-                && self.global_name(&m.object).is_none()
-                && let Some(nested) = self.namespace_of(&m.object)
-            {
-                return self.tc_surface_call(nested, &prop, c, m.span);
-            }
-            if let Some(dep) = self.module_of(&m.object) {
-                // A `const` holding a function is a value in a module slot,
-                // so a call to it is the indirect one any function value
-                // gets. The export list carries no `func` for one, and this
-                // path knew only that, so `Effect.map(...)` read as `map` is
-                // not a function: that is Effect's whole public surface.
-                if let Dep::File(file) = dep
-                    && let Some(symbol) = self.exports[file as usize].get(&prop).and_then(|export| export.var)
-                {
-                    self.ensure_const_type(symbol);
-                }
-                // A `const` under a generic annotation is a value too, and a
-                // call by name is the function's: the body compiled for this
-                // call rather than the entry compiled at the bounds.
-                if let Dep::File(file) = dep
-                    && let Some(g) = self.exports[file as usize].get(&prop).and_then(|e| e.generic_fn.clone())
-                    && g.body.is_some()
-                    && matches!(g.decl, GenericSyntax::Sig(_) | GenericSyntax::FnType(_))
-                {
-                    return self.tc_generic_call(c, &g, hint);
-                }
-                if crate::infer::module_value_fn(&self.a, dep, &prop) {
-                    return self.tc_value_call(c, hint);
-                }
-                return self.tc_module_call(dep, &prop, c, m.span, hint);
-            }
-            if let Some(cls) = self.class_value(&m.object) {
-                // A generic static has no signature until this call says what
-                // its parameters are, which is the ordinary generic path.
-                let gkey = format!("{cls}.static.{prop}");
-                if let Some(g) = self.generic_statics.get(&gkey).cloned() {
-                    return self.tc_generic_call(c, &g, hint);
-                }
-                let Some(sg) = self.a.static_method(&cls, &prop) else {
-                    // A class the compiler synthesised can also be a surface
-                    // in the table: `Error` is both, so `Error.isError` has a
-                    // line in `src/api/error.rs` and no static method here.
-                    // Without this the table half was unreachable, and every
-                    // member of it answered "declared but not implemented"
-                    // whether or not it was built.
-                    if crate::api::find(&cls, &prop).is_some() {
-                        return self.tc_surface_call(&cls, &prop, c, m.span);
-                    }
-                    return self.static_member_ty(&cls, &prop, m.span);
-                };
-                let what = format!("`{cls}.{prop}`");
-                if c.arguments.len() < sg.min_args || c.arguments.len() > sg.params.len() {
-                    self.err(
-                        c.span,
-                        format!("{what} takes {}..{} argument(s)", sg.min_args, sg.params.len()),
-                    );
-                }
-                // `sig_result` rather than `sg.ret`: a generator's body
-                // returns nothing and what a call to one answers is the state
-                // machine, exactly as for a free `function*`.
-                let out = self.inferred_call_result(&sg);
-                let picked =
-                    self.matching_overload_set(c, &prop, &format!("{cls}.static.{prop}"));
-                let answered =
-                    self.tc_call_args_min(c, &sg.params, sg.min_args, out.clone(), &what);
-                // The overload the call matched answers, as an instance
-                // method's does, and the builder reads the implementation's
-                // answer down to it.
-                if let Some(picked) = picked {
-                    let narrow = overload_result(&sg, &picked);
-                    if narrow != out {
-                        self.record_narrow_result(c.node_id(), c.span, &out, &narrow);
-                        return narrow;
-                    }
-                }
-                return answered;
-            }
-            if let Some(g) = self.global_name(&m.object) {
-                // A static a program added, which is the instance case
-                // pointed at `XConstructor` instead of at `X`. Before the
-                // table's own arms, because those are a `match` on the name
-                // with a refusal at the end of each: an extension is not on
-                // any of them, and a name the table already has was skipped
-                // where it was declared.
-                if let Some(key) = self.static_extension_for(&g, &prop, c) {
-                    let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
-                    let what = format!("`{g}.{prop}`");
-                    return self.tc_sig_call(c, &sig, &what);
-                }
-                // The table is the inventory of the whole surface, including
-                // what is declared and not built. Reaching one of those is an
-                // error naming it rather than a member that is silently not
-                // there, which is the difference between a gap and a mystery.
-                if g == "net" && (prop == "connect" || prop == "createConnection") {
-                    self.tc_port_host_callback(c, c.span, &prop);
-                    return Ty::NetSocket;
-                }
-                if let Some(entry) = crate::api::find(&g, &prop)
-                    && let Some(why) = entry.lower.unbuilt(&g, &prop)
-                {
-                    self.err(m.span, why);
-                    return (entry.ret)(&Ty::Void);
-                }
-                match g.as_str() {
-                    // `Object.assign(C.prototype, proto)`, which is how a
-                    // program writes members onto a class after declaring
-                    // it: each enumerable property of the source becomes a
-                    // prototype slot of the class, held once per class and
-                    // read by an instance with no member of the name.
-                    "Object" if prop == "assign" && self.prototype_target(c).is_some() => {
-                        return self.tc_proto_assign(c);
-                    }
-                    // `Symbol.for("s")` with the key written out is one
-                    // symbol, the registry's, and its type says which: a
-                    // `unique symbol` under the spelling `[k]` names a slot
-                    // by. The call still runs; only the answer narrows.
-                    "Symbol" if prop == "for" && crate::infer::symbol_for_key(c).is_some() => {
-                        let name = crate::infer::symbol_for_key(c).expect("checked");
-                        self.tc_surface_call(&g, &prop, c, m.span);
-                        return Ty::UniqueSym(name);
-                    }
-                    // What `stringify` takes is any type at all and what it
-                    // answers depends on which, so neither half is a line of
-                    // table: this checks the argument is a type the walk can
-                    // write, and `build.rs` emits the walk.
-                    "JSON" if prop == "stringify" => return self.json_stringify(c, m.span),
-                    // The same reading `import { dlopen }` reaches, under the
-                    // other spelling. What it answers is a record of the
-                    // symbols the call wrote, which no signature can describe.
-                    "ffi" if prop == "dlopen" => return self.tc_ffi_dlopen(c, m.span),
-                    // The members whose whole job is a counter or a label
-                    // table come off the table like any other; only the ones
-                    // that print their arguments are checked here, because
-                    // what console refuses to print is part of its surface.
-                    "console"
-                        if crate::api::find("console", &prop).is_some_and(|m| {
-                            matches!(m.lower, crate::api::Lower::Rt(..))
-                        }) =>
-                    {
-                        let entry = crate::api::find("console", &prop).expect("checked");
-                        let sg = self.api_signature(entry, &Ty::Void, c.span);
-                        let n = c.arguments.len();
-                        if !sg.variadic && n > sg.params.len() {
-                            self.err(
-                                c.span,
-                                format!(
-                                    "`console.{prop}` takes at most {} argument(s), got {n}",
-                                    sg.params.len()
-                                ),
-                            );
-                        }
-                        for (arg, want) in c.arguments.iter().zip(&sg.params) {
-                            if let Some(e) = arg.as_expression() {
-                                self.tc_expr(e, Some(want));
-                            }
-                        }
-                        return sg.ret;
-                    }
-                    "console"
-                        if matches!(
-                            prop.as_str(),
-                            "log" | "error" | "warn" | "info" | "debug" | "dir"
-                                | "group" | "groupCollapsed" | "assert"
-                                | "table"
-                        ) =>
-                    {
-                        for arg in &c.arguments {
-                            // A spread prints what it holds, one value an
-                            // element, so what it has to be is a list of them.
-                            if let Argument::SpreadElement(sp) = arg {
-                                let t = self.tc_expr(&sp.argument, None);
-                                if !matches!(t.inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::Error) {
-                                    let shown = self.a.show(&t);
-                                    self.err(sp.span, format!("a spread of `{shown}` is not an array or a tuple"));
-                                }
-                                continue;
-                            }
-                            if let Some(e) = arg.as_expression() {
-                                let t = self.tc_expr(e, None);
-                                // An array, an object, a tuple and a typed
-                                // array print through the `util.inspect` walk
-                                // `build.rs` emits. What is left here is what
-                                // has no written form yet, and each says so by
-                                // name.
-                                if matches!(t.inner(), Ty::Class(_)) {
-                                    self.err(e.span(), format!("console.log cannot print a `{}`", self.a.show(&t)));
-                                }
-                            }
-                        }
-                        return Ty::Void;
-                    }
-                    // `Array.isArray(x)` is a test whatever `x` is, which is
-                    // why it is here rather than in the table: a table member
-                    // declares what its parameter is, and this one accepts
-                    // every type there is. What it buys is the narrowing, and
-                    // that is where the answer is actually used.
-                    // Joint Iteration, which is ES2027. It is here rather
-                    // than in the table for the reason `Array.of` is: what it
-                    // answers is read off the argument's own elements, one
-                    // type per position, and a table line declares one
-                    // parameter type and one result. A `from` rule would see
-                    // the tuple where the argument is annotated as one, and
-                    // nothing where it is the array literal nearly every call
-                    // writes: TypeScript does not infer a tuple from
-                    // `[nums, strs]` either, it gets one because its signature
-                    // asks for it, and asking is what this arm does instead.
-                    // An enum is its constants and no object, so what these
-                    // three would read off the object JavaScript makes of one
-                    // is known here: the lists are constants too.
-                    "Object"
-                        if matches!(prop.as_str(), "keys" | "values" | "entries")
-                            && c.arguments.len() == 1
-                            && c.arguments[0].as_expression().and_then(|e| self.enum_value(e)).is_some() =>
-                    {
-                        let of = c.arguments[0].as_expression().and_then(|e| self.enum_value(e)).expect("tested by the guard");
-                        let held = self.enum_object_value(&of);
-                        return match prop.as_str() {
-                            "keys" => Ty::Array(Box::new(Ty::Str)),
-                            "values" => Ty::Array(Box::new(held)),
-                            _ => {
-                                let parts = vec![Ty::Str, held];
-                                let shape = self.tuple_shape(&parts);
-                                self.a.tuple_shape.insert(parts.clone(), shape);
-                                Ty::Array(Box::new(Ty::Tuple(crate::ty::TupleTy::required(parts))))
-                            }
-                        };
-                    }
-                    "Iterator" if prop == "zip" || prop == "zipKeyed" => {
-                        return self.tc_zip(c, prop.as_str(), m.span);
-                    }
-                    "Array" if prop == "isArray" => {
-                        let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                            self.err(c.span, "`Array.isArray` needs an argument");
-                            return Ty::Bool;
-                        };
-                        self.tc_expr(e, None);
-                        return Ty::Bool;
-                    }
-                    // `[a, b]` written the other way round. It exists in
-                    // JavaScript because `new Array(3)` means a length rather
-                    // than an element, and here the two are already spelled
-                    // apart; what it buys is that a program ported from
-                    // somewhere that used it still compiles.
-                    "Array" if prop == "of" => {
-                        let mut inferred = match hint.map(Ty::inner) {
-                            Some(Ty::Array(e)) => Some((**e).clone()),
-                            _ => None,
-                        };
-                        for a in &c.arguments {
-                            let Some(e) = a.as_expression() else {
-                                self.err(c.span, "spreading into `Array.of` is not supported");
-                                continue;
-                            };
-                            let t = self.tc_expr(e, inferred.as_ref());
-                            match &inferred {
-                                Some(w) => self.check(e.span(), &t, w),
-                                None => inferred = Some(t),
-                            }
-                        }
-                        let Some(t) = inferred else {
-                            self.err(c.span, "`Array.of` with no arguments needs a type annotation");
-                            return Ty::Array(Box::new(Ty::Num));
-                        };
-                        return Ty::Array(Box::new(t));
-                    }
-                    "Array" if prop == "from" => {
-                        let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                            self.err(c.span, "`Array.from` needs an argument");
-                            return Ty::Error;
-                        };
-                        let t = self.tc_expr(e, None);
-                        // `Array.from(xs, f)`, whose answer is what *`f`*
-                        // answers rather than what the source holds. The
-                        // second argument used to be read by neither half of
-                        // this compiler, so the map was silently dropped:
-                        // `Array.from([5, 6], (v, i) => v * 100 + i)` came
-                        // back `5,6`.
-                        if let Some(cb) = c.arguments.get(1).and_then(|a| a.as_expression()) {
-                            let value = match t.inner() {
-                                Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => (**x).clone(),
-                                Ty::Str => Ty::Str,
-                                Ty::TypedArray(p) => p.elem_ty(),
-                                // The `{ length: n }` form has no values in
-                                // it: node hands the callback `undefined` and
-                                // the index, which is what makes the idiom a
-                                // range rather than a map.
-                                _ => Ty::Undef,
-                            };
-                            let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                                vec![value, Ty::Num],
-                                Ty::Never,
-                            )));
-                            let got = self.tc_expr(cb, Some(&want));
-                            let Ty::Fn(f) = got.inner() else {
-                                self.err(
-                                    cb.span(),
-                                    format!(
-                                        "`Array.from`'s second argument is the map, and this \
-                                         is a `{}`",
-                                        self.a.show(&got)
-                                    ),
-                                );
-                                return Ty::Error;
-                            };
-                            if f.params.len() > 2 {
-                                self.err(cb.span(), "`Array.from`'s map takes a value and an index");
-                            }
-                            return Ty::Array(Box::new(f.ret.clone()));
-                        }
-                        return match t.inner() {
-                            Ty::Array(x) | Ty::Iter(x) | Ty::Set(x) => Ty::Array(x.clone()),
-                            Ty::Str => Ty::Array(Box::new(Ty::Str)),
-                            // A typed array is an iterable of its element,
-                            // which for every width but the `BigInt64Array`
-                            // pair is a `number`.
-                            Ty::TypedArray(p) => Ty::Array(Box::new(p.elem_ty())),
-                            // `Array.from({ length: n })`, which is node's
-                            // array-like form and the one a program writes to
-                            // make a row of a fixed size. What it holds is
-                            // whatever the element type turns out to be, which
-                            // the annotation on the left says; there is
-                            // nothing in the argument to read it from.
-                            Ty::Shape(i)
-                                if self.a.shapes[*i as usize].fields.len() == 1
-                                    && self.a.shapes[*i as usize].fields[0].name == "length" =>
-                            {
-                                let elem = match hint.map(Ty::inner) {
-                                    Some(Ty::Array(x)) => (**x).clone(),
-                                    _ => Ty::Num,
-                                };
-                                Ty::Array(Box::new(elem))
-                            }
-                            other => {
-                                self.err(e.span(), format!("`Array.from` cannot take a `{}`", self.a.show(other)));
-                                Ty::Error
-                            }
-                        };
-                    }
-                    // `ReadableStream.from(iterable)` takes an iterable of
-                    // anything and answers a stream of it, which is a chunk
-                    // type this compiler would have to be given rather than
-                    // read off a source.
-                    "ReadableStream" if prop == "from" => {
-                        self.err(
-                            m.span,
-                            "`ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence",
-                        );
-                        return Ty::ReadableStream(Box::new(Ty::TypedArray(crate::ty::Prim::U8)));
-                    }
-                    // `URL.canParse` and `URL.parse`, which are the two ways
-                    // to ask without a `try`. The second answers `null` rather
-                    // than throwing, which is what makes it worth having.
-                    "URL" if prop == "canParse" || prop == "parse" => {
-                        for i in 0..2 {
-                            if let Some(e) = c.arguments.get(i).and_then(|a| a.as_expression()) {
-                                let got = self.tc_expr(e, Some(&Ty::Str));
-                                self.check(e.span(), &got, &Ty::Str);
-                            }
-                        }
-                        if c.arguments.is_empty() {
-                            self.err(m.span, format!("`URL.{prop}` needs a URL"));
-                        }
-                        if c.arguments.len() > 2 {
-                            self.err(m.span, format!("`URL.{prop}` takes a URL and a base"));
-                        }
-                        return if prop == "canParse" {
-                            Ty::Bool
-                        } else {
-                            Ty::Url.opt_with(crate::ty::Nullish::NULL)
-                        };
-                    }
-                    // Every `Date` static off the table, so adding one is
-                    // a line in `src/api/date.rs` and nothing here.
-                    "Date" => {
-                        let Some(entry) = crate::api::find("Date", &prop) else {
-                            self.err(m.span, format!("`Date.{prop}` is not a member of `Date`"));
-                            return Ty::Error;
-                        };
-                        if let Some(why) = entry.lower.unbuilt("Date", &prop) {
-                            self.err(m.span, why);
-                            return Ty::Error;
-                        }
-                        let sg = self.api_signature(entry, &Ty::Void, c.span);
-                        let n = c.arguments.len();
-                        if n < sg.min || (!sg.variadic && n > sg.params.len()) {
-                            self.err(
-                                c.span,
-                                format!(
-                                    "`Date.{prop}` takes {}..{} argument(s), got {n}",
-                                    sg.min,
-                                    sg.params.len()
-                                ),
-                            );
-                        }
-                        for (arg, want) in c.arguments.iter().zip(&sg.params) {
-                            if let Some(e) = arg.as_expression() {
-                                self.tc_expr(e, Some(want));
-                            }
-                        }
-                        return sg.ret;
-                    }
-                    // The table is the whole of what these are, arity and
-                    // lowering together. `Math` used to be two lists that did
-                    // not agree: `log10` was declared as an intrinsic and
-                    // refused here, because this one had never heard of it.
-                    // Anything else with a static half joins by being declared,
-                    // rather than by growing an arm of its own here.
-                    other if crate::api::has_surface(other) => {
-                        // The table is the whole of what these are, arity and
-                        // lowering together. `Math` used to be two lists that
-                        // did not agree: `log10` was declared as an intrinsic
-                        // and refused here, because this one had never heard
-                        // of it. Anything else with a static half joins by
-                        // being declared, rather than by growing an arm of its
-                        // own here.
-                        return self.tc_surface_call(other, &prop, c, m.span);
-                    }
-                    _ => {}
-                }
-            }
-            // A method that answers its receiver passes the position's own
-            // hint down to it: `xs.fill(0)` is whatever `xs` is, so
-            // `const xs: number[] = new Array(n).fill(0)` has the annotation
-            // in hand where `new Array` needs it.
-            let recv_hint = if crate::api::returns_self(&prop) { hint } else { None };
-            let obj = match super_native {
-                Some(native) => native,
-                None => self.tc_expr(&m.object, recv_hint),
-            };
-            let opt_call = m.optional || c.optional;
-            if obj.is_opt() && !matches!(obj, Ty::Null | Ty::Undef) && !opt_call {
-                self.err(m.span, format!("`{}` may be null; use `?.` or narrow it", self.a.show(&obj)));
-            }
-            // `a?.m()` is typed as it is where it runs, on the value that is
-            // there: the `undefined` of a chain that stopped is the whole
-            // chain's, and its `ChainExpression` is what adds it.
-            let recv = Self::member_receiver(&self.a, obj.widen_lits().inner().clone(), &prop);
-            // A receiver an error has already been reported for. Saying so
-            // again at every use is how one undefined name produced four
-            // errors, three of them about the recovery type rather than about
-            // anything the program wrote.
-            if matches!(recv, Ty::Never | Ty::Error) {
-                for a in &c.arguments {
-                    if let Some(e) = a.as_expression() {
-                        self.tc_expr(e, None);
-                    }
-                }
-                return recv;
-            }
-
-            // Methods whose result type comes from a callback have to type the
-            // callback first, so they are not in the signature table.
-            if let Ty::Array(elem) = &recv {
-                let e = (**elem).clone();
-                match prop.as_str() {
-                    "map" => {
-                        // What the call is being read as decides what the
-                        // callback answers. Without it a callback returning
-                        // one of two shapes builds a union, and an array of a
-                        // union is a payload of tagged cells where an array of
-                        // the wider shape is a payload of pointers: sound to
-                        // assign in TypeScript and a different thing at run
-                        // time. With it the literal is built at the wider
-                        // layout in the first place and there is no union.
-                        let want = hint
-                            .and_then(|h| h.inner().clone().into_elem())
-                            .unwrap_or(Ty::Never);
-                        // The array itself is the third parameter, which is
-                        // node's own signature and which a callback declaring
-                        // one reads. The loop passes it only where the
-                        // callback declared it, so nothing costs an argument
-                        // for a parameter it does not have.
-                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![e, Ty::Num, recv.clone()],
-                            want,
-                        )));
-                        let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                            self.err(c.span, "`map` needs a callback");
-                            return Ty::Error;
-                        };
-                        let got = self.tc_expr(cb, Some(&hint));
-                        let Ty::Fn(f) = got.inner() else {
-                            self.err(cb.span(), "`map` needs a function");
-                            return Ty::Error;
-                        };
-                        return Ty::Array(Box::new(f.ret.clone()));
-                    }
-                    "reduce" => {
-                        let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
-                            self.err(c.span, "`reduce` needs an initial value here");
-                            return Ty::Error;
-                        };
-                        let acc = self.tc_expr(init, None);
-                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![acc.clone(), e, Ty::Num, recv.clone()],
-                            acc.clone(),
-                        )));
-                        if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
-                            let got = self.tc_expr(cb, Some(&hint));
-                            self.check_assign(cb.span(), &got, &hint);
-                        }
-                        return acc;
-                    }
-                    "reduceRight" => {
-                        let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
-                            self.err(c.span, "`reduceRight` needs an initial value here");
-                            return Ty::Error;
-                        };
-                        let acc = self.tc_expr(init, None);
-                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![acc.clone(), e, Ty::Num, recv.clone()],
-                            acc.clone(),
-                        )));
-                        if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
-                            let got = self.tc_expr(cb, Some(&hint));
-                            self.check_assign(cb.span(), &got, &hint);
-                        }
-                        return acc;
-                    }
-                    "find" | "findLast" => {
-                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![e.clone(), Ty::Num, recv.clone()],
-                            Ty::Bool,
-                        )));
-                        if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
-                            let got = self.tc_expr(cb, Some(&hint));
-                            self.check_assign(cb.span(), &got, &hint);
-                        }
-                        return e.opt();
-                    }
-                    // The callback decides what comes out, and `flatMap`
-                    // flattens one level of it. TypeScript's own signature
-                    // takes `U | U[]`, and both are answered here: which of
-                    // them was written is what the callback's return type
-                    // says, so the flatten is decided at compile time and
-                    // there is no test at run time.
-                    "flatMap" => {
-                        let want = hint
-                            .and_then(|h| h.inner().clone().into_elem())
-                            .unwrap_or(Ty::Never);
-                        let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![e, Ty::Num, recv.clone()],
-                            want,
-                        )));
-                        let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                            self.err(c.span, "`flatMap` needs a callback");
-                            return Ty::Error;
-                        };
-                        let got = self.tc_expr(cb, Some(&cbh));
-                        let Ty::Fn(f) = got.inner() else {
-                            self.err(cb.span(), "`flatMap` needs a function");
-                            return Ty::Error;
-                        };
-                        return match f.ret.inner() {
-                            Ty::Array(inner) => Ty::Array(inner.clone()),
-                            other => Ty::Array(Box::new(other.clone())),
-                        };
-                    }
-                    // The depth has to be written out, because it is what the
-                    // result type is: `flat()` of a `T[][]` is a `T[]` and
-                    // `flat(2)` of a `T[][][]` is the same `T[]`, and a depth
-                    // computed at run time would leave the answer unspellable.
-                    "flat" => {
-                        // Read off the syntax rather than off the type,
-                        // because the depth *is* the result type here: a
-                        // number arrived at by arithmetic would leave the
-                        // answer unspellable, so it has to be written out.
-                        let depth = match c.arguments.first().and_then(|a| a.as_expression()) {
-                            None => 1i64,
-                            Some(Expression::NumericLiteral(n)) => n.value as i64,
-                            Some(Expression::Identifier(id)) if id.name == "Infinity" => i64::MAX,
-                            Some(d) => {
-                                self.tc_expr(d, None);
-                                self.err(
-                                    d.span(),
-                                    "`flat` here needs its depth written out as a number \
-                                     or `Infinity`: what it flattens to is what the depth says",
-                                );
-                                1
-                            }
-                        };
-                        let mut out = Ty::Array(Box::new(e));
-                        for _ in 0..depth {
-                            match out.inner().clone().into_elem() {
-                                Some(inner @ Ty::Array(_)) => out = inner,
-                                Some(_) | None => break,
-                            }
-                        }
-                        return out;
-                    }
-                    // Two numbers and then elements, which is not a shape one
-                    // line of the table can spell.
-                    "splice" | "toSpliced" => {
-                        for i in 0..2 {
-                            let Some(a) = c.arguments.get(i).and_then(|a| a.as_expression())
-                            else {
-                                continue;
-                            };
-                            let t = self.tc_expr(a, Some(&Ty::Num));
-                            self.check_assign(a.span(), &t, &Ty::Num);
-                        }
-                        if c.arguments.is_empty() {
-                            self.err(c.span, format!("`{prop}` needs a start index"));
-                        }
-                        for a in c.arguments.iter().skip(2) {
-                            let Some(a) = a.as_expression() else { continue };
-                            let t = self.tc_expr(a, Some(&e));
-                            self.check_assign(a.span(), &t, &e);
-                        }
-                        // `splice` answers what it took out and `toSpliced`
-                        // answers the array it did not change.
-                        return Ty::Array(Box::new(e));
-                    }
-                    _ => {}
-                }
-            }
-
-            // The four iterator helpers whose result comes from a callback,
-            // which is the same reason the array ones are here rather than in
-            // the table. `filter`, `take`, `drop`, `toArray`, `forEach`,
-            // `some` and `every` say what they answer from the receiver alone
-            // and are lines in `src/api/iterator.rs`.
-            if let Ty::Iter(elem) = &recv {
-                let e = (**elem).clone();
-                match prop.as_str() {
-                    "map" => {
-                        let want = match hint.map(crate::api::elem_of) {
-                            Some(t) if t != Ty::Num => t,
-                            _ => Ty::Never,
-                        };
-                        let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
-                        let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                            self.err(c.span, "`map` needs a callback");
-                            return Ty::Error;
-                        };
-                        let got = self.tc_expr(cb, Some(&cbh));
-                        let Ty::Fn(f) = got.inner() else {
-                            self.err(cb.span(), "`map` needs a function");
-                            return Ty::Error;
-                        };
-                        return Ty::Iter(Box::new(f.ret.clone()));
-                    }
-                    // One level, exactly as the array one flattens: a callback
-                    // answering `U[]` is flattened and one answering `U` is
-                    // not, and which of the two it wrote is what decides it.
-                    "flatMap" => {
-                        let want = match hint.map(crate::api::elem_of) {
-                            Some(t) if t != Ty::Num => t,
-                            _ => Ty::Never,
-                        };
-                        let cbh = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![e, Ty::Num], want)));
-                        let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                            self.err(c.span, "`flatMap` needs a callback");
-                            return Ty::Error;
-                        };
-                        let got = self.tc_expr(cb, Some(&cbh));
-                        let Ty::Fn(f) = got.inner() else {
-                            self.err(cb.span(), "`flatMap` needs a function");
-                            return Ty::Error;
-                        };
-                        return match f.ret.inner() {
-                            Ty::Array(inner) => Ty::Iter(inner.clone()),
-                            other => Ty::Iter(Box::new(other.clone())),
-                        };
-                    }
-                    "reduce" => {
-                        let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
-                            self.err(c.span, "`reduce` needs an initial value here");
-                            return Ty::Error;
-                        };
-                        let acc = self.tc_expr(init, None);
-                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![acc.clone(), e, Ty::Num],
-                            acc.clone(),
-                        )));
-                        if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
-                            let got = self.tc_expr(cb, Some(&hint));
-                            self.check_assign(cb.span(), &got, &hint);
-                        }
-                        return acc;
-                    }
-                    "find" => {
-                        let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![e.clone(), Ty::Num],
-                            Ty::Bool,
-                        )));
-                        if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
-                            let got = self.tc_expr(cb, Some(&hint));
-                            self.check_assign(cb.span(), &got, &hint);
-                        }
-                        return e.opt();
-                    }
-                    _ => {}
-                }
-            }
-
-            // A typed array's element is a `number` whatever its width, so
-            // every callback method it has can be spelled in the table except
-            // these two: an accumulator is the callback's to decide and no
-            // signature can say what it will be.
-            if let Ty::TypedArray(p) = &recv
-                && matches!(prop.as_str(), "reduce" | "reduceRight")
-            {
-                let e = p.elem_ty();
-                let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
-                    self.err(c.span, format!("`{prop}` needs an initial value here"));
-                    return Ty::Error;
-                };
-                let acc = self.tc_expr(init, None);
-                let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                    vec![acc.clone(), e, Ty::Num],
-                    acc.clone(),
-                )));
-                if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
-                    let got = self.tc_expr(cb, Some(&hint));
-                    self.check_assign(cb.span(), &got, &hint);
-                }
-                return acc;
-            }
-
-            // `p.then(f)` is `await` through a different door: it becomes a
-            // task that awaits `p` and calls `f`, so there is one suspension
-            // mechanism rather than two. The chained promise is the task's own.
-            if let Ty::Promise(v) = &recv {
-                let value = (**v).clone();
-                if prop == "then" {
-                    // A promise that settles with nothing hands its callback
-                    // nothing. Offering the parameter anyway made the lambda
-                    // take a `void`, which is not a value and not a parameter
-                    // LLVM has: `p.then(() => {})` over a `Promise<void>`
-                    // emitted a module that did not verify.
-                    let params =
-                        if value == Ty::Void { Vec::new() } else { vec![value.clone()] };
-                    // `Never` in the hint's result, which is how a position
-                    // asks for the body's own answer rather than imposing one.
-                    // `Void` was imposing it: `p.then((s) => s.toUpperCase())`
-                    // came back a `Promise<void>` whatever the body returned,
-                    // and the chained promise then awaited to nothing.
-                    let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(params, Ty::Never)));
-                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                        self.err(m.span, "`then` takes a callback");
-                        return Ty::Error;
-                    };
-                    if c.arguments.len() > 1 {
-                        self.err(
-                            m.span,
-                            "`then` with a second callback is not supported; use `.catch(...)` after it, which is the same thing and reads better",
-                        );
-                        return Ty::Error;
-                    }
-                    let got = self.tc_expr(e, Some(&cb));
-                    let Ty::Fn(f) = got.inner() else {
-                        self.err(e.span(), format!("`then` takes a function, found `{}`", self.a.show(&got)));
-                        return Ty::Error;
-                    };
-                    if f.params.len() > 1 {
-                        self.err(e.span(), "`then`'s callback takes one argument");
-                    }
-                    if value == Ty::Void && !f.params.is_empty() {
-                        self.err(
-                            e.span(),
-                            "`then`'s callback takes no argument here: the promise \
-                             settles with nothing",
-                        );
-                    }
-                    if let Some(want) = f.params.first()
-                        && !self.compatible(&value, want)
-                    {
-                        self.err(
-                            e.span(),
-                            format!("`then`'s callback takes `{}`, but the promise settles with `{value}`", self.a.show(want)),
-                        );
-                    }
-                    // A callback answering with a promise *chains*: the
-                    // promise `then` hands back adopts it rather than settling
-                    // with it, so `p.then(step).then(step)` is a
-                    // `Promise<number>` at every link where `step` answers
-                    // one. Without the flattening the second link was handed a
-                    // `Promise<number>` where its parameter said `number`, and
-                    // `step(1).then(step).then(step)` did not compile.
-                    let ret = match f.ret.inner() {
-                        Ty::Promise(r) => (**r).clone(),
-                        _ => f.ret.clone(),
-                    };
-                    return Ty::Promise(Box::new(ret));
-                }
-                if prop == "catch" {
-                    // `Never` asks for the handler's own answer, as `then`'s
-                    // hint does: the promise `catch` hands back settles with
-                    // either, so the handler's type is half of it rather
-                    // than something the promise's type constrains.
-                    let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                        vec![Ty::Class("Error".into())],
-                        Ty::Never,
-                    )));
-                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                        self.err(m.span, "`catch` takes a handler");
-                        return Ty::Error;
-                    };
-                    let got = self.tc_expr(e, Some(&cb));
-                    let Ty::Fn(f) = got.inner() else {
-                        self.err(e.span(), format!("`catch` takes a function, found `{}`", self.a.show(&got)));
-                        return Ty::Error;
-                    };
-                    if f.params.len() > 1 {
-                        self.err(e.span(), "`catch`'s handler takes one argument");
-                    }
-                    // TypeScript answers `Promise<T | U>` here. A union of two
-                    // unrelated types has no single representation, so the
-                    // handler has to answer with something the promise could
-                    // already have settled with, and a mismatch is named.
-                    //
-                    // A handler answering with nothing used to be let through,
-                    // which is how `p.catch(() => {})` on a `Promise<number>`
-                    // compiled: the reaction then read a double the handler had
-                    // never written and trapped on it. Where the promise itself
-                    // settles with nothing there is nothing to answer with and
-                    // `compatible` says so, so this needs no exception for it.
-                    // A promise that can never fulfil has no value to union
-                    // with, and `never | R` is `R`: `Promise.reject(e)` is a
-                    // `Promise<never>` and `.catch(() => 1)` is a
-                    // `Promise<number>` here as it is in tsc. Comparing the
-                    // two instead reported a union with no representation,
-                    // which is the right answer for two real types and the
-                    // wrong one for the empty one.
-                    // A handler answering with a promise chains, exactly as
-                    // `then`'s callback does: the promise `catch` hands back
-                    // adopts it rather than settling with it.
-                    let ret = match f.ret.inner() {
-                        Ty::Promise(r) => (**r).clone(),
-                        _ => f.ret.clone(),
-                    };
-                    if value == Ty::Never {
-                        return Ty::Promise(Box::new(ret));
-                    }
-                    if ret != f.ret && self.compatible(&ret, &value) {
-                        return Ty::Promise(Box::new(value));
-                    }
-                    // Otherwise the answer is either, which is `T | U` as tsc
-                    // has it: the reaction converts whichever path ran into
-                    // the union. A handler that answers nothing answers
-                    // `undefined`, so `p.catch(() => {})`, the usual way to
-                    // swallow a failure, is `T | undefined`.
-                    if !(value == Ty::Void && f.ret == Ty::Void) && !self.compatible(&f.ret, &value) {
-                        let undefined = |t: &Ty| if *t == Ty::Void { Ty::Undef } else { t.clone() };
-                        let mut parts = super::UnionParts::default();
-                        self.collect_member(undefined(&value), &mut parts);
-                        self.collect_member(undefined(&f.ret), &mut parts);
-                        let joined = self.assemble_union(e.span(), parts);
-                        return Ty::Promise(Box::new(joined));
-                    }
-                    if !self.compatible(&f.ret, &value) {
-                        let ret = f.ret.clone();
-                        self.err(
-                            e.span(),
-                            format!(
-                                "`catch`'s handler answers with `{ret}`, but the promise settles with `{value}`"
-                            ),
-                        );
-                    }
-                    return Ty::Promise(Box::new(value));
-                }
-                if prop == "finally" {
-                    let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![], Ty::Void)));
-                    let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                        self.err(m.span, "`finally` takes a callback");
-                        return Ty::Error;
-                    };
-                    let got = self.tc_expr(e, Some(&cb));
-                    let Ty::Fn(f) = got.inner() else {
-                        self.err(e.span(), format!("`finally` takes a function, found `{}`", self.a.show(&got)));
-                        return Ty::Error;
-                    };
-                    if !f.params.is_empty() {
-                        self.err(e.span(), "`finally`'s callback takes no arguments");
-                    }
-                    return Ty::Promise(Box::new(value));
-                }
-            }
-
-            // Only the two names these arms answer. A signal also has a
-            // listener, and that one is in `src/api/signal.rs` because an
-            // event's listener signature is looked up by surface; a guard on
-            // the receiver alone swallowed it before the table was reached.
-            if matches!(recv, Ty::Controller | Ty::Signal)
-                && matches!(prop.as_str(), "abort" | "throwIfAborted")
-            {
-                return self.tc_abort_method(&recv, &prop, c, m.span);
-            }
-
-            if let Ty::Group(t) = &recv {
-                let elem = (**t).clone();
-                match prop.as_str() {
-                    "spawn" => {
-                        // A thunk rather than a promise, so the group is what
-                        // decides when the work starts. It starts it now,
-                        // because calling an async function runs it to its
-                        // first suspension point and that is what everything
-                        // else here does.
-                        let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                            vec![],
-                            Ty::Promise(Box::new(elem)),
-                        )));
-                        match c.arguments.first().and_then(|a| a.as_expression()) {
-                            Some(e) => {
-                                let got = self.tc_expr(e, Some(&want));
-                                self.check_assign(e.span(), &got, &want);
-                            }
-                            None => self.err(m.span, "`spawn` needs a function to run"),
-                        }
-                        return Ty::Void;
-                    }
-                    "collect" => {
-                        if !c.arguments.is_empty() {
-                            self.err(m.span, "`collect` takes no arguments");
-                        }
-                        return Ty::Promise(Box::new(Ty::Array(Box::new(elem))));
-                    }
-                    _ => {
-                        self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
-                    || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
-                        return Ty::Error;
-                    }
-                }
-            }
-
-            // The same `{ value, done }` an async generator's `next()`
-            // answers, because it is the same question: one more or the end.
-            if let Ty::StreamReader(t) = &recv
-                && prop == "read"
-            {
-                if !c.arguments.is_empty() {
-                    self.err(
-                        m.span,
-                        "`read` with a view is the BYOB reader, which is not built yet",
-                    );
-                }
-                let step = self.native_step_type(t);
-                return Ty::Promise(Box::new(step));
-            }
-
-            if let Ty::ReadableStream(t) = &recv
-                && prop == "getReader" && !c.arguments.is_empty()
-            {
-                self.err(
-                    m.span,
-                    "`getReader({ mode: \"byob\" })` is the BYOB reader, which is not built yet: `read(view)` answers a view over the caller's own buffer, and that is the aliasing question `subarray` also waits on",
-                );
-                return Ty::StreamReader(t.clone());
-            }
-
-            // `pipeThrough` is the one member of a stream whose answer depends
-            // on its argument rather than on its receiver, so the table cannot
-            // spell it: `ReadableStream<In>` through a `TransformStream<In,
-            // Out>` is a `ReadableStream<Out>`, and the encoding streams are
-            // transforms whose two halves differ.
-            if let Ty::ReadableStream(t) = &recv
-                && prop == "pipeThrough"
-            {
-                let elem = (**t).clone();
-                let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
-                    self.err(m.span, "`pipeThrough` needs a transform to pipe through");
-                    return Ty::ReadableStream(Box::new(elem));
-                };
-                let got = self.tc_expr(e, None);
-                let (takes, gives) = match got.inner() {
-                    Ty::TransformStream(..) | Ty::TextDecoderStream | Ty::TextEncoderStream => {
-                        (crate::api::in_of(&got), crate::api::out_of(&got))
-                    }
-                    other => {
-                        self.err(
-                            e.span(),
-                            format!("`pipeThrough` takes a `TransformStream`, a `TextDecoderStream` or a `TextEncoderStream`; this is a {}", self.a.show(other)),
-                        );
-                        return Ty::ReadableStream(Box::new(elem));
-                    }
-                };
-                if takes != elem {
-                    self.err(
-                        e.span(),
-                        format!("this transform takes a {takes} and the stream carries a {}", self.a.show(&elem)),
-                    );
-                }
-                if c.arguments.len() > 1 {
-                    self.err(m.span, "`pipeThrough` takes a transform and its options, and the options are not built yet");
-                }
-                return Ty::ReadableStream(Box::new(gives));
-            }
-
-            // `decode(bytes, { stream: true })`. The option is read off the
-            // literal at the call site, exactly as the constructor's two are,
-            // so the second argument is an object here rather than the flag it
-            // becomes.
-            if recv == Ty::TextDecoder && prop == "decode" {
-                if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
-                    let want = Ty::TypedArray(crate::ty::Prim::U8);
-                    let got = self.tc_expr(e, Some(&want));
-                    self.check(e.span(), &got, &want);
-                }
-                if let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) {
-                    self.check_flag_options(e, &["stream"], "decode");
-                }
-                if c.arguments.len() > 2 {
-                    self.err(m.span, "`decode` takes bytes and its options, and nothing after them");
-                }
-                return Ty::Str;
-            }
-
-            // `db.function(name[, options], fn)`, whose callback's arity is
-            // what the registration declares and so cannot be a table line.
-            if recv.inner() == &Ty::Database && prop == "function" {
-                return self.tc_sqlite_function(c, m.span);
-            }
-            if recv.inner() == &Ty::Database && prop == "aggregate" {
-                return self.tc_sqlite_aggregate(c, m.span);
-            }
-            // The two that read a signature literal, which is `dlopen`'s
-            // reading under other names.
-            if recv.inner() == &Ty::Library && matches!(prop.as_str(), "getFunctions") {
-                return self.tc_ffi_functions(c, m.span, false);
-            }
-            if recv.inner() == &Ty::Library && matches!(prop.as_str(), "getFunction") {
-                return self.tc_ffi_functions(c, m.span, true);
-            }
-            if recv.inner() == &Ty::Library && prop == "registerCallback" {
-                return self.tc_ffi_callback(c, m.span);
-            }
-            if let Ty::AsyncGen(t) | Ty::Gen(t) | Ty::Iter(t) = &recv {
-                if prop == "next" {
-                    if !matches!(recv, Ty::Iter(_)) && !c.arguments.is_empty() {
-                        self.err(m.span, "`next` with an argument is not supported: nothing here reads what a `yield` is sent");
-                    }
-                    let step = self.native_step_type(t);
-                    return if matches!(recv, Ty::AsyncGen(_)) {
-                        Ty::Promise(Box::new(step))
-                    } else {
-                        step
-                    };
-                }
-                // Iterator helpers are resolved by the common method table below.
-                if !matches!(recv, Ty::Iter(_)) || crate::api::method(&recv, &prop).is_none() {
-                    self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
-                    || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
-                    return Ty::Error;
-                }
-            }
-            // A pattern's own members, and the string members that take one.
-            // They are not in the table because what they lower to is the
-            // matcher emitted for that pattern rather than a helper with the
-            // arguments rearranged, and because `replace` means two different
-            // things depending on whether its first argument is a pattern.
-            if let Some(t) = self.tc_regex_call(&recv, &prop, c, m.span) {
-                return t;
-            }
-            // A listener's signature is decided by the event name written at
-            // the call, so it cannot come from the member's declared
-            // parameters the way every other callback's does: `data` is handed
-            // bytes and `close` is handed nothing, and one line of table
-            // cannot say both.
-            // Node's five spellings of two operations: `addListener` is `on`
-            // and `removeListener` is `off`, which node documents as aliases
-            // and programs use interchangeably.
-            if matches!(
-                prop.as_str(),
-                "on" | "once"
-                    | "off"
-                    | "addListener"
-                    | "removeListener"
-                    | "addEventListener"
-                    | "removeEventListener"
-            )
-                && let Some(surface) = crate::api::surface_of(&recv) {
-                    let dom = crate::api::event::is_dom_method(&prop);
-                    if !crate::api::event::names_on(surface, dom).is_empty() {
-                        return self.tc_listener(surface, &recv, c, &prop, m.span);
-                    }
-                }
-            // `listen(port[, host][, callback])`, whose second argument is
-            // either. One line of table cannot declare a parameter that is a
-            // string or a function without making it a union, which would then
-            // accept a string where the callback belongs.
-            if prop == "listen"
-                && matches!(recv.inner(), Ty::NetServer | Ty::HttpServer)
-            {
-                return self.tc_net_listen(&recv, c, m.span);
-            }
-            // `wasi.start(m)` names a module rather than passing a value, so
-            // its argument has no type to check against: what it has to be is
-            // a namespace import of a `.wasm` file, and that is a question
-            // about the specifier.
-            if recv.inner() == &Ty::Wasi && matches!(prop.as_str(), "start" | "initialize") {
-                let want = if prop == "start" { "_start" } else { "_initialize" };
-                match c.arguments.first().and_then(|a| a.as_expression()) {
-                    Some(e) => match self.module_of(e) {
-                        Some(Dep::Wasm(w)) => {
-                            let inst = &self.a.wasm[w as usize];
-                            let path = inst.path.clone();
-                            // A component exports `wasi:cli/run`, which is
-                            // what `start` calls; it has no reactor half.
-                            if inst.entry.is_some() {
-                                if want != "_start" {
-                                    self.err(m.span, format!("{path} is a command component, which has a `run` and no `_initialize`"));
-                                }
-                            } else if inst.module.export(want).is_none() {
-                                self.err(m.span, format!("{path} exports no `{want}`"));
-                            }
-                        }
-                        _ => self.err(
-                            e.span(),
-                            format!("`{prop}` takes a `.wasm` module imported as a namespace"),
-                        ),
-                    },
-                    None => self.err(c.span, format!("`{prop}` needs the module to run")),
-                }
-                return Ty::Void;
-            }
-            // `wasi.handle(m, request)` names a component the same way, and
-            // takes one ordinary argument after it.
-            if recv.inner() == &Ty::Wasi && prop == "handle" {
-                match c.arguments.first().and_then(|a| a.as_expression()) {
-                    Some(e) => match self.module_of(e) {
-                        Some(Dep::Wasm(w)) => {
-                            let inst = &self.a.wasm[w as usize];
-                            if !matches!(&inst.entry, Some(en) if en.kind == crate::wasm::EntryKind::Handle) {
-                                self.err(m.span, format!("{} exports no `wasi:http/handler`", inst.path));
-                            }
-                        }
-                        _ => self.err(e.span(), "`handle` takes a `.wasm` component imported as a namespace"),
-                    },
-                    None => self.err(c.span, "`handle` needs the component and the request"),
-                }
-                match c.arguments.get(1).and_then(|a| a.as_expression()) {
-                    Some(e) => {
-                        let got = self.tc_expr(e, Some(&Ty::Request));
-                        if got.inner() != &Ty::Request && got != Ty::Error {
-                            self.err(e.span(), format!("`handle` takes a `Request`; this is a {}", self.a.show(&got)));
-                        }
-                    }
-                    None => self.err(c.span, "`handle` needs the request to hand the component"),
-                }
-                return Ty::Promise(Box::new(Ty::Response));
-            }
-            // Every receiver surface is in the table now, so this is the only
-            // place a method's signature comes from. A type the table does not
-            // name falls through to the arms below, which is where the
-            // iterator, generator, promise and group methods still are.
-            if let Some(member) = crate::api::method(&recv, &prop) {
-                let sg = self.api_signature(member, &recv, c.span);
-                // A member with a `from` rule declares `_`, which is `void`:
-                // what it answers is what the rule computes. The static half
-                // and the module half both consult this and the method half
-                // did not, so `socket.address()` typed as `void`.
-                if let Some(t) = self.ret_rule_on(member, c, &recv) {
-                    return t;
-                }
-                let n = c.arguments.len();
-                if n < sg.min || (!sg.variadic && n > sg.params.len()) {
-                    self.err(
-                        c.span,
-                        format!("`{prop}` takes {}..{} argument(s), got {n}", sg.min, sg.params.len()),
-                    );
-                }
-                // `f.call(this, ...)` and `f.apply(this, args)` drop the
-                // receiver: a function value here is a code pointer and an
-                // environment, with no slot for one. So the `this` written
-                // there is the one place a `function` expression's own `this`
-                // may be named, nothing being able to observe which value it
-                // was. Every other reading of it there stays refused.
-                let drops_this = matches!(prop.as_str(), "call" | "apply")
-                    && matches!(recv.inner(), Ty::Fn(_));
-                for (i, arg) in c.arguments.iter().enumerate() {
-                    let Some(e) = arg.as_expression() else { continue };
-                    let prev = std::mem::replace(&mut self.this_dropped, drops_this && i == 0);
-                    match sg.params.get(i) {
-                        // A `_` parameter is the table saying it has nothing
-                        // true to write in that position, which is what a
-                        // member whose lowering reads the argument's own type
-                        // declares: `res.end` takes a string or bytes and
-                        // `writeHead` a reason or an object. The other two
-                        // paths already read it this way.
-                        Some(want) if *want == Ty::Void => {
-                            self.tc_expr(e, None);
-                        }
-                        Some(want) => {
-                            let got = self.tc_expr(e, Some(want));
-                            self.check_assign(e.span(), &got, want);
-                        }
-                        // Past the declared parameters, which is where a
-                        // variadic member's arguments live. They still have to
-                        // be typed: `build.rs` reads the type of each to decide
-                        // how to write it, and one nobody typed is a literal
-                        // with no layout. The last declared parameter is what
-                        // they are, which is what makes `push` over a set of
-                        // string literals accept one.
-                        None => {
-                            let want = sg.params.last().cloned();
-                            let got = self.tc_expr(e, want.as_ref());
-                            if let Some(w) = &want {
-                                self.check_assign(e.span(), &got, w);
-                            }
-                        }
-                    }
-                    self.this_dropped = prev;
-                }
-                return sg.ret;
-            }
-
-            // A member the *program* added to that surface, which is the same
-            // lookup one rung down: the table first, so a built member wins a
-            // name a program also declared, and a program that declared one
-            // anyway was refused where it declared it. `extend.rs` has the
-            // whole mechanism.
-            if let Some(key) = self.extension_for(&recv, &prop, c) {
-                let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
-                let what = format!("`{}.{prop}`", self.a.show(&recv));
-                let t = self.tc_sig_call(c, &sig, &what);
-                return t;
-            }
-
-            // A field holding a C function, which `dlopen` is what puts there.
-            // It is not a method and not a closure: the signature travels on
-            // the field's own type, so this is the one call form whose
-            // parameter types are C's rather than TypeScript's.
-            if let Some(sig) = self.foreign_field(&recv, &prop) {
-                return self.tc_foreign_call(c, &sig, c.span);
-            }
-            if let Ty::Class(class) = &recv
-                && !self.a.class_member_visible(class, &prop)
-            {
-                self.err(m.span, format!("`{class}` has no property `{prop}`"));
-                return Ty::Error;
-            }
-            // A field holding a function is callable through the property that
-            // names it. It is not a method: there is no receiver, and the call
-            // goes through the closure the field holds.
-            // A test that decided which member a field holds is what makes
-            // the call legal. `typeof def.valueParser === "function"` proves
-            // the function half of a union the layout still declares both
-            // halves of, so the narrowed type of the path is asked before the
-            // declaration.
-            let proved = self
-                .path_key(&c.callee)
-                .and_then(|k| self.narrowed.get(&k).cloned())
-                .and_then(|t| match t.inner() {
-                    Ty::Fn(f) => Some((f.clone(), t.is_opt())),
-                    _ => None,
-                });
-            if let Some((ft, declared_opt)) = proved.or_else(|| self.callable_field(&recv, &prop)) {
-                if ft.construct && !ft.callable_constructor {
-                    self.err(c.span, "a constructor must be invoked with `new`");
-                    return Ty::Error;
-                }
-                // A test that ruled the field's `undefined` out is what makes
-                // the call legal, so what decides is the narrowed type of the
-                // path rather than what the layout declares. Reading only the
-                // declaration meant `if (c.f === undefined) return;` did not
-                // let `c.f()` through.
-                let optional = match self.path_key(&c.callee).and_then(|k| self.narrowed.get(&k)) {
-                    Some(t) => t.nullish().is_some_and(|n| n.undef),
-                    None => declared_opt,
-                };
-                // A rest parameter takes everything past the fixed ones, so
-                // the check is the same one a call through a named function
-                // makes. Checking argument against parameter by position
-                // instead read `p.f("x", "y")` on a
-                // `(...args: string[]) => number` as one `string` too many
-                // and the first as a `string[]`, which is what
-                // `Pipeable.pipe` is.
-                let what = format!("`{prop}`");
-                self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, &what);
-                // A field that may not hold a function has to be called with
-                // `?.()`, and then the answer may be `undefined` too.
-                if optional && !c.optional {
-                    self.err(c.span, format!("`{prop}` may be undefined; call it with `?.()`"));
-                }
-                // The signature the call matched, which is what it answers.
-                // The same rule a call through a local makes, said here
-                // because a field holding an overload set is reached by a
-                // path of its own: `box.f(2, 3)` answered the widest and
-                // `* 2` on it had a sum where a number was.
-                let mut out = ft.ret.clone();
-                if let Some(set) = ft.overloads
-                    && let Ok(Some((i, inst))) = self.overload_call_fits(c, set, None)
-                {
-                    let answer = match inst {
-                        Some(inst) => Some(inst.ret),
-                        None => self.a.fn_sets.get(set as usize).and_then(|s| s.get(i)).map(|o| o.ret.clone()),
-                    };
-                    if let Some(answer) = answer
-                        && answer != ft.ret
-                    {
-                        out = answer;
-                        self.record_narrow_result(c.node_id(), c.span, &ft.ret, &out);
-                    }
-                }
-                return if optional { out.opt() } else { out };
-            }
-
-            // A method on an object the addon made, whose signature is its
-            // declaration's. The same call the wrapper for a free export is,
-            // with the receiver handed over as `this`.
-            if let Ty::Addon(cname) = &recv {
-                let cname = cname.clone();
-                let own = self.a.addon_classes.clone();
-                let Some(mut sig) =
-                    self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
-                else {
-                    self.err(m.span, format!("`{cname}` has no method `{prop}`"));
-                    return Ty::Error;
-                };
-                for p in sig.params.iter_mut() {
-                    *p = crate::infer::decl::addon_ty(p, &own);
-                }
-                sig.ret = crate::infer::decl::addon_ty(&sig.ret, &own);
-                let what = format!("`{cname}.{prop}`");
-                return self.tc_sig_call(c, &sig, &what);
-            }
-            if let Some(methods) = self.a.union_methods(&recv, &prop) {
-                let mut results = Vec::new();
-                for (member, sig) in &methods {
-                    let Ty::Class(class) = member else { unreachable!("union_methods returns classes") };
-                    self.check_overload_set(c, &prop, &format!("{class}.{prop}"));
-                    results.push(self.tc_sig_call(c, sig, &prop));
-                }
-                if let Some(first) = results.first()
-                    && results.iter().all(|result| result == first)
-                {
-                    return first.clone();
-                }
-                let mut returns = UnionParts::default();
-                for result in results {
-                    self.collect_member(result, &mut returns);
-                }
-                let out = self.assemble_union(c.span, returns);
-                return out;
-            }
-            let Ty::Class(cname) = &recv else {
-                self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
-                    || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
-                return Ty::Error;
-            };
-            // A method with type parameters of its own has no entry under the
-            // name it was written as: one set of arguments is one member, and
-            // which one this call reaches is what the call decides.
-            let cname = cname.clone();
-            if let Some(t) = self.tc_generic_method_call(c, &cname, &prop, hint) {
-                return t;
-            }
-            let overload_key = self.overload_owner(&cname, &prop);
-            let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
-            else {
-                self.check_overload_set(c, &prop, &overload_key);
-                self.err(m.span, format!("`{cname}` has no method `{prop}`"));
-                return Ty::Error;
-            };
-            let what = format!("`{cname}.{prop}`");
-            // The overload the call matched answers, as a function's does:
-            // `createElement("button")` is an `HTMLButtonElement` by its own
-            // declaration and an `HTMLElement` by the implementation's, and
-            // the implementation's is the one with a body to call. The
-            // arguments are still checked against the implementation, which
-            // is what compiles a callback among them: checking them against
-            // the overload instead gave `node:test`'s sync callback the
-            // async overload's shape and ran its hooks a tick late.
-            let picked = self.matching_overload_set(c, &prop, &overload_key);
-            let answered = self.tc_sig_call(c, &sig, &what);
-            if let Some(picked) = picked {
-                let ret = self.inferred_call_result(&sig);
-                let narrow = overload_result(&sig, &picked);
-                if narrow != ret {
-                    self.record_narrow_result(c.node_id(), c.span, &ret, &narrow);
-                    return narrow;
-                }
-            }
-            return answered;
+            return self.tc_member_call(c, m, hint);
         }
 
         if let Expression::Identifier(id) = &c.callee {
@@ -6397,6 +6459,53 @@ impl<'a> Infer<'a> {
         Some(Ty::Class(class))
     }
 
+    /// The members of a union every one of which is a function, which is
+    /// what a value holding one of several closures is typed as.
+    pub(super) fn fn_sum_members(&self, callee: &Ty) -> Option<Vec<crate::ty::FnTy>> {
+        if !matches!(callee.inner(), Ty::Sum(_)) {
+            return None;
+        }
+        let members = self.a.tagged_members(callee.inner())?;
+        let fns: Vec<crate::ty::FnTy> = members
+            .iter()
+            .filter_map(|m| match m {
+                Ty::Fn(f) if !f.construct => Some((**f).clone()),
+                _ => None,
+            })
+            .collect();
+        (!fns.is_empty() && fns.len() == members.len()).then_some(fns)
+    }
+
+    /// A call through a union of functions, `(() => string) | (() => number)`:
+    /// the value is one of them and which is the tag's to say, so the
+    /// arguments have to suit every member and the answer is any of theirs.
+    fn tc_fn_sum_call(&mut self, c: &'a CallExpression<'a>, members: &[crate::ty::FnTy]) -> Ty {
+        let what = "this function";
+        let first = &members[0];
+        self.tc_call_args_rest(c, &first.params, first.min_args, first.rest, what);
+        let n = c.arguments.len();
+        for m in &members[1..] {
+            let spread = c.arguments.iter().any(|a| a.as_expression().is_none());
+            if !spread && (n < m.min_args || (!m.rest && n > m.params.len())) {
+                self.err(
+                    c.span,
+                    format!("a member of this union of functions takes {}..{} argument(s), got {n}", m.min_args, m.params.len()),
+                );
+            }
+            for (i, a) in c.arguments.iter().enumerate() {
+                let Some(e) = a.as_expression() else { continue };
+                let Some(want) = m.argument_type(i) else { continue };
+                let got = self.ty_at(e.node_id());
+                self.check_assign(e.span(), &got, &want);
+            }
+        }
+        let mut returns = UnionParts::default();
+        for m in members {
+            self.collect_member(m.ret.clone(), &mut returns);
+        }
+        self.assemble_union(c.span, returns)
+    }
+
     /// A call whose callee is a value rather than a name the tables carry: a
     /// closure in a variable, a field holding one, the answer of another call,
     /// or a `const` a module exported. It is the last thing `tc_call` tries
@@ -6434,6 +6543,13 @@ impl<'a> Infer<'a> {
         // rather than against a `Ty::Fn` that could not tell them apart.
         if let Ty::Foreign(sig) = callee.inner().clone() {
             return self.tc_foreign_call(c, &sig, c.span);
+        }
+        if let Some(members) = self.fn_sum_members(&callee) {
+            if callee.is_opt() && !c.optional {
+                self.err(c.span, "this function may be undefined; call it with `?.()`");
+            }
+            let out = self.tc_fn_sum_call(c, &members);
+            return if callee.is_opt() && c.optional { out.opt() } else { out };
         }
         let Ty::Fn(ft) = callee.inner().clone() else {
             if *callee.inner() != Ty::Error {
@@ -7070,7 +7186,11 @@ impl<'a> Infer<'a> {
         let min = sig.required_count();
         if n < min {
             self.err(span, format!("{what} expects at least {min} argument(s), got {n}"));
-        } else if !unknown_len && let Some(max) = sig.maximum_count() && n > max {
+        } else if !unknown_len
+            && let Some(max) = sig.maximum_count()
+            && n > max
+            && !self.cast_arity.is_some_and(|cast| n <= cast)
+        {
             let want = if min == max { max.to_string() } else { format!("{min}..{max}") };
             self.err(span, format!("{what} expects {want} argument(s), got {n}"));
         }
@@ -7242,7 +7362,8 @@ impl<'a> Infer<'a> {
         ret: Ty,
         what: &str,
     ) -> Ty {
-        if c.arguments.len() < least || c.arguments.len() > params.len() {
+        let n = c.arguments.len();
+        if n < least || (n > params.len() && !self.cast_arity.is_some_and(|cast| n <= cast)) {
             let bound = if least == params.len() {
                 format!("{}", params.len())
             } else {
@@ -7253,12 +7374,21 @@ impl<'a> Infer<'a> {
                 format!("{what} expects {bound} argument(s), got {}", c.arguments.len()),
             );
         }
-        for (arg, want) in c.arguments.iter().zip(params) {
-            if let Some(e) = arg.as_expression() {
-                let got = self.tc_expr(e, Some(want));
-                self.check_assign(e.span(), &got, want);
-            } else {
+        for (i, arg) in c.arguments.iter().enumerate() {
+            let Some(e) = arg.as_expression() else {
                 self.err(c.span, "spread arguments are not supported");
+                continue;
+            };
+            match params.get(i) {
+                Some(want) => {
+                    let got = self.tc_expr(e, Some(want));
+                    self.check_assign(e.span(), &got, want);
+                }
+                // Past what the callee takes, where a cast allowed it: typed
+                // for its own sake, since it is evaluated and handed to nothing.
+                None => {
+                    self.tc_expr(e, None);
+                }
             }
         }
         ret
@@ -7399,10 +7529,13 @@ fn overload_result(sig: &FnSig, picked: &Overload) -> Ty {
 }
 
 /// The member under a callee's `!` or `as`, with parentheses and `satisfies`
-/// around either: what `tc_asserted_method` and its lowering call a method of.
-pub(crate) fn asserted_member<'b, 'a>(callee: &'b Expression<'a>) -> Option<&'b StaticMemberExpression<'a>> {
+/// around either, and the type the outermost `as` names.
+pub(crate) fn asserted_member<'b, 'a>(
+    callee: &'b Expression<'a>,
+) -> Option<(&'b StaticMemberExpression<'a>, Option<&'b TSType<'a>>)> {
     let mut e = callee;
     let mut asserted = false;
+    let mut cast = None;
     loop {
         e = match e {
             Expression::ParenthesizedExpression(p) => &p.expression,
@@ -7413,9 +7546,36 @@ pub(crate) fn asserted_member<'b, 'a>(callee: &'b Expression<'a>) -> Option<&'b 
             }
             Expression::TSAsExpression(a) => {
                 asserted = true;
+                cast = cast.or(Some(&a.type_annotation));
                 &a.expression
             }
-            Expression::StaticMemberExpression(m) if asserted => return Some(m),
+            Expression::StaticMemberExpression(m) if asserted => return Some((m, cast)),
+            _ => return None,
+        };
+    }
+}
+
+/// The indexed member under a callee's `!` or `as`: `c["m"]!` and `(c[k] as F)`.
+pub(crate) fn asserted_keyed<'b, 'a>(
+    callee: &'b Expression<'a>,
+) -> Option<(&'b ComputedMemberExpression<'a>, Option<&'b TSType<'a>>)> {
+    let mut e = callee;
+    let mut asserted = false;
+    let mut cast = None;
+    loop {
+        e = match e {
+            Expression::ParenthesizedExpression(p) => &p.expression,
+            Expression::TSSatisfiesExpression(s) => &s.expression,
+            Expression::TSNonNullExpression(n) => {
+                asserted = true;
+                &n.expression
+            }
+            Expression::TSAsExpression(a) => {
+                asserted = true;
+                cast = cast.or(Some(&a.type_annotation));
+                &a.expression
+            }
+            Expression::ComputedMemberExpression(m) if asserted => return Some((m, cast)),
             _ => return None,
         };
     }

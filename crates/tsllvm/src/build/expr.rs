@@ -193,7 +193,7 @@ impl<'a> Builder<'a> {
                     // way round. A payload that is not a pointer is in a box,
                     // so this is the read back out of it rather than a
                     // forward: `TSNonNullExpression` is the same two lines.
-                    Some(w) if got.is_opt() && *got.inner() == w => {
+                    Some(w) if got.is_opt() && (*got.inner() == w || (!w.is_opt() && matches!((got.inner(), &w), (Ty::Fn(_), Ty::Fn(_))))) => {
                         let wr = self.node_repr(e.node_id());
                         Ok(self.convert(rv, got, r, &w, wr))
                     }
@@ -215,20 +215,22 @@ impl<'a> Builder<'a> {
                 // value: `cache["missing"]!.length` answered `0` where node
                 // throws a `TypeError`, and a pointer payload walked it.
                 //
-                // Only where the type says it may be absent and the payload is
-                // a pointer, so the null and the absence are the same word. A
-                // boxed payload is unboxed by `convert` below, which is its own
-                // read of the same fact.
-                if ty.is_opt() && ty.inner().is_ptr() && !want.is_opt() {
+                // A payload that is not a pointer is tested only where a read
+                // follows, which is where node throws: `n!.toFixed()` on an
+                // absent number is the read's `TypeError`, and `n! + 1` is
+                // `NaN`, which is what the absent number converts to.
+                // An optional number is boxed in a double whatever the repr the
+                // present one would have had.
+                let repr = if ty.is_opt() && !ty.inner().is_ptr() { Repr::F64 } else { repr };
+                let read = self.read_after(node);
+                if ty.is_opt() && !want.is_opt() && (ty.inner().is_ptr() || read.is_some()) {
                     let o = self.materialise(rv, ty.clone(), repr);
-                    self.assert_present(o.clone(), &ty);
-                    return Ok(self.convert(
-                        RValue::Use(o),
-                        ty.inner().clone(),
-                        repr,
-                        &want,
-                        wr,
-                    ));
+                    self.assert_present_reading(o.clone(), &ty, read)?;
+                    // A pointer is its own payload once it is known to be
+                    // there, and so is a number, whose box is the double
+                    // itself; anything else is read out of its box by `convert`.
+                    let from = if ty.inner().is_ptr() || ty.inner().is_num() { ty.inner().clone() } else { ty.clone() };
+                    return Ok(self.convert(RValue::Use(o), from, repr, &want, wr));
                 }
                 Ok(self.convert(rv, ty, repr, &want, wr))
             }
@@ -517,6 +519,23 @@ impl<'a> Builder<'a> {
         Ok(self.convert(rv, ty, repr, want, wr))
     }
 
+    /// Whether two layouts that may both be a union's member say the same
+    /// thing in every field both hold as a literal: `{ done: true }` is not
+    /// `{ done?: false }` however alike the two are laid out, and which member
+    /// a value converts to is what its discriminant says.
+    pub(in crate::build) fn discriminants_agree(&self, m: &Ty, y: &Ty) -> bool {
+        let fields = |t: &Ty| match t {
+            Ty::Shape(i) => self.a.shapes.get(*i as usize).map(|s| s.fields.clone()),
+            _ => None,
+        };
+        let (Some(from), Some(to)) = (fields(m), fields(y)) else { return true };
+        let literal = |t: &Ty| matches!(t.inner(), Ty::BoolLit(_) | Ty::StrLit(_)) || matches!(t.inner(), Ty::NumSet(v) if v.len() == 1);
+        from.iter().all(|f| {
+            let Some(g) = to.iter().find(|g| g.name == f.name) else { return true };
+            !(literal(&f.ty) && literal(&g.ty)) || f.ty.inner() == g.ty.inner()
+        })
+    }
+
     /// The one place a value changes type. Widening into an option boxes when
     /// the payload is not already a pointer, narrowing out of one reads the box
     /// back, and anything else is a representation change.
@@ -788,7 +807,9 @@ impl<'a> Builder<'a> {
                             let direct = to.contains(m)
                                 || crate::ty::shape_tagged(&w, &to).then(|| crate::ty::unknown_member_for(m)).flatten().is_some_and(|u| to.contains(&u))
                                 || to.iter().any(|y| m.assignable_to(y));
-                            let via = (!direct).then(|| to.iter().find(|y| relation.member_converts(m, y)).cloned()).flatten();
+                            let via = (!direct)
+                                .then(|| to.iter().find(|y| self.discriminants_agree(m, y) && relation.member_converts(m, y)).cloned())
+                                .flatten();
                             (m.clone(), via)
                         })
                         .collect();
@@ -884,7 +905,7 @@ impl<'a> Builder<'a> {
                             // both sound, so it is compared here too rather
                             // than assumed from the assignability.
                             let by_width = || {
-                                t.iter().find(|(n, s, _)| m.assignable_to(n) && s == ms)
+                                t.iter().find(|(n, s, _)| m.assignable_to(n) && s == ms && self.discriminants_agree(m, n))
                             };
                             t.iter()
                                 .find(|(n, _, _)| n == m)
@@ -3032,6 +3053,10 @@ impl<'a> Builder<'a> {
             Operand::Const(Const::Int(_)) | Operand::Const(Const::Bool(_)) => Repr::Int,
             Operand::Const(_) => Repr::F64,
             _ => match o.place() {
+                // An optional number is a double however its local was
+                // declared: the absent one is a NaN no integer holds, and the
+                // storage the emitter gives it is a double either way.
+                Some(Place::Local(l)) | Some(Place::Cell(l)) if is_opt_num(&self.body.locals[*l as usize].ty) => Repr::F64,
                 Some(Place::Local(l)) | Some(Place::Cell(l)) => self.body.repr_of(*l),
                 Some(Place::Index { base, .. }) => {
                     match self.body.locals[*base as usize].ty.inner() {
@@ -3749,7 +3774,15 @@ impl<'a> Builder<'a> {
                 _ => self.terminate(Term::If { cond, then: take_left, else_: rhs }),
             }
             self.start(take_left);
-            let (kept, _, _) = self.convert(RValue::Use(lv), lt, lr, &ty, repr);
+            // A left whose type rules out the half this branch keeps, `t &&
+            // "y"` under `t: true`, left the result type without it, so the
+            // branch is one no run takes and there is nothing to convert.
+            let checked = self.node_ty_opt(node_id_of(&l.left)).unwrap_or_else(|| lt.clone());
+            let kept = if literal_can_be(&checked, l.operator != LogicalOperator::And) {
+                self.convert(RValue::Use(lv), lt, lr, &ty, repr).0
+            } else {
+                RValue::Use(zero_of(&ty, repr))
+            };
             self.emit(StmtKind::Assign(Place::Local(out), kept));
             self.terminate(Term::Goto(join));
         }
@@ -3794,6 +3827,21 @@ impl<'a> Builder<'a> {
     /// and `undefined` fail it, each with node's message for reading
     /// through it.
     pub(in crate::build) fn assert_present(&mut self, o: Operand, ty: &Ty) {
+        // Nothing reads through this one, so there is no key to evaluate and
+        // no error to answer.
+        let _ = self.assert_present_reading(o, ty, None);
+    }
+
+    /// The assertion, and where a read follows it the property node's
+    /// `TypeError` names. A computed key is evaluated on the failing path
+    /// only, before the throw, as node evaluates it; the path that goes on
+    /// evaluates it in the read, so either way it runs once.
+    pub(in crate::build) fn assert_present_reading(
+        &mut self,
+        o: Operand,
+        ty: &Ty,
+        read: Option<ReadAfter<'a>>,
+    ) -> R<()> {
         let missing = self.is_nullish(o.clone(), ty);
         let ok = self.fresh();
         let gone = self.fresh();
@@ -3804,10 +3852,50 @@ impl<'a> Builder<'a> {
             Ty::Bool,
             Repr::Int,
         );
-        let call = self.rt_call("ts_null_assert", vec![is_null], Ty::Void, Repr::Int);
+        let key = match read {
+            None => None,
+            Some(ReadAfter::Name(name)) => {
+                let s = self.intern(&name);
+                Some(Operand::Const(Const::Str(s)))
+            }
+            Some(ReadAfter::Key(key)) => {
+                let (rv, kt, kr) = self.expr(key)?;
+                let k = self.materialise(rv, kt.clone(), kr);
+                Some(self.to_string_op(k, &kt, kr, key.span())?)
+            }
+        };
+        let call = match key {
+            Some(k) => self.rt_call("ts_null_read", vec![is_null, k], Ty::Void, Repr::Int),
+            None => self.rt_call("ts_null_assert", vec![is_null], Ty::Void, Repr::Int),
+        };
         self.emit(StmtKind::Eval(call));
         self.terminate(Term::Unreachable);
         self.start(ok);
+        Ok(())
+    }
+
+    /// What reads through the `!` at `node`: `x!.p`, `x!["p"]`, `x![k]` or
+    /// `x!.#p`, found from the tree above it, parentheses passed over.
+    fn read_after(&self, node: NodeId) -> Option<ReadAfter<'a>> {
+        let base = self.graph.unit(self.file).node_base;
+        let local = |id: NodeId| NodeId::from_usize(id.index() - base);
+        let nodes = self.sem().nodes();
+        let mut child = node;
+        let mut parent = nodes.parent_node(local(node));
+        while let oxc_ast::AstKind::ParenthesizedExpression(p) = parent.kind() {
+            child = p.node_id();
+            parent = nodes.parent_node(local(child));
+        }
+        let object_is = |object: &Expression<'_>| object.without_parentheses().node_id() == node || object.node_id() == child;
+        match parent.kind() {
+            oxc_ast::AstKind::StaticMemberExpression(m) if object_is(&m.object) => Some(ReadAfter::Name(m.property.name.to_string())),
+            oxc_ast::AstKind::PrivateFieldExpression(m) if object_is(&m.object) => Some(ReadAfter::Name(format!("#{}", m.field.name))),
+            oxc_ast::AstKind::ComputedMemberExpression(m) if object_is(&m.object) => Some(match &m.expression {
+                Expression::StringLiteral(s) => ReadAfter::Name(s.value.to_string()),
+                key => ReadAfter::Key(key),
+            }),
+            _ => None,
+        }
     }
 
     /// Test the requested runtime sentinels without interpreting a placeholder
@@ -4282,4 +4370,22 @@ fn plain_answer(ty: &Ty) -> bool {
         ty.inner(),
         Ty::Array(_) | Ty::Tuple(_) | Ty::Dict(_) | Ty::Shape(_) | Ty::Class(_) | Ty::Map(..) | Ty::Set(_) | Ty::Date
     )
+}
+
+/// The property a read through a `!` names, where the value turns out absent.
+pub(in crate::build) enum ReadAfter<'a> {
+    Name(String),
+    Key(&'a Expression<'a>),
+}
+
+/// Whether a value of this type can be truthy, or falsy where `truthy` is
+/// false, as far as its literal type says. Anything but a literal can be both.
+fn literal_can_be(ty: &Ty, truthy: bool) -> bool {
+    match ty {
+        Ty::BoolLit(b) => *b == truthy,
+        Ty::StrLit(s) => s.is_empty() != truthy,
+        Ty::NumSet(values) => values.iter().any(|v| (*v != 0) == truthy),
+        Ty::Null | Ty::Undef | Ty::Void => !truthy,
+        _ => true,
+    }
 }

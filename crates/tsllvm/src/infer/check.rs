@@ -2076,7 +2076,7 @@ impl<'a> Infer<'a> {
 
     pub(super) fn tc_cond(&mut self, e: &'a Expression<'a>) {
         let t = self.tc_expr(e, None);
-        if !(matches!(t, Ty::Bool | Ty::Num | Ty::Str) || t.is_opt() || t.is_ptr())
+        if !(t.is_bool() || t.is_num() || t.is_str() || t.is_opt() || t.is_ptr())
             && t != Ty::Error
         {
             let shown = self.a.show(&t).to_string();
@@ -2138,6 +2138,28 @@ impl<'a> Infer<'a> {
                     let Some(name) = prop_name(&prop.key) else { continue };
                     let ft = self.tc_member_of(ty.clone(), &name, prop.span);
                     self.bind_pattern(&prop.value, ft, mutable);
+                }
+                // A `const` pattern over a union of layouts: the names stay
+                // one value's fields, so a test on one says which member the
+                // others were read from.
+                let layouts = self.a.layout_members(ty.inner()).is_some_and(|ms| ms.len() > 1);
+                if !mutable && layouts {
+                    let names: Vec<(SymbolId, String)> = op
+                        .properties
+                        .iter()
+                        .filter(|p| !p.computed)
+                        .filter_map(|p| match &p.value {
+                            BindingPattern::BindingIdentifier(id) => Some((self.binding_sym(id)?, prop_name(&p.key)?)),
+                            _ => None,
+                        })
+                        .collect();
+                    if names.len() > 1 {
+                        let group = self.destructure_groups.len();
+                        for (s, _) in &names {
+                            self.destructured_in.insert(*s, group);
+                        }
+                        self.destructure_groups.push((ty.inner().clone(), names));
+                    }
                 }
             }
             BindingPattern::ArrayPattern(ap) => {
