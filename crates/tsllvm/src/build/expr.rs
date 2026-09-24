@@ -2589,14 +2589,14 @@ impl<'a> Builder<'a> {
                 // header, so this is a comparison against the members that
                 // have the property and not a constant.
                 Ty::Union(u) => {
-                    let info = self.a.unions[*u as usize].clone();
-                    let hits: Vec<u32> = info
-                        .members
+                    let hits: Vec<u32> = self
+                        .a
+                        .union_arms(*u)
                         .iter()
-                        .filter(|(_, o)| {
-                            self.a.member_fields(o).iter().any(|f| f.name == name)
+                        .filter(|(_, layout, _)| {
+                            self.a.member_fields(layout).iter().any(|f| f.name == name)
                         })
-                        .filter_map(|(_, o)| self.a.layout_id(o))
+                        .filter_map(|(_, layout, _)| self.a.layout_id(layout))
                         .collect();
                     if hits.is_empty() {
                         return Ok((

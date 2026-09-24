@@ -1548,6 +1548,36 @@ impl Analysis {
         members.iter().all(|m| matches!(m, Ty::Shape(_) | Ty::Class(_))).then_some(members)
     }
 
+    /// Each layout a union's dispatch answers, with the literal it answers
+    /// for and the member it is read as: every member, and every layout the
+    /// prefix rule wrote into a member's slot whose discriminant names that
+    /// member, which is what a union widened into this one holds. Such a
+    /// layout's fields sit where the member's do, so it is read as the
+    /// member; it is released as itself.
+    pub fn union_arms(&self, u: u32) -> Vec<(String, FieldOwner, FieldOwner)> {
+        let Some(info) = self.unions.get(u as usize) else { return Vec::new() };
+        let mut out: Vec<(String, FieldOwner, FieldOwner)> = Vec::new();
+        for (lit, member) in &info.members {
+            out.push((lit.clone(), member.clone(), member.clone()));
+        }
+        for (lit, member) in &info.members {
+            let FieldOwner::Shape(m) = member else { continue };
+            for &wide in self.widened.get(m).into_iter().flatten() {
+                let layout = FieldOwner::Shape(wide);
+                // What the layout's discriminant says is the literal it has
+                // as a member of a union told apart by the same field, a
+                // layout's own field types being widened by now.
+                let says = self.unions.iter()
+                    .filter(|other| other.tag == info.tag)
+                    .find_map(|other| other.members.iter().find(|(_, o)| *o == layout).map(|(l, _)| l));
+                if says == Some(lit) && !out.iter().any(|(_, l, _)| *l == layout) {
+                    out.push((lit.clone(), layout, member.clone()));
+                }
+            }
+        }
+        out
+    }
+
     pub fn member_ty(&self, owner: &FieldOwner) -> Ty {
         match owner {
             FieldOwner::Class(c) => Ty::Class(c.clone()),

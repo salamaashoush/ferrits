@@ -4474,8 +4474,7 @@ impl<'a> Emitter<'a> {
                     // `unknown`'s are anything.
                     Some(FieldOwner::Unknown) => return true,
                     Some(FieldOwner::Union(u)) => {
-                        let members = self.a.unions.get(u as usize).map(|i| i.members.clone()).unwrap_or_default();
-                        for (_, owner) in members {
+                        for (_, owner, _) in self.a.union_arms(u) {
                             queue.extend(self.layout_fields(&owner).0.into_iter().map(|(_, t, _)| t));
                         }
                     }
@@ -4982,7 +4981,7 @@ impl<'a> Emitter<'a> {
     fn union_drop_body(&mut self, union: u32) -> String {
         let sym = drop_symbol(&FieldOwner::Union(union));
         let members: Vec<FieldOwner> =
-            self.a.unions[union as usize].members.iter().map(|(_, m)| m.clone()).collect();
+            self.a.union_arms(union).into_iter().map(|(_, layout, _)| layout).collect();
         let drops: Vec<(u32, String)> = members
             .iter()
             .filter_map(|m| self.a.layout_id(m).map(|id| (id, self.layout_drop(m))))
@@ -5836,10 +5835,9 @@ impl<'a> Emitter<'a> {
     fn union_tag_table(&mut self, union: u32) -> String {
         let sym = format!("@ts.union.{union}.tags");
         if self.union_tables.insert(union) {
-            let ids: Vec<(String, u32)> = self.a.unions[union as usize]
-                .members
+            let ids: Vec<(String, u32)> = self.a.union_arms(union)
                 .iter()
-                .filter_map(|(l, m)| self.a.layout_id(m).map(|id| (l.clone(), id)))
+                .filter_map(|(l, layout, _)| self.a.layout_id(layout).map(|id| (l.clone(), id)))
                 .collect();
             let n = ids.iter().map(|(_, id)| *id).max().unwrap_or(0) + 1;
             let entries: Vec<String> = (0..n)

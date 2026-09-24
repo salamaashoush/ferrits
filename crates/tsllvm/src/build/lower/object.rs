@@ -554,13 +554,13 @@ impl<'a> Builder<'a> {
     fn union_has_property(&mut self, object: Operand, ty: &Ty, key: Operand, inherited: bool) -> R<RValue> {
         let (selector, members): (_, Vec<(i64, Ty)>) = match ty.inner() {
             Ty::Union(id) => {
-                let members = self.a.unions[*id as usize].members.iter().map(|(_, owner)| {
-                    let ty = match owner {
+                let members = self.a.union_arms(*id).iter().map(|(_, layout, member)| {
+                    let ty = match member {
                         FieldOwner::Shape(id) => Ty::Shape(*id),
                         FieldOwner::Class(name) => Ty::Class(name.clone()),
                         _ => unreachable!("union member is an object layout"),
                     };
-                    (i64::from(self.a.layout_id(owner).expect("union member layout")), ty)
+                    (i64::from(self.a.layout_id(layout).expect("union member layout")), ty)
                 }).collect();
                 (RValue::UnionIndex(object.clone()), members)
             }

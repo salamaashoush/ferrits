@@ -1188,8 +1188,52 @@ impl<'a> Infer<'a> {
                 self.err(span, format!("expected `{w}`, found another `{g}`: {why}"));
                 return;
             }
+            if let (Ty::Union(u), Ty::Union(v)) = (got.inner(), want.inner())
+                && let Some(field) = self.held_differently(*u, *v)
+            {
+                self.err(
+                    span,
+                    format!(
+                        "`{g}` into `{w}` is not built: `{field}` is held one way in a member of the \
+                         first and another in the same member of the second, so the value would \
+                         have to be copied, and a copy is not the object node hands over"
+                    ),
+                );
+                return;
+            }
             self.err(span, format!("expected `{w}`, found `{g}`"));
         }
+    }
+
+    /// The field a member of one discriminated union holds at a type the
+    /// same member of another takes, and not in the same representation:
+    /// `v: undefined` against `v: unknown`, where every other member fits.
+    fn held_differently(&self, u: u32, v: u32) -> Option<String> {
+        let (from, to) = (self.a.unions.get(u as usize)?, self.a.unions.get(v as usize)?);
+        if from.tag != to.tag {
+            return None;
+        }
+        let mut differs = None;
+        for (lit, member) in &from.members {
+            let target = to.member_of(lit)?;
+            if *member == target {
+                continue;
+            }
+            let (FieldOwner::Shape(a), FieldOwner::Shape(b)) = (member, &target) else { return None };
+            let (fa, fb) = (&self.a.shapes[*a as usize].fields, &self.a.shapes[*b as usize].fields);
+            if fa.len() != fb.len() {
+                return None;
+            }
+            for (x, y) in fa.iter().zip(fb) {
+                if x.name != y.name || !self.compatible(&x.ty, &y.ty) {
+                    return None;
+                }
+                if x.ty.widen_lits() != y.ty.widen_lits() && differs.is_none() {
+                    differs = Some(x.name.clone());
+                }
+            }
+        }
+        differs
     }
 
     /// The path to the first thing two types disagree about, rendered.

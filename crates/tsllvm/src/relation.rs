@@ -311,6 +311,23 @@ impl TypeRelation<'_> {
                 }
                 None => false,
             },
+            // One discriminated union into another told apart by the same
+            // field: each member goes to the one its literal names there, as
+            // itself or by the prefix rule, `{ k: "a"; v: "x" }` into
+            // `{ k: "a"; v: string }`. The pointer is reused, so the prefix
+            // rule's same slots are what make it one; the target's dispatch
+            // answers the narrower layout as its member from then on, which
+            // `Analysis::union_arms` reads out of what this records.
+            (Ty::Union(u), Ty::Union(v)) if u != v => {
+                let (from, to) = (&self.a.unions[*u as usize], &self.a.unions[*v as usize]);
+                from.tag == to.tag
+                    && from.numeric == to.numeric
+                    && from.members.iter().all(|(lit, member)| match (member, to.member_of(lit)) {
+                        (_, Some(target)) if *member == target => true,
+                        (FieldOwner::Shape(a), Some(FieldOwner::Shape(b))) => self.widens(*a, b),
+                        _ => false,
+                    })
+            }
             // A discriminated union into something that is not one: every
             // member has to go, each on its own terms, and the builder
             // converts whichever one the tag says is there.

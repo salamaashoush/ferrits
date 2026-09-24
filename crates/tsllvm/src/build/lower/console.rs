@@ -730,6 +730,15 @@ impl<'a> Builder<'a> {
                 self.each_key_order(base, sh, |b, order| b.inspect_fields(base, sh, &shape, &owner, order, depth))?;
                 call0(self, "ts_ins_end");
             }
+            // A discriminated union prints as whichever member the layout
+            // number in its header says it is.
+            Ty::Union(_) => {
+                let of = ty.inner().clone();
+                self.dispatch_members(o, &of, Ty::Void, Repr::Int, Span::default(), |b, value, member| {
+                    b.ins_one(value, &member, Repr::F64, depth)?;
+                    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+                })?;
+            }
             // A tagged value prints as whichever shape it holds. The tag is
             // the same word the release and `typeof` read, so this is the
             // switch those are and not a second kind of dispatch.

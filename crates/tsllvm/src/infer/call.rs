@@ -924,6 +924,12 @@ impl<'a> Infer<'a> {
                 let v = (**v).clone();
                 self.json_unwritable(&v, seen)
             }
+            // A discriminated union writes whichever member it holds.
+            Ty::Union(u) => {
+                let members: Vec<Ty> = self.a.unions.get(*u as usize)?.members.iter()
+                    .map(|(_, o)| self.a.member_ty(o)).collect();
+                members.iter().find_map(|m| self.json_unwritable(m, seen))
+            }
             // A tagged value writes whichever shape it holds, so every one of
             // them has to be writable. `unknown`'s six all are, and it is the
             // reason this exists: what a program stringifies is usually what

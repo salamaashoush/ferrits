@@ -11,8 +11,8 @@ impl<'a> Builder<'a> {
         mut operation: impl FnMut(&mut Self, Operand, Ty) -> R<(RValue, Ty, Repr)>,
     ) -> R<(RValue, Ty, Repr)> {
         let (selector, members) = if let Ty::Union(i) = source {
-            let members: Vec<_> = self.a.unions[*i as usize].members.iter().filter_map(|(_, owner)| {
-                Some((self.a.member_ty(owner), i64::from(self.a.layout_id(owner)?), None))
+            let members: Vec<_> = self.a.union_arms(*i).iter().filter_map(|(_, layout, member)| {
+                Some((self.a.member_ty(member), i64::from(self.a.layout_id(layout)?), None))
             }).collect();
             (RValue::UnionIndex(value.clone()), members)
         } else {
@@ -526,6 +526,22 @@ impl<'a> Builder<'a> {
     /// Its own function because a call through such a field wants the same
     /// switch: `x.go()` where every member declares `go` is this read and then
     /// a call through what it answered.
+    /// The arms a union's switch over its layout number takes for the layouts
+    /// it holds as a member, each going where that member's arm goes: they
+    /// are read as the member, their fields sitting where its do.
+    pub(in crate::build) fn alias_arms(&self, u: u32, arms: &mut Vec<(Const, BlockId)>) {
+        for (_, layout, member) in self.a.union_arms(u) {
+            if layout == member {
+                continue;
+            }
+            let (Some(from), Some(to)) = (self.a.layout_id(&layout), self.a.layout_id(&member)) else { continue };
+            let target = arms.iter().find(|(c, _)| *c == Const::Int(i64::from(to))).map(|(_, b)| *b);
+            if let Some(block) = target {
+                arms.push((Const::Int(i64::from(from)), block));
+            }
+        }
+    }
+
     pub(in crate::build) fn union_field(
         &mut self,
         o: &Operand,
@@ -554,6 +570,7 @@ impl<'a> Builder<'a> {
             arms.push((Const::Int(i64::from(id)), b));
             bodies.push((b, owner.clone(), at, fields[at].clone()));
         }
+        self.alias_arms(u, &mut arms);
         let Some(l) = o.local() else {
             return err(self.file, span, "this field access is not supported yet in the MIR builder");
         };
@@ -879,6 +896,7 @@ impl<'a> Builder<'a> {
                     arms.push((Const::Int(i64::from(id)), b));
                     bodies.push((b, v));
                 }
+                self.alias_arms(*u, &mut arms);
                 let default = self.fresh();
                 self.terminate(Term::Switch { scrutinee: idx, arms, default });
                 for (b, v) in bodies {

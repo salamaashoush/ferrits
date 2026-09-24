@@ -337,6 +337,16 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(call));
                 return Ok(());
             }
+            // A discriminated union writes whichever member the layout number
+            // in its header says it is.
+            Ty::Union(_) => {
+                let of = ty.clone();
+                self.dispatch_members(v, &of, Ty::Void, Repr::Int, span, |b, value, member| {
+                    b.json_write(w, value, &member, Repr::F64, span)?;
+                    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+                })?;
+                return Ok(());
+            }
             // A tagged value is whichever of its shapes the tag says, so this
             // is a switch and one arm per shape.
             Ty::Sum(_) => {
