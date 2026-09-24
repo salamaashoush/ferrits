@@ -264,6 +264,9 @@ the answer.
   standard throws `InvalidStateError`; a cycle with no `DelayNode` in it
   sounds, its back edge reading the quantum before, where the standard
   mutes it; and a `WaveShaperNode`'s `curve` is a fresh copy on every read.
+  A resampled `decodeAudioData` is Chrome 155's: 152 and 153 resample with
+  Blink's own resampler and differ in the last few dozen outputs, and 154
+  differs where the source index lands on an exact integer.
 - `navigator.userAgent` is `tsllvm/<version>` where node's is `Node.js/26`,
   for the reason `process.version` is this runtime's own: bun and deno name
   themselves there too. `language`, `languages`, `platform` and

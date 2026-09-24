@@ -84,6 +84,36 @@ is `media::SincResampler` with the 32-tap kernel and, on a machine with
 AVX2 and FMA, Chrome's fused-multiply-add lanes. The decode runs on the
 pool with the program's buffer transferred into it.
 
+Which resampler a page uses has changed under it twice, and this one is
+Chrome 155's, the same to the last bit over every output measured. Chrome
+152 and 153 resample with Blink's own `SincResampler`, whose blocks are 512
+frames and which, once the source runs out, convolves what the previous
+block left in its buffer rather than zeros, so the last few dozen outputs
+of a resampled decode differ from these by about 1e-3. Chrome 154 moved to
+this resampler asking 96 frames at a time, whose index lands on the other
+side of an exact integer every 320 outputs at 22050 to 48000 Hz; 155
+asks 64. A distribution's Chromium can lag stable by releases, which is why
+the decode fixtures compare a file at its own rate and hold the resampler
+to the page separately.
+
+Matroska and WebM are FFmpeg's `matroskadec.c` for the first audio track:
+Opus and Vorbis as in Ogg, FLAC behind its `CodecPrivate` metadata, MP3 a
+frame at a time with no LAME tag read, the three PCM ids with `BitDepth`
+choosing the decoder, and a `WAVEFORMATEX` under `A_MS/ACM`. Chromium's
+FFmpeg undoes header stripping and no other encoding: a zlib, bzip2 or LZO
+frame, or an encrypted one, reaches the decoder as its bytes and decodes as
+noise in a page and here. What is trimmed is Chrome's `AudioDiscardHelper`
+run over each decoded packet: `CodecDelay` becomes the decoder's delay and
+comes off the front, and a block's `DiscardPadding` comes off its own end,
+or its front on the first packet. With a delay the end is taken that many
+frames later, from a packet that never comes when the stream stops, so an
+MP3 muxed by FFmpeg keeps its encoder's padding in a page; a delay of a
+packet or more drops the last packet whole. AAC, in ADTS, Matroska or MP4,
+the MP4 container itself, and a QuickTime sample description inside
+Matroska are refused with a message naming them. MP3's samples are dr_mp3's
+and Vorbis's stb_vorbis's, within 1.5e-7 of FFmpeg's `mp3float` and
+`vorbis`, which differ in their order of summation.
+
 The HRTF database is Chrome's `Composite.flac`, decoded and resampled the
 same way and built into 3840 kernels on a thread of its own the first time
 a context at that rate chooses HRTF. A realtime context passes its input
@@ -257,15 +287,16 @@ every automation, `GainNode`,
 `StereoPannerNode`, `ChannelSplitterNode`, `ChannelMergerNode`,
 `WaveShaperNode`, `DynamicsCompressorNode`, `AnalyserNode`, `ConvolverNode`,
 `PannerNode` with both models and the listener, the destination,
-`ScriptProcessorNode`, and `decodeAudioData` over WAV, FLAC, MP3, Ogg Vorbis
-and Ogg Opus.
+`ScriptProcessorNode`, and `decodeAudioData` over WAV, FLAC, MP3, Ogg Vorbis,
+Ogg Opus, and Matroska and WebM with each codec a page decodes from them
+but AAC.
 
 A `ScriptProcessorNode` is Chrome's double buffer: the program's event is
 told on the loop when a buffer fills, an offline render waits for its
 answer and a realtime one does not, and the node is silent and says
 nothing unless the destination pulls it, which is Chrome's too.
 
-Next, in order: `decodeAudioData` over the WebM and MP4 containers, which
+Next, in order: `decodeAudioData` over AAC and the MP4 container, which
 reject with a message naming them until then;
 `startRendering(chunkSize)` and unbounded offline length. The media element
 and media stream
