@@ -108,9 +108,8 @@ comes off the front, and a block's `DiscardPadding` comes off its own end,
 or its front on the first packet. With a delay the end is taken that many
 frames later, from a packet that never comes when the stream stops, so an
 MP3 muxed by FFmpeg keeps its encoder's padding in a page; a delay of a
-packet or more drops the last packet whole. AAC, in ADTS, Matroska or MP4,
-and a QuickTime sample description inside Matroska are refused with a
-message naming them. MP3's samples are dr_mp3's and Vorbis's stb_vorbis's,
+packet or more drops the last packet whole. A QuickTime sample description
+inside Matroska is refused with a message naming it. MP3's samples are dr_mp3's and Vorbis's stb_vorbis's,
 within 1.5e-7 of FFmpeg's `mp3float` and `vorbis`, which differ in their
 order of summation, and of the Symphonia decoder Chrome 152 decodes MP3 and
 FLAC with on Linux.
@@ -131,6 +130,34 @@ packet or more drops the last packet where it carries an end. Opus loses its
 pre-skip inside FFmpeg's decoder and the skip in the helper, and Vorbis's
 first packet answers nothing. A fragmented file's samples carry no edit.
 `tests/audio/decode_mp4.ts` holds thirty-six files and edits to Chrome 152.
+
+AAC is `audio_aac.c`, a decoder of this project's own written from ISO/IEC
+14496-3, since FFmpeg's is LGPL and this runtime is MIT. A page decodes
+AAC with FFmpeg's floating-point decoder, so where the standard leaves room
+this takes FFmpeg's choice, and its samples are within 1e-6 of a page's:
+PNS's noise is FFmpeg's generator drawn in its order, M/S skips a band either
+channel fills with noise, a window sequence the standard forbids overlaps as
+FFmpeg overlaps it, TNS's coefficients are the eight-decimal values FFmpeg
+tabulates rather than the sines they round (four differ in the last bit, and
+an all-pole filter amplifies that past the tolerance), Main's predictors
+round on the float's bits, and the channels come out in FFmpeg's order,
+sorted by channel mask, whether an indexed configuration or a program config
+element placed them. LC, Main, LTP, SSR read as FFmpeg reads it with its
+gain control ignored, pulses, coupling channels at all three points, and
+960-sample frames are built. Chrome gives the decoder no delay for AAC and
+then trims the last buffer to what its packet says it lasts, in rounded
+microseconds against truncated ones, falling back to the file's duration
+outside ADTS: ADTS keeps its encoder's priming whole, MP4 takes the edit
+list's skip and end through the helper, and Matroska, whose `CodecDelay`
+Chrome ignores for AAC, keeps the priming and loses the end of its last frame
+to a packet duration counted in whole milliseconds. Bytes between two ADTS
+frames that are not an ID3 tag end the decode, FFmpeg's parser running them
+into one packet with the rest of the file. `tests/audio/decode_aac.ts` holds
+twenty-five files to Chrome 152; Main, LTP, pulses, coupling and 960-sample
+frames there are FFmpeg's LC with its bits rewritten, since no encoder here
+writes them, and the ISO/IEC 14496-26 conformance streams for each were
+measured against Chrome too. HE-AAC, HE-AAC v2 and the error-resilient
+object types are refused with a message naming them.
 
 The HRTF database is Chrome's `Composite.flac`, decoded and resampled the
 same way and built into 3840 kernels on a thread of its own the first time
@@ -306,18 +333,18 @@ every automation, `GainNode`,
 `WaveShaperNode`, `DynamicsCompressorNode`, `AnalyserNode`, `ConvolverNode`,
 `PannerNode` with both models and the listener, the destination,
 `ScriptProcessorNode`, and `decodeAudioData` over WAV, FLAC, MP3, Ogg Vorbis,
-Ogg Opus, and Matroska, WebM, MP4 and QuickTime with each codec a page
-decodes from them but AAC.
+Ogg Opus, AAC in ADTS, and Matroska, WebM, MP4 and QuickTime with each codec a
+page decodes from them but HE-AAC and the error-resilient AAC object types.
 
 A `ScriptProcessorNode` is Chrome's double buffer: the program's event is
 told on the loop when a buffer fills, an offline render waits for its
 answer and a realtime one does not, and the node is silent and says
 nothing unless the destination pulls it, which is Chrome's too.
 
-Next, in order: `decodeAudioData` over AAC, LC and then HE-AAC with its SBR
-and parametric stereo, written from ISO/IEC 14496-3 rather than taken from
-FFmpeg, which rejects with a message naming it until then;
-`startRendering(chunkSize)` and unbounded offline length. The media element
+Next, in order: HE-AAC's spectral band replication and parametric stereo,
+then the error-resilient object types FFmpeg decodes, which reject with a
+message naming them until then; `startRendering(chunkSize)` and unbounded
+offline length. The media element
 and media stream
 nodes need an element and a stream this runtime does not have. The IDL
 coverage check owns an interface once all of it is built, so its list is
