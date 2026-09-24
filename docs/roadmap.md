@@ -24,18 +24,18 @@ ES2027 is tracked against a pinned draft until publication.
 <!-- ledger:counts -->
 
 ```
-compiler tsllvm 0.1.0, surface from node 26.9.0 and bun 1.4.0
+compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    736        79           9       45          0       83    952
-Web APIs                      214        18          74      132          0      145    583
-node modules and globals      835        92        1383      167        165      487   3129
-tsllvm: modules              3349       919           0        0          0        0   4268
+ECMAScript                    737        78           9       45          0       83    952
+Web APIs                      220        17          74      127          0      146    584
+node modules and globals      835        99        1382      167        165      487   3135
+tsllvm: modules              3372       919           0        0          0        0   4291
 
-wasm32-wasip1               1592 of 1735 built members compile, 143 refused by name, 0 failed
-wasm32-wasip2               1690 of 1735 built members compile, 45 refused by name, 0 failed
-wasm32-wasip3               1690 of 1735 built members compile, 45 refused by name, 0 failed
-wasm32-wasip1-threads       1611 of 1735 built members compile, 124 refused by name, 0 failed
+wasm32-wasip1               1609 of 1742 built members compile, 133 refused by name, 0 failed
+wasm32-wasip2               1707 of 1742 built members compile, 35 refused by name, 0 failed
+wasm32-wasip3               1707 of 1742 built members compile, 35 refused by name, 0 failed
+wasm32-wasip1-threads       1629 of 1742 built members compile, 113 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -50,7 +50,7 @@ ES2024                     0 of 1 built
 ES2025                     1 of 3 built
 ES2026                    16 of 17 built
 ES2027                   239 of 269 built
-standard library through ES2025   433 of 608 built
+standard library through ES2025   434 of 608 built
 
 globals                        2 of 3 built
 node:assert                   14 of 41 built
@@ -60,7 +60,7 @@ node:buffer                   59 of 122 built
 node:child_process             5 of 13 built
 node:cluster                   0 of 19 built
 node:console                  18 of 46 built
-node:crypto                   19 of 211 built
+node:crypto                   19 of 212 built
 node:dgram                    11 of 30 built
 node:diagnostics_channel      10 of 22 built
 node:dns                       0 of 65 built
@@ -68,7 +68,7 @@ node:dns/promises             13 of 61 built
 node:domain                    0 of 12 built
 node:events                    0 of 33 built
 node:ffi                       2 of 65 built
-node:fs                      123 of 186 built
+node:fs                      123 of 187 built
 node:fs/promises              28 of 32 built
 node:http                     31 of 150 built
 node:http2                     3 of 316 built
@@ -79,7 +79,7 @@ node:module                    2 of 33 built
 node:net                      29 of 55 built
 node:os                      145 of 146 built
 node:path                     12 of 28 built
-node:perf_hooks                0 of 39 built
+node:perf_hooks                0 of 40 built
 node:process                  73 of 244 built
 node:punycode                  0 of 7 built
 node:querystring               4 of 7 built
@@ -100,15 +100,15 @@ node:tls                       3 of 44 built
 node:trace_events              0 of 2 built
 node:tty                       1 of 12 built
 node:url                       2 of 19 built
-node:util                     52 of 90 built
+node:util                     52 of 93 built
 node:v8                        0 of 51 built
 node:vm                        0 of 14 built
 node:wasi                      3 of 5 built
 node:worker_threads           14 of 37 built
 node:zlib                     29 of 358 built
 
-tsllvm:audio                  30 of 30 built
-tsllvm:audio/raw              78 of 78 built
+tsllvm:audio                  33 of 33 built
+tsllvm:audio/raw              98 of 98 built
 tsllvm:build                   2 of 2 built
 tsllvm:canvas                 15 of 15 built
 tsllvm:canvas/raw             85 of 85 built

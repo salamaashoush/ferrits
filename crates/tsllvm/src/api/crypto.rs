@@ -25,6 +25,9 @@ members! {
         // Web Crypto's, which fills what it is handed and answers the same
         // array rather than a copy.
         fn getRandomValues(Bytes) -> Bytes = Lower::Rt("ts_crypto_random_fill", &[At(0)]);
+        // Node 26.10's reader for a PKCS #12 bundle, which answers the keys and
+        // certificates in it.
+        opt1 parsePKCS12(Bytes, Str) -> _ = Lower::Todo;
 
         // The streaming half. `createHash(a).update(b).digest()` written as
         // one expression never reaches the object at all: `lower::crypto`

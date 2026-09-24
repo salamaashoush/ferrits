@@ -96,7 +96,7 @@ pub fn version_define() -> String {
 /// It is the version `mise.toml` pins for `just conformance`, so the surface
 /// claimed is the one every fixture is compared against. The toolchain reads
 /// the pin and the compiler reads this, so moving one means moving the other.
-pub const NODE_COMPAT: &str = "26.9.0";
+pub const NODE_COMPAT: &str = "26.10.0";
 
 pub fn node_version_define() -> String {
     format!("-DTSLLVM_NODE_VERSION=\"{NODE_COMPAT}\"")

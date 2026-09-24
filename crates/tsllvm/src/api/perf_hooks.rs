@@ -126,5 +126,6 @@ members! {
         // of their own, and `PerformanceObserver` is a class.
         fn monitorEventLoopDelay(Opts) -> _ = Lower::Todo;
         fn createHistogram(Opts) -> _ = Lower::Todo;
+        fn createSlidingWindowHistogram(Opts) -> _ = Lower::Todo;
     }
 }

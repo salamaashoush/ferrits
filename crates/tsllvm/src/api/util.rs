@@ -61,6 +61,12 @@ members! {
         fn deprecate(Str, Str) -> Str = Lower::Todo;
         // Prototype surgery on a class, and a class is not a value here.
         fn inherits(Str, Str) -> Void = Lower::Todo;
+        // Node 26.10's three. `debounce` and `throttle` answer a function made
+        // at run time around the one they are given, and `markPromiseAsHandled`
+        // reaches into a promise's rejection tracking.
+        opt1 debounce(_, Num, Opts) -> _ = Lower::Todo;
+        opt1 throttle(_, Num, Opts) -> _ = Lower::Todo;
+        fn markPromiseAsHandled(_) -> Void = Lower::Todo;
         // The same walk `assert.deepStrictEqual` is, answering rather than
         // throwing. One implementation on purpose: the list of what counts as
         // equal lived in three places once, in `crypto`, and the disagreement

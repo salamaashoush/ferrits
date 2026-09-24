@@ -152,6 +152,10 @@ members! {
         // at all: node's `watchFile` is a stat every interval, which is why
         // node documents this one as the one to prefer.
         fn watch(Str) -> Void = Lower::Todo;
+        // A `Blob` over a file, read when it is read: node 19's promise form
+        // and node 26.10's synchronous one.
+        opt1 openAsBlob(Str, Opts) -> _ = Lower::Todo;
+        opt1 openAsBlobSync(Str, Opts) -> _ = Lower::Todo;
 
         // A stat every `interval`, compared with the one the last poll took.
         // The listener is `(curr, prev)` and both are a `Stats` whatever
