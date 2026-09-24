@@ -1212,3 +1212,9 @@ void ts_check_initialized(void *value, TsString *message) {
 [[noreturn]] void ts_null_assert(int32_t is_null) {
   tsi_throw_named("TypeError", is_null ? "Cannot read properties of null" : "Cannot read properties of undefined");
 }
+
+// A call through a function the program said is there, `f!()` or
+// `(o.f as F)()`, which is not: node throws off the call rather than off a
+// read, naming the callee.
+[[noreturn]] void ts_not_a_function(TsString *message);
+[[noreturn]] void ts_not_a_function(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }

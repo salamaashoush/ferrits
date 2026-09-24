@@ -41,6 +41,47 @@ impl<'a> VisitMut<'a> for Normalize<'a> {
     }
 }
 
+/// A member called through parentheses or `satisfies` keeps its receiver:
+/// `(o.m)(x)` and `(o.m satisfies F)(x)` are `o.m(x)`, and neither wrapper
+/// changes a type, so they come off here and every later pass sees the
+/// method call. `!` and `as` stay, since what they assert is the checker's
+/// to decide. An optional chain in parentheses is left alone: `(o?.m)()`
+/// calls what the chain answered, `undefined` included.
+pub(super) fn callees<'a>(program: &mut Program<'a>, alloc: &'a Allocator) {
+    Callees { ast: AstBuilder::new(alloc) }.visit_program(program);
+}
+
+struct Callees<'a> {
+    ast: AstBuilder<'a>,
+}
+
+fn erased_member(e: &Expression<'_>) -> bool {
+    match e {
+        Expression::ParenthesizedExpression(p) => erased_member(&p.expression),
+        Expression::TSSatisfiesExpression(s) => erased_member(&s.expression),
+        Expression::StaticMemberExpression(_)
+        | Expression::ComputedMemberExpression(_)
+        | Expression::PrivateFieldExpression(_) => true,
+        _ => false,
+    }
+}
+
+impl<'a> VisitMut<'a> for Callees<'a> {
+    fn visit_call_expression(&mut self, call: &mut CallExpression<'a>) {
+        if erased_member(&call.callee) {
+            loop {
+                let inner = match &mut call.callee {
+                    Expression::ParenthesizedExpression(p) => p.expression.take_in(&self.ast),
+                    Expression::TSSatisfiesExpression(s) => s.expression.take_in(&self.ast),
+                    _ => break,
+                };
+                call.callee = inner;
+            }
+        }
+        walk_mut::walk_call_expression(self, call);
+    }
+}
+
 /// The prefix of every parameter a forwarding arrow binds. No source can spell
 /// it, so the checker reads it as "this parameter is whatever the builtin
 /// takes" where the position gives it nothing better.

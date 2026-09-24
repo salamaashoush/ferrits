@@ -2029,6 +2029,7 @@ impl<'a> Loader<'a> {
     ) -> FileId {
         let id = self.units.len() as FileId;
         normalize::assertions(&mut program, self.alloc);
+        normalize::callees(&mut program, self.alloc);
         normalize::builtin_values(&mut program, self.alloc);
         let source_type = program.source_type;
         let program: &'a Program<'a> = self.alloc.alloc(program);

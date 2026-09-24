@@ -34,6 +34,7 @@ mod generic;
 mod regex;
 pub mod check;
 mod call;
+pub(crate) use call::asserted_member;
 mod expr;
 pub use expr::class_constructed;
 mod repr;

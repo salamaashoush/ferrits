@@ -41,6 +41,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     // be able to take it. The `Unreachable` after the call is what says control
     // does not come back.
     rt("ts_null_assert", "void", &["i32"], Flag::COLD),
+    // `f!()` where `f` is not there, which node throws off the call.
+    rt("ts_not_a_function", "void", &["ptr"], Flag::COLD),
     rt("ts_current_exc", "ptr", &[], Flag::NOUNWIND),
     // The same value as an `unknown`, which is what an unannotated `catch`
     // binds and what lets a program see that a string was thrown. It builds

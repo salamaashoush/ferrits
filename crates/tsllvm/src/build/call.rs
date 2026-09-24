@@ -735,6 +735,9 @@ impl<'a> Builder<'a> {
         // Before the member walk below, because the receiver of `bind` is
         // `c.m`, and a method read on its own is not a place this can load
         // from: it is the closure this makes.
+        if let Some(v) = self.asserted_method(c, &ty, repr)? {
+            return Ok(v);
+        }
         if let Some(v) = self.call_or_apply_method(c, &ty, repr)? {
             return Ok(v);
         }
@@ -1351,7 +1354,10 @@ impl<'a> Builder<'a> {
         let dynamic = callee == Ty::Any;
         let signature = if dynamic { Ty::Fn(Box::new(crate::ty::FnTy::any_fn())) } else { callee };
         if let Ty::Fn(f) = signature.inner().clone() {
-            let (rv, t, r) = self.expr(&c.callee)?;
+            let (rv, t, r) = match self.asserted_callee(&c.callee)? {
+                Some(value) => value,
+                None => self.expr(&c.callee)?,
+            };
             let (rv, t, r) = if dynamic || matches!(t.inner(), Ty::Unknown | Ty::Sum(_)) {
                 self.checked_narrow(rv, t, r, &signature)?
             } else { (rv, t, r) };
@@ -1374,6 +1380,39 @@ impl<'a> Builder<'a> {
             return crate::build::lower::ffi::call(self, c, ptr, &sig, c.span);
         }
         err(self.file, c.span, "this call form is not supported yet in the MIR builder")
+    }
+
+    /// `f!()` or `(f as F)()` where `f` may be absent. node throws off the
+    /// call, naming what was called, rather than off a read, so the test is
+    /// the assertion's and the message the call's.
+    fn asserted_callee(&mut self, callee: &'a Expression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+        let callee = callee.without_parentheses();
+        let inner = match callee {
+            Expression::TSNonNullExpression(n) => &n.expression,
+            Expression::TSAsExpression(a) => &a.expression,
+            _ => return Ok(None),
+        };
+        let held = self.node_ty(inner.node_id());
+        let want = self.node_ty(callee.node_id());
+        if !held.is_opt() || want.is_opt() || !matches!(held.inner(), Ty::Fn(_)) {
+            return Ok(None);
+        }
+        let wr = self.node_repr(callee.node_id());
+        let (rv, ty, repr) = self.expr(inner)?;
+        let o = self.materialise(rv, ty.clone(), repr);
+        let missing = self.is_nullish(o.clone(), &ty);
+        let present = self.fresh();
+        let absent = self.fresh();
+        self.terminate(Term::If { cond: missing, then: absent, else_: present });
+        self.start(absent);
+        let span = inner.span();
+        let text = &self.graph.unit(self.file).source[span.start as usize..span.end as usize];
+        let message = self.intern(&format!("{text} is not a function"));
+        let throw = self.rt_call("ts_not_a_function", vec![Operand::Const(Const::Str(message))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(throw));
+        self.terminate(Term::Unreachable);
+        self.start(present);
+        Ok(Some(self.convert(RValue::Use(o), ty.inner().clone(), repr, &want, wr)))
     }
 
     pub(in crate::build) fn direct_dynamic_call(
@@ -2043,6 +2082,27 @@ impl<'a> Builder<'a> {
                 self.exact_impl(&cls, &member).unwrap_or_else(|| sig.ll_name.clone()),
             ),
         };
+        let rv = self.call_with(func, args, ty.clone(), repr);
+        Ok(Some((rv, ty.clone(), repr)))
+    }
+
+    /// `c.m!(x)` or `(c.m as F)(x)`, the method call they are once the types
+    /// are gone: `tc_asserted_method`.
+    fn asserted_method(&mut self, c: &'a CallExpression<'a>, ty: &Ty, repr: Repr) -> R<Option<(RValue, Ty, Repr)>> {
+        let Some(inner) = crate::infer::asserted_member(&c.callee) else { return Ok(None) };
+        let Ty::Class(cls) = self.node_ty(inner.object.node_id()).inner().clone() else {
+            return Ok(None);
+        };
+        let name = inner.property.name.as_str().to_string();
+        let Some(sig) = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned() else {
+            return Ok(None);
+        };
+        let (rrv, rty, rr) = self.expr(&inner.object)?;
+        let recv = self.materialise(rrv, rty, rr);
+        let mut args = vec![recv.clone()];
+        args.extend(self.args_for(c, &sig)?);
+        let member = VSlot::Method(name);
+        let func = self.method_callee(&cls, &member, recv, &sig.ll_name);
         let rv = self.call_with(func, args, ty.clone(), repr);
         Ok(Some((rv, ty.clone(), repr)))
     }

@@ -4375,6 +4375,23 @@ impl<'a> Infer<'a> {
         Some(Ty::Fn(Box::new(sig.as_value())))
     }
 
+    /// A method called through `!` or `as`, `c.m!(x)` or `(c.m as F)(x)`,
+    /// which is `c.m(x)` once the types are gone: the receiver is `c`, as it
+    /// is for `c.m.call(c, x)`, and the call lowers the same way. Read as a
+    /// value instead, the member was a method torn off its object and refused.
+    fn tc_asserted_method(&mut self, c: &'a CallExpression<'a>) -> Option<Ty> {
+        let inner = asserted_member(&c.callee)?;
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let probe = self.tc_expr(&inner.object, None);
+        self.quiet = quiet;
+        let Ty::Class(cls) = probe.inner().clone() else { return None };
+        let name = inner.property.name.as_str();
+        let sig = self.a.classes.get(&cls)?.methods.get(name)?.clone();
+        self.tc_expr(&inner.object, None);
+        let what = format!("`{cls}.{name}`");
+        Some(self.tc_sig_call(c, &sig, &what))
+    }
+
     /// `c.m.call(recv, ...)` and `c.m.apply(recv, [...])`, which are the two
     /// other ways a program names a method and its receiver together.
     ///
@@ -4649,6 +4666,9 @@ impl<'a> Infer<'a> {
             return Ty::Void;
         }
         if let Some(t) = self.tc_call_apply(c) {
+            return t;
+        }
+        if let Some(t) = self.tc_asserted_method(c) {
             return t;
         }
         if let Some(t) = self.tc_bind(c) {
@@ -7375,5 +7395,28 @@ fn overload_result(sig: &FnSig, picked: &Overload) -> Ty {
         Ty::Promise(Box::new(picked.ret.clone()))
     } else {
         picked.ret.clone()
+    }
+}
+
+/// The member under a callee's `!` or `as`, with parentheses and `satisfies`
+/// around either: what `tc_asserted_method` and its lowering call a method of.
+pub(crate) fn asserted_member<'b, 'a>(callee: &'b Expression<'a>) -> Option<&'b StaticMemberExpression<'a>> {
+    let mut e = callee;
+    let mut asserted = false;
+    loop {
+        e = match e {
+            Expression::ParenthesizedExpression(p) => &p.expression,
+            Expression::TSSatisfiesExpression(s) => &s.expression,
+            Expression::TSNonNullExpression(n) => {
+                asserted = true;
+                &n.expression
+            }
+            Expression::TSAsExpression(a) => {
+                asserted = true;
+                &a.expression
+            }
+            Expression::StaticMemberExpression(m) if asserted => return Some(m),
+            _ => return None,
+        };
     }
 }
