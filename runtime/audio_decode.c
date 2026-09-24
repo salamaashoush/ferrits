@@ -1291,10 +1291,13 @@ static bool ogg_page_out(OggStream *out, uint32_t sequence, int64_t granule, uin
   return true;
 }
 
-static bool webm_vorbis(const Webm *w, Pcm *out) {
-  // `CodecPrivate` is the three headers under Xiph lacing.
-  const uint8_t *p = w->track.private_data;
-  size_t left = (size_t)w->track.private_len;
+// Vorbis from its three headers under Xiph lacing, which is how Matroska's
+// `CodecPrivate` and an MP4's decoder configuration both hold them, and its
+// packets. `durations`, where given, is what FFmpeg's decoder answers for
+// each packet, and `*total` their sum, which is how far into what
+// stb_vorbis decodes FFmpeg's samples reach.
+static bool xiph_vorbis(const uint8_t *p, size_t left, const uint8_t *base, const WebmFrame *frames, int32_t count,
+                        Pcm *out, int32_t *durations, int64_t *total_out) {
   if (!p || left < 3 || p[0] != 2) return false;
   size_t at = 1;
   size_t sizes[3];
@@ -1323,12 +1326,13 @@ static bool webm_vorbis(const Webm *w, Pcm *out) {
   OggStream ogg = {0};
   bool ok = ogg_page_out(&ogg, 0, 0, 2, headers, sizes, 1) && ogg_page_out(&ogg, 1, 0, 0, headers + 1, sizes + 1, 2);
   int64_t total = 0;
-  for (int32_t i = 0; ok && i < w->count; i++) {
-    const uint8_t *packet = w->base + w->frames[i].at;
-    const size_t len = w->frames[i].len;
+  for (int32_t i = 0; ok && i < count; i++) {
+    const uint8_t *packet = base + frames[i].at;
+    const size_t len = frames[i].len;
     const int32_t d = len ? vorbis_duration(&v, packet[0]) : 0;
     if (d > 0) total += d;
-    ok = ogg_page_out(&ogg, (uint32_t)i + 2, -1, i == w->count - 1 ? 4 : 0, &packet, &len, 1);
+    if (durations) durations[i] = d > 0 ? d : 0;
+    ok = ogg_page_out(&ogg, (uint32_t)i + 2, -1, i == count - 1 ? 4 : 0, &packet, &len, 1);
   }
   if (!ok || ogg.len > INT32_MAX) {
     ogg_stream_free(&ogg);
@@ -1358,12 +1362,19 @@ static bool webm_vorbis(const Webm *w, Pcm *out) {
   }
   stb_vorbis_close(dec);
   ogg_stream_free(&ogg);
-  if (!ok) return false;
+  *total_out = total;
+  return ok;
+}
+
+static bool webm_vorbis(const Webm *w, Pcm *out) {
+  int64_t total = 0;
+  if (!xiph_vorbis(w->track.private_data, (size_t)w->track.private_len, w->base, w->frames, w->count, out, NULL, &total))
+    return false;
   // FFmpeg's decoder answers every packet's duration, the first's included,
   // and stb_vorbis the same samples up to where its last window closes. The
   // end is measured from FFmpeg's count, which the padding is relative to.
-  const int64_t front = ns_samples((int64_t)w->track.delay_ns, info.sample_rate);
-  const int64_t back = w->discard_ns > 0 ? ns_samples(w->discard_ns, info.sample_rate) : 0;
+  const int64_t front = ns_samples((int64_t)w->track.delay_ns, (double)out->rate);
+  const int64_t back = w->discard_ns > 0 ? ns_samples(w->discard_ns, (double)out->rate) : 0;
   int64_t keep = total - front - back;
   if (keep > out->frames - front) keep = out->frames - front;
   if (keep < 0) keep = 0;
@@ -1401,14 +1412,21 @@ typedef struct {
   int64_t frames;
   int64_t front;
   int64_t end;
+  // The packet's duration in frames, which a whole-packet discard measures
+  // itself by where the codec has a delay.
+  int64_t duration;
 } Buffer;
+
+// A front discard of the whole packet: what Chrome makes of a packet FFmpeg
+// marked for discard and gave no skip of its own.
+#define DISCARD_WHOLE INT64_MIN
 
 typedef struct {
   Buffer *items;
   int32_t count, room;
 } Buffers;
 
-static bool buffers_push(Buffers *b, int64_t frames, int64_t front, int64_t end) {
+static bool buffers_push_packet(Buffers *b, int64_t frames, int64_t front, int64_t end, int64_t duration) {
   if (b->count == b->room) {
     int32_t room = b->room ? b->room * 2 : 64;
     Buffer *grown = realloc(b->items, (size_t)room * sizeof *grown);
@@ -1416,8 +1434,12 @@ static bool buffers_push(Buffers *b, int64_t frames, int64_t front, int64_t end)
     b->items = grown;
     b->room = room;
   }
-  b->items[b->count++] = (Buffer){frames, front, end};
+  b->items[b->count++] = (Buffer){frames, front, end, duration};
   return true;
+}
+
+static bool buffers_push(Buffers *b, int64_t frames, int64_t front, int64_t end) {
+  return buffers_push_packet(b, frames, front, end, 0);
 }
 
 // A count of frames through the microseconds a `base::TimeDelta` holds and
@@ -1444,7 +1466,7 @@ static void region_cut(Pcm *out, int64_t at, int64_t n, int64_t from, int64_t to
 
 // `ProcessBuffers` over the `n` frames at `at`, answering how many are left;
 // none where Chrome would not hand the buffer on at all.
-static int64_t discard_buffer(Discard *d, Pcm *out, int64_t at, int64_t n, int64_t front, int64_t end) {
+static int64_t discard_buffer(Discard *d, Pcm *out, int64_t at, int64_t n, int64_t front, int64_t end, int64_t duration) {
   const int64_t original = n;
   if (d->discard > 0) {
     const int64_t k = d->discard < n ? d->discard : n;
@@ -1459,6 +1481,7 @@ static int64_t discard_buffer(Discard *d, Pcm *out, int64_t at, int64_t n, int64
     n -= d->delayed_end < n - from ? d->delayed_end : n - from;
     d->delayed_end = 0;
   }
+  if (front == DISCARD_WHOLE) front = d->delay > 0 ? duration : n;
   if (front > 0) {
     const int64_t start = d->delay > 0 ? d->delay - (original - n) : 0;
     if (start >= n) return 0;
@@ -1496,7 +1519,7 @@ static void discard_all(Pcm *out, const Buffers *buffers, int64_t delay) {
     if (n <= 0) break;
     if (to != from)
       for (int32_t c = 0; c < out->channels; c++) memmove(out->ch[c] + to, out->ch[c] + from, (size_t)n * sizeof(float));
-    to += discard_buffer(&d, out, to, n, b->front, b->end);
+    to += discard_buffer(&d, out, to, n, b->front, b->end, b->duration);
     from += n;
   }
   out->frames = to;
@@ -1747,6 +1770,923 @@ static bool decode_webm(const uint8_t *b, size_t n, Pcm *out) {
   return ok;
 }
 
+// ---- MP4 and QuickTime ------------------------------------------------------------------------------
+//
+// FFmpeg's `mov` demuxer as Chrome's decode meets it. The first audio track's
+// sample table becomes packets, a raw PCM track's in runs of at most 1024
+// frames; its edit list is applied as `mov_fix_index` applies one, marking the
+// packets before the edit for discard and counting what of the first one kept
+// is to be skipped; and a fragmented file's `trun` samples follow. The first
+// packet carries the skip and the last what runs past the edit's end, as
+// `read_frame_internal` hands them over, and Chrome's `AudioDiscardHelper`
+// takes both off with the codec's delay, which is the skip again.
+
+#define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+static uint32_t be32(const uint8_t *p) {
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | (uint32_t)p[3];
+}
+static uint64_t be64(const uint8_t *p) { return (uint64_t)be32(p) << 32 | be32(p + 4); }
+
+// One box at `*at` before `end`: its type and where its body is. A size of
+// zero runs to the end of what holds the box, and one of one is the 64-bit
+// size after the type.
+static bool mp4_box(const uint8_t *b, size_t end, size_t *at, uint32_t *type, size_t *body, size_t *body_end) {
+  if (*at + 8 > end) return false;
+  uint64_t size = be32(b + *at);
+  *type = be32(b + *at + 4);
+  size_t header = 8;
+  if (size == 1) {
+    if (*at + 16 > end) return false;
+    size = be64(b + *at + 8);
+    header = 16;
+  } else if (size == 0) {
+    size = end - *at;
+  }
+  if (size < header || size > end - *at) return false;
+  *body = *at + header;
+  *body_end = *at + (size_t)size;
+  *at = *body_end;
+  return true;
+}
+
+enum { MP4_NONE, MP4_AAC, MP4_MP3, MP4_OPUS, MP4_FLAC, MP4_VORBIS, MP4_PCM, MP4_REFUSED };
+
+typedef struct {
+  size_t at;
+  uint32_t size;
+  int64_t ts;
+  int64_t duration;
+  bool discard;
+} Mp4Packet;
+
+typedef struct {
+  uint32_t id;
+  uint32_t timescale;
+  int64_t duration;
+  int32_t codec;
+  PcmFormat pcm;
+  int32_t channels;
+  double rate;
+  uint32_t samples_per_frame;
+  uint32_t bytes_per_frame;
+  uint32_t frame_bytes;
+  uint8_t oti;
+  bool little_endian;
+  const uint8_t *config;
+  size_t config_len;
+  const uint8_t *stts, *stsc, *stsz, *stco, *elst;
+  size_t stts_len, stsc_len, stsz_len, stco_len, elst_len;
+  bool co64, stz2;
+  uint32_t trex_duration, trex_size;
+} Mp4Track;
+
+typedef struct {
+  Mp4Track track;
+  bool found;
+  uint32_t movie_timescale;
+  Mp4Packet *packets;
+  int32_t count, room;
+  bool fragmented;
+  // FFmpeg's `skip_samples` and `initial_padding`, in the track's timescale
+  // as FFmpeg keeps them, and the stream's duration after the edit list.
+  int64_t skip;
+  int64_t padding;
+  int64_t duration;
+  // A fragment's running decode time.
+  int64_t fragment_dts;
+} Mp4;
+
+static void mp4_free(Mp4 *m) { free(m->packets); }
+
+static bool mp4_push(Mp4 *m, Mp4Packet p) {
+  if (m->count == m->room) {
+    int32_t room = m->room ? m->room * 2 : 64;
+    Mp4Packet *grown = realloc(m->packets, (size_t)room * sizeof *grown);
+    if (!grown) return false;
+    m->packets = grown;
+    m->room = room;
+  }
+  m->packets[m->count++] = p;
+  return true;
+}
+
+// A descriptor's length in `esds`: seven bits a byte, the high bit saying
+// another follows, four at most.
+static size_t mp4_desc_len(const uint8_t *b, size_t end, size_t *at) {
+  size_t len = 0;
+  for (int32_t i = 0; i < 4 && *at < end; i++) {
+    const uint8_t c = b[(*at)++];
+    len = len << 7 | (c & 0x7f);
+    if (!(c & 0x80)) break;
+  }
+  return len;
+}
+
+// `ES_Descriptor` down to its decoder configuration: the object type, which
+// names the codec, and the decoder-specific information after it.
+static void mp4_esds(const uint8_t *b, size_t at, size_t end, Mp4Track *t) {
+  at += 4;
+  if (at >= end || b[at] != 0x03) return;
+  at++;
+  mp4_desc_len(b, end, &at);
+  if (at + 3 > end) return;
+  const uint8_t flags = b[at + 2];
+  at += 3;
+  if (flags & 0x80) at += 2;
+  if (flags & 0x40) {
+    if (at >= end) return;
+    at += 1 + (size_t)b[at];
+  }
+  if (flags & 0x20) at += 2;
+  if (at >= end || b[at] != 0x04) return;
+  at++;
+  mp4_desc_len(b, end, &at);
+  if (at + 13 > end) return;
+  t->oti = b[at];
+  at += 13;
+  if (at < end && b[at] == 0x05) {
+    at++;
+    size_t len = mp4_desc_len(b, end, &at);
+    if (len > end - at) len = end - at;
+    t->config = b + at;
+    t->config_len = len;
+  }
+}
+
+// `ff_mp4_obj_type` for the object types a page's decode reaches.
+static int32_t mp4_object_codec(uint8_t oti) {
+  switch (oti) {
+    case 0x40: case 0x66: case 0x67: case 0x68: return MP4_AAC;
+    case 0x69: case 0x6b: return MP4_MP3;
+    case 0xdd: return MP4_VORBIS;
+    default: return MP4_NONE;
+  }
+}
+
+// A sample entry's children, and a QuickTime `wave` box's, which is where
+// `enda` says a format is little-endian and `esds` sits behind `frma`.
+static void mp4_entry_children(const uint8_t *b, size_t at, size_t end, Mp4Track *t) {
+  uint32_t type;
+  size_t body, body_end;
+  while (mp4_box(b, end, &at, &type, &body, &body_end)) {
+    switch (type) {
+      case FOURCC('e', 's', 'd', 's'): mp4_esds(b, body, body_end, t); break;
+      case FOURCC('w', 'a', 'v', 'e'): mp4_entry_children(b, body, body_end, t); break;
+      case FOURCC('e', 'n', 'd', 'a'):
+        if (body + 2 <= body_end) t->little_endian = be16(b + body) != 0;
+        break;
+      case FOURCC('d', 'O', 'p', 's'):
+      case FOURCC('d', 'f', 'L', 'a'):
+      case FOURCC('p', 'c', 'm', 'C'):
+        t->config = b + body;
+        t->config_len = body_end - body;
+        break;
+      default: break;
+    }
+  }
+}
+
+// `ff_mov_get_lpcm_codec_id`: an `lpcm` entry's flags and width.
+static int32_t mp4_lpcm(uint32_t bits, uint32_t flags, PcmFormat *f) {
+  const bool is_float = flags & 1, big = flags & 2;
+  if (is_float) {
+    if (bits == 32 && !big) {
+      *f = PCM_F32LE;
+      return MP4_PCM;
+    }
+    return MP4_REFUSED;
+  }
+  switch (bits) {
+    case 8: *f = PCM_U8; return (flags & 4) ? MP4_REFUSED : MP4_PCM;
+    case 16: *f = big ? PCM_S16BE : PCM_S16LE; return MP4_PCM;
+    case 24: *f = big ? PCM_S24BE : PCM_S24LE; return MP4_PCM;
+    case 32: *f = PCM_S32LE; return big ? MP4_REFUSED : MP4_PCM;
+    default: return MP4_REFUSED;
+  }
+}
+
+// The first entry of `stsd`, read as `mov_parse_stsd_audio` reads a sound
+// sample description in each of its three versions, and the codec its type
+// names among those a page's decode reaches: a PCM Chrome has no decoder for
+// is refused, and anything else is not audio this reads.
+static void mp4_stsd(const uint8_t *b, size_t at, size_t end, Mp4Track *t) {
+  if (at + 16 > end) return;
+  uint32_t type;
+  size_t body, body_end;
+  at += 8;
+  if (!mp4_box(b, end, &at, &type, &body, &body_end) || body + 28 > body_end) return;
+  const uint8_t *e = b + body + 8;
+  const uint16_t version = be16(e);
+  uint32_t bits = be16(e + 10);
+  t->channels = be16(e + 8);
+  t->rate = be32(e + 16) >> 16;
+  size_t children = body + 8 + 20;
+  uint32_t lpcm_flags = 0;
+  if (version == 1 && children + 16 <= body_end) {
+    t->samples_per_frame = be32(e + 20);
+    t->bytes_per_frame = be32(e + 28);
+    children += 16;
+  } else if (version == 2 && children + 36 <= body_end) {
+    uint64_t rate_bits = be64(e + 24);
+    double rate;
+    memcpy(&rate, &rate_bits, sizeof rate);
+    t->rate = rate;
+    t->channels = (int32_t)be32(e + 32);
+    bits = be32(e + 40);
+    lpcm_flags = be32(e + 44);
+    t->bytes_per_frame = be32(e + 48);
+    t->samples_per_frame = be32(e + 52);
+    children += 36;
+  }
+  mp4_entry_children(b, children, body_end, t);
+  PcmFormat f = PCM_U8;
+  switch (type) {
+    case FOURCC('m', 'p', '4', 'a'): t->codec = t->oti ? mp4_object_codec(t->oti) : MP4_AAC; break;
+    case FOURCC('.', 'm', 'p', '3'): case FOURCC('m', 's', 0, 0x55): t->codec = MP4_MP3; break;
+    case FOURCC('O', 'p', 'u', 's'): t->codec = MP4_OPUS; break;
+    case FOURCC('f', 'L', 'a', 'C'): t->codec = MP4_FLAC; break;
+    case FOURCC('r', 'a', 'w', ' '): case FOURCC('N', 'O', 'N', 'E'): t->codec = MP4_PCM; f = PCM_U8; break;
+    case FOURCC('t', 'w', 'o', 's'): t->codec = bits == 8 ? MP4_REFUSED : MP4_PCM; f = PCM_S16BE; break;
+    case FOURCC('s', 'o', 'w', 't'): t->codec = bits == 8 ? MP4_REFUSED : MP4_PCM; f = PCM_S16LE; break;
+    case FOURCC('i', 'n', '2', '4'): t->codec = MP4_PCM; f = t->little_endian ? PCM_S24LE : PCM_S24BE; break;
+    case FOURCC('i', 'n', '3', '2'): t->codec = t->little_endian ? MP4_PCM : MP4_REFUSED; f = PCM_S32LE; break;
+    case FOURCC('f', 'l', '3', '2'): t->codec = t->little_endian ? MP4_PCM : MP4_REFUSED; f = PCM_F32LE; break;
+    case FOURCC('u', 'l', 'a', 'w'): t->codec = MP4_PCM; f = PCM_MULAW; break;
+    case FOURCC('a', 'l', 'a', 'w'): t->codec = MP4_PCM; f = PCM_ALAW; break;
+    case FOURCC('l', 'p', 'c', 'm'): t->codec = mp4_lpcm(bits, lpcm_flags, &f); break;
+    case FOURCC('i', 'p', 'c', 'm'):
+    case FOURCC('f', 'p', 'c', 'm'):
+      if (t->config_len >= 6) {
+        const bool little = t->config[4] & 1;
+        const uint32_t size = t->config[5];
+        t->codec = mp4_lpcm(size, (type == FOURCC('f', 'p', 'c', 'm') ? 1 : 0) | (little ? 0 : 2), &f);
+      } else {
+        t->codec = MP4_REFUSED;
+      }
+      break;
+    case FOURCC('f', 'l', '6', '4'): case FOURCC('i', 'm', 'a', '4'): case FOURCC('s', 'a', 'm', 'r'):
+      t->codec = MP4_REFUSED;
+      break;
+    default: t->codec = MP4_NONE; break;
+  }
+  t->pcm = f;
+  if (t->codec == MP4_PCM) t->frame_bytes = (uint32_t)pcm_width(f) * (uint32_t)(t->channels > 0 ? t->channels : 1);
+}
+
+static void mp4_stbl(const uint8_t *b, size_t at, size_t end, Mp4Track *t) {
+  uint32_t type;
+  size_t body, body_end;
+  while (mp4_box(b, end, &at, &type, &body, &body_end)) {
+    const uint8_t *p = b + body;
+    const size_t len = body_end - body;
+    switch (type) {
+      case FOURCC('s', 't', 's', 'd'): mp4_stsd(b, body, body_end, t); break;
+      case FOURCC('s', 't', 't', 's'): t->stts = p; t->stts_len = len; break;
+      case FOURCC('s', 't', 's', 'c'): t->stsc = p; t->stsc_len = len; break;
+      case FOURCC('s', 't', 's', 'z'): t->stsz = p; t->stsz_len = len; t->stz2 = false; break;
+      case FOURCC('s', 't', 'z', '2'): t->stsz = p; t->stsz_len = len; t->stz2 = true; break;
+      case FOURCC('s', 't', 'c', 'o'): t->stco = p; t->stco_len = len; t->co64 = false; break;
+      case FOURCC('c', 'o', '6', '4'): t->stco = p; t->stco_len = len; t->co64 = true; break;
+      default: break;
+    }
+  }
+}
+
+static void mp4_trak(const uint8_t *b, size_t at, size_t end, Mp4Track *t, bool *audio) {
+  uint32_t type;
+  size_t body, body_end;
+  while (mp4_box(b, end, &at, &type, &body, &body_end)) {
+    const size_t len = body_end - body;
+    switch (type) {
+      case FOURCC('t', 'k', 'h', 'd'):
+        if (len >= 24) t->id = be32(b + body + (b[body] == 1 ? 20 : 12));
+        break;
+      case FOURCC('e', 'd', 't', 's'): {
+        size_t inner = body, ibody, iend;
+        uint32_t itype;
+        while (mp4_box(b, body_end, &inner, &itype, &ibody, &iend))
+          if (itype == FOURCC('e', 'l', 's', 't')) {
+            t->elst = b + ibody;
+            t->elst_len = iend - ibody;
+          }
+        break;
+      }
+      case FOURCC('m', 'd', 'i', 'a'):
+      case FOURCC('m', 'i', 'n', 'f'):
+        mp4_trak(b, body, body_end, t, audio);
+        break;
+      case FOURCC('m', 'd', 'h', 'd'):
+        if (b[body] == 1 && len >= 32) {
+          t->timescale = be32(b + body + 20);
+          t->duration = (int64_t)be64(b + body + 24);
+        } else if (len >= 20) {
+          t->timescale = be32(b + body + 12);
+          t->duration = be32(b + body + 16);
+        }
+        break;
+      case FOURCC('h', 'd', 'l', 'r'):
+        if (len >= 12 && be32(b + body + 8) == FOURCC('s', 'o', 'u', 'n')) *audio = true;
+        break;
+      case FOURCC('s', 't', 'b', 'l'): mp4_stbl(b, body, body_end, t); break;
+      default: break;
+    }
+  }
+}
+
+static void mp4_moov(const uint8_t *b, size_t at, size_t end, Mp4 *m) {
+  uint32_t type;
+  size_t body, body_end;
+  while (mp4_box(b, end, &at, &type, &body, &body_end)) {
+    const size_t len = body_end - body;
+    if (type == FOURCC('m', 'v', 'h', 'd') && len >= 16) {
+      m->movie_timescale = be32(b + body + (b[body] == 1 ? 20 : 12));
+    } else if (type == FOURCC('t', 'r', 'a', 'k') && !m->found) {
+      Mp4Track t = {0};
+      bool audio = false;
+      mp4_trak(b, body, body_end, &t, &audio);
+      if (audio && t.codec != MP4_NONE) {
+        m->track = t;
+        m->found = true;
+      }
+    } else if (type == FOURCC('m', 'v', 'e', 'x')) {
+      size_t inner = body, ibody, iend;
+      uint32_t itype;
+      while (mp4_box(b, body_end, &inner, &itype, &ibody, &iend))
+        if (itype == FOURCC('t', 'r', 'e', 'x') && iend - ibody >= 24 && m->found && be32(b + ibody + 4) == m->track.id) {
+          m->track.trex_duration = be32(b + ibody + 12);
+          m->track.trex_size = be32(b + ibody + 16);
+        }
+    }
+  }
+}
+
+// The sample table as FFmpeg's `mov_build_index` lays it out: a packet a
+// sample, at the sample's offset and decode time, or where every sample lasts
+// one tick, a raw track's chunks cut into runs of at most 1024 frames.
+static bool mp4_index(Mp4 *m) {
+  const Mp4Track *t = &m->track;
+  if (!t->stts || !t->stsc || !t->stsz || !t->stco || t->stts_len < 8 || t->stsc_len < 8 || t->stco_len < 8) return true;
+  const uint32_t stts_count = be32(t->stts + 4), stsc_count = be32(t->stsc + 4), chunk_count = be32(t->stco + 4);
+  if ((uint64_t)stts_count * 8 + 8 > t->stts_len || (uint64_t)stsc_count * 12 + 8 > t->stsc_len ||
+      (uint64_t)chunk_count * (t->co64 ? 8 : 4) + 8 > t->stco_len || !stsc_count)
+    return true;
+  uint32_t sample_size = 0, sample_count = 0, field = 32;
+  if (t->stz2) {
+    if (t->stsz_len < 12) return true;
+    field = t->stsz[7];
+    sample_count = be32(t->stsz + 8);
+    if (field != 4 && field != 8 && field != 16) return true;
+    if (((uint64_t)sample_count * field + 7) / 8 + 12 > t->stsz_len) return true;
+  } else {
+    if (t->stsz_len < 12) return true;
+    sample_size = be32(t->stsz + 4);
+    sample_count = be32(t->stsz + 8);
+    if (!sample_size && (uint64_t)sample_count * 4 + 12 > t->stsz_len) return true;
+  }
+  const uint8_t *sizes = t->stsz + 12;
+  const bool raw = stts_count == 1 && be32(t->stts + 12) == 1;
+  uint32_t stsc_index = 0, stts_index = 0, stts_sample = 0, current = 0;
+  int64_t dts = 0;
+  for (uint32_t i = 0; i < chunk_count; i++) {
+    size_t offset = t->co64 ? (size_t)be64(t->stco + 8 + (size_t)i * 8) : be32(t->stco + 8 + (size_t)i * 4);
+    while (stsc_index + 1 < stsc_count && i + 1 == be32(t->stsc + 8 + (size_t)(stsc_index + 1) * 12)) stsc_index++;
+    uint32_t in_chunk = be32(t->stsc + 8 + (size_t)stsc_index * 12 + 4);
+    if (raw) {
+      while (in_chunk > 0) {
+        uint32_t samples;
+        size_t size;
+        if (t->samples_per_frame > 1) {
+          if (!t->bytes_per_frame) return false;
+          samples = (1024 / t->samples_per_frame) * t->samples_per_frame;
+          if (samples > in_chunk) samples = in_chunk;
+          size = (size_t)(samples / t->samples_per_frame) * t->bytes_per_frame;
+        } else {
+          samples = in_chunk < 1024 ? in_chunk : 1024;
+          size = (size_t)samples * t->frame_bytes;
+        }
+        if (!samples || !mp4_push(m, (Mp4Packet){offset, (uint32_t)size, dts, samples, false})) return samples != 0;
+        offset += size;
+        dts += samples;
+        in_chunk -= samples;
+      }
+      continue;
+    }
+    for (uint32_t j = 0; j < in_chunk && current < sample_count; j++, current++) {
+      uint32_t size = sample_size;
+      if (!sample_size) {
+        if (!t->stz2) {
+          size = be32(sizes + (size_t)current * 4);
+        } else if (field == 16) {
+          size = be16(sizes + (size_t)current * 2);
+        } else if (field == 8) {
+          size = sizes[current];
+        } else {
+          size = (sizes[current / 2] >> (current % 2 ? 0 : 4)) & 0xf;
+        }
+      }
+      const uint32_t delta = stts_index < stts_count ? be32(t->stts + 8 + (size_t)stts_index * 8 + 4) : 0;
+      if (!mp4_push(m, (Mp4Packet){offset, size, dts, delta, false})) return false;
+      offset += size;
+      dts += delta;
+      if (stts_index < stts_count && ++stts_sample == be32(t->stts + 8 + (size_t)stts_index * 8)) {
+        stts_sample = 0;
+        stts_index++;
+      }
+    }
+  }
+  m->duration = t->duration;
+  return true;
+}
+
+// `av_rescale` to nearest, halves away from zero.
+static int64_t mp4_rescale(int64_t v, int64_t mul, int64_t div) {
+  if (!div) return 0;
+  const __int128 p = (__int128)v * mul;
+  const __int128 half = div / 2;
+  return (int64_t)(p >= 0 ? (p + half) / div : -((-p + half) / div));
+}
+
+// `mov_fix_index` for an audio track with no composition offsets: each edit's
+// packets from a second before it on, those before and after it marked for
+// discard, the part of the first one before the edit counted into the skip
+// along with every whole packet before it, and the timestamps of the ones
+// before the edit rewritten backwards from where it starts.
+static bool mp4_fix_index(Mp4 *m) {
+  const Mp4Track *t = &m->track;
+  if (!t->elst || t->elst_len < 8 || m->count == 0 || !m->movie_timescale) return true;
+  const int32_t version = t->elst[0];
+  const uint32_t entries = be32(t->elst + 4);
+  const size_t entry_len = version == 1 ? 20 : 12;
+  if (!entries || (uint64_t)entries * entry_len + 8 > t->elst_len) return true;
+  Mp4Packet *old = m->packets;
+  const int32_t old_count = m->count;
+  m->packets = NULL;
+  m->count = m->room = 0;
+  int64_t *begin = malloc((size_t)old_count * sizeof *begin);
+  if (!begin) {
+    free(old);
+    return false;
+  }
+  int64_t dts_end = 0, empty = 0;
+  int32_t first_audio_edit = -1;
+  bool found_non_empty = false, ok = true;
+  for (uint32_t k = 0; ok && k < entries; k++) {
+    const uint8_t *e = t->elst + 8 + (size_t)k * entry_len;
+    int64_t duration = version == 1 ? (int64_t)be64(e) : be32(e);
+    const int64_t media_time = version == 1 ? (int64_t)be64(e + 8) : (int32_t)be32(e + 4);
+    duration = mp4_rescale(duration, t->timescale, m->movie_timescale);
+    int64_t dts_counter = dts_end;
+    dts_end += duration;
+    int32_t discarded_begin = 0;
+    if (!found_non_empty && media_time == -1) {
+      empty += duration;
+      continue;
+    }
+    found_non_empty = true;
+    first_audio_edit = first_audio_edit < 0 ? 1 : 0;
+    if (first_audio_edit > 0) m->skip = m->padding = 0;
+    int64_t search = media_time - t->timescale;
+    if (search < old[0].ts) search = old[0].ts;
+    int32_t index = 0;
+    for (int32_t i = 0; i < old_count && old[i].ts <= search; i++) index = i;
+    bool started = false;
+    for (int32_t i = index; i < old_count; i++) {
+      const int64_t frame_duration = i + 1 < old_count ? old[i + 1].ts - old[i].ts : duration;
+      const int64_t cts = old[i].ts;
+      bool discard = false;
+      if (cts < media_time || cts >= duration + media_time) {
+        if (t->codec != MP4_VORBIS && cts < media_time && cts + frame_duration > media_time && first_audio_edit > 0) {
+          const int64_t skip = media_time - cts;
+          m->skip += skip;
+          dts_counter -= skip;
+          if (!started) {
+            started = true;
+            int64_t end_ts = dts_counter;
+            for (int32_t j = 0; j < discarded_begin; j++) {
+              end_ts -= begin[discarded_begin - 1 - j];
+              m->packets[m->count - 1 - j].ts = end_ts;
+            }
+          }
+        } else {
+          discard = true;
+          if (!started) {
+            begin[discarded_begin++] = frame_duration;
+            if (first_audio_edit > 0 && t->codec != MP4_VORBIS) m->skip += frame_duration;
+          }
+        }
+      } else if (!started) {
+        started = true;
+        int64_t end_ts = dts_counter;
+        for (int32_t j = 0; j < discarded_begin; j++) {
+          end_ts -= begin[discarded_begin - 1 - j];
+          m->packets[m->count - 1 - j].ts = end_ts;
+        }
+      }
+      if (!mp4_push(m, (Mp4Packet){old[i].at, old[i].size, dts_counter, old[i].duration, discard})) {
+        ok = false;
+        break;
+      }
+      if (started) dts_counter += frame_duration;
+      if (cts + frame_duration >= duration + media_time) break;
+    }
+  }
+  free(begin);
+  free(old);
+  (void)empty;
+  if (dts_end < m->duration) m->duration = dts_end;
+  m->padding = m->skip;
+  return ok;
+}
+
+// A fragment's samples after the file's own, each at its offset from the
+// fragment's base and its time from `tfdt` or from where the last ended.
+static bool mp4_moof(const uint8_t *b, size_t moof, size_t at, size_t end, Mp4 *m) {
+  uint32_t type;
+  size_t body, body_end;
+  while (mp4_box(b, end, &at, &type, &body, &body_end)) {
+    if (type != FOURCC('t', 'r', 'a', 'f')) continue;
+    size_t inner = body, ibody, iend;
+    uint32_t itype;
+    size_t base = moof;
+    uint32_t default_duration = m->track.trex_duration, default_size = m->track.trex_size;
+    bool ours = false;
+    while (mp4_box(b, body_end, &inner, &itype, &ibody, &iend)) {
+      const size_t len = iend - ibody;
+      if (itype == FOURCC('t', 'f', 'h', 'd') && len >= 8) {
+        const uint32_t flags = be32(b + ibody) & 0xffffff;
+        ours = be32(b + ibody + 4) == m->track.id;
+        size_t p = ibody + 8;
+        if (flags & 0x01) {
+          if (p + 8 > iend) return true;
+          base = (size_t)be64(b + p);
+          p += 8;
+        }
+        if (flags & 0x02) p += 4;
+        if (flags & 0x08) {
+          if (p + 4 > iend) return true;
+          default_duration = be32(b + p);
+          p += 4;
+        }
+        if (flags & 0x10) {
+          if (p + 4 > iend) return true;
+          default_size = be32(b + p);
+        }
+      } else if (ours && itype == FOURCC('t', 'f', 'd', 't') && len >= 8) {
+        m->fragment_dts = b[ibody] == 1 && len >= 12 ? (int64_t)be64(b + ibody + 4) : be32(b + ibody + 4);
+      } else if (ours && itype == FOURCC('t', 'r', 'u', 'n') && len >= 8) {
+        const uint32_t flags = be32(b + ibody) & 0xffffff;
+        const uint32_t samples = be32(b + ibody + 4);
+        size_t p = ibody + 8;
+        int64_t offset = 0;
+        if (flags & 0x01) {
+          if (p + 4 > iend) return true;
+          offset = (int32_t)be32(b + p);
+          p += 4;
+        }
+        if (flags & 0x04) p += 4;
+        size_t at_data = (size_t)((int64_t)base + offset);
+        for (uint32_t s = 0; s < samples; s++) {
+          uint32_t duration = default_duration, size = default_size;
+          if (flags & 0x100) {
+            if (p + 4 > iend) return true;
+            duration = be32(b + p);
+            p += 4;
+          }
+          if (flags & 0x200) {
+            if (p + 4 > iend) return true;
+            size = be32(b + p);
+            p += 4;
+          }
+          if (flags & 0x400) p += 4;
+          if (flags & 0x800) p += 4;
+          if (!mp4_push(m, (Mp4Packet){at_data, size, m->fragment_dts, duration, false})) return false;
+          at_data += size;
+          m->fragment_dts += duration;
+        }
+        m->fragmented = true;
+      }
+    }
+  }
+  return true;
+}
+
+static bool mp4_read(const uint8_t *b, size_t n, Mp4 *m) {
+  size_t at = 0, body, body_end;
+  uint32_t type;
+  bool moov = false;
+  for (size_t start = at; mp4_box(b, n, &at, &type, &body, &body_end); start = at) {
+    if (type == FOURCC('m', 'o', 'o', 'v') && !moov) {
+      moov = true;
+      mp4_moov(b, body, body_end, m);
+      if (m->found && (!mp4_index(m) || !mp4_fix_index(m))) return false;
+    } else if (type == FOURCC('m', 'o', 'o', 'f') && m->found) {
+      if (!mp4_moof(b, start, body, body_end, m)) return false;
+    }
+  }
+  return m->found;
+}
+
+// A duration in the track's timescale as Chrome's discard helper counts it in
+// frames: into the microseconds a `base::TimeDelta` holds, and back to the
+// nearest frame.
+static int64_t mp4_duration_frames(int64_t duration, uint32_t timescale, int32_t rate) {
+  const int64_t us = mp4_rescale(duration, 1000000, timescale);
+  return (int64_t)((double)us / 1e6 * rate + 0.5);
+}
+
+// What packet `i` hands Chrome's discard helper. The first carries FFmpeg's
+// skip and the last, in a file that is not fragmented, what runs past the
+// stream's end, both as `read_frame_internal` writes them: where the stream
+// ends is reckoned from the sample table's duration for the packet, and how
+// far the packet runs from the duration it reaches the decoder with, which
+// for MP3 is its parser's frame and never less than `frame_size`. A packet
+// FFmpeg marked for discard and gave neither is discarded whole.
+static void mp4_padding(const Mp4 *m, int32_t i, int64_t frame_size, int32_t rate, int64_t *front, int64_t *end,
+                        int64_t *duration) {
+  const Mp4Packet *p = &m->packets[i];
+  const uint32_t ts = m->track.timescale;
+  int64_t length = p->duration;
+  if (i + 1 == m->count && m->duration > p->ts && m->track.stts_len >= 16 && be32(m->track.stts + 4) == 1 &&
+      be32(m->track.stts + 12) == 1)
+    length = m->duration - p->ts;
+  // A parsed stream's packets last a frame, rounded down into the timescale.
+  const int64_t delivered = m->track.codec == MP4_MP3 && frame_size ? frame_size * (int64_t)ts / rate : length;
+  *duration = mp4_duration_frames(delivered, ts, rate);
+  const int64_t skip = i == 0 ? m->skip : 0;
+  int64_t pad = 0;
+  if (i + 1 == m->count && !m->fragmented && m->duration > 0) {
+    int64_t d = length;
+    if (p->ts + d > m->duration) d = m->duration - p->ts;
+    const int64_t first = mp4_rescale(p->ts, rate, ts) + mp4_rescale(d, rate, ts);
+    const int64_t last = mp4_rescale(m->duration, rate, ts);
+    const int64_t sample = mp4_rescale(p->ts, rate, ts);
+    int64_t span = mp4_rescale(delivered, rate, ts);
+    if (span < frame_size) span = frame_size;
+    if (first && span > 0 && sample + span >= first && sample < last) pad = sample + span - first < span ? sample + span - first : span;
+  }
+  *front = *end = 0;
+  if (skip > 0 || pad > 0) {
+    *front = skip > 0 ? through_time(skip, rate) : 0;
+    *end = pad > 0 ? through_time(pad, rate) : 0;
+  } else if (p->discard) {
+    *front = DISCARD_WHOLE;
+  }
+}
+
+// The codec's delay Chrome's helper is made with, which is FFmpeg's
+// `initial_padding` and so the skip, except for AAC, whose padding the
+// container already discards, and Opus, whose delay FFmpeg's decoder takes.
+static int64_t mp4_delay(const Mp4 *m) {
+  return m->track.codec == MP4_AAC || m->track.codec == MP4_OPUS ? 0 : m->padding;
+}
+
+static bool mp4_in_file(const Mp4Packet *p, size_t n) { return p->at <= n && p->size <= n - p->at; }
+
+// MP3 a packet at a time, each answering its frame whether or not FFmpeg
+// marked it for discard, which is what Chrome's Symphonia decoder does.
+static bool mp4_mp3(const Mp4 *m, const uint8_t *b, size_t n, Pcm *out) {
+  drmp3dec *dec = malloc(sizeof *dec);
+  float *pcm = malloc(sizeof(float) * DRMP3_MAX_SAMPLES_PER_FRAME);
+  Buffers buffers = {0};
+  bool ok = dec && pcm;
+  if (ok) drmp3dec_init(dec);
+  int64_t frame_size = 0;
+  for (int32_t i = 0; ok && i < m->count; i++) {
+    const Mp4Packet *p = &m->packets[i];
+    if (!mp4_in_file(p, n)) break;
+    int64_t got_total = 0;
+    size_t at = 0;
+    while (ok && at < p->size) {
+      drmp3dec_frame_info info = {0};
+      const int got = drmp3dec_decode_frame(dec, b + p->at + at, (int)(p->size - at), pcm, &info);
+      if (info.frame_bytes <= 0) break;
+      at += (size_t)info.frame_bytes;
+      if (got <= 0) continue;
+      if (out->channels == 0) {
+        if (info.channels < 1 || info.channels > 2) {
+          ok = false;
+          break;
+        }
+        out->channels = info.channels;
+        out->rate = info.sample_rate;
+      }
+      if (!frame_size) frame_size = got;
+      ok = pcm_reserve(out, out->frames + got);
+      for (int f = 0; ok && f < got; f++)
+        for (int32_t c = 0; c < out->channels; c++)
+          out->ch[c][out->frames + f] = pcm[(size_t)f * (size_t)info.channels + (size_t)(c < info.channels ? c : 0)];
+      if (ok) {
+        out->frames += got;
+        got_total += got;
+      }
+    }
+    if (!ok || !got_total) continue;
+    int64_t front, end, duration;
+    mp4_padding(m, i, frame_size, (int32_t)out->rate, &front, &end, &duration);
+    ok = buffers_push_packet(&buffers, got_total, front, end, duration);
+  }
+  if (ok && out->frames) discard_all(out, &buffers, mp4_delay(m));
+  free(dec);
+  free(pcm);
+  free(buffers.items);
+  return ok && out->frames > 0;
+}
+
+// FLAC from `dfLa`, whose metadata blocks are a native stream's once `fLaC`
+// is put in front, the last marked last and `STREAMINFO`'s length cleared,
+// since the packets are decoded whatever it says.
+static bool mp4_flac(const Mp4 *m, const uint8_t *b, size_t n, Pcm *out) {
+  const Mp4Track *t = &m->track;
+  if (t->config_len < 4 + 4 + 34) return false;
+  const uint8_t *blocks = t->config + 4;
+  const size_t blocks_len = t->config_len - 4;
+  size_t total = 4 + blocks_len;
+  for (int32_t i = 0; i < m->count; i++)
+    if (mp4_in_file(&m->packets[i], n)) total += m->packets[i].size;
+  uint8_t *stream = malloc(total);
+  if (!stream) return false;
+  memcpy(stream, "fLaC", 4);
+  memcpy(stream + 4, blocks, blocks_len);
+  size_t last = 4;
+  for (size_t at = 4; at + 4 <= 4 + blocks_len;) {
+    last = at;
+    const size_t len = (size_t)stream[at + 1] << 16 | (size_t)stream[at + 2] << 8 | stream[at + 3];
+    stream[at] &= 0x7f;
+    if ((stream[at] & 0x7f) == 0 && at + 4 + 18 <= 4 + blocks_len) {
+      stream[at + 4 + 13] &= 0xf0;
+      memset(stream + at + 4 + 14, 0, 4);
+    }
+    at += 4 + len;
+  }
+  stream[last] |= 0x80;
+  size_t at = 4 + blocks_len;
+  Buffers buffers = {0};
+  bool ok = true;
+  const int32_t rate = (int32_t)((uint32_t)blocks[4 + 10] << 12 | (uint32_t)blocks[4 + 11] << 4 | (uint32_t)blocks[4 + 12] >> 4);
+  for (int32_t i = 0; ok && i < m->count; i++) {
+    const Mp4Packet *p = &m->packets[i];
+    if (!mp4_in_file(p, n)) break;
+    memcpy(stream + at, b + p->at, p->size);
+    at += p->size;
+    const int64_t frames = flac_block_frames(b + p->at, p->size);
+    if (frames < 0) continue;
+    int64_t front, end, duration;
+    mp4_padding(m, i, 0, rate, &front, &end, &duration);
+    ok = buffers_push_packet(&buffers, frames, front, end, duration);
+  }
+  ok = ok && decode_flac(stream, at, out);
+  free(stream);
+  if (ok) discard_all(out, &buffers, mp4_delay(m));
+  free(buffers.items);
+  return ok && out->frames > 0;
+}
+
+// Opus from `dOps`, which is `OpusHead` with its fields big-endian and no
+// magic, as FFmpeg's `mov_read_dops` turns it back into one. FFmpeg's
+// decoder takes the pre-skip off the front itself, a packet it empties
+// answering nothing, and Chrome's helper then takes the container's padding.
+static bool mp4_opus(const Mp4 *m, const uint8_t *b, size_t n, Pcm *out) {
+  const Mp4Track *t = &m->track;
+  if (t->config_len < 11 || t->config[0] != 0) return false;
+  const uint8_t *d = t->config;
+  uint8_t head[19 + 2 + 255];
+  const int32_t channels = d[1], family = d[10];
+  size_t head_len = 19;
+  memcpy(head, "OpusHead", 8);
+  head[8] = 1;
+  head[9] = (uint8_t)channels;
+  head[10] = d[3];
+  head[11] = d[2];
+  head[12] = d[7];
+  head[13] = d[6];
+  head[14] = d[5];
+  head[15] = d[4];
+  head[16] = d[9];
+  head[17] = d[8];
+  head[18] = (uint8_t)family;
+  if (family != 0) {
+    if (t->config_len < (size_t)13 + (size_t)channels) return false;
+    memcpy(head + 19, d + 11, (size_t)2 + (size_t)channels);
+    head_len += (size_t)2 + (size_t)channels;
+  }
+  int32_t count = 0, pre_skip = 0;
+  OpusMSDecoder *dec = opus_open(head, head_len, &count, &pre_skip);
+  if (!dec) return false;
+  out->channels = count;
+  out->rate = 48000;
+  float *frame = malloc((size_t)5760 * (size_t)count * sizeof(float));
+  Buffers buffers = {0};
+  bool ok = frame != NULL;
+  int64_t skip = pre_skip;
+  for (int32_t i = 0; ok && i < m->count; i++) {
+    const Mp4Packet *p = &m->packets[i];
+    if (!mp4_in_file(p, n)) break;
+    const int64_t before = out->frames;
+    ok = opus_append(dec, b + p->at, p->size, frame, out);
+    int64_t got = out->frames - before;
+    if (!ok || got == 0) continue;
+    if (skip > 0) {
+      const int64_t k = skip < got ? skip : got;
+      region_cut(out, before, got, 0, k);
+      out->frames -= k;
+      got -= k;
+      skip -= k;
+      if (got == 0) continue;
+    }
+    int64_t front, end, duration;
+    mp4_padding(m, i, 0, 48000, &front, &end, &duration);
+    ok = buffers_push_packet(&buffers, got, front, end, duration);
+  }
+  free(frame);
+  opus_multistream_decoder_destroy(dec);
+  if (ok) discard_all(out, &buffers, mp4_delay(m));
+  free(buffers.items);
+  return ok && out->frames > 0;
+}
+
+// Vorbis from the Xiph-laced headers the decoder configuration holds, each
+// packet answering what FFmpeg's decoder answers for it. The first answers
+// nothing: FFmpeg's decoder skips what it decodes from it, as stb_vorbis does.
+static bool mp4_vorbis(const Mp4 *m, const uint8_t *b, size_t n, Pcm *out) {
+  WebmFrame *frames = malloc((size_t)(m->count ? m->count : 1) * sizeof *frames);
+  int32_t *durations = malloc((size_t)(m->count ? m->count : 1) * sizeof *durations);
+  int32_t count = 0;
+  bool ok = frames && durations;
+  for (int32_t i = 0; ok && i < m->count && mp4_in_file(&m->packets[i], n); i++)
+    frames[count++] = (WebmFrame){m->packets[i].at, m->packets[i].size, 0};
+  int64_t total = 0;
+  ok = ok && count > 0 && xiph_vorbis(m->track.config, m->track.config_len, b, frames, count, out, durations, &total);
+  Buffers buffers = {0};
+  if (ok) {
+    if (out->frames > total - durations[0]) out->frames = total - durations[0];
+    int64_t have = 0;
+    for (int32_t i = 1; ok && i < count && have < out->frames; i++) {
+      int64_t got = durations[i];
+      if (got > out->frames - have) got = out->frames - have;
+      have += got;
+      if (!got) continue;
+      int64_t front, end, duration;
+      mp4_padding(m, i, 0, (int32_t)out->rate, &front, &end, &duration);
+      ok = buffers_push_packet(&buffers, got, front, end, duration);
+    }
+    if (ok) discard_all(out, &buffers, mp4_delay(m));
+  }
+  free(frames);
+  free(durations);
+  free(buffers.items);
+  return ok && out->frames > 0;
+}
+
+static bool mp4_pcm(const Mp4 *m, const uint8_t *b, size_t n, Pcm *out) {
+  const Mp4Track *t = &m->track;
+  if (t->channels < 1 || t->channels > AUDIO_MAX_CHANNELS || !t->frame_bytes) return false;
+  out->channels = t->channels;
+  out->rate = t->rate >= 1 ? t->rate : t->timescale;
+  Buffers buffers = {0};
+  bool ok = true;
+  for (int32_t i = 0; ok && i < m->count; i++) {
+    const Mp4Packet *p = &m->packets[i];
+    if (!mp4_in_file(p, n)) break;
+    const int64_t frames = p->size / t->frame_bytes;
+    if (!frames) continue;
+    int64_t front, end, duration;
+    mp4_padding(m, i, 0, (int32_t)out->rate, &front, &end, &duration);
+    ok = pcm_append(out, t->pcm, b + p->at, frames, t->frame_bytes) && buffers_push_packet(&buffers, frames, front, end, duration);
+  }
+  if (ok) discard_all(out, &buffers, mp4_delay(m));
+  free(buffers.items);
+  return ok && out->frames > 0;
+}
+
+// Whether the bytes start as an ISO file or a QuickTime movie does: a box
+// FFmpeg's `mov_probe` knows at the top.
+static bool is_mp4(const uint8_t *b, size_t n) {
+  if (n < 8) return false;
+  static const char *const TOP[] = {"ftyp", "moov", "mdat", "wide", "free", "skip", "pnot", "junk"};
+  for (size_t i = 0; i < sizeof TOP / sizeof TOP[0]; i++)
+    if (memcmp(b + 4, TOP[i], 4) == 0) return true;
+  return false;
+}
+
+static bool decode_mp4(const uint8_t *b, size_t n, Pcm *out) {
+  Mp4 m = {0};
+  bool ok = mp4_read(b, n, &m) && m.count > 0;
+  if (ok) {
+    switch (m.track.codec) {
+      case MP4_MP3: ok = mp4_mp3(&m, b, n, out); break;
+      case MP4_FLAC: ok = mp4_flac(&m, b, n, out); break;
+      case MP4_OPUS: ok = mp4_opus(&m, b, n, out); break;
+      case MP4_VORBIS: ok = mp4_vorbis(&m, b, n, out); break;
+      case MP4_PCM: ok = mp4_pcm(&m, b, n, out); break;
+      default: ok = false; break;
+    }
+  }
+  mp4_free(&m);
+  return ok;
+}
+
 // ---- media::SincResampler ---------------------------------------------------------------------------
 //
 // With the request size of 64 frames `AudioBus::CreateBySampleRateConverting`
@@ -1907,10 +2847,10 @@ typedef struct DecodeJob {
 } DecodeJob;
 
 // Formats a page decodes that this does not yet, told apart so the
-// rejection can say which: the MP4 container, AAC in whichever container
-// carries it, and the QuickTime sample descriptions Matroska can wrap. The
-// numbers are the TypeScript side's `UNBUILT` table's.
-enum { UNBUILT_NONE = 0, UNBUILT_MP4, UNBUILT_AAC, UNBUILT_QUICKTIME };
+// rejection can say which: AAC in whichever container carries it, and the
+// QuickTime sample descriptions Matroska can wrap. The numbers are the
+// TypeScript side's `UNBUILT` table's.
+enum { UNBUILT_NONE = 0, UNBUILT_AAC, UNBUILT_QUICKTIME };
 
 static int32_t unbuilt_format(const uint8_t *b, size_t n) {
   if (n >= 4 && b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) {
@@ -1924,7 +2864,12 @@ static int32_t unbuilt_format(const uint8_t *b, size_t n) {
     webm_free(&w);
     return unbuilt;
   }
-  if (n >= 8 && memcmp(b + 4, "ftyp", 4) == 0) return UNBUILT_MP4;
+  if (is_mp4(b, n)) {
+    Mp4 m = {0};
+    const int32_t unbuilt = mp4_read(b, n, &m) && m.track.codec == MP4_AAC ? UNBUILT_AAC : UNBUILT_NONE;
+    mp4_free(&m);
+    return unbuilt;
+  }
   if (n >= 2 && b[0] == 0xff && (b[1] & 0xf6) == 0xf0) return UNBUILT_AAC;
   return UNBUILT_NONE;
 }
@@ -1954,6 +2899,7 @@ AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate) {
   else if (n >= 35 && memcmp(b, "OggS", 4) == 0 && memcmp(b + 28, "\x01" "vorbis", 7) == 0) ok = decode_vorbis(b, n, &pcm);
   else if (n >= 36 && memcmp(b, "OggS", 4) == 0 && memcmp(b + 28, "OpusHead", 8) == 0) ok = decode_opus(b, n, &pcm);
   else if (n >= 4 && b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) ok = decode_webm(b, n, &pcm);
+  else if (is_mp4(b, n)) ok = decode_mp4(b, n, &pcm);
   else if (is_mp3(b, n)) ok = decode_mp3(b, n, &pcm);
   if (!ok || pcm.frames == 0 || pcm.channels < 1 || pcm.rate < MIN_RATE || pcm.rate > MAX_RATE) {
     pcm_free(&pcm);

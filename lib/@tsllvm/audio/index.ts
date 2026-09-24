@@ -229,7 +229,7 @@ const EVENT_PROCESSORERROR = 9;
 const EVENT_REGISTERED = 10;
 const EVENT_PROCESSORDONE = 11;
 
-const UNBUILT: (string | undefined)[] = [undefined, "MP4", "AAC", "QuickTime audio in Matroska"];
+const UNBUILT: (string | undefined)[] = [undefined, "AAC", "QuickTime audio in Matroska"];
 
 const STATE_SUSPENDED = 0;
 const STATE_RUNNING = 1;

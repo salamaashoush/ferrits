@@ -1,7 +1,7 @@
 // What decodeAudioData refuses by name rather than answering differently
 // from a page, which decodes every one of these: AAC in ADTS, in Matroska
-// and in MP4, the MP4 container, and a QuickTime sample description wrapped
-// in Matroska. Each is held to the message naming it.
+// and in MP4, and a QuickTime sample description wrapped in Matroska. Each is
+// held to the message naming it.
 // oracle: none
 
 // From FFmpeg's encoders: 30 ms of 700 Hz AAC at 48 kHz as ADTS, in
@@ -22,7 +22,7 @@ function bytesOf(base64: string): ArrayBuffer {
 const cases: [string, string, string][] = [
   ["adts", ADTS, "AAC"],
   ["aac in matroska", MKA, "AAC"],
-  ["aac in mp4", MP4, "MP4"],
+  ["aac in mp4", MP4, "AAC"],
   ["quicktime in matroska", QUICKTIME, "QuickTime audio in Matroska"],
 ];
 let failed = 0;
