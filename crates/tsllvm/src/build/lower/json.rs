@@ -286,8 +286,8 @@ impl<'a> Builder<'a> {
             // The order is the one the literal was written in rather than the
             // one the layout holds. Those differ because a layout is shared
             // between every spelling of the same fields, and JSON key order is
-            // observable, so `sh.keys` is what this reads and a layout written
-            // two ways is refused by name.
+            // observable, so a layout values were made in more than one order
+            // of writes the one this value was.
             Ty::Shape(idx) => {
                 let Some(sh) = self.a.shapes.get(*idx as usize).cloned() else {
                     return err(self.file, span, "unknown object layout");
@@ -302,17 +302,20 @@ impl<'a> Builder<'a> {
                 // while every property before it is certain to have been
                 // written. The first optional one ends that, because whether
                 // the next is the first in the object then depends on the run.
-                let mut lead = self.json_compact.then_some("");
-                for name in json_key_order(&sh) {
-                    let Some(i) = sh.fields.iter().position(|f| f.name == name) else { continue };
-                    let f = sh.fields[i].clone();
-                    if json_field_unwritten(&f.ty) {
-                        continue;
+                self.each_key_order(base, *idx, |b, keys| {
+                    let mut lead = b.json_compact.then_some("");
+                    for name in keys {
+                        let Some(i) = sh.fields.iter().position(|f| &f.name == name) else { continue };
+                        let f = sh.fields[i].clone();
+                        if json_field_unwritten(&f.ty) {
+                            continue;
+                        }
+                        let skips = json_field_may_be_absent(&f.ty);
+                        b.json_field(w, base, i as u32, FieldOwner::Shape(*idx), &f, lead, span)?;
+                        lead = if skips { None } else { lead.map(|_| ",") };
                     }
-                    let skips = json_field_may_be_absent(&f.ty);
-                    self.json_field(w, base, i as u32, FieldOwner::Shape(*idx), &f, lead, span)?;
-                    lead = if skips { None } else { lead.map(|_| ",") };
-                }
+                    Ok(())
+                })?;
                 self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
             }
             // An `unknown` is the one type this cannot write out here: two of

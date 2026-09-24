@@ -1620,6 +1620,8 @@ impl<'a> Infer<'a> {
                         self.a.shapes[idx as usize].fields = members.fields;
                         self.a.shapes[idx as usize].keys = members.keys;
                         self.a.shapes[idx as usize].written_keys = members.written_keys;
+                        self.a.shapes[idx as usize].written_order = members.written_order;
+                        self.a.shapes[idx as usize].key_orders = members.key_orders;
                         self.a.shapes[idx as usize].declared_keys = members.declared_keys;
                     }
                     f.properties = Some(idx);
@@ -4029,6 +4031,8 @@ impl<'a> Infer<'a> {
                     self.a.shapes[idx as usize].fields = members.fields;
                     self.a.shapes[idx as usize].keys = members.keys;
                     self.a.shapes[idx as usize].written_keys = members.written_keys;
+                    self.a.shapes[idx as usize].written_order = members.written_order;
+                    self.a.shapes[idx as usize].key_orders = members.key_orders;
                     self.a.shapes[idx as usize].declared_keys = members.declared_keys;
                     self.a.shapes[idx as usize].iface = false;
                     f.properties = Some(idx);
@@ -5002,6 +5006,8 @@ impl<'a> Infer<'a> {
             fields,
             size: 0,
             written_keys: if spelled { Vec::new() } else { vec![keys.clone()] },
+            written_order: if spelled { Vec::new() } else { vec![0] },
+            key_orders: Vec::new(),
             declared_keys: if spelled { keys.clone() } else { Vec::new() },
             keys,
             key_conflict: false,
@@ -5019,6 +5025,74 @@ impl<'a> Infer<'a> {
     /// that a second spelling is caught rather than answered wrongly.
     pub(super) fn note_key_order(&mut self, shape: u32, names: Vec<String>) {
         record_key_order(&mut self.a.shapes[shape as usize], js_key_order(names), true);
+    }
+
+    /// Records the order an object literal wrote, for the builder to find
+    /// which of its layout's orders the value is.
+    pub(super) fn note_literal_keys(&mut self, node: NodeId, names: Vec<String>) {
+        self.a.literal_keys.insert(node, js_key_order(names));
+    }
+
+    /// The orders a literal writes when it spreads a value whose layout was
+    /// made in more than one: one for each of the source's, as the property
+    /// at `.0` of the literal, which is the spread, hands its names over in
+    /// that order. A later name already written stays where it first was.
+    pub(super) fn spread_variants(
+        &mut self,
+        o: &'a ObjectExpression<'a>,
+        spread_types: &[(usize, Ty)],
+    ) -> Option<(usize, Vec<Vec<String>>)> {
+        let (at, orders) = spread_types.iter().find_map(|(at, ty)| match ty.inner() {
+            Ty::Shape(i) => self.a.shapes.get(*i as usize)
+                .filter(|sh| sh.key_orders.len() > 1)
+                .map(|sh| (*at, sh.key_orders.clone())),
+            _ => None,
+        })?;
+        // What every other entry writes, which is the same for each order.
+        let mut entries: Vec<Vec<String>> = Vec::with_capacity(o.properties.len());
+        for (i, prop) in o.properties.iter().enumerate() {
+            entries.push(match prop {
+                ObjectPropertyKind::SpreadProperty(_) => spread_types.iter()
+                    .find(|(j, _)| *j == i)
+                    .and_then(|(_, t)| self.a.enumerable_fields(t.inner()))
+                    .map(|fields| fields.into_iter().map(|f| f.name).collect())
+                    .unwrap_or_default(),
+                ObjectPropertyKind::ObjectProperty(p) => self.key_name(&p.key).into_iter().collect(),
+            });
+        }
+        let variants = orders.iter().map(|order| {
+            let mut names: Vec<String> = Vec::new();
+            for (i, entry) in entries.iter().enumerate() {
+                for n in if i == at { order } else { entry } {
+                    if !names.contains(n) {
+                        names.push(n.clone());
+                    }
+                }
+            }
+            js_key_order(names)
+        }).collect();
+        Some((at, variants))
+    }
+
+    /// What is left of a value whose layout was made in more than one order
+    /// is in each of them, less the names taken out.
+    pub(super) fn note_rest_orders(&mut self, source: &Ty, rest: u32, named: &[String]) {
+        let Ty::Shape(si) = source else { return };
+        let orders = self.a.shapes[*si as usize].key_orders.clone();
+        for order in orders {
+            let left = order.into_iter().filter(|n| !named.contains(n)).collect();
+            record_key_order(&mut self.a.shapes[rest as usize], left, true);
+        }
+    }
+
+    /// Adds a spread's orders to the layout its literal takes, and records
+    /// them for the builder, which maps the source's order to the copy's.
+    pub(super) fn note_spread_variants(&mut self, node: NodeId, shape: u32, variants: &Option<(usize, Vec<Vec<String>>)>) {
+        let Some((at, orders)) = variants else { return };
+        for order in orders {
+            record_key_order(&mut self.a.shapes[shape as usize], order.clone(), true);
+        }
+        self.a.spread_orders.insert(node, (*at as u32, orders.clone()));
     }
 
     /// Walks every type the program mentions and gives each tuple a layout.
@@ -9332,8 +9406,12 @@ impl<'a> Infer<'a> {
                 size = size.div_ceil(fa) * fa + fs;
                 al = al.max(fa);
             }
-            let words = u64::from(crate::infer::presence_words(&sh.fields));
-            if !tuples.contains(&(i as u32)) && words != 0 {
+            let mut words = if tuples.contains(&(i as u32)) { 0 } else { u64::from(crate::infer::presence_words(&sh.fields)) };
+            // And the word saying which of its orders a value was made in.
+            if sh.key_orders.len() > 1 {
+                words += 1;
+            }
+            if words != 0 {
                 size = size.div_ceil(4) * 4 + 4 * words;
                 al = al.max(4);
             }
@@ -10283,8 +10361,6 @@ pub(super) fn key_index(s: &str) -> Option<u64> {
     s.parse::<u64>().ok().filter(|&index| index < u32::MAX as u64)
 }
 
-pub(super) const CONFLICTING_JSON: &str = "this layout was written with more than one property order, so it has no single order to write it as JSON in";
-
 /// Every member of a class that a subclass could replace, in one order.
 ///
 /// Sorted by name within each kind and the kinds in a fixed order, because the
@@ -10448,15 +10524,43 @@ fn record_key_order(sh: &mut crate::infer::Shape, keys: Vec<String>, written: bo
     } else if !sh.written_keys.contains(&keys) {
         sh.written_keys.push(keys);
     }
-    match settle_key_order(&sh.declared_keys, &sh.written_keys) {
-        Some(order) => sh.keys = order,
-        None => sh.key_conflict = true,
+    // Each order a value was made in joins the first set it agrees with, and
+    // one agreeing with none is an order of its own.
+    let mut sets: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut orders: Vec<Vec<String>> = Vec::new();
+    let mut which = Vec::with_capacity(sh.written_keys.len());
+    for order in &sh.written_keys {
+        let joined = (0..sets.len()).find_map(|at| {
+            let mut with = sets[at].clone();
+            with.push(order.clone());
+            settle_key_order(&sh.declared_keys, &with).map(|settled| (at, settled))
+        });
+        let at = match joined {
+            Some((at, settled)) => {
+                sets[at].push(order.clone());
+                orders[at] = settled;
+                at
+            }
+            None => {
+                let alone = std::slice::from_ref(order);
+                orders.push(settle_key_order(&sh.declared_keys, alone).unwrap_or_else(|| order.clone()));
+                sets.push(alone.to_vec());
+                sets.len() - 1
+            }
+        };
+        which.push(at as u32);
     }
+    let first = orders.first().cloned().or_else(|| settle_key_order(&sh.declared_keys, &[]));
+    sh.keys = first.unwrap_or_default();
+    sh.key_conflict = orders.len() > 1;
+    sh.key_orders = if orders.len() > 1 { orders } else { Vec::new() };
+    sh.written_order = which;
 }
 
 /// The one order every written order agrees with, ties going to the
 /// declaration and then to whichever order named a key first; `None` where two
-/// written orders disagree about a pair of keys both have.
+/// written orders disagree about a pair of keys both have, which is what makes
+/// them two orders of the layout rather than one.
 fn settle_key_order(declared: &[String], written: &[Vec<String>]) -> Option<Vec<String>> {
     let mut names: Vec<&String> = declared.iter().collect();
     for order in written {

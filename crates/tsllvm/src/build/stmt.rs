@@ -1946,32 +1946,39 @@ impl<'a> Builder<'a> {
             return self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false);
         }
         let names = self.enum_names(ot.inner(), s.span)?;
-        let _ = subject;
-        let items: Vec<Operand> = names
-            .iter()
-            .map(|n| {
-                let i = self.intern(n);
-                Operand::Const(Const::Str(i))
-            })
-            .collect();
         let arr_ty = Ty::Array(Box::new(Ty::Str));
-        let keys = self.into_temp(
-            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
-            arr_ty,
-            Repr::F64,
-        );
+        let array = |b: &mut Self, names: &[String]| {
+            let items = names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
+            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false }
+        };
+        // A layout values were made in more than one order of hands out the
+        // names in the order this one was.
+        if let Ty::Shape(shape) = ot.inner()
+            && crate::infer::shape_order_slot(self.a, *shape).is_some()
+            && let Some(base) = subject.local()
+        {
+            let keys = self.temp(arr_ty, Repr::F64);
+            self.each_key_order(base, *shape, |b, order| {
+                let rv = array(b, order);
+                b.emit(StmtKind::Assign(Place::Local(keys), rv));
+                Ok(())
+            })?;
+            return self.iterate_array(Operand::Copy(Place::Local(keys)), Ty::Str, &d.id, &s.body, s.span, false);
+        }
+        let rv = array(self, &names);
+        let keys = self.into_temp(rv, arr_ty, Repr::F64);
         self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false)
     }
 
     /// The property names of a layout, in the order JavaScript enumerates
     /// them, or why that order is not something the layout decides.
     fn enum_names(&self, ty: &Ty, span: Span) -> R<Vec<String>> {
-        let (fields, keys, conflict) = match ty {
+        let (fields, keys) = match ty {
             Ty::Shape(i) => {
                 let Some(sh) = self.a.shapes.get(*i as usize) else {
                     return err(self.file, span, "unknown object layout");
                 };
-                (&sh.fields, sh.keys.clone(), sh.key_conflict)
+                (&sh.fields, sh.keys.clone())
             }
             // A class declares its properties once and in one order, and a
             // base class's come first because that is the order the
@@ -1988,19 +1995,12 @@ impl<'a> Builder<'a> {
                     .map(|f| f.name.clone())
                     .filter(|n| !n.starts_with('#'))
                     .collect();
-                (&ci.fields, keys, false)
+                (&ci.fields, keys)
             }
             other => {
                 return err(self.file, span, format!("`{other}` has no property names to enumerate"))
             }
         };
-        if conflict {
-            return err(
-                self.file,
-                span,
-                "this layout was written with more than one property order, so it has no single one to enumerate",
-            );
-        }
         // An optional property is in the layout whether or not it was ever
         // written, and JavaScript only lists the ones that were.
         if let Some(f) = fields.iter().find(|f| f.ty.nullish().is_some_and(|n| n.undef)) {

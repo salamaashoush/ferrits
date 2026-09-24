@@ -286,6 +286,13 @@ pub fn presence_words(fields: &[Field]) -> u32 {
     if tracks_presence(fields) { fields.len().div_ceil(32) as u32 } else { 0 }
 }
 
+/// Where a value of a layout keeps which of its `key_orders` it was made in:
+/// the word after its presence words, on a layout that has more than one.
+pub fn shape_order_slot(a: &Analysis, i: u32) -> Option<u32> {
+    let sh = a.shapes.get(i as usize)?;
+    (sh.key_orders.len() > 1).then(|| sh.fields.len() as u32 + shape_presence_words(a, i))
+}
+
 /// The same for a layout this analysis holds, with `shape_tracks_presence`'s
 /// exception for a tuple.
 pub fn shape_presence_words(a: &Analysis, i: u32) -> u32 {
@@ -1805,6 +1812,13 @@ pub struct Analysis {
     /// Calls through a method under `!` or `as`, `c.m!(x)` and `(c.m as F)(x)`,
     /// which are the method call once the types are gone.
     pub asserted_methods: HashSet<(u32, NodeId)>,
+    /// The order each object literal wrote its properties in, which is how
+    /// the builder finds which of its layout's orders the value it makes is.
+    pub literal_keys: HashMap<NodeId, Vec<String>>,
+    /// A literal spreading a value whose layout was made in more than one
+    /// order: which of its entries that spread is, and the order the literal
+    /// writes for each of the source's.
+    pub spread_orders: HashMap<NodeId, (u32, Vec<Vec<String>>)>,
     /// Class methods whose bodies read `this` or `super`, by symbol: a
     /// method read off an object as a value is called with no receiver, and
     /// one of these throws in node where it reads it.
@@ -2642,16 +2656,22 @@ pub struct Shape {
     /// is alphabetical, so that two literals written with their keys in
     /// different orders share one set of offsets, and that is not this order.
     pub keys: Vec<String>,
-    /// The orders values of this layout were made in, each once. `keys` is
-    /// the one order every one of them agrees with.
+    /// The orders values of this layout were made in, each once.
     pub written_keys: Vec<Vec<String>>,
+    /// Which of `key_orders` each of `written_keys` is.
+    pub written_order: Vec<u32>,
+    /// One order for each set of `written_keys` that agree, where two
+    /// disagree: `{ x, y }` and `{ y, x }` of one interface are two values
+    /// node enumerates two ways. The first is `keys`, and a value carries
+    /// which one it was made in, in the word `shape_order_slot` names. Empty
+    /// where there is one order, which is nearly every layout.
+    pub key_orders: Vec<Vec<String>>,
     /// The order the layout's declaration names its properties in. A
     /// declaration makes no object, so this decides only what the orders
     /// values were made in leave open.
     pub declared_keys: Vec<String>,
     /// Two values of this layout were made with their properties in orders
-    /// that disagree. One layout can only have one, so a program that asks
-    /// for it here is asking a question with two right answers.
+    /// that disagree, so what enumerates one has to ask it which.
     pub key_conflict: bool,
     /// Whether this layout stands for an object made without a prototype,
     /// which `console.log` prints `[Object: null prototype]` in front of.

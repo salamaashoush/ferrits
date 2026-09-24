@@ -267,32 +267,50 @@ impl<'a> Builder<'a> {
             return err(self.file, c.span, "unknown object layout");
         };
         // `Object.keys` answers in JavaScript's enumeration order, not in the
-        // order the fields are laid out. One layout can only carry one such
-        // order, so a program that wrote this object's keys two ways has no
-        // single right answer here.
-        if shape.key_conflict {
-            return err(
-                self.file,
-                c.span,
-                format!(
-                    "`Object.{prop}` needs one property order, and this layout was written with more than one"
-                ),
-            );
+        // order the fields are laid out, and a layout values were made in more
+        // than one order of answers in the one this value was.
+        if shape.key_orders.len() > 1 {
+            let Some(base) = o.local() else {
+                return err(self.file, c.span, "this object is not supported yet in the MIR builder");
+            };
+            let out = self.temp(ty.clone(), Repr::F64);
+            let span = c.span;
+            self.each_key_order(base, idx, |b, keys| {
+                let (rv, _, _) = b.layout_enumeration(prop, &o, idx, keys, ty.clone(), span)?;
+                b.emit(StmtKind::Assign(Place::Local(out), rv));
+                Ok(())
+            })?;
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64));
         }
-        let order: Vec<usize> = shape
-            .keys
+        self.layout_enumeration(prop, &o, idx, &shape.keys, ty, c.span)
+    }
+
+    /// `Object.keys`, `values` or `entries` of a layout, in one of its orders.
+    fn layout_enumeration(
+        &mut self,
+        prop: &str,
+        o: &Operand,
+        idx: u32,
+        keys: &[String],
+        ty: Ty,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+            return err(self.file, span, "unknown object layout");
+        };
+        let order: Vec<usize> = keys
             .iter()
             .filter_map(|k| shape.fields.iter().position(|f| &f.name == k))
             .collect();
         if prop == "keys" {
-            let rv = self.layout_keys(&o, FieldOwner::Shape(idx), &order, &shape.fields, ty.clone(), c.span)?;
+            let rv = self.layout_keys(o, FieldOwner::Shape(idx), &order, &shape.fields, ty.clone(), span)?;
             return Ok((rv, ty, Repr::F64));
         }
         let Some(base) = o.local() else {
-            return err(self.file, c.span, "this object is not supported yet in the MIR builder");
+            return err(self.file, span, "this object is not supported yet in the MIR builder");
         };
         let Ty::Array(elem) = ty.inner().clone() else {
-            return err(self.file, c.span, format!("`Object.{prop}` should produce an array"));
+            return err(self.file, span, format!("`Object.{prop}` should produce an array"));
         };
         let elem = (*elem).clone();
         match prop {
@@ -343,10 +361,10 @@ impl<'a> Builder<'a> {
             }
             "entries" => {
                 let Ty::Tuple(parts) = elem.inner().clone() else {
-                    return err(self.file, c.span, "`Object.entries` should produce pairs");
+                    return err(self.file, span, "`Object.entries` should produce pairs");
                 };
                 let Some(&tshape) = self.a.tuple_shape.get(parts.as_slice()) else {
-                    return err(self.file, c.span, "this tuple type has no layout");
+                    return err(self.file, span, "this tuple type has no layout");
                 };
                 let vty = parts.get(1).cloned().unwrap_or(Ty::Num);
                 // Absent is absent here too, and a pair is built only for a
@@ -406,7 +424,7 @@ impl<'a> Builder<'a> {
                 Ok((RValue::Array { elem, elem_repr: Repr::F64, items, on_stack: false }, ty, Repr::F64))
             }
             other => err(self.file, 
-                c.span,
+                span,
                 format!("`Object.{other}` is not supported yet in the MIR builder"),
             ),
         }
@@ -833,6 +851,29 @@ impl<'a> Builder<'a> {
         let Some(out) = self.a.shapes.get(oi as usize).cloned() else {
             return err(self.file, span, "unknown object layout");
         };
+        // A source whose values were made in more than one order hands its
+        // new properties over in whichever this one was, and the new object's
+        // layout has one order for them. Where the orders differ about those
+        // properties, the answer would be the source's as it runs.
+        let mut before: Vec<String> = Vec::new();
+        for (_, _, sowner) in &lowered {
+            let FieldOwner::Shape(si) = sowner else { continue };
+            let sh = &self.a.shapes[*si as usize];
+            for order in &sh.key_orders {
+                let fresh: Vec<&String> = order.iter().filter(|n| !before.contains(n)).collect();
+                let laid: Vec<&String> = out.keys.iter().filter(|n| fresh.contains(n)).collect();
+                if fresh != laid {
+                    return err(
+                        self.file,
+                        span,
+                        "`Object.assign` into a new object from a value whose layout was made in more \
+                         than one property order is not built: the new object's order would be the \
+                         source's, known only as it runs",
+                    );
+                }
+            }
+            before.extend(sh.fields.iter().map(|f| f.name.clone()));
+        }
         let mut values: Vec<Option<Operand>> = vec![None; out.fields.len()];
         let mut written = crate::mir::Presence::default();
         let mut spread: Vec<(Operand, Vec<(u32, u32)>)> = Vec::new();

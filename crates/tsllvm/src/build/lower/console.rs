@@ -255,6 +255,60 @@ impl<'a> Builder<'a> {
     /// constant and the field names are constants too. What the runtime is
     /// left with is the part nothing static can answer, which is how wide each
     /// rendered child came out.
+    /// A layout's properties, in one of the orders its values were made in.
+    fn inspect_fields(
+        &mut self,
+        base: LocalId,
+        sh: u32,
+        shape: &crate::infer::Shape,
+        owner: &FieldOwner,
+        order: &[String],
+        depth: u32,
+    ) -> R<()> {
+        for name in order {
+            let Some((i, f)) = shape.field(name) else { continue };
+            let (fty, frepr) = (f.ty.clone(), f.repr);
+            // A property the object never had is not printed, which is
+            // node's answer and was the visible half of this: an
+            // optional property has a slot either way, so a layout
+            // that records nothing printed `x: undefined` for one that
+            // was never written.
+            let join = match self.is_present(base, owner, i as u32) {
+                Some(cond) => {
+                    let then_b = self.fresh();
+                    let after = self.fresh();
+                    self.terminate(Term::If { cond, then: then_b, else_: after });
+                    self.start(then_b);
+                    Some(after)
+                }
+                None => None,
+            };
+            let key = self.intern(name);
+            let rv = self.rt_call(
+                "ts_ins_key",
+                vec![Operand::Const(Const::Str(key))],
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(rv));
+            let fv = self.into_temp(
+                RValue::Load(Place::Field {
+                    base,
+                    index: i as u32,
+                    owner: FieldOwner::Shape(sh),
+                }),
+                fty.clone(),
+                frepr,
+            );
+            self.ins_one(fv, &fty, frepr, depth + 1)?;
+            if let Some(after) = join {
+                self.terminate(Term::Goto(after));
+                self.start(after);
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::build) fn ins_one(&mut self, o: Operand, ty: &Ty, repr: Repr, depth: u32) -> R<()> {
         if *ty == Ty::Any { return self.ins_one(o, &Ty::Unknown, repr, depth); }
         let call0 = |b: &mut Self, name: &'static str| {
@@ -672,53 +726,8 @@ impl<'a> Builder<'a> {
                 };
                 // The order is the one `Object.keys` answers in, which is the
                 // order the keys were written and not the layout order.
-                let order: Vec<String> = if shape.keys.is_empty() {
-                    shape.fields.iter().map(|f| f.name.clone()).collect()
-                } else {
-                    shape.keys.clone()
-                };
                 let owner = FieldOwner::Shape(sh);
-                for name in order {
-                    let Some((i, f)) = shape.field(&name) else { continue };
-                    let (fty, frepr) = (f.ty.clone(), f.repr);
-                    // A property the object never had is not printed, which is
-                    // node's answer and was the visible half of this: an
-                    // optional property has a slot either way, so a layout
-                    // that records nothing printed `x: undefined` for one that
-                    // was never written.
-                    let join = match self.is_present(base, &owner, i as u32) {
-                        Some(cond) => {
-                            let then_b = self.fresh();
-                            let after = self.fresh();
-                            self.terminate(Term::If { cond, then: then_b, else_: after });
-                            self.start(then_b);
-                            Some(after)
-                        }
-                        None => None,
-                    };
-                    let key = self.intern(&name);
-                    let rv = self.rt_call(
-                        "ts_ins_key",
-                        vec![Operand::Const(Const::Str(key))],
-                        Ty::Void,
-                        Repr::Int,
-                    );
-                    self.emit(StmtKind::Eval(rv));
-                    let fv = self.into_temp(
-                        RValue::Load(Place::Field {
-                            base,
-                            index: i as u32,
-                            owner: FieldOwner::Shape(sh),
-                        }),
-                        fty.clone(),
-                        frepr,
-                    );
-                    self.ins_one(fv, &fty, frepr, depth + 1)?;
-                    if let Some(after) = join {
-                        self.terminate(Term::Goto(after));
-                        self.start(after);
-                    }
-                }
+                self.each_key_order(base, sh, |b, order| b.inspect_fields(base, sh, &shape, &owner, order, depth))?;
                 call0(self, "ts_ins_end");
             }
             // A tagged value prints as whichever shape it holds. The tag is
@@ -1161,6 +1170,17 @@ impl<'a> Builder<'a> {
                         Some(s) => s.clone(),
                         None => return err(self.file, c.span, "unknown object layout"),
                     };
+                    // The columns are the rows' properties in the order they
+                    // are first met, which for rows made in more than one
+                    // order is known only as the table is walked.
+                    if shape.key_orders.len() > 1 {
+                        return err(
+                            self.file,
+                            c.span,
+                            "`console.table` over rows whose layout was made in more than one property \
+                             order is not built: the columns are in the order the rows first name them",
+                        );
+                    }
                     let order: Vec<String> = if shape.keys.is_empty() {
                         shape.fields.iter().map(|f| f.name.clone()).collect()
                     } else {

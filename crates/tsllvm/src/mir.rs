@@ -1247,11 +1247,14 @@ pub enum IntegerOp {
 pub struct Presence {
     all: bool,
     words: Vec<u32>,
+    /// Which of its layout's property orders the value was made in, for a
+    /// layout values were made in more than one order of.
+    pub order: u32,
 }
 
 impl Presence {
     pub fn all() -> Self {
-        Presence { all: true, words: Vec::new() }
+        Presence { all: true, words: Vec::new(), order: 0 }
     }
 
     pub fn set(&mut self, index: usize) {
@@ -1273,17 +1276,22 @@ impl Presence {
 /// field I built" says the same of a wider layout.
 impl From<u32> for Presence {
     fn from(mask: u32) -> Self {
-        if mask == u32::MAX { Presence::all() } else { Presence { all: false, words: vec![mask] } }
+        if mask == u32::MAX { Presence::all() } else { Presence { all: false, words: vec![mask], order: 0 } }
     }
 }
 
 impl std::fmt::Display for Presence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.all {
-            return f.write_str("all");
+            f.write_str("all")?;
+        } else {
+            let words: Vec<String> = self.words.iter().map(|w| format!("{w:#x}")).collect();
+            f.write_str(&words.join(":"))?;
         }
-        let words: Vec<String> = self.words.iter().map(|w| format!("{w:#x}")).collect();
-        f.write_str(&words.join(":"))
+        if self.order != 0 {
+            write!(f, "@{}", self.order)?;
+        }
+        Ok(())
     }
 }
 

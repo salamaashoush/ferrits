@@ -2122,7 +2122,9 @@ impl<'a> Infer<'a> {
                         Ty::Dict(v) => Some(Ty::Dict(v.clone())),
                         other => self.a.enumerable_fields(other).map(|fields| {
                             let kept = fields.into_iter().filter(|f| !named.contains(&f.name)).collect();
-                            Ty::Shape(self.intern_shape(kept))
+                            let rest = self.intern_shape(kept);
+                            self.note_rest_orders(other, rest, &named);
+                            Ty::Shape(rest)
                         }),
                     };
                     match left {

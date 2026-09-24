@@ -205,7 +205,7 @@ impl crate::api::Ret for RetCtx<'_, '_> {
         Ok(Ty::Shape(self.inf.intern_shape(fields)))
     }
 }
-use super::decl::{CONFLICTING_JSON, Flat};
+use super::decl::Flat;
 
 impl<'a> Infer<'a> {
     /// What a step of a generator, an iterator or a reader answers: the
@@ -891,14 +891,7 @@ impl<'a> Infer<'a> {
                 if seen.contains(i) {
                     return None;
                 }
-                let sh = self.a.shapes.get(*i as usize)?;
-                // Key order is observable and a layout is shared between every
-                // spelling of the same fields, so one written two ways has no
-                // single order to write it in.
-                if sh.key_conflict {
-                    return Some(CONFLICTING_JSON.into());
-                }
-                let fields = sh.fields.clone();
+                let fields = self.a.shapes.get(*i as usize)?.fields.clone();
                 seen.push(*i);
                 fields.iter().find_map(|f| self.json_unwritable(&f.ty, seen))
             }

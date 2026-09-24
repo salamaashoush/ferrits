@@ -178,38 +178,27 @@ impl<'a> Builder<'a> {
                 let Some(base) = v.local() else {
                     return err(self.file, span, "writing this object is not supported yet in the MIR builder");
                 };
-                let (owner, fields): (FieldOwner, Vec<(u32, crate::infer::Field)>) = match ty {
+                let record = self.dict_new(&Ty::Unknown, table.clone());
+                let record = self.into_temp(record, table.clone(), Repr::F64);
+                let outer = self.json_key.clone();
+                match ty {
                     Ty::Shape(i) => {
                         let shape = self.a.shapes[*i as usize].clone();
-                        let ordered = crate::build::json_key_order(&shape).into_iter()
-                            .filter_map(|name| shape.fields.iter().position(|f| f.name == name))
-                            .map(|at| (at as u32, shape.fields[at].clone())).collect();
-                        (FieldOwner::Shape(*i), ordered)
+                        let owner = FieldOwner::Shape(*i);
+                        self.each_key_order(base, *i, |b, keys| {
+                            let ordered: Vec<_> = keys.iter()
+                                .filter_map(|name| shape.fields.iter().position(|f| &f.name == name))
+                                .map(|at| (at as u32, shape.fields[at].clone())).collect();
+                            b.json_plain_fields(w, base, &owner, ordered, &record, span)
+                        })?;
                     }
                     Ty::Class(c) => {
                         let ci = self.a.classes[c].clone();
                         let listed = ci.fields.iter().enumerate().filter(|(_, f)| ci.json_field(&f.name))
                             .map(|(at, f)| (at as u32, f.clone())).collect();
-                        (FieldOwner::Class(c.clone()), listed)
+                        self.json_plain_fields(w, base, &FieldOwner::Class(c.clone()), listed, &record, span)?;
                     }
                     _ => unreachable!("the arm admits these two"),
-                };
-                let record = self.dict_new(&Ty::Unknown, table.clone());
-                let record = self.into_temp(record, table.clone(), Repr::F64);
-                let outer = self.json_key.clone();
-                for (index, field) in fields {
-                    if super::json::json_field_unwritten(&field.ty) { continue; }
-                    let held = self.borrow_temp(RValue::Load(Place::Field { base, index, owner: owner.clone() }), field.ty.clone(), field.repr, base);
-                    self.json_key = JsonKey::Name(field.name.clone());
-                    let plain = self.json_plain(w, held, &field.ty, field.repr, span)?;
-                    let present = self.into_temp(RValue::Binary(BinOp::Ne, plain.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
-                    let (set, next) = (self.fresh(), self.fresh());
-                    self.terminate(Term::If { cond: present, then: set, else_: next });
-                    self.start(set);
-                    let key = Operand::Const(Const::Str(self.intern(&field.name)));
-                    self.dict_set(record.clone(), key, plain);
-                    self.terminate(Term::Goto(next));
-                    self.start(next);
                 }
                 self.json_key = outer;
                 self.convert(RValue::Use(record), table, Repr::F64, &Ty::Unknown, Repr::F64).0
@@ -228,6 +217,35 @@ impl<'a> Builder<'a> {
 
     /// The function that makes one recursive type plain, keeping the path of
     /// what it has open as the writer for one does.
+    /// The fields of a layout or a class written into the record a replacer
+    /// is handed, in the order given, a field the replacer answers
+    /// `undefined` for left out.
+    fn json_plain_fields(
+        &mut self,
+        w: &Operand,
+        base: LocalId,
+        owner: &FieldOwner,
+        fields: Vec<(u32, crate::infer::Field)>,
+        record: &Operand,
+        span: Span,
+    ) -> R<()> {
+        for (index, field) in fields {
+            if super::json::json_field_unwritten(&field.ty) { continue; }
+            let held = self.borrow_temp(RValue::Load(Place::Field { base, index, owner: owner.clone() }), field.ty.clone(), field.repr, base);
+            self.json_key = JsonKey::Name(field.name.clone());
+            let plain = self.json_plain(w, held, &field.ty, field.repr, span)?;
+            let present = self.into_temp(RValue::Binary(BinOp::Ne, plain.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+            let (set, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: present, then: set, else_: next });
+            self.start(set);
+            let key = Operand::Const(Const::Str(self.intern(&field.name)));
+            self.dict_set(record.clone(), key, plain);
+            self.terminate(Term::Goto(next));
+            self.start(next);
+        }
+        Ok(())
+    }
+
     fn json_plainer(&mut self, ty: &Ty, span: Span) -> R<String> {
         if let Some(name) = self.json_plainers.get(ty) { return Ok(name.clone()); }
         let name = format!("ts.json.plain.{}", self.json_plainers.len());

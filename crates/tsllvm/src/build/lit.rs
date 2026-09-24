@@ -459,7 +459,10 @@ impl<'a> Builder<'a> {
         // place that knows.
         let mut written = crate::mir::Presence::default();
         let mut spread: Vec<(Operand, Vec<(u32, u32)>)> = Vec::new();
-        for prop in &o.properties {
+        // A source whose values were made in more than one order: the copy
+        // enumerates the way the source it was made from does.
+        let mut order_from: Option<(LocalId, u32)> = None;
+        for (at_prop, prop) in o.properties.iter().enumerate() {
             // A spread is the source's fields read out one by one, because
             // both layouts are known here. Nothing enumerates at run time and
             // a later property of the same name simply overwrites the slot.
@@ -503,6 +506,20 @@ impl<'a> Builder<'a> {
                 let Some(base) = src.local() else {
                     return err(self.file, sp.span, "a spread source has to be in a local");
                 };
+                if crate::infer::shape_order_slot(self.a, si).is_some() {
+                    let known = self.a.spread_orders.get(&o.node_id()).is_some_and(|(at, orders)| {
+                        *at as usize == at_prop && orders.len() == sshape.key_orders.len()
+                    });
+                    if !known {
+                        return err(
+                            self.file,
+                            sp.span,
+                            "a second spread of a value whose layout was made in more than one property \
+                             order is not built: the copy's order would be two sources' at once",
+                        );
+                    }
+                    order_from = Some((base, si));
+                }
                 let mut carried: Vec<(u32, u32)> = Vec::new();
                 for (j, f) in sshape.fields.iter().enumerate() {
                     let Some(at) = shape.fields.iter().position(|g| g.name == f.name) else {
@@ -539,7 +556,62 @@ impl<'a> Builder<'a> {
                 None => zero_of(&shape.fields[i].ty, shape.fields[i].repr),
             });
         }
-        Ok((RValue::Object { shape: idx, fields, present: written, spread, on_stack: false }, ty, Repr::F64))
+        written.order = self.literal_order(o.node_id(), idx);
+        let object = RValue::Object { shape: idx, fields, present: written, spread, on_stack: false };
+        let Some((from, source)) = order_from else {
+            return Ok((object, ty, Repr::F64));
+        };
+        // The copy's order for each of the source's, which the checker wrote
+        // into the copy's layout as orders of its own.
+        let orders = self.a.spread_orders.get(&o.node_id()).map(|(_, v)| v.clone()).unwrap_or_default();
+        let made = self.into_temp(object, ty.clone(), Repr::F64);
+        let Some(copy) = made.local() else {
+            return err(self.file, o.span, "an object literal has to be in a local");
+        };
+        self.carry_order(copy, idx, from, source, &orders);
+        Ok((RValue::Use(made), ty, Repr::F64))
+    }
+
+    /// Sets which order a copy of a value was made in from the order the
+    /// value was: `orders` is what the copy writes for each of the source's.
+    /// Nothing where the copy's layout has one order, every one of `orders`
+    /// then being it.
+    pub(in crate::build) fn carry_order(&mut self, copy: LocalId, shape: u32, from: LocalId, source: u32, orders: &[Vec<String>]) {
+        let (Some(slot), Some(from_slot)) =
+            (crate::infer::shape_order_slot(self.a, shape), crate::infer::shape_order_slot(self.a, source))
+        else {
+            return;
+        };
+        if orders.is_empty() {
+            return;
+        }
+        let result = &self.a.shapes[shape as usize];
+        let classes: Vec<u32> = orders
+            .iter()
+            .map(|order| {
+                result.written_keys.iter().position(|w| w == order)
+                    .and_then(|at| result.written_order.get(at).copied())
+                    .unwrap_or(0)
+            })
+            .collect();
+        let which = self.into_temp(
+            RValue::Load(Place::Field { base: from, index: from_slot, owner: FieldOwner::Shape(source) }),
+            Ty::Num,
+            Repr::Int,
+        );
+        let blocks: Vec<BlockId> = classes.iter().map(|_| self.fresh()).collect();
+        let join = self.fresh();
+        let arms = blocks.iter().enumerate().skip(1).map(|(at, b)| (Const::Int(at as i64), *b)).collect();
+        self.terminate(Term::Switch { scrutinee: which, arms, default: blocks[0] });
+        for (class, block) in classes.iter().zip(blocks) {
+            self.start(block);
+            self.emit(StmtKind::Assign(
+                Place::Field { base: copy, index: slot, owner: FieldOwner::Shape(shape) },
+                RValue::Use(Operand::Const(Const::Int(i64::from(*class)))),
+            ));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(join);
     }
 
     /// One field carried over by a spread, or by `Object.assign`.
@@ -606,7 +678,16 @@ impl<'a> Builder<'a> {
             _ => return err(self.file, span, format!("the rest of a `{src_ty}` is not supported")),
         }
         let object = RValue::Object { shape: *rest, fields, present, spread, on_stack: false };
-        Ok(self.into_temp(object, left.clone(), Repr::F64))
+        let made = self.into_temp(object, left.clone(), Repr::F64);
+        // What is left of a value whose layout was made in more than one
+        // order is in whichever the value was, less the names taken out.
+        if let (Ty::Shape(si), Some(base), Some(copy)) = (src_ty.inner(), src.local(), made.local()) {
+            let orders: Vec<Vec<String>> = self.a.shapes[*si as usize].key_orders.iter()
+                .map(|order| order.iter().filter(|n| !named.contains(n)).cloned().collect())
+                .collect();
+            self.carry_order(copy, *rest, base, *si, &orders);
+        }
+        Ok(made)
     }
 
     pub(in crate::build) fn spread_field(

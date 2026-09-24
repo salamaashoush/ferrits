@@ -1819,7 +1819,8 @@ impl<'a> Infer<'a> {
                 let bound = std::mem::take(&mut self.bound_to).and_then(|(s, f)| f.is_none().then_some(s));
                 let mut fields: Vec<Field> = Vec::new();
                 let mut pending_methods: Vec<(String, &'a Function<'a>, Option<Ty>)> = Vec::new();
-                for prop in &o.properties {
+                let mut spread_types: Vec<(usize, Ty)> = Vec::new();
+                for (at_prop, prop) in o.properties.iter().enumerate() {
                     // `{ ...a, y: 2 }`. Every layout here is known at compile
                     // time, so a spread is the source's fields written out in
                     // place and nothing at run time enumerates anything. A
@@ -1828,6 +1829,7 @@ impl<'a> Infer<'a> {
                     let ObjectPropertyKind::ObjectProperty(pr) = prop else {
                         let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
                         let from = self.tc_expr(&sp.argument, None);
+                        spread_types.push((at_prop, from.clone()));
                         if let Ty::Class(name) = from.inner() {
                             self.a.observed_class_properties.insert(name.clone());
                         }
@@ -1973,6 +1975,8 @@ impl<'a> Infer<'a> {
                     }
                 }
                 let written: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+                self.note_literal_keys(o.node_id(), written.clone());
+                let variants = self.spread_variants(o, &spread_types);
                 // Under a union hint the answer is the member layout, not the
                 // union: assignability takes it the rest of the way, and the
                 // narrower type is what a `const` should keep.
@@ -1999,6 +2003,7 @@ impl<'a> Infer<'a> {
                     if ok {
                         if let Ty::Shape(idx) = i {
                             self.note_key_order(*idx, written.clone());
+                            self.note_spread_variants(o.node_id(), *idx, &variants);
                         }
                         // A branded layout is not one a literal can take: the
                         // brand is a construct signature, and a literal
@@ -2011,12 +2016,15 @@ impl<'a> Infer<'a> {
                             let (fields, iface) = (w.fields.clone(), w.iface);
                             let unbranded = self.intern_ordered(fields, iface, Vec::new());
                             self.note_key_order(unbranded, written);
+                            self.note_spread_variants(o.node_id(), unbranded, &variants);
                             return Ty::Shape(unbranded);
                         }
                         return i.clone();
                     }
                 }
-                Ty::Shape(self.intern_shape(fields))
+                let idx = self.intern_shape(fields);
+                self.note_spread_variants(o.node_id(), idx, &variants);
+                Ty::Shape(idx)
             }
             other => {
                 let what = match other {
@@ -2614,7 +2622,9 @@ impl<'a> Infer<'a> {
                         Ty::Dict(v) => Some(Ty::Dict(v.clone())),
                         other => self.a.enumerable_fields(other).map(|fields| {
                             let kept = fields.into_iter().filter(|f| !named.contains(&f.name)).collect();
-                            Ty::Shape(self.intern_shape(kept))
+                            let rest = self.intern_shape(kept);
+                            self.note_rest_orders(other, rest, &named);
+                            Ty::Shape(rest)
                         }),
                     };
                     match left {

@@ -580,6 +580,9 @@ impl<'a> Emitter<'a> {
             // moves. `tracks_presence` says which layouts have one and why.
             let words = crate::infer::shape_presence_words(self.a, i as u32);
             fields.extend(std::iter::repeat_n("i32", words as usize));
+            if crate::infer::shape_order_slot(self.a, i as u32).is_some() {
+                fields.push("i32");
+            }
             let _ = writeln!(m, "%S.{i} = type {{ {} }}", fields.join(", "));
         }
         for (layout, tys) in tuple_layouts(self.a) {
@@ -6586,6 +6589,11 @@ impl<'a> Emitter<'a> {
                         ));
                         self.line(format!("store i32 {bits}, ptr {pp}"));
                     }
+                }
+                if let Some(slot) = crate::infer::shape_order_slot(self.a, *shape) {
+                    let pp = self.t();
+                    self.line(format!("{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
+                    self.line(format!("store i32 {}, ptr {pp}", present.order));
                 }
                 (obj, "ptr".into())
             }

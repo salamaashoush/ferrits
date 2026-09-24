@@ -564,6 +564,56 @@ impl<'a> Builder<'a> {
         Some(self.a.shapes.get(*i as usize)?.fields.len() as u32)
     }
 
+    /// Which of its layout's property orders the literal at `node` wrote, for
+    /// the word a value of a layout made in more than one order carries.
+    pub(in crate::build) fn literal_order(&self, node: NodeId, shape: u32) -> u32 {
+        let Some(sh) = self.a.shapes.get(shape as usize) else { return 0 };
+        if sh.key_orders.len() <= 1 {
+            return 0;
+        }
+        self.a
+            .literal_keys
+            .get(&node)
+            .and_then(|keys| sh.written_keys.iter().position(|w| w == keys))
+            .and_then(|at| sh.written_order.get(at).copied())
+            .unwrap_or(0)
+    }
+
+    /// Runs `visit` once for each order values of a layout were made in,
+    /// under a switch on the word saying which this value was. A layout made
+    /// in one order, nearly every one, is one visit and no switch.
+    pub(in crate::build) fn each_key_order(
+        &mut self,
+        base: LocalId,
+        shape: u32,
+        mut visit: impl FnMut(&mut Self, &[String]) -> R<()>,
+    ) -> R<()> {
+        let Some(sh) = self.a.shapes.get(shape as usize) else {
+            return err(self.file, self.span, "unknown object layout");
+        };
+        let slot = crate::infer::shape_order_slot(self.a, shape);
+        let (Some(slot), orders) = (slot, sh.key_orders.clone()) else {
+            let order = crate::build::json_key_order(sh);
+            return visit(self, &order);
+        };
+        let which = self.into_temp(
+            RValue::Load(Place::Field { base, index: slot, owner: FieldOwner::Shape(shape) }),
+            Ty::Num,
+            Repr::Int,
+        );
+        let blocks: Vec<BlockId> = orders.iter().map(|_| self.fresh()).collect();
+        let join = self.fresh();
+        let arms = blocks.iter().enumerate().skip(1).map(|(at, b)| (Const::Int(at as i64), *b)).collect();
+        self.terminate(Term::Switch { scrutinee: which, arms, default: blocks[0] });
+        for (order, block) in orders.iter().zip(blocks) {
+            self.start(block);
+            visit(self, order)?;
+            self.terminate(Term::Goto(join));
+        }
+        self.start(join);
+        Ok(())
+    }
+
     /// Whether the property at `index` is present, as a boolean.
     ///
     /// The word is read as an ordinary field, so this is three arithmetic
