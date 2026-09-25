@@ -89,6 +89,7 @@ const OWNED: &[&str] = &[
     "IIRFilterOptions",
     "OfflineAudioCompletionEvent",
     "OfflineAudioCompletionEventInit",
+    "OfflineAudioContext",
     "OfflineAudioContextOptions",
     "OscillatorNode",
     "OscillatorOptions",

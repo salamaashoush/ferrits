@@ -36,7 +36,7 @@ export interface AudioContextOptions {
 
 export interface OfflineAudioContextOptions {
   numberOfChannels?: number;
-  length: number;
+  length?: number | null;
   sampleRate: number;
   renderSizeHint?: AudioContextRenderSizeCategory | number;
 }
@@ -249,6 +249,7 @@ function dispatch(): void {
   while (raw.next(received)) {
     const context = live.get(received[1] ?? 0);
     if (context === undefined) continue;
+    context._flushStates();
     context._event(received[0] ?? 0, received[2] ?? 0, received[3] ?? 0, received[4] ?? 0);
   }
 }
@@ -1424,6 +1425,7 @@ export class BaseAudioContext extends EventTarget {
   _worklet: AudioWorklet | null = null;
   _onstatechange: ((event: Event) => void) | null = null;
   _onstatechangeListening = false;
+  _owedStates = 0;
 
   constructor(handle: AudioValue, channels: number, max: number) {
     super();
@@ -1523,7 +1525,22 @@ export class BaseAudioContext extends EventTarget {
   _setState(state: AudioContextState): void {
     if (this._state === "closed" || this._state === state) return;
     this._state = state;
-    setImmediate(() => this.dispatchEvent(new Event("statechange")));
+    this._owedStates++;
+    setImmediate(() => {
+      if (this._owedStates === 0) return;
+      this._owedStates--;
+      this.dispatchEvent(new Event("statechange"));
+    });
+  }
+
+  // The render thread's next event can reach the loop before an immediate
+  // does, on a loaded machine and after a short render. The page queued the
+  // `statechange` first, so whatever is still owed fires before it.
+  _flushStates(): void {
+    while (this._owedStates > 0) {
+      this._owedStates--;
+      this.dispatchEvent(new Event("statechange"));
+    }
   }
 
   // Chrome's order on both paths: the buffer is transferred at the call, so
@@ -1614,10 +1631,12 @@ export class BaseAudioContext extends EventTarget {
   // nothing is, the context no longer keeps itself alive.
   _settle(): void {
     if (this._sources.size === 0 && this._resolvers.size === 0 && this._decodes.size === 0 &&
-        (this._worklet === null || this._worklet._pending.size === 0) && this._state !== "running") {
+        (this._worklet === null || this._worklet._pending.size === 0) && !this._renders()) {
       live.delete(this._id);
     }
   }
+
+  _renders(): boolean { return this._state === "running"; }
 }
 
 // `credentials` says which cookies a fetch sends, and a module here is not
@@ -2111,11 +2130,22 @@ export class OfflineAudioCompletionEvent extends Event {
   get renderedBuffer(): AudioBuffer { return this._rendered; }
 }
 
+interface Chunk {
+  buffer: AudioBuffer;
+  resolve: (buffer: AudioBuffer) => void;
+  reject: (error: DOMException) => void;
+}
+
 export class OfflineAudioContext extends BaseAudioContext {
-  readonly _length: number;
+  readonly _length: number | null;
   readonly _channels: number;
   _started = false;
-  _rendering: ((buffer: AudioBuffer) => void) | null = null;
+  // `close()` asked for and not yet answered, which the standard's control
+  // thread state already calls closed.
+  _closing = 0;
+  _committed = 0;
+  _renderedFrames = 0;
+  _chunks: Chunk[] = [];
   _suspends = new Map<number, number>();
   _oncomplete: ((event: OfflineAudioCompletionEvent) => void) | null = null;
   _oncompleteListening = false;
@@ -2124,7 +2154,7 @@ export class OfflineAudioContext extends BaseAudioContext {
   constructor(numberOfChannels: number, length: number, sampleRate: number);
   constructor(optionsOrChannels: OfflineAudioContextOptions | number, length?: number, sampleRate?: number) {
     let channels: number;
-    let frames: number;
+    let frames: number | null;
     let rate: number;
     let hint: AudioContextRenderSizeCategory | number | undefined;
     if (typeof optionsOrChannels === "number") {
@@ -2133,26 +2163,27 @@ export class OfflineAudioContext extends BaseAudioContext {
       rate = finite(sampleRate ?? 0, "float");
     } else {
       channels = optionsOrChannels.numberOfChannels === undefined ? 1 : uint32(optionsOrChannels.numberOfChannels);
-      frames = uint32(optionsOrChannels.length);
+      const given = optionsOrChannels.length;
+      frames = given === undefined || given === null ? null : uint32(given);
       rate = finite(optionsOrChannels.sampleRate, "float");
       hint = optionsOrChannels.renderSizeHint;
     }
     if (channels < 1 || channels > 32) {
       throw domException("NotSupportedError", `The number of channels provided (${channels}) is outside the range [1, 32].`);
     }
-    if (frames < 1) {
+    if (frames !== null && frames < 1) {
       throw domException("NotSupportedError", `The number of frames provided (${frames}) is less than the minimum bound (1).`);
     }
     if (rate < 3000 || rate > 768000) {
       throw domException("NotSupportedError", `The sample rate provided (${rate}) is outside the range [3000, 768000].`);
     }
     const quantum = quantumOf(hint, rate);
-    super(raw.contextNew(true, channels, frames, rate, quantum), channels, channels);
+    super(raw.contextNew(true, channels, frames ?? 0, rate, quantum), channels, channels);
     this._length = frames;
     this._channels = channels;
   }
 
-  get length(): number { return this._length; }
+  get length(): number | null { return this._length; }
 
   get oncomplete(): ((event: OfflineAudioCompletionEvent) => void) | null { return this._oncomplete; }
   set oncomplete(handler: ((event: OfflineAudioCompletionEvent) => void) | null) {
@@ -2166,24 +2197,46 @@ export class OfflineAudioContext extends BaseAudioContext {
     }
   }
 
-  startRendering(): Promise<AudioBuffer> {
-    if (this._state === "closed") {
+  // Each call renders the next `chunkSize` frames, rounded up to whole
+  // quanta, into a buffer of its own, and the calls queue behind one
+  // another. A context with a length stops short at it: the standard rounds
+  // the remainder up as well, which would make `startRendering()` answer a
+  // longer buffer than the length Chrome answers with.
+  startRendering(chunkSize: number | null = null): Promise<AudioBuffer> {
+    if (this._state === "closed" || this._closing !== 0) {
       return Promise.reject(domException("InvalidStateError", "cannot call startRendering on an OfflineAudioContext in a closed state."));
     }
-    if (this._started) {
+    const length = this._length;
+    if (length !== null && this._committed >= length) {
       return Promise.reject(domException("InvalidStateError", "cannot call startRendering more than once"));
     }
+    const quantum = this.renderQuantumSize;
+    const size = chunkSize === null ? null : uint32(chunkSize);
+    let frames: number;
+    if (length === null) {
+      frames = size === null ? quantum : Math.ceil(size / quantum) * quantum;
+    } else {
+      const left = length - this._committed;
+      frames = size !== null && this._committed + size < length ? Math.min(Math.ceil(size / quantum) * quantum, left) : left;
+    }
+    let buffer: AudioBuffer;
+    try {
+      buffer = new AudioBuffer({ numberOfChannels: this._channels, length: frames, sampleRate: this.sampleRate });
+    } catch (error) {
+      return Promise.reject(error);
+    }
     this._started = true;
+    this._committed += frames;
     listen(this);
-    return new Promise<AudioBuffer>((resolve) => {
-      this._rendering = resolve;
-      raw.offlineStart(this._handle);
+    return new Promise<AudioBuffer>((resolve, reject) => {
+      raw.offlineStart(this._handle, buffer._data);
+      this._chunks.push({ buffer, resolve, reject });
       this._setState("running");
     });
   }
 
   resume(): Promise<void> {
-    if (this._state === "closed") {
+    if (this._state === "closed" || this._closing !== 0) {
       return Promise.reject(domException("InvalidStateError", "cannot resume a closed offline context"));
     }
     if (!this._started) {
@@ -2196,15 +2249,16 @@ export class OfflineAudioContext extends BaseAudioContext {
 
   suspend(suspendTime: number): Promise<void> {
     const when = finite(suspendTime, "double");
-    if (this._state === "closed") {
+    if (this._state === "closed" || this._closing !== 0) {
       return Promise.reject(domException("InvalidStateError", "the rendering is already finished"));
     }
     if (when < 0) {
       return Promise.reject(domException("InvalidStateError", `negative suspend time (${when}) is not allowed`));
     }
     const rate = this.sampleRate;
-    if (this._length / rate <= when) {
-      return Promise.reject(domException("InvalidStateError", `cannot schedule a suspend at ${when} seconds because it is greater than or equal to the total render duration of ${this._length} frames (${this._length / rate} seconds)`));
+    const length = this._length;
+    if (length !== null && length / rate <= when) {
+      return Promise.reject(domException("InvalidStateError", `cannot schedule a suspend at ${when} seconds because it is greater than or equal to the total render duration of ${length} frames (${length / rate} seconds)`));
     }
     const quantum = this.renderQuantumSize;
     let frame = Math.floor(when * rate);
@@ -2218,9 +2272,28 @@ export class OfflineAudioContext extends BaseAudioContext {
     const id = this._nextRequest++;
     this._suspends.set(frame, id);
     listen(this);
+    return new Promise<void>((resolve, reject) => {
+      this._resolvers.set(id, (ok: boolean) => {
+        if (ok) resolve();
+        else reject(domException("InvalidStateError", `the context was closed before the suspend at frame ${frame}`));
+      });
+      raw.offlineSuspend(this._handle, frame, id);
+    });
+  }
+
+  // The render stops at the next quantum. What was asked of it and not yet
+  // rendered is rejected rather than left pending for good, which is what a
+  // page's unloading does to the same promises.
+  close(): Promise<void> {
+    if (this._state === "closed" || this._closing !== 0) {
+      return Promise.reject(domException("InvalidStateError", "Cannot close a closed OfflineAudioContext."));
+    }
+    const id = this._nextRequest++;
+    this._closing = id;
+    listen(this);
     return new Promise<void>((resolve) => {
       this._resolvers.set(id, () => resolve());
-      raw.offlineSuspend(this._handle, frame, id);
+      raw.offlineClose(this._handle, id);
     });
   }
 
@@ -2234,23 +2307,38 @@ export class OfflineAudioContext extends BaseAudioContext {
       return;
     }
     if (kind === EVENT_RENDERED) {
-      const buffer = bufferOf(raw.offlineResult(this._handle));
-      const resolve = this._rendering;
-      this._rendering = null;
-      this._setState("closed");
-      this.dispatchEvent(new OfflineAudioCompletionEvent("complete", { renderedBuffer: buffer }));
-      if (resolve !== null) resolve(buffer);
+      const chunk = this._chunks.shift();
+      if (chunk === undefined) return;
+      const buffer = chunk.buffer;
+      this._renderedFrames += buffer.length;
+      const length = this._length;
+      if (length !== null) {
+        if (this._renderedFrames >= length) this._setState("closed");
+        this.dispatchEvent(new OfflineAudioCompletionEvent("complete", { renderedBuffer: buffer }));
+      }
+      chunk.resolve(buffer);
       this._settle();
       return;
+    }
+    if (kind === EVENT_REQUEST && a === this._closing) {
+      const chunks = this._chunks;
+      this._chunks = [];
+      for (const chunk of chunks) {
+        chunk.reject(domException("InvalidStateError", "the context was closed before the buffer was rendered"));
+      }
+      for (const id of this._suspends.values()) {
+        const settle = this._resolvers.get(id);
+        this._resolvers.delete(id);
+        if (settle !== undefined) settle(false);
+      }
+      this._suspends.clear();
     }
     super._event(kind, a, b, c);
   }
 
-  _settle(): void {
-    if (this._rendering === null) super._settle();
-  }
+  // Nothing comes from the render thread without a buffer to render, so a
+  // context between two calls to `startRendering` owes nothing, whatever
+  // its state says.
+  _renders(): boolean { return this._chunks.length > 0; }
 }
 
-function bufferOf(data: AudioValue): AudioBuffer {
-  return new AudioBuffer({ length: 0, sampleRate: 0 }, data);
-}

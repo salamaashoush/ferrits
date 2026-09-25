@@ -145,8 +145,9 @@ members! {
         fn contextRequest(AudioValue, Num, Num) -> Void =
             Lower::Rt("ts_audio_context_request", &[At(0), At(1), At(2)]);
         fn sinkNone(AudioValue) -> Void = Lower::Rt("ts_audio_sink_none", &[At(0)]);
-        fn offlineStart(AudioValue) -> Void = Lower::Rt("ts_audio_offline_start", &[At(0)]);
-        fn offlineResult(AudioValue) -> AudioValue = Lower::Rt("ts_audio_offline_result", &[At(0)]);
+        fn offlineStart(AudioValue, AudioValue) -> Void =
+            Lower::Rt("ts_audio_offline_start", &[At(0), At(1)]);
+        fn offlineClose(AudioValue, Num) -> Void = Lower::Rt("ts_audio_offline_close", &[At(0), At(1)]);
         fn offlineSuspend(AudioValue, Num, Num) -> Void =
             Lower::Rt("ts_audio_offline_suspend", &[At(0), At(1), At(2)]);
         fn offlineResume(AudioValue) -> Void = Lower::Rt("ts_audio_offline_resume", &[At(0)]);

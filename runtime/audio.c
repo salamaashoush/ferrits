@@ -925,6 +925,14 @@ static uint64_t engine_id(const AudioEngine *e) { return ((const EngineBox *)(co
 
 static void engine_free(AudioEngine *e);
 
+// The offline thread, once it has sent the notice it returns after.
+static void offline_join(AudioEngine *e) {
+  if (!e->thread_started) return;
+  pthread_join(e->thread, NULL);
+  e->thread_started = false;
+  e->control_state = STATE_CLOSED;
+}
+
 static void bell_done(TsWork *w) {
   AudioEngine *e = (AudioEngine *)(void *)((char *)w - offsetof(AudioEngine, bell));
   EngineBox *box = (EngineBox *)(void *)e;
@@ -970,6 +978,7 @@ static void bell_done(TsWork *w) {
           if (e->device->close) e->device->close(e);
           e->device = NULL;
         }
+        if (r->op == STATE_CLOSED && e->offline) offline_join(e);
         e->control_state = r->op;
         emit(EVENT_REQUEST, id, r->id, r->op, r->ok ? 1 : 0);
         free(r);
@@ -980,7 +989,11 @@ static void bell_done(TsWork *w) {
         break;
       }
       case NOTICE_RENDERED: {
-        hold(e, false);
+        AudioChunk *chunk = (AudioChunk *)(void *)n;
+        if (chunk->last) offline_join(e);
+        if (--e->owed == 0) hold(e, false);
+        tsi_audio_data_release(chunk->data);
+        free(chunk);
         emit(EVENT_RENDERED, id, 0, 0, 0);
         break;
       }
@@ -1340,38 +1353,46 @@ AudioEngine *tsi_audio_engine_of(TsAudioValue *value) { return engine_of(value);
 typedef struct {
   AudioEngine *e;
   float **scratch;
+  AudioChunk *chunk;
+  // Frames of `chunk` rendered so far.
+  int64_t done;
   // Set where the batch stopped at a suspension the program scheduled.
   AudioRequest *suspended;
 } OfflineBatch;
 
-// Quanta until the end, a suspension, or the batch's budget, whichever is
-// first. A suspension stops the batch before its quantum runs, and the
-// offline thread waits out the `resume()` outside it.
+// Quanta until the buffer is full, a suspension, `close()`, or the batch's
+// budget, whichever is first. A suspension stops the batch before its
+// quantum runs, and the offline thread waits out the `resume()` outside it.
 static void offline_batch(void *arg) {
   OfflineBatch *b = arg;
   AudioEngine *e = b->e;
-  AudioData *out = e->rendered;
+  AudioData *out = b->chunk->data;
   const int32_t n = e->quantum;
   float *planes[AUDIO_MAX_CHANNELS];
   for (int32_t k = 0; k < OFFLINE_BATCH; k++) {
-    int64_t frame = atomic_load_explicit(&e->frame, memory_order_relaxed);
-    if (frame >= e->length) return;
+    if (b->done >= out->length || atomic_load_explicit(&e->offline_stop, memory_order_acquire)) return;
     drain_messages(e);
+    int64_t frame = atomic_load_explicit(&e->frame, memory_order_relaxed);
     if (e->suspends && e->suspends->frame <= frame) {
       b->suspended = e->suspends;
       e->suspends = (AudioRequest *)(void *)b->suspended->notice.next;
       return;
     }
-    int64_t left = e->length - frame;
+    int64_t left = out->length - b->done;
     bool whole = left >= n;
-    for (int32_t c = 0; c < e->channels; c++) planes[c] = whole ? out->ch[c] + frame : b->scratch[c];
+    for (int32_t c = 0; c < e->channels; c++) planes[c] = whole ? out->ch[c] + b->done : b->scratch[c];
     tsi_audio_render(e, planes, e->channels);
     if (!whole)
       for (int32_t c = 0; c < e->channels; c++)
-        memcpy(out->ch[c] + frame, b->scratch[c], (size_t)left * sizeof(float));
+        memcpy(out->ch[c] + b->done, b->scratch[c], (size_t)left * sizeof(float));
+    b->done += whole ? n : left;
   }
 }
 
+// Renders each buffer `startRendering` hands it, in order, and waits for the
+// next between them. It returns once the context's length has been rendered,
+// or on `close()`, which stops it between two quanta and leaves the buffers
+// after that unrendered.
 static void *offline_main(void *arg) {
   AudioEngine *e = arg;
   const int32_t n = e->quantum;
@@ -1379,54 +1400,112 @@ static void *offline_main(void *arg) {
   for (int32_t c = 0; c < e->channels; c++) scratch[c] = line_alloc((size_t)n * sizeof(float));
   e->r_running = true;
   atomic_store_explicit(&e->state, STATE_RUNNING, memory_order_release);
-  OfflineBatch batch = {e, scratch, NULL};
-  while (atomic_load_explicit(&e->frame, memory_order_relaxed) < e->length) {
-    batch.suspended = NULL;
-    tsi_audio_on_render_thread(e, offline_batch, &batch);
-    // A suspension the program scheduled for this quantum stops the render
-    // here, before the quantum runs, until `resume()` releases it.
-    if (batch.suspended) {
-      AudioRequest *r = batch.suspended;
-      pthread_mutex_lock(&e->wait_lock);
-      e->resumed = false;
-      r->notice.kind = NOTICE_SUSPENDED;
-      tsi_audio_notice(e, &r->notice);
-      while (!e->resumed) pthread_cond_wait(&e->wait_cond, &e->wait_lock);
-      pthread_mutex_unlock(&e->wait_lock);
+  OfflineBatch batch = {e, scratch, NULL, 0, NULL};
+  AudioChunk *last = NULL;
+  for (;;) {
+    pthread_mutex_lock(&e->wait_lock);
+    while (!e->chunks && !atomic_load_explicit(&e->offline_stop, memory_order_acquire))
+      pthread_cond_wait(&e->wait_cond, &e->wait_lock);
+    AudioChunk *chunk = atomic_load_explicit(&e->offline_stop, memory_order_acquire) ? NULL : e->chunks;
+    pthread_mutex_unlock(&e->wait_lock);
+    if (!chunk) break;
+    batch.chunk = chunk;
+    batch.done = 0;
+    while (batch.done < chunk->data->length && !atomic_load_explicit(&e->offline_stop, memory_order_acquire)) {
+      batch.suspended = NULL;
+      tsi_audio_on_render_thread(e, offline_batch, &batch);
+      // A suspension the program scheduled for this quantum stops the render
+      // here, before the quantum runs, until `resume()` releases it.
+      if (batch.suspended) {
+        AudioRequest *r = batch.suspended;
+        pthread_mutex_lock(&e->wait_lock);
+        e->resumed = false;
+        r->notice.kind = NOTICE_SUSPENDED;
+        tsi_audio_notice(e, &r->notice);
+        while (!e->resumed && !atomic_load_explicit(&e->offline_stop, memory_order_acquire))
+          pthread_cond_wait(&e->wait_cond, &e->wait_lock);
+        pthread_mutex_unlock(&e->wait_lock);
+      }
     }
+    if (batch.done < chunk->data->length) break;
+    pthread_mutex_lock(&e->wait_lock);
+    e->chunks = chunk->next;
+    pthread_mutex_unlock(&e->wait_lock);
+    e->rendered_frames += chunk->data->length;
+    chunk->notice.kind = NOTICE_RENDERED;
+    if (e->length > 0 && e->rendered_frames >= e->length) {
+      last = chunk;
+      break;
+    }
+    tsi_audio_notice(e, &chunk->notice);
   }
   for (int32_t c = 0; c < e->channels; c++) free(scratch[c]);
   e->r_running = false;
   atomic_store_explicit(&e->state, STATE_CLOSED, memory_order_release);
-  e->rendered_notice.kind = NOTICE_RENDERED;
-  tsi_audio_notice(e, &e->rendered_notice);
+  // The last buffer's notice goes before `close()` can be answered, so a
+  // buffer that was rendered is never rejected as unrendered. The control
+  // thread joins this one on either notice, and the join waits for the
+  // return, so the engine is still there for everything between.
+  if (last) {
+    last->last = true;
+    tsi_audio_notice(e, &last->notice);
+  }
+  pthread_mutex_lock(&e->wait_lock);
+  AudioRequest *closing = e->closing;
+  e->closing = NULL;
+  e->offline_done = true;
+  pthread_mutex_unlock(&e->wait_lock);
+  if (closing) tsi_audio_notice(e, &closing->notice);
   return NULL;
 }
 
-void ts_audio_offline_start(TsAudioValue *value) {
+// A buffer for the offline thread to render next, which TypeScript made
+// and sized: an `AudioBuffer`, so a length it cannot have is refused there
+// with the constructor's own error.
+void ts_audio_offline_start(TsAudioValue *value, TsAudioValue *buffer) {
   AudioEngine *e = engine_of(value);
-  if (e->thread_started) tsi_audio_throw("InvalidStateError", "rendering has already started");
-  e->rendered = tsi_audio_data_new(e->channels, e->length, e->rate);
+  if (!buffer || (void *)buffer == tsi_null || buffer->type != AUDIO_DATA)
+    tsi_throw_named("TypeError", "not an AudioBuffer's data");
+  if (!e->thread_started) {
+    if (pthread_create(&e->thread, NULL, offline_main, e) != 0)
+      tsi_audio_throw("NotSupportedError", "could not start the rendering thread");
+    e->thread_started = true;
+  }
+  AudioChunk *chunk = zalloc(sizeof *chunk);
+  chunk->data = buffer->u.data;
+  tsi_audio_data_retain(chunk->data);
+  pthread_mutex_lock(&e->wait_lock);
+  AudioChunk **slot = &e->chunks;
+  while (*slot) slot = &(*slot)->next;
+  *slot = chunk;
+  pthread_cond_signal(&e->wait_cond);
+  pthread_mutex_unlock(&e->wait_lock);
+  e->owed++;
   hold(e, true);
   e->control_state = STATE_RUNNING;
-  if (pthread_create(&e->thread, NULL, offline_main, e) != 0) {
-    hold(e, false);
-    tsi_audio_throw("NotSupportedError", "could not start the rendering thread");
-  }
-  e->thread_started = true;
 }
 
-// The rendered buffer, once the render thread has said it is done.
-TsAudioValue *ts_audio_offline_result(TsAudioValue *value) {
+// `close()`: the offline thread stops between two quanta and answers with
+// the request, the way a realtime context's render thread does. A context
+// that never rendered, or has already rendered its length, has no thread to
+// ask, and is answered at once.
+void ts_audio_offline_close(TsAudioValue *value, double id) {
   AudioEngine *e = engine_of(value);
-  if (e->thread_started) {
-    pthread_join(e->thread, NULL);
-    e->thread_started = false;
+  AudioRequest *r = zalloc(sizeof *r);
+  r->notice.kind = NOTICE_REQUEST;
+  r->op = STATE_CLOSED;
+  r->id = id;
+  r->ok = true;
+  tsi_pool_hold(e->home, 1);
+  pthread_mutex_lock(&e->wait_lock);
+  bool answered = !e->thread_started || e->offline_done;
+  if (!answered) {
+    e->closing = r;
+    atomic_store_explicit(&e->offline_stop, true, memory_order_release);
+    pthread_cond_signal(&e->wait_cond);
   }
-  e->control_state = STATE_CLOSED;
-  if (!e->rendered) tsi_audio_throw("InvalidStateError", "nothing has been rendered");
-  tsi_audio_data_retain(e->rendered);
-  return tsi_audio_data_value(e->rendered);
+  pthread_mutex_unlock(&e->wait_lock);
+  if (answered) tsi_audio_notice(e, &r->notice);
 }
 
 // A suspension at `frame`, which the TypeScript side has already quantized
@@ -1763,6 +1842,7 @@ static void engine_free(AudioEngine *e) {
     if (m->op == MSG_ADD_NODE) free_node(m->p0);
     else if (m->op == MSG_CONNECT) free(m->p0);
     else if (m->op == MSG_REQUEST) free(m->p0);
+    else if (m->op == MSG_SET + 100) free(m->p1);
     else if (m->op == MSG_BUFFERS) {
       float **buffers = m->p0;
       for (int32_t i = 0; i < m->i0; i++) buffer_free(buffers[i]);
@@ -1780,7 +1860,13 @@ static void engine_free(AudioEngine *e) {
   free(e->nodes);
   free(e->zeros);
   for (int32_t i = 0; i < 4; i++) tsi_audio_wave_release(e->basic[i]);
-  tsi_audio_data_release(e->rendered);
+  for (AudioChunk *c = e->chunks; c;) {
+    AudioChunk *next = c->next;
+    tsi_audio_data_release(c->data);
+    free(c);
+    c = next;
+  }
+  free(e->closing);
   for (AudioRequest *r = e->suspends; r;) {
     AudioRequest *next = (AudioRequest *)(void *)r->notice.next;
     free(r);
@@ -1797,9 +1883,12 @@ static void context_free_value(TsAudioValue *value) {
   if (e->device && e->device->close) e->device->close(e);
   e->device = NULL;
   if (e->thread_started) {
-    // An offline render still going: it is let run out, since it cannot be
-    // stopped mid-quantum, and is waited for.
-    ts_audio_offline_resume(value);
+    // An offline thread still going, or waiting for a buffer: it stops at
+    // the next quantum and is waited for.
+    pthread_mutex_lock(&e->wait_lock);
+    atomic_store_explicit(&e->offline_stop, true, memory_order_release);
+    pthread_cond_signal(&e->wait_cond);
+    pthread_mutex_unlock(&e->wait_lock);
     pthread_join(e->thread, NULL);
     e->thread_started = false;
   }

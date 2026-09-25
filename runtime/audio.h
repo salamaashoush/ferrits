@@ -177,6 +177,16 @@ typedef struct AudioWorkletNotice {
   void *run;
 } AudioWorkletNotice;
 
+// A `startRendering` call's buffer, rendered after every one asked for
+// before it, and the notice that says it is full. `last` is the render's
+// final one, sent as its thread returns.
+typedef struct AudioChunk {
+  AudioNotice notice;
+  AudioData *data;
+  struct AudioChunk *next;
+  bool last;
+} AudioChunk;
+
 typedef struct AudioGarbage {
   AudioNotice notice;
   void (*free)(void *);
@@ -497,6 +507,8 @@ struct AudioEngine {
   int32_t quantum;
   int32_t channels;
   bool offline;
+  // An offline context's frames in all, or 0 where the program named none
+  // and it renders for as long as it is asked to.
   int64_t length;
   // The rendering thread's clock, which the control thread reads for
   // `currentTime`.
@@ -523,7 +535,6 @@ struct AudioEngine {
   AudioWave *basic[4];
   // Render → control.
   _Atomic(AudioNotice *) notices;
-  AudioNotice rendered_notice;
   // Render thread.
   AudioNode **nodes;
   int32_t nnodes;
@@ -539,15 +550,24 @@ struct AudioEngine {
   float *zeros;
   bool r_running;
   AudioNode *listener;
-  // An offline context's output, and the suspensions the program scheduled
-  // in it, earliest first.
-  AudioData *rendered;
+  // An offline context's buffers still to render, oldest first, and the
+  // suspensions the program scheduled in it, earliest first. `chunks`,
+  // `resumed`, `closing` and `offline_done` are under `wait_lock`.
+  struct AudioChunk *chunks;
   AudioRequest *suspends;
   pthread_t thread;
   bool thread_started;
   pthread_mutex_t wait_lock;
   pthread_cond_t wait_cond;
   bool resumed;
+  // `close()`'s answer, which the offline thread gives once it has stopped.
+  AudioRequest *closing;
+  bool offline_done;
+  _Atomic bool offline_stop;
+  // Render thread: every frame the finished buffers hold.
+  int64_t rendered_frames;
+  // Control thread: buffers asked for and not yet heard back about.
+  int32_t owed;
   // The null sink's thread, for a context with no device to play to.
   _Atomic bool sink_stop;
   // Decodes finished and not yet handed to TypeScript.
