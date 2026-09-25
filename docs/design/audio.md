@@ -108,8 +108,13 @@ comes off the front, and a block's `DiscardPadding` comes off its own end,
 or its front on the first packet. With a delay the end is taken that many
 frames later, from a packet that never comes when the stream stops, so an
 MP3 muxed by FFmpeg keeps its encoder's padding in a page; a delay of a
-packet or more drops the last packet whole. A QuickTime sample description
-inside Matroska is refused with a message naming it. MP3's samples are dr_mp3's and Vorbis's stb_vorbis's,
+packet or more drops the last packet whole. A QuickTime sound description
+under `A_QUICKTIME` is read as FFmpeg reads it, the fourcc looked up in its
+QuickTime audio tags with the first match winning and the track's channels
+and rate kept: the PCM ones and MP3 decode, a description missing its size
+is read as though it were in front, and eight-bit `twos` and `sowt` are
+`pcm_s8`, which Chrome's FFmpeg has no decoder for, so both refuse, as every
+compressed fourcc but MP3 does. MP3's samples are dr_mp3's and Vorbis's stb_vorbis's,
 within 1.5e-7 of FFmpeg's `mp3float` and `vorbis`, which differ in their
 order of summation, and of the Symphonia decoder Chrome 152 decodes MP3 and
 FLAC with on Linux.
@@ -414,8 +419,8 @@ told on the loop when a buffer fills, an offline render waits for its
 answer and a realtime one does not, and the node is silent and says
 nothing unless the destination pulls it, which is Chrome's too.
 
-Next, in order: ER AAC ELD and QuickTime audio in Matroska, which reject
-with a message naming them until then. The media element
+Next: ER AAC ELD, which rejects with a message naming it until then. The
+media element
 and media stream
 nodes need an element and a stream this runtime does not have. The IDL
 coverage check owns an interface once all of it is built, so its list is
