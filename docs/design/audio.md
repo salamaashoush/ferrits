@@ -156,8 +156,21 @@ into one packet with the rest of the file. `tests/audio/decode_aac.ts` holds
 twenty-five files to Chrome 152; Main, LTP, pulses, coupling and 960-sample
 frames there are FFmpeg's LC with its bits rewritten, since no encoder here
 writes them, and the ISO/IEC 14496-26 conformance streams for each were
-measured against Chrome too. The error-resilient object types are refused
-with a message naming them.
+measured against Chrome too.
+
+The error-resilient object types are the ones FFmpeg decodes, and refused
+where it refuses. ER AAC LC is LC in the error-resilient syntax: the
+configuration's elements in its order with no element ids, and TNS's data
+after gain control's. The low-delay coder has one window and 512 or 480
+samples a frame, and FFmpeg takes a 480-sample frame through its 512-point
+transform and keeps the first 480, which is not what the standard says and is
+what a page answers. A stream naming the resilience tools or an
+error-protection configuration fails, and so does a low-delay frame asking
+for LTP, which ends the decode there with what came before it, as Chrome's
+does. `tests/audio/decode_er_aac.ts` holds five files to Chrome, and on
+ISO/IEC 14496-26's ER LC and LD streams the two agree to 2e-7. ER AAC ELD is
+refused by name: its windows are the standard's own coefficients rather than
+a formula.
 
 HE-AAC and HE-AAC v2 are spectral band replication and parametric stereo
 over that core, again with FFmpeg's choices. The QMF banks are DCT-IVs in
@@ -394,16 +407,15 @@ every automation, `GainNode`,
 `PannerNode` with both models and the listener, the destination,
 `ScriptProcessorNode`, and `decodeAudioData` over WAV, FLAC, MP3, Ogg Vorbis,
 Ogg Opus, AAC in ADTS, and Matroska, WebM, MP4 and QuickTime with each codec a
-page decodes from them but the error-resilient AAC object types.
+page decodes from them but ER AAC ELD.
 
 A `ScriptProcessorNode` is Chrome's double buffer: the program's event is
 told on the loop when a buffer fills, an offline render waits for its
 answer and a realtime one does not, and the node is silent and says
 nothing unless the destination pulls it, which is Chrome's too.
 
-Next, in order: the error-resilient object types FFmpeg decodes and
-QuickTime audio in Matroska, which reject with a message naming them until
-then. The media element
+Next, in order: ER AAC ELD and QuickTime audio in Matroska, which reject
+with a message naming them until then. The media element
 and media stream
 nodes need an element and a stream this runtime does not have. The IDL
 coverage check owns an interface once all of it is built, so its list is
