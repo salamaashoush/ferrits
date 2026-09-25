@@ -414,10 +414,14 @@ fn string_literals(text: &str) -> Vec<String> {
 /// The `.ts` files directly under a directory, sorted, minus references.
 pub fn ts_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    // A declaration file beside the programs describes one of them, the way
+    // `benchmarks/micro/wasm.wasm.d.ts` is the module a case imports, and is
+    // not a program itself.
     let mut v: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "ts"))
+        .filter(|p| !p.to_string_lossy().ends_with(".d.ts"))
         .collect();
     v.sort();
     v
