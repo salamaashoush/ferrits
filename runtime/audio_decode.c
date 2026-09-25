@@ -54,8 +54,8 @@ typedef struct {
 
 // Formats a page decodes that this does not yet, told apart so the
 // rejection can say which. The TypeScript side's `UNBUILT` is this list.
-static const char *const UNBUILT[] = {NULL, "QuickTime audio in Matroska", "ER AAC ELD"};
-enum { UNBUILT_NONE = 0, UNBUILT_QUICKTIME = 1 };
+static const char *const UNBUILT[] = {NULL, "ER AAC ELD"};
+enum { UNBUILT_NONE = 0 };
 
 static int32_t unbuilt_named(const char *name) {
   for (int32_t i = 1; name && i < (int32_t)(sizeof UNBUILT / sizeof *UNBUILT); i++)
@@ -1917,6 +1917,52 @@ static bool mka_aac(const Webm *w, Pcm *out) {
   return ok && out->frames > 0;
 }
 
+// `A_QUICKTIME`: a QuickTime sound description in `CodecPrivate`, whose
+// fourcc FFmpeg looks up in its QuickTime audio tags, the first match
+// winning, with the track's channels and rate. What a page decodes of those
+// is PCM and MP3; the rest have no decoder in Chrome's FFmpeg or no
+// configuration a sound description can give them.
+static bool mka_quicktime(const Webm *w, Pcm *out) {
+  // Every fourcc in `ff_codec_movaudio_tags`, as it sits in memory.
+  static const char KNOWN[][5] = {
+      "mp4a", "apac", "ac-3", "sac3", "ac-4", "ima4", "alac", "samr", "sawb", "dtsc", "dtsh", "dtsl", "dtse",
+      "DTS ", "ec-3", "vdva", "dvca", "agsm", "ilbc", "MAC3", "MAC6", ".mp1", ".mp2", ".mp3", "mp3 ", "U\0sm",
+      "nmos", "NELL", "alaw", "fl32", "fl64", "ulaw", "twos", "sowt", "lpcm", "in24", "42ni", "in32", "23ni",
+      "raw ", "NONE", "Qclp", "Qclq", "sqcp", "QDM2", "QDMC", "spex", "SPXN", "sevc", "ssmv", "fLaC", "mlpa",
+      "Opus", "mhm1",
+  };
+  const uint8_t *p = w->track.private_data;
+  // A description that starts with its fourcc rather than its size is read
+  // as though the size were in front of it.
+  bool shifted = false;
+  for (size_t i = 0; i < sizeof KNOWN / sizeof *KNOWN; i++)
+    if (memcmp(p, KNOWN[i], 4) == 0) shifted = true;
+  const uint8_t *fourcc = shifted ? p : p + 4;
+  const uint8_t *size_at = p + (shifted ? 22 : 26);
+  const int32_t sample_size = size_at[0] << 8 | size_at[1];
+  static const uint8_t ZERO[4] = {0, 0, 0, 0};
+  if (memcmp(fourcc, ZERO, 4) == 0) fourcc = (const uint8_t *)(sample_size == 8 ? "raw " : sample_size == 16 ? "twos" : "");
+  if (!fourcc[0]) return false;
+  // Eight-bit `twos` and `sowt` are `pcm_s8`, which Chrome's FFmpeg has no
+  // decoder for.
+  if ((memcmp(fourcc, "twos", 4) == 0 || memcmp(fourcc, "sowt", 4) == 0) && sample_size == 8) return false;
+  if (memcmp(fourcc, ".mp3", 4) == 0 || memcmp(fourcc, "mp3 ", 4) == 0 || memcmp(fourcc, "U\0sm", 4) == 0)
+    return mka_mp3(w, out);
+  static const struct {
+    char fourcc[5];
+    PcmFormat format;
+  } PCM[] = {
+      {"twos", PCM_S16BE}, {"sowt", PCM_S16LE}, {"lpcm", PCM_S16BE}, {"in24", PCM_S24BE}, {"42ni", PCM_S24LE},
+      {"raw ", PCM_U8},    {"NONE", PCM_U8},    {"alaw", PCM_ALAW},  {"ulaw", PCM_MULAW},
+  };
+  for (size_t i = 0; i < sizeof PCM / sizeof *PCM; i++)
+    if (memcmp(fourcc, PCM[i].fourcc, 4) == 0) {
+      if (w->track.channels > AUDIO_MAX_CHANNELS) return false;
+      return mka_pcm(w, PCM[i].format, (int32_t)w->track.channels, (int32_t)w->track.output_rate, out);
+    }
+  return false;
+}
+
 static bool decode_webm(const uint8_t *b, size_t n, Pcm *out) {
   Webm w = {0};
   bool ok = webm_read(b, n, &w) && w.count > 0;
@@ -1931,10 +1977,7 @@ static bool decode_webm(const uint8_t *b, size_t n, Pcm *out) {
       case MKA_PCM_FLOAT: ok = mka_pcm_track(&w, mka_codec(&w.track), out); break;
       case MKA_ACM: ok = mka_acm(&w, out); break;
       case MKA_AAC: ok = mka_aac(&w, out); break;
-      case MKA_QUICKTIME:
-        out->unbuilt = UNBUILT_QUICKTIME;
-        ok = false;
-        break;
+      case MKA_QUICKTIME: ok = mka_quicktime(&w, out); break;
       default: ok = false; break;
     }
   }
