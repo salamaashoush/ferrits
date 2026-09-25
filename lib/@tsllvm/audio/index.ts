@@ -229,8 +229,6 @@ const EVENT_PROCESSORERROR = 9;
 const EVENT_REGISTERED = 10;
 const EVENT_PROCESSORDONE = 11;
 
-// `runtime/audio_decode.c`'s list of the same name, index for index.
-const UNBUILT: (string | undefined)[] = [undefined, "ER AAC ELD"];
 
 const STATE_SUSPENDED = 0;
 const STATE_RUNNING = 1;
@@ -1560,14 +1558,11 @@ export class BaseAudioContext extends EventTarget {
     listen(this);
     return new Promise<AudioBuffer>((resolve, reject) => {
       this._decodes.set(id, { resolve, reject, success: successCallback ?? null, failure });
-      if (!raw.decode(this._handle, bytes, id)) this._decoded(id, 0);
+      if (!raw.decode(this._handle, bytes, id)) this._decoded(id);
     });
   }
 
-  // `outcome` is -1 for decoded, 0 for bytes nothing decodes, and one of
-  // `UNBUILT` for a format a page decodes that this does not yet, which the
-  // rejection names; the page's own message is the rest of it.
-  _decoded(id: number, outcome: number): void {
+  _decoded(id: number): void {
     const decode = this._decodes.get(id);
     if (decode === undefined) return;
     this._decodes.delete(id);
@@ -1577,9 +1572,7 @@ export class BaseAudioContext extends EventTarget {
       decode.resolve(buffer);
       if (decode.success !== null) decode.success(buffer);
     } else {
-      const unbuilt = UNBUILT[outcome];
-      const error = domException("EncodingError",
-        unbuilt === undefined ? "Unable to decode audio data" : `Unable to decode audio data: ${unbuilt} is not built yet`);
+      const error = domException("EncodingError", "Unable to decode audio data");
       decode.reject(error);
       if (decode.failure !== null) decode.failure(error);
     }
@@ -1599,7 +1592,7 @@ export class BaseAudioContext extends EventTarget {
       const node = this._scripts.get(a);
       if (node !== undefined) node._process(b);
     } else if (kind === EVENT_DECODED) {
-      this._decoded(a, b);
+      this._decoded(a);
     } else if (kind === EVENT_WORKLET) {
       if (this._worklet !== null) this._worklet._added(a, b);
     } else if (kind === EVENT_REGISTERED) {

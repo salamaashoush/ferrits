@@ -47,21 +47,7 @@ typedef struct {
   int64_t cap;
   double rate;
   float *ch[AUDIO_MAX_CHANNELS];
-  // Where a page would decode the bytes and this cannot yet, which of the
-  // `UNBUILT` formats they are.
-  int32_t unbuilt;
 } Pcm;
-
-// Formats a page decodes that this does not yet, told apart so the
-// rejection can say which. The TypeScript side's `UNBUILT` is this list.
-static const char *const UNBUILT[] = {NULL, "ER AAC ELD"};
-enum { UNBUILT_NONE = 0 };
-
-static int32_t unbuilt_named(const char *name) {
-  for (int32_t i = 1; name && i < (int32_t)(sizeof UNBUILT / sizeof *UNBUILT); i++)
-    if (strcmp(UNBUILT[i], name) == 0) return i;
-  return UNBUILT_NONE;
-}
 
 static void pcm_free(Pcm *p) {
   for (int32_t c = 0; c < AUDIO_MAX_CHANNELS; c++) free(p->ch[c]);
@@ -1610,7 +1596,6 @@ static int64_t mp4_rescale(int64_t v, int64_t mul, int64_t div);
 // read with what came before it.
 static int64_t aac_append(AacDecoder *dec, const uint8_t *p, size_t len, Pcm *out) {
   const int32_t got = tsi_aac_decode(dec, p, len);
-  if (got < 0) out->unbuilt = unbuilt_named(tsi_aac_unbuilt(dec));
   if (got <= 0) return got;
   const int32_t channels = tsi_aac_channels(dec), rate = tsi_aac_rate(dec);
   if (!out->channels) {
@@ -3139,7 +3124,6 @@ typedef struct DecodeJob {
   double id;
   float rate;
   AudioData *result;
-  int32_t unbuilt;
   struct DecodeJob *next;
 } DecodeJob;
 
@@ -3158,8 +3142,8 @@ void tsi_audio_resample(const float *source, int64_t frames, double ratio, float
 }
 
 // The decoded samples at `rate`, or NULL where the bytes are nothing Chrome
-// would decode either, or are what `*unbuilt` names where it is not zero.
-AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate, int32_t *unbuilt) {
+// would decode either.
+AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate) {
   Pcm pcm = {0};
   bool ok = false;
   if (n >= 12 && memcmp(b, "RIFF", 4) == 0) ok = decode_wav(b, n, &pcm);
@@ -3171,8 +3155,7 @@ AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate, int32
   else if (is_mp4(b, n)) ok = decode_mp4(b, n, &pcm);
   else if (is_adts(b, n)) ok = decode_adts(b, n, &pcm);
   else if (is_mp3(b, n)) ok = decode_mp3(b, n, &pcm);
-  if (unbuilt) *unbuilt = pcm.unbuilt;
-  if (pcm.unbuilt || !ok || pcm.frames == 0 || pcm.channels < 1 || pcm.rate < MIN_RATE || pcm.rate > MAX_RATE) {
+  if (!ok || pcm.frames == 0 || pcm.channels < 1 || pcm.rate < MIN_RATE || pcm.rate > MAX_RATE) {
     pcm_free(&pcm);
     return NULL;
   }
@@ -3204,7 +3187,7 @@ static void decode_run(TsWork *w) {
   DecodeJob *job = tsi_work_record(DecodeJob, w);
   const uint8_t *b = (const uint8_t *)job->bytes->data;
   const size_t n = (size_t)job->bytes->len;
-  job->result = tsi_audio_decode_memory(b, n, job->rate, &job->unbuilt);
+  job->result = tsi_audio_decode_memory(b, n, job->rate);
 }
 
 static void decode_done(TsWork *w) {
@@ -3213,7 +3196,7 @@ static void decode_done(TsWork *w) {
   ts_array_drop(job->bytes);
   job->next = e->decoded;
   e->decoded = job;
-  tsi_audio_decoded(e, job->id, job->result ? -1 : job->unbuilt);
+  tsi_audio_decoded(e, job->id);
 }
 
 static void free_decoded(AudioEngine *e) {

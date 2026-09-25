@@ -1820,8 +1820,8 @@ static void node_dropped(TsAudioValue *value) {
   tsi_audio_send(e, m);
 }
 
-void tsi_audio_decoded(AudioEngine *e, double id, int32_t outcome) {
-  emit(EVENT_DECODED, (double)engine_id(e), id, outcome, 0);
+void tsi_audio_decoded(AudioEngine *e, double id) {
+  emit(EVENT_DECODED, (double)engine_id(e), id, 0, 0);
 }
 
 static void engine_free(AudioEngine *e) {

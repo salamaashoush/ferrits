@@ -27,6 +27,5 @@ int32_t tsi_aac_channels(const AacDecoder *d);
 int32_t tsi_aac_rate(const AacDecoder *d);
 
 // The name of what the stream needs and this decoder does not have, or null.
-const char *tsi_aac_unbuilt(const AacDecoder *d);
 
 #endif

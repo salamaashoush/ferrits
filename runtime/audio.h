@@ -580,7 +580,7 @@ struct AudioEngine {
 void tsi_audio_notice(AudioEngine *e, AudioNotice *n);
 // `decodeAudioData`'s decoder and Chrome's resampler, `audio_decode.c`, which
 // the HRTF database is read through as Chrome reads it.
-AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate, int32_t *unbuilt);
+AudioData *tsi_audio_decode_memory(const uint8_t *b, size_t n, float rate);
 void tsi_audio_resample(const float *source, int64_t frames, double ratio, float *out, int64_t out_frames);
 // `PannerNode`'s HRTF model, `audio_hrtf.c`.
 typedef struct AudioHrtf AudioHrtf;
@@ -592,7 +592,7 @@ bool tsi_audio_hrtf_pan(AudioHrtf *h, bool offline, float rate, double azimuth, 
 // A decode `audio_decode.c` finished for this context, told to TypeScript.
 // `outcome` is -1 for decoded, else why not: 0 for bytes nothing decodes and
 // a positive number for a format a page decodes that this does not yet.
-void tsi_audio_decoded(AudioEngine *e, double id, int32_t outcome);
+void tsi_audio_decoded(AudioEngine *e, double id);
 // `fn(arg)` where this context renders: on its worklet's thread where it has
 // one, waited for, and here where it does not. Every render goes through it,
 // so a processor runs where its module's bindings are.
