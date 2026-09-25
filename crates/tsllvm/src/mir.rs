@@ -275,6 +275,7 @@ impl Body {
             nonnull_elems: false,
             frozen_of: None,
             cell: false,
+            pinned: false,
         });
         id
     }
@@ -296,6 +297,7 @@ impl Body {
             nonnull_elems: false,
             frozen_of: None,
             cell: false,
+            pinned: false,
         });
         id
     }
@@ -948,6 +950,11 @@ pub struct LocalDecl {
     /// alone does not say this, because a slot a runtime helper handed back is
     /// boxed too and is an interior pointer rather than an allocation.
     pub cell: bool,
+    /// Every read of it is volatile, so it stays a stack slot LLVM does not
+    /// promote, while a store nothing can read before the next is still one
+    /// LLVM may sink out of a loop: what a landing pad reads a double
+    /// through, see `rc::pin_handler_doubles`.
+    pub pinned: bool,
 }
 
 /// One slot of a captured environment.

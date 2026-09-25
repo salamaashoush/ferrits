@@ -38,7 +38,10 @@ static int64_t elem_bound(double v, int64_t len) {
 int64_t ts_f64_wrap_i64(double x) {
   // The whole of the common case: a value the hardware conversion is exact
   // for. Everything below is what `fptosi` has no defined answer to.
-  if (x >= -9223372036854775808.0 && x < 9223372036854775808.0) return (int64_t)x;
+  // Said to be likely, because this is inlined into loops and the `fmod`
+  // below is a call: unweighted, the register allocator kept a loop's double
+  // accumulator in memory for every turn in case the call happened.
+  if (__builtin_expect(x >= -9223372036854775808.0 && x < 9223372036854775808.0, 1)) return (int64_t)x;
   // NaN and both infinities are zero, and this is also what keeps the
   // conversion below from meeting one.
   if (!isfinite(x)) return 0;

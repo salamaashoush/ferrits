@@ -18,6 +18,8 @@ use crate::runtime::objects::{
 };
 use crate::toolchain::Toolchain;
 use crate::{build, coro, devirt, emit, fail, icu, infer, loader, mir, rc, shard, verify, wasm};
+use crate::mir::Callee;
+use rustc_hash::FxHashSet as HashSet;
 
 /// How the runtime is linked: as objects, or as bitcode the optimiser sees
 /// beside the program's own, which is what lets a refcount dup and drop
@@ -224,11 +226,14 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     }
     let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &all)
         .with_mutable_fields(mutable_fields);
+    let unwinding = may_unwind(analysis, &all);
+    let unwinds = |c: &Callee| unwinding.may_unwind(c);
     for body in &mut all {
         rc::hoist_stable_loads(body, &slots);
         rc::apply_frozen_facts(body, &slots);
         rc::insert(body, &slots);
         rc::finish_unwind_edges(body);
+        rc::pin_handler_doubles(body, &unwinds);
     }
     let guards: Vec<_> = all.iter_mut().filter_map(coro::guard).collect();
     all.extend(guards);
@@ -240,6 +245,59 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
         let _ = writeln!(out, "{body}");
     }
     Ok(out)
+}
+
+/// Which calls can unwind, for the passes that take an edge away from one
+/// that cannot. Every name the MIR does not define counts as unwinding: a
+/// wasm export and a Node-API function are two, and each traps by throwing.
+struct Unwinding {
+    bodies: HashSet<String>,
+    unwinding: HashSet<String>,
+}
+
+impl Unwinding {
+    fn may_unwind(&self, c: &Callee) -> bool {
+        match c {
+            Callee::Static(n) | Callee::Lambda { func: n, .. } => {
+                let n = n.trim_start_matches('@');
+                !self.bodies.contains(n) || self.unwinding.contains(n)
+            }
+            Callee::Runtime(n) => crate::rt::find(n).is_none_or(|r| r.unwinds()),
+            Callee::Intrinsic(..) | Callee::Foreign { .. } => false,
+            Callee::Virtual { .. } | Callee::Closure(_) | Callee::Bound { .. } => true,
+        }
+    }
+}
+
+fn may_unwind(analysis: &infer::Analysis, bodies: &[mir::Body]) -> Unwinding {
+    let names: HashSet<String> = bodies.iter().map(|b| b.name.trim_start_matches('@').to_string()).collect();
+    let mut outside = HashSet::default();
+    for body in bodies {
+        for block in &body.blocks {
+            let calls = block.stmts.iter().filter_map(|s| match &s.kind {
+                mir::StmtKind::Assign(_, mir::RValue::Call { func, .. }) | mir::StmtKind::Eval(mir::RValue::Call { func, .. }) => Some(func),
+                _ => None,
+            });
+            let term = match &block.term {
+                mir::Term::Call { func, .. } => Some(func),
+                _ => None,
+            };
+            for c in calls.chain(term) {
+                if let Callee::Static(n) | Callee::Lambda { func: n, .. } = c
+                    && !names.contains(n.trim_start_matches('@'))
+                {
+                    outside.insert(n.trim_start_matches('@').to_string());
+                }
+            }
+        }
+    }
+    let virt = |class: &str, slot: u32| -> Vec<String> {
+        let Some(ci) = analysis.classes.get(class) else { return Vec::new() };
+        let Some(m) = slot.checked_sub(2).and_then(|i| ci.vslots.get(i as usize)) else { return Vec::new() };
+        crate::infer::Infer::method_impls(analysis, class, m)
+    };
+    let unwinding = mir::unwinding_bodies(bodies, &outside, &virt);
+    Unwinding { bodies: names, unwinding }
 }
 
 /// The whole module for a checked graph, or the error that stopped it.
@@ -1099,6 +1157,8 @@ fn build_via_mir(
     let tr = std::time::Instant::now();
     let slots = rc::Slots::new(analysis, &b.envs, &frames, &b.global_types(), &bodies)
         .with_mutable_fields(mutable_fields);
+    let unwinding = may_unwind(analysis, &bodies);
+    let unwinds = |c: &Callee| unwinding.may_unwind(c);
     for (i, body) in bodies.iter_mut().enumerate() {
         if let Err(problems) = verify::verify(body) {
             for p in &problems {
@@ -1117,6 +1177,7 @@ fn build_via_mir(
         // releases are placed, so it is decided here rather than in the
         // builder, and the verifier below sees the graph that gets emitted.
         rc::finish_unwind_edges(body);
+        rc::pin_handler_doubles(body, &unwinds);
         if std::env::var_os("TSLLVM_RC_STATS").is_some() {
             eprintln!(
                 "rc {}: {} dup, {} drop, {} cancelled, {} devirtualised",

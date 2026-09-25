@@ -5792,7 +5792,8 @@ impl<'a> Emitter<'a> {
             b.locals[l as usize].ty.ll_repr(b.repr_of(l))
         };
         let t = self.t();
-        self.line(format!("{t} = load {ll}, ptr {}", slot(l)));
+        let volatile = if b.locals[l as usize].pinned { "volatile " } else { "" };
+        self.line(format!("{t} = load {volatile}{ll}, ptr {}", slot(l)));
         t
     }
 

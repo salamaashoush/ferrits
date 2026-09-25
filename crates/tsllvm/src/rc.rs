@@ -1065,6 +1065,113 @@ fn count_neutral(place: &Place, rv: &RValue, aliases: &[LocalId]) -> bool {
     !reads_alias
 }
 
+/// A double live into a landing pad reaches it through a slot of its own.
+///
+/// A value live across an `invoke` and into its pad has to be in one place on
+/// both edges, and for a double on x86-64, which has no callee-saved vector
+/// register, that place is the stack. LLVM's allocator cannot split a range
+/// around an invoke, so it kept the value in memory everywhere it lived: a
+/// loop that never reached the invoke paid a store and a reload a turn, the
+/// fast copy of a devirtualised call inside a `try` among them. Written to a
+/// slot of its own on every edge into the pad and read back at the top of it,
+/// the value is no longer live into the pad, and the allocator splits it like
+/// any other.
+///
+/// A call that cannot unwind loses its edge first: LLVM would drop the edge
+/// once it saw the callee, but not the store written for it, and a store on
+/// both sides of a branch is one it hoists above the branch, into a loop the
+/// pad was never reached from.
+pub fn pin_handler_doubles(body: &mut Body, unwinds: &dyn Fn(&Callee) -> bool) {
+    let mut pruned = false;
+    for block in &mut body.blocks {
+        if let Term::Call { func, unwind: unwind @ Some(_), .. } = &mut block.term
+            && !unwinds(func)
+        {
+            *unwind = None;
+            pruned = true;
+        }
+    }
+    if pruned {
+        clear_unreachable(body);
+    }
+    let mut pads = std::collections::BTreeSet::new();
+    for block in &body.blocks {
+        if let Term::Call { unwind: Some(pad), .. } | Term::Throw { unwind: Some(pad), .. } = block.term {
+            pads.insert(pad);
+        }
+    }
+    if pads.is_empty() {
+        return;
+    }
+    let live_in = live_in_sets(body);
+    let preds = body.predecessors();
+    // A local written once holds one value everywhere, so nothing is gained
+    // and a loop-invariant would stop being one: only what is written again
+    // is handed over.
+    let mut writes = vec![0u32; body.locals.len()];
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let Some(l) = statement_effects(&stmt.kind).1 {
+                writes[l as usize] += 1;
+            }
+        }
+        if let Some(l) = terminator_writes(&block.term) {
+            writes[l as usize] += 1;
+        }
+    }
+    for pad in pads {
+        let mut doubles: Vec<LocalId> = live_in
+            .get(&pad)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&l| {
+                let d = &body.locals[l as usize];
+                d.ty.is_num() && !d.ty.is_opt() && d.repr == Repr::F64 && !d.boxed && !d.cell && !d.pinned
+                    && writes[l as usize] > 1
+            })
+            .collect();
+        doubles.sort_unstable();
+        for l in doubles {
+            let shadow = body.new_local(body.locals[l as usize].ty.clone(), Repr::F64, None);
+            body.locals[shadow as usize].pinned = true;
+            for &from in preds.get(&pad).into_iter().flatten() {
+                let span = body.blocks[from as usize].span;
+                body.blocks[from as usize].stmts.push(Stmt::new(
+                    StmtKind::Assign(Place::Local(shadow), RValue::Use(Operand::Copy(Place::Local(l)))),
+                    span,
+                ));
+            }
+            // Read back where the handler starts: a pad that catches is a run
+            // of releases ending in the block that does, and anything but a
+            // release ahead of that block would make it a cleanup, which lets
+            // the exception go on without freeing it.
+            let at = if crate::mir::pad_catches(body, pad) { catching_block(body, pad) } else { pad };
+            let span = body.blocks[at as usize].span;
+            body.blocks[at as usize].stmts.insert(
+                0,
+                Stmt::new(StmtKind::Assign(Place::Local(l), RValue::Use(Operand::Copy(Place::Local(shadow)))), span),
+            );
+        }
+    }
+}
+
+/// The block a catching pad's run of releases ends in, which is the one
+/// `mir::pad_catches` found marked as catching.
+fn catching_block(body: &Body, pad: BlockId) -> BlockId {
+    let mut cur = pad;
+    for _ in 0..=body.blocks.len() {
+        if body.blocks[cur as usize].catches {
+            return cur;
+        }
+        match body.blocks[cur as usize].term {
+            Term::Goto(n) => cur = n,
+            _ => break,
+        }
+    }
+    pad
+}
+
 /// Delete every unwind edge that turned out to have nothing behind it, then
 /// put the graph back the way it would have been built without one.
 ///
