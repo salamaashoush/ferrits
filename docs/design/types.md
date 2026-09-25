@@ -241,12 +241,15 @@ The seventh shape is the **described box**, `Ty::Described`: a pointer to a
 type id and a payload, with a table from the id to that type's counting pair,
 the word `typeof` answers and the class `instanceof` compares against. It is
 what `catch (e)` hands a program and what `runError = error` puts an `Error`
-into. A value in the box is printed only after it has been narrowed, because
-the printer is emitted from the type rather than discovered from the value;
-`e instanceof Error` is what a program writes, and then the printer has a
-type. The box's tag is per sum rather than the program's: `unknown` numbers it
-6 and the `object` beside it numbers the same box 3, and `DescIs` carries the
-tag so `instanceof` compiles to one function per question with the right one.
+into. A value in the box prints as the type it went in as. The printer is
+emitted from types rather than discovered from values, so it tests the box's
+id against every type a program boxes that it has a walk for (a class, layout,
+tuple, function or container of those) and writes the one it holds. A class
+then dispatches again on the object's own class, since what node prints is
+the class the value is. The box's tag is per sum rather than the program's:
+`unknown` numbers it 6 and the `object` beside it numbers the same box 3, and
+`DescIs` carries the tag so `instanceof` compiles to one function per question
+with the right one.
 
 Changing a sum's tag is sufficient only when its source and destination slots
 use the same storage. A function or BigInt held directly in a narrow union needs
@@ -692,6 +695,28 @@ to a thread, and their tables are released when the thread finishes.
 `t_function_properties.ts` checks calls, mutation, optional properties and
 identity against Node. `t_function_property_adapter.ts` also checks a callback
 read through a different call signature and held after its property is replaced.
+
+A property assigned to a function where it is declared is part of its type, as
+`tsc` reads it: `function g() {}` and then `g.label = "x"` in the same body,
+or the same beside an unannotated `const` bound to a function written there.
+`infer/expando.rs` collects those assignments from the semantic's references,
+keeps only the ones in the declaration's own body, and types each right-hand
+side with nothing reported, joining the ones that write one name. A binding in
+a body takes the members where it is declared; a top-level `function` takes
+them on its `FnSig`, so every place its value is read carries them, and they
+are typed again before the bodies are, once every return type they can call
+has settled. A `let`, a `var`, an annotated `const` and an assignment inside
+another function add nothing, which is `tsc`'s rule and `e_function_expando_*`
+holds it. The store is the table above, so a function's members cross a
+module boundary with it (`tests/modules/function_properties`).
+
+A function written as a `const`'s initialiser that names its own binding is
+typed twice: once against a signature read off its annotated parameters with
+nothing reported, then for real against what that first pass answered. That
+is what lets `const tick = () => ++tick.n` and a listener that removes itself
+be written without a return annotation. A body whose return type depends on
+its own call is refused unless the two passes agree, where `tsc` refuses it
+outright; one they agree about has the type it was checked against.
 
 Compatibility lives in `relation.rs`, shared by inference and boxed-function
 adapters. Reading a boxed function tests its recorded type where adaptation is

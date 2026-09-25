@@ -192,9 +192,14 @@ the answer.
   differs, a weak table having no `size` and no iteration; what differs is what
   is kept. `WeakRef` and `FinalizationRegistry` are refused rather than
   approximated.
-- A value in an `unknown`'s described box is printed only after it has been
-  narrowed, the printer being emitted from the type; `catch (e) {
-  console.log(e) }` stops with a message naming `e instanceof Error` as the
+- An error has no JavaScript frames, so its `stack` is the header node writes
+  before them and nothing after it, and an error prints as node prints one
+  whose stack has no frames: `[TypeError: t]`, the class in front where it is
+  not the error's name, and the fields its class adds, a `cause` and an
+  aggregate's `errors` after it. `tests/divergent/error_frames.ts`.
+- A value in an `unknown`'s described box prints as the type it went in as,
+  so `catch (e) { console.log(e) }` prints the class that was thrown; one of a
+  type the printer has no walk for stops naming `e instanceof Error` as the
   fix. The slots of an array or record inside an `unknown` are read only if it
   went in as one of `unknown`s; one that came from a typed value throws a
   `TypeError` where node reads its elements. `tests/divergent/unknown_array.ts`.
