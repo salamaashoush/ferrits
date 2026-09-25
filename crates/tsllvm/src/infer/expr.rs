@@ -654,9 +654,13 @@ impl<'a> Infer<'a> {
                 // An explicitly erased function keeps closure storage under
                 // its asserted property contract. Fixed object offsets cannot
                 // represent that value; all accesses must use a witness.
+                // And `x as unknown as T` over an object is that object read at
+                // `T`, which is a view: the members it has are read off it and
+                // the ones it lacks are absent, the way a probe for a member a
+                // value may not have expects.
                 if let Ty::Shape(shape) | Ty::Iface(shape) = want.inner()
                     && let Some(source) = super::cast_to_any(&a.expression)
-                    && matches!(self.tc_expr(source, None).inner(), Ty::Fn(_))
+                    && matches!(self.tc_expr(source, None).inner(), Ty::Fn(_) | Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_))
                 {
                     self.viewed.borrow_mut().insert(*shape);
                 }

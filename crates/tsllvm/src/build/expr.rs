@@ -139,7 +139,29 @@ impl<'a> Builder<'a> {
                 {
                     return Ok(result);
                 }
-                let (rv, got, r) = self.expr(&t.expression)?;
+                // `x as unknown as T` over an object or a function is that value
+                // read at `T`, and `null as unknown as T` is a null of it: the
+                // first assertion changed nothing about the value, so the
+                // conversion starts from what `x` is rather than from a box it
+                // was never put in.
+                let object = |t: &Ty| matches!(t.inner(), Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Fn(_));
+                let source = match t.expression.without_parentheses() {
+                    Expression::TSAsExpression(inner)
+                        if matches!(self.node_ty(t.expression.node_id()).inner(), Ty::Unknown | Ty::Any)
+                            && want.as_ref().is_some_and(|w| !matches!(w.inner(), Ty::Unknown | Ty::Any))
+                            && {
+                                let from = self.node_ty(inner.expression.node_id());
+                                let to = want.as_ref().map(|w| w.inner().clone()).unwrap_or(Ty::Void);
+                                (object(&from) && object(&to))
+                                    || (matches!(from.inner(), Ty::Null | Ty::Undef) && to.is_ptr())
+                                    || (from.is_opt() && from.inner().is_ptr() && *from.inner() == to)
+                            } =>
+                    {
+                        &inner.expression
+                    }
+                    _ => &t.expression,
+                };
+                let (rv, got, r) = self.expr(source)?;
                 match want {
                     Some(w)
                         if matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
@@ -194,6 +216,17 @@ impl<'a> Builder<'a> {
                     // so this is the read back out of it rather than a
                     // forward: `TSNonNullExpression` is the same two lines.
                     Some(w) if got.is_opt() && (*got.inner() == w || (!w.is_opt() && matches!((got.inner(), &w), (Ty::Fn(_), Ty::Fn(_))))) => {
+                        let wr = self.node_repr(e.node_id());
+                        Ok(self.convert(rv, got, r, &w, wr))
+                    }
+                    // Anything else the assertion names is what the value is
+                    // converted to: `d as unknown` boxes a class the way an
+                    // assignment to an `unknown` does, and `d as { x?: number }`
+                    // is the layout an assignment would build. Handing the value
+                    // on as it was left the node's type and the value's
+                    // disagreeing, and whatever read it next read the class's
+                    // memory as the layout's.
+                    Some(w) if w != got && !matches!(w, Ty::Any | Ty::Void | Ty::Never) && got != Ty::Never => {
                         let wr = self.node_repr(e.node_id());
                         Ok(self.convert(rv, got, r, &w, wr))
                     }
@@ -1302,7 +1335,12 @@ impl<'a> Builder<'a> {
             let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
             let mut sources = self.a.tagged_members(of).unwrap_or_default();
             if sources.contains(&Ty::Described) { sources.extend(self.a.described.iter().cloned()); }
-            sources.retain(|source| *source != Ty::Described && relation.satisfies_view(source, shape));
+            // A view's data is a pointer, so a number or a boolean the cell
+            // holds bare has nothing to put under one: a view whose members
+            // are all optional admits them, and a witness built over the
+            // double was a module that did not assemble. They stop below with
+            // everything else that is not one of these.
+            sources.retain(|source| *source != Ty::Described && source.is_ptr() && relation.satisfies_view(source, shape));
             sources.sort();
             sources.dedup();
             sources
