@@ -160,46 +160,15 @@ impl<'a> Builder<'a> {
     /// whose code is the runtime function that settles it as rejected. The
     /// same shape `resolve` has, over a different thunk.
     pub(in crate::build) fn reject_closure(&mut self, promise: &Operand) -> Operand {
-        self.used_rt.insert("ts_reject_error");
-        let fnty = Ty::Fn(Box::new(crate::ty::FnTy::new(
-            vec![Ty::Class("Error".into())],
-            Ty::Void,
-        )));
+        self.used_rt.insert("ts_reject_unknown");
+        let fnty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void)));
         let rv = self.rt_call(
             "ts_promise_closure",
-            vec![Operand::Const(Const::Global("ts_reject_error")), promise.clone()],
+            vec![Operand::Const(Const::Global("ts_reject_unknown")), promise.clone()],
             fnty.clone(),
             Repr::F64,
         );
         self.materialise(rv, fnty, Repr::F64)
-    }
-
-    /// `Promise.any`, as a loop this emits rather than a helper it calls.
-    ///
-    /// The runtime says which input fulfilled first, or that none did. What it
-    /// cannot do is build the `AggregateError` for the second case: that is a
-    /// class with a layout, and the runtime has no way to lay one out.
-    /// `p.then(f)`, as a task that awaits `p` and calls `f`.
-    ///
-    /// This is deliberately not a second suspension mechanism. The reaction is
-    /// a coroutine whose only `await` is of `p`, so parking, resuming and
-    /// turning a throw into a rejected promise are all the machinery `await`
-    /// already has. What `then` adds is that the task is queued rather than
-    /// entered, because a reaction never runs in the turn that registered it.
-    ///
-    /// A rejected `p` needs no handling here either: awaiting one throws, and
-    /// the catch-all every coroutine body carries turns that into a rejection
-    /// of the chained promise, which is what `then` with one callback does.
-    fn promise_then(
-        &mut self,
-        recv: Operand,
-        value: &Ty,
-        cb: &'a Expression<'a>,
-        ty: &Ty,
-        repr: Repr,
-        span: Span,
-    ) -> R<(RValue, Ty, Repr)> {
-        self.promise_reaction(recv, value, cb, ty, repr, span, Reaction::Then)
     }
 
     /// Node's callback shape over a promise-shaped call: `(err, value)` where
@@ -217,23 +186,37 @@ impl<'a> Builder<'a> {
     ) -> R<()> {
         let ty = Ty::Promise(Box::new(Ty::Void));
         let (rv, t, r) =
-            self.promise_reaction(promise, value, cb, &ty, Repr::F64, span, Reaction::Callback)?;
+            self.promise_reaction(promise, value, cb, None, &ty, span, Reaction::Callback)?;
         // Into a local rather than evaluated and dropped, so the release pass
         // has something to hang the promise's own release on.
         self.into_temp(rv, t, r);
         Ok(())
     }
 
+    /// `p.then(f)`, as a task that awaits `p` and calls `f`.
+    ///
+    /// This is deliberately not a second suspension mechanism. The reaction is
+    /// a coroutine whose only `await` is of `p`, so parking, resuming and
+    /// turning a throw into a rejected promise are all the machinery `await`
+    /// already has. What `then` adds is that the task is queued rather than
+    /// entered, because a reaction never runs in the turn that registered it.
+    ///
+    /// A rejected `p` needs no handling with one callback: awaiting one
+    /// throws, and the catch-all every coroutine body carries turns that into
+    /// a rejection of the chained promise. `rejected` is `then`'s second
+    /// callback, the one a rejection of the source reaches and a throw from
+    /// the first does not.
     pub(in crate::build) fn promise_reaction(
         &mut self,
         recv: Operand,
         value: &Ty,
         cb: &'a Expression<'a>,
+        rejected: Option<&'a Expression<'a>>,
         ty: &Ty,
-        repr: Repr,
         span: Span,
         kind: Reaction,
     ) -> R<(RValue, Ty, Repr)> {
+        let repr = Repr::F64;
         let Ty::Promise(result) = ty.inner().clone() else {
             return err(self.file, span, "`then` answers with a promise");
         };
@@ -246,11 +229,16 @@ impl<'a> Builder<'a> {
             Ty::Fn(f) => f.ret.clone(),
             _ => result.clone(),
         };
+        // What a `catch` handler reads its reason as, which the checker
+        // decided from the handler: `unknown` unless it reads a member off it.
+        let reason = match ct.inner() {
+            Ty::Fn(f) => f.params.first().cloned().unwrap_or(Ty::Unknown),
+            _ => Ty::Class("Error".into()),
+        };
         let cb_ty = Ty::Fn(Box::new(match kind {
+            Reaction::Then if rejected.is_some() => crate::ty::FnTy::new(vec![value.clone()], handler_ret),
             Reaction::Then => crate::ty::FnTy::new(vec![value.clone()], result.clone()),
-            Reaction::Catch => {
-                crate::ty::FnTy::new(vec![Ty::Class("Error".into())], handler_ret)
-            }
+            Reaction::Catch => crate::ty::FnTy::new(vec![reason.clone()], handler_ret),
             Reaction::Finally => crate::ty::FnTy::new(vec![], Ty::Void),
             // Node's shape: the failure first and the value second, and the
             // value parameter is not there at all where the call answers
@@ -272,7 +260,7 @@ impl<'a> Builder<'a> {
             && matches!(ct.inner(), Ty::Fn(f) if f.ret.inner() == &Ty::Promise(Box::new(result.clone())));
         let cb_ty = if chained {
             let params = match kind {
-                Reaction::Catch => vec![Ty::Class("Error".into())],
+                Reaction::Catch => vec![reason],
                 _ if *value == Ty::Void => Vec::new(),
                 _ => vec![value.clone()],
             };
@@ -304,20 +292,42 @@ impl<'a> Builder<'a> {
             _ => (crv, ct, cr),
         };
         let callback = self.materialise(crv, ct, cr);
+        // The second callback as the checker typed it: what it reads the
+        // reason as and what it answers are its own.
+        let second = match rejected {
+            Some(e2) => {
+                let (rv, t, r) = self.expr(e2)?;
+                let second_ty = match t.inner() {
+                    Ty::Fn(f) => Ty::Fn(Box::new(crate::ty::FnTy::new(
+                        vec![f.params.first().cloned().unwrap_or(Ty::Unknown)],
+                        f.ret.clone(),
+                    ))),
+                    _ => return err(self.file, e2.span(), "`then`'s second argument is a function"),
+                };
+                let (rv, t, r) = self.convert(rv, t, r, &second_ty, Repr::F64);
+                Some((self.materialise(rv, t, r), second_ty))
+            }
+            None => None,
+        };
 
         // The frame carries what the reaction needs: the promise to await and
         // the callback to call. Both are counted, so the frame owns them and
         // its release is what lets them go.
         let frame_idx = self.frames.len() as u32;
         let src_ty = Ty::Promise(Box::new(value.clone()));
-        self.frames.push(vec![
+        let mut slots = vec![
             FrameSlot { ll: "ptr", ty: src_ty.clone(), cell: false },
             FrameSlot { ll: "ptr", ty: cb_ty.clone(), cell: false },
-        ]);
+        ];
+        if let Some((_, second_ty)) = &second {
+            slots.push(FrameSlot { ll: "ptr", ty: second_ty.clone(), cell: false });
+        }
+        self.frames.push(slots);
         let name = format!("ts.{}.{frame_idx}", kind.tag());
 
         let saved = self.swap_out();
-        let built = self.reaction_body(&name, frame_idx, &src_ty, &cb_ty, &result, kind, chained);
+        let second_ty = second.as_ref().map(|(_, t)| t.clone());
+        let built = self.reaction_body(frame_idx, &src_ty, &cb_ty, second_ty.as_ref(), &result, kind, chained);
         self.swap_in(saved);
         self.extra.push(built?);
 
@@ -342,6 +352,12 @@ impl<'a> Builder<'a> {
             Place::Field { base: fr_l, index: 1, owner: FieldOwner::Frame(frame_idx) },
             RValue::Use(callback),
         ));
+        if let Some((handler, _)) = second {
+            self.emit(StmtKind::Assign(
+                Place::Field { base: fr_l, index: 2, owner: FieldOwner::Frame(frame_idx) },
+                RValue::Use(handler),
+            ));
+        }
         // A promise reaction is a microtask and a node callback is not: node
         // runs `fs.readFile`'s in the poll phase, after which the tick queue
         // drains before the next microtask. One helper each, so the runtime is
@@ -432,16 +448,51 @@ impl<'a> Builder<'a> {
     /// no source for it; everything after this is the ordinary coroutine
     /// pipeline, so `coro::split` turns the `await` into a state machine and
     /// `rc` places the releases.
+    /// Calls a reaction's callback and answers with what it answered, as the
+    /// chained promise's value: awaited where it answered a promise of it,
+    /// `undefined` where it answered nothing, and converted into the union
+    /// where the two paths of the reaction answer different types.
+    fn answer_with(&mut self, callback: Operand, callback_ty: &Ty, args: Vec<Operand>, n: usize, result: &Ty, chained: bool) -> R<()> {
+        let own = match callback_ty.inner() {
+            Ty::Fn(f) if !chained => f.ret.clone(),
+            _ => result.clone(),
+        };
+        let ret = if chained { Ty::Promise(Box::new(result.clone())) } else { own.clone() };
+        let out = self.closure_call(Callee::Closure(callback), args, n, ret.clone(), Repr::F64);
+        if chained {
+            let inner = self.materialise(out, ret, Repr::F64);
+            return self.await_chained(inner, result);
+        }
+        if *result == Ty::Void {
+            self.emit(StmtKind::Eval(out));
+            self.terminate(Term::Return(None));
+        } else if own == Ty::Void {
+            self.emit(StmtKind::Eval(out));
+            let (rv, ty, repr) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, result, Repr::F64);
+            let answer = self.materialise(rv, ty, repr);
+            self.terminate(Term::Return(Some(answer)));
+        } else if own != *result {
+            let (rv, ty, repr) = self.convert(out, own, Repr::F64, result, Repr::F64);
+            let answer = self.materialise(rv, ty, repr);
+            self.terminate(Term::Return(Some(answer)));
+        } else {
+            let answer = self.materialise(out, result.clone(), Repr::F64);
+            self.terminate(Term::Return(Some(answer)));
+        }
+        Ok(())
+    }
+
     fn reaction_body(
         &mut self,
-        name: &str,
         frame: u32,
         src_ty: &Ty,
         cb_ty: &Ty,
+        second_ty: Option<&Ty>,
         result: &Ty,
         kind: Reaction,
         chained: bool,
     ) -> R<Body> {
+        let name = format!("ts.{}.{frame}", kind.tag());
         let param_lls = vec!["ptr", "ptr"];
         self.body = Body::new(format!("{name}.body"), (result.clone(), Repr::F64));
         self.body.is_async = true;
@@ -475,8 +526,8 @@ impl<'a> Builder<'a> {
         // and is exactly what `then` should do. The other two handle it, so
         // they get a pad of their own that stops the exception.
         let handler = match kind {
-            Reaction::Then => None,
-            Reaction::Catch | Reaction::Finally | Reaction::Callback => {
+            Reaction::Then if second_ty.is_none() => None,
+            Reaction::Then | Reaction::Catch | Reaction::Finally | Reaction::Callback => {
                 let b = self.body.new_block();
                 self.body.blocks[b as usize].catches = true;
                 Some(b)
@@ -524,29 +575,8 @@ impl<'a> Builder<'a> {
         match kind {
             Reaction::Then => {
                 let args = if empty { Vec::new() } else { vec![raw] };
-                let ret = if chained {
-                    Ty::Promise(Box::new(result.clone()))
-                } else {
-                    result.clone()
-                };
                 let n = args.len();
-                let out = self.closure_call(
-                    Callee::Closure(Operand::Copy(Place::Local(cb))),
-                    args,
-                    n,
-                    ret.clone(),
-                    Repr::F64,
-                );
-                if chained {
-                    let inner = self.materialise(out, ret, Repr::F64);
-                    self.await_chained(inner, result)?;
-                } else if answers {
-                    let answer = self.materialise(out, result.clone(), Repr::F64);
-                    self.terminate(Term::Return(Some(answer)));
-                } else {
-                    self.emit(StmtKind::Eval(out));
-                    self.terminate(Term::Return(None));
-                }
+                self.answer_with(Operand::Copy(Place::Local(cb)), cb_ty, args, n, result, chained)?;
             }
             // The value the source settled with, as the union the handler's
             // answer widened the result to where it did.
@@ -602,52 +632,48 @@ impl<'a> Builder<'a> {
         // so the chained promise rejects with the reason the source had.
         if let Some(pad) = handler {
             self.start(pad);
-            let err_ty = Ty::Class("Error".into());
-            let exc = self.rt_call("ts_current_exc", vec![], err_ty.clone(), Repr::F64);
-            let e = self.into_temp(exc, err_ty, Repr::F64);
+            // The reason as whatever it was rejected with, boxed by the
+            // counting pair it travelled with: a promise may reject with a
+            // string as well as an `Error`, and a `catch` handler's parameter
+            // decides what it is read as. An unannotated one reads an `Error`,
+            // which is the checked narrowing a reason of any other kind fails.
+            // `finally` hands the reason on untouched, and a callback form's
+            // reason is always the runtime's own `Error`.
+            let e = if matches!(kind, Reaction::Callback) {
+                let err_ty = Ty::Class("Error".into());
+                let exc = self.rt_call("ts_current_exc", vec![], err_ty.clone(), Repr::F64);
+                self.into_temp(exc, err_ty, Repr::F64)
+            } else {
+                let exc = self.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
+                let reason = self.into_temp(exc, Ty::Unknown, Repr::F64);
+                let reader = match kind {
+                    Reaction::Catch => Some(cb_ty),
+                    Reaction::Then => second_ty,
+                    _ => None,
+                };
+                let want = match reader.map(Ty::inner) {
+                    Some(Ty::Fn(f)) => f.params.first().cloned().unwrap_or(Ty::Unknown),
+                    _ => Ty::Unknown,
+                };
+                let (rv, et, er) = self.convert(RValue::Use(reason), Ty::Unknown, Repr::F64, &want, Repr::F64);
+                self.materialise(rv, et, er)
+            };
             match kind {
                 Reaction::Catch => {
-                    // What the handler answers by its own type, which is one
-                    // half of the result where the result is a union.
-                    let handler_ret = match cb_ty.inner() {
-                        Ty::Fn(f) if !chained => f.ret.clone(),
-                        _ => result.clone(),
+                    self.answer_with(Operand::Copy(Place::Local(cb)), cb_ty, vec![e], 1, result, chained)?;
+                }
+                // `then`'s second callback, which the frame holds third.
+                Reaction::Then => {
+                    let Some(second_ty) = second_ty else {
+                        return err(self.file, Span::default(), "a `then` pad without a second callback");
                     };
-                    let ret = if chained {
-                        Ty::Promise(Box::new(result.clone()))
-                    } else {
-                        handler_ret.clone()
-                    };
-                    let out = self.closure_call(
-                        Callee::Closure(Operand::Copy(Place::Local(cb))),
-                        vec![e],
-                        1,
-                        ret.clone(),
-                        Repr::F64,
-                    );
-                    if chained {
-                        // A handler answering with a promise chains, the same
-                        // way `then`'s callback does.
-                        let inner = self.materialise(out, ret, Repr::F64);
-                        self.await_chained(inner, result)?;
-                    } else if *result == Ty::Void {
-                        self.emit(StmtKind::Eval(out));
-                        self.terminate(Term::Return(None));
-                    } else if handler_ret == Ty::Void {
-                        // Nothing answered is `undefined`, into the union.
-                        self.emit(StmtKind::Eval(out));
-                        let (rv, ty, repr) = self.convert(
-                            RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, result, Repr::F64);
-                        let answer = self.materialise(rv, ty, repr);
-                        self.terminate(Term::Return(Some(answer)));
-                    } else if handler_ret != *result {
-                        let (rv, ty, repr) = self.convert(out, handler_ret, Repr::F64, result, Repr::F64);
-                        let answer = self.materialise(rv, ty, repr);
-                        self.terminate(Term::Return(Some(answer)));
-                    } else {
-                        let answer = self.materialise(out, result.clone(), Repr::F64);
-                        self.terminate(Term::Return(Some(answer)));
-                    }
+                    let second = self.body.new_local(second_ty.clone(), Repr::F64, Some("rejected".into()));
+                    self.emit(StmtKind::Assign(
+                        Place::Local(second),
+                        RValue::Load(Place::Field { base: fr, index: 2, owner: FieldOwner::Frame(frame) }),
+                    ));
+                    let chains = matches!(second_ty.inner(), Ty::Fn(f) if f.ret.inner() == &Ty::Promise(Box::new(result.clone())));
+                    self.answer_with(Operand::Copy(Place::Local(second)), second_ty, vec![e], 1, result, chains)?;
                 }
                 // The reason in the first parameter and nothing in the
                 // second, which is node's: a failed call hands its callback
@@ -685,6 +711,11 @@ impl<'a> Builder<'a> {
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
+    /// `Promise.any`, as a loop this emits rather than a helper it calls.
+    ///
+    /// The runtime says which input fulfilled first, or that none did. What it
+    /// cannot do is build the `AggregateError` for the second case: that is a
+    /// class with a layout, and the runtime has no way to lay one out.
     pub(in crate::build) fn promise_any(
         &mut self,
         arg: &'a Expression<'a>,
@@ -890,12 +921,17 @@ impl<'a> Builder<'a> {
             Ty::Promise(Box::new(value)),
             Repr::F64,
         );
-        let reason = self.into_temp(
-            self.rt_call_args("ts_promise_take_error", vec![p]),
-            Ty::Class("Error".into()),
+        // Read as an `unknown` and checked into the `Error` the array holds:
+        // a reason of any other kind reaches here as node allows, and is the
+        // checked narrowing's refusal rather than a pointer read as one.
+        let raw = self.into_temp(
+            self.rt_call_args("ts_promise_take_reason", vec![p]),
+            Ty::Unknown,
             Repr::F64,
         );
-        self.used_rt.insert("ts_promise_take_error");
+        self.used_rt.insert("ts_promise_take_reason");
+        let (rv, rt, rr) = self.convert(RValue::Use(raw), Ty::Unknown, Repr::F64, &Ty::Class("Error".into()), Repr::F64);
+        let reason = self.materialise(rv, rt, rr);
         self.emit(StmtKind::Assign(
             Place::Index {
                 base: errs_l,
@@ -1292,12 +1328,16 @@ impl<'a> Builder<'a> {
         // Rejected: the error likewise, and it is an object rather than a
         // throw, which is what separates this from `Promise.all`.
         self.start(bad_b);
-        let e = self.into_temp(
-            self.rt_call_args("ts_promise_take_error", vec![p]),
-            bad_reason_ty,
-            bad_reason_r,
+        // Read as an `unknown` and checked into what the outcome holds, as
+        // `Promise.any`'s reasons are.
+        let raw = self.into_temp(
+            self.rt_call_args("ts_promise_take_reason", vec![p]),
+            Ty::Unknown,
+            Repr::F64,
         );
-        self.used_rt.insert("ts_promise_take_error");
+        self.used_rt.insert("ts_promise_take_reason");
+        let (rv, et, er) = self.convert(RValue::Use(raw), Ty::Unknown, Repr::F64, &bad_reason_ty, bad_reason_r);
+        let e = self.materialise(rv, et, er);
         let mut bad_fields: Vec<(u32, Operand)> = vec![
             (bad_status_i, Operand::Const(Const::Str(bad_lit))),
             (bad_reason_i, e),
@@ -1572,6 +1612,10 @@ impl<'a> Builder<'a> {
                         return err(self.file, span, "`Promise.reject` takes a value");
                     };
                     let (rv, t, r) = self.expr(e)?;
+                    // A reason is held as a pointer beside its counting pair,
+                    // so one that is not a pointer goes in as an `unknown`,
+                    // which is what a handler reads it as anyway.
+                    let (rv, t, r) = if t.is_ptr() { (rv, t, r) } else { self.convert(rv, t, r, &Ty::Unknown, Repr::F64) };
                     let o = self.materialise(rv, t.clone(), r);
                     self.rt_call(
                         "ts_promise_rejected",
@@ -1612,7 +1656,7 @@ impl<'a> Builder<'a> {
 
 pub fn reaction<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
-    let (c, ty, repr, m_span) = (cx.call, cx.ty.clone(), cx.repr, cx.span);
+    let (c, ty, m_span) = (cx.call, cx.ty.clone(), cx.span);
     let prop = cx.name();
     let value = crate::api::elem_of(&cx.recv_ty);
     let kind = match prop {
@@ -1623,7 +1667,8 @@ pub fn reaction<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                 return err(b.file, m_span, format!("`{prop}` takes a callback"));
             };
-            b.promise_reaction(recv, &value, e, &ty, repr, m_span, kind)
+            let rejected = if kind == Reaction::Then { c.arguments.get(1).and_then(|a| a.as_expression()) } else { None };
+            b.promise_reaction(recv, &value, e, rejected, &ty, m_span, kind)
 }
 
 /// The `Promise` statics, from the table rather than from a case in `call`.

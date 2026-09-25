@@ -223,6 +223,12 @@ the answer.
   connection could not be opened and a bare `bad port` where the Fetch
   Standard refuses the port; a failure after the connection opened has no
   `cause`, where node's undici names one of its own.
+- A promise rejects with whatever it is handed, and a reason is read as an
+  `Error` where `tsc`'s `any` is read for a member: a `catch` handler that
+  reads one off its parameter, `Promise.any`'s `errors` and an `allSettled`
+  outcome's `reason`. A reason that is not an `Error` reaching one of those is
+  the checked narrowing's `TypeError`, where node reads `undefined`; a handler
+  that only prints or passes its reason on takes it as the value it is.
 - A system error is an `ErrnoException` under the name `Error`, so
   `e.constructor === Error` is false for one, and a failed `listen` sets
   `errno` before `code` where node sets `code` first. Asserting a plain

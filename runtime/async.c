@@ -802,7 +802,7 @@ void ts_promise_resolve(TsPromise *p, uint64_t v) { settle(p, 1, v, NULL, NULL);
 //
 // Forwarding one promise's failure to another is what wanted it: rejecting
 // with `tsi_promise_settle_error` would build a second `Error` from the first
-// one's text and lose everything else about it, and `ts_reject_error` takes a
+// one's text and lose everything else about it, and `ts_reject_unknown` takes a
 // reference of its own, which leaves the caller's.
 void tsi_promise_reject_owned(TsPromise *p, void *err) {
   if (p->state) {
@@ -1658,6 +1658,13 @@ uint64_t ts_promise_take_value(TsPromise *p) {
 void *ts_promise_take_error(TsPromise *p) {
   if (p->error_ops && p->error) p->error_ops->dup(p->error);
   return p->error;
+}
+
+// The same reason as an `unknown`, boxed by the counting pair it travelled
+// with: a promise rejects with whatever it was handed, and a reader that
+// wants an `Error` checks it came out as one.
+void *ts_promise_take_reason(TsPromise *p) {
+  return ts_exc_unknown_of(ts_promise_take_error(p), p->error_ops);
 }
 
 static int timer_before(const Timer *a, const Timer *b) {
@@ -2908,12 +2915,15 @@ void ts_resolve_void(void *env, void *value, int64_t argc) {
 // The value is always an `Error`, because that is how the executor's parameter
 // is typed, so the counting operations for it are the ones the compiler hands
 // over at startup rather than something this has to be told per call.
-void ts_reject_error(void *env, void *err, int64_t argc) {
+// `reject(reason)`, where the reason is whatever the program handed it: node
+// takes any value, so it arrives as an `unknown` and settles as one, and a
+// handler reads it back out as the type it declared.
+void ts_reject_unknown(void *env, void *reason, int64_t argc) {
   (void)argc;
   TsPromise *p = env;
   if (p->state) return;
-  if (tsi_error_ops && err) tsi_error_ops->dup(err);
-  settle(p, 2, 0, err, tsi_error_ops);
+  if (tsi_unknown_ops && reason) tsi_unknown_ops->dup(reason);
+  settle(p, 2, 0, reason, tsi_unknown_ops);
 }
 
 // The handle, which is what a program holds and what `clearTimeout` takes.

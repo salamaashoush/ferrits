@@ -1477,7 +1477,7 @@ impl<'a> Infer<'a> {
     /// id out of the value's counting operations, and a type nobody recorded
     /// has none, so the box would carry -1 and `typeof` would answer for a
     /// type this program never named.
-    fn throwable(&mut self, ty: &Ty) {
+    pub(super) fn throwable(&mut self, ty: &Ty) {
         let t = ty.inner();
         if crate::ty::boxable(t) {
             self.boxed.borrow_mut().insert(t.clone());

@@ -29,7 +29,8 @@ members! {
     }
 
     "Promise.prototype" {
-        fn then(Str) -> Str = Lower::Custom(crate::build::lower::promise::reaction);
+        // The second callback is the one a rejection reaches.
+        opt1 then(Str, Str) -> Str = Lower::Custom(crate::build::lower::promise::reaction);
         fn catch(Str) -> Str = Lower::Custom(crate::build::lower::promise::reaction);
         fn finally(Str) -> Str = Lower::Custom(crate::build::lower::promise::reaction);
     }
@@ -101,10 +102,13 @@ fn any_ty(r: &mut dyn Ret) -> Result<Ty, String> {
                     an `Error` of its own, so there is no `Error` to extend"
             .into());
     }
+    // Each reason is read out of an `unknown` into the `errors` it collects.
+    r.compatible(&Ty::Class("Error".into()), &Ty::Unknown);
     Ok(Ty::Promise(Box::new(element(r, "any")?)))
 }
 
 fn all_settled_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    r.compatible(&Ty::Class("Error".into()), &Ty::Unknown);
     let e = element(r, "allSettled")?;
     let u = r.settled_union(e);
     Ok(Ty::Promise(Box::new(Ty::Array(Box::new(u)))))
@@ -135,6 +139,10 @@ fn resolve_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// fulfilled with: `Promise.reject<Box>(e)` is a `Promise<Box>`, which is
 /// what a function declared to answer one returns.
 fn reject_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    // The reason reaches a handler through an `unknown`, whatever it is.
+    if let Some(reason) = r.args().first().cloned() {
+        r.compatible(&reason, &Ty::Unknown);
+    }
     let value = r.type_args().first().cloned().unwrap_or(Ty::Never);
     Ok(Ty::Promise(Box::new(value)))
 }
@@ -148,7 +156,7 @@ fn with_resolvers_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     use crate::infer::Field;
     use crate::ty::{FnTy, Repr};
     let resolve = Ty::Fn(Box::new(FnTy::new(vec![t.clone()], Ty::Void)));
-    let reject = Ty::Fn(Box::new(FnTy::new(vec![Ty::Class("Error".into())], Ty::Void)));
+    let reject = Ty::Fn(Box::new(FnTy::new(vec![Ty::Unknown], Ty::Void)));
     let fields = vec![
         Field { optional: false, name: "promise".into(), ty: Ty::Promise(Box::new(t)), repr: Repr::F64 },
         Field { optional: false, name: "reject".into(), ty: reject, repr: Repr::F64 },

@@ -1705,7 +1705,7 @@ impl<'a> Builder<'a> {
                 fnty.clone(),
                 Repr::F64,
             );
-            let resolve = self.materialise(rv, fnty, Repr::F64);
+            let resolve = self.materialise(rv, fnty.clone(), Repr::F64);
             let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) else {
                 return err(self.file, n.span, "`new Promise` takes an executor");
             };
@@ -1714,14 +1714,28 @@ impl<'a> Builder<'a> {
             // called through a pointer with the arguments built at the site,
             // so handing one more than it takes is undefined rather than
             // ignored: an executor naming only `resolve` gets only `resolve`.
-            let wants_reject = match et.inner() {
-                Ty::Fn(f) => f.params.len() >= 2,
-                _ => false,
+            let declared: Vec<Ty> = match et.inner() {
+                Ty::Fn(f) => f.params.clone(),
+                _ => Vec::new(),
             };
             let exec = self.materialise(erv, et, er);
-            let mut args = vec![resolve];
-            if wants_reject {
-                args.push(self.reject_closure(&p));
+            // Each as the executor declared it: `rej: (e: Error) => void` is
+            // handed the `reject` that takes any reason through an adapter,
+            // or the `Error` it passes would be read as a tagged word.
+            let handed = |b: &mut Self, value: Operand, ty: Ty, at: usize| -> Operand {
+                match declared.get(at) {
+                    Some(want) if *want != ty => {
+                        let (rv, t, r) = b.convert(RValue::Use(value), ty, Repr::F64, want, Repr::F64);
+                        b.materialise(rv, t, r)
+                    }
+                    _ => value,
+                }
+            };
+            let mut args = vec![handed(self, resolve, fnty, 0)];
+            if declared.len() >= 2 {
+                let reject = self.reject_closure(&p);
+                let reject_ty = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void)));
+                args.push(handed(self, reject, reject_ty, 1));
             }
             let call =
                 self.closure_call(Callee::Closure(exec), args, 2, Ty::Void, Repr::Int);

@@ -37,6 +37,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_promise_await_settled", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_take_value", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_take_error", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_promise_take_reason", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_promise_rejected", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // The same, for a catch that cannot name what it caught. `Promise.try` is
     // the only caller and takes the reference the throw handed over.
@@ -149,7 +150,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // read as a double's and came back zero every time.
     rt("ts_resolve_bool", "void", &["ptr", "i32", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_resolve_ptr", "void", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_reject_error", "void", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_reject_unknown", "void", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_resolve_void", "void", &["ptr", "ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `AsyncLocalStorage` and `AsyncResource`, which are the async context.
     // `enter` and `leave` are a pair the compiler emits twice, once on each

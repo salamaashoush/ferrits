@@ -22,6 +22,16 @@ pub(super) fn is_const_assertion(t: &TSType<'_>) -> bool {
         if matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const"))
 }
 
+/// A type with no values in it, or a container of one: what `Promise.reject`
+/// answers and what an empty list reads as, which a sibling's type absorbs.
+fn holds_never(t: &Ty) -> bool {
+    match t.inner() {
+        Ty::Never => true,
+        Ty::Promise(v) | Ty::Array(v) => holds_never(v),
+        _ => false,
+    }
+}
+
 /// What `delete` was applied to, which decides whether it can mean anything.
 enum DeleteTarget {
     /// A declared property whose type admits `undefined`, so a store of
@@ -1590,9 +1600,13 @@ impl<'a> Infer<'a> {
                             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
                         )
                         && inferred.as_ref().is_some_and(|w| matches!(w.inner(), Ty::Fn(_)));
+                    // A first element that can never hold a value, the
+                    // `Promise<never>` of `Promise.reject(e)`, says nothing
+                    // about the next: it takes whatever that one is.
+                    let empty_so_far = !annotated && inferred.as_ref().is_some_and(holds_never);
                     let t = match own {
                         Some(own) => own,
-                        None if alone => self.tc_expr(x, None),
+                        None if alone || empty_so_far => self.tc_expr(x, None),
                         None => self.tc_expr(x, inferred.as_ref()),
                     };
                     // Under a `const` type parameter the elements keep the
@@ -1614,6 +1628,8 @@ impl<'a> Infer<'a> {
                             tuple = true;
                         }
                         Some(w) if let Some(joined) = join_fns(w, &t) => inferred = Some(joined),
+                        Some(w) if holds_never(w) && self.compatible(w, &t) => inferred = Some(t),
+                        Some(w) if holds_never(&t) && self.compatible(&t, w) => {}
                         Some(w) if !self.compatible(&t, w) || matches!(t, Ty::Null | Ty::Undef) || matches!(w.inner(), Ty::Null | Ty::Undef) => {
                             let mut members = UnionParts::default();
                             self.collect_member(w.clone(), &mut members);

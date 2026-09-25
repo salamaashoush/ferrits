@@ -222,5 +222,6 @@ TsPromise *ts_promise_resolved_owned(uint64_t v, const TsElemOps *value_ops);
 int32_t ts_promise_settled(TsPromise *p);
 uint64_t ts_promise_take_value(TsPromise *p);
 void *ts_promise_take_error(TsPromise *p);
+void *ts_promise_take_reason(TsPromise *p);
 
 #endif

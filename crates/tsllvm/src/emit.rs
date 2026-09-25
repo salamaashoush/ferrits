@@ -7959,8 +7959,13 @@ impl<'a> Emitter<'a> {
             // there, and `ret void null` is not IR. A concise-bodied arrow is
             // where this arrives: `(): void => f()` has a body whose value is
             // the void call, so the builder returns it.
-            Term::Return(Some(_)) if !b.is_entry && matches!(b.ret.0, Ty::Void | Ty::Never) => {
+            Term::Return(Some(_)) if !b.is_entry && b.ret.0 == Ty::Void => {
                 self.line("ret void");
+            }
+            // A `never` has no value to return, so a body that returns one,
+            // `(v: never) => v`, is one no run reaches the end of.
+            Term::Return(Some(_)) if !b.is_entry && b.ret.0 == Ty::Never => {
+                self.line("unreachable");
             }
             Term::Return(Some(o)) if b.returns_bits => {
                 let (v, ll) = self.operand(b, o);

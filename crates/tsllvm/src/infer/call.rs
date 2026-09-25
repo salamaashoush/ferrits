@@ -2218,10 +2218,9 @@ impl<'a> Infer<'a> {
             // many arguments as the executor actually declares, since a
             // closure is called through a pointer and handing it one more than
             // it takes is undefined.
-            let reject = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                vec![Ty::Class("Error".into())],
-                Ty::Void,
-            )));
+            // `reject` takes any reason, which node's does, and a handler
+            // reads it back out of the `unknown` it travels as.
+            let reject = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void)));
             let exec = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![resolve, reject], Ty::Void)));
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
@@ -4273,6 +4272,31 @@ impl<'a> Infer<'a> {
     /// Through the same `record::ty` every rule goes through, so the name and
     /// the call that answers one reach a single interned shape rather than two
     /// layouts that render the same.
+    /// What a `catch` handler reads its reason as. A promise rejects with
+    /// whatever it was given, and `tsc` types the parameter `any`: a handler
+    /// that annotates it gets that, one that reads the reason only as a value
+    /// gets `unknown`, which holds a reason of any kind, and one that reads a
+    /// member off it gets the `Error` it has to be for that to mean anything.
+    fn catch_reason(&mut self, handler: &'a Expression<'a>) -> Ty {
+        let params = match handler.without_parentheses() {
+            Expression::ArrowFunctionExpression(f) => &f.params,
+            Expression::FunctionExpression(f) => &f.params,
+            _ => return Ty::Class("Error".into()),
+        };
+        let Some(first) = params.items.first() else { return Ty::Unknown };
+        if let Some(a) = &first.type_annotation {
+            return self.resolve(&a.type_annotation);
+        }
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let before = self.quiet_errors;
+        let probe = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Never)));
+        self.tc_expr(handler, Some(&probe));
+        let clean = self.quiet_errors == before;
+        self.quiet_errors = before;
+        self.quiet = quiet;
+        if clean { Ty::Unknown } else { Ty::Class("Error".into()) }
+    }
+
     pub(super) fn record_ty(&mut self, name: &str) -> Option<Ty> {
         let mut cx = RetCtx {
             inf: self,
@@ -5186,13 +5210,6 @@ impl<'a> Infer<'a> {
                     self.err(m.span, "`then` takes a callback");
                     return Ty::Error;
                 };
-                if c.arguments.len() > 1 {
-                    self.err(
-                        m.span,
-                        "`then` with a second callback is not supported; use `.catch(...)` after it, which is the same thing and reads better",
-                    );
-                    return Ty::Error;
-                }
                 let got = self.tc_expr(e, Some(&cb));
                 let Ty::Fn(f) = got.inner() else {
                     self.err(e.span(), format!("`then` takes a function, found `{}`", self.a.show(&got)));
@@ -5227,26 +5244,62 @@ impl<'a> Infer<'a> {
                     Ty::Promise(r) => (**r).clone(),
                     _ => f.ret.clone(),
                 };
+                // The second callback, which a rejection of this promise
+                // reaches and a throw from the first does not. What the
+                // chained promise settles with is either callback's answer.
+                if let Some(onrejected) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+                    if c.arguments.len() > 2 {
+                        self.err(m.span, "`then` takes two callbacks at most");
+                    }
+                    let reason = self.catch_reason(onrejected);
+                    let hint = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![reason], Ty::Never)));
+                    self.throwable(&Ty::Class("Error".into()));
+                    let got = self.tc_expr(onrejected, Some(&hint));
+                    let Ty::Fn(g) = got.inner() else {
+                        self.err(onrejected.span(), format!("`then` takes a function, found `{}`", self.a.show(&got)));
+                        return Ty::Error;
+                    };
+                    let other = match g.ret.inner() {
+                        Ty::Promise(r) => (**r).clone(),
+                        _ => g.ret.clone(),
+                    };
+                    if other == ret || other == Ty::Never {
+                        return Ty::Promise(Box::new(ret));
+                    }
+                    if ret == Ty::Never {
+                        return Ty::Promise(Box::new(other));
+                    }
+                    if ret == Ty::Void && other == Ty::Void {
+                        return Ty::Promise(Box::new(Ty::Void));
+                    }
+                    let undefined = |t: &Ty| if *t == Ty::Void { Ty::Undef } else { t.clone() };
+                    let mut parts = super::UnionParts::default();
+                    self.collect_member(undefined(&ret), &mut parts);
+                    self.collect_member(undefined(&other), &mut parts);
+                    let joined = self.assemble_union(onrejected.span(), parts);
+                    return Ty::Promise(Box::new(joined));
+                }
                 return Ty::Promise(Box::new(ret));
             }
             if prop == "catch" {
-                // `Never` asks for the handler's own answer, as `then`'s
-                // hint does: the promise `catch` hands back settles with
-                // either, so the handler's type is half of it rather
-                // than something the promise's type constrains.
-                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(
-                    vec![Ty::Class("Error".into())],
-                    Ty::Never,
-                )));
                 let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) else {
                     self.err(m.span, "`catch` takes a handler");
                     return Ty::Error;
                 };
+                // `Never` asks for the handler's own answer, as `then`'s
+                // hint does: the promise `catch` hands back settles with
+                // either, so the handler's type is half of it rather
+                // than something the promise's type constrains.
+                let reason = self.catch_reason(e);
+                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![reason], Ty::Never)));
                 let got = self.tc_expr(e, Some(&cb));
                 let Ty::Fn(f) = got.inner() else {
                     self.err(e.span(), format!("`catch` takes a function, found `{}`", self.a.show(&got)));
                     return Ty::Error;
                 };
+                // The reaction reads the reason out of an `unknown`, whatever
+                // the handler reads it as.
+                self.throwable(&Ty::Class("Error".into()));
                 if f.params.len() > 1 {
                     self.err(e.span(), "`catch`'s handler takes one argument");
                 }
