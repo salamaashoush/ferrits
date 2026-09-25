@@ -1104,7 +1104,7 @@ impl<'a> Infer<'a> {
                 // which is what a callback costs today.
                 param_repr: vec![Repr::F64; count],
                 ret_repr: Repr::F64,
-                predicate: None,
+                properties: None, predicate: None,
             },
         );
         self.a.ext_instances.insert(ikey, fkey.clone());
@@ -1252,7 +1252,7 @@ impl<'a> Infer<'a> {
                 ret: rty,
                 param_repr: vec![Repr::F64; count],
                 ret_repr: Repr::F64,
-                predicate: None,
+                properties: None, predicate: None,
             },
         );
         self.a.ext_instances.insert(ikey, fkey.clone());

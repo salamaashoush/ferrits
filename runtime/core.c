@@ -1052,6 +1052,186 @@ void *ts_closure_identity(void *p) {
   return c->identity ? c->identity : p;
 }
 
+// What JavaScript knows of a function's code: its name, its `length`, what
+// the printer calls it, and for a class the class it extends. The program
+// writes the table where it reads any of it, keyed by the code pointer a
+// closure carries; a program that does not links these empty ones.
+typedef struct {
+  void *code;
+  TsString *name;
+  int64_t length;
+  int64_t kind;
+  TsString *base;
+} TsFnMeta;
+
+enum { FN_PLAIN, FN_ASYNC, FN_GENERATOR, FN_ASYNC_GENERATOR, FN_CLASS, FN_BOUND };
+
+extern const TsFnMeta *ts_fn_meta_table;
+extern int64_t ts_fn_meta_count;
+__attribute__((weak)) const TsFnMeta *ts_fn_meta_table = NULL;
+__attribute__((weak)) int64_t ts_fn_meta_count = 0;
+
+static TsFnMeta *fn_meta_sorted;
+static pthread_once_t fn_meta_once = PTHREAD_ONCE_INIT;
+
+static int fn_meta_order(const void *a, const void *b) {
+  const uintptr_t x = (uintptr_t)((const TsFnMeta *)a)->code, y = (uintptr_t)((const TsFnMeta *)b)->code;
+  return x < y ? -1 : x > y;
+}
+
+static void fn_meta_sort(void) {
+  if (!ts_fn_meta_count) return;
+  fn_meta_sorted = malloc((size_t)ts_fn_meta_count * sizeof *fn_meta_sorted);
+  if (!fn_meta_sorted) trap("out of memory reading a function's name");
+  memcpy(fn_meta_sorted, ts_fn_meta_table, (size_t)ts_fn_meta_count * sizeof *fn_meta_sorted);
+  qsort(fn_meta_sorted, (size_t)ts_fn_meta_count, sizeof *fn_meta_sorted, fn_meta_order);
+}
+
+static const TsFnMeta *fn_meta(void *f) {
+  if (!f || f == tsi_null) return NULL;
+  pthread_once(&fn_meta_once, fn_meta_sort);
+  if (!fn_meta_sorted) return NULL;
+  const TsFnMeta key = {.code = ((TsClosureRef *)ts_closure_identity(f))->code};
+  return bsearch(&key, fn_meta_sorted, (size_t)ts_fn_meta_count, sizeof *fn_meta_sorted, fn_meta_order);
+}
+
+// What a `bind` closed over, which its environment holds first. A bound
+// function's row carries how many arguments the `bind` supplied in place of a
+// length, and everything else about it is read off this.
+static void *fn_bound_target(void *f) {
+  return *(void **)((TsClosureRef *)ts_closure_identity(f))->env;
+}
+
+// The kind of what a function finally calls, through any number of `bind`s.
+static int64_t fn_underlying_kind(void *f) {
+  for (const TsFnMeta *m = fn_meta(f); m; m = fn_meta(f)) {
+    if (m->kind != FN_BOUND) return m->kind;
+    f = fn_bound_target(f);
+  }
+  return FN_PLAIN;
+}
+
+TsString *ts_fn_name(void *f) {
+  const TsFnMeta *m = fn_meta(f);
+  if (m && m->kind == FN_BOUND) {
+    TsString *bound = ts_str_new_lit("bound ");
+    TsString *inner = ts_fn_name(fn_bound_target(f));
+    TsString *name = ts_str_concat(bound, inner);
+    ts_str_drop(bound);
+    ts_str_drop(inner);
+    return name;
+  }
+  return m ? m->name : ts_str_new_lit("");
+}
+
+double ts_fn_length(void *f) {
+  const TsFnMeta *m = fn_meta(f);
+  if (m && m->kind == FN_BOUND) {
+    const double left = ts_fn_length(fn_bound_target(f)) - (double)m->length;
+    return left > 0 ? left : 0;
+  }
+  return m ? (double)m->length : 0;
+}
+
+// What node's printer writes for a function before any properties it has:
+// `[Function: f]`, `[Function (anonymous)]`, the three coroutine kinds, and
+// `[class C extends B]`.
+TsString *ts_fn_inspect(void *f) {
+  const TsFnMeta *m = fn_meta(f);
+  // A bound function is a `Function` whatever it binds, named `bound f`, and
+  // node adds the tag of a coroutine it binds after it.
+  if (m && m->kind == FN_BOUND) {
+    static const char *const TAGS[] = {"", " AsyncFunction", " GeneratorFunction", " AsyncGeneratorFunction", ""};
+    const int64_t under = fn_underlying_kind(f);
+    TsString *parts[4] = {ts_str_new_lit("[Function: "), ts_fn_name(f), ts_str_new_lit("]"),
+                          ts_str_new_lit(TAGS[under >= 0 && under < 5 ? under : 0])};
+    TsString *out = ts_str_concat_n(parts, 4);
+    for (int i = 0; i < 4; i++) ts_str_drop(parts[i]);
+    return out;
+  }
+  const char *name = m ? ts_str_flatten(m->name) : "";
+  const size_t nl = m ? (size_t)m->name->len : 0;
+  const char *base = m && m->base ? ts_str_flatten(m->base) : NULL;
+  const size_t bl = base ? (size_t)m->base->len : 0;
+  static const char *const KINDS[] = {"Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"};
+  const int64_t kind = m ? m->kind : FN_PLAIN;
+  char *buf = malloc(nl + bl + 48);
+  if (!buf) trap("out of memory printing a function");
+  size_t n = 0;
+  if (kind == FN_CLASS) {
+    memcpy(buf, "[class ", 7);
+    n = 7;
+    if (nl) {
+      memcpy(buf + n, name, nl);
+      n += nl;
+    } else {
+      memcpy(buf + n, "(anonymous)", 11);
+      n += 11;
+    }
+    if (bl) {
+      memcpy(buf + n, " extends ", 9);
+      memcpy(buf + n + 9, base, bl);
+      n += 9 + bl;
+    }
+  } else {
+    const char *k = KINDS[kind >= 0 && kind < 4 ? kind : 0];
+    buf[n++] = '[';
+    memcpy(buf + n, k, strlen(k));
+    n += strlen(k);
+    if (nl) {
+      memcpy(buf + n, ": ", 2);
+      memcpy(buf + n + 2, name, nl);
+      n += 2 + nl;
+    } else {
+      memcpy(buf + n, " (anonymous)", 12);
+      n += 12;
+    }
+  }
+  buf[n++] = ']';
+  char *bytes = tsi_bump_k(n + 1, TS_K_STR_DATA);
+  memcpy(bytes, buf, n);
+  bytes[n] = 0;
+  free(buf);
+  int64_t units = tsi_utf8_measure(bytes, n);
+  if (units < 0) units = (int64_t)n;
+  return tsi_str_known(bytes, (int64_t)n, units);
+}
+
+// What node prints for a function with properties past the depth it walks
+// to: its constructor's name alone, which for a class is `Function`.
+TsString *ts_fn_inspect_brief(void *f) {
+  const TsFnMeta *m = fn_meta(f);
+  switch (m ? m->kind : FN_PLAIN) {
+    case FN_ASYNC: return ts_str_new_lit("[AsyncFunction]");
+    case FN_GENERATOR: return ts_str_new_lit("[GeneratorFunction]");
+    case FN_ASYNC_GENERATOR: return ts_str_new_lit("[AsyncGeneratorFunction]");
+    default: return ts_str_new_lit("[Function]");
+  }
+}
+
+// Which `prototype` node's printer shows under `showHidden`: none for an
+// arrow, a method or a bound function, 1 for an ordinary one whose
+// `constructor` is the function again, 2 and 3 for a generator's and an
+// async generator's, which are objects of their own with no `constructor`.
+int32_t ts_fn_prototype_kind(void *f) {
+  if (!f || f == tsi_null) return 0;
+  const TsFnMeta *m = fn_meta(f);
+  if (m && m->kind == FN_GENERATOR) return 2;
+  if (m && m->kind == FN_ASYNC_GENERATOR) return 3;
+  return ((TsClosureRef *)ts_closure_identity(f))->prototype_desc != -1;
+}
+
+// The `Symbol.toStringTag` a coroutine function carries, and a bound one of
+// what it binds; empty for every other function.
+TsString *ts_fn_tag(void *f) {
+  switch (f && f != tsi_null ? fn_underlying_kind(f) : FN_PLAIN) {
+    case FN_ASYNC: return ts_str_new_lit("AsyncFunction");
+    case FN_GENERATOR: return ts_str_new_lit("GeneratorFunction");
+    case FN_ASYNC_GENERATOR: return ts_str_new_lit("AsyncGeneratorFunction");
+    default: return ts_str_new_lit("");
+  }
+}
+
 typedef struct FunctionPropertiesRoot {
   TsClosureRef *closure;
   struct FunctionPropertiesRoot *next;

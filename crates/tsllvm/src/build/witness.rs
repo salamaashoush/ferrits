@@ -245,8 +245,11 @@ impl<'a> Builder<'a> {
         let env_shape = self.bound_env(cls);
         // A body that reads its receiver takes the one the call names, which
         // is `undefined` where it names none.
+        let length = self.method_decls.get(&sig.ll_name).map_or(sig.params.len() as u32, |d| Self::js_length(&d.def.value.params));
+        let kind = Self::fn_kind(sig.is_async, sig.is_generator);
         if !self.a.receiver_readers(cls, member).is_empty() {
             let func = self.detachable_thunk(cls, member, &sig, env_shape)?;
+            self.record_fn_meta(&func, member, length, kind, None);
             let closure = RValue::Closure {
                 func,
                 env: vec![looked_up, Operand::Const(Const::Null)],
@@ -259,6 +262,7 @@ impl<'a> Builder<'a> {
             return Ok((closure, Ty::Fn(Box::new(value)), Repr::F64));
         }
         let func = self.bound_thunk(cls, member, &sig, env_shape)?;
+        self.record_fn_meta(&func, member, length, kind, None);
         let closure = RValue::Closure {
             func,
             env: vec![looked_up, Operand::Const(Const::Null)],

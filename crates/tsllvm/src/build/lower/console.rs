@@ -4,15 +4,37 @@
 use super::super::*;
 use super::Cx;
 
+// An argument to a console line, evaluated: one value, or a spread written
+// out in its place a value an element, a tuple's known here and an array's a
+// loop.
+enum Logged {
+    One(Operand, Ty, Repr),
+    Tuple(Operand, crate::ty::TupleTy),
+    Each(Operand, Ty),
+}
+
+// Whether a value of this type may be a string when it runs, which is what
+// makes it a format string where it comes first.
+fn may_be_string(ty: &Ty) -> bool {
+    match ty.inner() {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Unknown | Ty::Any => true,
+        Ty::Array(e) => may_be_string(e),
+        Ty::Tuple(items) => items.iter().next().is_some_and(may_be_string),
+        _ => false,
+    }
+}
+
 impl<'a> Builder<'a> {
     fn console_log(&mut self, c: &'a CallExpression<'a>, to_err: bool) -> R<(RValue, Ty, Repr)> {
         let begin = if to_err { "ts_err_begin" } else { "ts_log_begin" };
         let end = if to_err { "ts_err_end" } else { "ts_log_end" };
 
         // A literal first argument holding placeholders is a format string, and
-        // the plan for it is made here rather than at run time.
+        // the plan for it is made here rather than at run time, where the count
+        // of the arguments after it is known here too.
+        let spread = c.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_)));
         let plan = match c.arguments.first().and_then(|a| a.as_expression()) {
-            Some(Expression::StringLiteral(sl)) => {
+            Some(Expression::StringLiteral(sl)) if !spread => {
                 Self::format_plan(sl.value.as_str(), c.arguments.len() - 1)
             }
             _ => None,
@@ -20,21 +42,182 @@ impl<'a> Builder<'a> {
         if let Some((pieces, used)) = plan {
             return self.console_format(c, to_err, &pieces, used);
         }
+        // A format that is not a literal, or one whose arguments arrive
+        // through a spread, is scanned while the program runs.
+        let first_may_format = match c.arguments.first() {
+            Some(Argument::SpreadElement(sp)) => may_be_string(&self.node_ty(sp.argument.node_id())),
+            Some(a) => match a.as_expression() {
+                Some(Expression::StringLiteral(sl)) => spread && sl.value.contains('%'),
+                Some(e) => c.arguments.len() > 1 && may_be_string(&self.node_ty(e.node_id())),
+                None => false,
+            },
+            None => false,
+        };
+        if first_may_format {
+            return self.console_dynamic(c, to_err);
+        }
 
         // Every argument is evaluated before the line is opened. That is the
         // order JavaScript uses, and it is what keeps a console.log inside an
         // argument from printing in the middle of this one.
-        //
-        // A spread is evaluated in its place and written out in its place, one
-        // value an element: a tuple's are known here and an array's are a loop.
-        // What it holds is printed as a value whatever it is, so a format
-        // string arriving through one is text, which is the one way this
-        // differs from node and needs an array whose first element is one.
-        enum Logged {
-            One(Operand, Ty, Repr),
-            Tuple(Operand, crate::ty::TupleTy),
-            Each(Operand, Ty),
+        let values = self.logged_values(c)?;
+        let rv = self.rt_call(begin, vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        for value in values {
+            self.logged_each(value, |b, o, t, r| b.log_one(o, &t, r))?;
         }
+        let rv = self.rt_call(end, vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    }
+
+    /// Each value of an argument, in order.
+    fn logged_each(&mut self, value: Logged, mut write: impl FnMut(&mut Self, Operand, Ty, Repr) -> R<()>) -> R<()> {
+        match value {
+            Logged::One(o, t, r) => write(self, o, t, r),
+            Logged::Tuple(o, items) => self.walk_tuple(&o, &items, |b, _, ty, load| {
+                let v = b.into_temp(load, ty.clone(), Repr::F64);
+                write(b, v, ty.clone(), Repr::F64)
+            }),
+            Logged::Each(o, elem) => {
+                let repr = self.elem_r(&elem);
+                let base = o.local().expect("a spread array is materialised");
+                self.each_index(&o, |b, index| {
+                    let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                    let v = b.into_temp(load, elem.clone(), repr);
+                    write(b, v, elem.clone(), repr)
+                })
+            }
+        }
+    }
+
+    /// A console line whose format the compiler could not plan: a string the
+    /// program built, or arguments arriving through a spread. The runtime scans
+    /// the format as node does and answers the placeholder each argument meets;
+    /// the conversion for each is still chosen here, from the argument's type.
+    fn console_dynamic(&mut self, c: &'a CallExpression<'a>, to_err: bool) -> R<(RValue, Ty, Repr)> {
+        let begin = if to_err { "ts_err_begin" } else { "ts_log_begin" };
+        let end = if to_err { "ts_err_end" } else { "ts_log_end" };
+        let values = self.logged_values(c)?;
+        let rv = self.rt_call(begin, vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let mut total = Operand::Const(Const::Int(0));
+        for value in &values {
+            let count = match value {
+                Logged::One(..) => Operand::Const(Const::Int(1)),
+                Logged::Tuple(o, items) => self.tuple_length(o, items),
+                Logged::Each(o, _) => self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int),
+            };
+            total = self.into_temp(RValue::Binary(BinOp::Add, total, count), Ty::Num, Repr::Int);
+        }
+        let total = self.into_temp(RValue::Cast { op: CastOp::IntToF64, val: total }, Ty::Num, Repr::F64);
+        let rv = self.rt_call("ts_fmt_start", vec![total], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        for value in values {
+            self.logged_each(value, |b, o, t, r| b.format_step(o, &t, r))?;
+        }
+        let rv = self.rt_call("ts_fmt_close", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let rv = self.rt_call(end, vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    }
+
+    /// One argument of a line the runtime is formatting: the placeholder it
+    /// meets, and the conversion that placeholder asks of its type. A string
+    /// hands itself over in case it is the format; an `unknown` does where it
+    /// holds one.
+    fn format_step(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
+        let kind = self.temp(Ty::Num, Repr::F64);
+        if matches!(ty.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) && !ty.is_opt() {
+            let rv = self.rt_call("ts_fmt_next_str", vec![o.clone()], Ty::Num, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(kind), rv));
+        } else if matches!(ty.inner(), Ty::Unknown | Ty::Any) && !ty.is_opt()
+            && let Some(is_str) = self.narrow_test(&o, &Ty::Unknown, &Ty::Str)
+        {
+            let (yes, no, join) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is_str, then: yes, else_: no });
+            self.start(yes);
+            let text = self.tagged_member_read(&Ty::Unknown, &Ty::Str, o.clone(), Repr::F64);
+            let rv = self.rt_call("ts_fmt_next_str", vec![text], Ty::Num, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(kind), rv));
+            self.terminate(Term::Goto(join));
+            self.start(no);
+            let rv = self.rt_call("ts_fmt_next", vec![], Ty::Num, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(kind), rv));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+        } else {
+            let rv = self.rt_call("ts_fmt_next", vec![], Ty::Num, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(kind), rv));
+        }
+        let code = self.into_temp(
+            RValue::Cast { op: CastOp::F64ToInt, val: Operand::Copy(Place::Local(kind)) },
+            Ty::Num,
+            Repr::Int,
+        );
+        let writer = self.format_writer(ty, repr)?;
+        self.emit(StmtKind::Eval(RValue::Call { func: Callee::Static(writer), args: vec![o, code] }));
+        Ok(())
+    }
+
+    /// The function writing a value of one type by the placeholder it met:
+    /// the format itself where it was the format, the value as a plain
+    /// argument where it met none, and each placeholder's conversion else.
+    fn format_writer(&mut self, ty: &Ty, repr: Repr) -> R<String> {
+        let key = (ty.clone(), repr);
+        if let Some(name) = self.format_writers.get(&key) {
+            return Ok(name.clone());
+        }
+        let name = format!("ts.format.write.{}", self.format_writers.len());
+        self.format_writers.insert(key, name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        let value = self.body.new_local(ty.clone(), repr, None);
+        self.body.params.push(value);
+        let code = self.body.new_local(Ty::Num, Repr::Int, None);
+        self.body.params.push(code);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = self.format_writer_body(Operand::Copy(Place::Local(value)), Operand::Copy(Place::Local(code)), ty, repr);
+        self.terminate(Term::Return(None));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    fn format_writer_body(&mut self, o: Operand, code: Operand, ty: &Ty, repr: Repr) -> R<()> {
+        const KINDS: [(u8, FmtKind); 8] = [
+            (b's', FmtKind::Str), (b'd', FmtKind::Num), (b'i', FmtKind::Int), (b'f', FmtKind::Float),
+            (b'j', FmtKind::Json), (b'o', FmtKind::InspectHidden), (b'O', FmtKind::Inspect), (b'c', FmtKind::Css),
+        ];
+        let done = self.fresh();
+        let format = self.fresh();
+        let plain = self.fresh();
+        let blocks: Vec<BlockId> = KINDS.iter().map(|_| self.fresh()).collect();
+        let mut arms: Vec<(Const, BlockId)> = vec![(Const::Int(-1), format)];
+        arms.extend(KINDS.iter().zip(&blocks).map(|((letter, _), b)| (Const::Int(i64::from(*letter)), *b)));
+        self.terminate(Term::Switch { scrutinee: code, arms, default: plain });
+        self.start(format);
+        self.terminate(Term::Goto(done));
+        for ((_, placeholder), block) in KINDS.iter().zip(blocks) {
+            self.start(block);
+            self.log_formatted(o.clone(), ty, repr, placeholder)?;
+            self.terminate(Term::Goto(done));
+        }
+        self.start(plain);
+        self.log_one(o, ty, repr)?;
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok(())
+    }
+
+    /// Every argument evaluated before the line is opened. That is the order
+    /// JavaScript uses, and it is what keeps a console.log inside an argument
+    /// from printing in the middle of this one.
+    fn logged_values(&mut self, c: &'a CallExpression<'a>) -> R<Vec<Logged>> {
         let mut values = Vec::new();
         for (at, arg) in c.arguments.iter().enumerate() {
             let later = self.rest_impure(c.arguments[at + 1..].iter().map(|a| a.as_expression()));
@@ -57,30 +240,7 @@ impl<'a> Builder<'a> {
             let o = self.snapshot(o, &t, r, later);
             values.push(Logged::One(o, t, r));
         }
-
-        let rv = self.rt_call(begin, vec![], Ty::Void, Repr::Int);
-        self.emit(StmtKind::Eval(rv));
-        for value in values {
-            match value {
-                Logged::One(o, t, r) => self.log_one(o, &t, r)?,
-                Logged::Tuple(o, items) => self.walk_tuple(&o, &items, |b, _, ty, load| {
-                    let v = b.into_temp(load, ty.clone(), Repr::F64);
-                    b.log_one(v, ty, Repr::F64)
-                })?,
-                Logged::Each(o, elem) => {
-                    let repr = self.elem_r(&elem);
-                    let base = o.local().expect("a spread array is materialised");
-                    self.each_index(&o, |b, index| {
-                        let load = RValue::Load(Place::Index { base, index: Box::new(index) });
-                        let v = b.into_temp(load, elem.clone(), repr);
-                        b.log_one(v, &elem, repr)
-                    })?;
-                }
-            }
-        }
-        let rv = self.rt_call(end, vec![], Ty::Void, Repr::Int);
-        self.emit(StmtKind::Eval(rv));
-        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+        Ok(values)
     }
 
 
@@ -496,7 +656,7 @@ impl<'a> Builder<'a> {
                     return Ok(());
                 }
                 // node stops at `depth: 2` and writes the kind in brackets.
-                if depth > 2 {
+                if depth > self.ins_depth {
                     match prim {
                         Some(p) => word(self, &format!("[{}]", p.name())),
                         None => word(self, "[Array]"),
@@ -523,6 +683,7 @@ impl<'a> Builder<'a> {
                 );
                 self.emit(StmtKind::Eval(begin));
                 let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                let len_all = len.clone();
                 if let Some(p) = prim {
                     self.ins_named_base(p.name(), len.clone(), Repr::Int)?;
                 }
@@ -609,6 +770,9 @@ impl<'a> Builder<'a> {
                     Repr::Int,
                 );
                 self.emit(StmtKind::Eval(rv));
+                if self.ins_hidden {
+                    self.ins_hidden_entries(&o, prim, len_all, depth)?;
+                }
                 if is_match {
                     for (key, helper) in
                         [("index", "ts_match_index"), ("input", "ts_match_input")]
@@ -677,7 +841,7 @@ impl<'a> Builder<'a> {
                 call0(self, "ts_ins_end");
             }
             Ty::Tuple(items) => {
-                if depth > 2 {
+                if depth > self.ins_depth {
                     word(self, "[Array]");
                     return Ok(());
                 }
@@ -696,7 +860,7 @@ impl<'a> Builder<'a> {
                 call0(self, "ts_ins_end");
             }
             Ty::Shape(sh) => {
-                if depth > 2 {
+                if depth > self.ins_depth {
                     word(self, "[Object]");
                     return Ok(());
                 }
@@ -796,7 +960,7 @@ impl<'a> Builder<'a> {
             // no arrows, because in JavaScript it *is* an object and node has
             // no idea a table is what holds it.
             Ty::Dict(vt) => {
-                if depth > 2 {
+                if depth > self.ins_depth {
                     word(self, "[Object]");
                     return Ok(());
                 }
@@ -826,7 +990,7 @@ impl<'a> Builder<'a> {
                 call0(self, "ts_ins_end");
             }
             Ty::Map(kt, vt) => {
-                if depth > 2 {
+                if depth > self.ins_depth {
                     word(self, "[Object]");
                     return Ok(());
                 }
@@ -847,7 +1011,7 @@ impl<'a> Builder<'a> {
                 call0(self, "ts_ins_end");
             }
             Ty::Set(et) => {
-                if depth > 2 {
+                if depth > self.ins_depth {
                     word(self, "[Object]");
                     return Ok(());
                 }
@@ -867,6 +1031,8 @@ impl<'a> Builder<'a> {
                 self.ins_pairs(ea, None, &et, er, &et, er, depth, false)?;
                 call0(self, "ts_ins_end");
             }
+            Ty::Class(class) => self.ins_class(o, &class, depth)?,
+            Ty::Fn(_) => self.ins_function(o, depth)?,
             other => {
                 return err(
                     self.file,
@@ -878,8 +1044,364 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// A function as node writes one: what it is and its name, and after it
+    /// the properties a program set on it; under `showHidden` its `length`,
+    /// its `name` and, for one with a prototype, the prototype, whose
+    /// `constructor` is the function again.
+    fn ins_function(&mut self, o: Operand, depth: u32) -> R<()> {
+        self.fn_meta_used = true;
+        let str_const = |b: &mut Self, s: &str| Operand::Const(Const::Str(b.intern(s)));
+        let header = self.rt_call("ts_fn_inspect", vec![o.clone()], Ty::Str, Repr::F64);
+        let header = self.materialise(header, Ty::Str, Repr::F64);
+        let keys_ty = Ty::Array(Box::new(Ty::Str));
+        let keys = self.rt_call("ts_function_property_keys", vec![o.clone()], keys_ty.clone(), Repr::F64);
+        let keys = self.materialise(keys, keys_ty, Repr::F64);
+        let count = self.into_temp(RValue::Len(keys.clone()), Ty::Num, Repr::Int);
+        let join = self.fresh();
+        let hidden = self.ins_hidden;
+        // Past the depth node walks to, a function with properties is its
+        // constructor's name and nothing of it is read: the walk below reads
+        // each property as `unknown`, which may hold a function again.
+        if depth > self.ins_depth {
+            let none = self.into_temp(RValue::Binary(BinOp::Eq, count, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+            let (bare, brief) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: none, then: bare, else_: brief });
+            self.start(bare);
+            let rv = self.rt_call("ts_ins_word", vec![header], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            self.terminate(Term::Goto(join));
+            self.start(brief);
+            let word = self.rt_call("ts_fn_inspect_brief", vec![o], Ty::Str, Repr::F64);
+            let word = self.materialise(word, Ty::Str, Repr::F64);
+            let rv = self.rt_call("ts_ins_word", vec![word], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(());
+        }
+        if !hidden {
+            let none = self.into_temp(RValue::Binary(BinOp::Eq, count, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+            let (bare, full) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: none, then: bare, else_: full });
+            self.start(bare);
+            let rv = self.rt_call("ts_ins_word", vec![header.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            self.terminate(Term::Goto(join));
+            self.start(full);
+        }
+        // A function with a prototype is the prototype's `constructor`, which
+        // node marks as a reference back to it.
+        let prototype_kind = self.rt_call("ts_fn_prototype_kind", vec![o.clone()], Ty::Num, Repr::Int);
+        let prototype_kind = self.into_temp(prototype_kind, Ty::Num, Repr::Int);
+        let prototype = self.into_temp(
+            RValue::Binary(BinOp::Eq, prototype_kind.clone(), Operand::Const(Const::Int(1))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let reference = self.temp(Ty::Num, Repr::F64);
+        let head = self.temp(Ty::Str, Repr::F64);
+        let space = str_const(self, " ");
+        let (marked, plain, headed) = (self.fresh(), self.fresh(), self.fresh());
+        let cond = if hidden { prototype } else { Operand::Const(Const::Bool(false)) };
+        self.terminate(Term::If { cond, then: marked, else_: plain });
+        self.start(marked);
+        let n = self.rt_call("ts_ins_next_ref", vec![], Ty::Num, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(reference), n));
+        let n = self.to_string_op(Operand::Copy(Place::Local(reference)), &Ty::Num, Repr::F64, Span::default())?;
+        let open = str_const(self, "<ref *");
+        let close = str_const(self, "> ");
+        let text = self.concat_strings(vec![open, n, close, header.clone(), space.clone()]);
+        self.emit(StmtKind::Assign(Place::Local(head), RValue::Use(text)));
+        self.terminate(Term::Goto(headed));
+        self.start(plain);
+        let text = self.rt_call("ts_str_concat", vec![header, space], Ty::Str, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(head), text));
+        self.terminate(Term::Goto(headed));
+        self.start(headed);
+        let rv = self.rt_call("ts_ins_brace", vec![Operand::Copy(Place::Local(head))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let base = keys.local().expect("a materialised array");
+        self.each_index(&keys, |b, index| {
+            let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
+            let rv = b.rt_call("ts_ins_key", vec![key.clone()], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(rv));
+            let value = b.rt_call("ts_function_property_get", vec![o.clone(), key, Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64);
+            let value = b.materialise(value, Ty::Unknown, Repr::F64);
+            b.ins_one(value, &Ty::Unknown, Repr::F64, depth + 1)
+        })?;
+        if hidden {
+            let key = |b: &mut Self, name: &str| {
+                let k = str_const(b, name);
+                let rv = b.rt_call("ts_ins_hidden_key", vec![k], Ty::Void, Repr::Int);
+                b.emit(StmtKind::Eval(rv));
+            };
+            key(self, "length");
+            let length = self.rt_call("ts_fn_length", vec![o.clone()], Ty::Num, Repr::F64);
+            let length = self.materialise(length, Ty::Num, Repr::F64);
+            self.ins_one(length, &Ty::Num, Repr::F64, depth + 1)?;
+            key(self, "name");
+            let name = self.rt_call("ts_fn_name", vec![o.clone()], Ty::Str, Repr::F64);
+            let name = self.materialise(name, Ty::Str, Repr::F64);
+            self.ins_one(name, &Ty::Str, Repr::F64, depth + 1)?;
+            // An ordinary function's prototype is an object whose
+            // `constructor` is the function, and a generator's is the object
+            // its calls inherit from, which names what it makes.
+            let (ordinary, generator, async_generator, none) = (self.fresh(), self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::Switch {
+                scrutinee: prototype_kind,
+                arms: vec![(Const::Int(1), ordinary), (Const::Int(2), generator), (Const::Int(3), async_generator)],
+                default: none,
+            });
+            self.start(ordinary);
+            key(self, "prototype");
+            let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            key(self, "constructor");
+            let n = self.to_string_op(Operand::Copy(Place::Local(reference)), &Ty::Num, Repr::F64, Span::default())?;
+            let open = str_const(self, "[Circular *");
+            let close = str_const(self, "]");
+            let word = self.concat_strings(vec![open, n, close]);
+            let rv = self.rt_call("ts_ins_word", vec![word], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            self.terminate(Term::Goto(none));
+            for (block, made) in [(generator, "Generator"), (async_generator, "AsyncGenerator")] {
+                self.start(block);
+                key(self, "prototype");
+                let brace = str_const(self, &format!("Object [{made}] "));
+                let rv = self.rt_call("ts_ins_brace", vec![brace], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                key(self, "Symbol(Symbol.toStringTag)");
+                let tag = str_const(self, made);
+                self.ins_one(tag, &Ty::Str, Repr::F64, depth + 2)?;
+                let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                self.terminate(Term::Goto(none));
+            }
+            self.start(none);
+            let tag = self.rt_call("ts_fn_tag", vec![o.clone()], Ty::Str, Repr::F64);
+            let tag = self.materialise(tag, Ty::Str, Repr::F64);
+            let tag_len = self.into_temp(RValue::Len(tag.clone()), Ty::Num, Repr::Int);
+            let tagged = self.into_temp(RValue::Binary(BinOp::Gt, tag_len, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+            let (yes, no) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: tagged, then: yes, else_: no });
+            self.start(yes);
+            key(self, "Symbol(Symbol.toStringTag)");
+            self.ins_one(tag, &Ty::Str, Repr::F64, depth + 1)?;
+            self.terminate(Term::Goto(no));
+            self.start(no);
+        }
+        let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(())
+    }
+
+    fn concat_strings(&mut self, parts: Vec<Operand>) -> Operand {
+        let mut parts = parts.into_iter();
+        let mut acc = parts.next().unwrap_or_else(|| Operand::Const(Const::Str(self.intern(""))));
+        for part in parts {
+            let rv = self.rt_call("ts_str_concat", vec![acc, part], Ty::Str, Repr::F64);
+            acc = self.materialise(rv, Ty::Str, Repr::F64);
+        }
+        acc
+    }
+
+    /// A class instance as node writes one, by the class the value is rather
+    /// than the one its type names: where subclasses of that one are made, the
+    /// object's header says which, and each prints its own fields.
+    fn ins_class(&mut self, o: Operand, class: &str, depth: u32) -> R<()> {
+        let candidates: Vec<String> = self.a.class_order.iter()
+            .filter(|k| self.a.instantiated.contains(*k) && crate::infer::Infer::derives_from(self.a, k, class))
+            .cloned()
+            .collect();
+        if candidates.len() <= 1 || !self.a.classes.get(class).is_some_and(|c| c.polymorphic) {
+            let k = candidates.first().filter(|k| k.as_str() == class).cloned().unwrap_or_else(|| class.to_string());
+            return self.ins_instance(o, &k, depth);
+        }
+        let which = self.into_temp(RValue::UnionIndex(o.clone()), Ty::Num, Repr::Int);
+        let join = self.fresh();
+        let default = self.fresh();
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut plan: Vec<(BlockId, String)> = Vec::new();
+        for k in candidates {
+            let Some(id) = self.a.layout_id(&FieldOwner::Class(k.clone())) else { continue };
+            let block = self.fresh();
+            arms.push((Const::Int(i64::from(id)), block));
+            plan.push((block, k));
+        }
+        self.terminate(Term::Switch { scrutinee: which, arms, default });
+        for (block, k) in plan {
+            self.start(block);
+            self.ins_instance(o.clone(), &k, depth)?;
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
+        self.ins_instance(o, class, depth)?;
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(())
+    }
+
+    /// The name node gives a class, which is the one its declaration wrote:
+    /// the key this compiler files it under may carry a suffix telling two of
+    /// one name apart, or be the node of a class written inside a function.
+    pub(in crate::build) fn class_js_name(&self, key: &str) -> String {
+        if let Some(inst) = self.a.class_instances.iter().find(|i| i.key == key)
+            && let Some(class) = self.graph.unit(inst.file).class_at(inst.node)
+        {
+            return class.id.as_ref().map(|id| id.name.to_string()).unwrap_or_default();
+        }
+        let base = key.split('<').next().unwrap_or(key);
+        match base.rsplit_once('$') {
+            Some((name, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => name.to_string(),
+            _ => base.to_string(),
+        }
+    }
+
+    /// One class's instance: its name and its own enumerable fields, the
+    /// base's first and each class's in the order it declares them, which
+    /// is the order the fields are defined in when the object is made. A
+    /// private `#` field is not a property and is not written.
+    fn ins_instance(&mut self, o: Operand, class: &str, depth: u32) -> R<()> {
+        let Some(info) = self.a.classes.get(class).cloned() else {
+            return err(self.file, Span::default(), format!("console.log cannot print a `{class}`"));
+        };
+        if crate::infer::Infer::native_of(self.a, class).is_some() {
+            return err(self.file, Span::default(), format!(
+                "console.log cannot print a `{class}` yet: a class over a runtime value prints as that value, which this walk does not reach"));
+        }
+        if self.a.builtin_error && crate::infer::Infer::derives_from(self.a, class, "Error") {
+            return self.ins_error(o, class, &info, depth);
+        }
+        let name = self.class_js_name(class);
+        if depth > self.ins_depth {
+            let word = self.intern(&format!("[{name}]"));
+            let rv = self.rt_call("ts_ins_word", vec![Operand::Const(Const::Str(word))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            return Ok(());
+        }
+        if !name.is_empty() {
+            let brace = self.intern(&format!("{name} "));
+            let rv = self.rt_call("ts_ins_brace", vec![Operand::Const(Const::Str(brace))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+        }
+        let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let ty = Ty::Class(class.to_string());
+        for field in info.fields.iter().filter(|f| !f.name.starts_with('#') && !info.hidden.contains(&f.name)) {
+            let key = self.intern(&field.name);
+            let rv = self.rt_call("ts_ins_key", vec![Operand::Const(Const::Str(key))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            let Some((rv, t, r)) = self.named_field_value(&o, &ty, &field.name, Span::default())? else { continue };
+            let v = self.materialise(rv, t.clone(), r);
+            self.ins_one(v, &t, r, depth + 1)?;
+        }
+        let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok(())
+    }
+
+    /// An error as node writes one whose stack has no frames, which is every
+    /// error here: `[Name: message]` in brackets, the class named in front
+    /// where it is not the error's `name`, and after it the fields its class
+    /// adds and a `cause` or an aggregate's `errors` where there is one.
+    fn ins_error(&mut self, o: Operand, class: &str, info: &crate::infer::ClassInfo, depth: u32) -> R<()> {
+        let ty = Ty::Class(class.to_string());
+        let read = |b: &mut Self, name: &str| -> R<Option<(Operand, Ty, Repr)>> {
+            Ok(b.named_field_value(&o, &ty, name, Span::default())?
+                .map(|(rv, t, r)| (b.materialise(rv, t.clone(), r), t, r)))
+        };
+        let str_of = |b: &mut Self, v: Option<(Operand, Ty, Repr)>| -> R<Operand> {
+            match v {
+                Some((o, t, r)) => b.to_string_op(o, &t, r, Span::default()),
+                None => Ok(Operand::Const(Const::Str(b.intern("")))),
+            }
+        };
+        let name = read(self, "name")?;
+        let name = str_of(self, name)?;
+        let message = read(self, "message")?;
+        let message = str_of(self, message)?;
+        let js_name = self.class_js_name(class);
+        let constructor = Operand::Const(Const::Str(self.intern(&js_name)));
+        let header = self.rt_call("ts_error_inspect_header", vec![name, message, constructor], Ty::Str, Repr::F64);
+        let header = self.materialise(header, Ty::Str, Repr::F64);
+        let own: Vec<crate::infer::Field> = info.fields.iter()
+            .filter(|f| !f.name.starts_with('#') && !info.hidden.contains(&f.name) && f.name != "errors")
+            .cloned()
+            .collect();
+        let errors = info.fields.iter().any(|f| f.name == "errors") && crate::infer::Infer::derives_from(self.a, class, "AggregateError");
+        let cause = read(self, "cause")?;
+        // With nothing after it, the header is all of it, at any depth.
+        let absent = match &cause {
+            Some((c, _, _)) => self.into_temp(RValue::Binary(BinOp::Eq, c.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int),
+            None => Operand::Const(Const::Bool(true)),
+        };
+        let join = self.fresh();
+        if own.is_empty() && !errors {
+            let (bare, full) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: absent.clone(), then: bare, else_: full });
+            self.start(bare);
+            let rv = self.rt_call("ts_ins_word", vec![header.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            self.terminate(Term::Goto(join));
+            self.start(full);
+        }
+        if depth > self.ins_depth {
+            let word = self.intern(&format!("[{js_name}]"));
+            let rv = self.rt_call("ts_ins_word", vec![Operand::Const(Const::Str(word))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(());
+        }
+        let space = Operand::Const(Const::Str(self.intern(" ")));
+        let brace = self.rt_call("ts_str_concat", vec![header, space], Ty::Str, Repr::F64);
+        let brace = self.materialise(brace, Ty::Str, Repr::F64);
+        let rv = self.rt_call("ts_ins_brace", vec![brace], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        for field in &own {
+            let key = self.intern(&field.name);
+            let rv = self.rt_call("ts_ins_key", vec![Operand::Const(Const::Str(key))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            if let Some((v, t, r)) = read(self, &field.name)? {
+                self.ins_one(v, &t, r, depth + 1)?;
+            }
+        }
+        if let Some((c, t, r)) = cause {
+            let (yes, no) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: absent, then: no, else_: yes });
+            self.start(yes);
+            let key = self.intern("cause");
+            let rv = self.rt_call("ts_ins_hidden_key", vec![Operand::Const(Const::Str(key))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            self.ins_one(c, &t, r, depth + 1)?;
+            self.terminate(Term::Goto(no));
+            self.start(no);
+        }
+        if errors && let Some((v, t, r)) = read(self, "errors")? {
+            let key = self.intern("errors");
+            let rv = self.rt_call("ts_ins_hidden_key", vec![Operand::Const(Const::Str(key))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            self.ins_one(v, &t, r, depth + 1)?;
+        }
+        let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(())
+    }
+
     fn inspect_described(&mut self, value: Operand, source: &Ty, depth: Option<u32>) -> R<()> {
-        let key = (source.clone(), depth);
+        let key = (source.clone(), depth, self.ins_depth, self.ins_hidden);
         let name = if let Some(name) = self.described_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.described.{}", self.described_inspectors.len());
             self.described_inspectors.insert(key, name.clone());
@@ -903,7 +1425,11 @@ impl<'a> Builder<'a> {
 
     fn inspect_described_body(&mut self, value: Operand, source: &Ty, depth: Option<u32>) -> R<()> {
         let join = self.fresh();
-        for ty in self.a.described.clone().into_iter().filter(|ty| matches!(ty, Ty::Tuple(_))) {
+        // What a box holds is printed as the type it went in as, which for a
+        // class is then its own class's walk: a thrown `TypeError` caught as
+        // `unknown` prints as one, and a function as `[Function: f]`.
+        let described: Vec<Ty> = self.a.described.iter().filter(|ty| inspectable(self.a, ty, 8)).cloned().collect();
+        for ty in described {
             let test = RValue::DescIs {
                 value: value.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag: self.desc_tag(source),
             };
@@ -1452,14 +1978,47 @@ impl<'a> Builder<'a> {
         } else {
             // `inspect` writes one value as it appears inside a container, so
             // a string comes back quoted where `format("%s", s)` would not.
-            if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
-                let (rv, t, r) = self.expr(e)?;
-                let o = self.materialise(rv, t.clone(), r);
-                self.ins_one(o, &t, r, 0)?;
-                let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
-                let sv = self.materialise(built, Ty::Str, Repr::F64);
-                let rv = self.rt_call("ts_log_raw", vec![sv], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(rv));
+            // The value is the first argument, which a spread may hold, and
+            // `undefined` where nothing is there.
+            let first = self.logged_values(c)?.into_iter().next();
+            let write = |b: &mut Self, o: Operand, t: Ty, r: Repr| -> R<()> {
+                b.ins_one(o, &t, r, 0)?;
+                let built = b.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
+                let sv = b.materialise(built, Ty::Str, Repr::F64);
+                let rv = b.rt_call("ts_log_raw", vec![sv], Ty::Void, Repr::Int);
+                b.emit(StmtKind::Eval(rv));
+                Ok(())
+            };
+            match first {
+                Some(Logged::One(o, t, r)) => write(self, o, t, r)?,
+                Some(Logged::Tuple(o, items)) => match items.iter().next().cloned() {
+                    Some(t) => {
+                        let shape = self.a.tuple_shape[items.as_slice()];
+                        let base = o.local().expect("a spread tuple is materialised");
+                        let load = RValue::Load(Place::Field { base, owner: FieldOwner::Tuple(shape), index: 0 });
+                        let v = self.into_temp(load, t.clone(), Repr::F64);
+                        write(self, v, t, Repr::F64)?;
+                    }
+                    None => write(self, Operand::Const(Const::Undef), Ty::Undef, Repr::F64)?,
+                },
+                Some(Logged::Each(o, elem)) => {
+                    let repr = self.elem_r(&elem);
+                    let len = self.into_temp(RValue::Len(o.clone()), Ty::Num, Repr::Int);
+                    let some = self.into_temp(RValue::Binary(BinOp::Gt, len, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                    let (yes, no, join) = (self.fresh(), self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: some, then: yes, else_: no });
+                    self.start(yes);
+                    let base = o.local().expect("a spread array is materialised");
+                    let load = RValue::Load(Place::Index { base, index: Box::new(Operand::Const(Const::Int(0))) });
+                    let v = self.into_temp(load, elem.clone(), repr);
+                    write(self, v, elem, repr)?;
+                    self.terminate(Term::Goto(join));
+                    self.start(no);
+                    write(self, Operand::Const(Const::Undef), Ty::Undef, Repr::F64)?;
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                }
+                None => write(self, Operand::Const(Const::Undef), Ty::Undef, Repr::F64)?,
             }
         }
         let out = self.rt_call("ts_fmt_end", vec![], Ty::Str, Repr::F64);
@@ -1549,19 +2108,57 @@ impl<'a> Builder<'a> {
                 }
                 self.log_raw_one(o, ty, repr)
             }
-            FmtKind::Num | FmtKind::Float => {
-                let (rv, t, r) =
-                    self.convert(RValue::Use(o), ty.clone(), repr, &Ty::Num, Repr::F64);
-                let n = self.materialise(rv, t, r);
-                let rv = self.rt_call("ts_log_raw_num", vec![n], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(rv));
-                Ok(())
-            }
-            FmtKind::Int => {
-                let (rv, t, r) =
-                    self.convert(RValue::Use(o), ty.clone(), repr, &Ty::Num, Repr::F64);
-                let n = self.materialise(rv, t, r);
-                let rv = self.rt_call("ts_log_raw_int", vec![n], Ty::Void, Repr::Int);
+            // `%d` is `Number(value)`, `%i` is `parseInt` of the value's text
+            // and `%f` is `parseFloat` of it, whatever the value is, except
+            // that `%d` and `%i` write a bigint as itself.
+            FmtKind::Num | FmtKind::Int | FmtKind::Float => {
+                let span = self.span;
+                if matches!(ty, Ty::BigInt) && !matches!(kind, FmtKind::Float) {
+                    return self.log_raw_one(o, ty, repr);
+                }
+                let numeric = matches!(ty, Ty::Num | Ty::NumSet(_));
+                let (helper, n) = match kind {
+                    // A number's own text is its digits, so `%i` and `%f` of
+                    // one parse that text in the runtime rather than here.
+                    FmtKind::Int if numeric => {
+                        let (rv, t, r) = self.convert(RValue::Use(o), ty.clone(), repr, &Ty::Num, Repr::F64);
+                        ("ts_log_raw_int", self.materialise(rv, t, r))
+                    }
+                    FmtKind::Float if numeric => {
+                        let (rv, t, r) = self.convert(RValue::Use(o), ty.clone(), repr, &Ty::Num, Repr::F64);
+                        ("ts_log_raw_float", self.materialise(rv, t, r))
+                    }
+                    FmtKind::Num => match self.to_number_op(o.clone(), ty, repr, Repr::F64, span) {
+                        Ok((rv, t, r)) => ("ts_log_raw_num", self.materialise(rv, t, r)),
+                        // An object with no numeric form of its own is its
+                        // text's, which for one that says nothing is `NaN`.
+                        Err(_) => {
+                            let n = match self.to_string_op(o, ty, repr, span) {
+                                Ok(text) => {
+                                    let rv = self.rt_call("ts_str_to_num", vec![text], Ty::Num, Repr::F64);
+                                    self.materialise(rv, Ty::Num, Repr::F64)
+                                }
+                                Err(_) => Operand::Const(Const::F64(f64::NAN.to_bits())),
+                            };
+                            ("ts_log_raw_num", n)
+                        }
+                    },
+                    _ => {
+                        let n = match self.to_string_op(o, ty, repr, span) {
+                            Ok(text) => {
+                                let rv = if matches!(kind, FmtKind::Int) {
+                                    self.rt_call("ts_parse_int", vec![text, Operand::Const(Const::F64(0f64.to_bits()))], Ty::Num, Repr::F64)
+                                } else {
+                                    self.rt_call("ts_parse_float", vec![text], Ty::Num, Repr::F64)
+                                };
+                                self.materialise(rv, Ty::Num, Repr::F64)
+                            }
+                            Err(_) => Operand::Const(Const::F64(f64::NAN.to_bits())),
+                        };
+                        ("ts_log_raw_num", n)
+                    }
+                };
+                let rv = self.rt_call(helper, vec![n], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
                 Ok(())
             }
@@ -1582,8 +2179,17 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(rv));
                 Ok(())
             }
-            FmtKind::Inspect => {
-                self.ins_one(o, ty, repr, 0)?;
+            FmtKind::Inspect | FmtKind::InspectHidden => {
+                let hidden = matches!(kind, FmtKind::InspectHidden);
+                let (depth, shown) = (self.ins_depth, self.ins_hidden);
+                if hidden {
+                    self.ins_depth = 4;
+                    self.ins_hidden = true;
+                }
+                let written = self.ins_one(o, ty, repr, 0);
+                self.ins_depth = depth;
+                self.ins_hidden = shown;
+                written?;
                 let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
                 let sv = self.materialise(built, Ty::Str, Repr::F64);
                 let rv = self.rt_call("ts_log_raw", vec![sv], Ty::Void, Repr::Int);
@@ -1593,11 +2199,92 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// What `showHidden` adds after an array's elements: its `length`, and for
+    /// a typed array the five accessors node lists in its place, the buffer
+    /// written with only its own length, as node writes a typed array's.
+    fn ins_hidden_entries(&mut self, o: &Operand, prim: Option<crate::ty::Prim>, len: Operand, depth: u32) -> R<()> {
+        let key = |b: &mut Self, name: &str| {
+            let k = b.intern(name);
+            let rv = b.rt_call("ts_ins_hidden_key", vec![Operand::Const(Const::Str(k))], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(rv));
+        };
+        let int = |b: &mut Self, v: Operand| -> R<()> { b.ins_one(v, &Ty::Num, Repr::Int, depth + 1) };
+        let Some(p) = prim else {
+            key(self, "length");
+            return int(self, len);
+        };
+        let bytes = p.size();
+        key(self, "BYTES_PER_ELEMENT");
+        int(self, Operand::Const(Const::Int(bytes)))?;
+        key(self, "length");
+        int(self, len.clone())?;
+        key(self, "byteLength");
+        let byte_length = self.into_temp(RValue::Binary(BinOp::Mul, len, Operand::Const(Const::Int(bytes))), Ty::Num, Repr::Int);
+        int(self, byte_length)?;
+        key(self, "byteOffset");
+        let offset = self.rt_call("ts_bytes_byte_offset", vec![o.clone()], Ty::Num, Repr::Int);
+        let offset = self.into_temp(offset, Ty::Num, Repr::Int);
+        int(self, offset)?;
+        key(self, "buffer");
+        let buffer = self.rt_call("ts_bytes_buffer", vec![o.clone()], Ty::ArrayBuffer, Repr::F64);
+        let buffer = self.into_temp(buffer, Ty::ArrayBuffer, Repr::F64);
+        let whole = self.rt_call("ts_buffer_byte_length", vec![buffer], Ty::Num, Repr::Int);
+        let whole = self.into_temp(whole, Ty::Num, Repr::Int);
+        let name = self.intern("ArrayBuffer ");
+        let rv = self.rt_call("ts_ins_brace", vec![Operand::Const(Const::Str(name))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        key(self, "byteLength");
+        int(self, whole)?;
+        let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok(())
+    }
+
     /// A value written with no separator before it, which is what a
     /// substitution is: `%s` glues to the text either side of it.
     fn log_raw_one(&mut self, o: Operand, ty: &Ty, repr: Repr) -> R<()> {
+        // An absent value is its word and a present one is what it holds,
+        // which is read out of the option before it is written.
+        if matches!(ty.inner(), Ty::Null | Ty::Undef) || *ty == Ty::Void {
+            let word = if *ty == Ty::Void { Operand::Const(Const::Str(self.intern("undefined"))) } else { self.nullish_word(o, "null") };
+            let rv = self.rt_call("ts_log_raw", vec![word], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            return Ok(());
+        }
+        if let Ty::Opt(inner, n) = ty {
+            let inner = (**inner).clone();
+            let done = self.fresh();
+            for (probe, word, wanted) in [(Const::Undef, "undefined", n.undef), (Const::Null, "null", n.null)] {
+                if !wanted {
+                    continue;
+                }
+                let cond = self.into_temp(RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(probe)), Ty::Bool, Repr::Int);
+                let (yes, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond, then: yes, else_: next });
+                self.start(yes);
+                let w = Operand::Const(Const::Str(self.intern(word)));
+                let rv = self.rt_call("ts_log_raw", vec![w], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(rv));
+                self.terminate(Term::Goto(done));
+                self.start(next);
+            }
+            let ir = if inner.is_bool() { Repr::Int } else { Repr::F64 };
+            let (rv, t, r) = self.convert(RValue::Use(o), ty.clone(), repr, &inner, ir);
+            let v = self.materialise(rv, t.clone(), r);
+            self.log_raw_one(v, &t, r)?;
+            self.terminate(Term::Goto(done));
+            self.start(done);
+            return Ok(());
+        }
         if !Self::is_scalar_log(ty) {
-            self.ins_one(o, ty, repr, 0)?;
+            // `%s` inspects what is not a primitive at `depth: 0`, so what is
+            // inside it is its kind in brackets.
+            let depth = std::mem::replace(&mut self.ins_depth, 0);
+            let written = self.ins_one(o, ty, repr, 0);
+            self.ins_depth = depth;
+            written?;
             let built = self.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
             let sv = self.materialise(built, Ty::Str, Repr::F64);
             let rv = self.rt_call("ts_log_raw", vec![sv], Ty::Void, Repr::Int);
@@ -1605,7 +2292,7 @@ impl<'a> Builder<'a> {
             return Ok(());
         }
         let helper: &'static str = match (ty.inner(), repr) {
-            (Ty::Bool, _) => "ts_log_raw_bool",
+            (Ty::Bool | Ty::BoolLit(_), _) => "ts_log_raw_bool",
             (Ty::Num | Ty::NumSet(_), Repr::Int) => "ts_log_raw_i64",
             (Ty::Num | Ty::NumSet(_), Repr::F64) => "ts_log_raw_num",
             _ => "ts_log_raw",
@@ -1654,7 +2341,8 @@ impl<'a> Builder<'a> {
                 b'i' => FmtKind::Int,
                 b'f' => FmtKind::Float,
                 b'j' => FmtKind::Json,
-                b'o' | b'O' => FmtKind::Inspect,
+                b'o' => FmtKind::InspectHidden,
+                b'O' => FmtKind::Inspect,
                 b'c' => FmtKind::Css,
                 _ => {
                     i += 1;
@@ -1821,4 +2509,33 @@ pub fn bound_member<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
     let back = b.rt_call("ts_console_unbind", vec![was], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(back));
     Ok(out)
+}
+
+/// Whether `ins_one` has a walk for every value of a type, which is what lets
+/// a described box holding one print as the value that went into it.
+fn inspectable(a: &crate::infer::Analysis, ty: &Ty, fuel: u32) -> bool {
+    if fuel == 0 {
+        return true;
+    }
+    match ty.inner() {
+        Ty::Void | Ty::Null | Ty::Undef | Ty::Any | Ty::Unknown | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)
+        | Ty::Bool | Ty::BoolLit(_) | Ty::Num | Ty::NumSet(_) | Ty::BigInt | Ty::Symbol | Ty::Date
+        | Ty::RegExp | Ty::Blob | Ty::File | Ty::MatchResult | Ty::TypedArray(_) | Ty::Class(_)
+        | Ty::Fn(_) | Ty::Sum(_) | Ty::Union(_) => true,
+        Ty::Array(e) | Ty::Dict(e) => inspectable(a, e, fuel - 1),
+        // A map or a set is printed from the dense snapshots it keeps, which
+        // hold numbers as doubles: where the program holds them as integers,
+        // `runtime_array` refuses the walk.
+        Ty::Set(e) => snapshot_fits(a, e) && inspectable(a, e, fuel - 1),
+        Ty::Map(k, v) => {
+            snapshot_fits(a, k) && snapshot_fits(a, v) && inspectable(a, k, fuel - 1) && inspectable(a, v, fuel - 1)
+        }
+        Ty::Tuple(items) => items.iter().all(|t| inspectable(a, t, fuel - 1)),
+        Ty::Shape(i) => a.shapes[*i as usize].fields.iter().all(|f| inspectable(a, &f.ty, fuel - 1)),
+        _ => false,
+    }
+}
+
+fn snapshot_fits(a: &crate::infer::Analysis, elem: &Ty) -> bool {
+    !(elem.is_num() && a.elem_repr(elem) == Repr::Int)
 }

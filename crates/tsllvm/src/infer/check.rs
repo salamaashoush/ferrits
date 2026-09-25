@@ -2065,7 +2065,8 @@ impl<'a> Infer<'a> {
                         Some(a) => self.resolve(&a.type_annotation),
                         None => Ty::Void,
                     };
-                    self.a.var_ty.insert(sym, Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret))));
+                    let t = self.with_expando(sym, Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret))));
+                    self.a.var_ty.insert(sym, t);
                 }
                 // Its own name is being initialised while its body is typed,
                 // which is what makes a capture of it a cell: one that calls
@@ -2086,6 +2087,7 @@ impl<'a> Infer<'a> {
                     )
                 });
                 self.initializing.pop();
+                let t = self.with_expando(sym, t);
                 self.a.var_ty.insert(sym, t);
             }
             other => self.err(other.span(), "this statement is outside the supported subset"),
@@ -2457,8 +2459,17 @@ impl<'a> Infer<'a> {
                     // declares answers what its line says, and that is decided
                     // before any argument is typed. `predicted_ty` is where
                     // the conditions for that are.
+                    let mut provisional = None;
                     if let Some(t) = self.predicted_ty(e).or_else(|| self.written_signature(e)) {
+                        let t = match self.binding_sym(id) {
+                            Some(s) => self.with_expando(s, t),
+                            None => t,
+                        };
                         self.pre_bind(id, &t, decl.kind);
+                    } else if decl.kind == VariableDeclarationKind::Const
+                        && let Some(s) = self.binding_sym(id)
+                    {
+                        provisional = self.init_scope(id, |me| me.self_typed_fn(s, e));
                     }
                     // An empty container looks at what is put into it, and
                     // what is put into it names this binding.
@@ -2466,6 +2477,9 @@ impl<'a> Infer<'a> {
                     let outer = std::mem::replace(&mut self.bound_to, here);
                     let got = self.init_scope(id, |me| me.tc_expr(e, None));
                     self.bound_to = outer;
+                    if let Some(first) = &provisional {
+                        self.self_typed_agrees(first, &got, id.name.as_str(), e.span());
+                    }
                     got
                 }
                 (None, None) => {
@@ -2561,6 +2575,7 @@ impl<'a> Infer<'a> {
                         ),
                     );
                 }
+                let ty = self.with_expando(s, ty);
                 self.set_var_ty(s, ty);
                 self.a
                     .var_mut

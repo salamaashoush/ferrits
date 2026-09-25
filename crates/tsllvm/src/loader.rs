@@ -15,7 +15,7 @@
 //! table cannot be renumbered.
 
 mod normalize;
-pub use normalize::{FORWARDED, forwarded_arity};
+pub use normalize::{FORWARDED, forwarded_arity, forwarded_callee};
 
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;

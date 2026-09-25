@@ -602,6 +602,19 @@ impl<'a> Builder<'a> {
     /// A class's static, read: a field's global, a getter's call or a method
     /// as a value, whichever the nearest class declares.
     fn static_read(&mut self, class: &str, prop: &str) -> Option<(RValue, Ty, Repr)> {
+        // A class's own name and its constructor's length, where it declares
+        // no static of either name, which are constants of the declaration.
+        if self.a.static_member(class, prop).is_none() {
+            let info = self.a.classes.get(class)?;
+            return match prop {
+                "name" => {
+                    let name = self.class_js_name(class);
+                    Some((RValue::Use(Operand::Const(Const::Str(self.intern(&name)))), Ty::Str, Repr::F64))
+                }
+                "length" => Some((RValue::Use(Operand::Const(Const::F64((info.ctor_length as f64).to_bits()))), Ty::Num, Repr::F64)),
+                _ => None,
+            };
+        }
         match self.a.static_member(class, prop)? {
             crate::infer::StaticMember::Field(owner, f) => {
                 let g = Analysis::static_global(&owner, prop);
@@ -768,6 +781,17 @@ impl<'a> Builder<'a> {
         let base = crate::infer::Infer::member_receiver(self.a, base, prop);
         if matches!(&base, Ty::Fn(signature) if prop == "prototype" || self.a.cast_reads.contains(&node) || signature.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())) {
             return Ok(self.function_property_get(o, prop, &ty, repr));
+        }
+        // A function's own name and length, which the table the program
+        // writes for its functions answers.
+        if let Ty::Fn(signature) = &base
+            && matches!(prop, "name" | "length")
+            && !crate::infer::class_constructed(signature).is_some_and(|c| self.a.static_member(&c, prop).is_some())
+        {
+            self.fn_meta_used = true;
+            let (helper, t) = if prop == "name" { ("ts_fn_name", Ty::Str) } else { ("ts_fn_length", Ty::Num) };
+            let rv = self.rt_call(helper, vec![o], t.clone(), Repr::F64);
+            return Ok(self.convert(rv, t, Repr::F64, &ty, repr));
         }
 
         if let Ty::Iface(view) = &base

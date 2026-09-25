@@ -73,6 +73,90 @@ impl<'a> Builder<'a> {
     /// closure pair: the code pointer and an environment holding the free
     /// variables. The body is built here and now, with the builder's state
     /// saved around it, so a lambda inside a lambda works without a queue.
+    /// The name JavaScript gives a function value: its own where it has one,
+    /// and otherwise the binding, property, field or parameter an anonymous
+    /// one is written into, which is the standard's NamedEvaluation; nothing
+    /// for one handed straight to a call.
+    pub(in crate::build) fn function_js_name(&self, node: NodeId) -> String {
+        let base = self.graph.unit(self.file).node_base;
+        let local = |id: NodeId| NodeId::from_usize(id.index() - base);
+        let nodes = self.sem().nodes();
+        let own = nodes.get_node(local(node));
+        match own.kind() {
+            oxc_ast::AstKind::Function(f) if f.id.is_some() => return f.id.as_ref().map(|id| id.name.to_string()).unwrap_or_default(),
+            oxc_ast::AstKind::Class(c) if c.id.is_some() => return c.id.as_ref().map(|id| id.name.to_string()).unwrap_or_default(),
+            _ => {}
+        }
+        // Walked by the semantic's own ids: `AstNode::id` answers the id
+        // this compiler renumbered across files, which indexes nothing here.
+        let mut child = own.kind().span();
+        let mut parent = own.kind();
+        for kind in nodes.ancestor_kinds(local(node)) {
+            parent = kind;
+            if !matches!(
+                kind,
+                oxc_ast::AstKind::ParenthesizedExpression(_)
+                    | oxc_ast::AstKind::TSAsExpression(_)
+                    | oxc_ast::AstKind::TSSatisfiesExpression(_)
+                    | oxc_ast::AstKind::TSNonNullExpression(_)
+                    | oxc_ast::AstKind::TSTypeAssertion(_)
+            ) {
+                break;
+            }
+            child = kind.span();
+        }
+        let key_name = |key: &PropertyKey<'_>| match key {
+            PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+            PropertyKey::StringLiteral(s) => s.value.to_string(),
+            _ => String::new(),
+        };
+        match parent {
+            oxc_ast::AstKind::VariableDeclarator(d) if d.init.as_ref().is_some_and(|i| i.span() == child) => match &d.id {
+                BindingPattern::BindingIdentifier(id) => id.name.to_string(),
+                _ => String::new(),
+            },
+            oxc_ast::AstKind::ObjectProperty(p) if !p.computed && p.value.span() == child => key_name(&p.key),
+            oxc_ast::AstKind::PropertyDefinition(p) if !p.computed && p.value.as_ref().is_some_and(|v| v.span() == child) => key_name(&p.key),
+            oxc_ast::AstKind::AssignmentExpression(a) if a.right.span() == child => match &a.left {
+                AssignmentTarget::AssignmentTargetIdentifier(id) => id.name.to_string(),
+                _ => String::new(),
+            },
+            oxc_ast::AstKind::AssignmentPattern(p) if p.right.span() == child => match &p.left {
+                BindingPattern::BindingIdentifier(id) => id.name.to_string(),
+                _ => String::new(),
+            },
+            oxc_ast::AstKind::FormalParameter(p) if p.initializer.as_ref().is_some_and(|i| i.span() == child) => match &p.pattern {
+                BindingPattern::BindingIdentifier(id) => id.name.to_string(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        }
+    }
+
+    /// JavaScript's `length` of a parameter list: the parameters before the
+    /// first with a default, the rest not counted. A parameter TypeScript
+    /// marks optional counts, since what runs has no such mark.
+    pub(in crate::build) fn js_length(params: &FormalParameters<'_>) -> u32 {
+        params.items.iter().take_while(|p| p.initializer.is_none()).count() as u32
+    }
+
+    /// What `f.name`, `f.length` and the printer read of the function whose
+    /// code is `symbol`.
+    pub(in crate::build) fn record_fn_meta(&mut self, symbol: &str, name: &str, length: u32, kind: super::FnKind, base: Option<&str>) {
+        let name = self.intern(name);
+        let base = base.map(|b| self.intern(b));
+        self.fn_meta.insert(symbol.trim_start_matches('@').to_string(), super::FnMeta { name, length, kind, base });
+    }
+
+    pub(in crate::build) fn fn_kind(is_async: bool, generator: bool) -> super::FnKind {
+        match (is_async, generator) {
+            (false, false) => super::FnKind::Plain,
+            (true, false) => super::FnKind::Async,
+            (false, true) => super::FnKind::Generator,
+            (true, true) => super::FnKind::AsyncGenerator,
+        }
+    }
+
     pub(in crate::build) fn lambda(
         &mut self,
         node: NodeId,
@@ -90,6 +174,26 @@ impl<'a> Builder<'a> {
         let detached = self.detached && lam.captures_this.is_some();
         if detached {
             lam.ll_name = format!("{}.detached", lam.ll_name);
+        }
+        let kind = Self::fn_kind(lam.is_async, lam.function_kind == crate::ty::FunctionKind::Generator);
+        // The arrow the loader wrote for a builtin held as a value is that
+        // builtin to a program, so it answers the builtin's own name and
+        // `length` rather than the binding's.
+        let forwarded = match body {
+            LamBody::Expr(e) => crate::loader::forwarded_callee(params, e),
+            LamBody::Block(_) => None,
+        };
+        match forwarded {
+            Some((surface, name)) => {
+                let length = crate::api::lengths::builtin_length(surface, name)
+                    .or_else(|| crate::loader::forwarded_arity(surface, name).map(|a| a.required as u32))
+                    .unwrap_or(0);
+                self.record_fn_meta(&lam.ll_name, name, length, kind, None);
+            }
+            None => {
+                let js_name = self.function_js_name(node);
+                self.record_fn_meta(&lam.ll_name, &js_name, Self::js_length(params), kind, None);
+            }
         }
 
         let (env_shape, env_values) = self.capture_environment(

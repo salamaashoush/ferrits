@@ -113,6 +113,7 @@ impl<'a> Builder<'a> {
         let env_shape = self.envs.len() as u32;
         self.envs.push(slots);
         let func = format!("ts.bind.{}.{}.{}", self.file, self.scope, cx.call.node_id().index());
+        self.record_fn_meta(&func, "", partial as u32, crate::build::FnKind::Bound, None);
         if self.bound_thunks.insert(func.clone()) {
             let saved = self.swap_out();
             let built = self.bind_body(&func, &sig, &out, env_shape, partial);

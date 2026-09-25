@@ -190,7 +190,7 @@ impl<'a> Infer<'a> {
 
     /// A file's own symbol numbering shifted into the program's, which is what
     /// every table in `Analysis` is keyed on.
-    fn global_sym(&self, s: SymbolId) -> SymbolId {
+    pub(super) fn global_sym(&self, s: SymbolId) -> SymbolId {
         SymbolId::from_usize(s.index() + self.graph.unit(self.file).sym_base)
     }
 

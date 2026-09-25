@@ -990,6 +990,15 @@ impl<'a> Infer<'a> {
             self.err(c.span, format!("`{prop}` takes {min}..{} argument(s)", params.len()));
         }
         for (i, arg) in c.arguments.iter().enumerate() {
+            // A spread stands for however many arguments it holds, which only
+            // a variadic function takes, and what it holds is what the
+            // repeated last parameter is. Skipping it left its expression
+            // untyped, and the builder had nothing to build it at.
+            if let Argument::SpreadElement(sp) = arg {
+                let want = params.last().cloned().unwrap_or(Ty::Void);
+                self.tc_spread_arg(sp, variadic, &want);
+                continue;
+            }
             let Some(e) = arg.as_expression() else { continue };
             match params.get(i) {
                 // A `_` parameter is the table saying it has nothing true to
@@ -7502,6 +7511,7 @@ impl<'a> Infer<'a> {
                 has_ctor: true,
                 ctor_repr: vec![Repr::F64, Repr::F64],
                 ctor_min: 0,
+                ctor_length: 1,
                 size: 24,
                 native: None,
             },
@@ -7514,10 +7524,25 @@ impl<'a> Infer<'a> {
                 ll_name: "@ts.Error.toString".into(), min_args: 0, rest: false,
                 is_async: false, is_generator: false, yields: Ty::Void,
                 params: Vec::new(), ret: Ty::Str, param_repr: Vec::new(),
-                ret_repr: Repr::F64, predicate: None,
+                ret_repr: Repr::F64, properties: None, predicate: None,
             },
         );
         self.a.error_string_methods.insert("@ts.Error.toString".into(), "Error".into());
+        // `stack`, which is the header node writes before an error's frames,
+        // and there are no frames here to write after it: what a program
+        // prints of it is `name: message`.
+        self.a.classes.get_mut("Error").expect("registered Error").getters.insert(
+            "stack".into(),
+            FnSig {
+                function_kind: crate::ty::FunctionKind::NonConstructor,
+                reads_arguments: false,
+                ll_name: "@ts.Error.get$stack".into(), min_args: 0, rest: false,
+                is_async: false, is_generator: false, yields: Ty::Void,
+                params: Vec::new(), ret: Ty::Str, param_repr: Vec::new(),
+                ret_repr: Repr::F64, properties: None, predicate: None,
+            },
+        );
+        self.a.error_string_methods.insert("@ts.Error.get$stack".into(), "Error".into());
         let error = self.a.classes.get_mut("Error").expect("registered Error");
         let mut signature = error.constructor_type();
         signature.callable_constructor = true;
@@ -7596,6 +7621,7 @@ impl<'a> Infer<'a> {
                 has_ctor: false,
                 ctor_repr: vec![],
                 ctor_min: 0,
+                ctor_length: 2,
                 size: 8,
                 native: None,
             },
@@ -7661,6 +7687,7 @@ impl<'a> Infer<'a> {
                 has_ctor: false,
                 ctor_repr: vec![],
                 ctor_min: 0,
+                ctor_length: 0,
                 size: 8,
                 native: None,
             },
@@ -7738,6 +7765,7 @@ impl<'a> Infer<'a> {
                     has_ctor: true,
                     ctor_repr: vec![Repr::F64; if name == "SuppressedError" { 3 } else { 2 }],
                     ctor_min: 0,
+                    ctor_length: if name == "SuppressedError" { 3 } else if name == "DOMException" { 0 } else { 1 },
                     size: 8,
                     native: None,
                 },
@@ -7754,7 +7782,7 @@ impl<'a> Infer<'a> {
                     reads_arguments: false, ll_name: "@ts.DOMException.get$code".into(),
                     min_args: 0, rest: false, is_async: false, is_generator: false,
                     yields: Ty::Void, params: vec![], ret: Ty::Num, param_repr: vec![],
-                    ret_repr: Repr::F64, predicate: None,
+                    ret_repr: Repr::F64, properties: None, predicate: None,
                 });
             }
         }
@@ -8426,6 +8454,7 @@ impl<'a> Infer<'a> {
             let mut ctor = None;
             let mut ctor_repr = vec![];
             let mut ctor_min = 0usize;
+            let mut ctor_length = 0usize;
             let mut statics: Vec<Field> = Vec::new();
             let mut static_methods: HashMap<String, String> = HashMap::default();
             let mut static_getters: HashMap<String, String> = HashMap::default();
@@ -8612,7 +8641,7 @@ impl<'a> Infer<'a> {
                                 ret,
                                 param_repr: vec![Repr::Int; n],
                                 ret_repr: Repr::Int,
-                                predicate: None,
+                                properties: None, predicate: None,
                             }.with_argument_tail(),
                         );
                     }
@@ -8713,7 +8742,7 @@ impl<'a> Infer<'a> {
                                 ret,
                                 param_repr: vec![Repr::Int; n],
                                 ret_repr: Repr::Int,
-                    predicate: None,
+                    properties: None, predicate: None,
                             }.with_argument_tail(),
                         );
                     }
@@ -8832,6 +8861,7 @@ impl<'a> Infer<'a> {
                                 }
                                 ctor_repr = vec![Repr::Int; params.len()];
                                 ctor_min = required_args(&f.params);
+                                ctor_length = f.params.items.iter().take_while(|p| p.initializer.is_none()).count();
                                 ctor = Some(params);
                             }
                             MethodDefinitionKind::Method => {
@@ -8895,7 +8925,7 @@ impl<'a> Infer<'a> {
                                         ret,
                                         param_repr: vec![Repr::Int; n],
                                         ret_repr: Repr::Int,
-                                        predicate: self
+                                        properties: None, predicate: self
                                             .predicate_of(f.return_type.as_deref(), &f.params),
                                     }.with_argument_tail(),
                                 );
@@ -8945,7 +8975,7 @@ impl<'a> Infer<'a> {
                                     ret,
                                     param_repr: vec![Repr::F64; n],
                                     ret_repr: Repr::F64,
-                                    predicate: None,
+                                    properties: None, predicate: None,
                                 };
                                 if is_get {
                                     getters.insert(pname, sig);
@@ -9063,6 +9093,7 @@ impl<'a> Infer<'a> {
             c.ctor = ctor;
             c.ctor_repr = ctor_repr;
             c.ctor_min = ctor_min;
+            c.ctor_length = ctor_length;
         }
     }
 
@@ -10307,7 +10338,7 @@ impl<'a> Infer<'a> {
                     ret,
                     param_repr: vec![Repr::Int; n],
                     ret_repr: Repr::Int,
-                    predicate,
+                    properties: None, predicate,
                 }.with_argument_tail(),
             );
         }
@@ -11217,6 +11248,7 @@ pub(super) fn blank_class(name: String) -> ClassInfo {
         has_ctor: false,
         ctor_repr: vec![],
         ctor_min: 0,
+        ctor_length: 0,
         size: 0,
         native: None,
     }
@@ -11574,7 +11606,7 @@ impl Infer<'_> {
                                 ret: s.ret,
                                 param_repr: s.param_repr,
                                 ret_repr: s.ret_repr,
-                                predicate: None,
+                                properties: None, predicate: None,
                             },
                         );
                     }

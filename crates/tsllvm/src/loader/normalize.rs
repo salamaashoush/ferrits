@@ -82,6 +82,35 @@ impl<'a> VisitMut<'a> for Callees<'a> {
     }
 }
 
+/// The builtin a forwarding arrow calls, as its surface and name.
+///
+/// Only an arrow `builtin_values` wrote: its parameters carry the prefix no
+/// source can spell, and its body is the call, or a choice between calls.
+pub fn forwarded_callee<'a>(params: &FormalParameters<'a>, body: &'a Expression<'a>) -> Option<(&'a str, &'a str)> {
+    let first = match (&params.rest, params.items.first()) {
+        (Some(rest), _) => rest.rest.argument.get_binding_identifier()?,
+        (None, Some(p)) => p.pattern.get_binding_identifier()?,
+        (None, None) => return None,
+    };
+    if !first.name.starts_with(FORWARDED) {
+        return None;
+    }
+    let mut e = body;
+    while let Expression::ConditionalExpression(c) = e {
+        e = &c.alternate;
+    }
+    let Expression::CallExpression(call) = e else { return None };
+    let found = match &call.callee {
+        Expression::Identifier(id) => ("", id.name.as_str()),
+        Expression::StaticMemberExpression(m) => match &m.object {
+            Expression::Identifier(root) => (root.name.as_str(), m.property.name.as_str()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    forwarded_arity(found.0, found.1).map(|_| found)
+}
+
 /// The prefix of every parameter a forwarding arrow binds. No source can spell
 /// it, so the checker reads it as "this parameter is whatever the builtin
 /// takes" where the position gives it nothing better.

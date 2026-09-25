@@ -1999,15 +1999,22 @@ impl<'a> Infer<'a> {
             self.err(n.span, msg);
             return Ty::Class(cname);
         }
-        // The synthesised `AggregateError` inherits `Error`'s constructor,
-        // which takes a message and would leave `errors` empty. Rather than
-        // build one that quietly answers wrongly, say so: `Promise.any` is the
-        // only thing that produces one.
+        // The synthesised `AggregateError` takes the errors first and then
+        // what `Error` takes, which its inherited constructor does not say.
         if cname == "AggregateError" && self.a.builtin_error {
-            self.err(
-                n.span,
-                "`AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly",
-            );
+            let errors = Ty::Array(Box::new(Ty::Class("Error".into())));
+            let tail = self.a.classes.get("Error").and_then(|c| c.ctor.clone()).unwrap_or_default();
+            let mut wants = vec![errors];
+            wants.extend(tail);
+            if n.arguments.is_empty() || n.arguments.len() > wants.len() {
+                self.err(n.span, format!("`AggregateError` takes 1 to {} argument(s)", wants.len()));
+            }
+            for (arg, want) in n.arguments.iter().zip(&wants) {
+                if let Some(e) = arg.as_expression() {
+                    let got = self.tc_expr(e, Some(want));
+                    self.check_assign(e.span(), &got, want);
+                }
+            }
             return Ty::Class("AggregateError".into());
         }
         // Named refusals rather than the generic `has_surface` one below, so
@@ -4022,20 +4029,7 @@ impl<'a> Infer<'a> {
             // lambda inside it would never be recorded.
             if let Argument::SpreadElement(sp) = arg {
                 let want = sig.params.last().cloned().unwrap_or(Ty::Num);
-                let t = self.tc_expr(&sp.argument, None);
-                if !member.is_variadic {
-                    self.err(
-                        sp.span,
-                        "a spread argument must either have a tuple type or be passed to a rest parameter",
-                    );
-                } else if let Ty::Tuple(parts) = t.inner() {
-                    for part in parts.iter() {
-                        self.check_assign(sp.span, part, &want);
-                    }
-                } else {
-                    let e = self.spread_arg(sp, &t);
-                    self.check_assign(sp.span, &e, &want);
-                }
+                self.tc_spread_arg(sp, member.is_variadic, &want);
                 continue;
             }
             if let Some(e) = arg.as_expression() {
@@ -4613,15 +4607,7 @@ impl<'a> Infer<'a> {
                             continue;
                         }
                         if let Some(e) = arg.as_expression() {
-                            let t = self.tc_expr(e, None);
-                            // An array, an object, a tuple and a typed
-                            // array print through the `util.inspect` walk
-                            // `build.rs` emits. What is left here is what
-                            // has no written form yet, and each says so by
-                            // name.
-                            if matches!(t.inner(), Ty::Class(_)) {
-                                self.err(e.span(), format!("console.log cannot print a `{}`", self.a.show(&t)));
-                            }
+                            self.tc_expr(e, None);
                         }
                     }
                     return Ty::Void;
@@ -5633,20 +5619,7 @@ impl<'a> Infer<'a> {
                 // what the repeated last parameter is.
                 if let Argument::SpreadElement(sp) = arg {
                     let want = sg.params.last().cloned().unwrap_or(Ty::Unknown);
-                    let t = self.tc_expr(&sp.argument, None);
-                    if !sg.variadic {
-                        self.err(
-                            sp.span,
-                            "a spread argument must either have a tuple type or be passed to a rest parameter",
-                        );
-                    } else if let Ty::Tuple(parts) = t.inner() {
-                        for part in parts.iter() {
-                            self.check_assign(sp.span, part, &want);
-                        }
-                    } else {
-                        let e = self.spread_arg(sp, &t);
-                        self.check_assign(sp.span, &e, &want);
-                    }
+                    self.tc_spread_arg(sp, sg.variadic, &want);
                     continue;
                 }
                 let Some(e) = arg.as_expression() else { continue };
@@ -6263,6 +6236,11 @@ impl<'a> Infer<'a> {
                 // never marked as captured and the builder cannot find it.
                 let tail_fn = self.tail_is_callback(c);
                 for (i, arg) in c.arguments.iter().enumerate() {
+                    if let Argument::SpreadElement(sp) = arg {
+                        let want = sg.params.last().cloned().unwrap_or(Ty::Void);
+                        self.tc_spread_arg(sp, sg.variadic, &want);
+                        continue;
+                    }
                     let Some(e) = arg.as_expression() else { continue };
                     match crate::api::param_at(&sg.params, n, i, tail_fn) {
                         // A `_` parameter is the table saying it has
@@ -7311,6 +7289,34 @@ impl<'a> Infer<'a> {
             self.err(c.span, "`taskGroup` takes one argument");
         }
         Ty::Promise(Box::new(results))
+    }
+
+    /// A spread argument to a table member or a module function: it stands for
+    /// however many arguments it holds, which only a variadic callee takes,
+    /// and what it holds is what the repeated last parameter is, which a `_`
+    /// leaves to the lowering. Typed whatever the callee, or the builder finds
+    /// an expression nobody typed.
+    pub(super) fn tc_spread_arg(&mut self, sp: &'a SpreadElement<'a>, variadic: bool, want: &Ty) {
+        let t = self.tc_expr(&sp.argument, None);
+        if !variadic {
+            if !matches!(t.inner(), Ty::Tuple(_)) {
+                self.err(sp.span, "a spread argument must either have a tuple type or be passed to a rest parameter");
+            }
+            return;
+        }
+        let checked = *want != Ty::Void;
+        if let Ty::Tuple(parts) = t.inner() {
+            if checked {
+                for part in parts.iter() {
+                    self.check_assign(sp.span, part, want);
+                }
+            }
+        } else {
+            let e = self.spread_arg(sp, &t);
+            if checked {
+                self.check_assign(sp.span, &e, want);
+            }
+        }
     }
 
     /// A tuple is an array to node, so its methods are an array's, called on

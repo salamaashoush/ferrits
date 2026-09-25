@@ -420,6 +420,10 @@ impl<'a> Builder<'a> {
                 }
                 let Some(sig) = me.fn_sig(id.name.as_str()).cloned() else { continue };
                 let Some(fbody) = &f.body else { continue };
+                if let Some(key) = me.fn_key(id.name.as_str()).cloned() {
+                    let kind = Self::fn_kind(f.r#async, f.generator);
+                    me.record_fn_meta(&format!("ts.{key}.thunk"), id.name.as_str(), Self::js_length(&f.params), kind, None);
+                }
                 out.push(me.build_one(&sig, &f.params, LamBody::Block(fbody), f.span)?);
                 if me.a.out_bodies.contains(&sig.ll_name) {
                     out.push(me.build_one_out(&sig, &f.params, LamBody::Block(fbody), f.span)?);

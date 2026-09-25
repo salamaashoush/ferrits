@@ -170,8 +170,10 @@ enum FmtKind {
     Float,
     /// `%j`: the value as JSON.
     Json,
-    /// `%o` and `%O`: the value inspected.
+    /// `%O`: the value inspected.
     Inspect,
+    /// `%o`: the value inspected with `showHidden` and `depth: 4`.
+    InspectHidden,
     /// `%c`: a CSS rule, which has no terminal to apply to and so writes
     /// nothing while still consuming its argument. That is node's behaviour
     /// and not a shortcut.
@@ -203,6 +205,30 @@ pub fn worker_body_name(entry: crate::loader::FileId) -> String {
 /// can read a global again.
 pub fn worker_end_name(entry: crate::loader::FileId) -> String {
     format!("worker.{entry}.end")
+}
+
+/// A function value's name, length and kind as JavaScript has them.
+#[derive(Clone, Debug)]
+pub struct FnMeta {
+    pub name: u32,
+    pub length: u32,
+    pub kind: FnKind,
+    /// The class a class extends, for `[class B extends A]`.
+    pub base: Option<u32>,
+}
+
+/// What node's printer calls a function: `[Function: f]`, `[AsyncFunction:
+/// f]`, `[GeneratorFunction: f]`, `[AsyncGeneratorFunction: f]`, `[class C]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FnKind {
+    Plain = 0,
+    Async = 1,
+    Generator = 2,
+    AsyncGenerator = 3,
+    Class = 4,
+    /// What a `bind` makes, whose name and length are its target's, read at
+    /// run time; its `length` here is how many arguments the `bind` supplied.
+    Bound = 5,
 }
 
 /// Where an instance method was declared, which is what building a body for
@@ -369,6 +395,12 @@ pub struct Builder<'a> {
     /// parameter beside `depth`, because the walk reads it in one place and
     /// threading it through every recursion would say it at twelve.
     pub(in crate::build) ins_max_array: i64,
+    /// node's `depth`, 2 for `console.log` and 4 for `%o`, past which a
+    /// container is written as its kind in brackets.
+    pub(in crate::build) ins_depth: u32,
+    /// `showHidden`, which `%o` turns on: an array's `length` and a typed
+    /// array's five accessors are written after its elements, in brackets.
+    pub(in crate::build) ins_hidden: bool,
     /// Top-level functions used as values, each of which needs a closure
     /// thunk emitted for it.
     pub fn_thunks: std::collections::BTreeSet<String>,
@@ -378,7 +410,17 @@ pub struct Builder<'a> {
     /// The function that builds each object layout, keyed by whether it reads
     /// an `unknown` or the document `JSON.parse` is given.
     layout_readers: HashMap<(u32, bool), String>,
-    described_inspectors: HashMap<(Ty, Option<u32>), String>,
+    described_inspectors: HashMap<(Ty, Option<u32>, u32, bool), String>,
+    /// For each type a runtime format meets, the function that writes a value
+    /// of it by the placeholder it met, so the placeholders' conversions are
+    /// emitted once a type rather than once an argument.
+    format_writers: HashMap<(Ty, Repr), String>,
+    /// What JavaScript knows of each function value's code, by the symbol a
+    /// closure's code pointer names: the name, the length and the kind, which
+    /// the printer and `f.name` and `f.length` read. Emitted as a table only
+    /// where something reads it.
+    pub fn_meta: std::collections::BTreeMap<String, FnMeta>,
+    pub fn_meta_used: bool,
     boxed_iterators: HashMap<Ty, String>,
     /// The callback a typed cursor over a table builds its element with, one
     /// per table type and view.

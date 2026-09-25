@@ -48,6 +48,7 @@ mod sql;
 pub mod extend;
 mod fill;
 use fill::Empty;
+mod expando;
 
 // The pass files are where these live now; the crate has always named them
 // `infer::x`, so the module tree is not what callers see.
@@ -114,6 +115,9 @@ pub struct FnSig {
     pub ret_repr: Repr,
     /// What a `true` from this call proves, where the return type says so.
     pub predicate: Option<Predicate>,
+    /// The members the program assigns to the function where it is declared,
+    /// which its value carries: `g.label = "x"` beside `function g`.
+    pub properties: Option<u32>,
 }
 
 impl FnSig {
@@ -156,12 +160,14 @@ impl FnSig {
     /// few, because there was no count and the zero the call site padded with
     /// would have been read as a string.
     pub fn as_value(&self) -> crate::ty::FnTy {
-        crate::ty::FnTy::with_rest(
+        let mut value = crate::ty::FnTy::with_rest(
             self.params.clone(),
             self.call_result(),
             self.min_args,
             self.rest,
-        )
+        );
+        value.properties = self.properties;
+        value
     }
 }
 
@@ -403,6 +409,10 @@ pub struct ClassInfo {
     pub constructor_surface: Option<crate::ty::FnTy>,
     pub ctor_repr: Vec<Repr>,
     pub ctor_min: usize,
+    /// The constructor's `length` as JavaScript counts it: the parameters
+    /// before the first with a default, a TypeScript `?` counting, and zero
+    /// for a class that wrote no constructor, derived or not.
+    pub ctor_length: usize,
     /// Whether `new` has a constructor function to call at all.
     ///
     /// Not the same question as `ctor.is_some()`, which is only about a
@@ -3278,6 +3288,11 @@ pub struct Infer<'a> {
     /// On-demand value resolution starts after module declarations are bound.
     initializers_ready: bool,
     resolving_constructors: HashSet<SymbolId>,
+    /// Functions with members assigned where they are declared, by binding.
+    expandos: HashMap<SymbolId, expando::Expando<'a>>,
+    /// The top-level functions whose members are typed.
+    expandos_settled: HashSet<SymbolId>,
+    expandos_resolving: HashSet<SymbolId>,
     /// The last instantiation scope handed out. Zero is the program's own, so
     /// the first body that needs one of its own gets one.
     scope_n: u32,
@@ -3705,6 +3720,9 @@ fn analyze_once<'a>(
         param_declared: HashMap::default(),
         initializers_ready: false,
         resolving_constructors: HashSet::default(),
+        expandos: HashMap::default(),
+        expandos_settled: HashSet::default(),
+        expandos_resolving: HashSet::default(),
         scope_n: 0,
         class_depth: 0,
         fn_instances: HashMap::default(),
@@ -3990,6 +4008,7 @@ fn analyze_once<'a>(
     // one. Returns settle inside the same walk, the two being mutually
     // recursive.
     // Member inference also runs when every function parameter is annotated.
+    inf.each_file(|inf, _| inf.collect_expandos());
     inf.infer_members();
     inf.infer_params();
     // A getter whose body settled nothing still has none. Reported here rather
@@ -4072,6 +4091,7 @@ fn analyze_once<'a>(
     inf.a.target = opts.target;
     inf.each_file(|inf, p| inf.bce_pass(p));
 
+    inf.settle_expandos();
     // Pass A: type every expression, bind variable types, report type errors.
     inf.each_file(|inf, p| inf.typecheck(p));
     // A generic function's body is typed once per set of type arguments a call

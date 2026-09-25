@@ -1209,6 +1209,9 @@ fn build_via_mir(
     e.envs = std::mem::take(&mut b.envs);
     e.frames = frames;
     e.fn_thunks = std::mem::take(&mut b.fn_thunks);
+    if b.fn_meta_used {
+        e.fn_meta = std::mem::take(&mut b.fn_meta).into_iter().collect();
+    }
     e.witnesses = std::mem::take(&mut b.witnesses);
     e.views = std::mem::take(&mut b.views);
     e.used_str_index = b.str_index_used;

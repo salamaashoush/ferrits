@@ -54,24 +54,9 @@ pub enum LamBody<'a> {
 /// is the other half, and what it binds is what the builtin takes wherever the
 /// position has nothing to say. A position the table says nothing true about,
 /// which is `_` there, is `unknown`.
-fn forwarded(name: Option<&str>, body: &LamBody<'_>) -> Option<Vec<Ty>> {
-    if !name?.starts_with(crate::loader::FORWARDED) {
-        return None;
-    }
-    let &LamBody::Expr(mut e) = body else { return None };
-    while let Expression::ConditionalExpression(c) = e {
-        e = &c.alternate;
-    }
-    let Expression::CallExpression(call) = e else { return None };
-    let (surface, name) = match &call.callee {
-        Expression::Identifier(id) => ("", id.name.as_str()),
-        Expression::StaticMemberExpression(m) => match &m.object {
-            Expression::Identifier(root) => (root.name.as_str(), m.property.name.as_str()),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    crate::loader::forwarded_arity(surface, name)?;
+fn forwarded<'a>(params: &FormalParameters<'a>, body: &LamBody<'a>) -> Option<Vec<Ty>> {
+    let &LamBody::Expr(e) = body else { return None };
+    let (surface, name) = crate::loader::forwarded_callee(params, e)?;
     let declared = crate::api::find(surface, name).map(|m| (m.params)(&Ty::Void)).unwrap_or_default();
     Some(declared.into_iter().map(|t| if t == Ty::Void { Ty::Unknown } else { t }).collect())
 }
@@ -237,8 +222,14 @@ impl<'a> Infer<'a> {
         let hint = initializer.annotation.map(|annotation| self.resolve(&annotation.type_annotation))
             .or_else(|| self.var_ty_of(symbol).cloned());
         if let Some(hint) = &hint { self.set_var_ty(symbol, hint.clone()); }
+        let provisional = if hint.is_none() { self.self_typed_fn(symbol, initializer.expression) } else { None };
         let actual = self.tc_expr(initializer.expression, hint.as_ref());
-        self.set_var_ty(symbol, hint.unwrap_or(actual));
+        if let Some(first) = &provisional {
+            let name = self.sem().scoping().symbol_name(SymbolId::from_usize(symbol.index() - self.graph.unit(self.file).sym_base)).to_string();
+            self.self_typed_agrees(first, &actual, &name, initializer.expression.span());
+        }
+        let ty = self.with_expando(symbol, hint.unwrap_or(actual));
+        self.set_var_ty(symbol, ty);
     }
 
     pub(super) fn constructor_class(&self, expression: &Expression<'a>) -> Option<String> {
@@ -569,7 +560,7 @@ impl<'a> Infer<'a> {
                 }
                 None => match hint_fn.as_ref().and_then(|f| f.argument_type(i)) {
                     Some(t) => t,
-                    None => match forwarded(p.pattern.get_identifier_name().as_deref(), &body) {
+                    None => match forwarded(params, &body) {
                         Some(declared) => declared.get(i).cloned().unwrap_or(Ty::Unknown),
                         None => {
                             self.err(p.span, "cannot infer this parameter's type; annotate it");
@@ -649,7 +640,7 @@ impl<'a> Infer<'a> {
                         spread = Some(parts.len());
                         Ty::Tuple(crate::ty::TupleTy::required(parts))
                     }
-                    _ => match forwarded(rest.rest.argument.get_identifier_name().as_deref(), &body) {
+                    _ => match forwarded(params, &body) {
                         Some(declared) => Ty::Array(Box::new(declared.first().cloned().unwrap_or(Ty::Unknown))),
                         None => {
                             self.err(rest.span, "a rest parameter needs a type annotation");

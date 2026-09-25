@@ -4001,13 +4001,11 @@ impl<'a> Builder<'a> {
         let base = self.graph.unit(self.file).node_base;
         let local = |id: NodeId| NodeId::from_usize(id.index() - base);
         let nodes = self.sem().nodes();
-        let mut parent = nodes.parent_node(local(node));
-        while let oxc_ast::AstKind::ParenthesizedExpression(p) = parent.kind() {
-            parent = nodes.parent_node(local(p.node_id()));
-        }
-        let member = parent.kind().span();
-        let above = nodes.parent_node(parent.id());
-        matches!(above.kind(), oxc_ast::AstKind::AssignmentExpression(a)
+        let mut above = nodes.ancestor_kinds(local(node))
+            .skip_while(|kind| matches!(kind, oxc_ast::AstKind::ParenthesizedExpression(_)));
+        let (Some(parent), Some(above)) = (above.next(), above.next()) else { return false };
+        let member = parent.span();
+        matches!(above, oxc_ast::AstKind::AssignmentExpression(a)
             if a.operator == oxc_syntax::operator::AssignmentOperator::Assign && a.left.span() == member)
     }
 
@@ -4340,6 +4338,28 @@ impl<'a> Builder<'a> {
             let node = u.node_id();
             let want = self.node_ty(node);
             let wr = self.node_repr(node);
+            return Ok(self.convert(RValue::Use(result), Ty::Num, wr, &want, wr));
+        }
+        // A function's own property is in the store on the function, read
+        // and written through it as `f.n += 1` is.
+        if let Upd::Member(m) = update_target(&u.argument)
+            && let Some(Ty::Fn(sig)) = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone())
+            && crate::infer::class_constructed(&sig).is_none()
+            && let Some(field) = sig.properties.and_then(|p| {
+                self.a.shapes[p as usize].field(m.property.name.as_str()).map(|(_, f)| f.clone())
+            })
+        {
+            let prop = m.property.name.as_str();
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let recv = self.materialise(orv, ot, or_);
+            let (rv, t, r) = self.function_property_get(recv.clone(), prop, &field.ty, Repr::F64);
+            let old = self.materialise(rv, t, r);
+            let wr = self.node_repr(u.node_id());
+            let (old, next) = self.update_number(u, old, &field.ty, r, wr)?;
+            self.function_property_set(recv, prop, RValue::Use(next.clone()), Ty::Num, wr);
+            let result = if u.prefix { next } else { old };
+            let node = u.node_id();
+            let want = self.node_ty(node);
             return Ok(self.convert(RValue::Use(result), Ty::Num, wr, &want, wr));
         }
         let (place, ty, repr) = match update_target(&u.argument) {

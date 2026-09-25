@@ -379,7 +379,7 @@ impl<'a> Infer<'a> {
                     ret,
                     param_repr: vec![Repr::Int; n],
                     ret_repr: Repr::Int,
-                    predicate,
+                    properties: None, predicate,
                 }.with_argument_tail();
                 self.a.classes.get_mut(cname)?.methods.insert(mangled.clone(), sig);
                 // Every instantiation is a body the class walk never reaches,
@@ -1345,7 +1345,7 @@ impl<'a> Infer<'a> {
                 ret,
                 param_repr: vec![Repr::Int; n],
                 ret_repr: Repr::Int,
-                predicate,
+                properties: None, predicate,
             }.with_argument_tail(),
         );
         let (body_file, body) = g.code();

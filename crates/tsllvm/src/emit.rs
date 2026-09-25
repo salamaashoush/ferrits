@@ -147,6 +147,9 @@ pub struct Emitter<'a> {
     /// Top-level functions used as values. Each gets a thunk with the closure
     /// ABI that forwards to the real one.
     pub fn_thunks: BTreeSet<String>,
+    /// Each function value's name, length and kind, by its code's symbol,
+    /// where the program reads any of them.
+    pub fn_meta: Vec<(String, crate::build::FnMeta)>,
     /// The layouts a cycle can pass through, and the identifier each carries.
     /// Empty for a program whose data cannot be cyclic, which is most of them.
     pub cyclic: crate::cycle::Cyclic,
@@ -380,6 +383,7 @@ impl<'a> Emitter<'a> {
             envs: Vec::new(),
             frames: Vec::new(),
             fn_thunks: BTreeSet::new(),
+            fn_meta: Vec::new(),
             cyclic: crate::cycle::Cyclic::default(),
             witnesses: std::collections::BTreeMap::new(),
             views: std::collections::BTreeMap::new(),
@@ -548,6 +552,21 @@ impl<'a> Emitter<'a> {
         if self.drains_loop {
             let guard = self.guard_body();
             m.push_str(&guard);
+        }
+
+        // The function table `runtime/core.c` looks a code pointer up in, of
+        // the functions this module defines.
+        if !self.fn_meta.is_empty() {
+            let defined: BTreeSet<String> = bodies.iter().map(|b| b.name.clone())
+                .chain(self.fn_thunks.iter().map(|k| format!("ts.{k}.thunk")))
+                .collect();
+            let rows: Vec<String> = self.fn_meta.iter().filter(|(sym, _)| defined.contains(sym)).map(|(sym, m)| {
+                let base = m.base.map_or("null".to_string(), |b| format!("@.str.{b}"));
+                format!("{{ ptr, ptr, i64, i64, ptr }} {{ ptr @{sym}, ptr @.str.{}, i64 {}, i64 {}, ptr {base} }}", m.name, m.length, m.kind as i64)
+            }).collect();
+            let _ = writeln!(m, "@ts.fn.meta.rows = private constant [{} x {{ ptr, ptr, i64, i64, ptr }}] [{}]", rows.len(), rows.join(", "));
+            let _ = writeln!(m, "@ts_fn_meta_table = global ptr @ts.fn.meta.rows");
+            let _ = writeln!(m, "@ts_fn_meta_count = global i64 {}", rows.len());
         }
 
         // String literals are constants in read-only memory with a count of

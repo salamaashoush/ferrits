@@ -339,6 +339,20 @@ void ts_ins_key(TsString *s) {
   has_pending = 1;
 }
 
+// A property `showHidden` writes, which node brackets whatever its name.
+void ts_ins_hidden_key(TsString *s) {
+  const char *d = ts_str_flatten(s);
+  const size_t n = (size_t)s->len;
+  arena_reserve(n + 4);
+  pending_off = arena.len;
+  arena.data[arena.len] = '[';
+  memcpy(arena.data + arena.len + 1, d, n);
+  memcpy(arena.data + arena.len + 1 + n, "]: ", 3);
+  arena.len += n + 4;
+  pending_len = n + 4;
+  has_pending = 1;
+}
+
 // A `Map` entry is `key => value`, and the key is rendered as a *value* rather
 // than as a property name: node writes `Map(1) { 'a' => 1 }` with the string
 // quoted, where an object's `{ a: 1 }` is bare. So the key goes in as an
@@ -711,10 +725,72 @@ void ts_ins_end(void) {
   emit_entry(arena.data + off, len);
 }
 
+// node's `improveStack` over an error's `name: message`, which is all of its
+// stack here, and the brackets `formatError` puts round a stack with no
+// frames in it: `[TypeError: t]`, and `[E [Error]: m]` for a class whose
+// name is not the error's.
+TsString *ts_error_inspect_header(TsString *name, TsString *message, TsString *constructor) {
+  const char *n = ts_str_flatten(name), *m = ts_str_flatten(message), *c = ts_str_flatten(constructor);
+  const size_t nl = (size_t)name->len, ml = (size_t)message->len, cl = (size_t)constructor->len;
+  char *text = malloc(nl + ml + 3);
+  char *out = malloc(nl + ml + cl + nl + 10);
+  if (!text || !out) trap("out of memory writing an error");
+  size_t sl = 0;
+  if (nl == 0) {
+    memcpy(text, m, ml);
+    sl = ml;
+  } else {
+    memcpy(text, n, nl);
+    sl = nl;
+    if (ml) {
+      memcpy(text + sl, ": ", 2);
+      memcpy(text + sl + 2, m, ml);
+      sl += 2 + ml;
+    }
+  }
+  size_t ol = 0;
+  out[ol++] = '[';
+  const bool regular = nl >= 5 && memcmp(n + nl - 5, "Error", 5) == 0 && sl >= nl && memcmp(text, n, nl) == 0 &&
+                       (sl == nl || text[nl] == ':' || text[nl] == '\n');
+  bool contains = false;
+  for (size_t i = 0; nl && i + nl <= cl && !contains; i++) contains = memcmp(c + i, n, nl) == 0;
+  if (regular && !(cl == nl && memcmp(c, n, nl) == 0)) {
+    memcpy(out + ol, c, cl);
+    ol += cl;
+    if (!contains) {
+      memcpy(out + ol, " [", 2);
+      memcpy(out + ol + 2, n, nl);
+      out[ol + 2 + nl] = ']';
+      ol += nl + 3;
+    }
+    memcpy(out + ol, text + nl, sl - nl);
+    ol += sl - nl;
+  } else {
+    memcpy(out + ol, text, sl);
+    ol += sl;
+  }
+  out[ol++] = ']';
+  free(text);
+  char *bytes = tsi_bump_k(ol + 1, TS_K_STR_DATA);
+  memcpy(bytes, out, ol);
+  bytes[ol] = 0;
+  free(out);
+  int64_t u16 = tsi_utf8_measure(bytes, ol);
+  if (u16 < 0) u16 = (int64_t)ol;
+  return tsi_str_known(bytes, (int64_t)ol, u16);
+}
+
+// The number node gives the next object it marks `<ref *n>`, counted from
+// one within a value.
+static int32_t refs_given;
+
+double ts_ins_next_ref(void) { return ++refs_given; }
+
 // The finished value, handed to whatever is printing it. Everything the walk
 // allocated is released here by resetting the arena, so a program that logs in
 // a loop settles at a fixed footprint.
 TsString *ts_ins_take(void) {
+  refs_given = 0;
   size_t n = ents_n ? ents[ents_n - 1].len : 0;
   const char *src = ents_n ? arena.data + ents[ents_n - 1].off : "";
   char *bytes = tsi_bump_k(n + 1, TS_K_STR_DATA);

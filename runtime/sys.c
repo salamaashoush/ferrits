@@ -387,19 +387,26 @@ void ts_log_raw_num(double x) {
   out_put(buf, (size_t)n);
 }
 
-// `%i` truncates toward zero, and anything that is not a number at all is
-// `NaN` rather than a guess.
+// `%i` is `parseInt` of the number's own text: its digits up to the point
+// or the exponent, so 1e21 is 1, 5e-7 is 5, Infinity is `NaN`, and a
+// negative fraction keeps its sign on a zero.
 void ts_log_raw_int(double x) {
-  log_first = 0;
-  if (isnan(x) || isinf(x)) {
-    out_put(isnan(x) ? "NaN" : (x > 0 ? "Infinity" : "-Infinity"),
-            isnan(x) ? 3u : (x > 0 ? 8u : 9u));
+  char buf[40];
+  const int64_t n = tsi_num_to_buf(x, buf);
+  buf[n] = 0;
+  int64_t end = buf[0] == '-' ? 1 : 0;
+  while (end < n && buf[end] >= '0' && buf[end] <= '9') end++;
+  if (end == (buf[0] == '-' ? 1 : 0)) {
+    ts_log_raw_num((double)NAN);
     return;
   }
-  char buf[32];
-  int64_t n = tsi_num_to_buf(trunc(x), buf);
-  out_put(buf, (size_t)n);
+  buf[end] = 0;
+  ts_log_raw_num(strtod(buf, NULL));
 }
+
+// `%f` is `parseFloat` of the number's text, which is the number again but
+// for a negative zero, whose text is "0".
+void ts_log_raw_float(double x) { ts_log_raw_num(x == 0 ? 0.0 : x); }
 
 void ts_log_raw_i64(int64_t v) {
   log_first = 0;
@@ -411,6 +418,120 @@ void ts_log_raw_i64(int64_t v) {
 void ts_log_raw_bool(int32_t b) {
   log_first = 0;
   out_put(b ? "true" : "false", b ? 4u : 5u);
+}
+
+// A format string the program built rather than wrote, or one that arrived
+// through a spread, stepped a placeholder at a time as its arguments are
+// written: node's own scan, which the compiler runs over a literal while
+// compiling. The first value written decides: a string is the format, and
+// anything else makes the line plain. A stack, because a value being written
+// may run code that formats a line of its own.
+enum { FMT_FIRST, FMT_SCAN, FMT_PLAIN, FMT_DONE };
+
+typedef struct {
+  TsString *fmt;
+  const char *s;
+  int64_t len, at, last, left;
+  int32_t state;
+} FmtCursor;
+
+static _Thread_local FmtCursor *fmt_stack;
+static _Thread_local int32_t fmt_depth, fmt_cap;
+
+static void fmt_write(const FmtCursor *c, int64_t from, int64_t to) {
+  log_first = 0;
+  if (to > from) out_put(c->s + from, (size_t)(to - from));
+}
+
+// What is left of the string once the arguments have run out or it has no
+// placeholder left: `%%` is one `%` and the rest is text, and whatever comes
+// after it is separated from it by a space, as node joins the arguments the
+// format did not take.
+static void fmt_rest(FmtCursor *c) {
+  while (c->at + 1 < c->len) {
+    if (c->s[c->at] != '%') {
+      c->at++;
+      continue;
+    }
+    if (c->s[c->at + 1] == '%') {
+      fmt_write(c, c->last, c->at + 1);
+      c->last = c->at + 2;
+    }
+    c->at += 2;
+  }
+  fmt_write(c, c->last, c->len);
+  c->state = FMT_DONE;
+}
+
+void ts_fmt_start(double total) {
+  if (fmt_depth == fmt_cap) {
+    fmt_cap = fmt_cap ? fmt_cap * 2 : 4;
+    FmtCursor *grown = realloc(fmt_stack, (size_t)fmt_cap * sizeof *fmt_stack);
+    if (!grown) trap("out of memory formatting a line");
+    fmt_stack = grown;
+  }
+  fmt_stack[fmt_depth++] = (FmtCursor){.left = (int64_t)total, .state = FMT_FIRST};
+}
+
+// The placeholder the next argument meets: its letter, or zero where it is
+// written as a plain argument.
+double ts_fmt_next(void) {
+  FmtCursor *c = &fmt_stack[fmt_depth - 1];
+  c->left--;
+  if (c->state == FMT_FIRST) {
+    c->state = FMT_PLAIN;
+    return 0;
+  }
+  if (c->state != FMT_SCAN) return 0;
+  while (c->at + 1 < c->len) {
+    if (c->s[c->at] != '%') {
+      c->at++;
+      continue;
+    }
+    const char next = c->s[c->at + 1];
+    switch (next) {
+      case 's': case 'd': case 'i': case 'f': case 'j': case 'o': case 'O': case 'c':
+        fmt_write(c, c->last, c->at);
+        c->at += 2;
+        c->last = c->at;
+        return next;
+      case '%':
+        fmt_write(c, c->last, c->at + 1);
+        c->last = c->at + 2;
+        break;
+      default: break;
+    }
+    c->at += 2;
+  }
+  fmt_rest(c);
+  return 0;
+}
+
+// A string argument, which is the format where it comes first; -1 then, and
+// nothing is written for it. A format with nothing after it is written as it
+// is, `%%` and all, as node answers a lone string.
+double ts_fmt_next_str(TsString *s) {
+  FmtCursor *c = &fmt_stack[fmt_depth - 1];
+  if (c->state != FMT_FIRST) return ts_fmt_next();
+  c->left--;
+  ts_str_dup(s);
+  c->fmt = s;
+  c->s = capturing ? ts_str_flatten(s) : tsi_utf8(s);
+  c->len = s->len;
+  if (c->left == 0) {
+    sep();
+    out_put(c->s, (size_t)c->len);
+    c->state = FMT_DONE;
+  } else {
+    c->state = FMT_SCAN;
+  }
+  return -1;
+}
+
+void ts_fmt_close(void) {
+  FmtCursor *c = &fmt_stack[--fmt_depth];
+  if (c->state == FMT_SCAN) fmt_rest(c);
+  if (c->fmt) ts_str_drop(c->fmt);
 }
 
 void ts_log_int(int64_t v) {

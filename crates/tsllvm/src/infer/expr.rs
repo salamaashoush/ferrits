@@ -738,6 +738,7 @@ impl<'a> Infer<'a> {
                         }
                     }
                     self.ensure_const_type(s);
+                    self.ensure_fn_expando(s);
                     match self.var_ty_of(s) {
                         Some(t) => t.clone(),
                         None => match self.fn_sig(id.name.as_str()) {
@@ -3283,6 +3284,13 @@ impl<'a> Infer<'a> {
             self.err(span, why);
             return (entry.ret)(&Ty::Void);
         }
+        // A class's own name and the length of its constructor, which every
+        // class has without declaring either.
+        match prop {
+            "name" => return Ty::Str,
+            "length" => return Ty::Num,
+            _ => {}
+        }
         self.err(span, format!("`{class}` has no static `{prop}`"));
         Ty::Error
     }
@@ -3860,6 +3868,14 @@ impl<'a> Infer<'a> {
             (Ty::Fn(_), "prototype") => {
                 self.check(span, &obj, &Ty::Unknown);
                 Ty::Any
+            }
+            // Every function's own name and parameter count, unless a class
+            // declares a static of that name or the program set one.
+            (Ty::Fn(sig), "name" | "length")
+                if !class_constructed(sig).is_some_and(|c| self.a.static_member(&c, prop).is_some())
+                    && !sig.properties.is_some_and(|p| self.a.shapes[p as usize].field(prop).is_some()) =>
+            {
+                if prop == "name" { Ty::Str } else { Ty::Num }
             }
             // A class's constructor as a value: its statics are the class's
             // own variables, read as the class's, which is only the value's

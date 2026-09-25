@@ -10,6 +10,15 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_ins_base", "void", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_ins_more", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_ins_key", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ins_hidden_key", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_error_inspect_header", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_fn_inspect", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fn_inspect_brief", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fn_name", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fn_length", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fn_prototype_kind", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fn_tag", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_ins_next_ref", "double", &[], Flag::NOUNWIND),
     rt("ts_ins_pre", "void", &["ptr"], Flag::NOUNWIND),
     // The same prefix, decided by the table rather than by the type: a
     // `Record` made without a prototype prints one and an ordinary one does
@@ -87,10 +96,15 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `util.format`, which is the console walk with the sink swapped for a
     // buffer rather than a second implementation of the same pieces.
     rt("ts_fmt_begin", "void", &[], Flag::NOUNWIND),
+    rt("ts_fmt_start", "void", &["double"], Flag::NONE),
+    rt("ts_fmt_next", "double", &[], Flag::NOUNWIND),
+    rt("ts_fmt_next_str", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_fmt_close", "void", &[], Flag::NOUNWIND),
     rt("ts_fmt_end", "ptr", &[], Flag::NOUNWIND),
     rt("ts_log_raw", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_log_raw_num", "void", &["double"], Flag::NOUNWIND),
     rt("ts_log_raw_int", "void", &["double"], Flag::NOUNWIND),
+    rt("ts_log_raw_float", "void", &["double"], Flag::NOUNWIND),
     rt("ts_log_raw_i64", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_log_raw_bool", "void", &["i32"], Flag::NOUNWIND),
     rt("ts_log_begin", "void", &[], Flag::NOUNWIND),

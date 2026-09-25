@@ -119,6 +119,9 @@ impl<'a> Builder<'a> {
         };
         let sig = info.constructor_type();
         let func = format!("ts.{class}.construct");
+        let js_name = self.class_js_name(class);
+        let base_name = info.base.clone().map(|b| self.class_js_name(&b));
+        self.record_fn_meta(&func, &js_name, info.ctor_length as u32, super::FnKind::Class, base_name.as_deref());
         let local = self.a.class_closures.get(class).cloned();
         let env_shape = self.class_environment(class);
         let base_value = if let Some(local) = &local
@@ -421,6 +424,79 @@ impl<'a> Builder<'a> {
         Ok(self.into_temp(rv, Ty::SecureContext, Repr::F64))
     }
 
+    /// `new AggregateError(errors, message, options)`: `Error`'s constructor
+    /// over the message and the options, its own name in place of the one
+    /// that constructor stores, and the errors copied into an array of its
+    /// own, as node copies the iterable it is handed.
+    fn new_aggregate_error(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let class = Ty::Class("AggregateError".into());
+        let error = Ty::Class("Error".into());
+        let errors_ty = Ty::Array(Box::new(error.clone()));
+        let Some(first) = n.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(self.file, n.span, "`AggregateError` takes the errors first");
+        };
+        let (rv, t, r) = self.expr(first)?;
+        let source = self.materialise(rv, t.clone(), r);
+        let copy = self.into_temp(
+            RValue::Array { elem: error.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+            errors_ty,
+            Repr::F64,
+        );
+        match t.inner().clone() {
+            Ty::Tuple(items) => self.walk_tuple(&source, &items, |b, _, ty, load| {
+                let (rv, ty, r) = b.convert(load, ty.clone(), Repr::F64, &error, Repr::F64);
+                let v = b.materialise(rv, ty, r);
+                b.push_array(&copy, v, &error, Repr::F64);
+                Ok(())
+            })?,
+            Ty::Array(elem) => {
+                let repr = self.elem_r(&elem);
+                let base = source.local().expect("a materialised array");
+                self.each_index(&source, |b, index| {
+                    let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                    let (rv, ty, r) = b.convert(load, (*elem).clone(), repr, &error, Repr::F64);
+                    let v = b.materialise(rv, ty, r);
+                    b.push_array(&copy, v, &error, Repr::F64);
+                    Ok(())
+                })?;
+            }
+            other => return err(self.file, first.span(), format!("`AggregateError` takes an array of errors, not a `{other}`")),
+        }
+        let params = self.a.classes["Error"].ctor.clone().unwrap_or_default();
+        let mut args = Vec::new();
+        for (i, want) in params.iter().enumerate() {
+            match n.arguments.get(i + 1).and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, t, r) = self.expr_as(e, want, Repr::F64)?;
+                    args.push(self.materialise(rv, t, r));
+                }
+                None => args.push(zero_of(want, Repr::F64)),
+            }
+        }
+        let obj = self.into_temp(
+            RValue::New { class: "AggregateError".into(), args: Vec::new(), on_stack: false, ctor: false },
+            class.clone(),
+            Repr::F64,
+        );
+        let mut given = vec![obj.clone()];
+        given.extend(args);
+        given.push(Operand::Const(Const::Int((n.arguments.len().saturating_sub(1)) as i64)));
+        let call = self.call_with(Callee::Static("ts.Error.ctor".into()), given, Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        let target = &self.a.classes["AggregateError"];
+        let (name_at, errors_at) = (target.field("name").map(|(i, _)| i), target.field("errors").map(|(i, _)| i));
+        let base = obj.local().expect("a new object is a local");
+        let owner = FieldOwner::Class("AggregateError".into());
+        if let Some(ni) = name_at {
+            let name = self.intern("AggregateError");
+            self.emit(StmtKind::Assign(Place::Field { base, index: ni as u32, owner: owner.clone() }, RValue::Use(Operand::Const(Const::Str(name)))));
+        }
+        if let Some(ei) = errors_at {
+            self.emit(StmtKind::Assign(Place::Field { base, index: ei as u32, owner }, RValue::Use(copy)));
+        }
+        Ok((RValue::Use(obj), class, Repr::F64))
+    }
+
     pub(in crate::build) fn new_expr(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
         if let Ty::Fn(sig) = self.node_ty(n.callee.node_id()).inner().clone()
             && sig.construct
@@ -493,6 +569,9 @@ impl<'a> Builder<'a> {
                 },
             },
         };
+        if cname == "AggregateError" && self.a.builtin_error {
+            return self.new_aggregate_error(n);
+        }
         // An addon's class, constructed across the boundary: the class value
         // is a property of its exports and `new` is a call through it. Before
         // the layout arm below, because the declarations put it in `classes`
