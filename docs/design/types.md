@@ -482,6 +482,23 @@ than guessed from omitted options. Actual rest parameters are distinct from
 permissive JavaScript call arity; `Math.pow` still reflects two fixed parameters.
 `typeof_namespace_members.ts` and `type_queries.rs` cover these boundaries.
 
+`typeof` over a generic function is the type its declaration spells, the way
+`<T>(x: T) => T` written as a type is read, whether the function is declared
+in the file or is a global a library exports, which is what a worklet's
+`registerProcessor` is (`typeof_generic_function.ts`).
+
+### Every alias is checked where it is declared
+
+An alias is resolved where it is used, which is what lets one name a type
+declared further down or in a file not yet read. It is also resolved once more
+after the bodies are typed, whether or not anything names it, so `type T =
+X["missing"]` with nothing after it is TS2339 here as under `tsc`: it had
+compiled for as long as nothing wrote the alias down again, and the
+pinned-IDL probes, which are nothing but such aliases, held no attribute to
+anything (`e_unused_alias_checked.ts`). After the bodies, because `typeof` a
+`const` in an alias needs the `const` typed. A generic alias has no answer
+without arguments and is still read only where it is instantiated.
+
 ### `IArguments` is a type of its own
 
 `arguments` is a `TsArray` of `unknown` here, built from the parameter locals

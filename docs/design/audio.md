@@ -375,6 +375,16 @@ something else. Neither end holds a loop: the context decides how long a
 program lives, so an offline render that has finished ends the program with
 its ports still open.
 
+The worklet has a conversation of its own besides its nodes':
+`audioWorklet.port` on the main thread and `port` on the global scope, which
+the standard declares and Chrome has not built through 155. One conversation
+a program, keyed by the empty processor name: every context's scope is made of
+the same files, so the two listeners' annotations type it as a node's port is
+typed. Asking for the port starts the worklet's thread, the scope existing from
+the worklet's making in the standard, and what the main thread sends before
+any module is added waits for the scope to listen, which is what a port does
+(`tests/audio/worklet_scope_port/`, held to its own last line).
+
 `processorOptions` is an `unknown` to both sides, as the standard's `any`
 is here, and it is copied on the main thread the way a message is
 (`ts_clone_unknown`), then handed to the processor's constructor, which holds
@@ -423,6 +433,10 @@ nothing unless the destination pulls it, which is Chrome's too.
 
 Every format a page decodes is built. The media element
 and media stream
-nodes need an element and a stream this runtime does not have. The IDL
-coverage check owns an interface once all of it is built, so its list is
-this section read the other way.
+nodes need an element and a stream this runtime does not have, and so do
+`AudioContext`'s four factories for them. The IDL coverage check owns an
+interface once all of it is built, so its list is this section read the other
+way: everything but `AudioContext`, those four nodes and their options. What
+a file an `addModule` reached sees on its global object, `AudioWorkletGlobalScope`,
+`AudioWorkletProcessor` and `AudioParamDescriptor`, is checked in such a file,
+which the probe reaches through `addModule` the way a program does.

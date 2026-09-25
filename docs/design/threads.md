@@ -199,6 +199,17 @@ fires there, and the far end is told through the queue every message goes
 through and closes in a turn of its own; a `postMessage` from a closed end is a
 silent no-op (`tests/conformance/message_port_close_drain.ts`).
 
+A port holds what reaches it until something starts it, which is node's
+port and the standard's port message queue: a `message` listener by any of the
+spellings below, or `start()`, and it stops again when it loses its last
+listener. What arrives meanwhile waits in order and goes back on the loop when
+the port starts, each message in a turn of its own. A worker's own handle is
+not a port in this sense, node re-emitting its port's messages from a listener
+of its own, so it hears only what arrives while it listens; `parentPort` is one
+(`tests/conformance/message_port_start.ts`, `tests/modules/port_start/`). What
+an end holds holds the conversation, so it goes with the last port naming
+that end, or with its close.
+
 A port has node's two spellings. `on("message", (m: T) => ...)` is handed the
 value; `onmessage` and `addEventListener("message", ...)`, which every worklet
 and every page writes, are handed a `MessageEvent<T>` whose `data` is it. Both

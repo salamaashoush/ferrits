@@ -168,6 +168,8 @@ misspelling cannot become prose that holds the file to nothing.
     performance   core instruction counts and native/Bun timing regression limits
     pg            what postgres refuses about a program, decided while compiling
     gfx           the pixel-free half of the graphics gate
+    audio         Web Audio against Chrome's own in a page, and the pinned IDL
+    media         the Web media APIs against Chrome's page, and each pinned IDL
     webgpu        the pinned WebGPU IDL against the package, and the device fixtures
     values        value-style code allocates nothing
     napi          a Node-API addon linked while compiling, byte-identical to node
