@@ -431,11 +431,21 @@ The distinction that bounds all of this: a runtime helper *borrows* its
 arguments, so a move into one leaks. Ownership transfers per position, not per
 local, and no argument position of a helper takes ownership today.
 
+One pair is written and then deleted. A constructor inlined into its `new`
+takes a reference to `this` for its body and releases it at the end, and the
+two sit in one block with nothing between them but the constructor's own field
+stores. `rc::cancel_pairs` removes an increment the same block gives back that
+way, following the copies and moves the inlined call made of the value. What
+may stand between the two is narrow: no call and no other increment or release,
+since either could let go of the reference that was keeping the value alive,
+and no read of the value but as the base of a field, since anything else could
+hand it on. On `dispatch/alloc` that was 15 of the 51 instructions each `new`
+cost.
+
 `TSLLVM_RC_STATS=1` prints, per body, the dups and drops emitted and the bodies
 devirtualised (`rc <name>: N dup, N drop, N cancelled, N devirtualised`). The
-`cancelled` column is `Report::cancelled`, and nothing increments it: a move
-and a store hand-over avoid writing a pair rather than writing one and deleting
-it, so the count is of operations emitted and not of pairs elided.
+`cancelled` column is `Report::cancelled`, the pairs `cancel_pairs` deleted; a
+move and a store hand-over avoid writing a pair at all and are not in it.
 
 ## A store releases what the slot held
 
@@ -843,9 +853,6 @@ by that copy, and following the copy to see whether *it* is retained needs an
 interprocedural fixed point that does not exist. Ownership transfer into a
 runtime helper's argument position does not exist either: every helper borrows,
 so a last read passed to one still pays its pair.
-
-`Report::cancelled` is printed and never incremented, so `TSLLVM_RC_STATS`
-counts what was emitted and not what was elided.
 
 A cycle through a promise or a captured variable something
 assigns to is not collected and leaks. These are remaining implementation gaps:
