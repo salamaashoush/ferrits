@@ -164,3 +164,56 @@ fn a_field_handed_to_a_call_or_returned_is_not_borrowed() {
     mark_field_region_borrows(&mut body);
     assert!(!body.locals[handle as usize].borrowed);
 }
+
+fn stmt(kind: StmtKind) -> Stmt { Stmt::new(kind, oxc_span::Span::default()) }
+
+/// `new Point(x, y)` with the constructor inlined, after counting: the
+/// constructor's own reference to `this` around its two field stores.
+fn constructed(between: Vec<Stmt>) -> (Body, LocalId) {
+    let mut body = Body::new("Salama".into(), (Ty::Void, Repr::Int));
+    body.new_block();
+    let class = Ty::Class("Point".into());
+    let made = body.new_local(class.clone(), Repr::F64, None);
+    let this = body.new_local(class.clone(), Repr::F64, None);
+    let inner = body.new_local(class, Repr::F64, None);
+    body.blocks[0].stmts.extend([
+        assign(this, RValue::Use(read(made))),
+        stmt(StmtKind::Dup(read(this))),
+        assign(inner, RValue::Use(Operand::Move(Place::Local(this)))),
+        stmt(StmtKind::Assign(
+            Place::Field { base: inner, index: 0, owner: FieldOwner::Class("Point".into()) },
+            RValue::Use(Operand::Const(Const::Int(1))),
+        )),
+    ]);
+    body.blocks[0].stmts.extend(between);
+    body.blocks[0].stmts.push(stmt(StmtKind::Drop(read(inner))));
+    body.blocks[0].term = Term::Return(None);
+    (body, made)
+}
+
+#[test]
+fn a_constructor_reference_given_back_at_once_is_not_taken() {
+    let (mut body, _) = constructed(Vec::new());
+    let mut report = Report { dups: 1, drops: 1, cancelled: 0 };
+    cancel_pairs(&mut body, &mut report);
+    assert_eq!(report.cancelled, 1);
+    assert!(!body.blocks[0].stmts.iter().any(|s| matches!(s.kind, StmtKind::Dup(_) | StmtKind::Drop(_))));
+}
+
+#[test]
+fn a_call_or_another_release_between_keeps_the_reference() {
+    for case in 0..3 {
+        let between = match case {
+            0 => vec![stmt(StmtKind::Eval(RValue::Call { func: Callee::Static("Salama".into()), args: vec![] }))],
+            1 => vec![stmt(StmtKind::Drop(read(0)))],
+            _ => vec![stmt(StmtKind::Assign(
+                Place::Field { base: 0, index: 1, owner: FieldOwner::Class("Point".into()) },
+                RValue::Use(read(2)),
+            ))],
+        };
+        let (mut body, _) = constructed(between);
+        let mut report = Report { dups: 1, drops: 1, cancelled: 0 };
+        cancel_pairs(&mut body, &mut report);
+        assert_eq!(report.cancelled, 0, "case {case}");
+    }
+}

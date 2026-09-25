@@ -991,7 +991,78 @@ pub fn insert(body: &mut Body, slots: &Slots) -> Report {
         place_after_call(body, b, post, &mut report);
     }
     seed_locals(body, &mut report);
+    cancel_pairs(body, &mut report);
     report
+}
+
+/// An increment the same block gives back before anything could look at the
+/// count: a constructor inlined into its `new` takes a reference to `this` for
+/// its body and releases it at the end, with nothing but its own field stores
+/// between. Neither is emitted. What may stand between them is narrow on
+/// purpose: no call and no other count moving, since either could release the
+/// reference that was keeping the value alive, and no read of the value but
+/// as the base of a field, since anything else could hand it on.
+fn cancel_pairs(body: &mut Body, report: &mut Report) {
+    for block in &mut body.blocks {
+        let mut i = 0;
+        while i < block.stmts.len() {
+            let StmtKind::Dup(Operand::Copy(Place::Local(first)) | Operand::Move(Place::Local(first))) = block.stmts[i].kind
+            else {
+                i += 1;
+                continue;
+            };
+            let mut aliases = vec![first];
+            let mut end = None;
+            for j in i + 1..block.stmts.len() {
+                match &block.stmts[j].kind {
+                    StmtKind::Drop(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) if aliases.contains(l) => {
+                        end = Some(j);
+                        break;
+                    }
+                    StmtKind::Assign(
+                        Place::Local(to),
+                        RValue::Use(Operand::Copy(Place::Local(from)) | Operand::Move(Place::Local(from))),
+                    ) if aliases.contains(from) => aliases.push(*to),
+                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                    StmtKind::Assign(place, rv) if count_neutral(place, rv, &aliases) => {}
+                    _ => break,
+                }
+            }
+            match end {
+                Some(j) => {
+                    block.stmts.remove(j);
+                    block.stmts.remove(i);
+                    report.dups -= 1;
+                    report.drops -= 1;
+                    report.cancelled += 1;
+                }
+                None => i += 1,
+            }
+        }
+    }
+}
+
+/// A statement that moves no count and reads none of `aliases` but as the
+/// base of a field.
+fn count_neutral(place: &Place, rv: &RValue, aliases: &[LocalId]) -> bool {
+    if matches!(place, Place::Local(l) if aliases.contains(l)) {
+        return false;
+    }
+    match rv {
+        RValue::Call { func: Callee::Runtime(name), .. } => {
+            if !crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::PURE)) {
+                return false;
+            }
+        }
+        RValue::Call { func: Callee::Intrinsic(..), .. } => {}
+        RValue::Call { .. } | RValue::New { .. } | RValue::NapiFrom(_) | RValue::NapiInto(_) | RValue::NapiCall(_)
+        | RValue::NapiNew(_) | RValue::NapiExports(_) => return false,
+        RValue::Load(Place::Field { .. }) => return true,
+        _ => {}
+    }
+    let mut reads_alias = false;
+    rvalue_reads(rv, &mut |o: &Operand| reads_alias |= o.local().is_some_and(|l| aliases.contains(&l)));
+    !reads_alias
 }
 
 /// Delete every unwind edge that turned out to have nothing behind it, then
