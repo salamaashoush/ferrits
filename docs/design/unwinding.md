@@ -580,24 +580,27 @@ Once a task is a chain of ordinary calls, an exception raised in one walks out
 through ordinary frames and the cleanup pads release what those frames held.
 What is left is the boundary. The scheduler is not on the stack and has no way
 to receive an exception: `enter` calls the body from the event loop, which has
-no handler. So a coroutine's fallback pad is a catch-all rather than a
-`Resume`, and it calls `ts_task_reject_current`, which settles the task's
-promise with what `tsi_exc` holds and returns. The value is read from the
-thread-local rather than passed, so nothing counted appears in the pad and the
-release pass has nothing to place there; the reference the `throw` handed over
-travels on into the promise, and whoever awaits it takes ownership in turn.
-`rc::prune_unwind_edges` exempts that pad, because dropping its edges would
-let an exception walk off the end of the body.
+no handler. So every coroutine is two functions. `coro::guard` renames the body
+`<name>.inner` and writes a guard under the name the scheduler was handed,
+which calls the body under one catch-all that calls `ts_task_reject_current`:
+that settles the task's promise with what `tsi_exc` holds and returns. The
+value is read from the thread-local rather than passed, so nothing counted
+appears in the pad; the reference the `throw` handed over travels on into the
+promise, and whoever awaits it takes ownership in turn.
 
-Two more rules follow from the scheduler having no handler, and both are about
-phase one. A `try`/`finally` with no `catch` ends its exceptional path in a
-`Resume`, which for an ordinary function re-raises into the caller; for a
-coroutine there is no such frame, so phase one found no handler anywhere and
-the exception was reported uncaught *before* the `finally` had run at all.
-`coro::seal` turns every `Resume` in a coroutine into what its catch-all
-already does, reject and return, and `pad_catches` answers `true` for every
-pad in a coroutine so that phase one can see it: a pad that said `cleanup`
-there is one the search walks straight past.
+The body itself is then an ordinary one. Its fallback pad is a `Resume`, a
+`try`/`finally` with no `catch` re-raises into the guard's frame as it would
+into a caller's, phase one finds the guard's handler through it, and
+`rc::prune_unwind_edges` drops every unwind edge that releases nothing, as it
+does in any body. That last is what the split is for. A body that was its own
+catch-all made every call in it an `invoke`, and a value live across an
+`invoke` is one LLVM's register allocator will not split around it: a loop
+whose only call was the cold fallback beside a devirtualised one kept its
+accumulator in memory for every iteration, four times slower than the same
+loop outside an `async` function. The body is `noinline`, or LLVM would put
+it back inside the guard and make every call an `invoke` again. The program's
+own top level has the same shape for the same reason: `main` holds the
+catch-all and calls the body `noinline`.
 
 The `take` block after an `await`, the one that reads the value out once the
 promise has settled, is a `Term::Call` to `ts_await_value` carrying the unwind

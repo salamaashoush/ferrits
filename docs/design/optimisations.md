@@ -1365,6 +1365,26 @@ freed block, so a borrow that outlived its element traps rather than reading
 rubbish, and `tests/conformance/element_borrows.ts` is six ways of taking the
 element away, compiled with the poison on.
 
+## A call that never happens does not cost the loop around it
+
+`devirt.rs` turns a call through a closure whose type only one lambda in the
+program makes into a test of the code pointer and a direct call, which LLVM
+then inlines, with the indirect call kept behind the test for a value that
+came from anywhere else. That fallback is marked `unlikely` and the branch to
+it weighted against it, and what the weight buys is where the spill goes: a
+`number` accumulator is a double, every XMM register is clobbered by a call,
+and with the weight the allocator spills it around the fallback alone rather
+than keeping it in memory for every iteration.
+
+It could only do that for a `call`. A value live across an `invoke` is one
+LLVM's register allocator will not split around it, and two things made every
+call an `invoke`: the program's top level inlined into `main`, whose
+catch-all then covered it, and a coroutine body that was its own catch-all.
+Both are now a frame of their own under a caller holding the catch-all, which
+[unwinding.md](unwinding.md) has. `benchmarks/core/closure_calls.ts` went from
+10.9 ms to 2.5 against bun's 3.3, `any_calls` from 6.5 to 1.5 against 1.9,
+and the same loop inside an `async` function from 10.9 to 2.6.
+
 ## A capture nothing writes is a copy
 
 A variable a closure captures lives in a heap cell the closure and the frame

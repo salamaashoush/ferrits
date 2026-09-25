@@ -44,11 +44,11 @@ construction, growth and combinators. `void_array_storage.ts` covers copying
 between those producers and observing undefined values.
 
 An `async` lambda is a coroutine with a frame carrying the environment in slot
-zero and a spawner under the name the caller reaches. An exception that would
-leave a coroutine through a `finally` with nothing catching under it is turned
-into the rejection its catch-all already produces (`coro::seal`), because a
-coroutine resumed by the scheduler has no frame above it for a `Resume` to
-re-raise into; [unwinding.md](unwinding.md) has the pad shapes and the fast
+zero and a spawner under the name the caller reaches. An exception that
+leaves a coroutine's body is caught by the guard `coro::guard` writes around
+it, under the name the scheduler holds, and becomes the task's rejection,
+because a coroutine resumed by the scheduler has no frame of its own above it
+to re-raise into; [unwinding.md](unwinding.md) has the pad shapes and the fast
 path an awaited rejection takes. A coroutine's `alloca` is a slot on whichever
 stack resumed it, so nothing the escape analysis proves about a body that
 suspends survives the `await` that reads it back.
