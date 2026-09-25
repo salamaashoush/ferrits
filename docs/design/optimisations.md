@@ -1367,10 +1367,13 @@ element away, compiled with the poison on.
 
 ## A call that never happens does not cost the loop around it
 
-`devirt.rs` turns a call through a closure whose type only one lambda in the
-program makes into a test of the code pointer and a direct call, which LLVM
-then inlines, with the indirect call kept behind the test for a value that
-came from anywhere else. That fallback is marked `unlikely` and the branch to
+`devirt.rs` turns a call through a closure whose type at most three lambdas
+in the program make into a test of the code pointer against each and a direct
+call to the one it is, which LLVM then inlines, with the indirect call kept
+behind the tests for a value that came from anywhere else. Three and not one
+because a named function passed where a lambda of the same signature also
+goes is the ordinary case, and one test too few left every call indirect: a
+loop over such calls ran 19 ms, and 2.5 with the second test. That fallback is marked `unlikely` and the branch to
 it weighted against it, and what the weight buys is where the spill goes: a
 `number` accumulator is a double, every XMM register is clobbered by a call,
 and with the weight the allocator spills it around the fallback alone rather
