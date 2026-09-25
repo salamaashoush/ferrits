@@ -31,7 +31,8 @@ line with `tsllvm.toml`, the cache and cross-compilation. `intl.md` is `Intl`
 over ICU4C sliced per program, and `temporal.md` is Temporal as a library
 behind a global with the time zone database read off the machine. `raylib.md` and
 `tui.md` are the two `tsllvm:` surfaces that are libraries under `lib/`,
-`audio.md` is Web Audio over an engine held to Chrome's own, and `wasm.md` is
+`audio.md` is Web Audio over an engine held to Chrome's own, `media.md` is
+WebCodecs and the media surfaces held the same way, and `wasm.md` is
 WebAssembly compiled to LLVM.
 
 The standard-library and node-module counts are the ledger's, which is a gate

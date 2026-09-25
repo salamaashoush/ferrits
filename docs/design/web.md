@@ -24,6 +24,7 @@ and where the row-by-row inventory lives, which is the generated ledger in
 | DOM Events: Event, EventTarget, CustomEvent, AbortController, AbortSignal | `runtime/emitter.c`, `runtime/cycle.c` | [network.md](network.md), [concurrency.md](concurrency.md) |
 | WebSocket, EventSource, CompressionStream | `runtime/ws.c`, `runtime/sse.c`, zlib-ng | [network.md](network.md) |
 | WebAssembly JS API | `crates/tsllvm/src/wasm/` | [wasm.md](wasm.md) |
+| WebCodecs: AudioData, AudioDecoder, AudioEncoder, the encoded chunks | `runtime/codec_audio*.c`, libopus | [media.md](media.md) |
 | Console, performance, atob, btoa, the URI functions | `runtime/console.c` and the table | [io.md](io.md) |
 
 ## Decisions that are the platform's

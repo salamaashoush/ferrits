@@ -69,9 +69,8 @@ float differently either side of zero as Chrome scales them and a 64-bit
 float file refused as Chrome refuses it; FLAC through dr_flac, MP3 through
 dr_mp3's float synthesis, Ogg Vorbis through stb_vorbis, and Ogg Opus through
 libopus at the commit Chromium pins, which is the library Chrome decodes it
-with. Opus is built as float without Chromium's x86 kernels, and the page's
-samples differ from these in the seventh decimal place, which is the kernels'
-order of summation. How many Opus frames come out is FFmpeg's `oggparseopus.c`:
+with, built as Chromium builds it on x86 (`media.md`), so its samples are the
+page's to the bit. How many Opus frames come out is FFmpeg's `oggparseopus.c`:
 the pre-skip off the front, the last page's granule off the end, the header's
 output gain applied, and five-point-one in the order FFmpeg's wrapper asks the
 decoder for. How many frames an

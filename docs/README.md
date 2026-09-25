@@ -24,6 +24,8 @@ measurements that decided them.
   on the device the WebGPU surface already made.
 - [Web Audio](design/audio.md): the standard's interfaces over an engine
   held to Chrome's own, two threads and a buffer pool.
+- [The Web media APIs](design/media.md): WebCodecs over the decoders and the
+  encoder a page has, held to Chrome's page and to each pinned IDL.
 
 ## Design
 
