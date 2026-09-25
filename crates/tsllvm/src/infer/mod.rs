@@ -3472,6 +3472,20 @@ pub struct Infer<'a> {
     /// interface extended by another answers itself and never the extender.
     cur_shape: Option<u32>,
     changed: bool,
+    /// Whether the expression the representation pass is about to read
+    /// answers into something that cannot tell `-0` from `0`. An integer has
+    /// no negative zero, so an operator that can answer one is an integer
+    /// only where it cannot arise or where nothing downstream can see it.
+    blind: bool,
+    /// Bindings a read has shown can tell `-0` from `0`, which only grows.
+    /// Every other `let` and `const` is taken to be blind to it, so what is
+    /// stored in one is read the way its readers are.
+    sign_read: HashSet<SymbolId>,
+    /// This round's blind reads, and the bindings taken to be blind:
+    /// `verify_blind_bindings` holds each of those to every one of its reads
+    /// having been one of these.
+    blind_reads: HashSet<(FileId, oxc_syntax::reference::ReferenceId)>,
+    assumed_blind: HashMap<SymbolId, FileId>,
     force_f64: bool,
     /// Compile under TypeScript's default index typing (`a[i]: T`) instead of
     /// `noUncheckedIndexedAccess`.
@@ -3767,6 +3781,10 @@ fn analyze_once<'a>(
         defining_class: None,
         cur_shape: None,
         changed: false,
+        blind: false,
+        sign_read: HashSet::default(),
+        blind_reads: HashSet::default(),
+        assumed_blind: HashMap::default(),
         force_f64: false,
         unchecked_index: opts.unchecked_index,
         in_async: false,
@@ -4134,6 +4152,7 @@ fn analyze_once<'a>(
     } else {
         for _ in 0..64 {
             inf.changed = false;
+            inf.begin_repr_round();
             inf.each_file(|inf, p| inf.repr_pass(p));
             // Every implementation of a virtual slot is reached through one
             // function pointer, so they must agree on how a `number` is
@@ -4148,6 +4167,7 @@ fn analyze_once<'a>(
             inf.rp_ext_instances();
             inf.rp_class_instances();
             inf.rp_method_instances();
+            inf.verify_blind_bindings();
             if !inf.changed {
                 break;
             }
@@ -4155,6 +4175,7 @@ fn analyze_once<'a>(
     }
     // Final pass records the settled representation of every expression.
     inf.recording = true;
+    inf.begin_repr_round();
     inf.each_file(|inf, p| inf.repr_pass(p));
     inf.rp_fn_instances();
     inf.rp_ext_instances();

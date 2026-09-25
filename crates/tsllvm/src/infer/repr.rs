@@ -2,6 +2,7 @@
 //! carried as an integer or a double. Demotion only, so it converges.
 
 use super::*;
+use oxc_ast::AstKind;
 
 impl<'a> Infer<'a> {
     fn repr_receiver(&self, node: NodeId) -> Option<Ty> {
@@ -903,7 +904,7 @@ impl<'a> Infer<'a> {
             Statement::FunctionDeclaration(f) => self.rp_function(f),
             Statement::VariableDeclaration(decl) => self.rp_var_decl(decl),
             Statement::ExpressionStatement(e) => {
-                self.rp_expr(&e.expression);
+                self.rp_blind(&e.expression);
             }
             Statement::ReturnStatement(r) => {
                 if let Some(e) = &r.argument {
@@ -1048,7 +1049,11 @@ impl<'a> Infer<'a> {
     fn rp_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
         for d in &decl.declarations {
             let Some(init) = &d.init else { continue };
-            let r = self.rp_expr(init);
+            let blind = match &d.id {
+                BindingPattern::BindingIdentifier(id) => self.binding_sym(id).is_some_and(|s| self.blind_binding(s)),
+                _ => false,
+            };
+            let r = self.rp_operand(init, blind);
             match &d.id {
                 BindingPattern::BindingIdentifier(id) => {
                     if self.ty_at_opt(init.node_id()).is_some_and(|t| *t.inner() == Ty::Unknown)
@@ -1190,11 +1195,167 @@ impl<'a> Infer<'a> {
     /// Representation of an expression under the current assumptions.
     fn rp_expr(&mut self, e: &'a Expression<'a>) -> Repr {
         let id = e.node_id();
-        let mut r = self.rp_expr_inner(e);
+        let blind = std::mem::take(&mut self.blind);
+        let mut r = self.rp_expr_inner(e, blind);
         if r == Repr::Int && self.from_tagged(e) {
             r = Repr::F64;
         }
         self.set_repr(id, r)
+    }
+
+    /// `rp_expr` for an operand whose consumer answers the same for `-0` as
+    /// for `0`.
+    fn rp_blind(&mut self, e: &'a Expression<'a>) -> Repr {
+        self.blind = true;
+        self.rp_expr(e)
+    }
+
+    fn rp_operand(&mut self, e: &'a Expression<'a>, blind: bool) -> Repr {
+        self.blind = blind;
+        self.rp_expr(e)
+    }
+
+    /// `+`, `-`, `*` and `%` over numbers. Each can answer `-0` from operands
+    /// that are not, which an integer cannot hold, so each is an integer only
+    /// where the negative zero cannot arise or where its consumer is blind to
+    /// it. A sum is blind to one side's sign when the other side is an
+    /// integer, `x + -0` being `x` for every `x` but `-0`, and likewise the
+    /// right of a difference; so the side that may answer `-0` is read after
+    /// the one that decides whether it matters.
+    fn rp_arith(&mut self, b: &'a BinaryExpression<'a>, blind: bool) -> Repr {
+        use BinaryOperator as B;
+        let string = |t: Option<Ty>| t.is_some_and(|t| matches!(t.inner(), Ty::Str | Ty::StrLit(_)));
+        let concatenation = b.operator == B::Addition
+            && (string(self.ty_at_opt(b.left.node_id())) || string(self.ty_at_opt(b.right.node_id())));
+        match b.operator {
+            // A number joined to a string is written out, as `"0"` either way.
+            B::Addition | B::Subtraction if blind || concatenation => {
+                let l = self.rp_blind(&b.left);
+                let r = self.rp_blind(&b.right);
+                l.join(r)
+            }
+            B::Addition if signs_zero(&b.left) && !signs_zero(&b.right) => {
+                let r = self.rp_expr(&b.right);
+                let l = self.rp_operand(&b.left, r == Repr::Int);
+                l.join(r)
+            }
+            B::Addition | B::Subtraction => {
+                let l = self.rp_expr(&b.left);
+                let r = self.rp_operand(&b.right, l == Repr::Int);
+                l.join(r)
+            }
+            // `0 * -1` is `-0`, which a positive factor or a square cannot
+            // answer from operands that are not.
+            B::Multiplication => {
+                let l = self.rp_operand(&b.left, blind);
+                let r = self.rp_operand(&b.right, blind);
+                let unsigned = blind
+                    || [&b.left, &b.right].into_iter().any(|e| self.int_constant(e).is_some_and(|c| c > 0))
+                    || same_binding(&b.left, &b.right);
+                if unsigned { l.join(r) } else { Repr::F64 }
+            }
+            // A zero divisor answers `NaN`, and `-1` is the divisor `srem`
+            // overflows on. Past those the remainder of two integers is one,
+            // but for `-3 % 3`, which is `-0`.
+            B::Remainder => {
+                let l = self.rp_operand(&b.left, blind);
+                let r = self.rp_expr(&b.right);
+                let divisor = self.int_constant(&b.right).is_some_and(|d| d != 0 && d != -1);
+                if blind && divisor { l.join(r) } else { Repr::F64 }
+            }
+            _ => unreachable!("rp_arith is only asked for arithmetic"),
+        }
+    }
+
+    pub(super) fn begin_repr_round(&mut self) {
+        self.blind_reads.clear();
+        self.assumed_blind.clear();
+    }
+
+    /// Whether a number bound here may lose the sign of a zero, which it may
+    /// until a read of it shows otherwise. Only a `let` or `const` of one
+    /// name: a parameter holds what its callers pass, and an export has
+    /// readers this file cannot see.
+    fn blind_binding(&mut self, sym: SymbolId) -> bool {
+        if self.sign_read.contains(&sym) || !self.var_ty_of(sym).is_some_and(|t| t.is_num()) {
+            return false;
+        }
+        if self.assumed_blind.contains_key(&sym) {
+            return true;
+        }
+        let sem = self.sem();
+        let Some(local) = sym.index().checked_sub(self.graph.unit(self.file).sym_base) else { return false };
+        if local >= sem.scoping().symbols_len() {
+            return false;
+        }
+        let nodes = sem.nodes();
+        let declared = sem.scoping().symbol_declaration(SymbolId::from_usize(local));
+        let AstKind::VariableDeclarator(d) = nodes.kind(declared) else { return false };
+        if !matches!(d.id, BindingPattern::BindingIdentifier(_))
+            || matches!(nodes.parent_kind(nodes.parent_id(declared)), AstKind::ExportNamedDeclaration(_))
+        {
+            return false;
+        }
+        self.assumed_blind.insert(sym, self.file);
+        true
+    }
+
+    fn read_binding(&mut self, id: &IdentifierReference<'a>, sym: SymbolId, blind: bool) {
+        let Some(rid) = id.reference_id.get() else { return };
+        if blind {
+            self.blind_reads.insert((self.file, rid));
+        } else if self.sign_read.insert(sym) && self.assumed_blind.contains_key(&sym) {
+            self.changed = true;
+        }
+    }
+
+    /// Holds every binding this round took to be blind to the sign of zero
+    /// to every read of it having been blind, which is what catches a read
+    /// no walk reached.
+    pub(super) fn verify_blind_bindings(&mut self) {
+        let assumed: Vec<(SymbolId, FileId)> = self.assumed_blind.iter().map(|(s, f)| (*s, *f)).collect();
+        for (sym, file) in assumed {
+            if self.sign_read.contains(&sym) {
+                continue;
+            }
+            let unit = self.graph.unit(file);
+            let local = SymbolId::from_usize(sym.index() - unit.sym_base);
+            let scoping = unit.semantic.scoping();
+            let seen = scoping.get_resolved_reference_ids(local).iter().all(|&r| {
+                !scoping.get_reference(r).flags().is_read() || self.blind_reads.contains(&(file, r))
+            });
+            if !seen {
+                self.sign_read.insert(sym);
+                self.changed = true;
+            }
+        }
+    }
+
+    /// The integer an expression always is: a literal, a negated one, or a
+    /// `const` bound to either.
+    fn int_constant(&self, e: &'a Expression<'a>) -> Option<i64> {
+        let literal = |e: &Expression<'_>| match e.without_parentheses() {
+            Expression::NumericLiteral(n) if is_integral(n.value) => Some(n.value as i64),
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => match u.argument.without_parentheses() {
+                Expression::NumericLiteral(n) if is_integral(n.value) => Some(-(n.value as i64)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let named = |id: &IdentifierReference<'a>| literal(self.const_declarator(id)?.init.as_ref()?);
+        match e.without_parentheses() {
+            Expression::Identifier(id) => named(id),
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => match u.argument.without_parentheses() {
+                Expression::Identifier(id) => named(id)?.checked_neg(),
+                _ => literal(e),
+            },
+            e => literal(e),
+        }
+    }
+
+    /// An integer constant a double holds exactly.
+    fn exact_constant(&self, e: &'a Expression<'a>) -> bool {
+        self.int_constant(e).is_some_and(|n| n.unsigned_abs() <= 1 << 53)
     }
 
     /// Whether this expression reads a `number` out of a tagged value.
@@ -1246,22 +1407,25 @@ impl<'a> Infer<'a> {
         }
     }
 
-    fn rp_expr_inner(&mut self, e: &'a Expression<'a>) -> Repr {
+    fn rp_expr_inner(&mut self, e: &'a Expression<'a>, blind: bool) -> Repr {
         use BinaryOperator as B;
         match e {
             Expression::NumericLiteral(n) => {
                 if is_integral(n.value) { Repr::Int } else { Repr::F64 }
             }
             Expression::Identifier(id) => match self.sym_of(id) {
-                Some(s) => self.var_r(s),
+                Some(s) => {
+                    self.read_binding(id, s, blind);
+                    self.var_r(s)
+                }
                 None => Repr::F64,
             },
-            Expression::ParenthesizedExpression(p) => self.rp_expr(&p.expression),
+            Expression::ParenthesizedExpression(p) => self.rp_operand(&p.expression, blind),
             // What an assertion strips may be there after all: an absent
             // number is `NaN`, which no integer holds, so the value is a
             // double however the present one would have been kept.
             Expression::TSNonNullExpression(p) => {
-                let r = self.rp_expr(&p.expression);
+                let r = self.rp_operand(&p.expression, blind);
                 if self.ty_at_opt(p.expression.node_id()).is_some_and(|t| t.is_opt()) { Repr::F64 } else { r }
             }
             Expression::TSAsExpression(a) => {
@@ -1271,15 +1435,16 @@ impl<'a> Infer<'a> {
                 {
                     self.demote_for_read(&want, &mut Vec::new());
                 }
-                let r = self.rp_expr(&a.expression);
+                let r = self.rp_operand(&a.expression, blind);
                 let stripped = self.ty_at_opt(a.expression.node_id()).is_some_and(|t| t.is_opt())
                     && self.ty_at_opt(e.node_id()).is_some_and(|t| !t.is_opt());
                 if stripped { Repr::F64 } else { r }
             }
-            Expression::TSSatisfiesExpression(a) => self.rp_expr(&a.expression),
+            Expression::TSSatisfiesExpression(a) => self.rp_operand(&a.expression, blind),
+            // A substitution is a string, and `-0` and `0` are both `"0"`.
             Expression::TemplateLiteral(t) => {
                 for x in &t.expressions {
-                    self.rp_expr(x);
+                    self.rp_blind(x);
                 }
                 Repr::F64
             }
@@ -1333,7 +1498,13 @@ impl<'a> Infer<'a> {
                 }
             }
             Expression::UnaryExpression(u) => {
-                let a = self.rp_expr(&u.argument);
+                // Truthiness and `ToInt32` both take `-0` to what they take
+                // `0` to, and a sign flipped where nothing sees it is unseen.
+                let a = match u.operator {
+                    UnaryOperator::LogicalNot | UnaryOperator::BitwiseNot => self.rp_blind(&u.argument),
+                    UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus => self.rp_operand(&u.argument, blind),
+                    _ => self.rp_expr(&u.argument),
+                };
                 match u.operator {
                     // `-0` is a distinct double but not a distinct integer, so
                     // negation stays in floating point to preserve the sign of
@@ -1351,6 +1522,7 @@ impl<'a> Infer<'a> {
                         {
                             Repr::Int
                         }
+                        _ if blind => a,
                         _ => Repr::F64,
                     },
                     UnaryOperator::UnaryPlus => a,
@@ -1358,27 +1530,48 @@ impl<'a> Infer<'a> {
                     _ => Repr::F64,
                 }
             }
-            Expression::BinaryExpression(b) => {
-                let l = self.rp_expr(&b.left);
-                let r = self.rp_expr(&b.right);
-                match b.operator {
-                    B::Addition | B::Subtraction | B::Multiplication => l.join(r),
-                    // Even integer operands can produce NaN or negative zero.
-                    B::Remainder => Repr::F64,
-                    B::BitwiseAnd | B::BitwiseOR | B::BitwiseXOR | B::ShiftLeft
-                    | B::ShiftRight | B::ShiftRightZeroFill => Repr::Int,
-                    _ => Repr::F64,
+            Expression::BinaryExpression(b) => match b.operator {
+                B::Addition | B::Subtraction | B::Multiplication | B::Remainder => self.rp_arith(b, blind),
+                // Each answers the same for `-0` as for `0`: the comparisons
+                // because the two are equal, the bitwise operators because
+                // both truncate to the integer zero.
+                B::LessThan | B::LessEqualThan | B::GreaterThan | B::GreaterEqualThan | B::Equality
+                | B::StrictEquality | B::Inequality | B::StrictInequality => {
+                    let l = self.rp_blind(&b.left);
+                    let r = self.rp_blind(&b.right);
+                    // A constant beside a double compares as a double, one
+                    // `fcmp`, where `-LIMIT` made an integer by being blind
+                    // would have the double bounded to an integer instead.
+                    if l == Repr::Int && r == Repr::F64 && self.exact_constant(&b.left) {
+                        self.rp_expr(&b.left);
+                    } else if r == Repr::Int && l == Repr::F64 && self.exact_constant(&b.right) {
+                        self.rp_expr(&b.right);
+                    }
+                    Repr::F64
                 }
-            }
+                B::BitwiseAnd | B::BitwiseOR | B::BitwiseXOR | B::ShiftLeft | B::ShiftRight
+                | B::ShiftRightZeroFill => {
+                    self.rp_blind(&b.left);
+                    self.rp_blind(&b.right);
+                    Repr::Int
+                }
+                _ => {
+                    self.rp_expr(&b.left);
+                    self.rp_expr(&b.right);
+                    Repr::F64
+                }
+            },
+            // Either side may be the answer, and the left is also a test,
+            // which is truthiness and blind to the sign of zero.
             Expression::LogicalExpression(l) => {
-                let a = self.rp_expr(&l.left);
-                let b = self.rp_expr(&l.right);
+                let a = self.rp_operand(&l.left, blind);
+                let b = self.rp_operand(&l.right, blind);
                 a.join(b)
             }
             Expression::ConditionalExpression(c) => {
-                self.rp_expr(&c.test);
-                let a = self.rp_expr(&c.consequent);
-                let b = self.rp_expr(&c.alternate);
+                self.rp_blind(&c.test);
+                let a = self.rp_operand(&c.consequent, blind);
+                let b = self.rp_operand(&c.alternate, blind);
                 a.join(b)
             }
             Expression::AssignmentExpression(a)
@@ -1395,14 +1588,41 @@ impl<'a> Infer<'a> {
                     self.rp_expr(&m.object);
                     self.rp_expr(&m.expression);
                 }
-                let rhs = self.rp_expr(&a.right);
                 let target_repr = self.target_repr(&a.left);
+                // What is stored in a binding every read of which is blind to
+                // the sign of zero may lose it, when the assignment's own
+                // value is also going nowhere that sees it.
+                let stored_blind = match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => match self.sym_of(id) {
+                        Some(s) => {
+                            if a.operator != AssignmentOperator::Assign {
+                                self.read_binding(id, s, blind);
+                            }
+                            blind && self.blind_binding(s)
+                        }
+                        None => false,
+                    },
+                    _ => false,
+                };
+                // An integer target has no `-0`, so adding one to it or
+                // taking one from it changes nothing.
+                let sum = matches!(a.operator, AssignmentOperator::Addition | AssignmentOperator::Subtraction);
+                let rhs = self.rp_operand(&a.right, stored_blind || sum && target_repr == Repr::Int);
+                let remainder = a.operator == AssignmentOperator::Remainder
+                    && stored_blind
+                    && self.int_constant(&a.right).is_some_and(|d| d != 0 && d != -1);
                 let effective = match a.operator {
+                    AssignmentOperator::Remainder if remainder => rhs,
                     // Division answers a fraction whatever it was given, and
                     // exponentiation goes through `llvm.pow`, which is a
                     // double either way.
                     AssignmentOperator::Division | AssignmentOperator::Remainder
                     | AssignmentOperator::Exponential => Repr::F64,
+                    AssignmentOperator::Multiplication
+                        if !stored_blind && !self.int_constant(&a.right).is_some_and(|c| c > 0) =>
+                    {
+                        Repr::F64
+                    }
                     // A bitwise assignment truncates to 32 bits, so its answer
                     // is an integer however the right hand side was held.
                     AssignmentOperator::BitwiseAnd
@@ -1416,7 +1636,14 @@ impl<'a> Infer<'a> {
                 self.demote_target(&a.left, effective);
                 target_repr.join(effective)
             }
-            Expression::UpdateExpression(u) => self.simple_target_repr(&u.argument),
+            Expression::UpdateExpression(u) => {
+                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument
+                    && let Some(s) = self.sym_of(id)
+                {
+                    self.read_binding(id, s, blind);
+                }
+                self.simple_target_repr(&u.argument)
+            }
             Expression::CallExpression(c) => {
                 self.rp_spreads(&c.arguments);
                 let r = self.rp_call(c);
@@ -1535,9 +1762,10 @@ impl<'a> Infer<'a> {
                     _ => Repr::F64,
                 }
             }
+            // A key is a string, and `-0` and `0` are both `"0"`.
             Expression::ComputedMemberExpression(m) => {
                 self.rp_expr(&m.object);
-                self.rp_expr(&m.expression);
+                self.rp_blind(&m.expression);
                 let t = self.ty_at_opt(e.node_id()).unwrap_or(Ty::Num);
                 if t == Ty::Num {
                     let receiver = self.repr_receiver(m.object.node_id());
@@ -2443,6 +2671,29 @@ impl<'a> Infer<'a> {
             }
             _ => {}
         }
+    }
+}
+
+/// Whether an expression is arithmetic that may answer `-0` from operands
+/// that are not, which is the side of a sum to read second.
+fn signs_zero(e: &Expression<'_>) -> bool {
+    match e.without_parentheses() {
+        Expression::BinaryExpression(b) => matches!(
+            b.operator,
+            BinaryOperator::Addition | BinaryOperator::Subtraction | BinaryOperator::Multiplication | BinaryOperator::Remainder
+        ),
+        Expression::UnaryExpression(u) => u.operator == UnaryOperator::UnaryNegation,
+        _ => false,
+    }
+}
+
+/// Both operands name one binding, so a product of them is a square.
+fn same_binding(a: &Expression<'_>, b: &Expression<'_>) -> bool {
+    match (a.without_parentheses(), b.without_parentheses()) {
+        (Expression::Identifier(x), Expression::Identifier(y)) => {
+            x.name == y.name
+        }
+        _ => false,
     }
 }
 
