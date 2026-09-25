@@ -212,7 +212,6 @@ paste, focus events and the kitty keyboard protocol, none of which termbox's
 parser reads, so a paste arrives as keystrokes and a key release is not
 reported; a system clipboard, OSC 52 being write-only; sixel and forwarded
 mouse reports in the VT parser; and ratatui's `Canvas` shapes, `Calendar` and
-`LineGauge`, each TypeScript needing nothing from the C. Two refusals a program
-against this hits are the compiler's: `a.length = 0` on an array, truncation
-having no spelling, and `readFileSync(0, "utf8")` on a descriptor, the
-signature taking a path.
+`LineGauge`, each TypeScript needing nothing from the C. One refusal a program
+against this hits is the compiler's: `readFileSync(0, "utf8")` on a
+descriptor, the signature taking a path.

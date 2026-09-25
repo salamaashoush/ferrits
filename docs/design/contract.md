@@ -117,7 +117,8 @@ the answer.
   `--strict-f64` disables representation selection and reproduces the double
   answer. `tests/divergent/int_edge.ts`.
 - A hole in an array is zero-filled rather than empty: `a[3] = 4` on a
-  one-element array prints `[ 1, 0, 0, 4 ]` where node prints two empty items,
+  one-element array prints `[ 1, 0, 0, 4 ]` where node prints two empty items;
+  `a.length = 4` truncates as node's does and extends with the same zeroes;
   and `structuredClone` copies the array it was given.
   `tests/divergent/array_holes.ts`.
 - Writing through a fractional index stops the program: `a[1.5] = v` puts a

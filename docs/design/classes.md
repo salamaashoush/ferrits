@@ -221,8 +221,9 @@ inheritance.
 
 ## The class surface
 
-Inheritance at any depth, `super` calls and `super.v` for an accessor,
-getters and setters, static members and static blocks, `#private` fields,
+Inheritance at any depth, `super` calls and `super.v` for an accessor, read
+or written, getters and setters under every compound operator and `++`, static
+members and static blocks, `#private` fields,
 methods and statics, parameter properties, a field's type read from its
 initialiser, `this` inside an arrow written in a class body, `abstract` at
 every level including accessors, class expressions, and `instanceof` with
@@ -239,6 +240,14 @@ field's initialiser never ran. An overridden getter or setter was reached
 through the base's. And a class with an `abstract` member emitted a module that
 would not assemble. None is reachable from a program that does
 not use that exact member, which is what let them sit.
+
+A compound assignment through a setter reads through the getter once and
+hands the setter the result, the receiver evaluated once, so `next().n += 1`
+calls `next` once; a logical one calls the setter only where its test says to
+and answers what it read where it does not. `super.v = x` calls the base's
+setter on this instance and never goes through the vtable, the same as the
+read. `tests/conformance/accessor_compound.ts` has each operator, static and
+instance, through an override, and the typed-array compounds beside them.
 
 A conditional over two classes in one hierarchy joins to their common base
 rather than to a union nothing can build, so `cond ? new Left(i) : new
