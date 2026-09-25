@@ -503,8 +503,10 @@ impl TypeRelation<'_> {
     /// a slot, and the pointer is reused rather than converted.
     /// Whether a value of another layout goes into layout `b` as a view:
     /// it has every member `b` names, at the types `b` names them, and `b`
-    /// is a layout a view can stand for, which is one with data members of
-    /// its own that no union tags. Answering yes makes `b` a view for the
+    /// is a layout a view can stand for, which is one no union tags. A
+    /// member of function type may be the value's method, which the view's
+    /// slot calls on it: `interface P { m: () => number }` takes a class
+    /// with `m()` as `tsc` does. Answering yes makes `b` a view for the
     /// whole program, which the next pass of the analysis reads.
     fn views(&self, got: &Ty, b: u32, narrowing: bool) -> bool {
         if self.no_views {
@@ -513,11 +515,6 @@ impl TypeRelation<'_> {
         let Some(sh) = self.a.shapes.get(b as usize) else { return false };
         if sh.fields.is_empty() || sh.null_proto || !sh.brands.is_empty()
             || sh.name.as_deref().is_some_and(|name| name.starts_with("@rec ")) {
-            return false;
-        }
-        if !narrowing && sh.fields.iter().all(|f| matches!(f.ty.inner(), Ty::Fn(_)))
-            && sh.fields.iter().any(|f| self.a.data_member(got, &f.name).is_none())
-        {
             return false;
         }
         // A member of a discriminated union is told apart by the layout
