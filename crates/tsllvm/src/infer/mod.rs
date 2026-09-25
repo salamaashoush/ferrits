@@ -935,6 +935,9 @@ impl Analysis {
             Ty::Shape(id) | Ty::Iface(id) => self.shapes[*id as usize].field(name).map(|(_, field)| field),
             Ty::Class(name_) => self.classes.get(name_).and_then(|class| class.field(name)).map(|(_, field)| field),
             Ty::Dict(_) => return true,
+            // A described box may hold a class or a layout with the field or
+            // one without it; which is a question about the value.
+            Ty::Described => return true,
             _ => return self.member_has_field(ty, name) == present,
         };
         match field {

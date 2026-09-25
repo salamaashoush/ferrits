@@ -185,6 +185,44 @@ impl<'a> Builder<'a> {
                         };
                         Ok((RValue::Use(built), w, Repr::F64))
                     }
+                    // `u as object`: the tag has to be one of the sum's, or
+                    // the value is not what the assertion named and stops.
+                    Some(w) if *got.inner() == Ty::Unknown
+                        && matches!(w.inner(), Ty::Sum(_))
+                        && self.a.tagged_members(w.inner()).is_some_and(|ms| {
+                            let within = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
+                            ms.iter().all(|m| within.contains(m))
+                        }) =>
+                    {
+                        let v = self.materialise(rv, got.clone(), r);
+                        let tag = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
+                        let mut ok = Operand::Const(Const::Bool(false));
+                        for m in self.a.tagged_members(w.inner()).unwrap_or_default() {
+                            let Some((_, t)) = self.a.slot_of(&Ty::Unknown, &m) else { continue };
+                            let one = self.into_temp(RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(t)))), Ty::Bool, Repr::Int);
+                            ok = self.into_temp(RValue::Binary(BinOp::BitOr, ok, one), Ty::Bool, Repr::Int);
+                        }
+                        let (good, bad) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: ok, then: good, else_: bad });
+                        self.start(bad);
+                        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(refuse));
+                        self.terminate(Term::Unreachable);
+                        self.start(good);
+                        let wr = self.node_repr(e.node_id());
+                        Ok(self.convert(RValue::Use(v), got, r, &w, wr))
+                    }
+                    // A record of `unknown`s read at a layout, which is the
+                    // record as an `unknown` read at it: `"k" in u` narrowed
+                    // the `unknown` to the record it holds.
+                    Some(w) if matches!(got.inner(), Ty::Dict(v) if **v == Ty::Unknown)
+                        && !got.is_opt()
+                        && !matches!(w.inner(), Ty::Dict(_))
+                        && self.a.reads_from_unknown(&w) =>
+                    {
+                        let (urv, ut, ur) = self.convert(rv, got, r, &Ty::Unknown, Repr::F64);
+                        self.checked_narrow(urv, ut, ur, &w)
+                    }
                     // A class narrowed to one under it. TypeScript does not
                     // look and node reads whatever is there; a wrong layout
                     // here is a wrong load, so the assertion is the test
@@ -1546,6 +1584,23 @@ impl<'a> Builder<'a> {
         {
             return adapted;
         }
+        // A sum of `unknown`'s own members read at a layout is the same
+        // reading: `"k" in u` leaves an `unknown` as its records and its
+        // described boxes, and either may be what the layout is read out of.
+        if let Ty::Sum(id) = got.inner()
+            && !self.guarded
+            && matches!(want.inner(), Ty::Shape(_))
+            && {
+                let within = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
+                self.a.sums[*id as usize].members.iter().all(|m| within.contains(m))
+            }
+        {
+            let (urv, ut, ur) = self.convert(RValue::Use(v.clone()), got.clone(), r, &Ty::Unknown, Repr::F64);
+            let u = self.materialise(urv, ut, ur);
+            if let Some(adapted) = self.unknown_as(&u, want, Repr::F64) {
+                return adapted;
+            }
+        }
         if !self.narrow_guard(&v, &got, want) {
             return Ok((RValue::Use(v), got, r));
         }
@@ -2721,50 +2776,55 @@ impl<'a> Builder<'a> {
                 }
                 // A sum carries the same question in its tag rather than in a
                 // header word, so the test is over the tags of the members
-                // that have the property. The members are the whole of what a
-                // cell may hold, so a property none of them has is `false`
-                // outright and one all of them have is `true`.
+                // that may have the property. A layout answers from its type,
+                // a record from its keys and a described box from the type it
+                // holds, each only where the tag says it is the one in there.
                 Ty::Sum(_) => {
                     let of = ot.inner().clone();
-                    let members = self.a.tagged_members(&of).unwrap_or_default();
-                    let hits: Vec<u8> = members
-                        .iter()
-                        .filter(|m| self.a.member_has_field(m, &name))
-                        .filter_map(|m| self.a.slot_of(&of, m).map(|(_, t)| t))
-                        .collect();
-                    if hits.is_empty() {
-                        return Ok((
-                            RValue::Use(Operand::Const(Const::Bool(false))),
-                            Ty::Bool,
-                            Repr::Int,
-                        ));
-                    }
-                    let tag = self.into_temp(RValue::SumTag(subject), Ty::Num, Repr::Int);
-                    let mut acc: Option<Operand> = None;
-                    for t in hits {
-                        let one = self.into_temp(
-                            RValue::Binary(
-                                BinOp::Eq,
-                                tag.clone(),
-                                Operand::Const(Const::Int(i64::from(t))),
-                            ),
+                    let Some(slots) = self.a.tagged_slots(&of) else {
+                        return err(self.file, b.span, format!("`in` is not defined for `{ot}`"));
+                    };
+                    let key = Operand::Const(Const::Str(self.intern(&name)));
+                    let tag = self.into_temp(RValue::SumTag(subject.clone()), Ty::Num, Repr::Int);
+                    let out = self.temp(Ty::Bool, Repr::Int);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+                    let join = self.fresh();
+                    for (member, _, t) in slots {
+                        let asks = match &member {
+                            Ty::Dict(_) => true,
+                            Ty::Described => true,
+                            m => self.a.member_has_field(m, &name),
+                        };
+                        if !asks {
+                            continue;
+                        }
+                        let cond = self.into_temp(
+                            RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(t)))),
                             Ty::Bool,
                             Repr::Int,
                         );
-                        acc = Some(match acc {
-                            None => one,
-                            Some(prev) => self.into_temp(
-                                RValue::Binary(BinOp::BitOr, prev, one),
-                                Ty::Bool,
-                                Repr::Int,
-                            ),
-                        });
+                        let (here, next) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond, then: here, else_: next });
+                        self.start(here);
+                        match &member {
+                            // Its keys and not its values, so a record that
+                            // reached the `unknown` from a typed value answers
+                            // as well as one of `unknown`s.
+                            Ty::Dict(_) => {
+                                let rv = self.sum_get(&of, &member, subject.clone());
+                                let record = self.into_temp(rv, member.clone(), Repr::F64);
+                                let rv = self.object_has_property(record, &member, key.clone(), true)?;
+                                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                            }
+                            Ty::Described => self.described_has_field(&subject, &of, &name, out, b.span)?,
+                            _ => self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true))))),
+                        }
+                        self.terminate(Term::Goto(join));
+                        self.start(next);
                     }
-                    return Ok((
-                        RValue::Use(acc.expect("one member")),
-                        Ty::Bool,
-                        Repr::Int,
-                    ));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
                 }
                 _ => return err(self.file, b.span, format!("`in` is not defined for `{ot}`")),
             };
@@ -4040,6 +4100,46 @@ impl<'a> Builder<'a> {
         let after = self.fresh();
         self.start(after);
         Ok(Some((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)))
+    }
+
+    /// `"k" in x` where `x` holds a described box: true for a class or layout
+    /// it may hold that declares `k`, asked of the id the box carries, and for
+    /// a system error only where its call set the field.
+    fn described_has_field(&mut self, subject: &Operand, of: &Ty, name: &str, out: LocalId, span: Span) -> R<()> {
+        let holders: Vec<Ty> = self.a.described.iter()
+            .filter(|t| matches!(t, Ty::Class(_) | Ty::Shape(_)) && self.a.member_has_field(t, name))
+            .cloned()
+            .collect();
+        let tag = self.desc_tag(of);
+        let join = self.fresh();
+        for holder in holders {
+            let ask = match &holder {
+                Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
+                other => crate::mir::DescAsk::Exact(other.clone()),
+            };
+            let is = self.into_temp(RValue::DescIs { value: subject.clone(), ask, tag }, Ty::Bool, Repr::Int);
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let found = if holder == Ty::Class(crate::infer::decl::ERRNO_ERROR.into()) {
+                let raw = RValue::SumGet { value: subject.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
+                let object = self.into_temp(raw, holder.clone(), Repr::F64);
+                let Some((rv, t, r)) = self.named_field_value(&object, &holder, name, span)? else {
+                    return err(self.file, span, "a system error field has no slot");
+                };
+                let (boxed, bt, br) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+                let boxed = self.materialise(boxed, bt, br);
+                self.into_temp(RValue::Binary(BinOp::Ne, boxed, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int)
+            } else {
+                Operand::Const(Const::Bool(true))
+            };
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(())
     }
 
     /// Whether the member read at `node`'s parent is the target of a plain

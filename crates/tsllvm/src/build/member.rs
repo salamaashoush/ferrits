@@ -6,6 +6,44 @@ use super::*;
 impl<'a> Builder<'a> {
     /// Dispatch an operation using the existing sum tag or object layout id.
     /// The receiver is evaluated once; only the selected arm executes.
+    /// A member read off whatever a described box holds, as the checker's
+    /// `unknown`: each class or layout the program boxes that declares it is
+    /// asked for by the id the box carries.
+    fn described_member_read(
+        &mut self, subject: &Operand, of: &Ty, prop: &str, node: NodeId, span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (want, repr) = (&Ty::Unknown, Repr::F64);
+        let holders: Vec<Ty> = self.a.described.iter()
+            .filter(|t| matches!(t, Ty::Class(_) | Ty::Shape(_)) && self.a.member_has_field(t, prop))
+            .cloned()
+            .collect();
+        let out = self.temp(want.clone(), repr);
+        let join = self.fresh();
+        let tag = self.desc_tag(of);
+        for holder in holders {
+            let ask = match &holder {
+                Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
+                other => crate::mir::DescAsk::Exact(other.clone()),
+            };
+            let is = self.into_temp(RValue::DescIs { value: subject.clone(), ask, tag }, Ty::Bool, Repr::Int);
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let raw = RValue::SumGet { value: subject.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
+            let object = self.into_temp(raw, holder.clone(), Repr::F64);
+            let (rv, t, r) = self.member_on((object, holder, Repr::F64), prop, node, span)?;
+            let (rv, _, _) = self.convert(rv, t, r, want, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, want, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), repr))
+    }
+
     pub(in crate::build) fn dispatch_members(
         &mut self, value: Operand, source: &Ty, result: Ty, repr: Repr, span: Span,
         mut operation: impl FnMut(&mut Self, Operand, Ty) -> R<(RValue, Ty, Repr)>,
@@ -961,7 +999,14 @@ impl<'a> Builder<'a> {
         // established before it got here.
         if matches!(base, Ty::Sum(_)) {
             let want = ty.clone();
+            let subject = o.clone();
             return self.dispatch_members(o, &base, ty, repr, span, |b, value, member| {
+                // A described box answers from the type it holds: a class or
+                // a layout that declares the member, and `undefined` from any
+                // other, which is node's read of a property an object lacks.
+                if member == Ty::Described {
+                    return b.described_member_read(&subject, &base, prop, node, span);
+                }
                 // `typeof x.a === "number"` types this read as what survived
                 // it and leaves `x` every member it was, so a member it ruled
                 // out still has an arm. That arm never runs, and its field is

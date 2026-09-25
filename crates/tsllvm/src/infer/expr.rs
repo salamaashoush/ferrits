@@ -674,9 +674,22 @@ impl<'a> Infer<'a> {
                 {
                     self.viewed.borrow_mut().insert(*shape);
                 }
-                let narrowing = matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
+                let narrowing = (matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
                     && (self.tagged_member_of(&got, &want).is_some()
-                        || (*got.inner() == Ty::Unknown && self.a.reads_from_unknown(&want)));
+                        || (*got.inner() == Ty::Unknown && self.a.reads_from_unknown(&want))))
+                    // A record of `unknown`s, which is what `"k" in u` leaves an
+                    // `unknown` as, read at a layout the way the `unknown` would
+                    // have been.
+                    || (matches!(got.inner(), Ty::Dict(v) if **v == Ty::Unknown)
+                        && !matches!(want.inner(), Ty::Dict(_))
+                        && self.a.reads_from_unknown(&want))
+                    // `u as object`, and any sum of members `unknown` has: the
+                    // tag says which one is in there.
+                    || (*got.inner() == Ty::Unknown
+                        && self.a.tagged_members(want.inner()).is_some_and(|ms| {
+                            let within = self.a.tagged_members(&Ty::Unknown).unwrap_or_default();
+                            ms.iter().all(|m| within.contains(m))
+                        }));
                 // `x as T` where `x` is `T | undefined` is `x!` written the
                 // other way round, and it is how a great deal of TypeScript
                 // is written: `f32[0] as number` after an indexed read, which
@@ -4157,6 +4170,11 @@ impl<'a> Infer<'a> {
                     _ => Ty::Num,
                 }
             }
+            // What a described box holds is read by the type it holds, which
+            // is one of the program's classes or layouts or none of them, so
+            // what comes back is an `unknown`: `"k" in u` is what lets a
+            // program read `u.k`, as `tsc` types it.
+            (Ty::Described, _) => Ty::Unknown,
             // A receiver an error has already been reported for. Saying so
             // again at every use is how one undefined name produced four
             // errors, three of them about the recovery type.
