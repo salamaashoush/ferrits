@@ -239,6 +239,30 @@ nowhere to play (`sinkId: { type: "none" }`, or a machine with no device).
   `AudioContext` keeps a program alive the way an open socket does, and
   `close()` lets it end.
 
+## An offline render, a buffer at a time
+
+Web Audio 1.1 lets `startRendering(chunkSize)` render the next piece of an
+offline context into a buffer of its own, and lets a context have no length
+at all, rendering for as long as it is asked. Chrome has neither yet, so the
+standard is the reference and `tests/audio/offline_chunks.ts` holds it to
+itself: the pieces put together are the render done in one call, sample for
+sample.
+
+The offline thread renders each buffer `startRendering` hands it, in the order
+asked, and waits between them. A piece is rounded up to whole quanta, which is
+what keeps every piece on a quantum boundary. The one place this reads the
+standard differently is the last piece of a context with a length: the
+standard rounds that remainder up too, which would make `startRendering()`
+answer a buffer longer than the length, where Chrome answers exactly the
+length. The remainder is not rounded.
+
+`close()` stops the render between two quanta. What was asked of it and not
+rendered, pieces and scheduled suspensions both, is rejected with
+`InvalidStateError`: the standard leaves those promises pending for good, and
+rejecting them is what it does to the same promises when a page unloads. A
+context with a length fires `complete` for every piece, since the standard
+nests that event under the length; one without never does.
+
 ## The graph, a quantum at a time
 
 Nodes render in the order a depth-first walk of their inputs gives,
@@ -360,7 +384,7 @@ the context gives it back.
 ## What is left
 
 Built: `AudioContext` and `OfflineAudioContext` with suspend, resume and
-close, `setSinkId` and `AudioPlaybackStats`, `AudioWorklet` with
+close, rendering in pieces and without a length, `setSinkId` and `AudioPlaybackStats`, `AudioWorklet` with
 `AudioWorkletNode` and `AudioParamMap`, `AudioBuffer`, `AudioParam` with
 every automation, `GainNode`,
 `OscillatorNode`, `PeriodicWave`, `ConstantSourceNode`,
@@ -377,9 +401,9 @@ told on the loop when a buffer fills, an offline render waits for its
 answer and a realtime one does not, and the node is silent and says
 nothing unless the destination pulls it, which is Chrome's too.
 
-Next, in order: the error-resilient object types FFmpeg decodes, which
-reject with a message naming them until then; `startRendering(chunkSize)` and unbounded
-offline length. The media element
+Next, in order: the error-resilient object types FFmpeg decodes and
+QuickTime audio in Matroska, which reject with a message naming them until
+then. The media element
 and media stream
 nodes need an element and a stream this runtime does not have. The IDL
 coverage check owns an interface once all of it is built, so its list is

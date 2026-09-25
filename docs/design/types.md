@@ -354,6 +354,23 @@ parameter that is neither, which `ts_fn_missing_arg` stops, node handing the
 body `undefined` and letting it coerce where a body compiled for `string` has
 no representation for one.
 
+A reaction is one more slot a function value crosses. `then(show)` with `show`
+taking an `unknown` was handed the value bare and read it as a tagged word, so
+a number printed as `false`, and `catch(report)` stopped on an assertion over
+the error it was passed as a class. The callback goes through the adapter like
+any other value whose word differs from the slot's.
+
+An assertion is adapted by the same rule. `x as T` that no arm recognised used
+to hand the value on as it was under `T`'s node type, and whatever read it next
+read a class's memory as a layout's. It converts now, and one with no
+conversion is handed on as before. `x as unknown as T` over an object is that
+object read at `T`, which makes `T` a view: the members the object has are read
+off it and the ones it lacks are absent, which is what a probe for a member a
+value may not have expects. `null as unknown as T` is a null of `T`, and an
+optional pointer asserted to its own payload is the payload, the way `!` reads it. An `unknown` a program only ever boxed a class into, read at
+an object type no class was ever assigned to, still stops through
+`ts_unknown_cast`.
+
 Adapters now carry a non-owning pointer to the original function's identity,
 kept alive by the captured closure. Equality and listener registration compare
 that identity, including through multiple adapters. This adds one pointer to
@@ -1267,8 +1284,13 @@ whose body reads `this` takes that receiver as its first argument, from
 `call`, `apply` or `bind`, and with none runs a `.detached` copy of the body in
 which each read or write through `this` throws node's `TypeError` where node's
 does; the copy is emitted only for methods a program reads as values, and an
-ordinary method call is the call it was. A body that uses `this` itself, `super`,
-or an arrow over `this` is refused in that copy by name. Called through what the
+ordinary method call is the call it was. The thunk behind the value asks for
+the copy and `build_detached` builds what was asked after every other body,
+because a witness entry is lowered on demand long after the class bodies are.
+An arrow over `this` in the copy is a copy of its own under the same rule, an
+`async` method or a generator is a coroutine copy with a spawner of its own,
+and `super.m()` there calls the base's copy. A body that uses `this` itself,
+or `super` over a runtime value, is refused in that copy by name. Called through what the
 types erase, `(c.m)()`, `(c.m as F)()`, `(c.m satisfies F)()` or `c.m!()`, a
 method is the method call JavaScript makes of it, and a function that `!` or
 `as` says is there and is not throws node's `f is not a function` at the call.
@@ -1347,6 +1369,18 @@ absent past the tuple's own length under a checked read and a trap under
 an unchecked one; the builder tests each position in turn in `tuple_at`.
 `tests/conformance/tuple_as_array.ts` holds all three against node.
 
+A tuple's methods are an array's, called on the same copy: the checker reads
+the receiver as an array of the union of its positions and records the call
+in `Analysis::tuple_receivers`, and the builder converts the receiver through
+`tuple_array` before the array's own lowering takes it. Two things cannot go
+through a copy and are refused by name. The methods that write the receiver,
+`push`, `sort`, `fill` and the six others, would write the copy, and a
+tuple's positions are laid out at their own types rather than as a payload
+those methods could write in place. A callback that declares the array
+parameter would be handed the copy, so `arr === t` would be false and a
+write through it lost. `tests/conformance/tuple_methods.ts` holds the rest
+against node.
+
 Tuples store actual length in an i64 after their positional fields. Allocation
 and release include this slot; it is not a traced child. Full construction uses
 `RValue::tuple`, while partial literals, rest packing/adaptation, and destructuring
@@ -1359,7 +1393,8 @@ absence has pointer representation.
 `tuple_runtime_length.ts` and `deep_optional_values.ts` in Node conformance cover
 omitted versus explicit undefined, aliases, destructuring, output, equality,
 rest calls, writes, and repeated allocation. Both also pass strict tsc and native
-ASAN/reference-count checks. Remaining tuple work includes sparse holes,
+ASAN/reference-count checks. Remaining tuple work includes the methods that
+write a tuple in place, a callback reading the tuple as its array, sparse holes,
 length assignment/truncation, and open variadic tuples.
 
 Argument packing returns `PackedArguments { values, count }`. Named functions,
