@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 5165,
+      "built": 5183,
       "declared": 1113,
       "undeclared": 1464,
       "no-type": 338,
       "no-module": 165,
       "unclear": 717,
-      "total": 8962
+      "total": 8980
     },
     "realms": {
       "ecmascript": {
@@ -72,13 +72,13 @@
         "total": 3135
       },
       "tsllvm": {
-        "built": 3372,
+        "built": 3390,
         "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 4291
+        "total": 4309
       }
     },
     "editions": {
@@ -63363,6 +63363,15 @@
       "realm": "tsllvm",
       "group": "tsllvm:audio/raw",
       "surface": "tsllvm:audio/raw",
+      "name": "workletPort",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
       "name": "workletProcessorName",
       "kind": "method",
       "verdict": "built",
@@ -63409,6 +63418,15 @@
       "group": "tsllvm:audio/raw",
       "surface": "tsllvm:audio/raw",
       "name": "workletRegister",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "workletScopePort",
       "kind": "method",
       "verdict": "built",
       "source": "table"
@@ -100286,6 +100304,150 @@
       "kind": "export",
       "verdict": "built",
       "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs",
+      "surface": "tsllvm:webcodecs",
+      "name": "AudioData",
+      "kind": "export",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs",
+      "surface": "tsllvm:webcodecs",
+      "name": "AudioDecoder",
+      "kind": "export",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs",
+      "surface": "tsllvm:webcodecs",
+      "name": "AudioEncoder",
+      "kind": "export",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs",
+      "surface": "tsllvm:webcodecs",
+      "name": "EncodedAudioChunk",
+      "kind": "export",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs",
+      "surface": "tsllvm:webcodecs",
+      "name": "EncodedVideoChunk",
+      "kind": "export",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "audioDecode",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "audioDecoder",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "audioNext",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "audioReset",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "audioTake",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "encodedNext",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "encodedTake",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "opusDescription",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "opusEncode",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "opusEncoder",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "opusFlush",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
     },
     {
       "realm": "tsllvm",
