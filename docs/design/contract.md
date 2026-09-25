@@ -223,6 +223,11 @@ the answer.
   connection could not be opened and a bare `bad port` where the Fetch
   Standard refuses the port; a failure after the connection opened has no
   `cause`, where node's undici names one of its own.
+- An `unknown` read at an object type holding something else, a record or a
+  class instance, is a copy of the fields that type names, so a write through
+  it does not reach the object that went in, where node's assertion changes
+  nothing and the write lands. `u as object` on a primitive stops, as every
+  assertion to a type the value is not does.
 - A promise rejects with whatever it is handed, and a reason is read as an
   `Error` where `tsc`'s `any` is read for a member: a `catch` handler that
   reads one off its parameter, `Promise.any`'s `errors` and an `allSettled`

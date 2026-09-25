@@ -251,6 +251,16 @@ the class the value is. The box's tag is per sum rather than the program's:
 `DescIs` carries the tag so `instanceof` compiles to one function per question
 with the right one.
 
+An `unknown` read at a layout, `u as { x: number }`, is built by one reader
+per layout in `build/lit.rs`: a record's keys and a boxed class or wider
+layout's fields are read into it one at a time, each narrowed into its field,
+and the layout itself is handed back where that is what went in. `"k" in u`
+asks the value: a record its keys, a described box whether the type it holds
+declares `k`, and the narrowing it leaves keeps both, so the read after it has
+a record or a box to read from. `u.k` there reads a box by the id it carries,
+off whichever class or layout the program boxes declares `k`, as the `unknown`
+`tsc` types it, and `undefined` off any other.
+
 Changing a sum's tag is sufficient only when its source and destination slots
 use the same storage. A function or BigInt held directly in a narrow union needs
 a descriptor when widened to `unknown`. The conversion dispatches on the existing
