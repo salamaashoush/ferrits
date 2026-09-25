@@ -283,6 +283,26 @@ impl<'a> Builder<'a> {
         } else {
             cb_ty
         };
+        // A function value whose parameters are held differently from the
+        // slot's crosses through an adapter: `then(show)` with `show` taking
+        // an `unknown` is handed a bare number by the reaction, and without
+        // one read its bits as a tagged word.
+        // Only the parameters: what the callback answers is converted where
+        // the reaction reads it, and a promise of nothing passes no argument
+        // at all, whatever the slot's type spells for it.
+        let reads_differently = |src: &crate::ty::FnTy, dst: &crate::ty::FnTy| {
+            let mut probe = src.clone();
+            probe.ret = dst.ret.clone();
+            !src.params.is_empty()
+                && dst.params.iter().all(|p| *p != Ty::Void)
+                && !crate::ty::fn_abi_same(&probe, dst, self.a.target)
+        };
+        let (crv, ct, cr) = match (ct.inner(), cb_ty.inner()) {
+            (Ty::Fn(src), Ty::Fn(dst)) if reads_differently(src, dst) => {
+                self.convert(crv, ct, cr, &cb_ty, Repr::F64)
+            }
+            _ => (crv, ct, cr),
+        };
         let callback = self.materialise(crv, ct, cr);
 
         // The frame carries what the reaction needs: the promise to await and
