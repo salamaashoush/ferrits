@@ -396,6 +396,17 @@ impl<'a> Infer<'a> {
                             eff.assigned.insert(s);
                         }
                     }
+                    // `a.length = n` is the one write that shrinks an array
+                    // without a call.
+                    AssignmentTarget::StaticMemberExpression(m) if m.property.name == "length" => {
+                        if let Expression::Identifier(id) = &m.object
+                            && let Some(s) = self.sym_of(id)
+                        {
+                            eff.resized.insert(s);
+                            eff.resized_elsewhere.insert(s);
+                        }
+                        self.effects_expr(&m.object, eff);
+                    }
                     AssignmentTarget::ComputedMemberExpression(m) => {
                         // A store can extend the array, which changes `length`.
                         // The one that cannot is the store the fact under test
@@ -420,13 +431,22 @@ impl<'a> Infer<'a> {
                 }
                 self.effects_expr(&a.right, eff);
             }
-            Expression::UpdateExpression(u) => {
-                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument
-                    && let Some(s) = self.sym_of(id)
-                {
-                    eff.assigned.insert(s);
+            Expression::UpdateExpression(u) => match &u.argument {
+                SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                    if let Some(s) = self.sym_of(id) {
+                        eff.assigned.insert(s);
+                    }
                 }
-            }
+                SimpleAssignmentTarget::StaticMemberExpression(m) if m.property.name == "length" => {
+                    if let Expression::Identifier(id) = &m.object
+                        && let Some(s) = self.sym_of(id)
+                    {
+                        eff.resized.insert(s);
+                        eff.resized_elsewhere.insert(s);
+                    }
+                }
+                _ => {}
+            },
             Expression::CallExpression(c) => {
                 if !self.harmless_call(c) {
                     eff.opaque_call = true;

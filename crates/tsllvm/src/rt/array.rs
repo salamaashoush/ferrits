@@ -5,6 +5,8 @@ use super::{Flag, Rt, rt};
 pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_array_new", "ptr", &["i64", "i64", "ptr"], Flag::NOUNWIND),
     rt("ts_array_ensure", "ptr", &["ptr", "i64"], Flag::NOUNWIND),
+    // A length that is not one throws a `RangeError`.
+    rt("ts_array_set_length", "void", &["ptr", "double"], Flag::NONE),
     rt("ts_array_push_slot", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_array_join", "ptr", &["ptr", "ptr", "i32"], Flag::NOUNWIND),
     rt("ts_array_slice", "ptr", &["ptr", "double", "double", "i32"], Flag::NOUNWIND),

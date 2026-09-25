@@ -1424,6 +1424,15 @@ impl<'a> Infer<'a> {
                         } else {
                             target.clone()
                         };
+                        // `&&=` answers what it read where that was falsy, and
+                        // an element read past the end is `undefined`, which
+                        // the type it is written at does not say.
+                        let past_end = a.operator == AssignmentOperator::LogicalAnd
+                            && matches!(&a.left, AssignmentTarget::ComputedMemberExpression(m)
+                                if !self.unchecked_index
+                                    && !self.a.unchecked.contains(&m.node_id())
+                                    && matches!(self.ty_at_opt(m.object.node_id()).as_ref().map(Ty::inner),
+                                        Some(Ty::Array(_) | Ty::TypedArray(_))));
                         // `a &&= b` reads `b` only where `a` was truthy, so
                         // `n &&= n + 1` on a `number | null` adds to a number:
                         // the right side is typed under that, as the right of
@@ -1441,29 +1450,6 @@ impl<'a> Infer<'a> {
                             }
                         }
                         self.check(a.right.span(), &got, &want);
-                        // An `unknown` is nullish: the absent case is the
-                        // null pointer, which is what `catch (e)` leaves a
-                        // binding holding before anything is thrown into it.
-                        // A record's entry is absent wherever the key is,
-                        // whatever the type it is stored at says:
-                        // `(groups[k] ??= []).push(x)` is how a grouping is
-                        // written, and the read it makes is the `T |
-                        // undefined` every other read of one is.
-                        //
-                        // An array's element is absent past its end in the
-                        // same way, and `(rows[i] ??= []).push(x)` is how rows
-                        // are filled: the builder reads before it grows, so
-                        // what is tested is what was there.
-                        let keyed = matches!(&a.left, AssignmentTarget::ComputedMemberExpression(m)
-                            if matches!(self.ty_at_opt(m.object.node_id()).as_ref().map(Ty::inner), Some(Ty::Dict(_) | Ty::Array(_))));
-                        if a.operator == AssignmentOperator::LogicalNullish
-                            && !target.is_opt()
-                            && !keyed
-                            && target != Ty::Unknown
-                            && target.inner() != &Ty::Error
-                        {
-                            self.err(a.span, format!("`{target}` is never nullish, so `??=` never stores"));
-                        }
                         self.clear_target(&a.left);
                         // What the path holds afterwards, which is `tsc`'s
                         // narrowing by assignment: `??=` and `||=` leave what
@@ -1478,7 +1464,7 @@ impl<'a> Infer<'a> {
                         {
                             self.narrowed.insert(key, target.inner().clone());
                         }
-                        return want;
+                        return if past_end && !want.is_opt() { want.opt() } else { want };
                     }
                 }
                 target
@@ -2746,6 +2732,9 @@ impl<'a> Infer<'a> {
         match t {
             AssignmentTarget::AssignmentTargetIdentifier(id) => self.tc_ident_target(id),
             AssignmentTarget::StaticMemberExpression(m) => {
+                if matches!(&m.object, Expression::Super(_)) {
+                    return self.tc_super_target(m);
+                }
                 if let Some(t) = self.ext_global_ty(&m.object, m.property.name.as_str()) {
                     return t;
                 }
@@ -3423,6 +3412,40 @@ impl<'a> Infer<'a> {
             return Ty::Error;
         }
         self.err(m.span, format!("`{base}` has no readable `{prop}`"));
+        Ty::Error
+    }
+
+    /// `super.v = x`: the base's setter called on this instance, never
+    /// through the vtable, which is what `super` is for. A field is on the
+    /// instance rather than the prototype `super` reaches, so it is refused
+    /// with the spelling that writes it.
+    fn tc_super_target(&mut self, m: &'a StaticMemberExpression<'a>) -> Ty {
+        let prop = m.property.name.as_str();
+        let cls = match self.cur_fn.clone() {
+            Some(FnKey::Method(c, _)) | Some(FnKey::Ctor(c)) => c,
+            _ => {
+                self.err(m.span, "`super` is only valid inside a class");
+                return Ty::Error;
+            }
+        };
+        let Some(base) = self.a.classes.get(&cls).and_then(|ci| ci.base.clone()) else {
+            self.err(m.span, format!("`{cls}` has no base class"));
+            return Ty::Error;
+        };
+        if let Some(st) = self.a.classes[&base].setters.get(prop) {
+            return st.params.first().cloned().unwrap_or(Ty::Num);
+        }
+        if self.a.classes[&base].fields.iter().any(|f| f.name == prop) {
+            self.err(
+                m.span,
+                format!(
+                    "`super.{prop}` reaches `{base}`'s prototype, and `{prop}` is a field on the \
+                     instance, so it is not there. Write `this.{prop}`, which is the same slot"
+                ),
+            );
+            return Ty::Error;
+        }
+        self.err(m.span, format!("`{base}` has no setter `{prop}`"));
         Ty::Error
     }
 

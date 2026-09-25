@@ -141,7 +141,7 @@ impl<'a> Builder<'a> {
         &mut self,
         m: &'a ComputedMemberExpression<'a>,
         prim: crate::ty::Prim,
-        bin: BinOp,
+        bin: Option<BinOp>,
         rhs: Option<&'a Expression<'a>>,
         want_old: bool,
     ) -> R<(RValue, Ty, Repr)> {
@@ -183,11 +183,21 @@ impl<'a> Builder<'a> {
             }
             None => Operand::Const(Const::F64(1.0f64.to_bits())),
         };
-        let res = self.into_temp(
-            RValue::Binary(bin, Operand::Copy(Place::Local(old)), rhs),
-            Ty::Num,
-            Repr::F64,
-        );
+        let current = Operand::Copy(Place::Local(old));
+        // `None` is `**`, which is a call rather than an instruction.
+        let res = match bin {
+            None => {
+                let rv = RValue::Call { func: Callee::Intrinsic("llvm.pow.f64".into(), "double"), args: vec![current, rhs] };
+                self.into_temp(rv, Ty::Num, Repr::F64)
+            }
+            Some(bin) if is_bitwise(bin) => {
+                let (rv, t, r) =
+                    self.bitwise(bin, (current, Ty::Num, Repr::F64), (rhs, Ty::Num, Repr::F64), Ty::Num, Repr::Int);
+                let (rv, t, r) = self.convert(rv, t, r, &Ty::Num, Repr::F64);
+                self.materialise(rv, t, r)
+            }
+            Some(bin) => self.into_temp(RValue::Binary(bin, current, rhs), Ty::Num, Repr::F64),
+        };
         let stored = self.to_elem(prim, res.clone());
         let place = Place::Index { base, index: Box::new(idx) };
         match in_range {
@@ -204,6 +214,63 @@ impl<'a> Builder<'a> {
         }
         let answer = if want_old { Operand::Copy(Place::Local(old)) } else { res };
         Ok((RValue::Use(answer), Ty::Num, Repr::F64))
+    }
+
+    /// `&&=`, `||=` and `??=` into a typed array. An element that is there is
+    /// a number, never nullish, so `??=` leaves it; past the end the read is
+    /// `undefined`, and the store the right side would make is dropped the way
+    /// every store outside a view is.
+    fn typed_index_logical(
+        &mut self,
+        a: &'a AssignmentExpression<'a>,
+        m: &'a ComputedMemberExpression<'a>,
+        prim: crate::ty::Prim,
+        (want, wr): (Ty, Repr),
+    ) -> R<(RValue, Ty, Repr)> {
+        let (base, idx, in_range) = self.typed_index_parts(m)?;
+        let out = self.temp(want.clone(), wr);
+        let join = self.fresh();
+        let there = self.fresh();
+        match in_range {
+            Some(cond) => {
+                let missing = self.fresh();
+                self.terminate(Term::If { cond, then: there, else_: missing });
+                self.start(missing);
+                if a.operator == AssignmentOperator::LogicalAnd {
+                    let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &want, wr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                } else {
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Num, Repr::F64)?;
+                    let (rv, _, _) = self.convert(vrv, vt, vr, &want, wr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                }
+                self.terminate(Term::Goto(join));
+            }
+            None => self.terminate(Term::Goto(there)),
+        }
+        self.start(there);
+        let place = Place::Index { base, index: Box::new(idx) };
+        let (loaded, _, _) = self.convert(RValue::Load(place.clone()), Ty::Num, prim.repr(), &Ty::Num, Repr::F64);
+        let old = self.into_temp(loaded, Ty::Num, Repr::F64);
+        let (rv, _, _) = self.convert(RValue::Use(old.clone()), Ty::Num, Repr::F64, &want, wr);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        if a.operator != AssignmentOperator::LogicalNullish {
+            let truthy = self.truthy(old, &Ty::Num);
+            let store = self.fresh();
+            let (on_true, on_false) =
+                if a.operator == AssignmentOperator::LogicalOr { (join, store) } else { (store, join) };
+            self.terminate(Term::If { cond: truthy, then: on_true, else_: on_false });
+            self.start(store);
+            let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Num, Repr::F64)?;
+            let value = self.materialise(vrv, vt.clone(), vr);
+            let stored = self.to_elem(prim, value.clone());
+            self.emit(StmtKind::Assign(place, RValue::Use(stored)));
+            let (rv, _, _) = self.convert(RValue::Use(value), vt, vr, &want, wr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+        }
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), want, wr))
     }
 
     /// `this.#n` as a place, for every operator that writes one.
@@ -607,21 +674,57 @@ impl<'a> Builder<'a> {
         // A property backed by a setter is a call, not a store, so the target
         // is resolved before anything asks for a place it does not have.
         if let Some(m) = static_target(&a.left) {
+            if matches!(&m.object, Expression::Super(_)) {
+                let (getter, setter) = self.super_accessors(m)?;
+                let want = setter.params.first().cloned().unwrap_or(Ty::Num);
+                let wr = setter.param_repr.first().copied().unwrap_or(Repr::F64);
+                let recv = self.super_receiver(m)?;
+                let this = recv.clone();
+                return self.through_accessor(
+                    a,
+                    (want, wr),
+                    &mut |b| {
+                        let Some(g) = getter.clone() else {
+                            return err(b.file, a.span, format!("`super.{}` has no getter for this to read", m.property.name));
+                        };
+                        Ok((b.user_call(g.ll_name.clone(), vec![recv.clone()], g.ret.clone(), g.ret_repr), g.ret.clone(), g.ret_repr))
+                    },
+                    &mut |b, v| {
+                        let rv = b.user_call(setter.ll_name.clone(), vec![this.clone(), v], Ty::Void, Repr::Int);
+                        b.emit(StmtKind::Eval(rv));
+                        Ok(())
+                    },
+                );
+            }
+            if m.property.name == "length"
+                && matches!(self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone()), Some(Ty::Array(_)))
+            {
+                return self.assign_array_length(a, m, discard);
+            }
             // A static setter, which takes the value and no receiver.
             if let Some(c) = self.class_value(&m.object)
                 && self.a.static_field(&c, m.property.name.as_str()).is_none()
                 && let Some(st) = self.a.static_accessor(&c, m.property.name.as_str(), true)
             {
-                if a.operator != AssignmentOperator::Assign {
-                    return err(self.file, a.span, "compound assignment through a setter is not supported yet in the MIR builder");
-                }
                 let want = st.params.first().cloned().unwrap_or(Ty::Num);
                 let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
-                let (vrv, vt, vr) = self.expr_as(&a.right, &want, wr)?;
-                let v = self.materialise(vrv, vt, vr);
-                let rv = self.user_call(st.ll_name, vec![v.clone()], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(rv));
-                return Ok((RValue::Use(v), want, wr));
+                let getter = self.a.static_accessor(&c, m.property.name.as_str(), false);
+                return self.through_accessor(
+                    a,
+                    (want, wr),
+                    &mut |b| {
+                        let Some(g) = getter.clone() else {
+                            return err(b.file, a.span, format!("`{c}` has no static getter `{}` for this to read", m.property.name));
+                        };
+                        Ok(b.user_call(g.ll_name.clone(), Vec::new(), g.ret.clone(), g.ret_repr))
+                            .map(|rv| (rv, g.ret.clone(), g.ret_repr))
+                    },
+                    &mut |b, v| {
+                        let rv = b.user_call(st.ll_name.clone(), vec![v], Ty::Void, Repr::Int);
+                        b.emit(StmtKind::Eval(rv));
+                        Ok(())
+                    },
+                );
             }
             let obj_ty = self.node_ty_opt(m.object.node_id());
             if let Some(Ty::Class(cname)) = obj_ty.map(|t| t.inner().clone()) {
@@ -629,42 +732,36 @@ impl<'a> Builder<'a> {
                 if let Some(st) =
                     self.a.classes.get(&cname).and_then(|c| c.setters.get(prop)).cloned()
                 {
-                    if a.operator != AssignmentOperator::Assign {
-                        return err(self.file, 
-                            a.span,
-                            "compound assignment through a setter is not supported yet in the MIR builder",
-                        );
-                    }
                     let (orv, ot, or_) = self.expr(&m.object)?;
-                    let recv = self.materialise(orv, ot, or_);
+                    let recv = self.materialise(orv, ot.clone(), or_);
                     let want = st.params.first().cloned().unwrap_or(Ty::Num);
                     let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
-                    let (vrv, vt, vr) = self.expr_as(&a.right, &want, wr)?;
-                    let v = self.materialise(vrv, vt, vr);
                     // Through the vtable where more than one implementation
                     // is reachable, for the reason a getter is: a subclass may
                     // replace it and the static type is not what decides.
                     let member = crate::infer::VSlot::Set(prop.to_string());
-                    if let Some(slot) = self.virtual_slot(&cname, &member) {
-                        let rv = self.call_with(
-                            Callee::Virtual { recv: recv.clone(), class: cname.clone(), slot },
-                            vec![recv, v.clone()],
-                            Ty::Void,
-                            Repr::Int,
-                        );
-                        self.emit(StmtKind::Eval(rv));
-                        return Ok((RValue::Use(v), want, wr));
-                    }
-                    let sym =
-                        self.exact_impl(&cname, &member).unwrap_or_else(|| st.ll_name.clone());
-                    let rv = self.user_call(
-                        sym,
-                        vec![recv, v.clone()],
-                        Ty::Void,
-                        Repr::Int,
+                    let read_from = (recv.clone(), ot, or_);
+                    return self.through_accessor(
+                        a,
+                        (want, wr),
+                        &mut |b| b.member_on(read_from.clone(), prop, m.node_id(), m.span),
+                        &mut |b, v| {
+                            let rv = match b.virtual_slot(&cname, &member) {
+                                Some(slot) => b.call_with(
+                                    Callee::Virtual { recv: recv.clone(), class: cname.clone(), slot },
+                                    vec![recv.clone(), v],
+                                    Ty::Void,
+                                    Repr::Int,
+                                ),
+                                None => {
+                                    let sym = b.exact_impl(&cname, &member).unwrap_or_else(|| st.ll_name.clone());
+                                    b.user_call(sym, vec![recv.clone(), v], Ty::Void, Repr::Int)
+                                }
+                            };
+                            b.emit(StmtKind::Eval(rv));
+                            Ok(())
+                        },
                     );
-                    self.emit(StmtKind::Eval(rv));
-                    return Ok((RValue::Use(v), want, wr));
                 }
             }
             // The module half of the same thing, which has no receiver to
@@ -672,21 +769,22 @@ impl<'a> Builder<'a> {
             if let Some(ns) = self.surface_target(&m.object) {
                 let prop = m.property.name.as_str();
                 if let Some(st) = crate::api::setter(ns, prop) {
-                    if a.operator != AssignmentOperator::Assign {
-                        return err(self.file, a.span,
-                            "compound assignment through a setter is not supported yet in the MIR builder");
-                    }
                     let sig = st.sig(&Ty::Void);
                     let want = sig.params.first().cloned().unwrap_or(Ty::Str);
-                    let (vrv, vt, vr) = self.expr_as(&a.right, &want, Repr::F64)?;
-                    let v = self.materialise(vrv, vt, vr);
                     let crate::api::Lower::Rt(name, _) = st.lower else {
                         return err(self.file, a.span,
                             format!("`{ns}.{prop}` is declared but not implemented yet"));
                     };
-                    let rv = self.rt_call(name, vec![v.clone()], Ty::Void, Repr::Int);
-                    self.emit(StmtKind::Eval(rv));
-                    return Ok((RValue::Use(v), want, Repr::F64));
+                    return self.through_accessor(
+                        a,
+                        (want, Repr::F64),
+                        &mut |b| b.static_member(m),
+                        &mut |b, v| {
+                            let rv = b.rt_call(name, vec![v], Ty::Void, Repr::Int);
+                            b.emit(StmtKind::Eval(rv));
+                            Ok(())
+                        },
+                    );
                 }
             }
             // The same shape for a property the table declares a write half
@@ -825,23 +923,13 @@ impl<'a> Builder<'a> {
                     return Ok(self.convert(RValue::Use(v), vt, vr, &want, wr));
                 }
 
-                let bin = match a.operator {
-                    AssignmentOperator::Addition => BinOp::Add,
-                    AssignmentOperator::Subtraction => BinOp::Sub,
-                    AssignmentOperator::Multiplication => BinOp::Mul,
-                    AssignmentOperator::Division => BinOp::Div,
-                    AssignmentOperator::Remainder => BinOp::Rem,
-                    other => {
-                        return err(
-                            self.file,
-                            a.span,
-                            format!(
-                                "`{}` into a typed array is not supported yet in the MIR builder",
-                                other.as_str()
-                            ),
-                        )
-                    }
-                };
+                if matches!(
+                    a.operator,
+                    AssignmentOperator::LogicalAnd | AssignmentOperator::LogicalOr | AssignmentOperator::LogicalNullish
+                ) {
+                    return self.typed_index_logical(a, m, prim, (want, wr));
+                }
+                let bin = compound_binop(a.operator);
                 let (rv, t, r) = self.typed_index_rmw(m, prim, bin, Some(&a.right), false)?;
                 return Ok(self.convert(rv, t, r, &want, wr));
             }
@@ -1047,6 +1135,11 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// How an assignment through an accessor reads what is there, and how it
+/// hands the setter what it computed.
+type AccessorRead<'x, B> = dyn FnMut(&mut B) -> R<(RValue, Ty, Repr)> + 'x;
+type AccessorWrite<'x, B> = dyn FnMut(&mut B, Operand) -> R<()> + 'x;
+
 /// Whether an element that is not there has a value `op=` can read in its
 /// place: NaN for a number held as a double, the word for a string.
 fn absent_readable(ty: &Ty, repr: Repr) -> bool {
@@ -1125,6 +1218,152 @@ impl<'a> Builder<'a> {
         let stored = self.materialise(stored, st, sr);
         self.dict_set(d, k, stored);
         Ok((val, ty, repr))
+    }
+
+    /// The base class's accessors a `super.v` names: the getter where there is
+    /// one, and the setter a write needs.
+    pub(in crate::build) fn super_accessors(
+        &mut self, m: &'a StaticMemberExpression<'a>,
+    ) -> R<(Option<crate::infer::FnSig>, crate::infer::FnSig)> {
+        let prop = m.property.name.as_str();
+        let Some(cls) = self.body.self_class.clone() else {
+            return err(self.file, m.span, "`super` outside a class");
+        };
+        let Some(base) = self.a.classes.get(&cls).and_then(|i| i.base.clone()) else {
+            return err(self.file, m.span, format!("`{cls}` has no base class"));
+        };
+        let info = &self.a.classes[&base];
+        let Some(setter) = info.setters.get(prop).cloned() else {
+            return err(self.file, m.span, format!("`{base}` has no setter `{prop}`"));
+        };
+        Ok((info.getters.get(prop).cloned(), setter))
+    }
+
+    /// `this`, which is what a `super` accessor is called on.
+    pub(in crate::build) fn super_receiver(&mut self, m: &'a StaticMemberExpression<'a>) -> R<Operand> {
+        if self.detached {
+            return Err(Self::detached_refusal(self.file, m.span, "`super`"));
+        }
+        let Some(this) = self.this_local else {
+            return err(self.file, m.span, "`super` outside a method");
+        };
+        Ok(Operand::Copy(Place::Local(this)))
+    }
+
+    /// An assignment through a setter: the right side for `=`, and for every
+    /// other operator what the getter answers combined with it, read once.
+    /// A logical operator calls the setter only where its test says to, and
+    /// answers what was read where it does not.
+    fn through_accessor(
+        &mut self,
+        a: &'a AssignmentExpression<'a>,
+        (want, wr): (Ty, Repr),
+        read: &mut AccessorRead<'_, Self>,
+        write: &mut AccessorWrite<'_, Self>,
+    ) -> R<(RValue, Ty, Repr)> {
+        match a.operator {
+            AssignmentOperator::Assign => {
+                let (vrv, vt, vr) = self.expr_as(&a.right, &want, wr)?;
+                let v = self.materialise(vrv, vt, vr);
+                write(self, v.clone())?;
+                Ok((RValue::Use(v), want, wr))
+            }
+            AssignmentOperator::LogicalAnd | AssignmentOperator::LogicalOr | AssignmentOperator::LogicalNullish => {
+                let (orv, ot, or_) = read(self)?;
+                let old = self.materialise(orv, ot.clone(), or_);
+                let out = self.temp(want.clone(), wr);
+                let (rv, _, _) = self.convert(RValue::Use(old.clone()), ot.clone(), or_, &want, wr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                let cond = if a.operator == AssignmentOperator::LogicalNullish {
+                    self.is_nullish(old, &ot)
+                } else {
+                    self.truthy(old, &ot)
+                };
+                let (store, join) = (self.fresh(), self.fresh());
+                let (on_true, on_false) =
+                    if a.operator == AssignmentOperator::LogicalOr { (join, store) } else { (store, join) };
+                self.terminate(Term::If { cond, then: on_true, else_: on_false });
+                self.start(store);
+                let (vrv, vt, vr) = self.expr_as(&a.right, &want, wr)?;
+                let v = self.materialise(vrv, vt, vr);
+                write(self, v.clone())?;
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), want, wr))
+            }
+            _ => {
+                let (orv, ot, or_) = read(self)?;
+                let old = self.materialise(orv, ot.clone(), or_);
+                let (value, vt, vr) = self.compound_value(a, old, &ot, or_, &want, wr)?;
+                let (srv, st, sr) = self.convert(RValue::Use(value.clone()), vt.clone(), vr, &want, wr);
+                let stored = self.materialise(srv, st, sr);
+                write(self, stored)?;
+                Ok((RValue::Use(value), vt, vr))
+            }
+        }
+    }
+
+    /// `a.length = n`, which truncates or extends the array. It is a call:
+    /// shrinking releases what the cut-off slots held, and a length that is
+    /// not a whole number below 2^32 is a `RangeError`. The operators that
+    /// read first read the length, and the logical ones store only where the
+    /// length says so, `??=` never, a length being a number.
+    fn assign_array_length(
+        &mut self, a: &'a AssignmentExpression<'a>, m: &'a StaticMemberExpression<'a>, discard: bool,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let array = self.materialise(orv, ot, or_);
+        let node = a.node_id();
+        let want = self.node_ty(node);
+        let wr = self.node_repr(node);
+        let logical = matches!(
+            a.operator,
+            AssignmentOperator::LogicalAnd | AssignmentOperator::LogicalOr | AssignmentOperator::LogicalNullish
+        );
+        if logical {
+            let len = self.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
+            let out = self.temp(want.clone(), wr);
+            let (rv, _, _) = self.convert(RValue::Use(len.clone()), Ty::Num, Repr::Int, &want, wr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            if a.operator == AssignmentOperator::LogicalNullish {
+                return Ok((RValue::Use(Operand::Copy(Place::Local(out))), want, wr));
+            }
+            let empty = self.into_temp(
+                RValue::Binary(BinOp::Eq, len, Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (store, join) = (self.fresh(), self.fresh());
+            let (on_empty, on_full) =
+                if a.operator == AssignmentOperator::LogicalOr { (store, join) } else { (join, store) };
+            self.terminate(Term::If { cond: empty, then: on_empty, else_: on_full });
+            self.start(store);
+            let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Num, Repr::F64)?;
+            let value = self.materialise(vrv, vt.clone(), vr);
+            let call = self.rt_call("ts_array_set_length", vec![array, value.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            let (rv, _, _) = self.convert(RValue::Use(value), vt, vr, &want, wr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), want, wr));
+        }
+        let (value, vt, vr) = if a.operator == AssignmentOperator::Assign {
+            let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Num, Repr::F64)?;
+            (self.materialise(vrv, vt.clone(), vr), vt, vr)
+        } else {
+            let len = self.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
+            self.compound_value(a, len, &Ty::Num, Repr::Int, &Ty::Num, Repr::F64)?
+        };
+        let (drv, dt, dr) = self.convert(RValue::Use(value.clone()), vt.clone(), vr, &Ty::Num, Repr::F64);
+        let length = self.materialise(drv, dt, dr);
+        let call = self.rt_call("ts_array_set_length", vec![array, length], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        if discard {
+            return Ok(discarded());
+        }
+        Ok(self.convert(RValue::Use(value), vt, vr, &want, wr))
     }
 
     /// The arithmetic and coercions for every compound assignment. Callers

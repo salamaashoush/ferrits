@@ -4509,6 +4509,30 @@ impl<'a> Builder<'a> {
             let want = self.node_ty(node);
             return Ok(self.convert(RValue::Use(result), Ty::Num, wr, &want, wr));
         }
+        // Through a setter, `c.n++` reads through the getter and hands the
+        // setter what `c.n += 1` would.
+        if let Upd::Member(m) = update_target(&u.argument)
+            && let Some((result, wr)) = self.update_through_setter(u, m)?
+        {
+            return Ok((RValue::Use(result), Ty::Num, wr));
+        }
+        // `a.length++` truncates or extends the array as `a.length += 1` does.
+        if let Upd::Member(m) = update_target(&u.argument)
+            && m.property.name == "length"
+            && matches!(self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone()), Some(Ty::Array(_)))
+        {
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let array = self.materialise(orv, ot, or_);
+            let len = self.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
+            let wr = self.node_repr(u.node_id());
+            let (old, next) = self.update_number(u, len, &Ty::Num, Repr::Int, wr)?;
+            let (drv, dt, dr) = self.convert(RValue::Use(next.clone()), Ty::Num, wr, &Ty::Num, Repr::F64);
+            let length = self.materialise(drv, dt, dr);
+            let call = self.rt_call("ts_array_set_length", vec![array, length], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            let result = if u.prefix { next } else { old };
+            return Ok((RValue::Use(result), Ty::Num, wr));
+        }
         let (place, ty, repr) = match update_target(&u.argument) {
             Upd::Ident(id) => self.ident_place(id)?,
             Upd::Member(m) => self.member_place(m)?,
@@ -4528,7 +4552,7 @@ impl<'a> Builder<'a> {
                     } else {
                         BinOp::Sub
                     };
-                    let (rv, t, r) = self.typed_index_rmw(m, prim, op, None, !u.prefix)?;
+                    let (rv, t, r) = self.typed_index_rmw(m, prim, Some(op), None, !u.prefix)?;
                     let node = u.node_id();
                     let want = self.node_ty(node);
                     let wr = self.node_repr(node);
@@ -4552,6 +4576,81 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(place, stored));
         let result = if u.prefix { next } else { old };
         Ok((RValue::Use(result), Ty::Num, wr))
+    }
+
+    /// `++` and `--` on a property a setter writes: the getter's answer, one
+    /// more or less, handed to the setter. `None` where the property is a
+    /// field, which the place-based path below writes.
+    fn update_through_setter(
+        &mut self,
+        u: &'a UpdateExpression<'a>,
+        m: &'a StaticMemberExpression<'a>,
+    ) -> R<Option<(Operand, Repr)>> {
+        let prop = m.property.name.as_str();
+        let wr = self.node_repr(u.node_id());
+        if matches!(&m.object, Expression::Super(_)) {
+            let (getter, setter) = self.super_accessors(m)?;
+            let Some(g) = getter else {
+                return err(self.file, u.span, format!("`super.{prop}` has no getter for this to read"));
+            };
+            let this = self.super_receiver(m)?;
+            let rv = self.user_call(g.ll_name.clone(), vec![this.clone()], g.ret.clone(), g.ret_repr);
+            let old = self.materialise(rv, g.ret.clone(), g.ret_repr);
+            let (old, next) = self.update_number(u, old, &g.ret, g.ret_repr, wr)?;
+            let want = setter.params.first().cloned().unwrap_or(Ty::Num);
+            let pr = setter.param_repr.first().copied().unwrap_or(Repr::F64);
+            let (srv, stt, sr) = self.convert(RValue::Use(next.clone()), Ty::Num, wr, &want, pr);
+            let stored = self.materialise(srv, stt, sr);
+            let rv = self.user_call(setter.ll_name, vec![this, stored], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            return Ok(Some((if u.prefix { next } else { old }, wr)));
+        }
+        if let Some(c) = self.class_value(&m.object)
+            && self.a.static_field(&c, prop).is_none()
+            && let Some(st) = self.a.static_accessor(&c, prop, true)
+            && let Some(g) = self.a.static_accessor(&c, prop, false)
+        {
+            let rv = self.user_call(g.ll_name.clone(), Vec::new(), g.ret.clone(), g.ret_repr);
+            let old = self.materialise(rv, g.ret.clone(), g.ret_repr);
+            let (old, next) = self.update_number(u, old, &g.ret, g.ret_repr, wr)?;
+            let want = st.params.first().cloned().unwrap_or(Ty::Num);
+            let pr = st.param_repr.first().copied().unwrap_or(Repr::F64);
+            let (srv, stt, sr) = self.convert(RValue::Use(next.clone()), Ty::Num, wr, &want, pr);
+            let stored = self.materialise(srv, stt, sr);
+            let rv = self.user_call(st.ll_name, vec![stored], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            return Ok(Some((if u.prefix { next } else { old }, wr)));
+        }
+        let Some(Ty::Class(cname)) = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone()) else {
+            return Ok(None);
+        };
+        let Some(st) = self.a.classes.get(&cname).and_then(|c| c.setters.get(prop)).cloned() else {
+            return Ok(None);
+        };
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let recv = self.materialise(orv, ot.clone(), or_);
+        let (rv, gt, gr) = self.member_on((recv.clone(), ot, or_), prop, m.node_id(), m.span)?;
+        let old = self.materialise(rv, gt.clone(), gr);
+        let (old, next) = self.update_number(u, old, &gt, gr, wr)?;
+        let want = st.params.first().cloned().unwrap_or(Ty::Num);
+        let pr = st.param_repr.first().copied().unwrap_or(Repr::F64);
+        let (srv, stt, sr) = self.convert(RValue::Use(next.clone()), Ty::Num, wr, &want, pr);
+        let stored = self.materialise(srv, stt, sr);
+        let member = crate::infer::VSlot::Set(prop.to_string());
+        let rv = match self.virtual_slot(&cname, &member) {
+            Some(slot) => self.call_with(
+                Callee::Virtual { recv: recv.clone(), class: cname.clone(), slot },
+                vec![recv, stored],
+                Ty::Void,
+                Repr::Int,
+            ),
+            None => {
+                let sym = self.exact_impl(&cname, &member).unwrap_or_else(|| st.ll_name.clone());
+                self.user_call(sym, vec![recv, stored], Ty::Void, Repr::Int)
+            }
+        };
+        self.emit(StmtKind::Eval(rv));
+        Ok(Some((if u.prefix { next } else { old }, wr)))
     }
 
     /// Updates operate on the numeric value, independently of how the target

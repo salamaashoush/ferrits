@@ -319,6 +319,30 @@ char *ts_array_ensure(TsArray *a, int64_t index) {
   return a->data;
 }
 
+// `a.length = n`. Growing is what a store past the end does, padding and
+// all; shrinking releases what each cut-off slot held, as popping it would.
+// The length is set first, so a release that reaches back into this array
+// finds it already short. Anything but a whole number below 2^32 is the
+// `RangeError` node throws.
+void ts_array_set_length(TsArray *a, double n) {
+  if (!(n >= 0 && n <= 4294967295.0 && n == (double)(int64_t)n))
+    tsi_throw_named("RangeError", "Invalid array length");
+  int64_t want = (int64_t)n, had = a->len;
+  if (want > had) {
+    ts_array_ensure(a, want - 1);
+    return;
+  }
+  a->len = want;
+  if (!a->eops || !a->eops->drop) return;
+  void (*drop)(void *) = a->eops->drop;
+  for (int64_t i = want; i < had; i++) {
+    char *at = a->data + i * a->elem_size;
+    void *e = ts_load_ptr(at);
+    memset(at, 0, (size_t)a->elem_size);
+    drop(e);
+  }
+}
+
 void tsi_array_reserve(TsArray *a, int64_t want) {
   if (want > a->cap) grow_to(a, want);
 }
