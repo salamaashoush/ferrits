@@ -777,13 +777,17 @@ unswitch pass in `crates/tsllvm/src/inline/unswitch.rs` versions such a loop:
 before it starts, a test that the array is there and longer than the mask
 chooses a copy in which each test of that index is answered, whichever form it
 took, the trap under `--unchecked-index` or the `undefined` arm otherwise.
-Only a loop that cannot change the array's length is versioned: a call could
-reach the array, and a store through an index can grow one. The array is a
-local or a module binding the loop does not write, and the test that it is
-there comes first because a function may run before the module has made it.
-`benchmarks/core/array_reads.ts` went from 104.6M instructions to 58.2M, and
+Only a copy that cannot change the array's length is taken, which is a copy
+with no call left in it: a call could reach the array. A store at the masked
+index grows the array only through the call behind its own test, and that test
+is answered in the copy, so `ring[i & 63] = p` is versioned with the reads.
+The array is a local or a module binding the loop does not write, and the test
+that it is there comes first because a function may run before the module has
+made it. `benchmarks/core/array_reads.ts` went from 104.6M instructions to
+58.2M and `dispatch/alloc` from 1.80G to 1.65G, and
 `tests/conformance/masked_index.ts` covers a shorter array, an empty one, a
-typed array, a loop that grows its array and one run before its array exists.
+typed array, stores into both lengths, a loop that grows its array by a call
+and one run before its array exists.
 
 ### A typed array's length written as a name
 
