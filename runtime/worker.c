@@ -202,6 +202,8 @@ typedef struct TsMessage {
   // is on two lists at once, the receiving loop's completion queue and the
   // inbox below, and this is how the two consumers agree which of them got it.
   int32_t taken;
+  // The pending list before the worker has a loop, and the held list once a
+  // message has reached an end that has not started: never both at once.
   struct TsMessage *qnext;
   // The inbox is doubly linked, because the synchronous take unlinks from the
   // middle: a program may drain one message while several are waiting.
@@ -318,6 +320,19 @@ struct TsWorker {
   // gives one back: a worklet node's port lives exactly as long as the
   // context that made it keeps the program up, which that context holds.
   int32_t owned;
+  // Whether each end hands a message to its listeners as it arrives, by side.
+  // A `MessagePort` starts when it gains a `message` listener or is asked to
+  // `start()`, and stops again when it loses the last one; until then what
+  // reaches it waits in `held`, in order, which is node's port and the
+  // standard's port message queue. A worker's own handle is started from the
+  // first: node re-emits its port's messages from a listener of its own, so
+  // one with no listener of the program's is dropped there. Each touched only
+  // on its end's thread.
+  int32_t started[2];
+  TsMessage *held[2], *held_tail[2];
+  // How many `MessagePort` values name each end, which is how an end nobody
+  // can start lets go of what it holds. Each touched only on its end's thread.
+  int32_t ports[2];
 
   // What the worker threw that nothing caught, made on its thread and handed
   // to the parent's. An `Error` copied into the parent's layout, or the text
@@ -441,10 +456,16 @@ void ts_port_dup(void *p) {
   if (port) tsi_rc_dup(&port->rc);
 }
 
+static void held_free(TsWorker *w, int32_t side);
+
 void ts_port_drop(void *p) {
   TsPort *port = p;
   if (!port || !tsi_rc_release(&port->rc)) return;
-  worker_release(port->w);
+  TsWorker *w = port->w;
+  // Nothing can start this end any more, and what it holds holds the
+  // conversation, so it goes with the last port.
+  if (--w->ports[port->side] == 0) held_free(w, port->side);
+  worker_release(w);
   ts_free(port, (int64_t)sizeof(TsPort));
 }
 
@@ -461,6 +482,7 @@ static TsPort *port_new(TsWorker *w, int32_t side) {
   port->kind = TS_OBJ_PORT;
   port->w = w;
   port->side = side;
+  w->ports[side]++;
   worker_dup(w);
   return port;
 }
@@ -570,6 +592,7 @@ static void port_closing(TsWorker *w, int32_t side, int32_t tell_other);
 static void end_closed(TsWorker *w, int32_t side) {
   __atomic_store_n(&w->closed[side], 1, __ATOMIC_RELAXED);
   w->told[side] = 1;
+  held_free(w, side);
   if (w->holds[side]) {
     TsQueue *q = queue_at(w, side);
     if (q) tsi_pool_hold(q, -1);
@@ -627,9 +650,65 @@ static void deliver_to(void *p) {
 // threw.
 static void delivery_done(void *p) { worker_release(((Delivery *)p)->w); }
 
+static bool carries_value(int32_t kind) {
+  return kind == TS_MSG_VALUE || kind == TS_MSG_STR || kind == TS_MSG_OBJ || kind == TS_MSG_BOOL;
+}
+
+// A message for an end that has not started, kept whole: it stays on the
+// inbox, so `receiveMessageOnPort` can still take it, and goes back on the
+// loop when the end starts.
+static bool held_push(TsWorker *w, TsMessage *m) {
+  int32_t to = m->to;
+  if (w->started[to] || w->told[to] || !carries_value(m->kind)) return false;
+  if (inbox_wanted) {
+    pthread_mutex_lock(&w->lock);
+    int32_t taken = m->taken;
+    pthread_mutex_unlock(&w->lock);
+    if (taken) return false;
+  }
+  m->qnext = NULL;
+  if (w->held_tail[to]) w->held_tail[to]->qnext = m;
+  else w->held[to] = m;
+  w->held_tail[to] = m;
+  return true;
+}
+
+// An end starting, on its own thread: what it held goes back on its loop, in
+// the order it arrived, to be delivered in turns of its own as node's are.
+static void port_started(TsWorker *w, int32_t side) {
+  if (w->started[side]) return;
+  w->started[side] = 1;
+  TsMessage *m = w->held[side];
+  w->held[side] = w->held_tail[side] = NULL;
+  TsQueue *q = queue_at(w, side);
+  while (m) {
+    TsMessage *next = m->qnext;
+    m->qnext = NULL;
+    if (q) tsi_pool_post(q, &m->work);
+    else free_message(m);
+    m = next;
+  }
+}
+
+static void held_free(TsWorker *w, int32_t side) {
+  TsMessage *m = w->held[side];
+  w->held[side] = w->held_tail[side] = NULL;
+  while (m) {
+    TsMessage *next = m->qnext;
+    if (inbox_wanted) {
+      pthread_mutex_lock(&w->lock);
+      inbox_unlink(w, m);
+      pthread_mutex_unlock(&w->lock);
+    }
+    free_message(m);
+    m = next;
+  }
+}
+
 static void deliver(TsWork *work) {
   TsMessage *m = (TsMessage *)work;
   TsWorker *w = m->w;
+  if (held_push(w, m)) return;
   int32_t taken = 0;
   if (inbox_wanted) {
     pthread_mutex_lock(&w->lock);
@@ -904,6 +983,7 @@ void *ts_worker_start(TsWorkerEntry entry, TsWorkerEntry end, TsBuffer *data,
   w->kind = TS_OBJ_WORKER;
   w->entry = entry;
   w->end = end;
+  w->started[TS_END_HOST] = 1;
   // A reference of the worker's own, taken here rather than handed over: the
   // argument is an ordinary borrow at the call, so the parent releases its
   // binding at whatever turns out to be its last use, and that is
@@ -1108,6 +1188,8 @@ static void port_listen(TsPort *port, void *cb, int32_t mode, int32_t shape) {
   // `parentPort.on("message", ...)` would run out of work at the end of its
   // first turn and exit before the first message arrived.
   port_hold(w, side, has && !had, !has && had);
+  if (has && !had) port_started(w, side);
+  else if (!has && had) w->started[side] = 0;
 }
 
 void ts_port_on_message(void *p, void *cb, double mode, const TsElemOps *ops) {
@@ -1199,13 +1281,14 @@ void ts_port_close(void *p) {
   port_closing(w, port->side, 1);
 }
 
-// `start`, which node's `MessagePort` has for the half of the standard's port
-// that `on("message")` already does here: registering a listener is what
-// begins the flow, so this is the hold and nothing else.
+// `start`, which begins delivery on a port no listener has started and takes
+// the hold a listener would, so a port that has been `unref`d and then started
+// is one the loop stays up for.
 void ts_port_start(void *p) {
   TsPort *port = p;
   port->w->port_unrefed = 0;
   port_hold(port->w, port->side, 1, 0);
+  port_started(port->w, port->side);
 }
 
 // The first message on this end's inbox that nobody has taken, or null.
