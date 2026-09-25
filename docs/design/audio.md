@@ -172,10 +172,12 @@ transform and keeps the first 480, which is not what the standard says and is
 what a page answers. A stream naming the resilience tools or an
 error-protection configuration fails, and so does a low-delay frame asking
 for LTP, which ends the decode there with what came before it, as Chrome's
-does. `tests/audio/decode_er_aac.ts` holds five files to Chrome, and on
-ISO/IEC 14496-26's ER LC and LD streams the two agree to 2e-7. ER AAC ELD is
-refused by name: its windows are the standard's own coefficients rather than
-a formula.
+does. ELD drops the window, pulse and gain control fields, always shares a
+pair's window, and overlaps four frames through a window the standard gives
+as coefficients, `runtime/audio_aac_eld.h`; low-delay SBR is what FFmpeg does
+not decode, and fails. `tests/audio/decode_er_aac.ts` holds eight files to
+Chrome, and on ISO/IEC 14496-26's ER LC, LD and ELD streams the two agree to
+3e-7.
 
 HE-AAC and HE-AAC v2 are spectral band replication and parametric stereo
 over that core, again with FFmpeg's choices. The QMF banks are DCT-IVs in
@@ -412,15 +414,14 @@ every automation, `GainNode`,
 `PannerNode` with both models and the listener, the destination,
 `ScriptProcessorNode`, and `decodeAudioData` over WAV, FLAC, MP3, Ogg Vorbis,
 Ogg Opus, AAC in ADTS, and Matroska, WebM, MP4 and QuickTime with each codec a
-page decodes from them but ER AAC ELD.
+page decodes from them.
 
 A `ScriptProcessorNode` is Chrome's double buffer: the program's event is
 told on the loop when a buffer fills, an offline render waits for its
 answer and a realtime one does not, and the node is silent and says
 nothing unless the destination pulls it, which is Chrome's too.
 
-Next: ER AAC ELD, which rejects with a message naming it until then. The
-media element
+Every format a page decodes is built. The media element
 and media stream
 nodes need an element and a stream this runtime does not have. The IDL
 coverage check owns an interface once all of it is built, so its list is
