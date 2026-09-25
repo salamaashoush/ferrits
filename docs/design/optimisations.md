@@ -767,6 +767,24 @@ both copies. `tests/conformance/loop_guards.ts` is thirteen shapes, including
 the ones that must not be guarded at all, and it is checked in both index
 modes.
 
+### A masked index is tested once
+
+`a[i & mask]` is the ring buffer's and the hash table's read, and no loop
+bound says anything about it. What does is the mask: `x & mask` for a mask
+whose 32-bit form is not negative is never below zero and never past the mask,
+so an array longer than the mask holds every index the loop can make. The
+unswitch pass in `crates/tsllvm/src/inline/unswitch.rs` versions such a loop:
+before it starts, a test that the array is there and longer than the mask
+chooses a copy in which each test of that index is answered, whichever form it
+took, the trap under `--unchecked-index` or the `undefined` arm otherwise.
+Only a loop that cannot change the array's length is versioned: a call could
+reach the array, and a store through an index can grow one. The array is a
+local or a module binding the loop does not write, and the test that it is
+there comes first because a function may run before the module has made it.
+`benchmarks/core/array_reads.ts` went from 104.6M instructions to 58.2M, and
+`tests/conformance/masked_index.ts` covers a shorter array, an empty one, a
+typed array, a loop that grows its array and one run before its array exists.
+
 ### A typed array's length written as a name
 
 The pattern above wants the test to be `i < a.length`, and a numeric kernel
