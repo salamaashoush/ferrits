@@ -54,7 +54,7 @@ typedef struct {
 
 // Formats a page decodes that this does not yet, told apart so the
 // rejection can say which. The TypeScript side's `UNBUILT` is this list.
-static const char *const UNBUILT[] = {NULL, "QuickTime audio in Matroska", "ER AAC"};
+static const char *const UNBUILT[] = {NULL, "QuickTime audio in Matroska", "ER AAC ELD"};
 enum { UNBUILT_NONE = 0, UNBUILT_QUICKTIME = 1 };
 
 static int32_t unbuilt_named(const char *name) {

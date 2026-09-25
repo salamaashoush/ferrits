@@ -230,7 +230,7 @@ const EVENT_REGISTERED = 10;
 const EVENT_PROCESSORDONE = 11;
 
 // `runtime/audio_decode.c`'s list of the same name, index for index.
-const UNBUILT: (string | undefined)[] = [undefined, "QuickTime audio in Matroska", "ER AAC"];
+const UNBUILT: (string | undefined)[] = [undefined, "QuickTime audio in Matroska", "ER AAC ELD"];
 
 const STATE_SUSPENDED = 0;
 const STATE_RUNNING = 1;

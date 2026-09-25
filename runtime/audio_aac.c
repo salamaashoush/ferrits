@@ -21,7 +21,8 @@
 
 #pragma STDC FP_CONTRACT OFF
 
-enum { AOT_MAIN = 1, AOT_LC = 2, AOT_SSR = 3, AOT_LTP = 4, AOT_SBR = 5, AOT_PS = 29 };
+enum { AOT_MAIN = 1, AOT_LC = 2, AOT_SSR = 3, AOT_LTP = 4, AOT_SBR = 5, AOT_ER_LC = 17, AOT_ER_LTP = 19, AOT_ER_LD = 23,
+       AOT_PS = 29, AOT_ER_ELD = 39 };
 enum { EL_SCE, EL_CPE, EL_CCE, EL_LFE, EL_DSE, EL_PCE, EL_FIL, EL_END };
 enum { ONLY_LONG, LONG_START, EIGHT_SHORT, LONG_STOP };
 enum { BAND_ZERO = 0, BAND_ESCAPE = 11, BAND_RESERVED = 12, BAND_NOISE = 13, BAND_INTENSITY2 = 14, BAND_INTENSITY = 15 };
@@ -178,6 +179,34 @@ static const uint8_t PREDICTED_BANDS[13] = {33, 33, 38, 40, 40, 40, 41, 41, 37, 
 enum { LTP_BANDS = 40 };
 static const float LTP_COEFS[8] = {0.570829f, 0.696616f, 0.813004f, 0.911304f, 0.984900f, 1.067894f, 1.194601f, 1.369533f};
 
+// The low-delay coder's bands for its 512- and 480-sample frames, defined
+// only at the five rates from 48 kHz down to 22.05 kHz it runs at.
+static const uint16_t SWB_LD512_48[] = {0,   4,   8,   12,  16,  20,  24,  28,  32,  36,  40,  44,  48,
+                                        52,  56,  60,  68,  76,  84,  92,  100, 112, 124, 136, 148, 164,
+                                        184, 208, 236, 268, 300, 332, 364, 396, 428, 460, 512};
+static const uint16_t SWB_LD512_32[] = {0,   4,   8,   12,  16,  20,  24,  28,  32,  36,  40,  44,  48,
+                                        52,  56,  64,  72,  80,  88,  96,  108, 120, 132, 144, 160, 176,
+                                        192, 212, 236, 260, 288, 320, 352, 384, 416, 448, 480, 512};
+static const uint16_t SWB_LD512_24[] = {0,   4,   8,   12,  16,  20,  24,  28,  32,  36,  40,
+                                        44,  52,  60,  68,  80,  92,  104, 120, 140, 164, 192,
+                                        224, 256, 288, 320, 352, 384, 416, 448, 480, 512};
+static const uint16_t SWB_LD480_48[] = {0,   4,   8,   12,  16,  20,  24,  28,  32,  36,  40,  44,
+                                        48,  52,  56,  64,  72,  80,  88,  96,  108, 120, 132, 144,
+                                        156, 172, 188, 212, 240, 272, 304, 336, 368, 400, 432, 480};
+static const uint16_t SWB_LD480_32[] = {0,   4,   8,   12,  16,  20,  24,  28,  32,  36,  40,  44,  48,
+                                        52,  56,  60,  64,  72,  80,  88,  96,  104, 112, 124, 136, 148,
+                                        164, 180, 200, 224, 256, 288, 320, 352, 384, 416, 448, 480};
+static const uint16_t SWB_LD480_24[] = {0,   4,   8,   12,  16,  20,  24,  28,  32,  36,  40,
+                                        44,  52,  60,  68,  80,  92,  104, 120, 140, 164, 192,
+                                        224, 256, 288, 320, 352, 384, 416, 448, 480};
+// [480][rate index - 3]
+static const uint16_t *const SWB_LD[2][5] = {
+    {SWB_LD512_48, SWB_LD512_48, SWB_LD512_32, SWB_LD512_24, SWB_LD512_24},
+    {SWB_LD480_48, SWB_LD480_48, SWB_LD480_32, SWB_LD480_24, SWB_LD480_24},
+};
+static const uint8_t SWB_LD_COUNT[2][5] = {{36, 36, 37, 31, 31}, {35, 35, 37, 30, 30}};
+static const uint8_t TNS_BANDS_LD[2][5] = {{31, 32, 37, 31, 31}, {31, 32, 37, 30, 30}};
+
 // ---- tables computed once ---------------------------------------------------------------------------
 
 enum { POW43 = 8192 };
@@ -236,6 +265,10 @@ static const float TNS_COEF[2][2][16] = {
     },
 };
 static Framing FRAMINGS[2];
+// The low-delay coder's transform, 512 whatever its frame's length, as
+// FFmpeg's is, and its window; its low-overlap window is the short one.
+static Imdct LD_TRANSFORM;
+static float SINE_512[512];
 // LTP's forward MDCT, as a DCT-IV at the standard's scale for samples the
 // sixteen-bit range would hold.
 static Imdct LTP_MDCT;
@@ -243,9 +276,9 @@ static Imdct LTP_MDCT;
 // standard's arithmetic assumes, times two and negated as FFmpeg folds it,
 // and the synthesis back down by 64 and that scale.
 static Imdct QMF_ANALYSIS, QMF_SYNTHESIS;
-static Fft FFT_512, FFT_480, FFT_64, FFT_60, FFT_32;
+static Fft FFT_512, FFT_480, FFT_256, FFT_64, FFT_60, FFT_32;
 // The FFTs' twiddles and the DCT-IVs' rotations, each taken once.
-enum { TRANSFORM_POOL = 9216 };
+enum { TRANSFORM_POOL = 11264 };
 static float TRANSFORM_FLOATS[TRANSFORM_POOL];
 static int32_t transform_used;
 static bool TABLES_OK;
@@ -288,6 +321,7 @@ static const Fft *fft_for(int32_t n) {
   switch (n) {
     case 512: return &FFT_512;
     case 480: return &FFT_480;
+    case 256: return &FFT_256;
     case 64: return &FFT_64;
     case 60: return &FFT_60;
     default: return &FFT_32;
@@ -367,9 +401,10 @@ static bool framing_build(Framing *f, int32_t n) {
 static void tables_build(void) {
   for (int32_t i = 0; i < POW43; i++) POW43_TABLE[i] = (float)(i * cbrt((double)i));
   for (int32_t i = 0; i < 512; i++) POW2_QUARTER[i] = (float)exp2((i - 200) / 4.0);
-  const bool transforms = fft_plan(&FFT_512, 512) && fft_plan(&FFT_480, 480) && fft_plan(&FFT_64, 64) &&
-                          fft_plan(&FFT_60, 60) && fft_plan(&FFT_32, 32) && framing_build(&FRAMINGS[0], 1024) &&
-                          framing_build(&FRAMINGS[1], 960) && dct4_plan(&LTP_MDCT, 1024, 2.0 * 32768.0) &&
+  const bool transforms = fft_plan(&FFT_512, 512) && fft_plan(&FFT_480, 480) && fft_plan(&FFT_256, 256) &&
+                          fft_plan(&FFT_64, 64) && fft_plan(&FFT_60, 60) && fft_plan(&FFT_32, 32) &&
+                          framing_build(&FRAMINGS[0], 1024) && framing_build(&FRAMINGS[1], 960) &&
+                          imdct_plan(&LD_TRANSFORM, 512) && dct4_plan(&LTP_MDCT, 1024, 2.0 * 32768.0) &&
                           dct4_plan(&QMF_ANALYSIS, 64, -2.0 * 32768.0) &&
                           dct4_plan(&QMF_SYNTHESIS, 64, 1.0 / (64.0 * 32768.0));
   static const uint32_t *const SPECTRUM[11] = {SPECTRUM_1, SPECTRUM_2, SPECTRUM_3, SPECTRUM_4,  SPECTRUM_5, SPECTRUM_6,
@@ -399,6 +434,7 @@ static void tables_build(void) {
   SBR_WINDOW[384] = -SBR_WINDOW[384];
   SBR_WINDOW[512] = -SBR_WINDOW[512];
   for (int32_t i = 0; i < 320; i++) SBR_WINDOW_HALF_RATE[i] = SBR_WINDOW[2 * i];
+  for (int32_t i = 0; i < 512; i++) SINE_512[i] = (float)sin(M_PI / 1024.0 * (i + 0.5));
   TABLES_OK = transforms && used <= SLOT_POOL;
 }
 
@@ -847,6 +883,11 @@ struct AacDecoder {
   float mdct[1024];
   int32_t frame_samples;
   const char *unbuilt;
+  // The error-resilient syntax, whose frames carry the configuration's
+  // elements in its order with no element ids and TNS after gain control,
+  // and the low-delay coder, 512 or 480 samples a frame.
+  bool er;
+  int32_t ld;
 };
 
 // ---- configuration ----------------------------------------------------------------------------------
@@ -1038,28 +1079,30 @@ static bool layout_apply(AacDecoder *d, const Placed *given, int32_t count) {
 static const int8_t TAGS_PER_CONFIG[16] = {0, 1, 1, 2, 3, 3, 4, 5, 0, 0, 0, 5, 5, 16, 5, 0};
 
 // Table 1.19's layouts, with 7 read as the 7.1 encoders write rather than
-// the wide front the standard says, as FFmpeg reads it.
+// the wide front the standard says, as FFmpeg reads it. Each is in the order
+// a frame carries its elements, which an error-resilient frame relies on.
+static const Placed LAYOUTS[15][16] = {
+    [1] = {{EL_SCE, 0, POS_FRONT}},
+    [2] = {{EL_CPE, 0, POS_FRONT}},
+    [3] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}},
+    [4] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_SCE, 1, POS_BACK}},
+    [5] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}},
+    [6] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}, {EL_LFE, 0, POS_LFE}},
+    [7] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}, {EL_CPE, 2, POS_BACK},
+           {EL_LFE, 0, POS_LFE}},
+    [11] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}, {EL_SCE, 1, POS_BACK},
+            {EL_LFE, 0, POS_LFE}},
+    [12] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}, {EL_CPE, 2, POS_BACK},
+            {EL_LFE, 0, POS_LFE}},
+    [13] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_FRONT}, {EL_CPE, 2, POS_BACK},
+            {EL_CPE, 3, POS_BACK},   {EL_SCE, 1, POS_BACK},  {EL_LFE, 0, POS_LFE},   {EL_LFE, 1, POS_LFE},
+            {EL_SCE, 2, POS_FRONT},  {EL_CPE, 4, POS_FRONT}, {EL_CPE, 5, POS_SIDE},  {EL_SCE, 3, POS_SIDE},
+            {EL_CPE, 6, POS_BACK},   {EL_SCE, 4, POS_BACK},  {EL_SCE, 5, POS_FRONT}, {EL_CPE, 7, POS_FRONT}},
+    [14] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}, {EL_LFE, 0, POS_LFE},
+            {EL_CPE, 2, POS_FRONT}},
+};
+
 static bool layout_for_config(AacDecoder *d, int32_t config) {
-  static const Placed LAYOUTS[15][16] = {
-      [1] = {{EL_SCE, 0, POS_FRONT}},
-      [2] = {{EL_CPE, 0, POS_FRONT}},
-      [3] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}},
-      [4] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_SCE, 1, POS_BACK}},
-      [5] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}},
-      [6] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}, {EL_LFE, 0, POS_LFE}},
-      [7] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}, {EL_CPE, 2, POS_BACK},
-             {EL_LFE, 0, POS_LFE}},
-      [11] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}, {EL_SCE, 1, POS_BACK},
-              {EL_LFE, 0, POS_LFE}},
-      [12] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}, {EL_CPE, 2, POS_BACK},
-              {EL_LFE, 0, POS_LFE}},
-      [13] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_FRONT}, {EL_CPE, 2, POS_BACK},
-              {EL_CPE, 3, POS_BACK},   {EL_SCE, 1, POS_BACK},  {EL_LFE, 0, POS_LFE},   {EL_LFE, 1, POS_LFE},
-              {EL_SCE, 2, POS_FRONT},  {EL_CPE, 4, POS_FRONT}, {EL_CPE, 5, POS_SIDE},  {EL_SCE, 3, POS_SIDE},
-              {EL_CPE, 6, POS_BACK},   {EL_SCE, 4, POS_BACK},  {EL_SCE, 5, POS_FRONT}, {EL_CPE, 7, POS_FRONT}},
-      [14] = {{EL_SCE, 0, POS_FRONT}, {EL_CPE, 0, POS_FRONT}, {EL_CPE, 1, POS_BACK}, {EL_LFE, 0, POS_LFE},
-              {EL_CPE, 2, POS_FRONT}},
-  };
   if (config < 1 || config > 14 || !TAGS_PER_CONFIG[config]) return false;
   d->channel_config = config;
   return layout_apply(d, LAYOUTS[config], TAGS_PER_CONFIG[config]);
@@ -1257,12 +1300,14 @@ static bool config_read(AacDecoder *d, const uint8_t *p, size_t len) {
     d->ext_rate = rate_read(&b, &index);
     d->object_type = object_type_read(&b);
   }
-  if (d->object_type == 17 || d->object_type == 19 || d->object_type == 23 || d->object_type == 39) {
-    d->unbuilt = "ER AAC";
+  if (d->object_type == AOT_ER_ELD) {
+    d->unbuilt = "ER AAC ELD";
     return false;
   }
-  if (d->object_type < AOT_MAIN || d->object_type > AOT_LTP) return false;
+  d->er = d->object_type == AOT_ER_LC || d->object_type == AOT_ER_LD;
+  if ((d->object_type < AOT_MAIN || d->object_type > AOT_LTP) && !d->er) return false;
   if (d->rate_index > 12) return false;
+  if (d->object_type == AOT_ER_LD && (d->rate_index < 3 || d->rate_index > 7)) return false;
   const int64_t general = b.at;
   bits_bit(&b);
   while (!explicit && bits_left(&b) > 15) {
@@ -1282,9 +1327,11 @@ static bool config_read(AacDecoder *d, const uint8_t *p, size_t len) {
   if (!d->sbr) d->ps = 0;
   if ((d->ps == -1 && d->object_type != AOT_LC) || CONFIG_CHANNELS[config] > 1) d->ps = 0;
   b.at = general;
-  d->framing = &FRAMINGS[bits_bit(&b)];
+  const bool short_frames = bits_bit(&b);
+  d->framing = &FRAMINGS[short_frames];
+  d->ld = d->object_type == AOT_ER_LD ? short_frames ? 480 : 512 : 0;
   if (bits_bit(&b)) bits_get(&b, 14);
-  bits_bit(&b);
+  const bool extension = bits_bit(&b);
   Placed layout[MAX_LAYOUT];
   int32_t tags;
   if (config == 0) {
@@ -1303,6 +1350,15 @@ static bool config_read(AacDecoder *d, const uint8_t *p, size_t len) {
   } else if (!layout_for_config(d, config)) {
     return false;
   }
+  // The error-resilience tools and an error-protection configuration are
+  // what FFmpeg does not decode, and a stream naming one fails there.
+  if (d->er) {
+    if (extension) {
+      if (bits_get(&b, 3)) return false;
+      bits_bit(&b);
+    }
+    if (bits_get(&b, 2)) return false;
+  }
   d->configured = true;
   return bits_left(&b) >= 0;
 }
@@ -1320,6 +1376,12 @@ static bool ics_info_read(AacDecoder *d, Bits *b, Ics *ics) {
   bits_bit(b);
   ics->window_sequence[1] = ics->window_sequence[0];
   ics->window_sequence[0] = (uint8_t)bits_get(b, 2);
+  // The low-delay coder has one window, and its shape bit picks the
+  // low-overlap one.
+  if (d->ld && ics->window_sequence[0] != ONLY_LONG) {
+    ics->window_sequence[0] = ONLY_LONG;
+    return false;
+  }
   ics->kbd[1] = ics->kbd[0];
   ics->kbd[0] = bits_bit(b);
   ics->groups = 1;
@@ -1342,14 +1404,23 @@ static bool ics_info_read(AacDecoder *d, Bits *b, Ics *ics) {
   } else {
     ics->max_sfb = (uint8_t)bits_get(b, 6);
     ics->num_windows = 1;
-    ics->swb = d->framing->swb_long[d->rate_index];
-    ics->num_swb = d->framing->long_count[d->rate_index];
-    ics->tns_bands = TNS_BANDS_LONG[d->rate_index];
+    if (d->ld) {
+      const int32_t short_frames = d->ld == 480, r = d->rate_index - 3;
+      ics->swb = SWB_LD[short_frames][r];
+      ics->num_swb = SWB_LD_COUNT[short_frames][r];
+      ics->tns_bands = TNS_BANDS_LD[short_frames][r];
+    } else {
+      ics->swb = d->framing->swb_long[d->rate_index];
+      ics->num_swb = d->framing->long_count[d->rate_index];
+      ics->tns_bands = TNS_BANDS_LONG[d->rate_index];
+    }
     ics->predictor = bits_bit(b);
     ics->reset_group = 0;
     if (ics->predictor) {
-      // Prediction is Main's and LTP's, and an LC stream carrying it fails.
-      if (d->object_type == AOT_LC) return false;
+      // Prediction is Main's and LTP's, and an LC stream carrying it fails;
+      // FFmpeg has not built LTP for the low-delay coder, and a frame that
+      // asks for it fails there too.
+      if (d->object_type == AOT_LC || d->object_type == AOT_ER_LC || d->ld) return false;
       if (d->object_type == AOT_MAIN) {
         if (bits_bit(b)) {
           ics->reset_group = (uint8_t)bits_get(b, 5);
@@ -1699,11 +1770,16 @@ static bool ics_read(AacDecoder *d, Bits *b, Channel *c, bool common_window) {
     if (c->ics.window_sequence[0] == EIGHT_SHORT || !pulses_read(b, &c->ics, &pulses)) return false;
   }
   c->tns_present = bits_bit(b);
-  if (c->tns_present && !tns_read(d, b, c)) {
+  if (c->tns_present && !d->er && !tns_read(d, b, c)) {
     c->tns_present = false;
     return false;
   }
   if (bits_bit(b)) gain_control_skip(b, &c->ics);
+  // The error-resilient syntax moves TNS's data after gain control's.
+  if (c->tns_present && d->er && !tns_read(d, b, c)) {
+    c->tns_present = false;
+    return false;
+  }
   if (!spectrum_read(d, b, c, pulse ? &pulses : NULL)) return false;
   if (d->object_type == AOT_MAIN && !common_window) prediction_apply(d, c);
   return true;
@@ -1995,6 +2071,23 @@ static void filter_bank(const Framing *f, Channel *c, float *buf) {
   } else {
     memcpy(saved, buf + n2, (size_t)n2 * sizeof(float));
   }
+}
+
+// The low-delay coder's: one 512-point transform, a sine window over its
+// whole half, or the low-overlap window where the last frame's shape bit
+// said so, which puts a 128-point sine in the middle of flat edges. A
+// 480-sample frame goes through the same 512-point transform, which is what
+// FFmpeg does with one, and keeps the first 480 samples of its output.
+static void filter_bank_ld(Channel *c, float *buf) {
+  imdct_half(&LD_TRANSFORM, buf, c->coef);
+  if (c->ics.kbd[1]) {
+    memcpy(c->out, c->saved, 192 * sizeof(float));
+    overlap(c->out + 192, c->saved + 192, buf, FRAMINGS[0].sine_short, 64);
+    memcpy(c->out + 320, buf + 64, 192 * sizeof(float));
+  } else {
+    overlap(c->out, c->saved, buf, SINE_512, 256);
+  }
+  memcpy(c->saved, buf + 256, 256 * sizeof(float));
 }
 
 // ---- LTP --------------------------------------------------------------------------------------------
@@ -4233,6 +4326,8 @@ static bool dse_skip(Bits *b) {
   return fill_skip(b, count);
 }
 
+static void frame_finish(AacDecoder *d);
+
 static bool block_decode(AacDecoder *d, Bits *b) {
   const int64_t frame_start = b->at;
   bool audio = false, pce = false;
@@ -4294,8 +4389,37 @@ static bool block_decode(AacDecoder *d, Bits *b) {
     if (bits_left(b) < 3) return false;
   }
   if (!audio) return true;
+  frame_finish(d);
+  return true;
+}
+
+// Section 4.5.2.1.1's error-resilient frame: the configuration's elements
+// in its order, each with its instance tag and none of the others a raw
+// block may hold. FFmpeg reads the indexed configurations up to 7, and 11
+// and 12.
+static bool er_block_decode(AacDecoder *d, Bits *b) {
+  const int32_t config = d->channel_config;
+  if (config < 1 || (config >= 8 && config < 11) || config >= 13) return false;
+  d->mapped = 0;
+  for (int32_t i = 0; i < TAGS_PER_CONFIG[config]; i++) {
+    const Placed *p = &LAYOUTS[config][i];
+    Element *e = element_for(d, p->type, p->tag);
+    if (!e) return false;
+    bits_get(b, 4);
+    const bool ok = p->type == EL_CPE ? cpe_read(d, b, e) : ics_read(d, b, &e->ch[0], false);
+    if (!ok) return false;
+    e->present = true;
+  }
+  frame_finish(d);
+  return true;
+}
+
+// The tools that run on a whole frame's spectra, the filter banks, SBR and
+// coupling after them, in FFmpeg's order: elements by type from the LFE
+// down and by index within one.
+static void frame_finish(AacDecoder *d) {
   const int32_t doubled = d->sbr == 1 && d->ext_rate > d->rate;
-  d->frame_samples = d->framing->n << doubled;
+  d->frame_samples = (d->ld ? d->ld : d->framing->n) << doubled;
   d->out_rate = d->rate << doubled;
   d->locked = true;
   for (int32_t type = EL_LFE; type >= EL_SCE; type--)
@@ -4312,6 +4436,10 @@ static bool block_decode(AacDecoder *d, Bits *b) {
       if (type <= EL_CPE) couple(d, e, type, index, COUPLE_AFTER_TNS);
       if (type != EL_CCE || e->coupling.point == COUPLE_AFTER_IMDCT) {
         for (int32_t c = 0; c < (type == EL_CPE ? 2 : 1); c++) {
+          if (d->ld) {
+            filter_bank_ld(&e->ch[c], d->mdct);
+            continue;
+          }
           filter_bank(d->framing, &e->ch[c], d->mdct);
           if (d->object_type == AOT_LTP) ltp_update(&e->ch[c], d->mdct);
         }
@@ -4320,7 +4448,6 @@ static bool block_decode(AacDecoder *d, Bits *b) {
       if (type <= EL_CCE) couple(d, e, type, index, COUPLE_AFTER_IMDCT);
       e->present = false;
     }
-  return true;
 }
 
 static bool adts_read(AacDecoder *d, Bits *b) {
@@ -4416,11 +4543,11 @@ int32_t tsi_aac_decode(AacDecoder *d, const uint8_t *packet, size_t len) {
   if (d->unbuilt) return -1;
   Bits b;
   bits_init(&b, packet, len);
-  if (len >= 2 && packet[0] == 0xff && (packet[1] & 0xf0) == 0xf0 && !adts_read(d, &b)) return -1;
+  if (!d->er && len >= 2 && packet[0] == 0xff && (packet[1] & 0xf0) == 0xf0 && !adts_read(d, &b)) return -1;
   if (!d->configured) return -1;
   d->frame_samples = 0;
   d->out_offset = 0;
-  if (!block_decode(d, &b)) return -1;
+  if (!(d->er ? er_block_decode(d, &b) : block_decode(d, &b))) return -1;
   if (d->skip > 0 && d->frame_samples) {
     const int32_t k = d->skip < d->frame_samples ? d->skip : d->frame_samples;
     d->skip -= k;
