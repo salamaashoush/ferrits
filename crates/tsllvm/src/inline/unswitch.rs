@@ -165,6 +165,227 @@ pub(super) fn run(body: &mut Body) {
     }
 }
 
+/// A loop reading `a[x & mask]` asks once, before it starts, whether the
+/// array is longer than the mask. `x & mask` is never negative and never past
+/// the mask, so where it is, every index the loop can make is in range and a
+/// copy of the loop with each test of that index answered runs instead. Only
+/// a loop that cannot change the array's length qualifies: no call, and no
+/// store through an index, which can grow an array.
+pub(super) fn masked(body: &mut Body) {
+    if body.blocks.is_empty() || body.is_async || body.is_generator || body.coroutine.is_some() { return; }
+    let count = body.blocks.len();
+    let reachable: HashSet<_> = body.rpo().into_iter().collect();
+    let cycles = crate::rc::blocks_on_a_cycle(body);
+    let mut processed = HashSet::default();
+    for header in 0..count as BlockId {
+        if !reachable.contains(&header) || processed.contains(&header) || !cycles.contains(&header) { continue; }
+        let Some(blocks) = region(body, header) else { continue; };
+        if blocks.iter().any(|id| *id as usize >= count || processed.contains(id)) { continue; }
+        let Some(found) = masked_checks(body, &blocks) else { continue; };
+        version(body, header, &blocks, found);
+        processed.extend(blocks);
+    }
+}
+
+struct Masked {
+    /// The tests the copy passes: each is the upper or the lower bound of an
+    /// index `x & mask`.
+    checks: Vec<BlockId>,
+    array: Operand,
+    mask: i64,
+}
+
+/// Whether evaluating this can change an array's length: a call can, through
+/// any alias it holds, unless the runtime says it reads nothing.
+fn quiet(rv: &RValue) -> bool {
+    match rv {
+        RValue::Call { func: Callee::Runtime(name), .. } => {
+            crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::PURE))
+        }
+        RValue::Call { func: Callee::Intrinsic(..), .. } => true,
+        RValue::Call { .. } | RValue::New { .. } | RValue::NapiFrom(_) | RValue::NapiInto(_)
+        | RValue::NapiCall(_) | RValue::NapiNew(_) | RValue::NapiExports(_) => false,
+        _ => true,
+    }
+}
+
+type Definitions<'b> = HashMap<LocalId, Option<&'b RValue>>;
+
+/// The mask of an index that is `x & mask` for a whole number the 32-bit
+/// form of which is not negative, through the truncations `&` is lowered to.
+fn mask_of(index: &Operand, defs: &Definitions<'_>, depth: u32) -> Option<i64> {
+    let Operand::Copy(Place::Local(l)) = index else { return None; };
+    match defs.get(l)? {
+        Some(RValue::Unary(UnOp::Trunc32, inner)) if depth < 4 => mask_of(inner, defs, depth + 1),
+        Some(RValue::Binary(BinOp::BitAnd, a, b)) => [a, b].into_iter().find_map(|o| constant_of(o, defs, 0)),
+        _ => None,
+    }
+}
+
+fn constant_of(operand: &Operand, defs: &Definitions<'_>, depth: u32) -> Option<i64> {
+    let value = match operand {
+        Operand::Const(Const::Int(n)) => *n,
+        Operand::Copy(Place::Local(l)) if depth < 4 => match defs.get(l)? {
+            Some(RValue::Use(inner)) => constant_of(inner, defs, depth + 1)?,
+            Some(RValue::Unary(UnOp::Trunc32, inner)) => i64::from(constant_of(inner, defs, depth + 1)? as i32),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (0..=i64::from(i32::MAX)).contains(&value).then_some(value)
+}
+
+/// What the loop's array is before the loop starts: a local or a module
+/// binding nothing in the loop writes, reached through the copies the loop
+/// makes of it.
+fn invariant(array: &Operand, defs: &Definitions<'_>, globals: &HashSet<String>, depth: u32) -> Option<Operand> {
+    match array {
+        Operand::Copy(Place::Global(g)) if !globals.contains(g) => Some(array.clone()),
+        Operand::Copy(Place::Local(l)) => match defs.get(l) {
+            None => Some(array.clone()),
+            Some(Some(RValue::Use(inner))) if depth < 4 => invariant(inner, defs, globals, depth + 1),
+            Some(Some(RValue::Load(place @ Place::Global(_)))) => {
+                invariant(&Operand::Copy(place.clone()), defs, globals, depth + 1)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn masked_checks(body: &Body, blocks: &[BlockId]) -> Option<Masked> {
+    let mut defs: Definitions<'_> = HashMap::default();
+    let mut globals = HashSet::default();
+    for &id in blocks {
+        let block = &body.blocks[id as usize];
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StmtKind::Assign(Place::Local(l), rv) => {
+                    defs.entry(*l).and_modify(|d| *d = None).or_insert(Some(rv));
+                }
+                StmtKind::Assign(Place::Global(g), _) => {
+                    globals.insert(g.clone());
+                }
+                StmtKind::Assign(Place::Index { .. } | Place::Cell(_), _) => return None,
+                _ => {}
+            }
+            if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &stmt.kind
+                && !quiet(rv)
+            {
+                return None;
+            }
+        }
+        match &block.term {
+            Term::Call { .. } | Term::Await { .. } | Term::Yield { .. } | Term::Park | Term::Throw { .. } => {
+                return None;
+            }
+            term => {
+                if let Some(l) = crate::rc::terminator_writes(term) {
+                    defs.insert(l, None);
+                }
+            }
+        }
+    }
+    let mut found: Option<(Operand, i64)> = None;
+    let mut checks = Vec::new();
+    for &id in blocks {
+        // Whatever the other arm does, trapping under `--unchecked-index` or
+        // answering `undefined` otherwise, the copy never takes it.
+        let Term::If { cond: Operand::Copy(Place::Local(c)), .. } = &body.blocks[id as usize].term else {
+            continue;
+        };
+        if in_range(*c, &defs, &globals, &mut found, 0) {
+            checks.push(id);
+        }
+    }
+    let (array, mask) = found?;
+    Some(Masked { checks, array, mask })
+}
+
+/// Whether a test is true of every index `x & mask` once the array is longer
+/// than the mask: the index's upper bound against that array's length, its
+/// lower bound against zero, or both at once, which is how a read that may
+/// answer `undefined` is written. The first upper bound settles which array
+/// and mask the copy is for, and an upper bound on any other is not one.
+fn in_range(
+    test: LocalId,
+    defs: &Definitions<'_>,
+    globals: &HashSet<String>,
+    found: &mut Option<(Operand, i64)>,
+    depth: u32,
+) -> bool {
+    match defs.get(&test) {
+        Some(Some(RValue::Binary(BinOp::Lt, index, Operand::Copy(Place::Local(len))))) => {
+            let Some(mask) = mask_of(index, defs, 0) else { return false };
+            let Some(Some(RValue::Len(array))) = defs.get(len) else { return false };
+            let Some(array) = invariant(array, defs, globals, 0) else { return false };
+            match found {
+                Some(known) => *known == (array, mask),
+                None => {
+                    *found = Some((array, mask));
+                    true
+                }
+            }
+        }
+        Some(Some(RValue::Binary(BinOp::Ge, index, Operand::Const(Const::Int(0))))) => mask_of(index, defs, 0).is_some(),
+        Some(Some(RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(a)), Operand::Copy(Place::Local(b)))))
+            if depth < 4 =>
+        {
+            let before = found.clone();
+            let both = in_range(*a, defs, globals, found, depth + 1) && in_range(*b, defs, globals, found, depth + 1);
+            if !both {
+                *found = before;
+            }
+            both
+        }
+        _ => false,
+    }
+}
+
+fn version(body: &mut Body, header: BlockId, blocks: &[BlockId], found: Masked) {
+    let base = body.blocks.len() as BlockId;
+    let copies: HashMap<_, _> = blocks.iter().enumerate().map(|(index, &id)| (id, base + index as BlockId)).collect();
+    let mut cloned: Vec<_> = blocks.iter().map(|&id| body.blocks[id as usize].clone()).collect();
+    for block in &mut cloned {
+        for (&from, &to) in &copies { crate::rc::redirect(&mut block.term, from, to); }
+    }
+    for check in &found.checks {
+        let block = &mut cloned[(copies[check] - base) as usize];
+        let Term::If { then, .. } = block.term else { unreachable!("a check is a branch") };
+        block.term = Term::Goto(then);
+    }
+    // The array may not be there yet, a module binding a function reads
+    // before the module has run to it, so its length is asked only once it is.
+    let present = base + cloned.len() as BlockId;
+    let long = present + 1;
+    for (index, block) in body.blocks.iter_mut().enumerate() {
+        if !copies.contains_key(&(index as BlockId)) { crate::rc::redirect(&mut block.term, header, present); }
+    }
+    body.blocks.extend(cloned);
+    let span = body.blocks[header as usize].span;
+    let there = body.new_temp(Ty::Bool, Repr::Int);
+    let len = body.new_temp(Ty::Num, Repr::Int);
+    let holds = body.new_temp(Ty::Bool, Repr::Int);
+    let assign = |to: LocalId, rv: RValue| Stmt::new(StmtKind::Assign(Place::Local(to), rv), span);
+    body.blocks.push(Block {
+        stmts: vec![assign(there, RValue::Binary(BinOp::Ne, found.array.clone(), Operand::Const(Const::Null)))],
+        term: Term::If { cond: Operand::Copy(Place::Local(there)), then: long, else_: header },
+        span,
+        catches: false,
+        unlikely: false,
+    });
+    body.blocks.push(Block {
+        stmts: vec![
+            assign(len, RValue::Len(found.array)),
+            assign(holds, RValue::Binary(BinOp::Lt, Operand::Const(Const::Int(found.mask)), Operand::Copy(Place::Local(len)))),
+        ],
+        term: Term::If { cond: Operand::Copy(Place::Local(holds)), then: copies[&header], else_: header },
+        span,
+        catches: false,
+        unlikely: false,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +453,82 @@ mod tests {
             }
             run(&mut body);
             assert_eq!(body.blocks.len(), 4);
+        }
+    }
+
+    /// `for (i = 0; i < n; i++) a[i & mask]`, with the two bounds tests the
+    /// builder writes around the read.
+    fn masked_loop(mask: i64) -> Body {
+        let mut body = Body::new("Salama".into(), (Ty::Num, Repr::Int));
+        let array = body.new_local(Ty::Array(Box::new(Ty::Num)), Repr::F64, None);
+        let n = body.new_local(Ty::Num, Repr::Int, None);
+        let i = body.new_local(Ty::Num, Repr::Int, None);
+        let more = body.new_temp(Ty::Bool, Repr::Int);
+        let index = body.new_temp(Ty::Num, Repr::Int);
+        let len = body.new_temp(Ty::Num, Repr::Int);
+        let below = body.new_temp(Ty::Bool, Repr::Int);
+        let above = body.new_temp(Ty::Bool, Repr::Int);
+        let element = body.new_temp(Ty::Num, Repr::Int);
+        body.params.extend([array, n]);
+        for _ in 0..7 { body.new_block(); }
+        assign(&mut body, 0, i, RValue::Use(Operand::Const(Const::Int(0))));
+        body.blocks[0].term = Term::Goto(1);
+        assign(&mut body, 1, more, RValue::Binary(BinOp::Lt, local(i), local(n)));
+        body.blocks[1].term = Term::If { cond: local(more), then: 2, else_: 6 };
+        assign(&mut body, 2, index, RValue::Binary(BinOp::BitAnd, local(i), Operand::Const(Const::Int(mask))));
+        assign(&mut body, 2, len, RValue::Len(local(array)));
+        assign(&mut body, 2, below, RValue::Binary(BinOp::Lt, local(index), local(len)));
+        assign(&mut body, 2, above, RValue::Binary(BinOp::Ge, local(index), Operand::Const(Const::Int(0))));
+        body.blocks[2].term = Term::If { cond: local(above), then: 3, else_: 5 };
+        body.blocks[3].term = Term::If { cond: local(below), then: 4, else_: 5 };
+        assign(&mut body, 4, element, RValue::Load(Place::Index { base: array, index: Box::new(local(index)) }));
+        assign(&mut body, 4, i, RValue::Binary(BinOp::Add, local(i), Operand::Const(Const::Int(1))));
+        body.blocks[4].term = Term::Goto(1);
+        body.blocks[5].stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Call { func: Callee::Runtime("ts_oob"), args: vec![local(index), local(len)] }),
+            Default::default(),
+        ));
+        body.blocks[5].term = Term::Unreachable;
+        body.blocks[6].term = Term::Return(Some(local(i)));
+        body
+    }
+
+    #[test]
+    fn versions_a_masked_read_on_the_array_holding_the_mask() {
+        let mut body = masked_loop(7);
+        masked(&mut body);
+        assert_eq!(body.blocks.len(), 13);
+        assert!(matches!(body.blocks[0].term, Term::Goto(11)));
+        assert!(matches!(body.blocks[11].term, Term::If { then: 12, else_: 1, .. }));
+        assert!(matches!(body.blocks[12].term, Term::If { then: 7, else_: 1, .. }));
+        assert!(matches!(
+            body.blocks[12].stmts[1].kind,
+            StmtKind::Assign(_, RValue::Binary(BinOp::Lt, Operand::Const(Const::Int(7)), _))
+        ));
+        assert!(matches!(body.blocks[8].term, Term::Goto(9)));
+        assert!(matches!(body.blocks[9].term, Term::Goto(10)));
+        assert!(matches!(body.blocks[10].term, Term::Goto(7)));
+        assert!(matches!(body.blocks[2].term, Term::If { then: 3, else_: 5, .. }));
+        assert!(matches!(body.blocks[3].term, Term::If { then: 4, else_: 5, .. }));
+    }
+
+    #[test]
+    fn keeps_the_test_where_the_length_may_change_or_the_mask_is_negative() {
+        for case in 0..4 {
+            let mut body = if case == 0 { masked_loop(-1) } else { masked_loop(7) };
+            match case {
+                1 => body.blocks[4].stmts.push(Stmt::new(
+                    StmtKind::Assign(Place::Index { base: 0, index: Box::new(local(4)) }, RValue::Use(local(8))),
+                    Default::default(),
+                )),
+                2 => body.blocks[4].term = Term::Call {
+                    func: Callee::Static("Salama".into()), args: vec![local(0)], dest: None, ret: 1, unwind: None,
+                },
+                3 => assign(&mut body, 4, 0, RValue::Use(local(0))),
+                _ => {}
+            }
+            masked(&mut body);
+            assert_eq!(body.blocks.len(), 7, "case {case}");
         }
     }
 

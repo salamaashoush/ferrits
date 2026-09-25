@@ -329,6 +329,6 @@ fn expand_bodies(bodies: &mut [Body]) {
 
 pub fn run(bodies: &mut [Body], analysis: &crate::infer::Analysis) {
     expand_bodies(bodies);
-    for body in bodies.iter_mut() { unswitch::run(body); }
+    for body in bodies.iter_mut() { unswitch::run(body); unswitch::masked(body); }
     for body in bodies { scalar::run(body, analysis); }
 }
