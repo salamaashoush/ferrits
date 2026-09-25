@@ -27,15 +27,15 @@ ES2027 is tracked against a pinned draft until publication.
 compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    737        78           9       45          0       83    952
+ECMAScript                    738        78           9       44          0       83    952
 Web APIs                      220        17          74      127          0      146    584
-node modules and globals      835        99        1382      167        165      487   3135
+node modules and globals      835        99        1381      167        165      488   3135
 tsllvm: modules              3372       919           0        0          0        0   4291
 
-wasm32-wasip1               1609 of 1742 built members compile, 133 refused by name, 0 failed
-wasm32-wasip2               1707 of 1742 built members compile, 35 refused by name, 0 failed
-wasm32-wasip3               1707 of 1742 built members compile, 35 refused by name, 0 failed
-wasm32-wasip1-threads       1629 of 1742 built members compile, 113 refused by name, 0 failed
+wasm32-wasip1               1610 of 1743 built members compile, 133 refused by name, 0 failed
+wasm32-wasip2               1708 of 1743 built members compile, 35 refused by name, 0 failed
+wasm32-wasip3               1708 of 1743 built members compile, 35 refused by name, 0 failed
+wasm32-wasip1-threads       1630 of 1743 built members compile, 113 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
@@ -50,7 +50,7 @@ ES2024                     0 of 1 built
 ES2025                     1 of 3 built
 ES2026                    16 of 17 built
 ES2027                   239 of 269 built
-standard library through ES2025   434 of 608 built
+standard library through ES2025   435 of 608 built
 
 globals                        2 of 3 built
 node:assert                   14 of 41 built

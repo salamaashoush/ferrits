@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5164** built
+- **5165** built
 - **1113** declared and refused by name
-- **1465** refused, and not in the API table at all
-- **339** on a type that does not exist here
+- **1464** refused, and not in the API table at all
+- **338** on a type that does not exist here
 - **165** on a module this compiler does not implement
-- **716** known to the checker, no probe could call them
+- **717** known to the checker, no probe could call them
 - 8962 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 1609 of 1742 built members compile, 133 refused by name
+### `wasm32-wasip1`: 1610 of 1743 built members compile, 133 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -49,7 +49,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 8: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 1707 of 1742 built members compile, 35 refused by name
+### `wasm32-wasip2`: 1708 of 1743 built members compile, 35 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
@@ -59,7 +59,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 1707 of 1742 built members compile, 35 refused by name
+### `wasm32-wasip3`: 1708 of 1743 built members compile, 35 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 2: `node:ffi`: a WebAssembly module opens no shared library
@@ -69,7 +69,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 1629 of 1742 built members compile, 113 refused by name
+### `wasm32-wasip1-threads`: 1630 of 1743 built members compile, 113 refused by name
 
 - `node:child_process`, 5: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -340,11 +340,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1 argument(s), got 2
 
 
-### standard library through ES2025: 434 of 608 built
+### standard library through ES2025: 435 of 608 built
 
-****, 434 of 608.
-2 undeclared, 28 no-type, 434 built, 67 unclear, 77 declared.
-- `AggregateError.prototype.message` no-type: `AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly
+****, 435 of 608.
+2 undeclared, 27 no-type, 435 built, 67 unclear, 77 declared.
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
 - `Array.prototype.Symbol(Symbol.unscopables)` unclear: array index must be a number, found `symbol`
@@ -2483,9 +2482,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `cursorTo` unclear: expected `WriteStream`, found `{ input: WriteStream }`
 - `emitKeypressEvents` declared: `readline.emitKeypressEvents` is declared and not built yet
 - `moveCursor` unclear: `moveCursor` takes 3..3 argument(s)
-- `node:readline.promises.Interface` undeclared: `readline.promises` is not supported
-- `node:readline.promises.Readline` undeclared: `readline.promises` is not supported
-- `node:readline.promises.createInterface` undeclared: `readline.promises` is not supported
+- `node:readline.promises.Interface` undeclared: `readline/promises.Interface` is not supported
+- `node:readline.promises.Readline` undeclared: `readline/promises.Readline` is not supported
+- `node:readline.promises.createInterface` unclear: `readline/promises.createInterface` takes 0 to 1 argument(s)
 - `node:readline.promises.Interface.prototype.question` unclear: no receiver could be written for this surface
 - `node:readline.promises.Readline.prototype.clearLine` unclear: no receiver could be written for this surface
 - `node:readline.promises.Readline.prototype.clearScreenDown` unclear: no receiver could be written for this surface

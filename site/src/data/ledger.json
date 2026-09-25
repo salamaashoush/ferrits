@@ -35,20 +35,20 @@
   ],
   "counts": {
     "all": {
-      "built": 5164,
+      "built": 5165,
       "declared": 1113,
-      "undeclared": 1465,
-      "no-type": 339,
+      "undeclared": 1464,
+      "no-type": 338,
       "no-module": 165,
-      "unclear": 716,
+      "unclear": 717,
       "total": 8962
     },
     "realms": {
       "ecmascript": {
-        "built": 737,
+        "built": 738,
         "declared": 78,
         "undeclared": 9,
-        "no-type": 45,
+        "no-type": 44,
         "no-module": 0,
         "unclear": 83,
         "total": 952
@@ -65,10 +65,10 @@
       "node": {
         "built": 835,
         "declared": 99,
-        "undeclared": 1382,
+        "undeclared": 1381,
         "no-type": 167,
         "no-module": 165,
-        "unclear": 487,
+        "unclear": 488,
         "total": 3135
       },
       "tsllvm": {
@@ -135,34 +135,34 @@
         "total": 269
       },
       "standard library through ES2025": {
-        "built": 434,
+        "built": 435,
         "total": 608
       }
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1609,
+        "built": 1610,
         "refused": 133,
         "failed": 0,
-        "probed": 1742
+        "probed": 1743
       },
       "wasm32-wasip2": {
-        "built": 1707,
+        "built": 1708,
         "refused": 35,
         "failed": 0,
-        "probed": 1742
+        "probed": 1743
       },
       "wasm32-wasip3": {
-        "built": 1707,
+        "built": 1708,
         "refused": 35,
         "failed": 0,
-        "probed": 1742
+        "probed": 1743
       },
       "wasm32-wasip1-threads": {
-        "built": 1629,
+        "built": 1630,
         "refused": 113,
         "failed": 0,
-        "probed": 1742
+        "probed": 1743
       }
     }
   },
@@ -867,13 +867,18 @@
       "surface": "AggregateError.prototype",
       "name": "message",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`AggregateError` is only produced by `Promise.any` here; declare a class of your own to construct one directly",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -48351,7 +48356,7 @@
       "name": "Interface",
       "kind": "class",
       "verdict": "undeclared",
-      "reason": "`readline.promises` is not supported",
+      "reason": "`readline/promises.Interface` is not supported",
       "engines": [
         "node"
       ],
@@ -48364,7 +48369,7 @@
       "name": "Readline",
       "kind": "class",
       "verdict": "undeclared",
-      "reason": "`readline.promises` is not supported",
+      "reason": "`readline/promises.Readline` is not supported",
       "engines": [
         "node"
       ],
@@ -48376,8 +48381,8 @@
       "surface": "node:readline.promises",
       "name": "createInterface",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`readline.promises` is not supported",
+      "verdict": "unclear",
+      "reason": "`readline/promises.createInterface` takes 0 to 1 argument(s)",
       "engines": [
         "node"
       ],
@@ -62962,7 +62967,7 @@
       "realm": "tsllvm",
       "group": "tsllvm:audio/raw",
       "surface": "tsllvm:audio/raw",
-      "name": "offlineResult",
+      "name": "offlineClose",
       "kind": "method",
       "verdict": "built",
       "source": "table"
