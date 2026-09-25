@@ -205,6 +205,17 @@ pub fn worker_end_name(entry: crate::loader::FileId) -> String {
     format!("worker.{entry}.end")
 }
 
+/// Where an instance method was declared, which is what building a body for
+/// it again needs.
+#[derive(Clone)]
+pub(in crate::build) struct MethodDecl<'a> {
+    file: FileId,
+    scope: u32,
+    class: String,
+    member: String,
+    def: &'a MethodDefinition<'a>,
+}
+
 pub struct Builder<'a> {
     a: &'a Analysis,
     graph: &'a Graph<'a>,
@@ -292,6 +303,14 @@ pub struct Builder<'a> {
     /// The bound-method thunks already written, so a second `bind` of one
     /// method names the first rather than defining it again.
     bound_thunks: std::collections::BTreeSet<String>,
+    /// Every instance method with a body, by its symbol, for a `.detached`
+    /// variant built after the fact: what asks for one is a witness entry,
+    /// which is lowered on demand long after the class bodies are built.
+    method_decls: HashMap<String, MethodDecl<'a>>,
+    /// The `.detached` variants asked for, by the method's symbol, and the
+    /// ones already asked for so each is built once.
+    detached_wanted: Vec<String>,
+    detached_asked: std::collections::BTreeSet<String>,
     /// The adapters written for a function value stored in a slot of another
     /// shape, keyed by the pair they bridge, so two values crossing the same
     /// boundary share one.

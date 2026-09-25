@@ -921,18 +921,10 @@ impl<'a> Builder<'a> {
                                 m.span,
                             )?);
                         }
-                        // What a call with no receiver runs, where this
-                        // method was read as a value through a class it is
-                        // an implementation for.
-                        let read_as_value = self.a.detached_reads.iter().any(|(class, member)| {
-                            *member == mname && crate::infer::Infer::derives_from(self.a, &cname, class)
-                        });
-                        if read_as_value && !sig.is_async && !sig.is_generator {
-                            self.detached = true;
-                            let built = self.build_method(&cname, &sig, &m.value.params, fbody, m.span);
-                            self.detached = false;
-                            out.push(built?);
-                        }
+                        self.method_decls.insert(
+                            sig.ll_name.clone(),
+                            MethodDecl { file: self.file, scope: self.scope, class: cname.clone(), member: mname.clone(), def: m },
+                        );
                     }
                     // An accessor is an ordinary method under a mangled name.
                     // Reading or writing the property becomes a call to it.
@@ -1169,7 +1161,7 @@ impl<'a> Builder<'a> {
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
-    fn build_method(
+    pub(in crate::build) fn build_method(
         &mut self,
         cname: &str,
         sig: &FnSig,
@@ -1210,6 +1202,7 @@ impl<'a> Builder<'a> {
     ) -> R<Body> {
         let name = sig.ll_name.trim_start_matches('@').to_string();
         if sig.is_async || sig.is_generator {
+            let name = if self.detached { format!("{name}.detached") } else { name };
             return self.build_coroutine(sig, &name, params, fbody, span, Some(cname), None);
         }
         let optional = out && matches!(&sig.ret, Ty::Opt(..));

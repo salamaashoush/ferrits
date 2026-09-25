@@ -80,11 +80,16 @@ impl<'a> Builder<'a> {
         body: LamBody<'a>,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
-        let Some(lam) = self.a.lambdas.get(&(self.scope, node)).cloned() else {
+        let Some(mut lam) = self.a.lambdas.get(&(self.scope, node)).cloned() else {
             return err(self.file, span, "this function value is not supported yet in the MIR builder");
         };
-        if self.detached && lam.captures_this.is_some() {
-            return Err(Self::detached_refusal(self.file, span, "an arrow that reads `this`"));
+        // An arrow in a method called with no receiver has that method's
+        // `this`, which is `undefined`: its body is built the way the method's
+        // `.detached` variant is, under a name of its own beside the one the
+        // method's ordinary body builds.
+        let detached = self.detached && lam.captures_this.is_some();
+        if detached {
+            lam.ll_name = format!("{}.detached", lam.ll_name);
         }
 
         let (env_shape, env_values) = self.capture_environment(
@@ -108,6 +113,7 @@ impl<'a> Builder<'a> {
         });
 
         let saved = self.swap_out();
+        self.detached = detached;
         // A nested function is not the replacer, whatever it is nested in.
         let replacer = std::mem::replace(&mut self.json_replacer_body, self.a.json_replacers.contains(&node));
         let answering = std::mem::replace(&mut self.json_answering, false);
@@ -946,6 +952,49 @@ impl<'a> Builder<'a> {
             }
         }
         Ok(out)
+    }
+
+    /// What a call with no receiver runs of a method read as a value: its body
+    /// again, with every read or write through `this` throwing where node's
+    /// does. Asked for by the thunk behind the value, which a witness entry
+    /// may lower long after the class bodies are built, so each is built here,
+    /// after everything else, and building one may ask for another.
+    pub fn build_detached(&mut self) -> R<Vec<Body>> {
+        let mut out = Vec::new();
+        while let Some(symbol) = self.detached_wanted.pop() {
+            let Some(decl) = self.method_decls.get(&symbol).cloned() else {
+                return err(self.file, self.span, format!("`{symbol}` has no body to run without a receiver"));
+            };
+            let Some(fbody) = &decl.def.value.body else { continue };
+            let sig = self.a.classes[&decl.class].methods[&decl.member].clone();
+            let (file, scope) = (self.file, self.scope);
+            self.file = decl.file;
+            self.scope = decl.scope;
+            self.detached = true;
+            let built = self.build_method(&decl.class, &sig, &decl.def.value.params, fbody, decl.def.span);
+            self.detached = false;
+            let spawner = match built {
+                Ok(body) => {
+                    out.push(body);
+                    let mut detached = sig.clone();
+                    detached.ll_name = format!("{}.detached", sig.ll_name);
+                    self.spawner_for(&detached, Some(&decl.class), None)
+                }
+                Err(e) => Err(e),
+            };
+            self.file = file;
+            self.scope = scope;
+            if let Some(body) = spawner? {
+                out.push(body);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(in crate::build) fn want_detached(&mut self, symbol: &str) {
+        if self.detached_asked.insert(symbol.to_string()) {
+            self.detached_wanted.push(symbol.to_string());
+        }
     }
 
     /// The spawner half of one async function or method: pack the arguments

@@ -4898,6 +4898,14 @@ impl<'a> Infer<'a> {
             }
             return recv;
         }
+        let in_table = crate::api::method(&recv, &prop).is_some();
+        let recv = match recv {
+            Ty::Tuple(items) if !in_table => match self.tuple_receiver(c, m, &items, &prop) {
+                Some(array) => array,
+                None => return Ty::Error,
+            },
+            other => other,
+        };
 
         // Methods whose result type comes from a callback have to type the
         // callback first, so they are not in the signature table.
@@ -7303,6 +7311,35 @@ impl<'a> Infer<'a> {
             self.err(c.span, "`taskGroup` takes one argument");
         }
         Ty::Promise(Box::new(results))
+    }
+
+    /// A tuple is an array to node, so its methods are an array's, called on
+    /// a copy of its positions: the copy is what `tuple_array` already makes
+    /// where an array is wanted. The ones that write the receiver cannot go
+    /// through a copy, and a tuple's positions are laid out at their own
+    /// types rather than as a payload an array's methods could write.
+    fn tuple_receiver(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        m: &'a StaticMemberExpression<'a>,
+        items: &crate::ty::TupleTy,
+        prop: &str,
+    ) -> Option<Ty> {
+        if matches!(prop, "push" | "pop" | "shift" | "unshift" | "splice" | "sort" | "reverse" | "fill" | "copyWithin") {
+            self.err(
+                m.span,
+                format!("`{prop}` on a tuple is not supported: it writes the tuple in place, and a tuple's positions are laid out at their own types rather than as an array's elements"),
+            );
+            return None;
+        }
+        let elem = if items.is_empty() { Some(Ty::Never) } else { self.join_types(items.iter().cloned().collect()) };
+        let Some(elem) = elem else {
+            self.err(m.span, format!("the positions of this tuple have no one type `{prop}` can read them as"));
+            return None;
+        };
+        let array = Ty::Array(Box::new(elem));
+        self.a.tuple_receivers.insert(c.node_id(), array.clone());
+        Some(array)
     }
 
     /// `controller.abort(reason)` and `signal.throwIfAborted()`.

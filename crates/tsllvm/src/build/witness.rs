@@ -299,7 +299,13 @@ impl<'a> Builder<'a> {
             Repr::F64,
         );
         let input = AdapterInput { sig: &signature, taken: &taken, count };
-        let (ret, repr) = (sig.ret.clone(), sig.ret_repr);
+        // What the call answers, which for a coroutine is the promise or the
+        // generator its spawner hands back rather than what its body returns.
+        let (ret, repr) = if sig.is_async || sig.is_generator {
+            (sig.call_result(), Repr::F64)
+        } else {
+            (sig.ret.clone(), sig.ret_repr)
+        };
         let out = (ret != Ty::Void && ret != Ty::Never).then(|| self.temp(ret.clone(), repr));
         let receiver = Operand::Copy(Place::Local(this));
         let absent = self.into_temp(RValue::Binary(BinOp::Eq, receiver.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
@@ -326,6 +332,7 @@ impl<'a> Builder<'a> {
             }
             let Some(chosen) = self.a.slot_sig(&candidate, &slot) else { continue };
             let Some(id) = self.a.layout_id(&FieldOwner::Class(candidate.clone())) else { continue };
+            self.want_detached(&chosen.ll_name);
             let target = format!("{}.detached", chosen.ll_name.trim_start_matches('@'));
             let block = arms.iter().find(|(_, _, t)| *t == target).map(|(_, b, _)| *b).unwrap_or_else(|| self.fresh());
             arms.push((Const::Int(i64::from(id)), block, target));
@@ -544,7 +551,12 @@ impl<'a> Builder<'a> {
         }
         let method = crate::infer::VSlot::Method(member.to_string());
         let callee = self.method_callee(class, &method, looked_up, &sig.ll_name);
-        (self.call_with(callee, args, sig.ret.clone(), sig.ret_repr), sig.ret, sig.ret_repr)
+        let (ret, repr) = if sig.is_async || sig.is_generator {
+            (sig.call_result(), Repr::F64)
+        } else {
+            (sig.ret.clone(), sig.ret_repr)
+        };
+        (self.call_with(callee, args, ret.clone(), repr), ret, repr)
     }
 
     fn witness_entry(

@@ -203,6 +203,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     let mut all = named;
     all.extend(b.build_classes()?);
     all.push(body);
+    all.extend(b.build_detached()?);
     all.extend(std::mem::take(&mut b.extra));
     let mutable_fields = rc::mutable_fields(analysis, &all);
     crate::inline::run(&mut all, analysis);
@@ -1028,6 +1029,8 @@ fn build_via_mir(
     // walk below keeps it: nothing in the module names them, the caller being
     // `ts_worker_start` through a pointer.
     bodies.extend(b.build_workers()?);
+    // Last, because a witness entry lowered by any body above may ask for one.
+    bodies.extend(b.build_detached()?);
     // Lambdas are lifted out of the expressions that made them.
     bodies.extend(std::mem::take(&mut b.extra));
     // What `convert` could not build. It answers a triple rather than an `R`,

@@ -1141,6 +1141,9 @@ impl Analysis {
         for t in a.spread_elems.values_mut() {
             *t = map(t);
         }
+        for t in a.tuple_receivers.values_mut() {
+            *t = map(t);
+        }
         for g in a.ext_globals.values_mut() {
             g.ty = map(&g.ty);
         }
@@ -1927,6 +1930,9 @@ pub struct Analysis {
     /// what it spreads, and the element the array gathered from it holds:
     /// `f(...set)` is `f(...[...set])`, which is what node does.
     pub spread_elems: HashMap<NodeId, Ty>,
+    /// A method call on a tuple, by the call's node, and the array its
+    /// receiver is copied into for it: a tuple's methods are an array's.
+    pub tuple_receivers: HashMap<NodeId, Ty>,
     /// The files `audioWorklet.addModule(...)` names, each under the key the
     /// running program looks it up by: `runtime/audio_worklet.c` is handed the
     /// table and the module's entry point beside each.

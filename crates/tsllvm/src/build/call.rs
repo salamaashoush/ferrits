@@ -1822,9 +1822,6 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let prop = m.property.name.as_str().to_string();
         if matches!(&m.object, Expression::Super(_)) {
-            if self.detached {
-                return Err(Self::detached_refusal(self.file, m.span, "`super`"));
-            }
             // Calling through `super` names the implementation directly, so
             // it never goes through the vtable.
             let Some(cls) = self.body.self_class.clone() else {
@@ -1836,6 +1833,9 @@ impl<'a> Builder<'a> {
                 if let Some(native) = self.a.classes.get(&cls).and_then(|i| i.native.clone())
                     && let Some(this) = self.this_local
                 {
+                    if self.detached {
+                        return Err(Self::detached_refusal(self.file, m.span, "`super` over a runtime value"));
+                    }
                     let recv = (Operand::Copy(Place::Local(this)), native, Repr::F64);
                     return self.method_on(recv, &prop, c, ty, repr, m.span);
                 }
@@ -1849,7 +1849,15 @@ impl<'a> Builder<'a> {
             };
             let mut args = vec![Operand::Copy(Place::Local(this))];
             args.extend(self.args_for(c, &sig)?);
-            let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);
+            // With no receiver the base's body runs with none either, so its
+            // own `.detached` variant is the one called.
+            let callee = if self.detached {
+                self.want_detached(&sig.ll_name);
+                format!("{}.detached", sig.ll_name)
+            } else {
+                sig.ll_name.clone()
+            };
+            let rv = self.user_call(callee, args, ty.clone(), repr);
             return Ok((rv, ty, repr));
         }
         // `util.types.isDate(x)` and `path.posix.join(a, b)`: a namespace
@@ -3435,8 +3443,42 @@ impl<'a> Builder<'a> {
             return Ok(r);
         }
         let (orv, ot, or_) = self.expr(&m.object)?;
+        if let Some(array) = self.a.tuple_receivers.get(&c.node_id()).cloned() {
+            self.tuple_callback_array(&prop, c, m.span)?;
+            let (rv, at, ar) = self.convert(orv, ot, or_, &array, Repr::F64);
+            let recv = self.materialise(rv, at, ar);
+            return self.method_on((recv, array, ar), &prop, c, ty, repr, m.span);
+        }
         let recv = self.materialise(orv, ot.clone(), or_);
         self.method_on((recv, ot, or_), &prop, c, ty, repr, m.span)
+    }
+
+    /// A tuple's method runs on a copy, so a callback that takes the array
+    /// itself would be handed the copy: `arr === t` false and a write through
+    /// `arr` lost, where node hands it the tuple.
+    fn tuple_callback_array(&self, prop: &str, c: &'a CallExpression<'a>, span: Span) -> R<()> {
+        let at = match prop {
+            "reduce" | "reduceRight" => 3,
+            "map" | "forEach" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast"
+            | "findLastIndex" | "flatMap" => 2,
+            _ => return Ok(()),
+        };
+        let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else { return Ok(()) };
+        // A literal's type carries the hint's parameters, so what it declared
+        // is read off the source.
+        let takes = match cb.without_parentheses() {
+            Expression::ArrowFunctionExpression(f) => f.params.items.len() > at || f.params.rest.is_some(),
+            Expression::FunctionExpression(f) => f.params.items.len() > at || f.params.rest.is_some(),
+            _ => matches!(self.node_ty(cb.node_id()).inner(), Ty::Fn(f) if f.params.len() > at || f.rest),
+        };
+        if takes {
+            return err(
+                self.file,
+                span,
+                format!("a `{prop}` callback over a tuple taking the array itself is not supported: the tuple's positions are copied into an array for the call, so that parameter would be the copy and not the tuple"),
+            );
+        }
+        Ok(())
     }
 
 
