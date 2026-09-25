@@ -19,3 +19,10 @@ console.log(format("%O", [1, [2, [3, [4]]]]));
 const sub = new Uint8Array(new ArrayBuffer(8), 2, 3);
 console.log(format("%o", sub));
 console.log("%o and %O", [7], [7]);
+
+// A pattern's one own property, `lastIndex`, which a sticky one moves.
+console.log("%o", /a/g);
+const sticky = /b/y;
+sticky.test("b");
+console.log("%o", sticky);
+console.log("%o", { p: /c/ });

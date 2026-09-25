@@ -584,10 +584,16 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(rv));
             }
             Ty::RegExp => {
-                let s = self.rt_call("ts_regexp_to_str", vec![o], Ty::Str, Repr::F64);
+                let s = self.rt_call("ts_regexp_to_str", vec![o.clone()], Ty::Str, Repr::F64);
                 let sv = self.materialise(s, Ty::Str, Repr::F64);
-                let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(rv));
+                if self.ins_hidden {
+                    let at = self.rt_call("ts_regexp_last_index", vec![o], Ty::Num, Repr::F64);
+                    let at = self.materialise(at, Ty::Num, Repr::F64);
+                    self.ins_last_index(sv, at, depth)?;
+                } else {
+                    let rv = self.rt_call("ts_ins_word", vec![sv], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(rv));
+                }
             }
             // `Blob { size: 3, type: 'x/y' }` and a `File` with its name and
             // `lastModified` after them: an object group under the class's
@@ -632,6 +638,12 @@ impl<'a> Builder<'a> {
             // object to ask and nothing to ask it: the answer was decided
             // where the pattern was written, and the operand a pattern carries
             // is that answer already interned.
+            // Under `showHidden` node shows the one own property a pattern
+            // has, which for one compiled where it is written is always 0.
+            Ty::Regex if self.ins_hidden => {
+                let zero = Operand::Const(Const::F64(0f64.to_bits()));
+                self.ins_last_index(o, zero, depth)?;
+            }
             Ty::Regex => {
                 let rv = self.rt_call("ts_ins_word", vec![o], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
@@ -1200,6 +1212,24 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(rv));
         self.terminate(Term::Goto(join));
         self.start(join);
+        Ok(())
+    }
+
+    /// A pattern as `showHidden` writes it: its source, then `lastIndex`.
+    fn ins_last_index(&mut self, text: Operand, at: Operand, depth: u32) -> R<()> {
+        let space = Operand::Const(Const::Str(self.intern(" ")));
+        let head = self.rt_call("ts_str_concat", vec![text, space], Ty::Str, Repr::F64);
+        let head = self.materialise(head, Ty::Str, Repr::F64);
+        let rv = self.rt_call("ts_ins_brace", vec![head], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let key = Operand::Const(Const::Str(self.intern("lastIndex")));
+        let rv = self.rt_call("ts_ins_hidden_key", vec![key], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        self.ins_one(at, &Ty::Num, Repr::F64, depth + 1)?;
+        let rv = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
         Ok(())
     }
 
