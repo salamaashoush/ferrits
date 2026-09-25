@@ -1289,6 +1289,35 @@ before the pin in `mise.toml` should be read as being against a slower node
 than the one the gate now uses. The server's own table is in [io.md](io.md);
 it is not in these units.
 
+## A generator runs in the loop that made it
+
+`for (const v of count(n))` over a `function*` is a frame, a generator object
+and, every turn, `ts_gen_next` calling the body through a pointer, the body's
+`ts_gen_yield` finding its generator through thread-local state and
+`ts_gen_value` reading back the bits: four calls LLVM cannot see through, for
+what C writes as one loop. `crates/tsllvm/src/generators.rs` copies the body
+into the function that drives it instead. Each `yield` stores its value and
+jumps into the loop body; the loop coming round again jumps through a switch
+on which `yield` it was to the code after it. The frame, the object and the
+calls are gone, and the two loops are one LLVM can optimise as it would the C.
+`benchmarks/micro/genints.ts` went from 157M instructions to 27M, and from
+13 ms to 5 ms against bun's 9.
+
+It runs before inlining, which would take the ramp apart, before the split,
+which would leave a state machine with nothing to copy, and before counting,
+so what the body holds across a `yield` is an ordinary local live across the
+loop body and released where it dies. It takes only what nothing can tell
+apart. The generator object is read by one loop and nothing else, so a
+generator stepped by hand keeps its object. The body has no `try`: breaking
+out of a loop closes the generator, which runs a `finally`, and a copy with no
+object has nothing to close. The body reads its frame for its arguments and
+for nothing else, so a method, a closure and anything with `arguments` keep
+theirs. A throw inside the body leaves by the edge the loop's `next()` had.
+`tests/conformance/generator_in_place.ts` has each of those beside the shapes
+that copy: several `yield`s, an early `return`, strings, objects and closures
+handed out, a captured counter, a `break`, a throw from either side, nesting
+and a loop inside an `async` body.
+
 ## A sort inlines the comparator written at the call
 
 `a.sort((x, y) => x.score - y.score)` went through `qsort`, a call through a

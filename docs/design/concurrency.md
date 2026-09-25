@@ -86,6 +86,10 @@ element the generator declares it hands over, so a `Generator<string |
 Uint8Array>` tags a string before handing it out; before that the pointer went
 untagged and every string arrived as bytes.
 
+A generator whose object goes nowhere but the `for...of` that made it is not
+a state machine at all: its body is copied into that loop, as the optimisations
+document describes under "A generator runs in the loop that made it".
+
 Two things are refused by name. `next(v)` with an argument, because nothing
 here reads what a `yield` is sent, and `return v` out of a generator, which
 needs the second type parameter of `Generator` that nothing carries. An
