@@ -692,16 +692,7 @@ impl<'a> Builder<'a> {
     /// The pad in this function that a `throw` at the current point is caught
     /// by, which is only ever an enclosing `try`.
     pub(in crate::build) fn catch_target(&mut self) -> Option<BlockId> {
-        if let Some(b) = self.unwind.last() {
-            return Some(*b);
-        }
-        // A coroutine's stack came from `makecontext` and does not chain back
-        // to the scheduler, so an exception with no pad in this body would
-        // unwind off the end of it. The catch-all turns it into a rejection.
-        if self.body.coroutine.is_some() {
-            return Some(self.fallback_pad());
-        }
-        None
+        self.unwind.last().copied()
     }
 
     /// The block a call at the current point unwinds to.
@@ -720,31 +711,15 @@ impl<'a> Builder<'a> {
         Some(self.fallback_pad())
     }
 
-    /// This body's fallback pad, made on first use. A coroutine's is a
-    /// catch-all rather than a `Resume`: its stack came from `makecontext` and
-    /// does not chain back to the scheduler, so an exception that walked out of
-    /// the body would have nowhere to go. `finish_coroutine_pad` fills it in.
+    /// This body's fallback pad, made on first use: a `Resume`, a coroutine's
+    /// as much as any other body's, since what an exception leaving one does
+    /// is `coro::guard`'s to catch.
     fn fallback_pad(&mut self) -> BlockId {
         if let Some(b) = self.body.fallback_pad {
             return b;
         }
         let b = self.body.new_block();
-        if self.body.coroutine.is_some() {
-            let reject = crate::coro::rejection_helper(&self.body);
-            self.used_rt.insert(reject);
-            let rv = RValue::Call {
-                func: Callee::Runtime(reject),
-                args: Vec::new(),
-            };
-            let blk = &mut self.body.blocks[b as usize];
-            blk.catches = true;
-            blk.stmts.push(Stmt::new(StmtKind::Eval(rv), Span::default()));
-            // The promise is already settled by the line above, and settling
-            // twice is a no-op, so this is only how the body returns.
-            blk.term = Term::Return(None);
-        } else {
-            self.body.blocks[b as usize].term = Term::Resume;
-        }
+        self.body.blocks[b as usize].term = Term::Resume;
         self.body.fallback_pad = Some(b);
         b
     }

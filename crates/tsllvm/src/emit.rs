@@ -34,10 +34,12 @@ mod integer;
 pub const MD_RANGE: u32 = 1;
 pub const MD_EMPTY: u32 = 2;
 pub const MD_COLD: u32 = 3;
+/// The same weights the other way round: the `else` is the cold edge.
+pub const MD_WARM: u32 = 4;
 
 /// The access tag of alias set `n`. Its type node is the one below it.
 fn tbaa_tag(n: u32) -> u32 {
-    n * 2 + MD_COLD + 2
+    n * 2 + MD_WARM + 2
 }
 /// What the `null` literal is: the singleton's `TsString` part, eight bytes in,
 /// so that the count a compiler-laid-out value keeps before its pointer exists
@@ -1177,9 +1179,8 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(m, "!{MD_EMPTY} = !{{}}");
         // A bounds check that fails ends the program, so the taken edge is the
         // cold one and the fall-through is what the layout should favour.
-        if !self.wasm_ir.is_empty() {
-            let _ = writeln!(m, "!{MD_COLD} = !{{!\"branch_weights\", i32 1, i32 2000}}");
-        }
+        let _ = writeln!(m, "!{MD_COLD} = !{{!\"branch_weights\", i32 1, i32 2000}}");
+        let _ = writeln!(m, "!{MD_WARM} = !{{!\"branch_weights\", i32 2000, i32 1}}");
         let mut sets: Vec<(&String, &u32)> = self.tbaa.iter().collect();
         sets.sort_by_key(|(_, n)| **n);
         for (name, n) in sets {
@@ -1531,7 +1532,11 @@ impl<'a> Emitter<'a> {
             (true, false) => ("#1", ""),
             (true, true) => ("#1", personality),
         };
-        let attrs = if b.cold { format!("cold {group}") } else { group.to_string() };
+        let attrs = match (b.cold, b.noinline) {
+            (true, _) => format!("cold {group}"),
+            (false, true) => format!("noinline {group}"),
+            (false, false) => group.to_string(),
+        };
         if self.has_pads {
             self.personality_used = true;
         }
@@ -1578,7 +1583,7 @@ impl<'a> Emitter<'a> {
         let mut out = format!(
             "\ndefine internal i32 @ts.program(i32 %argc, ptr %argvp) {attrs}{eh} {{\nentry:\n{entry}{body}}}\n\
              \ndefine i32 @__main_argc_argv(i32 %argc, ptr %argvp) #1 personality ptr @__gxx_wasm_personality_v0 {{\n\
-             entry:\n  %r = invoke i32 @ts.program(i32 %argc, ptr %argvp) to label %ok unwind label %pad\n\
+             entry:\n  %r = invoke i32 @ts.program(i32 %argc, ptr %argvp) noinline to label %ok unwind label %pad\n\
              ok:\n  ret i32 %r\n\
              pad:\n  %cs = catchswitch within none [label %catch] unwind to caller\n\
              catch:\n  %cp = catchpad within %cs [ptr null]\n  %exc = call ptr @llvm.wasm.get.exception(token %cp)\n  catchret from %cp to label %report\n\
@@ -1613,6 +1618,12 @@ impl<'a> Emitter<'a> {
     /// which node runs before it reports. With the catch-all the search finds
     /// a handler, the second phase runs every pad between, and the report
     /// comes after.
+    ///
+    /// The call is `noinline`. Inlined, every call in the program's top level
+    /// became an `invoke` of this catch-all, and a value live across an
+    /// `invoke` cannot be split around it: a loop whose only call is the cold
+    /// fallback beside a devirtualised one kept its accumulator in memory for
+    /// every iteration rather than spilling it around the call it never makes.
     fn native_entry(&mut self, entry: &str, body: &str, attrs: &str, eh: &str) -> String {
         self.personality_used = true;
         self.unwind_attr_used = true;
@@ -1620,7 +1631,7 @@ impl<'a> Emitter<'a> {
         format!(
             "\ndefine internal i32 @ts.program(i32 %argc, ptr %argvp) {attrs}{eh} {{\nentry:\n{entry}{body}}}\n\
              \ndefine i32 @main(i32 %argc, ptr %argvp) #1 personality ptr @tsi_personality {{\n\
-             entry:\n  %r = invoke i32 @ts.program(i32 %argc, ptr %argvp) to label %ok unwind label %pad\n\
+             entry:\n  %r = invoke i32 @ts.program(i32 %argc, ptr %argvp) noinline to label %ok unwind label %pad\n\
              ok:\n  ret i32 %r\n\
              pad:\n  %lp = landingpad {{ ptr, i32 }} catch ptr null\n  %exc = extractvalue {{ ptr, i32 }} %lp, 0\n\
              \x20 call void @ts_exc_uncaught(ptr %exc)\n  unreachable\n}}\n"
@@ -7899,8 +7910,13 @@ impl<'a> Emitter<'a> {
             Term::If { cond, then, else_ } => {
                 let (v, ll) = self.operand(b, cond);
                 let v = self.coerce(&v, &ll, "i1");
+                let weights = match (b.blocks[*then as usize].unlikely, b.blocks[*else_ as usize].unlikely) {
+                    (true, false) => format!(", !prof !{MD_COLD}"),
+                    (false, true) => format!(", !prof !{MD_WARM}"),
+                    _ => String::new(),
+                };
                 self.line(format!(
-                    "br i1 {v}, label %{}, label %{}",
+                    "br i1 {v}, label %{}, label %{}{weights}",
                     label(*then),
                     label(*else_)
                 ));

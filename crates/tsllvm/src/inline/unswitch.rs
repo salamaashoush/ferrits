@@ -159,6 +159,7 @@ pub(super) fn run(body: &mut Body) {
             term: Term::If { cond: Operand::Copy(Place::Local(local)), then: copies[&header], else_: header },
             span,
             catches: false,
+            unlikely: false,
         };
         processed.extend(blocks);
     }

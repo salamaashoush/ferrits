@@ -99,39 +99,52 @@ pub fn split(body: &mut Body, frames: &mut [Vec<FrameSlot>]) {
     install_dispatch(body, &Ctx { frame, frame_local, state_slot }, &targets);
 }
 
-/// Nothing may leave a coroutine body.
+/// What catches an exception leaving a coroutine body.
 ///
-/// A `try`/`finally` with no `catch` ends its exceptional path in a `Resume`,
-/// which re-raises into whatever called this frame. For an ordinary function
-/// that is the caller. For a coroutine resumed by the scheduler there is no
-/// such frame: `enter` called the body from the event loop, which has no
-/// handler, so phase one of the unwind found none anywhere and the exception
-/// was reported uncaught *before* the `finally` had run at all.
+/// Nothing may leave one: the scheduler that resumes it is the event loop,
+/// which has no handler, so an unwind that walked off the body would find
+/// none anywhere and report the exception uncaught before a `finally` inside
+/// it had run. The body was once its own catch-all, which made every call in
+/// it an `invoke`, and a value live across an `invoke` is one the register
+/// allocator cannot split around it: an accumulator in a loop whose only call
+/// was a cold fallback stayed in memory for every iteration.
 ///
-/// So a coroutine's `Resume` becomes what its catch-all already does: settle
-/// the task's promise with what was thrown, and return. `pad_catches` says the
-/// other half, which is that phase one has to be able to see it.
-pub fn seal(body: &mut Body) {
-    if body.coroutine.is_none() {
-        return;
-    }
+/// So the body becomes `<name>.inner`, an ordinary body whose pads release
+/// what it holds and `Resume`, and a guard takes its name: it calls the body
+/// under the one catch-all, which settles the task's promise with what was
+/// thrown. The scheduler holds the guard, having been handed the name. The
+/// body is kept out of it, or LLVM's inliner would make every call an
+/// `invoke` again.
+pub fn guard(body: &mut Body) -> Option<Body> {
+    body.coroutine.as_ref()?;
+    let name = std::mem::take(&mut body.name);
+    body.name = format!("{name}.inner");
+    body.noinline = true;
+    let mut g = Body::new(name, (Ty::Void, Repr::Int));
+    let params: Vec<LocalId> = body.params.iter().map(|&p| {
+        let decl = &body.locals[p as usize];
+        g.new_local(decl.ty.clone(), decl.repr, decl.name.clone())
+    }).collect();
+    g.params = params.clone();
+    let entry = g.new_block();
+    let done = g.new_block();
+    let pad = g.new_block();
+    g.blocks[entry as usize].term = Term::Call {
+        func: Callee::Static(body.name.clone()),
+        args: params.iter().map(|&p| Operand::Copy(Place::Local(p))).collect(),
+        dest: None,
+        ret: done,
+        unwind: Some(pad),
+    };
+    g.blocks[done as usize].term = Term::Return(None);
     let reject = rejection_helper(body);
-    for b in 0..body.blocks.len() {
-        if !matches!(body.blocks[b].term, Term::Resume) {
-            continue;
-        }
-        let span = body.blocks[b].span;
-        let blk = &mut body.blocks[b];
-        blk.catches = true;
-        blk.stmts.push(Stmt::new(
-            StmtKind::Eval(RValue::Call {
-                func: Callee::Runtime(reject),
-                args: Vec::new(),
-            }),
-            span,
-        ));
-        blk.term = Term::Return(None);
-    }
+    g.blocks[pad as usize].catches = true;
+    g.blocks[pad as usize].stmts.push(Stmt::new(
+        StmtKind::Eval(RValue::Call { func: Callee::Runtime(reject), args: Vec::new() }),
+        Default::default(),
+    ));
+    g.blocks[pad as usize].term = Term::Return(None);
+    Some(g)
 }
 
 pub fn rejection_helper(body: &Body) -> &'static str {

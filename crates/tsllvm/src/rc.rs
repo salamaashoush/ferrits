@@ -1017,12 +1017,8 @@ fn has_drop(b: &Block) -> bool {
 /// An edge straight into the fallback pad releases nothing: where the release
 /// pass had something to drop it interposed a block of its own, and that block
 /// is the edge's target instead. So a bare edge is one whose frame owned
-/// nothing at that call, and it can go.
-///
-/// A coroutine's fallback pad is exempt. It is not a `Resume` but the
-/// catch-all that turns anything escaping the body into a rejected promise,
-/// and dropping its edges would let an exception walk off a stack that does
-/// not chain back to the scheduler.
+/// nothing at that call, and it can go. A coroutine's exception goes on to
+/// `coro::guard`'s catch-all, which is a frame of its own.
 fn prune_unwind_edges(body: &mut Body) {
     let Some(fallback) = body.fallback_pad else { return };
     if body.blocks[fallback as usize].catches || has_drop(&body.blocks[fallback as usize]) {

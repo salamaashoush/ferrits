@@ -214,7 +214,6 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     let mut frames = std::mem::take(&mut b.frames);
     for body in &mut all {
         coro::split(body, &mut frames);
-        coro::seal(body);
         rc::clear_unreachable(body);
         rc::split_shared_pads(body);
     }
@@ -226,6 +225,8 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
         rc::insert(body, &slots);
         rc::finish_unwind_edges(body);
     }
+    let guards: Vec<_> = all.iter_mut().filter_map(coro::guard).collect();
+    all.extend(guards);
     let mut out = String::new();
     for (i, s) in b.strings.iter().enumerate() {
         let _ = writeln!(out, "str#{i} = {s:?}");
@@ -1075,8 +1076,6 @@ fn build_via_mir(
     let mut frames = std::mem::take(&mut b.frames);
     for body in &mut bodies {
         coro::split(body, &mut frames);
-        // After the split, so the blocks it made are sealed too.
-        coro::seal(body);
         rc::clear_unreachable(body);
         // Nested finally bodies can branch into a handler also reached by unwinding.
         rc::split_shared_pads(body);
@@ -1126,6 +1125,8 @@ fn build_via_mir(
     if phase {
         eprintln!("  rc+verify: {} ms", tr.elapsed().as_millis());
     }
+    let guards: Vec<_> = bodies.iter_mut().filter_map(coro::guard).collect();
+    bodies.extend(guards);
 
     // What nothing can reach is not emitted. `build_functions` and
     // `classes_of` walk declarations rather than call sites, so a program

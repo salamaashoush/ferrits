@@ -190,6 +190,7 @@ fn branch_on_code(body: &mut Body, block: BlockId, closure: Operand, target: &st
     let matches = body.new_temp(Ty::Bool, Repr::Int);
     let direct = body.new_block();
     let fallback = body.new_block();
+    body.blocks[fallback as usize].unlikely = true;
     let base = closure.local().expect("a guarded closure is a local");
     body.blocks[block as usize].stmts.push(Stmt::new(StmtKind::Assign(Place::Local(code), RValue::Load(
         Place::Field { base, index: 0, owner: FieldOwner::Closure },

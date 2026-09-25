@@ -158,6 +158,10 @@ pub struct Body {
     /// spill in the loop instead of behind it `benchmarks/core/any_calls.ts`
     /// ran 2.7 ms against bun's 1.9; with it there, 1.9.
     pub cold: bool,
+    /// The body is kept out of its one caller, which is what `coro::guard`
+    /// makes of a coroutine: inlined into the frame holding the catch-all,
+    /// every call in it would become an `invoke` again.
+    pub noinline: bool,
     /// Where a call that is not inside any `try` unwinds to: one block per
     /// body, holding nothing but a `Resume`, created the first time something
     /// needs it. Whether it earns a landing pad is not knowable until `rc.rs`
@@ -252,6 +256,7 @@ impl Body {
             is_teardown: false,
             env_borrowed: false,
             cold: false,
+            noinline: false,
             fallback_pad: None,
         }
     }
@@ -302,6 +307,7 @@ impl Body {
             term: Term::Unreachable,
             span: Span::default(),
             catches: false,
+            unlikely: false,
         });
         id
     }
@@ -854,15 +860,6 @@ pub fn plain_branch_targets(body: &Body) -> std::collections::BTreeSet<BlockId> 
 /// block the builder marked. Following the chain of releases answers for the
 /// pad that actually exists.
 pub fn pad_catches(body: &Body, pad: BlockId) -> bool {
-    // Nothing leaves a coroutine body: `coro::seal` turned every `Resume` in
-    // one into a rejection of the task's promise, so every pad in one is a
-    // handler. Phase one of the unwind searches for a handler before anything
-    // is unwound, so a pad that says `cleanup` here is one the search walks
-    // straight past, and the exception is reported uncaught without the
-    // `finally` underneath it ever running.
-    if body.coroutine.is_some() {
-        return true;
-    }
     let mut cur = pad;
     for _ in 0..=body.blocks.len() {
         let b = &body.blocks[cur as usize];
@@ -978,6 +975,11 @@ pub struct Block {
     /// `cleanup`. A `try` with only a `finally` is a cleanup: the exception
     /// passes through it.
     pub catches: bool,
+    /// The block rarely runs, so a branch to it is weighted against it: the
+    /// fallback beside a devirtualised call is one, and what the weight buys
+    /// is a loop whose values stay in registers past the call it will not
+    /// make.
+    pub unlikely: bool,
 }
 
 /// A statement and the source it came from.
