@@ -198,13 +198,18 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     let mut b = build::Builder::new(analysis, graph);
     b.declare_globals();
     b.declare_statics();
-    let named = b.build_functions()?;
-    let body = b.build_main()?;
-    let mut all = named;
+    let mut all = b.build_functions()?;
     all.extend(b.build_classes()?);
-    all.push(body);
+    all.extend(b.build_spawners()?);
+    all.push(b.build_main()?);
+    all.extend(b.build_workers()?);
     all.extend(b.build_detached()?);
     all.extend(std::mem::take(&mut b.extra));
+    let targets = devirt::targets(&all);
+    for body in &mut all {
+        devirt::run(body, &targets);
+    }
+    crate::generators::run(&mut all);
     let mutable_fields = rc::mutable_fields(analysis, &all);
     crate::inline::run(&mut all, analysis);
     for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
@@ -1059,6 +1064,11 @@ fn build_via_mir(
     if let Some(e) = b.check_parallel(&bodies) {
         return Err(e);
     }
+    // Before inlining takes the ramp apart and before the split makes the
+    // generator a state machine, either of which leaves nothing to copy; and
+    // before counting, which then sees a generator run in place as the
+    // ordinary code it is.
+    crate::generators::run(&mut bodies);
     let mutable_fields = rc::mutable_fields(analysis, &bodies);
     crate::inline::run(&mut bodies, analysis);
     for body in &mut bodies { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }

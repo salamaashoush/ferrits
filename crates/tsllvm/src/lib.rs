@@ -15,6 +15,7 @@ pub mod compilation;
 pub mod cpu;
 pub mod features;
 mod fold;
+mod generators;
 pub mod coro;
 pub mod cycle;
 pub mod devirt;
