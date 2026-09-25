@@ -352,8 +352,9 @@ subsequent integer consumers to use that proof instead of treating the converted
 value as an unrestricted double. `bigint_number_division.ts` checks bounded
 shifted and masked inputs with zero, negative and boundary divisors.
 
-Ordinary `%` and `%=` retain floating-point results because integer inputs can
-produce NaN or negative zero. A wrapping integer conversion can discard those
+A `%` or `%=` the representation fixpoint below does not make an integer keeps
+a floating-point result, because integer inputs can produce NaN or negative
+zero. A wrapping integer conversion can discard those
 distinctions. Within a basic block, exact integer operands below 2^53 allow that
 conversion of division or remainder to use native integer arithmetic. Copies and
 `Math.trunc` preserve the conversion fact; reassignment invalidates facts that
@@ -412,8 +413,28 @@ demotes its destination to `Repr::F64`:
 |---|---|
 | integral literal, `&` `\|` `^` `<<` `>>`, `.length`, `Date.now()` | `Int` |
 | `Math.floor/ceil/round/trunc/imul/sign` | `Int` |
-| `+` `-` `*` | `Int` if both operands are, else `F64` |
-| `/`, `%`, `**`, non-integral literal, `Math.sqrt` and friends | `F64` |
+| `+` `-` | `Int` if both operands are, else `F64` |
+| `*` | the same, where no `-0` can arise or none can be seen |
+| `%` | `Int` over integers by a constant other than `0` and `-1`, where no `-0` can be seen |
+| `/`, `**`, non-integral literal, `Math.sqrt` and friends | `F64` |
+
+Negative zero is the other value an integer cannot hold. `0 * -5`, `-6 % 3`
+and `-x` at zero answer `-0`, which prints as `-0`, divides into `-Infinity`
+and is not `Object.is` to `0`, so each of those operators is an integer only
+where the sign cannot arise or where nothing reading the result can tell. A
+positive constant factor and a square cannot answer `-0` from an integer. A
+comparison, a bitwise operator, a truthiness test, an index, a string
+conversion and a discarded value are all blind to it, and so is either side of
+a sum whose other side is an integer, `x + -0` being `x` for every `x` but
+`-0`. Blindness passes down through arithmetic, since an operand's sign of zero
+only ever reaches the result's. A `let` or `const` is blind while every read of
+it is, which each round assumes and then checks: a read that is not blind, or
+one no walk reached, marks the binding for good and costs another round. That
+is JavaScriptCore's negative-zero propagation done ahead of time, without a
+deoptimisation to fall back on, and it is what makes `sum += i % 1000` an
+integer loop LLVM vectorises. `tests/conformance/negative_zero_arithmetic.ts`
+pins each case against node; before it, `0 * -5` held in an integer printed
+`0`.
 
 Demotion propagates through assignments, arguments and returns until nothing
 changes. Because demotion is monotone the fixpoint terminates; 64 rounds is the
