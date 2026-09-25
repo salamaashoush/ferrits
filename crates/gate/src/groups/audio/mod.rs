@@ -33,6 +33,18 @@ const WEBAUDIO: Standard = Standard {
     renamed: &[] as &[idl::Renamed],
     scratch: "webaudio-idl",
     done: "webaudio idl: ok",
+    realm: Some(&WORKLET),
+    also: &[],
+};
+
+/// What a file an `addModule` reached sees on its global object, which a
+/// program has nowhere else: the probe adds its checks as a module.
+const WORKLET: idl::Realm<'static> = idl::Realm {
+    blocks: &["AudioWorkletGlobalScope", "AudioWorkletProcessor", "AudioParamDescriptor"],
+    scopes: &["AudioWorkletGlobalScope"],
+    file: "scope.ts",
+    enter: "import { OfflineAudioContext as ProbeContext } from \"tsllvm:audio\";\n\
+            await new ProbeContext(1, 128, 48000).audioWorklet.addModule(new URL(\"./scope.ts\", import.meta.url));",
 };
 
 /// The declarations of the pinned `webaudio.idl` the package answers for
@@ -46,6 +58,7 @@ const OWNED: &[&str] = &[
     "AudioBufferSourceNode",
     "AudioBufferSourceOptions",
     "AudioContextLatencyCategory",
+    "AudioContextOptions",
     "AudioContextRenderSizeCategory",
     "AudioContextState",
     "AudioDestinationNode",
@@ -53,6 +66,7 @@ const OWNED: &[&str] = &[
     "AudioNode",
     "AudioNodeOptions",
     "AudioParam",
+    "AudioParamDescriptor",
     "AudioParamMap",
     "AudioPlaybackStats",
     "AudioProcessingEvent",
@@ -62,9 +76,13 @@ const OWNED: &[&str] = &[
     "AudioSinkOptions",
     "AudioSinkType",
     "AudioTimestamp",
+    "AudioWorklet",
+    "AudioWorkletGlobalScope",
     "AudioWorkletNode",
     "AudioWorkletNodeOptions",
+    "AudioWorkletProcessor",
     "AutomationRate",
+    "BaseAudioContext",
     "BiquadFilterNode",
     "BiquadFilterOptions",
     "BiquadFilterType",
@@ -111,10 +129,20 @@ const OWNED: &[&str] = &[
 const CHROME: &str = "crates/gate/src/groups/audio/chrome.mjs";
 
 pub fn checks(ctx: &Ctx) -> Vec<Check> {
+    let mut out = page_fixtures(ctx, GROUP, "tests/audio");
+    out.push(Check::new(GROUP, "every member of the pinned Web Audio IDL", |ctx| {
+        coverage(ctx, &WEBAUDIO)
+    }));
+    out
+}
+
+/// Every fixture under `dir`, each held to Chrome's page the way this
+/// group's are. The `media` group's are the same checks over its own.
+pub(crate) fn page_fixtures(ctx: &Ctx, group: &'static str, dir: &str) -> Vec<Check> {
     // A program with a worklet is a directory: `main.ts` and the module it adds.
-    let mut files = ts_files(&ctx.root.join("tests/audio"));
-    files.extend(main_files(&ctx.root.join("tests/audio")));
-    let mut out: Vec<Check> = files
+    let mut files = ts_files(&ctx.root.join(dir));
+    files.extend(main_files(&ctx.root.join(dir)));
+    files
         .into_iter()
         .map(|path| {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -125,7 +153,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
                 .and_then(|t| t.trim().parse::<f64>().ok())
                 .unwrap_or(1e-6);
             let p = Program::load(&ctx.root, &path);
-            Check::new(GROUP, p.name.clone(), move |ctx| {
+            Check::new(group, p.name.clone(), move |ctx| {
                 if let Some(want) = p.header.tsllvm_refuses.clone() {
                     refused(ctx, &p, &want)
                 } else if own {
@@ -135,11 +163,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
                 }
             })
         })
-        .collect();
-    out.push(Check::new(GROUP, "every member of the pinned Web Audio IDL", |ctx| {
-        coverage(ctx, &WEBAUDIO)
-    }));
-    out
+        .collect()
 }
 
 fn ours(ctx: &Ctx, p: &Program) -> Result<String, Outcome> {

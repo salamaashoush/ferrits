@@ -74,11 +74,35 @@ pub struct Probe<'a> {
     pub renamed: &'a [Renamed],
     /// What the generated program prints when it has checked everything.
     pub done: &'a str,
+    /// The blocks that live in another realm than the module's, where the
+    /// standard has one.
+    pub realm: Option<&'a Realm<'a>>,
+}
+
+/// A global scope of the standard's own that a program reaches only from a
+/// file of its own, the way `AudioWorkletGlobalScope` is what a file an
+/// `addModule` reached sees and nothing else does. Its names are globals
+/// there and nowhere else, so they are checked in that file, by name, with
+/// nothing imported.
+pub struct Realm<'a> {
+    /// The blocks checked there.
+    pub blocks: &'a [&'a str],
+    /// Those of them that are the global scope itself, whose members are
+    /// bindings of the realm rather than members of a type.
+    pub scopes: &'a [&'a str],
+    /// The file the checks are written to, beside the probe.
+    pub file: &'a str,
+    /// What the probe does to reach that file, which the compiler follows.
+    pub enter: &'a str,
 }
 
 impl Probe<'_> {
     fn covers(&self, name: &str) -> bool {
-        self.only.is_empty() || self.only.contains(&name)
+        (self.only.is_empty() || self.only.contains(&name)) && !self.elsewhere_realm(name)
+    }
+
+    fn elsewhere_realm(&self, name: &str) -> bool {
+        self.realm.is_some_and(|r| r.blocks.contains(&name))
     }
 }
 
@@ -151,24 +175,75 @@ impl Idl {
     /// `html.idl` is the whole of HTML and the canvas is thirty of its
     /// blocks, where `webgpu.idl` is nothing but WebGPU and names none.
     pub fn probe(&self, into: &Probe<'_>) -> String {
-        let elsewhere = into.elsewhere;
-        let renamed = into.renamed;
         let mut types: BTreeSet<&str> = BTreeSet::new();
         let mut values: BTreeSet<&str> = BTreeSet::new();
-        let mut body = String::new();
         let mut n = 0usize;
+        let body = self.checks(into, |name| into.covers(name), &[], &mut types, &mut values, &mut n);
+        let mut out = String::from(HEADER);
+        // A name imported as a value is a type as well, and importing it twice
+        // is a redeclaration `tsc` and the binder both refuse.
+        let _ = writeln!(out, "import type {{");
+        for t in types.iter().filter(|t| !values.contains(*t)) {
+            let _ = writeln!(out, "  {t},");
+        }
+        let _ = writeln!(out, "}} from {:?};", into.module);
+        if !values.is_empty() {
+            let _ = writeln!(out, "import {{ {} }} from {:?};",
+                values.iter().copied().collect::<Vec<_>>().join(", "), into.module);
+        }
+        out.push_str(FAIL);
+        out.push_str(&body);
+        if let Some(realm) = into.realm {
+            let _ = writeln!(out, "\n{}", realm.enter);
+        }
+        let _ = writeln!(out, "\nconsole.log({:?});", into.done);
+        out
+    }
+
+    /// The checks for the blocks a realm holds, as the file the probe
+    /// reaches, where the probe has one.
+    pub fn realm_probe(&self, into: &Probe<'_>) -> Option<String> {
+        let realm = into.realm?;
+        let mut types: BTreeSet<&str> = BTreeSet::new();
+        let mut values: BTreeSet<&str> = BTreeSet::new();
+        // Numbered past anything the probe itself could reach, so a
+        // diagnostic's `M{n}` is one line in one file.
+        let mut n = 100_000usize;
+        let body = self.checks(into, |name| realm.blocks.contains(&name), realm.scopes, &mut types, &mut values, &mut n);
+        let mut out = String::from(HEADER);
+        out.push_str(FAIL);
+        out.push_str(&body);
+        Some(out)
+    }
+
+    fn checks<'s>(
+        &'s self,
+        into: &Probe<'_>,
+        covers: impl Fn(&str) -> bool,
+        scopes: &[&str],
+        types: &mut BTreeSet<&'s str>,
+        values: &mut BTreeSet<&'s str>,
+        n: &mut usize,
+    ) -> String {
+        let elsewhere = into.elsewhere;
+        let renamed = into.renamed;
+        let mut body = String::new();
         for block in &self.blocks {
-            if !into.covers(&block.name) {
+            if !covers(&block.name) {
                 continue;
             }
+            // A global scope's members are the realm's own bindings, so each
+            // is its name read as a value.
+            let scope = scopes.contains(&block.name.as_str());
             let ts = renamed.iter().find(|r| r.owner == block.name).map(|r| r.ts);
-            if ts.is_none() && block.kind != Kind::Namespace {
+            if ts.is_none() && block.kind != Kind::Namespace && !scope {
                 types.insert(&block.name);
             }
             let owner = ts.unwrap_or(&block.name);
             let _ = writeln!(body, "\n// {}", block.name);
             for member in &block.members {
-                n += 1;
+                *n += 1;
+                let n = *n;
                 let skip = |name: &str| {
                     elsewhere.iter().any(|e| e.owner == block.name && e.member == name)
                 };
@@ -177,7 +252,11 @@ impl Idl {
                         if skip(name) {
                             continue;
                         }
-                        let _ = writeln!(body, "type M{n} = {owner}[\"{name}\"];");
+                        if scope {
+                            let _ = writeln!(body, "type M{n} = typeof {name};");
+                        } else {
+                            let _ = writeln!(body, "type M{n} = {owner}[\"{name}\"];");
+                        }
                     }
                     Member::Operation(name) => {
                         if skip(name) {
@@ -186,7 +265,11 @@ impl Idl {
                         // Declared as an operation, so it has to be callable:
                         // a property of the same name would satisfy the line
                         // above and is not what the standard declares.
-                        let _ = writeln!(body, "type M{n} = {owner}[\"{name}\"];");
+                        if scope {
+                            let _ = writeln!(body, "type M{n} = typeof {name};");
+                        } else {
+                            let _ = writeln!(body, "type M{n} = {owner}[\"{name}\"];");
+                        }
                         let _ = writeln!(
                             body,
                             "const c{n}: M{n} extends (...a: never[]) => unknown ? true : false = true;"
@@ -236,6 +319,7 @@ impl Idl {
                 if all.is_empty() {
                     continue;
                 }
+                let n = *n;
                 let union = all.join(" | ");
                 // Both directions: every value the standard declares is in
                 // the union, and the union holds nothing the standard does
@@ -248,31 +332,16 @@ impl Idl {
                 );
             }
         }
-        let mut out = String::from(
-            "// Generated from a pinned IDL by the gate.\n\
-             // Every line names a member the standard declares. Do not edit: the\n\
-             // IDL is the source, and the gate writes this again.\n\n",
-        );
-        // A name imported as a value is a type as well, and importing it twice
-        // is a redeclaration `tsc` and the binder both refuse.
-        let _ = writeln!(out, "import type {{");
-        for t in types.iter().filter(|t| !values.contains(*t)) {
-            let _ = writeln!(out, "  {t},");
-        }
-        let _ = writeln!(out, "}} from {:?};", into.module);
-        if !values.is_empty() {
-            let _ = writeln!(out, "import {{ {} }} from {:?};",
-                values.iter().copied().collect::<Vec<_>>().join(", "), into.module);
-        }
-        out.push_str(
-            "\nfunction fail(what: string): void {\n  \
-             throw new Error(`${what} is not the value the pinned IDL gives it`);\n}\n",
-        );
-        out.push_str(&body);
-        let _ = writeln!(out, "\nconsole.log({:?});", into.done);
-        out
+        body
     }
 }
+
+const HEADER: &str = "// Generated from a pinned IDL by the gate.\n\
+     // Every line names a member the standard declares. Do not edit: the\n\
+     // IDL is the source, and the gate writes this again.\n\n";
+
+const FAIL: &str = "\nfunction fail(what: string): void {\n  \
+     throw new Error(`${what} is not the value the pinned IDL gives it`);\n}\n";
 
 fn clip(line: &str) -> String {
     // An enumeration's diagnostic carries the whole union, which is a

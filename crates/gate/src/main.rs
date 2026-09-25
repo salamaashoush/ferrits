@@ -59,6 +59,7 @@ const GROUPS: &[Group] = &[
     Group { name: "raylib", doc: "the pixel-free half of the raylib gate", in_check: true, build: groups::scripts::raylib },
     Group { name: "canvas", doc: "Canvas 2D over Skia on the WebGPU device, under --rc-check", in_check: true, build: groups::canvas::checks },
     Group { name: "audio", doc: "Web Audio against Chrome's own in a page, and the pinned IDL against the package", in_check: true, build: groups::audio::checks },
+    Group { name: "media", doc: "the Web media APIs against Chrome's own in a page, and each pinned IDL against its package", in_check: true, build: groups::media::checks },
     Group { name: "webgpu", doc: "the pinned WebGPU IDL against the package, and the fixtures against a device", in_check: true, build: groups::webgpu::checks },
     Group { name: "values", doc: "value-style code allocates nothing", in_check: true, build: groups::scripts::values },
     Group { name: "napi", doc: "a Node-API addon linked while compiling, byte-identical to node", in_check: true, build: groups::scripts::napi },

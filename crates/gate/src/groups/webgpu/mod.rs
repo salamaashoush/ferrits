@@ -143,6 +143,7 @@ fn coverage(ctx: &Ctx) -> Outcome {
         elsewhere: ELSEWHERE,
         renamed: RENAMED,
         done: "webgpu idl: ok",
+        realm: None,
     };
     if let Err(e) = std::fs::write(&file, idl.probe(&probe)) {
         return Outcome::Fail(format!("writing {}: {e}", file.display()));

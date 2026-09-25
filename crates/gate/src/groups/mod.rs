@@ -8,6 +8,7 @@ pub mod canvas;
 pub mod conformance;
 pub mod ir;
 pub mod leaks;
+pub mod media;
 pub mod rc;
 pub mod reproducible;
 pub mod runtime;

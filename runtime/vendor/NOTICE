@@ -448,3 +448,10 @@ w3c/webaudio.idl is the Web Audio API's IDL as webref extracts it (commit
 23cee93, 23 September 2026), under the W3C Software and Document Licence. The
 `audio` gate group holds `tsllvm:audio` to every member of the interfaces it
 names there.
+
+w3c/webcodecs.idl and the seven w3c/webcodecs-*-codec-registration.idl beside
+it are WebCodecs and its codec registrations as webref extracts them (commit
+a0c28c1, 25 September 2026), under the W3C Software and Document Licence. The
+`media` gate group reads them as one standard, a registration's `partial
+dictionary` adding to WebCodecs' own, and holds `tsllvm:webcodecs` to every
+member of the declarations it names there.

@@ -107,11 +107,15 @@ fn dies_of_sigterm(ctx: &Ctx, p: &Program) -> Outcome {
 /// The `audio` group holds Web Audio to its IDL with the same check.
 pub(crate) struct Standard {
     pub path: &'static str,
+    /// Further pinned files read as more of the same standard, the way a
+    /// codec registration's `partial dictionary` adds to WebCodecs'.
+    pub also: &'static [&'static str],
     pub module: &'static str,
     pub owned: &'static [&'static str],
     pub renamed: &'static [idl::Renamed],
     pub scratch: &'static str,
     pub done: &'static str,
+    pub realm: Option<&'static idl::Realm<'static>>,
 }
 
 const HTML: Standard = Standard {
@@ -121,6 +125,8 @@ const HTML: Standard = Standard {
     renamed: &[],
     scratch: "canvas-idl",
     done: "canvas idl: ok",
+    realm: None,
+    also: &[],
 };
 
 /// The Geometry Interfaces, every declaration of which is `tsllvm:geometry`'s.
@@ -131,6 +137,8 @@ const GEOMETRY: Standard = Standard {
     renamed: &[],
     scratch: "geometry-idl",
     done: "geometry idl: ok",
+    realm: None,
+    also: &[],
 };
 
 /// The Gamepad API, `tsllvm:window/gamepad`, with `getGamepads()` on the
@@ -155,6 +163,8 @@ const GAMEPAD: Standard = Standard {
     renamed: &[idl::Renamed { owner: "Navigator", ts: "(typeof navigator)" }],
     scratch: "gamepad-idl",
     done: "gamepad idl: ok",
+    realm: None,
+    also: &[],
 };
 
 /// The declarations of `html.idl` that are this surface. The file is the
@@ -199,10 +209,15 @@ const OWNED: &[&str] = &[
 /// Every member of a surface a pinned IDL declares, checked by the compiler
 /// the way the `webgpu` group checks `webgpu.idl`.
 pub(crate) fn coverage(ctx: &Ctx, standard: &Standard) -> Outcome {
-    let path = ctx.root.join(standard.path);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Outcome::Fail(format!("cannot read {}", path.display()));
-    };
+    let mut text = String::new();
+    for file in std::iter::once(&standard.path).chain(standard.also) {
+        let path = ctx.root.join(file);
+        let Ok(part) = std::fs::read_to_string(&path) else {
+            return Outcome::Fail(format!("cannot read {}", path.display()));
+        };
+        text.push_str(&part);
+        text.push('\n');
+    }
     let idl = match idl::Idl::parse(&text) {
         Ok(idl) => idl,
         Err(e) => return Outcome::Fail(format!("reading the pinned IDL: {e}")),
@@ -220,9 +235,16 @@ pub(crate) fn coverage(ctx: &Ctx, standard: &Standard) -> Outcome {
         elsewhere: &[],
         renamed: standard.renamed,
         done: standard.done,
+        realm: standard.realm,
     };
     if let Err(e) = std::fs::write(&file, idl.probe(&probe)) {
         return Outcome::Fail(format!("writing {}: {e}", file.display()));
+    }
+    if let (Some(realm), Some(text)) = (standard.realm, idl.realm_probe(&probe)) {
+        let other = dir.join(realm.file);
+        if let Err(e) = std::fs::write(&other, text) {
+            return Outcome::Fail(format!("writing {}: {e}", other.display()));
+        }
     }
     let p = Program::load(&ctx.root, &file);
     let built = match build::build(ctx, &p, &[]) {
