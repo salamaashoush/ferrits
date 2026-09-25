@@ -169,8 +169,9 @@ pub(super) fn run(body: &mut Body) {
 /// array is longer than the mask. `x & mask` is never negative and never past
 /// the mask, so where it is, every index the loop can make is in range and a
 /// copy of the loop with each test of that index answered runs instead. Only
-/// a loop that cannot change the array's length qualifies: no call, and no
-/// store through an index, which can grow an array.
+/// a copy that cannot change the array's length qualifies, which is a copy
+/// with no call left in it: a store at the masked index grows the array only
+/// through the call its own answered test now skips.
 pub(super) fn masked(body: &mut Body) {
     if body.blocks.is_empty() || body.is_async || body.is_generator || body.coroutine.is_some() { return; }
     let count = body.blocks.len();
@@ -181,7 +182,7 @@ pub(super) fn masked(body: &mut Body) {
         if !reachable.contains(&header) || processed.contains(&header) || !cycles.contains(&header) { continue; }
         let Some(blocks) = region(body, header) else { continue; };
         if blocks.iter().any(|id| *id as usize >= count || processed.contains(id)) { continue; }
-        let Some(found) = masked_checks(body, &blocks) else { continue; };
+        let Some(found) = masked_checks(body, header, &blocks) else { continue; };
         version(body, header, &blocks, found);
         processed.extend(blocks);
     }
@@ -203,8 +204,10 @@ fn quiet(rv: &RValue) -> bool {
             crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::PURE))
         }
         RValue::Call { func: Callee::Intrinsic(..), .. } => true,
-        RValue::Call { .. } | RValue::New { .. } | RValue::NapiFrom(_) | RValue::NapiInto(_)
-        | RValue::NapiCall(_) | RValue::NapiNew(_) | RValue::NapiExports(_) => false,
+        // An allocation touches no array but its own; a constructor is a call.
+        RValue::New { ctor, .. } => !ctor,
+        RValue::Call { .. } | RValue::NapiFrom(_) | RValue::NapiInto(_) | RValue::NapiCall(_)
+        | RValue::NapiNew(_) | RValue::NapiExports(_) => false,
         _ => true,
     }
 }
@@ -253,7 +256,7 @@ fn invariant(array: &Operand, defs: &Definitions<'_>, globals: &HashSet<String>,
     }
 }
 
-fn masked_checks(body: &Body, blocks: &[BlockId]) -> Option<Masked> {
+fn masked_checks(body: &Body, header: BlockId, blocks: &[BlockId]) -> Option<Masked> {
     let mut defs: Definitions<'_> = HashMap::default();
     let mut globals = HashSet::default();
     for &id in blocks {
@@ -266,24 +269,15 @@ fn masked_checks(body: &Body, blocks: &[BlockId]) -> Option<Masked> {
                 StmtKind::Assign(Place::Global(g), _) => {
                     globals.insert(g.clone());
                 }
-                StmtKind::Assign(Place::Index { .. } | Place::Cell(_), _) => return None,
+                StmtKind::Assign(Place::Cell(_), _) => return None,
                 _ => {}
             }
-            if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &stmt.kind
-                && !quiet(rv)
-            {
-                return None;
-            }
         }
-        match &block.term {
-            Term::Call { .. } | Term::Await { .. } | Term::Yield { .. } | Term::Park | Term::Throw { .. } => {
-                return None;
-            }
-            term => {
-                if let Some(l) = crate::rc::terminator_writes(term) {
-                    defs.insert(l, None);
-                }
-            }
+        if matches!(block.term, Term::Await { .. } | Term::Yield { .. } | Term::Park) {
+            return None;
+        }
+        if let Some(l) = crate::rc::terminator_writes(&block.term) {
+            defs.insert(l, None);
         }
     }
     let mut found: Option<(Operand, i64)> = None;
@@ -299,6 +293,28 @@ fn masked_checks(body: &Body, blocks: &[BlockId]) -> Option<Masked> {
         }
     }
     let (array, mask) = found?;
+    // What the copy can reach once its tests are answered has to leave the
+    // length alone; what only an answered test's other arm reached, the call
+    // that grows an array for a store past its end among them, is not in it.
+    let inside: HashSet<BlockId> = blocks.iter().copied().collect();
+    let mut reached = HashSet::default();
+    let mut work = vec![header];
+    while let Some(id) = work.pop() {
+        if !inside.contains(&id) || !reached.insert(id) { continue; }
+        let block = &body.blocks[id as usize];
+        for stmt in &block.stmts {
+            if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &stmt.kind
+                && !quiet(rv)
+            {
+                return None;
+            }
+        }
+        match &block.term {
+            Term::Call { .. } | Term::Throw { .. } => return None,
+            Term::If { then, .. } if checks.contains(&id) => work.push(*then),
+            term => work.extend(term.successors()),
+        }
+    }
     Some(Masked { checks, array, mask })
 }
 
@@ -513,12 +529,30 @@ mod tests {
     }
 
     #[test]
+    fn versions_a_masked_store_whose_growth_only_the_answered_test_reached() {
+        let mut body = masked_loop(7);
+        let grow = body.new_block();
+        body.blocks[3].term = Term::If { cond: local(6), then: 4, else_: grow };
+        body.blocks[grow as usize].stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Call { func: Callee::Runtime("ts_array_ensure"), args: vec![local(0), local(4)] }),
+            Default::default(),
+        ));
+        body.blocks[grow as usize].term = Term::Goto(4);
+        body.blocks[4].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Index { base: 0, index: Box::new(local(4)) }, RValue::Use(local(8))),
+            Default::default(),
+        ));
+        masked(&mut body);
+        assert_eq!(body.blocks.len(), 8 + 5 + 2);
+    }
+
+    #[test]
     fn keeps_the_test_where_the_length_may_change_or_the_mask_is_negative() {
         for case in 0..4 {
             let mut body = if case == 0 { masked_loop(-1) } else { masked_loop(7) };
             match case {
                 1 => body.blocks[4].stmts.push(Stmt::new(
-                    StmtKind::Assign(Place::Index { base: 0, index: Box::new(local(4)) }, RValue::Use(local(8))),
+                    StmtKind::Eval(RValue::Call { func: Callee::Runtime("ts_array_ensure"), args: vec![local(0), local(2)] }),
                     Default::default(),
                 )),
                 2 => body.blocks[4].term = Term::Call {

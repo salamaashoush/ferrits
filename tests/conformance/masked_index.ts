@@ -42,6 +42,30 @@ function grows(xs: number[], n: number): number {
 }
 console.log("grows", grows([1, 2, 3], 16));
 
+// A store at the masked index: into an array longer than the mask it can
+// never grow it, and into a shorter one it grows it one slot at a time.
+function stores(xs: number[], n: number): string {
+  for (let i = 0; i < n; i++) xs[i & 7] = (xs[i & 7] ?? 0) + i;
+  return xs.join(",");
+}
+console.log("stores", stores([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 20), stores([1, 2, 3], 20));
+
+class Cell {
+  value: number;
+  constructor(value: number) {
+    this.value = value;
+  }
+}
+const cells: Cell[] = [];
+for (let i = 0; i < 16; i++) cells.push(new Cell(-1));
+let kept = 0;
+for (let i = 0; i < 100; i++) {
+  const c = new Cell(i);
+  cells[i & 15] = c;
+  kept += c.value;
+}
+console.log("cells", kept, cells.map((c) => c.value).join(","));
+
 const late: number[] = [4, 5];
 function early(n: number): number {
   let s = 0;
