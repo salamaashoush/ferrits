@@ -356,13 +356,23 @@ static void fill_peer(TsWatch *w) {
 // an address nor a port. All three were read off node 26 rather than guessed;
 // `tests/extensions/echo.ts` prints one of each.
 
+static void reject_system(TsPromise *p, const char *msg, int err, const TsSysCall *call) {
+  void *e = tsi_system_error(msg, err, call);
+  if (e) {
+    tsi_promise_reject_owned(p, e);
+  } else {
+    tsi_promise_settle_error(p, msg);
+  }
+}
+
 void tsi_reject_sock(TsPromise *p, const char *call, int err) {
   const char *code;
   const char *text;
   tsi_uv_error(err, &code, &text);
   char msg[256];
   snprintf(msg, sizeof msg, "%s %s", call, code);
-  tsi_promise_settle_error(p, msg);
+  const TsSysCall sys = {.syscall = call};
+  reject_system(p, msg, err, &sys);
 }
 
 void tsi_reject_addr(TsPromise *p, const char *call, int err,
@@ -378,28 +388,34 @@ void tsi_reject_addr(TsPromise *p, const char *call, int err,
   } else {
     snprintf(msg, sizeof msg, "%s %s %s:%d", call, code, addr, port);
   }
-  tsi_promise_settle_error(p, msg);
+  const TsSysCall sys = {.syscall = call, .address = addr, .port = port, .has_port = 1};
+  reject_system(p, msg, err, &sys);
 }
 
 // What `getaddrinfo` or `getnameinfo` failed with, under the name node gives
 // it. Node reports libuv's `UV_EAI_*` set, of which two ever reach a program:
 // a name that does not resolve and a resolver that would not answer.
 void tsi_reject_lookup(TsPromise *p, const char *call, int gai, const char *host) {
+  // libuv's numbers for the three, which are what node's `errno` carries.
   const char *code = "EAI_FAIL";
+  int uv = 3002;
   if (gai == EAI_NONAME
 #ifdef EAI_NODATA
       || gai == EAI_NODATA
 #endif
   ) {
     code = "ENOTFOUND";
+    uv = 3008;
   } else if (gai == EAI_AGAIN) {
     code = "EAI_AGAIN";
+    uv = 3001;
   }
   // `lookupService` under `dns/promises` names no address in its message,
   // which is node's own inconsistency with the callback form and is kept.
   char msg[256];
   snprintf(msg, sizeof msg, "%s %s%s%s", call, code, host[0] ? " " : "", host);
-  tsi_promise_settle_error(p, msg);
+  const TsSysCall sys = {.syscall = call, .hostname = host[0] ? host : NULL, .code = code};
+  reject_system(p, msg, uv, &sys);
 }
 
 // -------------------------------------------------------------- operations
@@ -936,7 +952,8 @@ static void *connect_error(const TsWatch *w, const NetWork *n, int err) {
   const char *text;
   tsi_uv_error(err, &code, &text);
   snprintf(msg, sizeof msg, "connect %s %s:%d", code, w->peer, w->peer_port);
-  return tsi_error_new(msg);
+  const TsSysCall call = {.syscall = "connect", .address = w->peer, .port = w->peer_port, .has_port = 1};
+  return tsi_system_error(msg, err, &call);
 }
 
 // The bind, shared by `listen` and by the HTTP server, which wants the

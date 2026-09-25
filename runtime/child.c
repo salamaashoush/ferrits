@@ -597,6 +597,8 @@ typedef struct TsChildProcess {
   int32_t start_error;
   // What the failure names, which is the file as the call wrote it.
   char *label;
+  // The arguments after it, which a failure to start carries as `spawnargs`.
+  TsArray *spawnargs;
   // How many of the two output streams have yet to end. `close` waits for
   // them: a grandchild holding the write end open after the child has gone
   // makes `exit` and `close` two moments rather than one, which they are under
@@ -653,6 +655,7 @@ void ts_child_drop(void *p) {
   if (--c->rc > 0) return;
   child_release(c);
   free(c->label);
+  if (c->spawnargs) ts_array_drop(c->spawnargs);
   if (c->out) ts_readable_drop(c->out);
   if (c->err) ts_readable_drop(c->err);
   if (c->in) ts_node_writable_drop(c->in);
@@ -898,7 +901,10 @@ static void child_failed_to_start(void *ctx) {
   tsi_uv_error(c->start_error, &code, &text);
   (void)text;
   snprintf(msg, sizeof msg, "spawn %s %s", c->label ? c->label : "", code);
-  void *err = tsi_error_new(msg);
+  char syscall[4200];
+  snprintf(syscall, sizeof syscall, "spawn %s", c->label ? c->label : "");
+  const TsSysCall call = {.syscall = syscall, .path = c->label ? c->label : "", .args = c->spawnargs};
+  void *err = tsi_system_error(msg, c->start_error, &call);
   tsi_emit1(&c->on_error, err);
   if (err && tsi_error_ops) tsi_error_ops->drop(err);
   // Node fires `close` with the negative errno, never fires `exit` at all, and
@@ -965,6 +971,12 @@ static TsChildProcess *child_spawn(const char *const *parts, int64_t n) {
     if (out[0] >= 0) close(out[0]);
     if (err[0] >= 0) close(err[0]);
     c->start_error = why;
+    const int64_t given = n > 0 ? n - 1 : 0;
+    c->spawnargs = ts_array_new((int64_t)sizeof(TsString *), given, &ts_elem_str);
+    for (int64_t i = 0; i < given; i++) {
+      TsString *part = ts_str_new_lit(parts[i + 1]);
+      memcpy(c->spawnargs->data + i * (int64_t)sizeof part, &part, sizeof part);
+    }
     c->code = -why;
     c->sig = 0;
     // Reaped in the sense that asks: nothing is coming, so `exitCode` answers

@@ -324,3 +324,27 @@ pub fn end<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
+
+/// `server.close([callback])`, where the callback is a one-time `close`
+/// listener, as `http.Server`'s is.
+pub fn close<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    if let Some(cbe) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        let Some(ev) = crate::api::event::find("net.Server.prototype", "close", false) else {
+            return err(b.file, cx.span, "`net.Server` has no `close` event");
+        };
+        let want = crate::api::event::listener_ty_built(b.a, ev, &cx.recv_ty);
+        let (crv, ct, cr) = b.expr_as(cbe, &want, Repr::F64)?;
+        let cb = b.materialise(crv, ct, cr);
+        let call = b.rt_call(
+            ev.set,
+            vec![recv.clone(), cb, Operand::Const(Const::F64(1f64.to_bits())), Operand::Const(Const::ElemOps(Ty::Num))],
+            Ty::Void,
+            Repr::Int,
+        );
+        b.emit(StmtKind::Eval(call));
+    }
+    let call = b.rt_call("ts_socket_destroy", vec![recv.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(recv), cx.recv_ty.clone(), cx.repr))
+}

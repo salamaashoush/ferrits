@@ -161,7 +161,9 @@ members! {
         // readings `Listener` offers. `Ops` carries the counting pair for it,
         // the runtime being unable to name a shape.
         fn address() -> _ from address_info = Lower::Rt("ts_watch_address_info", &[Recv, Ops]);
-        fn close() -> Void = Lower::Rt("ts_socket_destroy", &[Recv]);
+        // Node's: the callback is a one-time `close` listener and the server
+        // answers itself, so registrations chain.
+        opt0 close(_) -> Self = Lower::Custom(crate::build::lower::net::close);
     }
 
     "net.Socket.prototype" {

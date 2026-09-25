@@ -1082,12 +1082,17 @@ void ts_chdir(TsString *dir) {
   if (chdir(p) == 0) return;
   // node's own wording, which is libuv's error table rather than
   // `strerror`'s: `runtime/fs.c` is where the two are held together.
+  // Node names where the process was as well as where it was sent.
+  const int err = errno;
   const char *code;
   const char *text;
-  tsi_uv_error(errno, &code, &text);
-  char msg[4096];
-  snprintf(msg, sizeof msg, "%s: %s, uv_chdir", code, text);
-  tsi_throw_named("Error", msg);
+  tsi_uv_error(err, &code, &text);
+  char from[4096];
+  if (!getcwd(from, sizeof from)) from[0] = 0;
+  char msg[8400];
+  snprintf(msg, sizeof msg, "%s: %s, chdir '%s' -> '%s'", code, text, from, p);
+  const TsSysCall call = {.syscall = "chdir", .path = from, .dest = p};
+  tsi_throw_system(msg, err, &call);
 }
 
 // `umask()` reads and `umask(m)` sets, and reading is a set of what was already

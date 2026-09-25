@@ -1191,7 +1191,7 @@ impl<'a> Infer<'a> {
             }
         }
         let base = self.namespace_of(&m.object)?;
-        crate::api::surface_name(&format!("{base}.{}", m.property.name))
+        crate::api::nested_surface(base, m.property.name.as_str())
     }
 
     /// Every type declaration a file's top level holds, under the name it is
@@ -4849,6 +4849,30 @@ impl<'a> Infer<'a> {
     /// here because a type position never reads one. The surface table is the
     /// only place the pair is looked up, so a module that grows a type gets
     /// this for free and one that does not is an error naming the pair.
+    fn nodejs_type(&mut self, span: Span, targs: Option<&'a TSTypeParameterInstantiation<'a>>, name: &str) -> Ty {
+        match name {
+            "ErrnoException" if self.a.classes.contains_key(ERRNO_ERROR) => Ty::Class(ERRNO_ERROR.into()),
+            "Timeout" | "Timer" => Ty::Timeout,
+            "Immediate" => Ty::Immediate,
+            "ProcessEnv" => crate::api::property("process", "env").unwrap_or(Ty::Error),
+            "Signals" | "Platform" | "Architecture" => Ty::Str,
+            "Dict" | "ReadOnlyDict" => match targs.and_then(|t| t.params.first()) {
+                Some(value) => {
+                    let value = self.resolve(value);
+                    Ty::Dict(Box::new(value.opt()))
+                }
+                None => {
+                    self.err(span, format!("`NodeJS.{name}` takes the type of its values"));
+                    Ty::Error
+                }
+            },
+            _ => {
+                self.err(span, format!("`NodeJS.{name}` is not a type this compiler has"));
+                Ty::Error
+            }
+        }
+    }
+
     fn qualified_builtin(&mut self, ns: &IdentifierReference<'a>, name: &str) -> Option<Ty> {
         let module = self.builtin_namespace(ns)?;
         crate::api::builtin_type(&module, name)
@@ -5763,7 +5787,7 @@ impl<'a> Infer<'a> {
                 // RSA or EC parameter object, so `Ed25519` resolves there
                 // to `CryptoKey | CryptoKeyPair` and a program has to say
                 // which it meant. Without the name it could not.
-                of @ ("CryptoKeyPair" | "KeyObjectPair") => {
+                of @ ("CryptoKeyPair" | "KeyObjectPair" | "AddressInfo" | "RemoteInfo" | "LookupAddress") => {
                     let of = of.to_string();
                     return match self.record_ty(&of) {
                         Some(t) => t,
@@ -6133,6 +6157,12 @@ impl<'a> Infer<'a> {
                 // no namespace to look the right half up in. Guarded on
                 // the name being unbound, so a program with an `Intl` of
                 // its own keeps it.
+                // `NodeJS.ErrnoException` and the rest of the namespace
+                // `@types/node` declares globally, answered from what this
+                // compiler has for each rather than from the declaration file.
+                if ns.name == "NodeJS" && self.sym_of(ns).is_none() {
+                    return self.nodejs_type(span, targs, q.right.name.as_str());
+                }
                 if ns.name == "Intl" && self.sym_of(ns).is_none() {
                     if let Some(t) = crate::infer::call::intl_type(&q.right.name) {
                         return t;
@@ -7708,7 +7738,7 @@ impl<'a> Infer<'a> {
             return;
         }
         let options = self.error_options_shape();
-        for name in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "SuppressedError", "DOMException"]
+        for name in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "SuppressedError", "DOMException", ERRNO_ERROR]
         {
             if self.a.classes.contains_key(name) {
                 continue;
@@ -7717,12 +7747,17 @@ impl<'a> Infer<'a> {
                 || (name == "SuppressedError" && u.semantic.nodes().iter().any(|node| {
                     matches!(node.kind(), oxc_ast::AstKind::VariableDeclaration(d)
                         if matches!(d.kind, VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing))
-                }))) {
+                }))
+                || (name == ERRNO_ERROR && raises_system_errors(u))) {
                 continue;
             }
             self.taken.insert(name.into());
-            for s in &mut self.a.class_scope {
-                s.insert(name.into(), name.into());
+            // A system error is an `Error` to a program, which has no name
+            // for the class behind it: only `NodeJS.ErrnoException` reaches it.
+            if name != ERRNO_ERROR {
+                for s in &mut self.a.class_scope {
+                    s.insert(name.into(), name.into());
+                }
             }
             self.a.class_order.push(name.into());
             if let Some(b) = self.a.classes.get_mut("Error") {
@@ -7756,6 +7791,13 @@ impl<'a> Infer<'a> {
                         ["error", "suppressed"].into_iter().map(|name| Field {
                             optional: false, name: name.into(), ty: Ty::Unknown, repr: Repr::F64,
                         }).collect()
+                    } else if name == ERRNO_ERROR {
+                        ERRNO_FIELDS.iter().map(|&(name, kind)| Field {
+                            optional: true,
+                            name: name.into(),
+                            ty: kind.ty(),
+                            repr: Repr::F64,
+                        }).collect()
                     } else { vec![] },
                     methods: HashMap::default(),
                     ctor: Some(if name == "SuppressedError" {
@@ -7772,9 +7814,14 @@ impl<'a> Infer<'a> {
             );
             self.a.instantiated.insert(name.to_string());
             self.a.synth_errors.push(name.to_string());
+            // A failed `fetch` carries its socket error as an `unknown`
+            // `cause`, which is a box the program has to be able to open.
+            if name == ERRNO_ERROR && self.graph.units.iter().any(|u| u.source.contains("fetch")) {
+                self.boxed.borrow_mut().insert(Ty::Class("Error".into()));
+            }
             let error = self.a.classes.get_mut(name).expect("registered native Error");
             let mut signature = error.constructor_type();
-            signature.callable_constructor = name != "DOMException";
+            signature.callable_constructor = name != "DOMException" && name != ERRNO_ERROR;
             error.constructor_surface = Some(signature);
             if name == "DOMException" {
                 error.getters.insert("code".into(), FnSig {
@@ -9349,6 +9396,23 @@ impl<'a> Infer<'a> {
             cur = a.classes.get(n).and_then(|c| c.base.as_deref());
         }
         false
+    }
+
+    /// The classes below `class` that declare `field` themselves rather than
+    /// inherit it: what `"field" in x` asks of an `x` whose own class lacks
+    /// it. `made` keeps only those the program makes, which is all a test at
+    /// run time can meet; the checker asks before it has seen every `new`.
+    pub fn field_roots(a: &Analysis, class: &str, field: &str, made: bool) -> Vec<String> {
+        a.class_order
+            .iter()
+            .filter(|k| k.as_str() != class && (!made || a.instantiated.contains(*k)) && Self::derives_from(a, k, class))
+            .filter(|k| a.classes.get(*k).is_some_and(|ci| ci.field(field).is_some()))
+            .filter(|k| {
+                a.classes.get(*k).and_then(|ci| ci.base.as_deref())
+                    .is_none_or(|b| a.classes.get(b).is_none_or(|bi| bi.field(field).is_none()))
+            })
+            .cloned()
+            .collect()
     }
 
     /// Whether any other class in the program inherits from this one.
@@ -12236,4 +12300,53 @@ fn wasm_ts_name(v: crate::wasm::ValTy) -> &'static str {
         crate::wasm::ValTy::I64 => "bigint",
         _ => "number",
     }
+}
+
+/// The class a system error is.
+///
+/// Node builds one as an `Error` with the failed call's `errno`, `code` and
+/// `syscall` on it and whichever of the rest the call had: a path and a
+/// destination, an address and a port, a host name, or a process's arguments.
+/// In that order, which is the order node sets them in.
+pub const ERRNO_ERROR: &str = "ErrnoException";
+pub const ERRNO_FIELDS: [(&str, ErrnoField); 9] = [
+    ("errno", ErrnoField::Number),
+    ("code", ErrnoField::Text),
+    ("syscall", ErrnoField::Text),
+    ("path", ErrnoField::Text),
+    ("dest", ErrnoField::Text),
+    ("address", ErrnoField::Text),
+    ("port", ErrnoField::Number),
+    ("hostname", ErrnoField::Text),
+    ("spawnargs", ErrnoField::Texts),
+];
+
+#[derive(Clone, Copy)]
+pub enum ErrnoField {
+    Number,
+    Text,
+    Texts,
+}
+
+impl ErrnoField {
+    fn ty(self) -> Ty {
+        match self {
+            ErrnoField::Number => Ty::Num.opt(),
+            ErrnoField::Text => Ty::Str.opt(),
+            ErrnoField::Texts => Ty::Array(Box::new(Ty::Str)).opt(),
+        }
+    }
+}
+
+/// Whether a file reaches something whose failures node reports as system
+/// errors: the modules over the file system, sockets, name lookup and child
+/// processes, and `process.chdir` and `fetch` beside them.
+fn raises_system_errors(u: &crate::loader::Unit<'_>) -> bool {
+    const MODULES: [&str; 12] = [
+        "fs", "fs/promises", "net", "child_process", "dns", "dns/promises", "dgram", "http", "https",
+        "http2", "tls", "readline",
+    ];
+    u.deps.iter().any(|(_, d)| matches!(d, crate::loader::Dep::Builtin(m) if MODULES.contains(m)))
+        || u.source.contains("chdir")
+        || u.source.contains("fetch")
 }

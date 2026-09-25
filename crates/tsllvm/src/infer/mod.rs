@@ -550,7 +550,7 @@ impl Analysis {
                     let global = self.builtin_error
                         && (name == "Error"
                             || name == "AggregateError"
-                            || self.synth_errors.iter().any(|s| s == name));
+                            || self.synth_errors.iter().any(|s| s == name && s != decl::ERRNO_ERROR));
                     return global.then(|| name.to_string()).filter(|n| self.classes.contains_key(n));
                 }
                 exported_class(namespace, member.property.name.as_str())

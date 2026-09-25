@@ -428,11 +428,9 @@ typedef struct HcReq {
   //
   // Node's `fetch` rejects with `TypeError: fetch failed` whatever went wrong
   // and puts the detail on `cause`; node's `http.request` emits the real one,
-  // `connect ECONNREFUSED 127.0.0.1:1`. There is one `Error` here and it has
-  // no `cause`, so matching the first means the detail is lost: that is a
-  // divergence either way and `ROADMAP.md` names the one this takes, which is
-  // node's own message, because a program reading `e.message` is what the
-  // contract is about.
+  // `connect ECONNREFUSED 127.0.0.1:1`. A connection that could not be opened
+  // carries the socket layer's error as that `cause`; a failure after it has
+  // no error of its own to carry.
   int32_t wrapped;
   // Whether this connection came off the pool, which decides what an end of
   // stream before the head means: on a fresh connection the server hung up,
@@ -708,7 +706,13 @@ static void hc_listeners_done(HcReq *r) {
   tsi_listeners_free(&r->on_finish);
 }
 
-static void hc_fail(HcReq *r, const char *why) {
+static void hc_fail_caused(HcReq *r, const char *why, void *cause);
+
+static void hc_fail(HcReq *r, const char *why) { hc_fail_caused(r, why, NULL); }
+
+// `cause` is the error the socket layer made, handed over: `fetch` rejects
+// with `fetch failed` and carries it as the `cause`, as node's does.
+static void hc_fail_caused(HcReq *r, const char *why, void *cause) {
   hc_unwatch(r);
   hc_unqueue(r);
   if (r->watch) {
@@ -718,6 +722,11 @@ static void hc_fail(HcReq *r, const char *why) {
   hc_uncount(r);
   if (r->out) {
     void *err = tsi_error_named("TypeError", r->wrapped ? "fetch failed" : why);
+    if (err && cause) {
+      tsi_error_set_cause(err, cause);
+      cause = NULL;
+    }
+    if (cause && tsi_error_ops) tsi_error_ops->drop(cause);
     if (err) {
       tsi_promise_reject_owned(r->out, err);
     } else {
@@ -731,6 +740,7 @@ static void hc_fail(HcReq *r, const char *why) {
   // rejection, and a request that never got an answer has nothing else to
   // report through. A request whose response is already out is past this: its
   // failure belongs to the body below.
+  if (cause && tsi_error_ops) tsi_error_ops->drop(cause);
   if (!r->handed && tsi_listening(r->on_error)) {
     r->body_done = 1;
     hc_timer_cancel(r);
@@ -1756,8 +1766,7 @@ static void hc_connected(void *p) {
         return;
       }
     }
-    if (err && tsi_error_ops) tsi_error_ops->drop(err);
-    hc_fail(r, "the connection could not be opened");
+    hc_fail_caused(r, "the connection could not be opened", err);
     return;
   }
   uint64_t bits = ts_promise_take_value(s->p);
@@ -1769,7 +1778,28 @@ static void hc_connected(void *p) {
 }
 
 // Take a connection from the pool or open one, then write.
+// The Fetch Standard's bad ports, which `fetch` refuses to connect to
+// whatever answers there: node's list, read off its undici.
+static int hc_bad_port(int32_t port) {
+  static const int32_t BAD[] = {
+      1,    7,    9,    11,   13,   15,   17,   19,   20,   21,   22,   23,   25,   37,
+      42,   43,   53,   69,   77,   79,   87,   95,   101,  102,  103,  104,  109,  110,
+      111,  113,  115,  117,  119,  123,  135,  137,  139,  143,  161,  179,  389,  427,
+      465,  512,  513,  514,  515,  526,  530,  531,  532,  540,  548,  554,  556,  563,
+      587,  601,  636,  989,  990,  993,  995,  1719, 1720, 1723, 2049, 3659, 4045, 4190,
+      5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+  };
+  for (size_t i = 0; i < sizeof BAD / sizeof *BAD; i++) {
+    if (BAD[i] == port) return 1;
+  }
+  return 0;
+}
+
 static void hc_start(HcReq *r) {
+  if (r->wrapped && hc_bad_port(r->port)) {
+    hc_fail_caused(r, "bad port", tsi_error_new("bad port"));
+    return;
+  }
   hc_activity(r);
   HcAgent *a = r->agent;
   if (a && !r->counted) {

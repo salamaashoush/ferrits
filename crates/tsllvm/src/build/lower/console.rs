@@ -1253,6 +1253,9 @@ impl<'a> Builder<'a> {
     /// the key this compiler files it under may carry a suffix telling two of
     /// one name apart, or be the node of a class written inside a function.
     pub(in crate::build) fn class_js_name(&self, key: &str) -> String {
+        if key == crate::infer::decl::ERRNO_ERROR {
+            return "Error".into();
+        }
         if let Some(inst) = self.a.class_instances.iter().find(|i| i.key == key)
             && let Some(class) = self.graph.unit(inst.file).class_at(inst.node)
         {
@@ -1368,12 +1371,32 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(rv));
         let rv = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
+        // A system error has only the fields its call set, where a class's
+        // field is its own property however it was left.
+        let sparse = class == crate::infer::decl::ERRNO_ERROR;
         for field in &own {
+            let value = read(self, &field.name)?;
+            let skip = match (&value, sparse) {
+                (Some((v, t, r)), true) => {
+                    let (boxed, bt, br) = self.convert(RValue::Use(v.clone()), t.clone(), *r, &Ty::Unknown, Repr::F64);
+                    let boxed = self.materialise(boxed, bt, br);
+                    let absent = self.into_temp(RValue::Binary(BinOp::Eq, boxed, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                    let (gone, here) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: absent, then: gone, else_: here });
+                    self.start(here);
+                    Some(gone)
+                }
+                _ => None,
+            };
             let key = self.intern(&field.name);
             let rv = self.rt_call("ts_ins_key", vec![Operand::Const(Const::Str(key))], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(rv));
-            if let Some((v, t, r)) = read(self, &field.name)? {
+            if let Some((v, t, r)) = value {
                 self.ins_one(v, &t, r, depth + 1)?;
+            }
+            if let Some(gone) = skip {
+                self.terminate(Term::Goto(gone));
+                self.start(gone);
             }
         }
         if let Some((c, t, r)) = cause {

@@ -1161,10 +1161,15 @@ pub fn constructible(module: &str, name: &str) -> bool {
 /// `tsc` finds them in `@types/node`, and the checker answers each by name
 /// wherever one is written, so an import of one binds a spelling and nothing
 /// else.
-pub static MODULE_TYPES: &[(&str, &[&str])] = &[(
-    "stream/web",
-    &["ReadableStreamReadDoneResult", "ReadableStreamReadResult", "ReadableStreamReadValueResult"],
-)];
+pub static MODULE_TYPES: &[(&str, &[&str])] = &[
+    ("stream/web", &["ReadableStreamReadDoneResult", "ReadableStreamReadResult", "ReadableStreamReadValueResult"]),
+    // The records a module's calls answer, under the names node's typings
+    // give them.
+    ("net", &["AddressInfo"]),
+    ("dgram", &["RemoteInfo"]),
+    ("dns", &["LookupAddress"]),
+    ("dns/promises", &["LookupAddress"]),
+];
 
 /// Whether a builtin module exports this type by name.
 pub fn module_type(module: &str, name: &str) -> bool {
@@ -1186,11 +1191,22 @@ pub enum ModuleExport {
     Member,
 }
 
+/// The surface a member of a module or of a namespace inside one is, where it
+/// is a namespace itself.
+///
+/// `util.types` is written under its dotted path, and `fs.promises` is the
+/// module `fs/promises`, which node hangs on the parent under that name for
+/// each of the four that have one.
+pub fn nested_surface(base: &str, name: &str) -> Option<&'static str> {
+    surface_name(&format!("{base}.{name}"))
+        .or_else(|| (name == "promises").then(|| surface_name(&format!("{base}/promises"))).flatten())
+}
+
 /// Resolve named builtin exports once for import binding and dependency discovery.
 /// TTY's two stream classes intentionally use the same implemented surface.
 pub fn module_export<'a>(module: &str, name: &'a str) -> Option<(&'a str, ModuleExport)> {
     let name = if module == "tty" && name == "ReadStream" { "WriteStream" } else { name };
-    let kind = if let Some(nested) = surface_name(&format!("{module}.{name}")) {
+    let kind = if let Some(nested) = nested_surface(module, name) {
         ModuleExport::Namespace(nested)
     } else if module_class(module, name)
         && (has_surface(&format!("{name}.prototype"))

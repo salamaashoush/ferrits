@@ -2621,6 +2621,53 @@ impl<'a> Builder<'a> {
                     .shapes
                     .get(*i as usize)
                     .is_some_and(|sh| sh.field(&name).is_some()),
+                // A class without the field may still hold an object of a
+                // class below it that has one, which its header says.
+                Ty::Class(c) if self.a.classes.get(c).is_some_and(|ci| ci.field(&name).is_none()) => {
+                    let roots = crate::infer::Infer::field_roots(self.a, c, &name, true);
+                    if roots.is_empty() {
+                        return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+                    }
+                    let out = self.temp(Ty::Bool, Repr::Int);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+                    let join = self.fresh();
+                    for root in roots {
+                        let test = self.into_temp(
+                            RValue::IsInstance { value: subject.clone(), base: c.clone(), class: root.clone() },
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (yes, next) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: test, then: yes, else_: next });
+                        self.start(yes);
+                        // A system error has only the fields its call set.
+                        let found = if root == crate::infer::decl::ERRNO_ERROR {
+                            let held = Ty::Class(root.clone());
+                            let Some((rv, t, r)) = self.named_field_value(&subject, &held, &name, b.span)? else {
+                                return err(self.file, b.span, "a system error field has no slot");
+                            };
+                            let (boxed, bt, br) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+                            let boxed = self.materialise(boxed, bt, br);
+                            self.into_temp(RValue::Binary(BinOp::Ne, boxed, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int)
+                        } else {
+                            Operand::Const(Const::Bool(true))
+                        };
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
+                        self.terminate(Term::Goto(join));
+                        self.start(next);
+                    }
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
+                }
+                Ty::Class(c) if c == crate::infer::decl::ERRNO_ERROR => {
+                    let Some((rv, t, r)) = self.named_field_value(&subject, &ot, &name, b.span)? else {
+                        return err(self.file, b.span, "a system error field has no slot");
+                    };
+                    let (boxed, bt, br) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+                    let boxed = self.materialise(boxed, bt, br);
+                    return Ok((RValue::Binary(BinOp::Ne, boxed, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int));
+                }
                 Ty::Class(c) => {
                     self.a.classes.get(c).is_some_and(|ci| ci.field(&name).is_some())
                 }

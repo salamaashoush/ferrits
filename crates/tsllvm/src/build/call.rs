@@ -3321,7 +3321,7 @@ impl<'a> Builder<'a> {
             }
         }
         let base = self.namespace_of(&m.object)?;
-        crate::api::surface_name(&format!("{base}.{}", m.property.name))
+        crate::api::nested_surface(base, m.property.name.as_str())
     }
 
 

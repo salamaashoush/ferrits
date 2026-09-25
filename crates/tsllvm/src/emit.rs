@@ -766,7 +766,7 @@ impl<'a> Emitter<'a> {
             // `new RangeError("x").name` is `"RangeError"` rather than the
             // `"Error"` an inherited constructor would have written.
             for sub in subs {
-                if sub == "SuppressedError" { continue; }
+                if sub == "SuppressedError" || sub == crate::infer::decl::ERRNO_ERROR { continue; }
                 self.rt_used("ts_str_dup");
                 let slot = self.field_bias(&FieldOwner::Class(sub.clone()));
                 let name = self
@@ -1390,6 +1390,32 @@ impl<'a> Emitter<'a> {
                 self.pending_globals.push(format!("@ts.error.layouts = private constant [{count} x {{ ptr, i64, ptr, i64 }}] [{}]\n", layouts.join(", ")));
                 self.rt_used("ts_set_named_error_layouts");
                 let _ = writeln!(entry, "  call void @ts_set_named_error_layouts(ptr @ts.error.layouts, i64 {count})");
+            }
+            // Where an `Error` keeps its `cause`, for the one the runtime
+            // attaches to a failed `fetch`.
+            if size != 0 && let Some(info) = self.a.classes.get("Error").cloned()
+                && let Some(index) = info.fields.iter().position(|f| f.name == "cause" && f.ty == Ty::Unknown)
+            {
+                let offsets = self.class_offsets(&info);
+                let bias = self.field_bias(&FieldOwner::Class("Error".into())) as usize;
+                self.rt_used("ts_set_error_cause");
+                let _ = writeln!(entry, "  call void @ts_set_error_cause(i64 {})", offsets[bias + index]);
+            }
+            // Where a system error keeps each of the fields the runtime fills
+            // in, in `ERRNO_FIELDS`'s order.
+            if size != 0 && let Some(info) = self.a.classes.get(crate::infer::decl::ERRNO_ERROR).cloned() {
+                let offsets = self.class_offsets(&info);
+                let bias = self.field_bias(&FieldOwner::Class(crate::infer::decl::ERRNO_ERROR.into())) as usize;
+                let at: Vec<String> = crate::infer::decl::ERRNO_FIELDS
+                    .iter()
+                    .map(|(name, _)| {
+                        let index = info.fields.iter().position(|f| f.name == *name).expect("a system error field");
+                        format!("i64 {}", offsets[bias + index])
+                    })
+                    .collect();
+                self.pending_globals.push(format!("@ts.errno.fields = private constant [{} x i64] [{}]\n", at.len(), at.join(", ")));
+                self.rt_used("ts_set_errno_fields");
+                let _ = writeln!(entry, "  call void @ts_set_errno_fields(ptr @ts.errno.fields, i64 {})", at.len());
             }
             // The same for `CancellationError`, which the runtime builds when
             // a task is cancelled with no reason of its own. It is a subclass,

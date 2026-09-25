@@ -252,6 +252,71 @@ void tsi_uv_error(int err, const char **code, const char **text) {
   *text = "unknown error";
 }
 
+// ------------------------------------------------------------ system errors
+//
+// What node throws when a call into the system fails: an `Error` whose
+// message is `code: words, syscall 'path'` or the socket and lookup forms of
+// it, carrying `errno`, `code` and `syscall` and whichever of a path and a
+// destination, an address and a port, or a host name the call had. The class
+// behind it and where it keeps each of those are the compiler's, which says
+// once at startup; a program that reaches nothing raising one never does, and
+// gets the message on a plain `Error`.
+static int64_t errno_fields[9];
+static int errno_ready;
+
+void ts_set_errno_fields(const int64_t *offsets, int64_t n) {
+  if (n != 9) return;
+  memcpy(errno_fields, offsets, sizeof errno_fields);
+  errno_ready = 1;
+}
+
+static void errno_number(void *e, int at, int present, double v) {
+  uint64_t bits;
+  if (present) {
+    memcpy(&bits, &v, sizeof bits);
+  } else {
+    bits = TS_OPT_NUM_UNDEF;
+  }
+  memcpy((char *)e + errno_fields[at], &bits, sizeof bits);
+}
+
+static void errno_text(void *e, int at, const char *v) {
+  if (!v) return;
+  TsString *s = ts_str_new_lit(v);
+  memcpy((char *)e + errno_fields[at], &s, sizeof s);
+}
+
+void *tsi_system_error(const char *message, int err, const TsSysCall *call) {
+  if (!errno_ready) return tsi_error_new(message);
+  TsString *name = ts_str_new_lit("Error");
+  TsString *msg = ts_str_new_lit(message);
+  void *e = tsi_error_strings("ErrnoException", name, msg);
+  ts_str_drop(name);
+  ts_str_drop(msg);
+  if (!e) return NULL;
+  const char *code;
+  const char *text;
+  tsi_uv_error(err, &code, &text);
+  errno_number(e, 0, 1, (double)-err);
+  errno_text(e, 1, call->code ? call->code : code);
+  errno_text(e, 2, call->syscall);
+  errno_text(e, 3, call->path);
+  errno_text(e, 4, call->dest);
+  errno_text(e, 5, call->address);
+  errno_number(e, 6, call->has_port, (double)call->port);
+  errno_text(e, 7, call->hostname);
+  if (call->args) {
+    ts_array_dup(call->args);
+    memcpy((char *)e + errno_fields[8], &call->args, sizeof call->args);
+  }
+  return e;
+}
+
+[[noreturn]] void tsi_throw_system(const char *message, int err, const TsSysCall *call) {
+  if (!tsi_error_size) tsi_throw_message(message);
+  ts_throw(tsi_system_error(message, err, call), tsi_error_ops);
+}
+
 // ------------------------------------------------- the error list as a value
 //
 // `util.getSystemErrorName`, `getSystemErrorMessage` and `getSystemErrorMap`,
@@ -956,6 +1021,18 @@ static int fs_rejected(FsWork *f) {
     default:
       snprintf(msg, sizeof msg, "%s: %s, %s '%s'", code, text, f->call, f->path);
       break;
+  }
+  if (f->form == FS_ONE_PATH || f->form == FS_TWO_PATHS || f->form == FS_BARE) {
+    const TsSysCall call = {
+        .syscall = f->call,
+        .path = f->form == FS_BARE ? NULL : f->path,
+        .dest = f->form == FS_TWO_PATHS ? f->dest : NULL,
+    };
+    void *err = tsi_system_error(msg, f->err, &call);
+    if (err) {
+      tsi_promise_reject_owned(f->promise, err);
+      return 1;
+    }
   }
   tsi_promise_settle_error(f->promise, msg);
   return 1;
@@ -2346,6 +2423,14 @@ TsPromise *ts_fh_sync(TsFileHandle *h, int32_t data_only) {
     default:
       snprintf(msg, sizeof msg, "%s: %s, %s '%s'", code, text, call, path);
       break;
+  }
+  if (form == FS_ONE_PATH || form == FS_TWO_PATHS || form == FS_BARE) {
+    const TsSysCall sys = {
+        .syscall = call,
+        .path = form == FS_BARE ? NULL : path,
+        .dest = form == FS_TWO_PATHS ? dest : NULL,
+    };
+    tsi_throw_system(msg, err ? err : EIO, &sys);
   }
   tsi_throw_named("Error", msg);
 }

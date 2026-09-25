@@ -305,6 +305,22 @@ void ts_set_error_layout(int64_t off, int64_t name_off, int64_t size, void *vtab
   error_kind = (int32_t)kind;
 }
 
+// Where an `Error` keeps its `cause`, which is an `unknown`, so what the
+// runtime puts there is an error boxed the way a caught one is.
+static size_t error_cause_off;
+
+void ts_set_error_cause(int64_t off) { error_cause_off = (size_t)off; }
+
+void tsi_error_set_cause(void *e, void *cause) {
+  if (!cause) return;
+  if (!e || !error_cause_off || !tsi_error_ops || tsi_error_ops->desc < 0) {
+    if (tsi_error_ops) tsi_error_ops->drop(cause);
+    return;
+  }
+  void *boxed = tsi_unknown_desc(cause, tsi_error_ops->desc);
+  memcpy((char *)e + error_cause_off, &boxed, sizeof boxed);
+}
+
 // The compiler supplies the built-in subclasses reachable in this program.
 // Their inherited fields use the base offsets, while size, vtable and tracing
 // identity belong to the actual class.

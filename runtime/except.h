@@ -82,6 +82,9 @@ void *tsi_error_new(const char *message);
 // alone, exactly as `tsi_throw_named` does.
 void *tsi_error_named(const char *name, const char *message);
 void *tsi_error_strings(const char *type, TsString *name, TsString *message);
+// Puts `cause` on `e` as its `cause`, taking the reference; dropped where the
+// program has nowhere to hold one.
+void tsi_error_set_cause(void *e, void *cause);
 void *tsi_dom_exception(const char *name, const char *message);
 [[noreturn]] void tsi_throw_dom(const char *name, const char *message);
 double ts_error_dom_code(void *exception);

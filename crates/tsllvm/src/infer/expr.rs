@@ -2432,8 +2432,11 @@ impl<'a> Infer<'a> {
                             self.err(b.span, "`in` over a class needs a literal property name");
                             return Ty::Bool;
                         };
-                        if self.a.classes.get(c).and_then(|ci| ci.field(&name))
-                            .is_some_and(|(_, f)| f.ty.is_opt())
+                        // A system error's fields are properties only where
+                        // its call set them, so there the question has an answer.
+                        if c != crate::infer::decl::ERRNO_ERROR
+                            && self.a.classes.get(c).and_then(|ci| ci.field(&name))
+                                .is_some_and(|(_, f)| f.ty.is_opt())
                         {
                             self.err(b.span, "`in` over optional class properties needs presence tracking");
                         }
@@ -5267,6 +5270,21 @@ impl<'a> Infer<'a> {
                 .cloned()
                 .collect();
             return self.narrow_shape(target, true, move |m| with.contains(m));
+        }
+        // A class without the field holds one of the classes below it that
+        // declares it where the test passes, which is a type only where one
+        // class does.
+        if let Ty::Class(c) = cur.inner()
+            && self.a.classes.get(c).is_some_and(|ci| ci.field(name).is_none())
+        {
+            if !keep {
+                return None;
+            }
+            let roots = Infer::field_roots(&self.a, c, name, false);
+            let [root] = roots.as_slice() else { return None };
+            let narrowed = if cur.is_opt() { Ty::Class(root.clone()).opt() } else { Ty::Class(root.clone()) };
+            let prev = self.narrowed.insert(key.clone(), narrowed);
+            return Some(vec![(key, prev)]);
         }
         let Ty::Union(u) = cur.inner() else { return None };
         let info = self.a.unions.get(*u as usize)?.clone();
