@@ -2265,6 +2265,10 @@ impl<'a> Builder<'a> {
             );
         };
         if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+            // The worklet scope's `port`, which the library declares once and
+            // the checker typed by the conversation's pair. The value is the
+            // same pointer either way.
+            let ty = self.a.worklet_port_types.get(&id.node_id()).cloned().unwrap_or(ty);
             return Ok((RValue::Load(Place::Global(name)), ty, repr));
         }
         let Some(&l) = self.vars.get(&sym) else {

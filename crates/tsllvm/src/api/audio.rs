@@ -85,6 +85,7 @@ members! {
         fn workletNode(AudioValue, Str, Num, Num, (Prim<F64>), (Prim<F64>), (Prim<F64>), [Str], Unknown) -> AudioValue =
             Lower::Rt("ts_audio_worklet_node", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8)]);
         fn workletNodePort(AudioValue) -> MessagePort = Lower::Rt("ts_audio_worklet_node_port", &[At(0)]);
+        fn workletPort(AudioValue) -> MessagePort = Lower::Rt("ts_audio_worklet_port", &[At(0)]);
         fn workletNodeError(AudioValue) -> Str = Lower::Rt("ts_audio_worklet_node_error", &[At(0)]);
         fn workletProcessorName(AudioValue, Num) -> Str =
             Lower::Rt("ts_audio_worklet_processor_name", &[At(0), At(1)]);
@@ -111,6 +112,7 @@ members! {
         fn workletRate() -> Num = Lower::Rt("ts_audio_worklet_rate", &[]);
         fn workletQuantum() -> Num = Lower::Rt("ts_audio_worklet_quantum", &[]);
         fn workletFrame() -> Num = Lower::Rt("ts_audio_worklet_frame", &[]);
+        fn workletScopePort() -> MessagePort = Lower::Rt("ts_audio_worklet_scope_port", &[]);
         fn pannerSet(AudioValue, Num, Num) -> Void =
             Lower::Rt("ts_audio_panner_set", &[At(0), At(1), At(2)]);
         fn convolverBuffer(AudioValue, (Null<AudioValue>), Bool) -> Void =

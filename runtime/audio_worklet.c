@@ -85,6 +85,9 @@ struct AudioWorklet {
   // thread can tell all of them it has gone: under `lock`.
   void **conversations;
   int32_t nconversations, conversations_cap;
+  // The conversation `audioWorklet.port` and the global scope's `port` are
+  // the two ends of, made with the thread.
+  void *scope;
 };
 
 static void release_processors(AudioWorklet *w);
@@ -181,6 +184,7 @@ static void *worklet_main(void *arg) {
   pthread_mutex_lock(&w->lock);
   w->queue = NULL;
   for (int32_t i = 0; i < w->nconversations; i++) tsi_channel_guest_gone(w->conversations[i]);
+  tsi_channel_guest_gone(w->scope);
   pthread_mutex_unlock(&w->lock);
   if (q) tsi_loop_retire();
   tsi_uncaught_hook = NULL;
@@ -223,6 +227,7 @@ static void worklet_stop(AudioEngine *e) {
   pthread_join(w->thread, NULL);
   for (int32_t i = 0; i < w->nconversations; i++) tsi_channel_release(w->conversations[i]);
   free(w->conversations);
+  tsi_channel_release(w->scope);
   for (struct WorkletProcessor *p = w->processors; p;) {
     struct WorkletProcessor *next = p->next;
     processor_free(p);
@@ -260,6 +265,7 @@ static AudioWorklet *worklet_start(AudioEngine *e) {
     free(w);
     tsi_audio_throw("NotSupportedError", "the audio worklet's thread has no loop");
   }
+  w->scope = tsi_channel_between(w->queue);
   tsi_audio_worklet_call = worklet_call;
   tsi_audio_worklet_stop = worklet_stop;
   atomic_store_explicit(&e->worklet, w, memory_order_release);
@@ -670,6 +676,20 @@ TsAudioValue *ts_audio_worklet_node(TsAudioValue *context, TsString *name, doubl
   tsi_pool_post(w->queue, &c->work);
   pthread_mutex_unlock(&w->lock);
   return value;
+}
+
+// `audioWorklet.port`, the main thread's end of the conversation with the
+// global scope. The standard has the scope exist from the worklet's making,
+// so asking for the port starts the thread `addModule` would have.
+void *ts_audio_worklet_port(TsAudioValue *context) {
+  AudioWorklet *w = worklet_start(tsi_audio_engine_of(context));
+  return tsi_channel_port(w->scope, 0);
+}
+
+// The global scope's `port`, on the worklet's thread.
+void *ts_audio_worklet_scope_port(void) {
+  if (!self) tsi_throw_named("TypeError", "port outside an AudioWorkletGlobalScope");
+  return tsi_channel_port(self->scope, 1);
 }
 
 // The node's end of its port, made on this thread.

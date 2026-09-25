@@ -744,6 +744,9 @@ impl<'a> Infer<'a> {
                     {
                         self.a.captured.insert(s);
                     }
+                    if let Some(t) = self.scope_port(id, s) {
+                        return t;
+                    }
                     if let Some(t) = self.narrowed.get(&format!("v{}", s.index())) {
                         return t.clone();
                     }

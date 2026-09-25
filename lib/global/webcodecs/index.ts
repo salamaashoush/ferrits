@@ -1,0 +1,20 @@
+// WebCodecs as globals, which is how a page has it.
+//
+// The standard puts every interface on the global object and gives no module
+// to import them from. This file is a dependency of a program only where one
+// of these names is unresolved in it, so a program that never writes
+// `AudioData` links none of it. `tsllvm:webcodecs` is the same surface under
+// a specifier, one implementation spelt twice.
+
+export { AudioData, EncodedAudioChunk, EncodedVideoChunk } from "tsllvm:webcodecs";
+
+export type {
+  AllowSharedBufferSource,
+  AudioDataCopyToOptions,
+  AudioDataInit,
+  AudioSampleFormat,
+  EncodedAudioChunkInit,
+  EncodedAudioChunkType,
+  EncodedVideoChunkInit,
+  EncodedVideoChunkType,
+} from "tsllvm:webcodecs";

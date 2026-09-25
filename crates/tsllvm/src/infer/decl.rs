@@ -1559,6 +1559,25 @@ impl<'a> Infer<'a> {
         out
     }
 
+    /// Every alias this file declares, resolved whether or not anything names
+    /// it. An alias is otherwise read only where it is used, so `type T =
+    /// X["missing"]` with nothing after it compiled here and is TS2339 under
+    /// tsc.
+    pub(super) fn check_aliases(&mut self, body: &'a [Statement<'a>]) {
+        let file = self.file;
+        for (name, stmt) in Self::type_decls(body) {
+            let Statement::TSTypeAliasDeclaration(d) = stmt else { continue };
+            if d.type_parameters.is_some() {
+                continue;
+            }
+            let Some((from, _)) = self.aliases[file as usize].get(&name).copied() else { continue };
+            if from != file {
+                continue;
+            }
+            let _ = self.resolve(&d.type_annotation);
+        }
+    }
+
     pub(super) fn define_types(&mut self, body: &'a [Statement<'a>]) {
         let file = self.file as usize;
         // Which interface extends which, collected while the bodies are read
@@ -3117,6 +3136,21 @@ impl<'a> Infer<'a> {
         }
         if let Some(sig) = self.fn_sig(&name) {
             return Some(Ty::Fn(Box::new(sig.as_value())));
+        }
+        // A generic function, declared here or bound here as a global a
+        // library exports, which is what a worklet's `registerProcessor` is:
+        // the type its declaration spells, `<T>(x: T) => T` as a type
+        // would, so a call through it binds `T` the same way.
+        if let Some(g) = self.generic_fns[self.file as usize].get(&name).cloned()
+            && let GenericSyntax::Fn(f) = g.decl
+        {
+            let save = self.file;
+            self.file = g.file;
+            let ret = f.return_type.as_deref().map(|r| &r.type_annotation);
+            let mut sig = self.declared_signature(f.type_parameters.as_deref(), &f.params, ret);
+            self.attach_generic_signature(&mut sig, f.type_parameters.as_deref(), &f.params, ret);
+            self.file = save;
+            return Some(Ty::Fn(Box::new(sig)));
         }
         // A `const` further down the file than the type that names it.
         // `interface Defect extends decodeTo<Unknown, typeof Json>` is

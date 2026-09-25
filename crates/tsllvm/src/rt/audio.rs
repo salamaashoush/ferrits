@@ -59,6 +59,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_audio_worklet_node", "ptr", &["ptr", "ptr", "double", "double", "ptr", "ptr", "ptr", "ptr", "ptr"],
        f(Flag::LOOP, Flag::UNKNOWN)),
     rt("ts_audio_worklet_node_port", "ptr", &["ptr"], Flag::LOOP),
+    rt("ts_audio_worklet_port", "ptr", &["ptr"], Flag::LOOP),
     rt("ts_audio_worklet_node_error", "ptr", &["ptr"], Flag::LOOP),
     // What a module registered, read by the main thread.
     rt("ts_audio_worklet_processor_name", "ptr", &["ptr", "double"], Flag::LOOP),
@@ -78,6 +79,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_audio_worklet_rate", "double", &[], Flag::LOOP),
     rt("ts_audio_worklet_quantum", "double", &[], Flag::LOOP),
     rt("ts_audio_worklet_frame", "double", &[], Flag::LOOP),
+    rt("ts_audio_worklet_scope_port", "ptr", &[], Flag::LOOP),
     rt("ts_audio_decode_take", "ptr", &["ptr", "double"], Flag::NONE),
     rt("ts_audio_analyser_fft_size", "i32", &["ptr", "double"], Flag::NONE),
     rt("ts_audio_analyser_float_frequency", "void", &["ptr", "ptr", "double", "double"], Flag::NONE),

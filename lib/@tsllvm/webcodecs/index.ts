@@ -1,0 +1,15 @@
+// WebCodecs, the standard's interfaces as TypeScript over codecs in C in
+// `runtime/codec*.c`. The globals a page has are `lib/global/webcodecs/`, and
+// `tsllvm:webcodecs` is the same classes under a specifier. The pinned IDL is
+// `runtime/vendor/w3c/webcodecs.idl`.
+
+export type { AllowSharedBufferSource } from "./buffers.ts";
+export { AudioData } from "./audio_data.ts";
+export type { AudioDataCopyToOptions, AudioDataInit, AudioSampleFormat } from "./audio_data.ts";
+export { EncodedAudioChunk, EncodedVideoChunk } from "./chunk.ts";
+export type {
+  EncodedAudioChunkInit,
+  EncodedAudioChunkType,
+  EncodedVideoChunkInit,
+  EncodedVideoChunkType,
+} from "./chunk.ts";

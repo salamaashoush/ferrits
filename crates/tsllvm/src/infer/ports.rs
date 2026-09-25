@@ -71,10 +71,23 @@ impl<'a> Infer<'a> {
             {
                 self.a.worklet_bases.0 = Some(k.clone());
             }
+            if path.ends_with("@tsllvm/audio/index.ts")
+                && let Some(k) = scope.get("AudioWorklet")
+            {
+                self.a.worklet_scope.0 = Some(k.clone());
+            }
             if path.ends_with("global/audioworklet/index.ts")
                 && let Some(k) = scope.get("AudioWorkletProcessor")
             {
                 self.a.worklet_bases.1 = Some(k.clone());
+            }
+        }
+        for f in self.code.clone() {
+            let unit = self.graph.unit(f);
+            if unit.path.ends_with("global/audioworklet/index.ts")
+                && let Some(local) = unit.semantic.scoping().get_root_binding("port".into())
+            {
+                self.a.worklet_scope.1 = Some(SymbolId::from_usize(local.index() + unit.sym_base));
             }
         }
     }
@@ -282,6 +295,11 @@ impl<'a> Infer<'a> {
                 if let Some(f) = handles.get(&sym) {
                     return Some(End::Worker(*f));
                 }
+                // The worklet's global scope's `port`, which hears what
+                // `audioWorklet.port` sends.
+                if self.a.worklet_scope.1 == Some(sym) {
+                    return Some(End::Worklet(String::new(), true));
+                }
                 match self.a.imports.get(&sym) {
                     Some((m, n)) if m == "worker_threads" && n == "parentPort" => {
                         Some(End::Parent)
@@ -306,6 +324,12 @@ impl<'a> Infer<'a> {
             // where that is refused.
             Expression::StaticMemberExpression(m) if m.property.name == "port" => {
                 match m.object.without_parentheses() {
+                    // `context.audioWorklet.port`, the main thread's end of
+                    // the conversation with the global scope, which every
+                    // context's worklet has one of under the one name.
+                    Expression::StaticMemberExpression(w) if w.property.name == "audioWorklet" => {
+                        Some(End::Worklet(String::new(), false))
+                    }
                     Expression::Identifier(id) => {
                         let name = self.a.worklet_node_bindings.get(&self.sym_of(id)?)?;
                         Some(End::Worklet(name.clone(), false))
@@ -359,6 +383,17 @@ impl<'a> Infer<'a> {
         None
     }
 
+    /// The worklet scope's own `port` read by name, typed by what the two
+    /// ends of the conversation with `audioWorklet.port` annotated.
+    pub(super) fn scope_port(&mut self, id: &IdentifierReference<'a>, sym: SymbolId) -> Option<Ty> {
+        if self.a.worklet_scope.1 != Some(sym) {
+            return None;
+        }
+        let ty = self.a.worklet_port_ty("", true);
+        self.a.worklet_port_types.insert(id.node_id(), ty.clone());
+        Some(ty)
+    }
+
     /// What a `.port` read on a worklet node or a processor answers: the pair
     /// its processor's name carries, from the class the receiver is or the
     /// `const` a `new AudioWorkletNode(context, "name")` made. `None` for a
@@ -366,6 +401,11 @@ impl<'a> Infer<'a> {
     /// is still `number` each way, which is what the library declares.
     pub(super) fn worklet_port(&mut self, m: &'a StaticMemberExpression<'a>, obj: &Ty) -> Option<Ty> {
         let Ty::Class(class) = obj.inner() else { return None };
+        if self.a.worklet_scope.0.as_deref().is_some_and(|w| Infer::derives_from(&self.a, class, w)) {
+            let ty = self.a.worklet_port_ty("", false);
+            self.a.worklet_port_types.insert(m.node_id(), ty.clone());
+            return Some(ty);
+        }
         let processor = self.worklet_side(class)?;
         let mut names = self.a.worklet_class_names.get(class).cloned().unwrap_or_default();
         if let Expression::Identifier(id) = m.object.without_parentheses()
@@ -390,7 +430,11 @@ impl<'a> Infer<'a> {
                 );
                 Ty::Error
             }
-            None if self.a.worklet_ports.values().all(|(a, b)| a.is_none() && b.is_none()) => return None,
+            // The global scope's conversation is keyed by the empty name and
+            // is no processor's, so narrowing it says nothing about a node.
+            None if self.a.worklet_ports.iter().all(|(k, (a, b))| k.is_empty() || (a.is_none() && b.is_none())) => {
+                return None;
+            }
             None => {
                 self.err(
                     m.span,

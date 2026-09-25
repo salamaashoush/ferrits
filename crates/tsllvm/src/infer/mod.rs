@@ -1935,6 +1935,11 @@ pub struct Analysis {
     /// `AudioWorkletNode` and `AudioWorkletProcessor` by class key, where the
     /// program reaches the libraries that declare them.
     pub worklet_bases: (Option<String>, Option<String>),
+    /// `AudioWorklet` by class key, whose `port` is the main thread's end of
+    /// the conversation with the worklet's global scope, and the scope's own
+    /// `port` binding, the other end. One conversation a program: every
+    /// context's scope is made of the same files.
+    pub worklet_scope: (Option<String>, Option<SymbolId>),
     /// What each `.port` read on a node or a processor answered, which the
     /// builder reads back: the library declares one `MessagePort` for every
     /// node, and the pair is the processor's.
@@ -4115,6 +4120,9 @@ fn analyze_once<'a>(
     inf.settle_expandos();
     // Pass A: type every expression, bind variable types, report type errors.
     inf.each_file(|inf, p| inf.typecheck(p));
+    // After the bodies, since an alias may name a value's type, `typeof`
+    // a `const` that only the pass above has typed.
+    inf.each_file(|inf, p| inf.check_aliases(&p.body));
     // A generic function's body is typed once per set of type arguments a call
     // site asked for, and typing one may ask for another, so this runs until
     // the queue is empty rather than as part of the walk. A class's members

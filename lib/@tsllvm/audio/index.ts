@@ -1657,6 +1657,7 @@ interface ProcessorDefinition {
 
 export class AudioWorklet {
   readonly _context: BaseAudioContext;
+  _port: MessagePort | null = null;
   _pending = new Map<number, ModuleAdd>();
   // Whether `addModule` has made the global scope, which is what Chrome asks
   // before it asks whether a name is registered.
@@ -1665,6 +1666,13 @@ export class AudioWorklet {
 
   constructor(context: BaseAudioContext) {
     this._context = context;
+  }
+
+  // The standard's, which Chrome has not built: the other end is the global
+  // scope's `port`, and messages sent before a module is added wait there.
+  get port(): MessagePort {
+    if (this._port === null) this._port = raw.workletPort(this._context._handle);
+    return this._port;
   }
 
   addModule(moduleURL: string | URL, options: WorkletOptions = {}): Promise<void> {

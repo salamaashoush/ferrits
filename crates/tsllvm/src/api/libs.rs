@@ -56,6 +56,19 @@ pub static NODE_SOURCES: &[(&str, &str)] = &[
 /// the specification's, and they are one implementation either way.
 pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("Temporal", "lib/global/temporal/index.ts"),
+    // WebCodecs, which a page has on the global object and node does not.
+    // `tsllvm:webcodecs` is the same classes under a specifier.
+    ("AudioData", "lib/global/webcodecs/index.ts"),
+    ("EncodedAudioChunk", "lib/global/webcodecs/index.ts"),
+    ("EncodedVideoChunk", "lib/global/webcodecs/index.ts"),
+    ("AllowSharedBufferSource", "lib/global/webcodecs/index.ts"),
+    ("AudioDataCopyToOptions", "lib/global/webcodecs/index.ts"),
+    ("AudioDataInit", "lib/global/webcodecs/index.ts"),
+    ("AudioSampleFormat", "lib/global/webcodecs/index.ts"),
+    ("EncodedAudioChunkInit", "lib/global/webcodecs/index.ts"),
+    ("EncodedAudioChunkType", "lib/global/webcodecs/index.ts"),
+    ("EncodedVideoChunkInit", "lib/global/webcodecs/index.ts"),
+    ("EncodedVideoChunkType", "lib/global/webcodecs/index.ts"),
     // Web Audio, which a page has on the global object and node does not
     // have at all. `tsllvm:audio` is the same classes under a specifier.
     ("AnalyserNode", "lib/global/webaudio/index.ts"),
@@ -229,6 +242,7 @@ pub static WORKLET_SOURCES: &[(&str, &str)] = &[
     ("AutomationRate", "lib/global/audioworklet/index.ts"),
     ("currentFrame", "lib/global/audioworklet/index.ts"),
     ("currentTime", "lib/global/audioworklet/index.ts"),
+    ("port", "lib/global/audioworklet/index.ts"),
     ("registerProcessor", "lib/global/audioworklet/index.ts"),
     ("renderQuantumSize", "lib/global/audioworklet/index.ts"),
     ("sampleRate", "lib/global/audioworklet/index.ts"),

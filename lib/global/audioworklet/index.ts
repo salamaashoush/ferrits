@@ -51,6 +51,8 @@ export const renderQuantumSize: number = raw.workletQuantum();
 // each `process`, so a message handler between two sees the last one.
 export let currentFrame: number = raw.workletFrame();
 export let currentTime: number = currentFrame / sampleRate;
+// The global scope's end of `audioWorklet.port`.
+export const port: MessagePort = raw.workletScopePort();
 
 // The port the processor being constructed takes, which is how Chrome hands
 // one to a constructor that calls `super()` with nothing.
