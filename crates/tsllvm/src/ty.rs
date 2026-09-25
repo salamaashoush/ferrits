@@ -724,6 +724,10 @@ pub enum Ty {
     /// parameter, a buffer's samples and a periodic wave are one counted
     /// handle to this compiler and five kinds to `runtime/audio.c`.
     AudioValue,
+    /// The Web media surfaces', and the same shape once more: a WebCodecs
+    /// decoder or encoder is one counted handle to this compiler and a kind
+    /// each to the unit that made it, which is `runtime/media.c`'s release.
+    MediaValue,
     /// `Blob`, from the File API: immutable bytes and a media type. It keeps
     /// the parts it was made from rather than one run of them, because
     /// `stream()` yields one chunk per part and a program can see that.
@@ -1931,6 +1935,7 @@ impl Ty {
             | Ty::GpuValue
             | Ty::SkiaValue
             | Ty::AudioValue
+            | Ty::MediaValue
             | Ty::Blob
             | Ty::File
             | Ty::WebSocket
@@ -2204,6 +2209,7 @@ impl std::fmt::Display for Ty {
             Ty::GpuValue => f.write_str("GPUValue"),
             Ty::SkiaValue => f.write_str("SkiaValue"),
             Ty::AudioValue => f.write_str("AudioValue"),
+            Ty::MediaValue => f.write_str("MediaValue"),
             Ty::Blob => f.write_str("Blob"),
             Ty::File => f.write_str("File"),
             Ty::Timeout => f.write_str("Timeout"),
@@ -2643,6 +2649,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::GpuValue, None, ("ts_gpu_dup", "ts_gpu_drop"), "@ts_elem_gpu"),
     b(Ty::SkiaValue, None, ("ts_skia_dup", "ts_skia_drop"), "@ts_elem_skia"),
     b(Ty::AudioValue, None, ("ts_audio_dup", "ts_audio_drop"), "@ts_elem_audio"),
+    b(Ty::MediaValue, None, ("ts_media_dup", "ts_media_drop"), "@ts_elem_media"),
     b(Ty::Blob, Some("Blob.prototype"), ("ts_blob_dup", "ts_blob_drop"), "@ts_elem_blob"),
     // The same object and the same pair: a file is a blob with two more
     // fields, and what tells them apart is the surface.

@@ -242,6 +242,7 @@ enum {
   TS_OBJ_GPU = 0x9F,
   TS_OBJ_SKIA = 0xA0,
   TS_OBJ_AUDIO = 0xA1,
+  TS_OBJ_MEDIA = 0xA2,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

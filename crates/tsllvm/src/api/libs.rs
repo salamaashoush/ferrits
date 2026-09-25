@@ -59,6 +59,12 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     // WebCodecs, which a page has on the global object and node does not.
     // `tsllvm:webcodecs` is the same classes under a specifier.
     ("AudioData", "lib/global/webcodecs/index.ts"),
+    ("AudioDecoder", "lib/global/webcodecs/index.ts"),
+    ("AudioDecoderConfig", "lib/global/webcodecs/index.ts"),
+    ("AudioDecoderInit", "lib/global/webcodecs/index.ts"),
+    ("AudioDecoderSupport", "lib/global/webcodecs/index.ts"),
+    ("CodecState", "lib/global/webcodecs/index.ts"),
+    ("WebCodecsErrorCallback", "lib/global/webcodecs/index.ts"),
     ("EncodedAudioChunk", "lib/global/webcodecs/index.ts"),
     ("EncodedVideoChunk", "lib/global/webcodecs/index.ts"),
     ("AllowSharedBufferSource", "lib/global/webcodecs/index.ts"),

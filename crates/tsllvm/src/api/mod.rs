@@ -602,6 +602,7 @@ macro_rules! t {
     ($r:expr, GPUValue) => { Ty::GpuValue };
     ($r:expr, SkiaValue) => { Ty::SkiaValue };
     ($r:expr, AudioValue) => { Ty::AudioValue };
+    ($r:expr, MediaValue) => { Ty::MediaValue };
     ($r:expr, Blob) => { Ty::Blob };
     ($r:expr, File) => { Ty::File };
     ($r:expr, Timeout) => { Ty::Timeout };
@@ -1042,6 +1043,7 @@ pub static MODULES: &[&str] = &[
     "tsllvm:webgpu/raw",
     "tsllvm:canvas/raw",
     "tsllvm:audio/raw",
+    "tsllvm:webcodecs/raw",
     // postgres, over the protocol rather than over libpq. Not `node:` because
     // node has no such module and `sql` is nobody's name to take: a program
     // with a `./sql.ts` beside it keeps it.

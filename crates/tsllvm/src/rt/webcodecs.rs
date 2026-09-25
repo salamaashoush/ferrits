@@ -1,0 +1,17 @@
+use super::{Flag, Rt, rt};
+
+/// WebCodecs' helpers: `runtime/media.c` and `runtime/codec_*.c`.
+///
+/// Every `ptr` that is not an array is a `TsMediaValue`, one counted handle
+/// for whatever a codec unit holds, freed through the function that unit
+/// left in it.
+pub(super) static MEMBERS: &[Rt] = &[
+    rt("ts_media_dup", "void", &["ptr"], Flag::NONE),
+    rt("ts_media_drop", "void", &["ptr"], Flag::NONE),
+    // `codec_audio.c`: an `AudioDecoder`'s codec.
+    rt("ts_codec_audio_decoder", "ptr", &["double", "double", "double", "ptr"], Flag::NONE),
+    rt("ts_codec_audio_decode", "double", &["ptr", "ptr", "double"], Flag::NONE),
+    rt("ts_codec_audio_reset", "void", &["ptr"], Flag::NONE),
+    rt("ts_codec_audio_next", "double", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_codec_audio_take", "void", &["ptr", "ptr"], Flag::NONE),
+];

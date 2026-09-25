@@ -16,6 +16,7 @@
 #include "audio.h"
 
 #include "audio_aac.h"
+#include "audio_tables.h"
 #include "collections.h"
 #include "vendor/dr_libs/dr_flac.h"
 #include "vendor/dr_libs/dr_mp3.h"
@@ -89,23 +90,6 @@ static float from_s32(int32_t v) {
 
 // ---- WAV --------------------------------------------------------------------------------------------
 
-// FFmpeg's G.711 expansions, `pcm_tablegen.h`, into 16 bits.
-static int16_t alaw_to_s16(uint8_t a) {
-  a ^= 0x55;
-  int32_t t = a & 0x0f;
-  const int32_t seg = (a & 0x70) >> 4;
-  if (seg) t = (t + t + 1 + 32) << (seg + 2);
-  else t = (t + t + 1) << 3;
-  return (int16_t)((a & 0x80) ? t : -t);
-}
-
-static int16_t ulaw_to_s16(uint8_t u) {
-  u = (uint8_t)~u;
-  int32_t t = ((u & 0x0f) << 3) + 0x84;
-  t <<= (u & 0x70) >> 4;
-  return (int16_t)((u & 0x80) ? (0x84 - t) : (t - 0x84));
-}
-
 static uint32_t le32(const uint8_t *p) {
   return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
@@ -140,8 +124,8 @@ static float pcm_sample(PcmFormat f, const uint8_t *s) {
       memcpy(&v, &w, sizeof v);
       return v;
     }
-    case PCM_ALAW: return from_s16(alaw_to_s16(s[0]));
-    case PCM_MULAW: return from_s16(ulaw_to_s16(s[0]));
+    case PCM_ALAW: return from_s16(tsi_alaw_to_s16(s[0]));
+    case PCM_MULAW: return from_s16(tsi_ulaw_to_s16(s[0]));
   }
   return 0;
 }
@@ -679,12 +663,6 @@ static int32_t opus_frames(const uint8_t *p, size_t len) {
   return (int32_t)(size * frames);
 }
 
-// FFmpeg's `ff_vorbis_channel_layout_offsets`, by which its wrapper reorders
-// a mapping-family-one stream of up to eight channels.
-static const uint8_t VORBIS_ORDER[8][8] = {
-    {0}, {0, 1}, {0, 2, 1}, {0, 1, 2, 3}, {0, 2, 1, 3, 4}, {0, 2, 1, 5, 3, 4}, {0, 2, 1, 6, 5, 3, 4}, {0, 2, 1, 7, 5, 6, 3, 4},
-};
-
 // A multistream decoder for an `OpusHead`, opened as FFmpeg's wrapper opens
 // one: the header's channels and mapping, family one's reordered, and its
 // output gain set on the decoder.
@@ -706,7 +684,7 @@ static OpusMSDecoder *opus_open(const uint8_t *head, size_t head_len, int32_t *c
   if (channels < 1 || channels > AUDIO_MAX_CHANNELS) return NULL;
   if (family == 1 && channels > 2 && channels <= 8) {
     uint8_t reordered[8];
-    for (int32_t c = 0; c < channels; c++) reordered[c] = mapping[VORBIS_ORDER[channels - 1][c]];
+    for (int32_t c = 0; c < channels; c++) reordered[c] = mapping[TSI_VORBIS_ORDER[channels - 1][c]];
     memcpy(mapping, reordered, (size_t)channels);
   }
   int err = 0;
@@ -1275,22 +1253,6 @@ static int64_t ns_samples(int64_t ns, double rate) {
 // stb_vorbis reads: the identification header on a page of its own, the other
 // two on the next, and a page a packet after them. Every page's checksum is
 // made, since a reader may check it.
-static uint32_t ogg_crc(const uint8_t *p, size_t len) {
-  static uint32_t table[256];
-  static bool ready = false;
-  if (!ready) {
-    for (uint32_t i = 0; i < 256; i++) {
-      uint32_t r = i << 24;
-      for (int k = 0; k < 8; k++) r = r & 0x80000000u ? (r << 1) ^ 0x04c11db7u : r << 1;
-      table[i] = r;
-    }
-    ready = true;
-  }
-  uint32_t crc = 0;
-  for (size_t i = 0; i < len; i++) crc = (crc << 8) ^ table[((crc >> 24) ^ p[i]) & 0xff];
-  return crc;
-}
-
 static bool ogg_page_out(OggStream *out, uint32_t sequence, int64_t granule, uint8_t flags, const uint8_t *const *packets,
                          const size_t *lens, int32_t count) {
   uint8_t lacing[255];
@@ -1320,7 +1282,7 @@ static bool ogg_page_out(OggStream *out, uint32_t sequence, int64_t granule, uin
   if (!ogg_append(out, header, 27) || !ogg_append(out, lacing, (size_t)segments)) return false;
   for (int32_t i = 0; i < count; i++)
     if (!ogg_append(out, packets[i], lens[i])) return false;
-  const uint32_t crc = ogg_crc(out->bytes + start, 27 + (size_t)segments + body);
+  const uint32_t crc = tsi_ogg_crc(out->bytes + start, 27 + (size_t)segments + body);
   for (int i = 0; i < 4; i++) out->bytes[start + 22 + (size_t)i] = (uint8_t)(crc >> (8 * i));
   return true;
 }

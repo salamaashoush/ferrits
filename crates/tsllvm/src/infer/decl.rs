@@ -5734,6 +5734,9 @@ impl<'a> Infer<'a> {
                 // Web Audio's handle, which `lib/@tsllvm/audio/` holds in
                 // every node, parameter and buffer.
                 "AudioValue" => return Ty::AudioValue,
+                // The media surfaces', which `lib/@tsllvm/webcodecs/` holds
+                // in every decoder and encoder.
+                "MediaValue" => return Ty::MediaValue,
                 "Blob" => return Ty::Blob,
                 // A blob with a name and a modification time, which is what
                 // `formData` hands back and what a program writing one out

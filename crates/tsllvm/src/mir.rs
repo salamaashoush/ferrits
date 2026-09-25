@@ -1783,6 +1783,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::GpuValue
         | Ty::SkiaValue
         | Ty::AudioValue
+        | Ty::MediaValue
         | Ty::Blob
         | Ty::File
         | Ty::Timeout
