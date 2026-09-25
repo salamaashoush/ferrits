@@ -14,4 +14,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_codec_audio_reset", "void", &["ptr"], Flag::NONE),
     rt("ts_codec_audio_next", "double", &["ptr", "ptr"], Flag::NONE),
     rt("ts_codec_audio_take", "void", &["ptr", "ptr"], Flag::NONE),
+    // `codec_audio_encode.c`: an `AudioEncoder`'s Opus.
+    rt("ts_codec_opus_encoder", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_codec_opus_encode", "double", &["ptr", "ptr", "double", "double"], Flag::NONE),
+    rt("ts_codec_opus_flush", "double", &["ptr"], Flag::NONE),
+    rt("ts_codec_opus_description", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_codec_encoded_next", "double", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_codec_encoded_take", "void", &["ptr", "ptr"], Flag::NONE),
 ];

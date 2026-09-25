@@ -8,6 +8,21 @@ export { AudioData } from "./audio_data.ts";
 export type { AudioDataCopyToOptions, AudioDataInit, AudioSampleFormat } from "./audio_data.ts";
 export { AudioDecoder } from "./audio_decoder.ts";
 export type { AudioDecoderConfig, AudioDecoderInit, AudioDecoderSupport } from "./audio_decoder.ts";
+export { AudioEncoder } from "./audio_encoder.ts";
+export type {
+  AacBitstreamFormat,
+  AacEncoderConfig,
+  AudioEncoderConfig,
+  AudioEncoderInit,
+  AudioEncoderSupport,
+  BitrateMode,
+  EncodedAudioChunkMetadata,
+  FlacEncoderConfig,
+  OpusApplication,
+  OpusBitstreamFormat,
+  OpusEncoderConfig,
+  OpusSignal,
+} from "./audio_encoder.ts";
 export type { CodecState, WebCodecsErrorCallback } from "./codec.ts";
 export { EncodedAudioChunk, EncodedVideoChunk } from "./chunk.ts";
 export type {

@@ -15,5 +15,14 @@ members! {
         fn audioReset(MediaValue) -> Void = Lower::Rt("ts_codec_audio_reset", &[At(0)]);
         fn audioNext(MediaValue, (Prim<F64>)) -> Num = Lower::Rt("ts_codec_audio_next", &[At(0), At(1)]);
         fn audioTake(MediaValue, (Prim<U8>)) -> Void = Lower::Rt("ts_codec_audio_take", &[At(0), At(1)]);
+        // An `AudioEncoder`'s Opus, from the numbers its config comes to.
+        fn opusEncoder((Prim<F64>)) -> (Null<MediaValue>) = Lower::Rt("ts_codec_opus_encoder", &[At(0)]);
+        fn opusEncode(MediaValue, (Prim<F32>), Num, Num) -> Num =
+            Lower::Rt("ts_codec_opus_encode", &[At(0), At(1), At(2), At(3)]);
+        fn opusFlush(MediaValue) -> Num = Lower::Rt("ts_codec_opus_flush", &[At(0)]);
+        fn opusDescription(MediaValue, (Prim<U8>)) -> Void =
+            Lower::Rt("ts_codec_opus_description", &[At(0), At(1)]);
+        fn encodedNext(MediaValue, (Prim<F64>)) -> Num = Lower::Rt("ts_codec_encoded_next", &[At(0), At(1)]);
+        fn encodedTake(MediaValue, (Prim<U8>)) -> Void = Lower::Rt("ts_codec_encoded_take", &[At(0), At(1)]);
     }
 }

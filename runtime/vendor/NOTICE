@@ -437,12 +437,13 @@ compiles it reading from memory only.
 
 opus/ is xiph/opus at 55513e8 (18 March 2025), the commit Chromium's
 `third_party/opus` pins, under the three-clause BSD licence with the Opus patent
-grant; `COPYING` is beside the sources. It is `decodeAudioData` over Opus,
-which Chrome decodes with the same library. Only the decoder is taken: the
-seventy files `src/`, `celt/` and `silk/` need to decode, found by linking a
-decoder with nothing undefined, and every header of those directories. It is
-built as float with no vector kernels, which is Chromium's build less its x86
-dispatch.
+grant; `COPYING` is beside the sources. It is `decodeAudioData` and
+WebCodecs over Opus, which Chrome decodes and encodes with the same library:
+the seventy files a decoder needs, the sixty-four the float encoder and the
+repacketizer add, found by linking each with nothing undefined, and the
+fifteen `celt/x86/`, `silk/x86/` and `silk/float/x86/` kernels Chromium
+builds for x86 and picks among by the CPU at run time. It is built as
+Chromium's `third_party/opus/BUILD.gn` builds it, defines and flags alike.
 
 w3c/webaudio.idl is the Web Audio API's IDL as webref extracts it (commit
 23cee93, 23 September 2026), under the W3C Software and Document Licence. The

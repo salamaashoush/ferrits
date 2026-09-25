@@ -343,19 +343,51 @@ pub fn runtime_units(
     // `arch.h` and `main.h`, and its configuration is these defines rather
     // than a `config.h`, which would find nghttp2's.
     let opus_dir = super::pack::runtime_dir().join("vendor/opus");
-    let opus_flags: Vec<String> = ["include", "celt", "silk", "src"]
+    // On x86 the build is Chromium's: its kernels chosen by the CPU at run
+    // time, as a page's are on the same machine, which is what makes an Opus
+    // packet this encodes the bytes a page's encoder writes, and a decode
+    // the page's samples to the bit.
+    let x86 = tc.wasm.is_none()
+        && tc.target.as_deref().map_or(cfg!(any(target_arch = "x86_64", target_arch = "x86")), |t| {
+            t.starts_with("x86_64") || t.starts_with("i686") || t.starts_with("i386")
+        });
+    let opus_x86: &[&str] = if x86 {
+        &[
+            "-DOPUS_HAVE_RTCD", "-DCPU_INFO_BY_ASM", "-DOPUS_X86_MAY_HAVE_SSE", "-DOPUS_X86_MAY_HAVE_SSE2",
+            "-DOPUS_X86_PRESUME_SSE", "-DOPUS_X86_PRESUME_SSE2", "-DOPUS_X86_MAY_HAVE_SSE4_1",
+            "-DOPUS_X86_MAY_HAVE_AVX2",
+        ]
+    } else {
+        &[]
+    };
+    let opus_flags: Vec<String> = ["include", "celt", "silk", "silk/float", "src", "."]
         .iter()
         .map(|d| format!("-I{}", opus_dir.join(d).display()))
         .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
         .chain(
-            ["-DOPUS_BUILD", "-DUSE_ALLOCA", "-DHAVE_ALLOCA_H", "-DHAVE_LRINT", "-DHAVE_LRINTF", "-DENABLE_HARDENING", "-DOPUS_EXPORT=", "-w"]
+            ["-DOPUS_BUILD", "-DUSE_ALLOCA", "-DHAVE_ALLOCA_H", "-DHAVE_LRINT", "-DHAVE_LRINTF", "-DENABLE_HARDENING", "-DOPUS_EXPORT=", "-w",
+             // Chromium's own, for every file: no multiply-add is fused where
+             // an FMA is there to fuse it, which the AVX2 kernels' files are.
+             "-ffp-contract=off", "-fno-math-errno"]
                 .into_iter()
+                .chain(opus_x86.iter().copied())
                 .map(String::from),
         )
+        .collect();
+    // The kernels that need more than SSE2, each built for what it uses and
+    // called only where the CPU has it.
+    let opus_sse41: Vec<String> =
+        opus_flags.iter().cloned().chain(x86.then(|| "-msse4.1".to_string())).collect();
+    let opus_avx2: Vec<String> = opus_flags
+        .iter()
+        .cloned()
+        .chain(if x86 { vec!["-mavx".to_string(), "-mfma".to_string(), "-mavx2".to_string()] } else { Vec::new() })
         .collect();
     for (i, p) in vendored.iter().enumerate() {
         let name = VENDOR_UNITS[i];
         let flags = match name {
+            n if n.starts_with("vendor/opus/") && n.ends_with("_sse4_1.c") => &opus_sse41,
+            n if n.starts_with("vendor/opus/") && (n.ends_with("_avx2.c") || n.ends_with("pitch_avx.c")) => &opus_avx2,
             n if n.starts_with("vendor/opus/") => &opus_flags,
             n if n.starts_with("vendor/raylib/") || n.starts_with("vendor/raygui/") => {
                 &raylib_flags
@@ -518,6 +550,8 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("audio_worklet.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("media.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("codec_audio.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("codec_audio_encode.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("sinc.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
 ];
 
 /// The units a WASI build leaves out and a browser build carries: raylib
@@ -620,7 +654,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 109] = [
+pub const RUNTIME_UNITS: [&str; 111] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -630,7 +664,10 @@ pub const RUNTIME_UNITS: [&str; 109] = [
     "audio_decode.c", "audio_aac.c", "audio_hrtf.c", "audio_device.c", "audio_worklet.c",
     // The media surfaces. `media.c` is the counted handle they share and each
     // codec is a unit of its own, so a program decoding audio links no video.
-    "media.c", "codec_audio.c",
+    "media.c", "codec_audio.c", "codec_audio_encode.c",
+    // `media::SincResampler`, which `decodeAudioData` and the Opus encoder
+    // both resample through.
+    "sinc.c",
     "core.c", "cycle.c", "atomics.c", "text.c", "symbol.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "formdata.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "addr.c", "emitter.c", "event.c", "diagnostics.c", "net.c", "dgram.c", "dns.c", "stream.c", "message.c", "http.c", "httpc.c", "fetch_web.c", "dom.c", "dom_api.c", "ws.c", "ws_web.c", "sse.c", "eventsource.c",
@@ -712,7 +749,7 @@ pub const RUNTIME_UNITS: [&str; 109] = [
 /// turning a single warning off for everyone to accommodate it would be worse.
 /// The standard, the optimisation level and `-flto` are still the same, so the
 /// object is the same kind of object every other unit produces.
-pub const VENDOR_UNITS: [&str; 137] = [
+pub const VENDOR_UNITS: [&str; 216] = [
     "vendor/picohttpparser/picohttpparser.c",
     // PFFFT, Chromium's copy: Web Audio's periodic waves, and the analyser's
     // and convolver's transforms.
@@ -723,9 +760,8 @@ pub const VENDOR_UNITS: [&str; 137] = [
     "vendor/dr_libs/dr_mp3.c",
     "vendor/stb/vorbis.c",
     // libopus, which is `decodeAudioData` over Opus and the library Chrome
-    // decodes it with, at the commit Chromium pins. The decoder alone: these
-    // seventy files link a decoder with nothing undefined, and the encoder
-    // is the other hundred.
+    // decodes it with, at the commit Chromium pins. These seventy files link
+    // a decoder with nothing undefined.
     "vendor/opus/src/opus.c", "vendor/opus/src/opus_decoder.c", "vendor/opus/src/extensions.c",
     "vendor/opus/src/opus_multistream.c", "vendor/opus/src/opus_multistream_decoder.c",
     "vendor/opus/src/opus_projection_decoder.c", "vendor/opus/src/mapping_matrix.c",
@@ -756,6 +792,53 @@ pub const VENDOR_UNITS: [&str; 137] = [
     "vendor/opus/silk/resampler_private_up2_HQ.c", "vendor/opus/silk/resampler_rom.c",
     "vendor/opus/silk/sort.c", "vendor/opus/silk/sum_sqr_shift.c",
     "vendor/opus/silk/stereo_decode_pred.c", "vendor/opus/silk/LPC_fit.c",
+    // Chromium's x86 kernels, which compile to nothing on another machine.
+    "vendor/opus/celt/x86/celt_lpc_sse4_1.c", "vendor/opus/celt/x86/pitch_avx.c",
+    "vendor/opus/celt/x86/pitch_sse.c", "vendor/opus/celt/x86/pitch_sse2.c",
+    "vendor/opus/celt/x86/pitch_sse4_1.c", "vendor/opus/celt/x86/vq_sse2.c",
+    "vendor/opus/celt/x86/x86_celt_map.c", "vendor/opus/celt/x86/x86cpu.c",
+    "vendor/opus/silk/x86/x86_silk_map.c", "vendor/opus/silk/x86/NSQ_del_dec_sse4_1.c",
+    "vendor/opus/silk/x86/NSQ_sse4_1.c", "vendor/opus/silk/x86/VAD_sse4_1.c",
+    "vendor/opus/silk/x86/VQ_WMat_EC_sse4_1.c", "vendor/opus/silk/x86/NSQ_del_dec_avx2.c",
+    "vendor/opus/silk/float/x86/inner_product_FLP_avx2.c",
+    // And the encoder, which is WebCodecs' `AudioEncoder`: the float build of
+    // the single-stream encoder and the repacketizer, which Chrome encodes
+    // with, found the same way.
+    "vendor/opus/celt/celt_encoder.c", "vendor/opus/silk/A2NLSF.c",
+    "vendor/opus/silk/ana_filt_bank_1.c", "vendor/opus/silk/biquad_alt.c",
+    "vendor/opus/silk/check_control_input.c", "vendor/opus/silk/control_audio_bandwidth.c",
+    "vendor/opus/silk/control_codec.c", "vendor/opus/silk/control_SNR.c",
+    "vendor/opus/silk/enc_API.c", "vendor/opus/silk/encode_indices.c",
+    "vendor/opus/silk/encode_pulses.c", "vendor/opus/silk/HP_variable_cutoff.c",
+    "vendor/opus/silk/init_encoder.c", "vendor/opus/silk/inner_prod_aligned.c",
+    "vendor/opus/silk/interpolate.c", "vendor/opus/silk/LP_variable_cutoff.c",
+    "vendor/opus/silk/NLSF_del_dec_quant.c", "vendor/opus/silk/NLSF_encode.c",
+    "vendor/opus/silk/NLSF_VQ.c", "vendor/opus/silk/NLSF_VQ_weights_laroia.c",
+    "vendor/opus/silk/NSQ.c", "vendor/opus/silk/NSQ_del_dec.c", "vendor/opus/silk/process_NLSFs.c",
+    "vendor/opus/silk/quant_LTP_gains.c", "vendor/opus/silk/sigm_Q15.c",
+    "vendor/opus/silk/stereo_encode_pred.c", "vendor/opus/silk/stereo_find_predictor.c",
+    "vendor/opus/silk/stereo_LR_to_MS.c", "vendor/opus/silk/stereo_quant_pred.c",
+    "vendor/opus/silk/VAD.c", "vendor/opus/silk/VQ_WMat_EC.c", "vendor/opus/src/analysis.c",
+    "vendor/opus/src/mlp.c", "vendor/opus/src/mlp_data.c", "vendor/opus/src/opus_encoder.c",
+    "vendor/opus/src/repacketizer.c", "vendor/opus/silk/float/apply_sine_window_FLP.c",
+    "vendor/opus/silk/float/autocorrelation_FLP.c", "vendor/opus/silk/float/burg_modified_FLP.c",
+    "vendor/opus/silk/float/bwexpander_FLP.c", "vendor/opus/silk/float/corrMatrix_FLP.c",
+    "vendor/opus/silk/float/encode_frame_FLP.c", "vendor/opus/silk/float/energy_FLP.c",
+    "vendor/opus/silk/float/find_LPC_FLP.c", "vendor/opus/silk/float/find_LTP_FLP.c",
+    "vendor/opus/silk/float/find_pitch_lags_FLP.c", "vendor/opus/silk/float/find_pred_coefs_FLP.c",
+    "vendor/opus/silk/float/inner_product_FLP.c", "vendor/opus/silk/float/k2a_FLP.c",
+    "vendor/opus/silk/float/LPC_analysis_filter_FLP.c",
+    "vendor/opus/silk/float/LPC_inv_pred_gain_FLP.c",
+    "vendor/opus/silk/float/LTP_analysis_filter_FLP.c",
+    "vendor/opus/silk/float/LTP_scale_ctrl_FLP.c",
+    "vendor/opus/silk/float/noise_shape_analysis_FLP.c",
+    "vendor/opus/silk/float/pitch_analysis_core_FLP.c",
+    "vendor/opus/silk/float/process_gains_FLP.c",
+    "vendor/opus/silk/float/regularize_correlations_FLP.c",
+    "vendor/opus/silk/float/residual_energy_FLP.c",
+    "vendor/opus/silk/float/scale_copy_vector_FLP.c", "vendor/opus/silk/float/scale_vector_FLP.c",
+    "vendor/opus/silk/float/schur_FLP.c", "vendor/opus/silk/float/sort_FLP.c",
+    "vendor/opus/silk/float/warped_autocorrelation_FLP.c", "vendor/opus/silk/float/wrappers_FLP.c",
     // zlib-ng, which is `node:zlib` and HTTP content encoding.
     //
     // The portable half of it: no runtime dispatch, no per-file vector flags

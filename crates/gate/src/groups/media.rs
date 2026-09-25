@@ -41,6 +41,8 @@ const WEBCODECS: Standard = Standard {
 /// The declarations of the pinned WebCodecs IDL the package answers for
 /// whole, which is what is left read the other way.
 const WEBCODECS_OWNED: &[&str] = &[
+    "AacBitstreamFormat",
+    "AacEncoderConfig",
     "AudioData",
     "AudioDataCopyToOptions",
     "AudioDataInit",
@@ -48,14 +50,24 @@ const WEBCODECS_OWNED: &[&str] = &[
     "AudioDecoderConfig",
     "AudioDecoderInit",
     "AudioDecoderSupport",
+    "AudioEncoder",
+    "AudioEncoderConfig",
+    "AudioEncoderInit",
+    "AudioEncoderSupport",
     "AudioSampleFormat",
     "CodecState",
     "EncodedAudioChunk",
     "EncodedAudioChunkInit",
+    "EncodedAudioChunkMetadata",
     "EncodedAudioChunkType",
     "EncodedVideoChunk",
     "EncodedVideoChunkInit",
     "EncodedVideoChunkType",
+    "FlacEncoderConfig",
+    "OpusApplication",
+    "OpusBitstreamFormat",
+    "OpusEncoderConfig",
+    "OpusSignal",
 ];
 
 pub fn checks(ctx: &Ctx) -> Vec<Check> {

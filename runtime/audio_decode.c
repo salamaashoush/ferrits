@@ -17,6 +17,7 @@
 
 #include "audio_aac.h"
 #include "audio_tables.h"
+#include "sinc.h"
 #include "collections.h"
 #include "vendor/dr_libs/dr_flac.h"
 #include "vendor/dr_libs/dr_mp3.h"
@@ -31,10 +32,6 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-#endif
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -2931,150 +2928,30 @@ static bool decode_adts(const uint8_t *b, size_t n, Pcm *out) {
   return out->frames > 0;
 }
 
-// ---- media::SincResampler ---------------------------------------------------------------------------
+// ---- resampling ------------------------------------------------------------------------------------
 //
-// With the request size of 64 frames `AudioBus::CreateBySampleRateConverting`
-// asks for, which selects Chrome's 32-tap kernel, and each output the two
-// kernels either side of its sub-sample offset convolved and blended in the
-// order Chrome's AVX2, SSE or NEON path takes, chosen as Chrome chooses.
+// `media::SincResampler`, `sinc.c`, with the request size of 64 frames
+// `AudioBus::CreateBySampleRateConverting` asks for, which selects Chrome's
+// 32-tap kernel.
 
-enum { KERNEL = 32, OFFSETS = 32, REQUEST = 64 };
-
-typedef float (*Convolve)(const float *input, const float *k1, const float *k2, double factor);
-
-// Four lanes: each lane's products added in, the two sums blended lane by
-// lane, then the lanes summed as `movehl` and one shuffle pair them.
-static float blend4(const float s1[4], const float s2[4], double factor) {
-  const float a = (float)(1.0 - factor), b = (float)factor;
-  float m[4];
-  for (int j = 0; j < 4; j++) m[j] = s1[j] * a + s2[j] * b;
-  const float h0 = m[2] + m[0], h1 = m[3] + m[1];
-  return h0 + h1;
-}
-
-static float convolve_sse(const float *input, const float *k1, const float *k2, double factor) {
-  float s1[4] = {0}, s2[4] = {0};
-  for (int32_t i = 0; i < KERNEL; i += 4)
-    for (int j = 0; j < 4; j++) {
-      s1[j] = s1[j] + input[i + j] * k1[i + j];
-      s2[j] = s2[j] + input[i + j] * k2[i + j];
-    }
-  return blend4(s1, s2, factor);
-}
-
-#if defined(__x86_64__) || defined(__i386__)
-// Chrome's AVX2 path accumulates with fused multiply-adds, which is a
-// different last bit from a multiply and an add, so this one is written in
-// the same instructions.
-__attribute__((target("avx2,fma"))) static float convolve_avx2(const float *input, const float *k1, const float *k2,
-                                                              double factor) {
-  __m256 s1 = _mm256_setzero_ps(), s2 = _mm256_setzero_ps();
-  for (int32_t i = 0; i < KERNEL; i += 8) {
-    const __m256 x = _mm256_loadu_ps(input + i);
-    s1 = _mm256_fmadd_ps(x, _mm256_loadu_ps(k1 + i), s1);
-    s2 = _mm256_fmadd_ps(x, _mm256_loadu_ps(k2 + i), s2);
-  }
-  __m128 a = _mm_add_ps(_mm256_extractf128_ps(s1, 0), _mm256_extractf128_ps(s1, 1));
-  __m128 b = _mm_add_ps(_mm256_extractf128_ps(s2, 0), _mm256_extractf128_ps(s2, 1));
-  a = _mm_mul_ps(a, _mm_set_ps1((float)(1.0 - factor)));
-  b = _mm_mul_ps(b, _mm_set_ps1((float)factor));
-  a = _mm_add_ps(a, b);
-  b = _mm_add_ps(_mm_movehl_ps(a, a), a);
-  float result;
-  _mm_store_ss(&result, _mm_add_ss(b, _mm_shuffle_ps(b, b, 1)));
-  return result;
-}
-#endif
-
-static Convolve pick_convolve(void) {
-#if defined(__x86_64__) || defined(__i386__)
-  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return convolve_avx2;
-  return convolve_sse;
-#else
-  // NEON's four lanes take the same order as SSE's, and a machine with
-  // neither is one Chrome runs its scalar loop on, which is not a target
-  // this runtime builds for.
-  return convolve_sse;
-#endif
-}
+enum { REQUEST = 64 };
 
 typedef struct {
-  float kernels[KERNEL * (OFFSETS + 1)];
-  float buffer[REQUEST + KERNEL];
-  double ratio;
-  double virtual_index;
-  int32_t r0, r3, r4, block;
-  bool primed;
   const float *source;
-  int64_t source_len;
-  int64_t source_at;
-  Convolve convolve;
-} Resampler;
-
-static void resampler_regions(Resampler *r, bool second) {
-  r->r0 = second ? KERNEL : KERNEL / 2;
-  r->r3 = r->r0 + REQUEST - KERNEL;
-  r->r4 = r->r0 + REQUEST - KERNEL / 2;
-  r->block = r->r4 - KERNEL / 2;
-}
-
-static void resampler_init(Resampler *r, double ratio, const float *source, int64_t len) {
-  memset(r, 0, sizeof *r);
-  r->ratio = ratio;
-  r->source = source;
-  r->source_len = len;
-  r->convolve = pick_convolve();
-  resampler_regions(r, false);
-  const double alpha = 0.16;
-  const double a0 = 0.5 * (1.0 - alpha), a1 = 0.5, a2 = 0.5 * alpha;
-  const double pi = 3.14159265358979323846;
-  double scale = ratio > 1.0 ? 1.0 / ratio : 1.0;
-  scale *= 0.90;
-  for (int32_t o = 0; o <= OFFSETS; o++) {
-    const float sub = (float)o / OFFSETS;
-    for (int32_t i = 0; i < KERNEL; i++) {
-      const float pre_sinc = 3.14159274f * ((float)(i - KERNEL / 2) - sub);
-      const float x = ((float)i - sub) / KERNEL;
-      const float window = (float)(a0 - a1 * cos(2.0 * pi * (double)x) + a2 * cos(4.0 * pi * (double)x));
-      const double sinc = pre_sinc != 0 ? sin(scale * (double)pre_sinc) / (double)pre_sinc : scale;
-      r->kernels[i + o * KERNEL] = (float)((double)window * sinc);
-    }
-  }
-}
+  int64_t len;
+  int64_t at;
+} SourceRead;
 
 // The callback `CreateBySampleRateConverting` gives Chrome's resampler: the
-// next `REQUEST` source frames, zeros past the end.
-static void resampler_read(Resampler *r, float *dst) {
-  int64_t n = r->source_len - r->source_at;
-  if (n > REQUEST) n = REQUEST;
+// next frames of the source, zeros past the end.
+static void source_read(void *ctx, float *dst, int32_t frames) {
+  SourceRead *s = ctx;
+  int64_t n = s->len - s->at;
+  if (n > frames) n = frames;
   if (n < 0) n = 0;
-  if (n) memcpy(dst, r->source + r->source_at, (size_t)n * sizeof(float));
-  if (n < REQUEST) memset(dst + n, 0, (size_t)(REQUEST - n) * sizeof(float));
-  r->source_at += n;
-}
-
-static void resample(Resampler *r, float *dst, int64_t frames) {
-  if (!frames) return;
-  if (!r->primed) {
-    resampler_read(r, r->buffer + r->r0);
-    r->primed = true;
-  }
-  for (;;) {
-    while (r->virtual_index < r->block) {
-      const size_t source = (size_t)r->virtual_index;
-      const double virtual_offset = (r->virtual_index - (double)source) * OFFSETS;
-      const int32_t offset = (int32_t)virtual_offset;
-      const float *k1 = r->kernels + offset * KERNEL;
-      const float *k2 = k1 + KERNEL;
-      *dst++ = r->convolve(r->buffer + source, k1, k2, virtual_offset - offset);
-      r->virtual_index += r->ratio;
-      if (!--frames) return;
-    }
-    r->virtual_index -= r->block;
-    memcpy(r->buffer, r->buffer + r->r3, KERNEL * sizeof(float));
-    if (r->r0 == KERNEL / 2) resampler_regions(r, true);
-    resampler_read(r, r->buffer + r->r0);
-  }
+  if (n) memcpy(dst, s->source + s->at, (size_t)n * sizeof(float));
+  if (n < frames) memset(dst + n, 0, (size_t)(frames - n) * sizeof(float));
+  s->at += n;
 }
 
 // ---- the job ----------------------------------------------------------------------------------------
@@ -3093,14 +2970,19 @@ typedef struct DecodeJob {
 // `source` at `ratio` times the output's rate into `out`, as long as the
 // caller asks for.
 void tsi_audio_resample(const float *source, int64_t frames, double ratio, float *out, int64_t out_frames) {
-  Resampler *r = malloc(sizeof *r);
+  SourceRead read = {.source = source, .len = frames, .at = 0};
+  TsiSinc *r = tsi_sinc_new(ratio, REQUEST, source_read, &read);
   if (!r) {
     memset(out, 0, (size_t)out_frames * sizeof(float));
     return;
   }
-  resampler_init(r, ratio, source, frames);
-  resample(r, out, out_frames);
-  free(r);
+  while (out_frames > 0) {
+    const int32_t n = out_frames > INT32_MAX ? INT32_MAX : (int32_t)out_frames;
+    tsi_sinc_resample(r, out, n);
+    out += n;
+    out_frames -= n;
+  }
+  tsi_sinc_free(r);
 }
 
 // The decoded samples at `rate`, or NULL where the bytes are nothing Chrome

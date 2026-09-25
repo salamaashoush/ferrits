@@ -6,9 +6,21 @@
 // `AudioData` links none of it. `tsllvm:webcodecs` is the same surface under
 // a specifier, one implementation spelt twice.
 
-export { AudioData, AudioDecoder, EncodedAudioChunk, EncodedVideoChunk } from "tsllvm:webcodecs";
+export { AudioData, AudioDecoder, AudioEncoder, EncodedAudioChunk, EncodedVideoChunk } from "tsllvm:webcodecs";
 
 export type {
+  AacBitstreamFormat,
+  AacEncoderConfig,
+  AudioEncoderConfig,
+  AudioEncoderInit,
+  AudioEncoderSupport,
+  BitrateMode,
+  EncodedAudioChunkMetadata,
+  FlacEncoderConfig,
+  OpusApplication,
+  OpusBitstreamFormat,
+  OpusEncoderConfig,
+  OpusSignal,
   AllowSharedBufferSource,
   AudioDataCopyToOptions,
   AudioDataInit,
