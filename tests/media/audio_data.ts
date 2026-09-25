@@ -94,6 +94,13 @@ s32.copyTo(s32f, { planeIndex: 0, format: "f32-planar" });
 floats("s32 as f32:", s32f);
 plane("s32 as s16", s32, 0, "s16");
 
+// What the casts make of the values no integer holds.
+const odd = new AudioData({
+  format: "f32-planar", sampleRate: 48000, numberOfFrames: 3, numberOfChannels: 1, timestamp: 0,
+  data: new Float32Array([NaN, Infinity, -Infinity]),
+});
+for (const format of ["u8", "s16", "s32", "f32"] as const) plane(`NaN and infinities as ${format}`, odd, 0, format);
+
 // Durations the microsecond rounding decides.
 for (const [frames, rate] of [[1, 44100], [441, 44100], [1024, 44100], [960, 48000], [7, 3000], [1, 768000]]) {
   const d = new AudioData({

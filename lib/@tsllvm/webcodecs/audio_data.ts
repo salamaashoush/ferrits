@@ -69,10 +69,11 @@ function toFloat(k: number, v: number): number {
 }
 
 // `FromFloat`, with the clip at both ends and the truncation a cast makes.
-// A NaN reaches the cast, which on x86 answers the integer indefinite value.
+// A NaN reaches the cast, which on x86 converts to 32 bits and answers the
+// integer indefinite value, whose low eight and sixteen bits are zero.
 function fromFloat(k: number, x: number): number {
   if (k === 3) return Number.isNaN(x) ? 0 : x < -1 ? -1 : x > 1 ? 1 : x;
-  if (Number.isNaN(x)) return k === 0 ? 0 : k === 1 ? -32768 : -2147483648;
+  if (Number.isNaN(x)) return k === 2 ? -2147483648 : 0;
   if (k === 0) {
     if (x < 0) return x <= -1 ? 0 : Math.trunc(Math.fround(Math.fround(x * 128) + 128));
     return x >= 1 ? 255 : Math.trunc(Math.fround(Math.fround(x * 127) + 128));
