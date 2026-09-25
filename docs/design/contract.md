@@ -219,9 +219,15 @@ the answer.
   that mentions itself would unroll forever. A failing test reports no stack
   and no assertion properties, there being no JavaScript frames to walk, and
   under the TAP reporter a test's own output is not commented out.
-- A failed `fetch` says what went wrong in its message, where node says
-  `fetch failed` and puts the detail on `cause`; there is one `Error` class
-  here and it has no `cause`.
+- A failed `fetch` carries the socket layer's error as its `cause` where the
+  connection could not be opened and a bare `bad port` where the Fetch
+  Standard refuses the port; a failure after the connection opened has no
+  `cause`, where node's undici names one of its own.
+- A system error is an `ErrnoException` under the name `Error`, so
+  `e.constructor === Error` is false for one, and a failed `listen` sets
+  `errno` before `code` where node sets `code` first. Asserting a plain
+  `Error` as `NodeJS.ErrnoException` throws, as every assertion to a class
+  the value is not does, where node reads `undefined` off it.
 
 **Ordering.**
 

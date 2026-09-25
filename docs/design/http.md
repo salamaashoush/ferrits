@@ -243,9 +243,11 @@ The init is `method`, `headers`, `body` (a string, bytes, an `ArrayBuffer`, a
 `Headers` has its constructor, the three iterators and `forEach`, which is
 `entries()` with the pair the other way round over a snapshot. `Blob` keeps the
 parts it was made from, because `stream()` yields one chunk per part and a
-slice keeps the parts it spans. A failed `fetch` says what went wrong in its
-message where node says `fetch failed` and puts the detail on `cause`, there
-being one `Error` class here with no `cause`. `redirect: "error"` fails the
+slice keeps the parts it spans. A failed `fetch` rejects with node's
+`TypeError: fetch failed`, carrying the socket's error as its `cause` where the
+connection could not be opened, and a port on the Fetch Standard's bad-port
+list, node's own copy of it, fails before anything connects with a `cause` of
+`bad port`. `redirect: "error"` fails the
 request the moment a redirect's head arrives, as `unexpected redirect`. A
 `FormData` body goes as the multipart undici writes, under a boundary of
 undici's shape carried by the media type, a string's line endings as CRLF

@@ -321,6 +321,21 @@ of node's own rather than the syscall's for `rm` and `cp` on a directory and
 for any operation on a closed handle, which answers "file closed".
 `tests/conformance/fs_promises.ts` checks every one of them.
 
+The error is node's as well as the words. A failed call throws or rejects
+with an `Error` carrying `errno`, `code` and `syscall` and whichever of a path
+and a destination, an address and a port, a host name or a process's
+arguments the call had, in the order node sets them. The class behind it is
+`ErrnoException`, which `infer/decl.rs` makes beside the six ECMAScript error
+classes, only for a program that reaches a module raising one, and which a
+program names only as `NodeJS.ErrnoException`: its name is `Error` and it
+prints as one. The runtime builds it through `tsi_system_error` in `fs.c`
+from offsets the emitter hands over at startup, so the layout stays the
+compiler's, and a field the call did not set is not a property: `in` answers
+false for it and the printer leaves it out. `"code" in e` over an `Error`
+asks which class the object is, so the branch reads `e.code`.
+`tests/conformance/system_errors.ts` holds the files, `chdir`, a refused
+connection, a process that never started and `fetch`'s `cause`.
+
 Which node is the reference is pinned in `mise.toml`, at 26.10.0, because the
 answer moved: node 26 names the path in a failed `read` and node 22 does not,
 so the same program was identical to one and not the other. The gate resolves

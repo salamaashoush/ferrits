@@ -234,7 +234,18 @@ one list; `node:path/win32` is deliberately not aliased, because answering
 POSIX separators to a program that asked for Windows ones is a divergence
 rather than a gap. `NODE_BUILTINS` in the loader is every name node answers to
 bare, so that `import vm from "node:vm"` says the module is not one this
-compiler implements rather than that a package could not be found.
+compiler implements rather than that a package could not be found. The other
+direction is `promises`: `fs.promises` and `import { promises } from "fs"` are
+the module `fs/promises`, which `api::nested_surface` answers for the four
+modules node hangs one on, so the member and the specifier are one surface.
+
+The types `@types/node` declares rather than any module exporting them are
+answered by name. `NodeJS.Timeout`, `ProcessEnv`, `Dict` and
+`ErrnoException` resolve to the types this compiler already has for what they
+name, in `infer/decl.rs::nodejs_type`, and a name there is not refused as a
+missing namespace but as a type not built. The records a module's calls answer
+are importable under node's names, `AddressInfo` from `net` and its
+neighbours in `MODULE_TYPES`, and read as the record the call builds.
 
 A `tsllvm:` name requires its prefix, and the asymmetry with `node:` is
 deliberate: nothing obliges this compiler to answer the bare `tui`, and doing
