@@ -1460,6 +1460,20 @@ Both are now a frame of their own under a caller holding the catch-all, which
 10.9 ms to 2.5 against bun's 3.3, `any_calls` from 6.5 to 1.5 against 1.9,
 and the same loop inside an `async` function from 10.9 to 2.6.
 
+A `try` inside the loop brings the invoke back, and with it the same range:
+the double is live into the pad, and a value live across an invoke and into
+its pad is in one place on both edges, which with no callee-saved XMM
+register is the stack, everywhere the value lives. Unswitching the
+devirtualised call gave the fast path a loop of its own and it still paid a
+store and a reload a turn. `rc::pin_handler_doubles` hands the pad each such
+double through a stack slot it reads with a volatile load, written right
+before each call that can reach it, so the value is no longer live into the
+pad and the allocator splits it; a call that cannot unwind loses its edge
+first, or LLVM hoists the two stores above the branch and into the fast loop.
+A loop over an opaque closure inside a `try` went from 22 ms to 6 against
+bun's 8, and `tests/conformance/catch_reads_loop_doubles.ts` holds that each
+handler reads the value the call threw at.
+
 ## A capture nothing writes is a copy
 
 A variable a closure captures lives in a heap cell the closure and the frame
