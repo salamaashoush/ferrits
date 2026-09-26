@@ -150,6 +150,9 @@ pub(crate) fn page_fixtures(ctx: &Ctx, group: &'static str, dir: &str) -> Vec<Ch
             // A fixture that draws on a canvas needs Dawn and the Skia shim,
             // which the canvas group skips without in the same words.
             let draws = text.contains("OffscreenCanvas") || text.contains("createImageBitmap");
+            // A fixture decoding on the machine's own decoder says which
+            // one, and a machine without it skips rather than fails.
+            let hardware = text.lines().find_map(|l| l.trim().strip_prefix("// hardware:")).map(|h| h.trim().to_string());
             let tolerance = text
                 .lines()
                 .find_map(|l| l.trim().strip_prefix("// tolerance:"))
@@ -159,6 +162,9 @@ pub(crate) fn page_fixtures(ctx: &Ctx, group: &'static str, dir: &str) -> Vec<Ch
             Check::new(group, p.name.clone(), move |ctx| {
                 if draws && !canvas_libraries() {
                     return Outcome::Skip("draws on a canvas: set TSLLVM_DAWN_LIBRARY and TSLLVM_SKIA_LIBRARY".into());
+                }
+                if hardware.as_deref() == Some("vaapi") && !vaapi() {
+                    return Outcome::Skip("decodes through VA-API: no libva, or no render node".into());
                 }
                 if let Some(want) = p.header.tsllvm_refuses.clone() {
                     refused(ctx, &p, &want)
@@ -170,6 +176,18 @@ pub(crate) fn page_fixtures(ctx: &Ctx, group: &'static str, dir: &str) -> Vec<Ch
             })
         })
         .collect()
+}
+
+/// Whether the machine has what `runtime/vaapi.c` opens: libva where the
+/// dynamic loader looks for it, and a DRM render node.
+fn vaapi() -> bool {
+    let lib = ["/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu"]
+        .iter()
+        .any(|d| std::path::Path::new(d).join("libva.so.2").exists());
+    let node = std::fs::read_dir("/dev/dri")
+        .map(|entries| entries.flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD")))
+        .unwrap_or(false);
+    lib && node
 }
 
 /// Whether the two libraries a canvas draws with are where the environment
