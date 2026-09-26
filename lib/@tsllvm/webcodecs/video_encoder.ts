@@ -1,13 +1,13 @@
-// `VideoEncoder`: `VideoFrame` in, `EncodedVideoChunk` out, over libvpx in
-// `runtime/codec_video_encode.c` for VP8 and VP9.
+// `VideoEncoder`: `VideoFrame` in, `EncodedVideoChunk` out, over libvpx for
+// VP8 and VP9 and libaom for AV1, in `runtime/codec_video_encode.c`.
 //
 // Chrome's `EncoderBase` and its `VideoEncoder`: a request is worked the
 // moment nothing blocks the queue, so an `encode` after the configuration took
 // reaches the codec inside the call. A configure, a flush and a sixth encode
 // in flight are what block, and each finishes in a task of its own, the way a
 // codec offloaded to another thread reports back. A frame is converted and
-// scaled to the configured size the way `VpxVideoEncoder` does it, in
-// `runtime/video_convert.c`.
+// scaled to the configured size the way `VpxVideoEncoder` and
+// `Av1VideoEncoder` do it, in `runtime/video_convert.c`.
 
 import * as raw from "tsllvm:webcodecs/raw";
 
@@ -281,7 +281,9 @@ function parse(config: VideoEncoderConfig, method: string): Parsed {
     if (mode === "L1T1" || mode === "L1T2" || mode === "L1T3") {
       parsed.layers = mode === "L1T1" ? 1 : mode === "L1T2" ? 2 : 3;
       parsed.scalable = true;
-    } else if (mode !== "manual") {
+    } else if (mode === "manual") {
+      parsed.layers = -1;
+    } else {
       parsed.notSupported = `Unsupported scalabilityMode: ${mode}`;
       return parsed;
     }
@@ -371,8 +373,7 @@ function sameEncoder(a: Parsed, b: Parsed): boolean {
 
 // Why `VpxVideoEncoder::Initialize` refuses a profile's sampling or depth,
 // as the message its status carries, or null.
-function vpxRefusal(p: Parsed): string | null {
-  const type = p.type!;
+function vpxRefusal(type: VideoType, p: Parsed): string | null {
   if (type.codec === VP8) return p.mode === MODE_QUANTIZER ? "VP8 doesn't support per-frame quantizer" : null;
   const profile = type.profile;
   if ((profile === 0 || profile === 2) && type.subsampling !== SAMPLING_420) {
@@ -390,24 +391,42 @@ function vpxRefusal(p: Parsed): string | null {
   return null;
 }
 
+// What the software encoder's `Initialize` refuses a config for, as the
+// error its done callback is run with, or null. libaom is built for eight
+// bits and without the professional profile, as Chrome builds it.
+function refusal(p: Parsed): string | null {
+  const type = p.type!;
+  if (type.codec !== AV1) {
+    const why = vpxRefusal(type, p);
+    return why === null ? null : `Unsupported configuration parameters. (${why})`;
+  }
+  let why: string | null = null;
+  if (type.bitDepth !== 8) why = "Only 8-bit depth is supported for AV1 encoding.";
+  else if (type.profile === 0 && type.subsampling !== SAMPLING_420) why = "Main profile only supports 4:2:0 subsampling.";
+  else if (type.profile === 1 && type.subsampling !== SAMPLING_444) why = "High profile only supports 4:4:4 subsampling.";
+  else if (type.profile === 2) return "Unsupported codec profile. (Professional profile is unsupported.)";
+  return why === null ? null : `Unsupported configuration parameters. (${why})`;
+}
+
 function optionsOf(p: Parsed): Float64Array {
   const type = p.type!;
   return new Float64Array([
-    type.codec === VP8 ? 1 : 2, type.codec === VP8 ? 0 : type.profile, p.width, p.height, p.bitrate, p.mode,
+    type.codec === VP8 ? 1 : type.codec === VP9 ? 2 : 3, type.codec === VP8 ? 0 : type.profile, p.width, p.height,
+    p.bitrate, p.mode,
     p.framerate, p.realtime ? 1 : 0, p.hint, p.layers, 0,
   ]);
 }
 
-// Whether the codec has an encoder here, which is libvpx's two.
+// Whether the codec has an encoder here: libvpx's two and libaom's one.
 function hasSoftwareEncoder(p: Parsed): boolean {
   const type = p.type;
-  return type !== null && (type.codec === VP8 || type.codec === VP9);
+  return type !== null && (type.codec === VP8 || type.codec === VP9 || type.codec === AV1);
 }
 
 // A codec made for a config, or the message its done callback is run with.
 function openEncoder(p: Parsed): MediaValue | string {
-  const refusal = vpxRefusal(p);
-  if (refusal !== null) return `Unsupported configuration parameters. (${refusal})`;
+  const why = refusal(p);
+  if (why !== null) return why;
   const options = optionsOf(p);
   const codec = raw.videoEncoder(options);
   if (codec !== null) return codec;
@@ -455,8 +474,9 @@ function opaque(format: VideoPixelFormat): VideoPixelFormat {
   return format;
 }
 
-// `GetConversionFormat`: what a frame is converted to before libvpx sees
-// it, or null where libvpx takes it as it is.
+// `GetConversionFormat`: what a frame is converted to before the codec sees
+// it, or null where the codec takes it as it is. AV1's main and high
+// profiles ask what VP9's 0 and 1 do.
 function conversionFormat(type: VideoType, format: VideoPixelFormat, copy: boolean): VideoPixelFormat | null {
   const profile = type.codec === VP8 ? 0 : type.profile;
   if (profile === 0) return (format !== "NV12" && format !== "I420") || copy ? "I420" : null;
@@ -477,7 +497,7 @@ function destinationColor(format: VideoPixelFormat, color: MediaColor): MediaCol
   return { primaries, transfer, matrix, range: color.range };
 }
 
-// The planes libvpx reads for one frame and the colour space they are in.
+// The planes the codec reads for one frame and the colour space they are in.
 interface Input {
   bytes: Uint8Array;
   format: VideoPixelFormat;
@@ -501,8 +521,8 @@ function planesFor(held: Planes | null, format: VideoPixelFormat, width: number,
   return { format, width, height, layout, bytes: new Uint8Array(layout.size()) };
 }
 
-// What every encode reuses rather than allocates: libvpx has read the planes
-// before `encode` returns, so a converted frame's memory is free for the next
+// What every encode reuses rather than allocates: the codec has read the
+// planes before `encode` returns, so a converted frame's memory is free for the next
 // one, as Chrome's frame pool makes it.
 class Scratch {
   readonly params = new Float64Array(C_COUNT);
@@ -543,7 +563,7 @@ class Scratch {
   }
 }
 
-// `VpxVideoEncoder::Encode`'s preparation of a frame: converted and scaled
+// The software encoders' preparation of a frame: converted and scaled
 // where it must be, in the colour space the conversion decides.
 function inputOf(f: Frame, type: VideoType, width: number, height: number, scratch: Scratch): Input | null {
   const format = opaque(f.format);
@@ -839,9 +859,8 @@ export class VideoEncoder extends EventTarget {
       if (this._resetCount !== r.resetCount) return;
       this._active = parsed;
       const codec = this._codec;
-      const refusal = vpxRefusal(parsed);
       let ok = false;
-      if (codec !== null && refusal === null) {
+      if (codec !== null && refusal(parsed) === null) {
         const options = optionsOf(parsed);
         ok = raw.videoEncoderChange(codec, options) !== 0 && (options[O_STATUS] ?? 0) === S_OK;
       }

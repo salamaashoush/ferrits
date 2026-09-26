@@ -2,13 +2,17 @@
 // Chrome's `VpxVideoEncoder` configures it: one pass, no lag, real time at a
 // fixed speed, the bitrate and the thread count from the frame's area, VP9's
 // tile columns from its width, and temporal layers where a scalability mode
-// asks for them. What a program hands `encode` has already been converted to
-// the planes libvpx takes, at the configured size, by `video_convert.c`.
+// asks for them. AV1 is libaom under `Av1VideoEncoder`'s configuration, which
+// is the same shape with its own numbers and tiles from the thread count.
+// What a program hands `encode` has already been converted to the planes the
+// codec takes, at the configured size, by `video_convert.c`.
 
 #include "media.h"
 
 #include "except.h"
 
+#include "aom/aom_encoder.h"
+#include "aom/aomcx.h"
 #include "vpx/vp8cx.h"
 #include "vpx/vpx_encoder.h"
 
@@ -17,7 +21,7 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { CODEC_VP8 = 1, CODEC_VP9 = 2 };
+enum { CODEC_VP8 = 1, CODEC_VP9 = 2, CODEC_AV1 = 3 };
 enum { MODE_VARIABLE = 0, MODE_CONSTANT = 1, MODE_QUANTIZER = 2 };
 enum { HINT_NONE = 0, HINT_SCREEN = 1 };
 
@@ -54,6 +58,15 @@ typedef struct Packet {
 typedef struct VideoEncoder {
   vpx_codec_ctx_t ctx;
   vpx_codec_enc_cfg_t cfg;
+  aom_codec_ctx_t actx;
+  aom_codec_enc_cfg_t acfg;
+  aom_svc_params_t svc;
+  // The presentation times libaom is given, a sum of durations in
+  // milliseconds, so a program's timestamps do not steer its rate control.
+  int64_t artificial;
+  // `manual_reference_buffer_control`, which a scalability mode of "manual"
+  // asks for and which only libaom acts on.
+  bool manual;
   bool open;
   int codec, profile;
   int original_w, original_h;
@@ -94,7 +107,8 @@ static void clear(VideoEncoder *e) {
 
 static void release(void *state) {
   VideoEncoder *e = state;
-  if (e->open) vpx_codec_destroy(&e->ctx);
+  if (e->open && e->codec == CODEC_AV1) aom_codec_destroy(&e->actx);
+  else if (e->open) vpx_codec_destroy(&e->ctx);
   clear(e);
   free(e);
 }
@@ -207,6 +221,171 @@ static vpx_svc_extra_cfg_t svc_extra(const vpx_codec_enc_cfg_t *cfg) {
   return out;
 }
 
+// `SetUpAomConfig`, for the two profiles libaom is built for here; the
+// third is refused before it reaches this.
+static int av1_set_up(aom_codec_enc_cfg_t *cfg, aom_svc_params_t *svc, int profile, const double *o) {
+  const int width = (int)o[O_WIDTH], height = (int)o[O_HEIGHT];
+  if (width <= 0 || height <= 0) return S_UNSUPPORTED_CONFIG;
+  if (profile != 0 && profile != 1) return S_UNSUPPORTED_PROFILE;
+  cfg->g_profile = (unsigned)profile;
+  cfg->g_input_bit_depth = 8;
+  cfg->g_pass = AOM_RC_ONE_PASS;
+  cfg->g_lag_in_frames = 0;
+  cfg->rc_max_quantizer = 56;
+  cfg->rc_min_quantizer = 10;
+  // Real time takes the drop threshold behind a feature Chrome ships off.
+  cfg->rc_dropframe_thresh = 0;
+  cfg->rc_undershoot_pct = 50;
+  cfg->rc_overshoot_pct = 50;
+  cfg->rc_buf_initial_sz = 600;
+  cfg->rc_buf_optimal_sz = 600;
+  cfg->rc_buf_sz = 1000;
+  cfg->g_error_resilient = 0;
+  cfg->g_timebase.num = 1;
+  cfg->g_timebase.den = 1000;
+  cfg->g_threads = threads_for(width, height);
+  cfg->rc_end_usage = AOM_VBR;
+  cfg->rc_target_bitrate = default_bitrate(width, height, o[O_FRAMERATE]) / 1000;
+  const int mode = (int)o[O_MODE];
+  if (mode >= 0) {
+    if (mode == MODE_CONSTANT) cfg->rc_end_usage = AOM_CBR;
+    if (mode == MODE_QUANTIZER) {
+      cfg->rc_end_usage = AOM_CBR;
+      cfg->rc_max_quantizer = 63;
+      cfg->rc_min_quantizer = 1;
+    }
+    if (mode != MODE_QUANTIZER && o[O_BITRATE] > 0) cfg->rc_target_bitrate = (unsigned)(o[O_BITRATE] / 1000);
+  }
+  cfg->g_w = (unsigned)width;
+  cfg->g_h = (unsigned)height;
+  memset(svc, 0, sizeof *svc);
+  svc->framerate_factor[0] = 1;
+  svc->number_spatial_layers = 1;
+  svc->number_temporal_layers = 1;
+  const int layers = (int)o[O_LAYERS];
+  if (layers == 2) {
+    svc->framerate_factor[0] = 2;
+    svc->framerate_factor[1] = 1;
+    svc->number_temporal_layers = 2;
+    svc->layer_target_bitrate[0] = (int)(60 * cfg->rc_target_bitrate / 100);
+    svc->layer_target_bitrate[1] = (int)cfg->rc_target_bitrate;
+  } else if (layers == 3) {
+    svc->framerate_factor[0] = 4;
+    svc->framerate_factor[1] = 2;
+    svc->framerate_factor[2] = 1;
+    svc->number_temporal_layers = 3;
+    svc->layer_target_bitrate[0] = (int)(50 * cfg->rc_target_bitrate / 100);
+    svc->layer_target_bitrate[1] = (int)(70 * cfg->rc_target_bitrate / 100);
+    svc->layer_target_bitrate[2] = (int)cfg->rc_target_bitrate;
+  }
+  for (int i = 0; i < svc->number_temporal_layers; i++) {
+    svc->scaling_factor_num[i] = 1;
+    svc->scaling_factor_den[i] = 1;
+    svc->max_quantizers[i] = (int)cfg->rc_max_quantizer;
+    svc->min_quantizers[i] = (int)cfg->rc_min_quantizer;
+  }
+  return S_OK;
+}
+
+// `Av1VideoEncoder::Initialize`. libaom is built real time only, which is
+// the one usage it has defaults for.
+static TsMediaValue *av1_open(double *o) {
+  VideoEncoder *e = calloc(1, sizeof *e);
+  if (!e) tsi_throw_named("RangeError", "out of memory making a VideoEncoder");
+  e->codec = CODEC_AV1;
+  e->profile = (int)o[O_PROFILE];
+  e->manual = (int)o[O_LAYERS] < 0;
+  e->color[2] = -1;
+  if (aom_codec_enc_config_default(aom_codec_av1_cx(), &e->acfg, AOM_USAGE_REALTIME) != AOM_CODEC_OK) {
+    release(e);
+    o[O_STATUS] = S_INITIALIZATION;
+    return NULL;
+  }
+  const int status = av1_set_up(&e->acfg, &e->svc, e->profile, o);
+  if (status != S_OK) {
+    release(e);
+    o[O_STATUS] = status;
+    return NULL;
+  }
+  if (aom_codec_enc_init(&e->actx, aom_codec_av1_cx(), &e->acfg, 0) != AOM_CODEC_OK) {
+    release(e);
+    o[O_STATUS] = S_INITIALIZATION;
+    return NULL;
+  }
+  e->open = true;
+  aom_codec_ctx_t *c = &e->actx;
+  const unsigned threads = e->acfg.g_threads;
+  const int log2_threads = (int)log2((double)threads);
+  unsigned columns = (unsigned)log2_threads, rows = 0;
+  if (log2_threads == 4) columns = rows = 2;
+  else if (log2_threads == 3) columns = 2, rows = 1;
+  else if (log2_threads == 2) columns = rows = 1;
+  const bool screen = (int)o[O_HINT] == HINT_SCREEN;
+  const bool ok = aom_codec_control(c, AV1E_SET_ROW_MT, 1u) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_COEFF_COST_UPD_FREQ, 3u) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_MODE_COST_UPD_FREQ, 3u) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_MV_COST_UPD_FREQ, 3u) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_ENABLE_TPL_MODEL, 0u) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_DELTAQ_MODE, 0u) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_ENABLE_ORDER_HINT, 0) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_ENABLE_OBMC, 0u) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_ENABLE_WARPED_MOTION, 0) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_ENABLE_GLOBAL_MOTION, 0) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_ENABLE_REF_FRAME_MVS, 0) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_ENABLE_CFL_INTRA, 0) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_ENABLE_SMOOTH_INTRA, 0) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_ENABLE_ANGLE_DELTA, 0) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_ENABLE_FILTER_INTRA, 0) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_INTRA_DEFAULT_TX_ONLY, 1) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_SVC_PARAMS, &e->svc) == AOM_CODEC_OK
+    && (e->acfg.rc_end_usage != AOM_CBR || aom_codec_control(c, AV1E_SET_AQ_MODE, 3u) == AOM_CODEC_OK)
+    && (!screen || aom_codec_control(c, AV1E_SET_TUNE_CONTENT, (int)AOM_CONTENT_SCREEN) == AOM_CODEC_OK)
+    && aom_codec_control(c, AV1E_SET_ENABLE_PALETTE, screen ? 1 : 0) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_TILE_COLUMNS, columns) == AOM_CODEC_OK
+    && aom_codec_control(c, AV1E_SET_TILE_ROWS, rows) == AOM_CODEC_OK
+    && aom_codec_control(c, AOME_SET_CPUUSED, (int)o[O_REALTIME] != 0 ? 9 : 7) == AOM_CODEC_OK;
+  if (!ok) {
+    release(e);
+    o[O_STATUS] = S_INITIALIZATION;
+    return NULL;
+  }
+  e->original_w = (int)e->acfg.g_w;
+  e->original_h = (int)e->acfg.g_h;
+  e->framerate = o[O_FRAMERATE];
+  o[O_STATUS] = S_OK;
+  return tsi_media_value(e, release);
+}
+
+// `Av1VideoEncoder::ChangeOptions`: no larger than the size it was opened
+// at, and the layers told again.
+static double av1_change(VideoEncoder *e, double *o) {
+  if ((int)o[O_WIDTH] > e->original_w || (int)o[O_HEIGHT] > e->original_h) {
+    o[O_STATUS] = S_UNSUPPORTED_CONFIG;
+    return 0;
+  }
+  aom_codec_enc_cfg_t cfg = e->acfg;
+  aom_svc_params_t svc;
+  const int status = av1_set_up(&cfg, &svc, e->profile, o);
+  if (status != S_OK) {
+    o[O_STATUS] = status;
+    return 0;
+  }
+  if (aom_codec_enc_config_set(&e->actx, &cfg) != AOM_CODEC_OK) {
+    o[O_STATUS] = S_UNSUPPORTED_CONFIG;
+    return 0;
+  }
+  if (aom_codec_control(&e->actx, AV1E_SET_SVC_PARAMS, &svc) != AOM_CODEC_OK) {
+    o[O_STATUS] = S_INITIALIZATION;
+    return 0;
+  }
+  e->acfg = cfg;
+  e->svc = svc;
+  e->manual = (int)o[O_LAYERS] < 0;
+  e->framerate = o[O_FRAMERATE];
+  o[O_STATUS] = S_OK;
+  return 1;
+}
+
 // `VpxVideoEncoder::Initialize`, with the status its done callback would
 // have been run with written into the options.
 TsMediaValue *ts_codec_venc_open(TsArray *options) {
@@ -214,6 +393,7 @@ TsMediaValue *ts_codec_venc_open(TsArray *options) {
   if (options->len < O_COUNT) tsi_throw_named("TypeError", "encoder options are too short");
   double *o = (double *)(void *)options->data;
   const int codec = (int)o[O_CODEC], profile = (int)o[O_PROFILE];
+  if (codec == CODEC_AV1) return av1_open(o);
   vpx_codec_iface_t *iface = NULL;
   bool vp9 = false;
   if (codec == CODEC_VP8) iface = vpx_codec_vp8_cx();
@@ -302,6 +482,7 @@ double ts_codec_venc_change(TsMediaValue *value, TsArray *options) {
   tsi_view_validate(options);
   if (options->len < O_COUNT) tsi_throw_named("TypeError", "encoder options are too short");
   double *o = (double *)(void *)options->data;
+  if (e->codec == CODEC_AV1) return av1_change(e, o);
   if (e->codec == CODEC_VP9 && ((int)o[O_WIDTH] > e->original_w || (int)o[O_HEIGHT] > e->original_h)) {
     o[O_STATUS] = S_UNSUPPORTED_CONFIG;
     return 0;
@@ -376,6 +557,116 @@ static int quantizer_of(uint8_t q) {
   return 63;
 }
 
+// `Av1VideoEncoder::UpdateEncoderColorSpace`: each of the four numbers
+// libaom is told where the frame's space has it.
+static void av1_update_color(VideoEncoder *e) {
+  aom_codec_ctx_t *c = &e->actx;
+  if (e->color[0] != 0) aom_codec_control(c, AV1E_SET_COLOR_PRIMARIES, (int)e->color[0]);
+  if (e->color[1] != 0) aom_codec_control(c, AV1E_SET_TRANSFER_CHARACTERISTICS, (int)e->color[1]);
+  if (e->color[2] != -1) aom_codec_control(c, AV1E_SET_MATRIX_COEFFICIENTS, (int)e->color[2]);
+  const int range = (int)e->color[3];
+  if (range == 1 || range == 2) {
+    aom_codec_control(c, AV1E_SET_COLOR_RANGE, range == 2 ? (int)AOM_CR_FULL_RANGE : (int)AOM_CR_STUDIO_RANGE);
+  }
+}
+
+// The packet a frame made, queued with what `next` answers for it.
+static void queue_packet(VideoEncoder *e, const void *bytes, size_t size, bool key, int temporal, const double *m,
+    const double *color) {
+  Packet *p = malloc(sizeof *p + size);
+  if (!p) tsi_throw_named("RangeError", "out of memory holding an encoded frame");
+  p->next = NULL;
+  p->size = size;
+  memcpy(p->bytes, bytes, size);
+  p->meta[P_KEY] = key ? 1 : 0;
+  p->meta[P_TEMPORAL] = key ? 0 : temporal;
+  p->meta[P_TIMESTAMP] = m[E_TIMESTAMP];
+  memcpy(&p->meta[P_PRIMARIES], color, 4 * sizeof *color);
+  if (e->tail) e->tail->next = p;
+  else e->head = p;
+  e->tail = p;
+}
+
+// `Av1VideoEncoder::Encode` over planes already at the configured size.
+static double av1_encode(VideoEncoder *e, uint8_t *bytes, const double *m) {
+  const int format = (int)m[E_FORMAT];
+  const aom_img_fmt_t fmt = format == F_NV12 ? AOM_IMG_FMT_NV12 : format == F_I444 ? AOM_IMG_FMT_I444
+    : AOM_IMG_FMT_I420;
+  aom_image_t img;
+  uint8_t *y = bytes + (size_t)m[E_OFFSET];
+  if (!aom_img_wrap(&img, fmt, e->acfg.g_w, e->acfg.g_h, 1, y)) return 0;
+  img.planes[AOM_PLANE_Y] = y;
+  img.stride[AOM_PLANE_Y] = (int)m[E_STRIDE];
+  img.planes[AOM_PLANE_U] = bytes + (size_t)m[E_OFFSET + 1];
+  img.stride[AOM_PLANE_U] = (int)m[E_STRIDE + 1];
+  if (format == F_NV12) {
+    img.planes[AOM_PLANE_V] = NULL;
+    img.stride[AOM_PLANE_V] = 0;
+  } else {
+    img.planes[AOM_PLANE_V] = bytes + (size_t)m[E_OFFSET + 2];
+    img.stride[AOM_PLANE_V] = (int)m[E_STRIDE + 2];
+  }
+  bool key = m[E_KEY] != 0;
+  // Milliseconds, at least one, which keeps libaom's timestamps from
+  // overflowing its 32 bits.
+  int64_t duration = (int64_t)m[E_DURATION] / 1000;
+  if (duration < 1) duration = 1;
+  const double color[4] = {m[E_PRIMARIES], m[E_TRANSFER], m[E_MATRIX], m[E_RANGE]};
+  if (memcmp(color, e->color, sizeof color) != 0) {
+    memcpy(e->color, color, sizeof color);
+    key = true;
+    av1_update_color(e);
+  }
+  // `AssignNextTemporalId`.
+  int temporal = 0;
+  const int layers = e->svc.number_temporal_layers;
+  if (layers > 1) {
+    if (key) e->svc_index = 0;
+    static const int TWO[] = {0, 1}, THREE[] = {0, 2, 1, 2};
+    temporal = layers == 2 ? TWO[e->svc_index % 2] : THREE[e->svc_index % 4];
+    aom_svc_layer_id_t layer;
+    memset(&layer, 0, sizeof layer);
+    layer.temporal_layer_id = temporal;
+    if (aom_codec_control(&e->actx, AV1E_SET_SVC_LAYER_ID, &layer) != AOM_CODEC_OK) return 0;
+    aom_codec_control(&e->actx, AV1E_SET_ERROR_RESILIENT_MODE, temporal > 0 ? 1 : 0);
+  }
+  if (m[E_QUANTIZER] >= 0) {
+    int q = quantizer_of((uint8_t)lround(m[E_QUANTIZER]));
+    if (q < (int)e->acfg.rc_min_quantizer) q = (int)e->acfg.rc_min_quantizer;
+    if (q > (int)e->acfg.rc_max_quantizer) q = (int)e->acfg.rc_max_quantizer;
+    aom_codec_control(&e->actx, AV1E_SET_QUANTIZER_ONE_PASS, q);
+  }
+  // Each of the three buffers a program may name is one of libaom's, and
+  // none is refreshed or referred to, since a page has no way to say which.
+  if (e->manual) {
+    aom_svc_ref_frame_config_t refs;
+    memset(&refs, 0, sizeof refs);
+    refs.ref_idx[0] = 0;
+    refs.ref_idx[3] = 1;
+    refs.ref_idx[6] = 2;
+    if (aom_codec_control(&e->actx, AV1E_SET_SVC_REF_FRAME_CONFIG, &refs) != AOM_CODEC_OK) return 0;
+  }
+  if (aom_codec_encode(&e->actx, &img, e->artificial, (unsigned long)duration, key ? AOM_EFLAG_FORCE_KF : 0)
+      != AOM_CODEC_OK)
+    return 0;
+  if (__builtin_add_overflow(e->artificial, duration, &e->artificial)) return 0;
+  aom_codec_iter_t iter = NULL;
+  const aom_codec_cx_pkt_t *pkt;
+  bool emitted = false, emitted_key = false;
+  while ((pkt = aom_codec_get_cx_data(&e->actx, &iter))) {
+    if (pkt->kind != AOM_CODEC_CX_FRAME_PKT) continue;
+    emitted_key = (pkt->data.frame.flags & AOM_FRAME_IS_KEY) != 0;
+    emitted = pkt->data.frame.sz > 0;
+    // A dropped frame is an empty packet, which reaches no program.
+    if (emitted) queue_packet(e, pkt->data.frame.buf, pkt->data.frame.sz, emitted_key, temporal, m, color);
+  }
+  if (layers > 1) {
+    if (emitted_key) e->svc_index = 0;
+    if (emitted) e->svc_index++;
+  }
+  return 1;
+}
+
 // `VpxVideoEncoder::Encode` over planes already at the configured size.
 double ts_codec_venc_encode(TsMediaValue *value, TsArray *planes, TsArray *meta) {
   VideoEncoder *e = encoder_of(value);
@@ -384,6 +675,7 @@ double ts_codec_venc_encode(TsMediaValue *value, TsArray *planes, TsArray *meta)
   tsi_view_validate(meta);
   if (meta->len < E_COUNT) tsi_throw_named("TypeError", "encode metadata is too short");
   const double *m = (const double *)(const void *)meta->data;
+  if (e->codec == CODEC_AV1) return av1_encode(e, bytes, m);
   const int format = (int)m[E_FORMAT];
   vpx_img_fmt_t fmt = format == F_NV12 ? VPX_IMG_FMT_NV12 : format == F_I444 ? VPX_IMG_FMT_I444
     : format == F_I420P10 ? VPX_IMG_FMT_I42016 : format == F_I444P10 ? VPX_IMG_FMT_I44416 : VPX_IMG_FMT_I420;
@@ -435,19 +727,8 @@ double ts_codec_venc_encode(TsMediaValue *value, TsArray *planes, TsArray *meta)
   bool emitted = false;
   while ((pkt = vpx_codec_get_cx_data(&e->ctx, &iter))) {
     if (pkt->kind != VPX_CODEC_CX_FRAME_PKT) continue;
-    Packet *p = malloc(sizeof *p + pkt->data.frame.sz);
-    if (!p) tsi_throw_named("RangeError", "out of memory holding an encoded frame");
-    p->next = NULL;
-    p->size = pkt->data.frame.sz;
-    memcpy(p->bytes, pkt->data.frame.buf, p->size);
     const bool is_key = (pkt->data.frame.flags & VPX_FRAME_IS_KEY) != 0;
-    p->meta[P_KEY] = is_key ? 1 : 0;
-    p->meta[P_TEMPORAL] = is_key ? 0 : temporal;
-    p->meta[P_TIMESTAMP] = m[E_TIMESTAMP];
-    memcpy(&p->meta[P_PRIMARIES], color, sizeof color);
-    if (e->tail) e->tail->next = p;
-    else e->head = p;
-    e->tail = p;
+    queue_packet(e, pkt->data.frame.buf, pkt->data.frame.sz, is_key, temporal, m, color);
     if (layered && is_key) e->svc_index = 0;
     emitted = true;
   }
