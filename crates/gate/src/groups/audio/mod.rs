@@ -147,6 +147,9 @@ pub(crate) fn page_fixtures(ctx: &Ctx, group: &'static str, dir: &str) -> Vec<Ch
         .map(|path| {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
             let own = text.contains("tsllvm:") || text.contains("// oracle: none");
+            // A fixture that draws on a canvas needs Dawn and the Skia shim,
+            // which the canvas group skips without in the same words.
+            let draws = text.contains("OffscreenCanvas") || text.contains("createImageBitmap");
             let tolerance = text
                 .lines()
                 .find_map(|l| l.trim().strip_prefix("// tolerance:"))
@@ -154,6 +157,9 @@ pub(crate) fn page_fixtures(ctx: &Ctx, group: &'static str, dir: &str) -> Vec<Ch
                 .unwrap_or(1e-6);
             let p = Program::load(&ctx.root, &path);
             Check::new(group, p.name.clone(), move |ctx| {
+                if draws && !canvas_libraries() {
+                    return Outcome::Skip("draws on a canvas: set TSLLVM_DAWN_LIBRARY and TSLLVM_SKIA_LIBRARY".into());
+                }
                 if let Some(want) = p.header.tsllvm_refuses.clone() {
                     refused(ctx, &p, &want)
                 } else if own {
@@ -164,6 +170,14 @@ pub(crate) fn page_fixtures(ctx: &Ctx, group: &'static str, dir: &str) -> Vec<Ch
             })
         })
         .collect()
+}
+
+/// Whether the two libraries a canvas draws with are where the environment
+/// says, which is what `canvas.rs` asks as well.
+fn canvas_libraries() -> bool {
+    ["TSLLVM_DAWN_LIBRARY", "TSLLVM_SKIA_LIBRARY"]
+        .iter()
+        .all(|name| std::env::var(name).is_ok_and(|p| std::path::Path::new(&p).is_file()))
 }
 
 fn ours(ctx: &Ctx, p: &Program) -> Result<String, Outcome> {

@@ -38,8 +38,8 @@ function cssLength(value: string, base: number): number {
   return Number.NaN;
 }
 
-function domError(name: string, message: string): Error {
-  return new Error(name + ": " + message);
+function domError(name: string, message: string): DOMException {
+  return new DOMException(message, name);
 }
 
 /// `[EnforceRange] unsigned long long`, which a width and a height are.
@@ -217,6 +217,9 @@ class CanvasContextState {
     this._settings = settings;
     this._push();
   }
+
+  /// The name a message says the call was on, which is the subclass's.
+  _interfaceName(): string { return "CanvasRenderingContext2D"; }
 
   /// Every property written onto the surface, which is the context's state
   /// on the shim's side. Once when the context is made and again when it
@@ -818,6 +821,17 @@ class CanvasContextState {
           a, b, imageWidth, imageHeight);
       return;
     }
+    // A frame's picture is made once, and a closed frame is refused before
+    // its size, which reads as nought, is asked: Chrome throws where it
+    // would otherwise draw nothing.
+    let picture: SkiaValue | null = null;
+    if (!(image instanceof ImageBitmap) && !(image instanceof OffscreenCanvas)) {
+      picture = image._canvasImage();
+      if (picture === null) {
+        throw domError("InvalidStateError",
+          `Failed to execute 'drawImage' on '${this._interfaceName()}': The VideoFrame has been closed`);
+      }
+    }
     const width = sourceWidth(image), height = sourceHeight(image);
     let sx = 0, sy = 0, sw = width, sh = height;
     let dx = a, dy = b, dw = c ?? width, dh = d ?? height;
@@ -859,7 +873,8 @@ class CanvasContextState {
       raw.drawCanvas(this._handle, from, sx, sy, sw, sh, dx, dy, dw, dh);
       return;
     }
-    raw.drawImage(this._handle, image._live(), sx, sy, sw, sh, dx, dy, dw, dh);
+    const handle = picture ?? (image instanceof ImageBitmap ? image._live() : frameImage(image));
+    raw.drawImage(this._handle, handle, sx, sy, sw, sh, dx, dy, dw, dh);
   }
 
   createImageData(sw: number, sh: number, settings?: ImageDataSettings): ImageData;
@@ -936,6 +951,8 @@ export class CanvasRenderingContext2D extends CanvasContextState {
   }
 
   get canvas(): CanvasSurface { return this._canvas; }
+
+  _interfaceName(): string { return "CanvasRenderingContext2D"; }
 }
 
 /// The 2D context of an `OffscreenCanvas`.
@@ -949,17 +966,30 @@ export class OffscreenCanvasRenderingContext2D extends CanvasContextState {
   }
 
   get canvas(): OffscreenCanvas { return this._canvas; }
+
+  _interfaceName(): string { return "OffscreenCanvasRenderingContext2D"; }
 }
 
-/// What `drawImage` and `createPattern` take: a decoded image, or another
-/// canvas as it is at the moment of the call.
-export type CanvasImageSource = ImageBitmap | OffscreenCanvas;
+/// A frame of video as a canvas draws it, which is what `VideoFrame` is to
+/// this package: the picture at the size it is shown, turned and mirrored
+/// as the frame says, and null once the frame is closed. Named by what it
+/// does, so that drawing one does not make every canvas import the codecs.
+export interface CanvasVideoFrame {
+  _canvasImage(): SkiaValue | null;
+  _canvasWidth(): number;
+  _canvasHeight(): number;
+}
+
+/// What `drawImage` and `createPattern` take: a decoded image, another
+/// canvas as it is at the moment of the call, or a frame of video.
+export type CanvasImageSource = ImageBitmap | OffscreenCanvas | CanvasVideoFrame;
 
 function sourceWidth(image: CanvasImageSource): number {
   if (image instanceof OffscreenCanvas) {
     if (image.width === 0) throw domError("InvalidStateError", "that canvas has no width");
     return image.width;
   }
+  if (!(image instanceof ImageBitmap)) return image._canvasWidth();
   return image._live() === null ? 0 : image.width;
 }
 
@@ -968,6 +998,7 @@ function sourceHeight(image: CanvasImageSource): number {
     if (image.height === 0) throw domError("InvalidStateError", "that canvas has no height");
     return image.height;
   }
+  if (!(image instanceof ImageBitmap)) return image._canvasHeight();
   return image.height;
 }
 
@@ -975,7 +1006,15 @@ function sourceHeight(image: CanvasImageSource): number {
 /// for a canvas with no context, which is a transparent picture.
 function imageHandle(image: CanvasImageSource): SkiaValue | null {
   if (image instanceof OffscreenCanvas) return image._image();
-  return image._live();
+  if (image instanceof ImageBitmap) return image._live();
+  return frameImage(image);
+}
+
+/// A frame's picture, which a closed frame has none of.
+function frameImage(frame: CanvasVideoFrame): SkiaValue {
+  const handle = frame._canvasImage();
+  if (handle === null) throw domError("InvalidStateError", "The VideoFrame has been closed");
+  return handle;
 }
 
 /// The texel layout `imageRead` answers for each format a copy writes, and
@@ -1179,6 +1218,10 @@ export class ImageBitmap {
     return handle;
   }
 
+  /// The pixels, or null once closed, for a reader with its own words for a
+  /// closed bitmap.
+  _handleOrNull(): SkiaValue | null { return this._handle; }
+
   _copyExternalImage(queue: GPUQueue, copy: GPUExternalImageCopy): void {
     copyImage(this._live(), queue, copy);
   }
@@ -1288,8 +1331,15 @@ export async function createImageBitmap(image: ImageBitmapSource,
       throw domError("InvalidStateError", "that canvas has no pixels");
     }
     handle = image._imageOrTransparent();
-  } else {
+  } else if (image instanceof Blob) {
     handle = raw.image(await image.bytes());
+  } else {
+    const frame = image._canvasImage();
+    if (frame === null) {
+      throw domError("InvalidStateError",
+        "Failed to execute 'createImageBitmap' on 'Window': The image source is not usable.");
+    }
+    handle = frame;
   }
   const width = raw.imageWidth(handle), height = raw.imageHeight(handle);
   let cropX = 0, cropY = 0, cropW = width, cropH = height;

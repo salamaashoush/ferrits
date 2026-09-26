@@ -12,6 +12,8 @@
 // for rounding, in `runtime/video_frame.c`.
 
 import * as raw from "tsllvm:webcodecs/raw";
+import * as canvasRaw from "tsllvm:canvas/raw";
+import { ImageBitmap, OffscreenCanvas } from "tsllvm:canvas";
 import { DOMRectReadOnly, type DOMRectInit } from "tsllvm:geometry";
 import { type AllowSharedBufferSource, bytesOf, domException } from "./buffers.ts";
 import { VideoColorSpace, colorSpaceOf, enumMember, type VideoColorSpaceInit } from "./color_space.ts";
@@ -424,15 +426,22 @@ export class VideoFrame {
   _codedRect: DOMRectReadOnly | null = null;
   _visibleRect: DOMRectReadOnly | null = null;
 
-  constructor(image: VideoFrame, init?: VideoFrameInit);
+  constructor(image: VideoFrame | ImageBitmap | OffscreenCanvas, init?: VideoFrameInit);
   constructor(data: AllowSharedBufferSource, init: VideoFrameBufferInit);
-  constructor(source: VideoFrame | AllowSharedBufferSource, given?: AnyFrameInit) {
+  constructor(source: VideoFrame | ImageBitmap | OffscreenCanvas | AllowSharedBufferSource, given?: AnyFrameInit) {
     const init: AnyFrameInit = given ?? {};
     this._frame = null;
     if (source instanceof VideoFrame) {
       const made = fromFrame(source, init);
       this._frame = made;
       this._timestamp = init.timestamp !== undefined ? longLong(init.timestamp) : source._timestamp;
+      this._duration = made.duration;
+      return;
+    }
+    if (source instanceof ImageBitmap || source instanceof OffscreenCanvas) {
+      const [made, timestamp] = fromCanvas(source, init);
+      this._frame = made;
+      this._timestamp = timestamp;
       this._duration = made.duration;
       return;
     }
@@ -532,6 +541,94 @@ export class VideoFrame {
     this._codedRect = null;
     this._visibleRect = null;
   }
+
+  // What a canvas draws, which is what `CreateImageFromVideoFrame` makes:
+  // the visible rectangle as `copyTo` writes it in RGBA, turned and
+  // mirrored as the frame says, and scaled to the size it is shown at with
+  // the filter a canvas draws at by default. Null once closed.
+  _canvasImage(): SkiaValue | null {
+    const f = this._frame;
+    if (f === null) return null;
+    const prefix = "Failed to execute 'drawImage': ";
+    const parsed = parseCopy(f, { format: "RGBA" }, prefix);
+    const rgba = new Uint8Array(parsed.layout.size());
+    toRGB(f, parsed.rect, parsed.layout, rgba, "srgb", prefix);
+    const [turned, width, height] = orient(rgba, parsed.rect.width, parsed.rect.height, f.rotation, f.flip);
+    const image = canvasRaw.imagePixels(new Uint8ClampedArray(turned.buffer, turned.byteOffset, turned.byteLength),
+      width, height);
+    const shownWidth = this.displayWidth, shownHeight = this.displayHeight;
+    if (shownWidth === width && shownHeight === height) return image;
+    return canvasRaw.imageDerive(canvasRaw.sharedContext(), image, new Float64Array([0, 0, width, height]),
+      shownWidth, shownHeight, 0, 1, 1);
+  }
+
+  _canvasWidth(): number { return this.displayWidth; }
+  _canvasHeight(): number { return this.displayHeight; }
+}
+
+// Pixels of four bytes turned clockwise by `rotation` and then mirrored
+// left to right where `flip` says, which is the order Chrome paints a
+// transformed frame in.
+function orient(pixels: Uint8Array, width: number, height: number, rotation: number, flip: boolean):
+    [Uint8Array, number, number] {
+  if (rotation === 0 && !flip) return [pixels, width, height];
+  const quarter = rotation === 90 || rotation === 270;
+  const outWidth = quarter ? height : width, outHeight = quarter ? width : height;
+  const out = new Uint8Array(pixels.length);
+  for (let y = 0; y < outHeight; y++) {
+    for (let x = 0; x < outWidth; x++) {
+      const tx = flip ? outWidth - 1 - x : x;
+      let sx = tx, sy = y;
+      if (rotation === 90) { sx = y; sy = height - 1 - tx; }
+      else if (rotation === 180) { sx = width - 1 - tx; sy = height - 1 - y; }
+      else if (rotation === 270) { sx = width - 1 - y; sy = tx; }
+      const from = (sy * width + sx) * 4, to = (y * outWidth + x) * 4;
+      out[to] = pixels[from]!;
+      out[to + 1] = pixels[from + 1]!;
+      out[to + 2] = pixels[from + 2]!;
+      out[to + 3] = pixels[from + 3]!;
+    }
+  }
+  return [out, outWidth, outHeight];
+}
+
+// A frame of what an image or a canvas holds now, which is Chrome's software
+// path: the pixels read as it draws them, premultiplied BGRA whatever the
+// format says, in sRGB, with the size the image has.
+function fromCanvas(source: ImageBitmap | OffscreenCanvas, init: AnyFrameInit): [Frame, number] {
+  const dict = "VideoFrameInit";
+  let handle: SkiaValue;
+  if (source instanceof ImageBitmap) {
+    const held = source._handleOrNull();
+    if (held === null) throw domException("InvalidStateError", `${CONSTRUCT}The image source is detached`);
+    handle = held;
+  } else {
+    if (source.width === 0 || source.height === 0) {
+      throw domException("InvalidStateError",
+        `${CONSTRUCT}The image argument is an OffscreenCanvas element with a width or height of 0.`);
+    }
+    handle = source._imageOrTransparent();
+  }
+  if (init.timestamp === undefined) throw new TypeError(`${CONSTRUCT}VideoFrameInit must provide timestamp`);
+  const alpha = enumMember(init.alpha ?? "keep", ["keep", "discard"], "alpha", dict, "AlphaOption", CONSTRUCT);
+  if (init.displayHeight !== undefined) enforce(init.displayHeight, "displayHeight", dict, "unsigned long", 0, U32, CONSTRUCT);
+  if (init.displayWidth !== undefined) enforce(init.displayWidth, "displayWidth", dict, "unsigned long", 0, U32, CONSTRUCT);
+  const duration = init.duration === undefined ? null : unsignedLongLong(init.duration);
+  const rotation = finiteDouble(init.rotation ?? 0, "rotation", dict, CONSTRUCT);
+  const timestamp = longLong(init.timestamp);
+  const width = canvasRaw.imageWidth(handle), height = canvasRaw.imageHeight(handle);
+  const format: VideoPixelFormat = alpha === "discard" ? "BGRX" : "BGRA";
+  let visible: Rect = { x: 0, y: 0, width, height };
+  if (init.visibleRect !== undefined) {
+    visible = toRect(init.visibleRect, "visibleRect", width, height, CONSTRUCT);
+    checkAlignment(format, visible, "visibleRect", CONSTRUCT);
+  }
+  let natural: [number, number] = [visible.width, visible.height];
+  if (init.displayWidth !== undefined || init.displayHeight !== undefined) natural = displaySize(init);
+  const bytes = canvasRaw.imageRead(handle, 0, 0, width, height, 1, 1, 0, 0);
+  const frame = new Frame(format, bytes, [0], [width * 4], width, height, visible, natural[0], natural[1], SRGB,
+    duration, quarterTurns(rotation), init.flip ?? false);
+  return [frame, timestamp];
 }
 
 // `TransferArrayBufferForSpan`: every buffer in the list checked, then all

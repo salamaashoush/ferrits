@@ -78,6 +78,7 @@ const WEBCODECS_OWNED: &[&str] = &[
     "VideoDecoderConfig",
     "VideoDecoderInit",
     "VideoDecoderSupport",
+    "VideoFrame",
     "VideoFrameBufferInit",
     "VideoFrameCopyToOptions",
     "VideoFrameInit",
