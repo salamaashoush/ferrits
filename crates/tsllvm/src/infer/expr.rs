@@ -675,7 +675,7 @@ impl<'a> Infer<'a> {
                     self.viewed.borrow_mut().insert(*shape);
                 }
                 let narrowing = (matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
-                    && (self.tagged_member_of(&got, &want).is_some()
+                    && (self.tagged_member_of(got.inner(), &want).is_some()
                         || (*got.inner() == Ty::Unknown && self.a.reads_from_unknown(&want))))
                     // A record of `unknown`s, which is what `"k" in u` leaves an
                     // `unknown` as, read at a layout the way the `unknown` would
