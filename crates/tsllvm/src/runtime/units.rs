@@ -22,11 +22,13 @@ pub struct Unit {
     /// The unit is C++, so it takes the C++ driver. Only `zig cc` and
     /// `zig c++` are different programs; clang is one either way and reads the
     /// suffix itself.
-    pub cxx: bool,
+    pub cxx: bool,    /// The unit is nasm's syntax, so it is assembled by the nasm
+    /// `nasm::binary` builds and its flags are that program's.
+    pub asm: bool,
 }
 
 impl Unit {
-    fn new(src: &Path, name: &str, flags: &[String]) -> Unit {
+    pub fn new(src: &Path, name: &str, flags: &[String]) -> Unit {
         Unit {
             src: src.to_path_buf(),
             name: name.to_string(),
@@ -39,6 +41,7 @@ impl Unit {
                 src.extension().and_then(|e| e.to_str()),
                 Some("cc") | Some("cpp") | Some("cxx")
             ),
+            asm: src.extension().and_then(|e| e.to_str()) == Some("asm"),
         }
     }
 
@@ -47,7 +50,9 @@ impl Unit {
     /// link the project's own units and take BoringSSL and ICU from the
     /// archive, and the container gate compiles each set with its own flags.
     pub fn kind(&self) -> &'static str {
-        if self.name.starts_with("vendor/boringssl/") {
+        if self.asm {
+            "asm"
+        } else if self.name.starts_with("vendor/boringssl/") {
             if self.name.ends_with(".S") { "boringssl-asm" } else { "boringssl" }
         } else if self.name.starts_with("vendor/icu/") {
             "icu"
@@ -351,11 +356,23 @@ pub fn runtime_units(
         && tc.target.as_deref().map_or(cfg!(any(target_arch = "x86_64", target_arch = "x86")), |t| {
             t.starts_with("x86_64") || t.starts_with("i686") || t.starts_with("i386")
         });
+    let arch = |a: &str| {
+        tc.wasm.is_none() && tc.target.as_deref().map_or(std::env::consts::ARCH == a, |t| t.starts_with(a))
+    };
+    let (x86_64, aarch64) = (arch("x86_64"), arch("aarch64"));
+    let linux = tc.target.as_deref().map_or(cfg!(target_os = "linux"), |t| t.contains("linux"));
+    // And on arm64 it is Chromium's too: the NEON kernels, which every arm64
+    // CPU has, so they are presumed rather than asked for.
     let opus_x86: &[&str] = if x86 {
         &[
             "-DOPUS_HAVE_RTCD", "-DCPU_INFO_BY_ASM", "-DOPUS_X86_MAY_HAVE_SSE", "-DOPUS_X86_MAY_HAVE_SSE2",
             "-DOPUS_X86_PRESUME_SSE", "-DOPUS_X86_PRESUME_SSE2", "-DOPUS_X86_MAY_HAVE_SSE4_1",
             "-DOPUS_X86_MAY_HAVE_AVX2",
+        ]
+    } else if aarch64 {
+        &[
+            "-DOPUS_ARM_MAY_HAVE_NEON", "-DOPUS_ARM_MAY_HAVE_NEON_INTR", "-DOPUS_ARM_PRESUME_NEON",
+            "-DOPUS_ARM_PRESUME_NEON_INTR", "-DOPUS_ARM_PRESUME_AARCH64_NEON_INTR",
         ]
     } else {
         &[]
@@ -375,27 +392,31 @@ pub fn runtime_units(
         )
         .collect();
     // The kernels that need more than SSE2, each built for what it uses and
-    // called only where the CPU has it. Named to cc1 rather than as `-mavx2`
-    // because a program's `--target-features=-avx2` reaches cc1 the same way,
-    // after anything the driver made of an `-m` flag, and would win: these
-    // are the features the file is for, whatever the program runs on.
+    // called only where the CPU has it.
     let kernel = |features: &[&str]| -> Vec<String> {
-        let enable = features
-            .iter()
-            .filter(|_| x86)
-            .flat_map(|f| ["-Xclang".to_string(), "-target-feature".into(), "-Xclang".into(), format!("+{f}")]);
-        opus_flags.iter().cloned().chain(enable).collect()
+        let enable = if x86 { kernel_features(tc, features) } else { Vec::new() };
+        native(&opus_flags).chain(enable).collect()
     };
     let opus_sse41 = kernel(&["sse4.1"]);
     let opus_avx2 = kernel(&["avx", "fma", "avx2"]);
-    // libvpx with the two defines Chromium's `libvpx_config` adds, its own
-    // configuration directory ahead of everything else's `config.h`.
+    // libvpx as Chromium builds it for each platform: its `x64`
+    // configuration on x86-64 and its `arm64-highbd` one on arm64, Linux and
+    // macOS alike, each of which picks among its kernels by what the CPU has
+    // when the program starts, and the generic one, C alone, for WebAssembly,
+    // which Chromium builds no kernels for either. Two defines Chromium's
+    // `libvpx_config` adds, and the configuration directory ahead of
+    // everything else's `config.h`.
+    let vpx_config = if x86_64 { "x64" } else if aarch64 { "arm64" } else { "generic" };
     let vpx_dir = super::pack::runtime_dir().join("vendor/libvpx");
-    let vpx_flags: Vec<String> = [format!("-I{}", vpx_dir.display()), format!("-I{}", vpx_dir.join("config").display())]
-        .into_iter()
-        .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
-        .chain(["-DCHROMIUM", "-DVPX_MAX_ALLOCABLE_MEMORY=((1ULL << 31) - (1 << 21))", "-w"].map(String::from))
-        .collect();
+    let vpx_flags: Vec<String> = [
+        format!("-I{}", vpx_dir.display()),
+        format!("-I{}", vpx_dir.join("config").join(vpx_config).display()),
+        format!("-I{}", vpx_dir.join("config").display()),
+    ]
+    .into_iter()
+    .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
+    .chain(["-DCHROMIUM", "-DVPX_MAX_ALLOCABLE_MEMORY=((1ULL << 31) - (1 << 21))", "-w"].map(String::from))
+    .collect();
     let dav1d_dir = super::pack::runtime_dir().join("vendor/dav1d");
     let dav1d_flags: Vec<String> = [
         format!("-I{}", dav1d_dir.display()),
@@ -409,10 +430,7 @@ pub fn runtime_units(
     for (i, p) in vendored.iter().enumerate() {
         let name = VENDOR_UNITS[i];
         let flags = match name {
-            n if n.starts_with("vendor/opus/") && n.ends_with("_sse4_1.c") => &opus_sse41,
-            n if n.starts_with("vendor/opus/") && (n.ends_with("_avx2.c") || n.ends_with("pitch_avx.c")) => &opus_avx2,
             n if n.starts_with("vendor/opus/") => &opus_flags,
-            n if n.starts_with("vendor/libvpx/") => &vpx_flags,
             n if n.starts_with("vendor/dav1d/") => &dav1d_flags,
             n if n.starts_with("vendor/raylib/") || n.starts_with("vendor/raygui/") => {
                 &raylib_flags
@@ -422,6 +440,61 @@ pub fn runtime_units(
             _ => &vendor_flags,
         };
         units.push(Unit::new(p, name, flags));
+    }
+    let vendor_dir = super::pack::runtime_dir();
+    if x86 {
+        for name in OPUS_X86 {
+            let flags = if name.ends_with("_sse4_1.c") {
+                &opus_sse41
+            } else if name.ends_with("_avx2.c") || name.ends_with("pitch_avx.c") {
+                &opus_avx2
+            } else {
+                &opus_flags
+            };
+            units.push(Unit::new(&vendor_dir.join(name), name, flags));
+        }
+    }
+    if aarch64 {
+        for name in OPUS_ARM64 {
+            units.push(Unit::new(&vendor_dir.join(name), name, &opus_flags));
+        }
+    }
+    let mut vpx = |list: &[&str], flags: &[String]| {
+        for name in list {
+            units.push(Unit::new(&vendor_dir.join(name), name, flags));
+        }
+    };
+    vpx(&VPX_UNITS, &vpx_flags);
+    let vpx_config_unit = format!("vendor/libvpx/config/{vpx_config}/vpx_config.c");
+    vpx(&[vpx_config_unit.as_str()], &vpx_flags);
+    // Each kernel built for the instruction set it uses and called only where
+    // the CPU has it, which `vpx_dsp_rtcd.h` decides at startup.
+    let features = |set: &[&str]| -> Vec<String> { native(&vpx_flags).chain(kernel_features(tc, set)).collect() };
+    if aarch64 {
+        vpx(&VPX_ARM64, &vpx_flags);
+        vpx(&VPX_ARM64_NEON, &vpx_flags);
+        vpx(&VPX_ARM64_NEON_DOTPROD, &features(&["dotprod"]));
+        vpx(&VPX_ARM64_NEON_I8MM, &features(&["i8mm"]));
+        vpx(&VPX_ARM64_SVE, &features(&["dotprod", "i8mm", "sve"]));
+        vpx(&VPX_ARM64_SVE2, &features(&["sve", "sve2"]));
+    }
+    if x86_64 {
+        vpx(&VPX_X86_64, &vpx_flags);
+        vpx(&VPX_X86_64_MMX, &features(&["mmx"]));
+        vpx(&VPX_X86_64_SSE2, &features(&["sse2"]));
+        vpx(&VPX_X86_64_SSSE3, &features(&["ssse3"]));
+        vpx(&VPX_X86_64_SSE4_1, &features(&["sse4.1"]));
+        vpx(&VPX_X86_64_AVX, &features(&["avx"]));
+        vpx(&VPX_X86_64_AVX2, &features(&["avx", "avx2"]));
+        // Linux's object format, the only x86-64 system this compiler
+        // builds for. nasm's include paths end in a separator, which it joins
+        // as text.
+        let asm_flags: Vec<String> = ["-DPIC", "-felf64", "-DCHROMIUM"]
+            .map(String::from)
+            .into_iter()
+            .chain([vpx_dir.clone(), vpx_dir.join("config").join(vpx_config)].iter().map(|d| format!("-I{}/", d.display())))
+            .collect();
+        vpx(&VPX_X86_64_ASM, &asm_flags);
     }
     // `cxxshim.cc` is the one unit that must not be bitcode. Its
     // `__throw_out_of_range_fmt` is weak so that libstdc++'s real one wins
@@ -441,12 +514,15 @@ pub fn runtime_units(
         .filter(|f| f.as_str() != "-flto" && !sanitize_flags.contains(&f.as_str()))
         .cloned()
         .collect();
-    // libyuv as Chromium's `BUILD.gn` configures it, with the Arm
-    // extensions a build here does not select at run time left out.
+    // libyuv as Chromium's `libyuv.gni` configures it for each target: NEON
+    // and SVE on arm64, SME on arm64 Linux, which is where Chromium turns it
+    // on, and none of the three anywhere else.
     let libyuv_flags: Vec<String> = cxx_nothrow_flags
         .iter()
         .cloned()
-        .chain(["-DCHROMIUM", "-DLIBYUV_DISABLE_SVE", "-DLIBYUV_DISABLE_SME", "-ffp-contract=fast"].map(String::from))
+        .chain(["-DCHROMIUM", "-ffp-contract=fast"].map(String::from))
+        .chain((!aarch64).then(|| ["-DLIBYUV_DISABLE_NEON", "-DLIBYUV_DISABLE_SVE"].map(String::from)).into_iter().flatten())
+        .chain((!(aarch64 && linux)).then(|| "-DLIBYUV_DISABLE_SME".to_string()))
         .collect();
     // skcms with the transform kernels this runtime never calls left out,
     // and nothing fused, as Chromium compiles every file.
@@ -465,6 +541,27 @@ pub fn runtime_units(
             _ => &cxx_nothrow_flags,
         };
         units.push(Unit::new(p, name, flags));
+    }
+    if aarch64 {
+        // Each set with the `-march` Chromium gives it: dotprod and i8mm for
+        // the NEON rows, SVE2 and SME for theirs, each row reached only
+        // through the pointer libyuv chose for this CPU.
+        let libyuv_kernel = |features: &[&str]| -> Vec<String> { native(&libyuv_flags).chain(kernel_features(tc, features)).collect() };
+        let dir = super::pack::runtime_dir();
+        let neon = libyuv_kernel(&["dotprod", "i8mm"]);
+        for name in LIBYUV_NEON {
+            units.push(Unit::new(&dir.join(name), name, &neon));
+        }
+        let sve = libyuv_kernel(&["i8mm", "sve2"]);
+        for name in LIBYUV_SVE {
+            units.push(Unit::new(&dir.join(name), name, &sve));
+        }
+        if linux {
+            let sme = libyuv_kernel(&["i8mm", "sve2", "sme"]);
+            for name in LIBYUV_SME {
+                units.push(Unit::new(&dir.join(name), name, &sme));
+            }
+        }
     }
     for (i, p) in boringssl.iter().enumerate() {
         units.push(Unit::new(p, BORINGSSL_UNITS[i], &bssl_flags));
@@ -513,11 +610,46 @@ pub fn runtime_units(
 
     // Source-location macros and debug paths must agree when an unchanged
     // partition is reused from a different extraction of the runtime pack.
+    // nasm reads no such flag; it is run from the runtime's root instead.
     let mapping = source_prefix_map(&super::pack::runtime_dir());
-    for unit in &mut units {
+    for unit in units.iter_mut().filter(|u| !u.asm) {
         unit.flags.push(mapping.clone());
     }
     units
+}
+
+/// A kernel's flags without `-flto`. A kernel is reached only through the
+/// pointer its library's dispatch chose at startup, so the link has nothing
+/// to inline it into, and as bitcode its features were the link's to lose:
+/// the code generator there assembles inline assembly under the module's
+/// features rather than the function's, which an i8mm kernel's does not
+/// survive.
+fn native(flags: &[String]) -> impl Iterator<Item = String> + '_ {
+    flags.iter().filter(|f| f.as_str() != "-flto").cloned()
+}
+
+/// What lets one file use instruction set `features` beyond the rest of the
+/// program, which a kernel called only where the CPU has them needs.
+///
+/// For clang, named to cc1 rather than as `-mavx2`: a program's
+/// `--target-features=-avx2` reaches cc1 the same way, after anything the
+/// driver made of an `-m` flag, and would win, where these are the features
+/// the file is for whatever the program runs on. zig's driver appends the
+/// target CPU's whole feature list after whatever cc1 was given, which takes
+/// them back off, and an SVE kernel then fails to compile or, as bitcode,
+/// fails in the link's code generator; the spelling it honours is its own
+/// `-mcpu`, the base the rest of the program is built for with the features
+/// added, which is `-march=armv8.2-a+sve` in Chromium's build.
+fn kernel_features(tc: &Toolchain, features: &[&str]) -> Vec<String> {
+    let Some(target) = tc.target.as_deref().filter(|_| tc.wasm.is_none()) else {
+        return features
+            .iter()
+            .flat_map(|f| ["-Xclang".to_string(), "-target-feature".into(), "-Xclang".into(), format!("+{f}")])
+            .collect();
+    };
+    let base = if target.starts_with("x86_64") { "x86_64_v2" } else { "generic" };
+    let added: String = features.iter().map(|f| format!("+{}", f.replace('.', "_"))).collect();
+    vec![format!("-mcpu={base}{added}")]
 }
 
 /// Whether a unit is left out of a WebAssembly build for `w`.
@@ -804,7 +936,566 @@ pub const RUNTIME_UNITS: [&str; 117] = [
 /// turning a single warning off for everyone to accommodate it would be worse.
 /// The standard, the optimisation level and `-flto` are still the same, so the
 /// object is the same kind of object every other unit produces.
-pub const VENDOR_UNITS: [&str; 423] = [
+/// libyuv's NEON rows, and the SVE and SME ones Chromium builds beside them
+/// on arm64.
+pub const LIBYUV_NEON: [&str; 3] = [
+    "vendor/libyuv/source/rotate_neon64.cc",
+    "vendor/libyuv/source/row_neon64.cc",
+    "vendor/libyuv/source/scale_neon64.cc",
+];
+pub const LIBYUV_SVE: [&str; 1] = ["vendor/libyuv/source/row_sve.cc"];
+pub const LIBYUV_SME: [&str; 3] = [
+    "vendor/libyuv/source/rotate_sme.cc",
+    "vendor/libyuv/source/row_sme.cc",
+    "vendor/libyuv/source/scale_sme.cc",
+];
+
+/// libopus's x86 kernels and the dispatch that picks among them, which an
+/// x86 build compiles and nothing else can.
+pub const OPUS_X86: [&str; 15] = [
+    "vendor/opus/celt/x86/celt_lpc_sse4_1.c",
+    "vendor/opus/celt/x86/pitch_avx.c",
+    "vendor/opus/celt/x86/pitch_sse.c",
+    "vendor/opus/celt/x86/pitch_sse2.c",
+    "vendor/opus/celt/x86/pitch_sse4_1.c",
+    "vendor/opus/celt/x86/vq_sse2.c",
+    "vendor/opus/celt/x86/x86_celt_map.c",
+    "vendor/opus/celt/x86/x86cpu.c",
+    "vendor/opus/silk/x86/x86_silk_map.c",
+    "vendor/opus/silk/x86/NSQ_del_dec_sse4_1.c",
+    "vendor/opus/silk/x86/NSQ_sse4_1.c",
+    "vendor/opus/silk/x86/VAD_sse4_1.c",
+    "vendor/opus/silk/x86/VQ_WMat_EC_sse4_1.c",
+    "vendor/opus/silk/x86/NSQ_del_dec_avx2.c",
+    "vendor/opus/silk/float/x86/inner_product_FLP_avx2.c",
+];
+
+/// Its NEON ones, which Chromium presumes an arm64 CPU has rather than asks.
+pub const OPUS_ARM64: [&str; 6] = [
+    "vendor/opus/celt/arm/celt_neon_intr.c",
+    "vendor/opus/celt/arm/pitch_neon_intr.c",
+    "vendor/opus/silk/arm/LPC_inv_pred_gain_neon_intr.c",
+    "vendor/opus/silk/arm/NSQ_del_dec_neon_intr.c",
+    "vendor/opus/silk/arm/NSQ_neon.c",
+    "vendor/opus/silk/arm/biquad_alt_neon_intr.c",
+];
+
+/// libvpx's C, Chromium's `libvpx_srcs_generic`, which every target compiles.
+pub const VPX_UNITS: [&str; 155] = [
+    "vendor/libvpx/vp8/common/alloccommon.c",
+    "vendor/libvpx/vp8/common/blockd.c",
+    "vendor/libvpx/vp8/common/dequantize.c",
+    "vendor/libvpx/vp8/common/entropy.c",
+    "vendor/libvpx/vp8/common/entropymode.c",
+    "vendor/libvpx/vp8/common/entropymv.c",
+    "vendor/libvpx/vp8/common/extend.c",
+    "vendor/libvpx/vp8/common/filter.c",
+    "vendor/libvpx/vp8/common/findnearmv.c",
+    "vendor/libvpx/vp8/common/generic/systemdependent.c",
+    "vendor/libvpx/vp8/common/idct_blk.c",
+    "vendor/libvpx/vp8/common/idctllm.c",
+    "vendor/libvpx/vp8/common/loopfilter_filters.c",
+    "vendor/libvpx/vp8/common/mbpitch.c",
+    "vendor/libvpx/vp8/common/mfqe.c",
+    "vendor/libvpx/vp8/common/modecont.c",
+    "vendor/libvpx/vp8/common/postproc.c",
+    "vendor/libvpx/vp8/common/quant_common.c",
+    "vendor/libvpx/vp8/common/reconinter.c",
+    "vendor/libvpx/vp8/common/reconintra.c",
+    "vendor/libvpx/vp8/common/reconintra4x4.c",
+    "vendor/libvpx/vp8/common/rtcd.c",
+    "vendor/libvpx/vp8/common/setupintrarecon.c",
+    "vendor/libvpx/vp8/common/swapyv12buffer.c",
+    "vendor/libvpx/vp8/common/treecoder.c",
+    "vendor/libvpx/vp8/common/vp8_loopfilter.c",
+    "vendor/libvpx/vp8/common/vp8_skin_detection.c",
+    "vendor/libvpx/vp8/decoder/dboolhuff.c",
+    "vendor/libvpx/vp8/decoder/decodeframe.c",
+    "vendor/libvpx/vp8/decoder/decodemv.c",
+    "vendor/libvpx/vp8/decoder/detokenize.c",
+    "vendor/libvpx/vp8/decoder/onyxd_if.c",
+    "vendor/libvpx/vp8/decoder/threading.c",
+    "vendor/libvpx/vp8/encoder/bitstream.c",
+    "vendor/libvpx/vp8/encoder/boolhuff.c",
+    "vendor/libvpx/vp8/encoder/copy_c.c",
+    "vendor/libvpx/vp8/encoder/dct.c",
+    "vendor/libvpx/vp8/encoder/denoising.c",
+    "vendor/libvpx/vp8/encoder/encodeframe.c",
+    "vendor/libvpx/vp8/encoder/encodeintra.c",
+    "vendor/libvpx/vp8/encoder/encodemb.c",
+    "vendor/libvpx/vp8/encoder/encodemv.c",
+    "vendor/libvpx/vp8/encoder/ethreading.c",
+    "vendor/libvpx/vp8/encoder/lookahead.c",
+    "vendor/libvpx/vp8/encoder/mcomp.c",
+    "vendor/libvpx/vp8/encoder/modecosts.c",
+    "vendor/libvpx/vp8/encoder/mr_dissim.c",
+    "vendor/libvpx/vp8/encoder/onyx_if.c",
+    "vendor/libvpx/vp8/encoder/pickinter.c",
+    "vendor/libvpx/vp8/encoder/picklpf.c",
+    "vendor/libvpx/vp8/encoder/ratectrl.c",
+    "vendor/libvpx/vp8/encoder/rdopt.c",
+    "vendor/libvpx/vp8/encoder/segmentation.c",
+    "vendor/libvpx/vp8/encoder/tokenize.c",
+    "vendor/libvpx/vp8/encoder/treewriter.c",
+    "vendor/libvpx/vp8/encoder/vp8_quantize.c",
+    "vendor/libvpx/vp8/vp8_cx_iface.c",
+    "vendor/libvpx/vp8/vp8_dx_iface.c",
+    "vendor/libvpx/vp9/common/vp9_alloccommon.c",
+    "vendor/libvpx/vp9/common/vp9_blockd.c",
+    "vendor/libvpx/vp9/common/vp9_common_data.c",
+    "vendor/libvpx/vp9/common/vp9_entropy.c",
+    "vendor/libvpx/vp9/common/vp9_entropymode.c",
+    "vendor/libvpx/vp9/common/vp9_entropymv.c",
+    "vendor/libvpx/vp9/common/vp9_filter.c",
+    "vendor/libvpx/vp9/common/vp9_frame_buffers.c",
+    "vendor/libvpx/vp9/common/vp9_idct.c",
+    "vendor/libvpx/vp9/common/vp9_loopfilter.c",
+    "vendor/libvpx/vp9/common/vp9_mvref_common.c",
+    "vendor/libvpx/vp9/common/vp9_pred_common.c",
+    "vendor/libvpx/vp9/common/vp9_quant_common.c",
+    "vendor/libvpx/vp9/common/vp9_reconinter.c",
+    "vendor/libvpx/vp9/common/vp9_reconintra.c",
+    "vendor/libvpx/vp9/common/vp9_rtcd.c",
+    "vendor/libvpx/vp9/common/vp9_scale.c",
+    "vendor/libvpx/vp9/common/vp9_scan.c",
+    "vendor/libvpx/vp9/common/vp9_seg_common.c",
+    "vendor/libvpx/vp9/common/vp9_thread_common.c",
+    "vendor/libvpx/vp9/common/vp9_tile_common.c",
+    "vendor/libvpx/vp9/decoder/vp9_decodeframe.c",
+    "vendor/libvpx/vp9/decoder/vp9_decodemv.c",
+    "vendor/libvpx/vp9/decoder/vp9_decoder.c",
+    "vendor/libvpx/vp9/decoder/vp9_detokenize.c",
+    "vendor/libvpx/vp9/decoder/vp9_dsubexp.c",
+    "vendor/libvpx/vp9/decoder/vp9_job_queue.c",
+    "vendor/libvpx/vp9/encoder/vp9_aq_cyclicrefresh.c",
+    "vendor/libvpx/vp9/encoder/vp9_bitstream.c",
+    "vendor/libvpx/vp9/encoder/vp9_context_tree.c",
+    "vendor/libvpx/vp9/encoder/vp9_cost.c",
+    "vendor/libvpx/vp9/encoder/vp9_dct.c",
+    "vendor/libvpx/vp9/encoder/vp9_denoiser.c",
+    "vendor/libvpx/vp9/encoder/vp9_encodeframe.c",
+    "vendor/libvpx/vp9/encoder/vp9_encodemb.c",
+    "vendor/libvpx/vp9/encoder/vp9_encodemv.c",
+    "vendor/libvpx/vp9/encoder/vp9_encoder.c",
+    "vendor/libvpx/vp9/encoder/vp9_ethread.c",
+    "vendor/libvpx/vp9/encoder/vp9_ext_ratectrl.c",
+    "vendor/libvpx/vp9/encoder/vp9_extend.c",
+    "vendor/libvpx/vp9/encoder/vp9_frame_scale.c",
+    "vendor/libvpx/vp9/encoder/vp9_lookahead.c",
+    "vendor/libvpx/vp9/encoder/vp9_mcomp.c",
+    "vendor/libvpx/vp9/encoder/vp9_multi_thread.c",
+    "vendor/libvpx/vp9/encoder/vp9_noise_estimate.c",
+    "vendor/libvpx/vp9/encoder/vp9_picklpf.c",
+    "vendor/libvpx/vp9/encoder/vp9_pickmode.c",
+    "vendor/libvpx/vp9/encoder/vp9_quantize.c",
+    "vendor/libvpx/vp9/encoder/vp9_ratectrl.c",
+    "vendor/libvpx/vp9/encoder/vp9_rd.c",
+    "vendor/libvpx/vp9/encoder/vp9_rdopt.c",
+    "vendor/libvpx/vp9/encoder/vp9_resize.c",
+    "vendor/libvpx/vp9/encoder/vp9_segmentation.c",
+    "vendor/libvpx/vp9/encoder/vp9_skin_detection.c",
+    "vendor/libvpx/vp9/encoder/vp9_speed_features.c",
+    "vendor/libvpx/vp9/encoder/vp9_subexp.c",
+    "vendor/libvpx/vp9/encoder/vp9_svc_layercontext.c",
+    "vendor/libvpx/vp9/encoder/vp9_tokenize.c",
+    "vendor/libvpx/vp9/encoder/vp9_tpl_model.c",
+    "vendor/libvpx/vp9/encoder/vp9_treewriter.c",
+    "vendor/libvpx/vp9/vp9_cx_iface.c",
+    "vendor/libvpx/vp9/vp9_dx_iface.c",
+    "vendor/libvpx/vp9/vp9_iface_common.c",
+    "vendor/libvpx/vpx/src/vpx_codec.c",
+    "vendor/libvpx/vpx/src/vpx_decoder.c",
+    "vendor/libvpx/vpx/src/vpx_encoder.c",
+    "vendor/libvpx/vpx/src/vpx_image.c",
+    "vendor/libvpx/vpx_dsp/add_noise.c",
+    "vendor/libvpx/vpx_dsp/avg.c",
+    "vendor/libvpx/vpx_dsp/bitreader.c",
+    "vendor/libvpx/vpx_dsp/bitreader_buffer.c",
+    "vendor/libvpx/vpx_dsp/bitwriter.c",
+    "vendor/libvpx/vpx_dsp/bitwriter_buffer.c",
+    "vendor/libvpx/vpx_dsp/deblock.c",
+    "vendor/libvpx/vpx_dsp/fwd_txfm.c",
+    "vendor/libvpx/vpx_dsp/intrapred.c",
+    "vendor/libvpx/vpx_dsp/inv_txfm.c",
+    "vendor/libvpx/vpx_dsp/loopfilter.c",
+    "vendor/libvpx/vpx_dsp/prob.c",
+    "vendor/libvpx/vpx_dsp/psnr.c",
+    "vendor/libvpx/vpx_dsp/quantize.c",
+    "vendor/libvpx/vpx_dsp/sad.c",
+    "vendor/libvpx/vpx_dsp/skin_detection.c",
+    "vendor/libvpx/vpx_dsp/sse.c",
+    "vendor/libvpx/vpx_dsp/subtract.c",
+    "vendor/libvpx/vpx_dsp/sum_squares.c",
+    "vendor/libvpx/vpx_dsp/variance.c",
+    "vendor/libvpx/vpx_dsp/vpx_convolve.c",
+    "vendor/libvpx/vpx_dsp/vpx_dsp_rtcd.c",
+    "vendor/libvpx/vpx_mem/vpx_mem.c",
+    "vendor/libvpx/vpx_scale/generic/gen_scalers.c",
+    "vendor/libvpx/vpx_scale/generic/vpx_scale.c",
+    "vendor/libvpx/vpx_scale/generic/yv12config.c",
+    "vendor/libvpx/vpx_scale/generic/yv12extend.c",
+    "vendor/libvpx/vpx_scale/vpx_scale_rtcd.c",
+    "vendor/libvpx/vpx_util/vpx_thread.c",
+    "vendor/libvpx/vpx_util/vpx_write_yuv_frame.c",
+];
+
+/// The C an x86-64 build adds to it.
+pub const VPX_X86_64: [&str; 2] = [
+    "vendor/libvpx/vp8/common/x86/loopfilter_x86.c",
+    "vendor/libvpx/vp8/common/x86/vp8_asm_stubs.c",
+];
+
+/// The mmx kernels.
+pub const VPX_X86_64_MMX: [&str; 1] = [
+    "vendor/libvpx/vp8/common/x86/idct_blk_mmx.c",
+];
+
+/// The sse2 kernels.
+pub const VPX_X86_64_SSE2: [&str; 28] = [
+    "vendor/libvpx/vp8/common/x86/bilinear_filter_sse2.c",
+    "vendor/libvpx/vp8/common/x86/idct_blk_sse2.c",
+    "vendor/libvpx/vp8/encoder/x86/denoising_sse2.c",
+    "vendor/libvpx/vp8/encoder/x86/vp8_enc_stubs_sse2.c",
+    "vendor/libvpx/vp8/encoder/x86/vp8_quantize_sse2.c",
+    "vendor/libvpx/vp9/common/x86/vp9_idct_intrin_sse2.c",
+    "vendor/libvpx/vp9/encoder/x86/vp9_dct_intrin_sse2.c",
+    "vendor/libvpx/vp9/encoder/x86/vp9_denoiser_sse2.c",
+    "vendor/libvpx/vp9/encoder/x86/vp9_highbd_block_error_intrin_sse2.c",
+    "vendor/libvpx/vp9/encoder/x86/vp9_quantize_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/avg_intrin_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/avg_pred_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/deblock_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/fwd_txfm_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_idct16x16_add_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_idct32x32_add_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_idct4x4_add_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_idct8x8_add_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_intrapred_intrin_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_loopfilter_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_quantize_intrin_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_variance_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/inv_txfm_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/loopfilter_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/quantize_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/sum_squares_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/variance_sse2.c",
+    "vendor/libvpx/vpx_dsp/x86/vpx_subpixel_4t_intrin_sse2.c",
+];
+
+/// The ssse3 kernels.
+pub const VPX_X86_64_SSSE3: [&str; 7] = [
+    "vendor/libvpx/vp8/encoder/x86/vp8_quantize_ssse3.c",
+    "vendor/libvpx/vp9/encoder/x86/vp9_frame_scale_ssse3.c",
+    "vendor/libvpx/vp9/encoder/x86/vp9_quantize_ssse3.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_intrapred_intrin_ssse3.c",
+    "vendor/libvpx/vpx_dsp/x86/inv_txfm_ssse3.c",
+    "vendor/libvpx/vpx_dsp/x86/quantize_ssse3.c",
+    "vendor/libvpx/vpx_dsp/x86/vpx_subpixel_8t_intrin_ssse3.c",
+];
+
+/// The sse4_1 kernels.
+pub const VPX_X86_64_SSE4_1: [&str; 9] = [
+    "vendor/libvpx/vp8/encoder/x86/quantize_sse4.c",
+    "vendor/libvpx/vp9/common/x86/vp9_highbd_iht16x16_add_sse4.c",
+    "vendor/libvpx/vp9/common/x86/vp9_highbd_iht4x4_add_sse4.c",
+    "vendor/libvpx/vp9/common/x86/vp9_highbd_iht8x8_add_sse4.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_idct16x16_add_sse4.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_idct32x32_add_sse4.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_idct4x4_add_sse4.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_idct8x8_add_sse4.c",
+    "vendor/libvpx/vpx_dsp/x86/sse_sse4.c",
+];
+
+/// The avx kernels.
+pub const VPX_X86_64_AVX: [&str; 1] = [
+    "vendor/libvpx/vpx_dsp/x86/quantize_avx.c",
+];
+
+/// The avx2 kernels.
+pub const VPX_X86_64_AVX2: [&str; 18] = [
+    "vendor/libvpx/vp9/encoder/x86/vp9_error_avx2.c",
+    "vendor/libvpx/vp9/encoder/x86/vp9_quantize_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/avg_intrin_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/avg_pred_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_convolve_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_intrapred_intrin_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_quantize_intrin_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_sad4d_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/highbd_sad_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/inv_txfm_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/loopfilter_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/quantize_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/sad4d_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/sad_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/sse_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/subtract_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/variance_avx2.c",
+    "vendor/libvpx/vpx_dsp/x86/vpx_subpixel_8t_intrin_avx2.c",
+];
+
+/// The assembly, nasm's syntax.
+pub const VPX_X86_64_ASM: [&str; 44] = [
+    "vendor/libvpx/vp8/common/x86/dequantize_mmx.asm",
+    "vendor/libvpx/vp8/common/x86/idctllm_mmx.asm",
+    "vendor/libvpx/vp8/common/x86/idctllm_sse2.asm",
+    "vendor/libvpx/vp8/common/x86/iwalsh_sse2.asm",
+    "vendor/libvpx/vp8/common/x86/loopfilter_block_sse2_x86_64.asm",
+    "vendor/libvpx/vp8/common/x86/loopfilter_sse2.asm",
+    "vendor/libvpx/vp8/common/x86/mfqe_sse2.asm",
+    "vendor/libvpx/vp8/common/x86/recon_mmx.asm",
+    "vendor/libvpx/vp8/common/x86/recon_sse2.asm",
+    "vendor/libvpx/vp8/common/x86/subpixel_mmx.asm",
+    "vendor/libvpx/vp8/common/x86/subpixel_sse2.asm",
+    "vendor/libvpx/vp8/common/x86/subpixel_ssse3.asm",
+    "vendor/libvpx/vp8/encoder/x86/block_error_sse2.asm",
+    "vendor/libvpx/vp8/encoder/x86/copy_sse2.asm",
+    "vendor/libvpx/vp8/encoder/x86/copy_sse3.asm",
+    "vendor/libvpx/vp8/encoder/x86/dct_sse2.asm",
+    "vendor/libvpx/vp8/encoder/x86/fwalsh_sse2.asm",
+    "vendor/libvpx/vp9/encoder/x86/vp9_dct_sse2.asm",
+    "vendor/libvpx/vp9/encoder/x86/vp9_error_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/add_noise_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/avg_ssse3_x86_64.asm",
+    "vendor/libvpx/vpx_dsp/x86/fwd_txfm_ssse3_x86_64.asm",
+    "vendor/libvpx/vpx_dsp/x86/highbd_intrapred_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/highbd_sad4d_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/highbd_sad_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/highbd_subpel_variance_impl_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/highbd_variance_impl_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/intrapred_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/intrapred_ssse3.asm",
+    "vendor/libvpx/vpx_dsp/x86/inv_wht_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/sad4d_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/sad_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/ssim_opt_x86_64.asm",
+    "vendor/libvpx/vpx_dsp/x86/subpel_variance_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/subtract_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/vpx_convolve_copy_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/vpx_high_subpixel_8t_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/vpx_high_subpixel_bilinear_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/vpx_subpixel_8t_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/vpx_subpixel_8t_ssse3.asm",
+    "vendor/libvpx/vpx_dsp/x86/vpx_subpixel_bilinear_sse2.asm",
+    "vendor/libvpx/vpx_dsp/x86/vpx_subpixel_bilinear_ssse3.asm",
+    "vendor/libvpx/vpx_ports/emms_mmx.asm",
+    "vendor/libvpx/vpx_ports/float_control_word.asm",
+];
+
+/// The C an arm64 build adds to it.
+pub const VPX_ARM64: [&str; 2] = [
+    "vendor/libvpx/vp8/common/arm/loopfilter_arm.c",
+    "vendor/libvpx/vpx_ports/aarch64_cpudetect.c",
+];
+
+/// The neon kernels.
+pub const VPX_ARM64_NEON: [&str; 85] = [
+    "vendor/libvpx/vp8/common/arm/neon/bilinearpredict_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/copymem_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/dc_only_idct_add_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/dequant_idct_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/dequantizeb_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/idct_blk_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/iwalsh_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/loopfiltersimplehorizontaledge_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/loopfiltersimpleverticaledge_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/mbloopfilter_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/shortidct4x4llm_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/sixtappredict_neon.c",
+    "vendor/libvpx/vp8/common/arm/neon/vp8_loopfilter_neon.c",
+    "vendor/libvpx/vp8/encoder/arm/neon/denoising_neon.c",
+    "vendor/libvpx/vp8/encoder/arm/neon/fastquantizeb_neon.c",
+    "vendor/libvpx/vp8/encoder/arm/neon/shortfdct_neon.c",
+    "vendor/libvpx/vp8/encoder/arm/neon/vp8_shortwalsh4x4_neon.c",
+    "vendor/libvpx/vp9/common/arm/neon/vp9_highbd_iht16x16_add_neon.c",
+    "vendor/libvpx/vp9/common/arm/neon/vp9_highbd_iht4x4_add_neon.c",
+    "vendor/libvpx/vp9/common/arm/neon/vp9_highbd_iht8x8_add_neon.c",
+    "vendor/libvpx/vp9/common/arm/neon/vp9_iht16x16_add_neon.c",
+    "vendor/libvpx/vp9/common/arm/neon/vp9_iht4x4_add_neon.c",
+    "vendor/libvpx/vp9/common/arm/neon/vp9_iht8x8_add_neon.c",
+    "vendor/libvpx/vp9/encoder/arm/neon/vp9_dct_neon.c",
+    "vendor/libvpx/vp9/encoder/arm/neon/vp9_denoiser_neon.c",
+    "vendor/libvpx/vp9/encoder/arm/neon/vp9_diamond_search_sad_neon.c",
+    "vendor/libvpx/vp9/encoder/arm/neon/vp9_error_neon.c",
+    "vendor/libvpx/vp9/encoder/arm/neon/vp9_frame_scale_neon.c",
+    "vendor/libvpx/vp9/encoder/arm/neon/vp9_highbd_error_neon.c",
+    "vendor/libvpx/vp9/encoder/arm/neon/vp9_quantize_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/avg_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/avg_pred_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/deblock_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/fdct16x16_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/fdct32x32_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/fdct4x4_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/fdct8x8_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/fdct_partial_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/hadamard_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_avg_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_avg_pred_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_hadamard_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_idct16x16_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_idct32x32_1024_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_idct32x32_135_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_idct32x32_34_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_idct32x32_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_idct4x4_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_idct8x8_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_intrapred_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_loopfilter_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_quantize_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_sad4d_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_sad_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_sse_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_subpel_variance_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_variance_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_vpx_convolve8_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_vpx_convolve_avg_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_vpx_convolve_copy_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/idct16x16_1_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/idct16x16_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/idct32x32_135_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/idct32x32_1_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/idct32x32_34_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/idct32x32_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/idct4x4_1_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/idct4x4_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/idct8x8_1_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/idct8x8_add_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/intrapred_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/loopfilter_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/quantize_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/sad4d_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/sad_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/sse_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/subpel_variance_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/subtract_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/sum_squares_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/variance_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/vpx_convolve8_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/vpx_convolve_avg_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/vpx_convolve_copy_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/vpx_convolve_neon.c",
+    "vendor/libvpx/vpx_dsp/arm/vpx_scaled_convolve8_neon.c",
+];
+
+/// The neon dotprod kernels.
+pub const VPX_ARM64_NEON_DOTPROD: [&str; 7] = [
+    "vendor/libvpx/vpx_dsp/arm/highbd_variance_neon_dotprod.c",
+    "vendor/libvpx/vpx_dsp/arm/sad4d_neon_dotprod.c",
+    "vendor/libvpx/vpx_dsp/arm/sad_neon_dotprod.c",
+    "vendor/libvpx/vpx_dsp/arm/sse_neon_dotprod.c",
+    "vendor/libvpx/vpx_dsp/arm/subpel_variance_neon_dotprod.c",
+    "vendor/libvpx/vpx_dsp/arm/variance_neon_dotprod.c",
+    "vendor/libvpx/vpx_dsp/arm/vpx_convolve8_neon_dotprod.c",
+];
+
+/// The neon i8mm kernels.
+pub const VPX_ARM64_NEON_I8MM: [&str; 1] = [
+    "vendor/libvpx/vpx_dsp/arm/vpx_convolve8_neon_i8mm.c",
+];
+
+/// The sve kernels.
+pub const VPX_ARM64_SVE: [&str; 4] = [
+    "vendor/libvpx/vp9/encoder/arm/neon/vp9_error_sve.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_variance_sve.c",
+    "vendor/libvpx/vpx_dsp/arm/highbd_vpx_convolve8_sve.c",
+    "vendor/libvpx/vpx_dsp/arm/sum_squares_sve.c",
+];
+
+/// The sve2 kernels.
+pub const VPX_ARM64_SVE2: [&str; 1] = [
+    "vendor/libvpx/vpx_dsp/arm/highbd_vpx_convolve8_sve2.c",
+];
+
+/// nasm's sources, Chromium's `nasm_sources.gni` whole, which `nasm::binary`
+/// builds into the assembler the codecs' x86 kernels are written for. Not
+/// runtime units: nothing a program links is made of them.
+pub const NASM_UNITS: [&str; 84] = [
+    "asm/assemble.c",
+    "asm/directbl.c",
+    "asm/directiv.c",
+    "asm/error.c",
+    "asm/eval.c",
+    "asm/exprdump.c",
+    "asm/exprlib.c",
+    "asm/floats.c",
+    "asm/getbool.c",
+    "asm/labels.c",
+    "asm/listing.c",
+    "asm/nasm.c",
+    "asm/parser.c",
+    "asm/pptok.c",
+    "asm/pragma.c",
+    "asm/preproc.c",
+    "asm/quote.c",
+    "asm/rdstrnum.c",
+    "asm/segalloc.c",
+    "asm/srcfile.c",
+    "asm/stdscan.c",
+    "asm/strfunc.c",
+    "asm/tokhash.c",
+    "asm/uncompress.c",
+    "asm/warnings.c",
+    "common/common.c",
+    "macros/macros.c",
+    "nasmlib/alloc.c",
+    "nasmlib/asprintf.c",
+    "nasmlib/badenum.c",
+    "nasmlib/bsi.c",
+    "nasmlib/crc32b.c",
+    "nasmlib/crc64.c",
+    "nasmlib/file.c",
+    "nasmlib/hashtbl.c",
+    "nasmlib/ilog2.c",
+    "nasmlib/md5c.c",
+    "nasmlib/mmap.c",
+    "nasmlib/nctype.c",
+    "nasmlib/numstr.c",
+    "nasmlib/path.c",
+    "nasmlib/perfhash.c",
+    "nasmlib/raa.c",
+    "nasmlib/rbtree.c",
+    "nasmlib/readnum.c",
+    "nasmlib/realpath.c",
+    "nasmlib/rlimit.c",
+    "nasmlib/saa.c",
+    "nasmlib/string.c",
+    "nasmlib/strlist.c",
+    "nasmlib/ver.c",
+    "nasmlib/zerobuf.c",
+    "output/codeview.c",
+    "output/nulldbg.c",
+    "output/nullout.c",
+    "output/outaout.c",
+    "output/outas86.c",
+    "output/outbin.c",
+    "output/outcoff.c",
+    "output/outdbg.c",
+    "output/outelf.c",
+    "output/outform.c",
+    "output/outieee.c",
+    "output/outlib.c",
+    "output/outmacho.c",
+    "output/outobj.c",
+    "stdlib/snprintf.c",
+    "stdlib/strlcpy.c",
+    "stdlib/strnlen.c",
+    "stdlib/vsnprintf.c",
+    "x86/iflag.c",
+    "x86/insnsa.c",
+    "x86/insnsb.c",
+    "x86/insnsn.c",
+    "x86/regflags.c",
+    "x86/regs.c",
+    "x86/regvals.c",
+    "zlib/adler32.c",
+    "zlib/crc32.c",
+    "zlib/infback.c",
+    "zlib/inffast.c",
+    "zlib/inflate.c",
+    "zlib/inftrees.c",
+    "zlib/zutil.c",
+];
+
+pub const VENDOR_UNITS: [&str; 252] = [
     "vendor/picohttpparser/picohttpparser.c",
     // PFFFT, Chromium's copy: Web Audio's periodic waves, and the analyser's
     // and convolver's transforms.
@@ -848,14 +1539,6 @@ pub const VENDOR_UNITS: [&str; 423] = [
     "vendor/opus/silk/sort.c", "vendor/opus/silk/sum_sqr_shift.c",
     "vendor/opus/silk/stereo_decode_pred.c", "vendor/opus/silk/LPC_fit.c",
     // Chromium's x86 kernels, which compile to nothing on another machine.
-    "vendor/opus/celt/x86/celt_lpc_sse4_1.c", "vendor/opus/celt/x86/pitch_avx.c",
-    "vendor/opus/celt/x86/pitch_sse.c", "vendor/opus/celt/x86/pitch_sse2.c",
-    "vendor/opus/celt/x86/pitch_sse4_1.c", "vendor/opus/celt/x86/vq_sse2.c",
-    "vendor/opus/celt/x86/x86_celt_map.c", "vendor/opus/celt/x86/x86cpu.c",
-    "vendor/opus/silk/x86/x86_silk_map.c", "vendor/opus/silk/x86/NSQ_del_dec_sse4_1.c",
-    "vendor/opus/silk/x86/NSQ_sse4_1.c", "vendor/opus/silk/x86/VAD_sse4_1.c",
-    "vendor/opus/silk/x86/VQ_WMat_EC_sse4_1.c", "vendor/opus/silk/x86/NSQ_del_dec_avx2.c",
-    "vendor/opus/silk/float/x86/inner_product_FLP_avx2.c",
     // And the encoder, which is WebCodecs' `AudioEncoder`: the float build of
     // the single-stream encoder and the repacketizer, which Chrome encodes
     // with, found the same way.
@@ -957,84 +1640,6 @@ pub const VENDOR_UNITS: [&str; 423] = [
     // while the parser is being generated. `runtime/vendor/NOTICE` carries the
     // define set, what each half of it measured, and why `THREADSAFE` is 2.
     "vendor/sqlite/sqlite3.c",
-    // libvpx, VP8 and VP9 both ways, from the list and the pregenerated
-    // configuration Chromium builds its generic, C only, target from.
-    "vendor/libvpx/vp8/common/alloccommon.c", "vendor/libvpx/vp8/common/blockd.c",
-    "vendor/libvpx/vp8/common/dequantize.c", "vendor/libvpx/vp8/common/entropy.c",
-    "vendor/libvpx/vp8/common/entropymode.c", "vendor/libvpx/vp8/common/entropymv.c",
-    "vendor/libvpx/vp8/common/extend.c", "vendor/libvpx/vp8/common/filter.c",
-    "vendor/libvpx/vp8/common/findnearmv.c", "vendor/libvpx/vp8/common/generic/systemdependent.c",
-    "vendor/libvpx/vp8/common/idct_blk.c", "vendor/libvpx/vp8/common/idctllm.c",
-    "vendor/libvpx/vp8/common/loopfilter_filters.c", "vendor/libvpx/vp8/common/mbpitch.c",
-    "vendor/libvpx/vp8/common/mfqe.c", "vendor/libvpx/vp8/common/modecont.c",
-    "vendor/libvpx/vp8/common/postproc.c", "vendor/libvpx/vp8/common/quant_common.c",
-    "vendor/libvpx/vp8/common/reconinter.c", "vendor/libvpx/vp8/common/reconintra.c",
-    "vendor/libvpx/vp8/common/reconintra4x4.c", "vendor/libvpx/vp8/common/rtcd.c",
-    "vendor/libvpx/vp8/common/setupintrarecon.c", "vendor/libvpx/vp8/common/swapyv12buffer.c",
-    "vendor/libvpx/vp8/common/treecoder.c", "vendor/libvpx/vp8/common/vp8_loopfilter.c",
-    "vendor/libvpx/vp8/common/vp8_skin_detection.c", "vendor/libvpx/vp8/decoder/dboolhuff.c",
-    "vendor/libvpx/vp8/decoder/decodeframe.c", "vendor/libvpx/vp8/decoder/decodemv.c",
-    "vendor/libvpx/vp8/decoder/detokenize.c", "vendor/libvpx/vp8/decoder/onyxd_if.c",
-    "vendor/libvpx/vp8/decoder/threading.c", "vendor/libvpx/vp8/encoder/bitstream.c",
-    "vendor/libvpx/vp8/encoder/boolhuff.c", "vendor/libvpx/vp8/encoder/copy_c.c",
-    "vendor/libvpx/vp8/encoder/dct.c", "vendor/libvpx/vp8/encoder/denoising.c",
-    "vendor/libvpx/vp8/encoder/encodeframe.c", "vendor/libvpx/vp8/encoder/encodeintra.c",
-    "vendor/libvpx/vp8/encoder/encodemb.c", "vendor/libvpx/vp8/encoder/encodemv.c",
-    "vendor/libvpx/vp8/encoder/ethreading.c", "vendor/libvpx/vp8/encoder/lookahead.c",
-    "vendor/libvpx/vp8/encoder/mcomp.c", "vendor/libvpx/vp8/encoder/modecosts.c",
-    "vendor/libvpx/vp8/encoder/mr_dissim.c", "vendor/libvpx/vp8/encoder/onyx_if.c",
-    "vendor/libvpx/vp8/encoder/pickinter.c", "vendor/libvpx/vp8/encoder/picklpf.c",
-    "vendor/libvpx/vp8/encoder/ratectrl.c", "vendor/libvpx/vp8/encoder/rdopt.c",
-    "vendor/libvpx/vp8/encoder/segmentation.c", "vendor/libvpx/vp8/encoder/tokenize.c",
-    "vendor/libvpx/vp8/encoder/treewriter.c", "vendor/libvpx/vp8/encoder/vp8_quantize.c",
-    "vendor/libvpx/vp8/vp8_cx_iface.c", "vendor/libvpx/vp8/vp8_dx_iface.c",
-    "vendor/libvpx/vp9/common/vp9_alloccommon.c", "vendor/libvpx/vp9/common/vp9_blockd.c",
-    "vendor/libvpx/vp9/common/vp9_common_data.c", "vendor/libvpx/vp9/common/vp9_entropy.c",
-    "vendor/libvpx/vp9/common/vp9_entropymode.c", "vendor/libvpx/vp9/common/vp9_entropymv.c",
-    "vendor/libvpx/vp9/common/vp9_filter.c", "vendor/libvpx/vp9/common/vp9_frame_buffers.c",
-    "vendor/libvpx/vp9/common/vp9_idct.c", "vendor/libvpx/vp9/common/vp9_loopfilter.c",
-    "vendor/libvpx/vp9/common/vp9_mvref_common.c", "vendor/libvpx/vp9/common/vp9_pred_common.c",
-    "vendor/libvpx/vp9/common/vp9_quant_common.c", "vendor/libvpx/vp9/common/vp9_reconinter.c",
-    "vendor/libvpx/vp9/common/vp9_reconintra.c", "vendor/libvpx/vp9/common/vp9_rtcd.c",
-    "vendor/libvpx/vp9/common/vp9_scale.c", "vendor/libvpx/vp9/common/vp9_scan.c",
-    "vendor/libvpx/vp9/common/vp9_seg_common.c", "vendor/libvpx/vp9/common/vp9_thread_common.c",
-    "vendor/libvpx/vp9/common/vp9_tile_common.c", "vendor/libvpx/vp9/decoder/vp9_decodeframe.c",
-    "vendor/libvpx/vp9/decoder/vp9_decodemv.c", "vendor/libvpx/vp9/decoder/vp9_decoder.c",
-    "vendor/libvpx/vp9/decoder/vp9_detokenize.c", "vendor/libvpx/vp9/decoder/vp9_dsubexp.c",
-    "vendor/libvpx/vp9/decoder/vp9_job_queue.c", "vendor/libvpx/vp9/encoder/vp9_aq_cyclicrefresh.c",
-    "vendor/libvpx/vp9/encoder/vp9_bitstream.c", "vendor/libvpx/vp9/encoder/vp9_context_tree.c",
-    "vendor/libvpx/vp9/encoder/vp9_cost.c", "vendor/libvpx/vp9/encoder/vp9_dct.c",
-    "vendor/libvpx/vp9/encoder/vp9_denoiser.c", "vendor/libvpx/vp9/encoder/vp9_encodeframe.c",
-    "vendor/libvpx/vp9/encoder/vp9_encodemb.c", "vendor/libvpx/vp9/encoder/vp9_encodemv.c",
-    "vendor/libvpx/vp9/encoder/vp9_encoder.c", "vendor/libvpx/vp9/encoder/vp9_ethread.c",
-    "vendor/libvpx/vp9/encoder/vp9_ext_ratectrl.c", "vendor/libvpx/vp9/encoder/vp9_extend.c",
-    "vendor/libvpx/vp9/encoder/vp9_frame_scale.c", "vendor/libvpx/vp9/encoder/vp9_lookahead.c",
-    "vendor/libvpx/vp9/encoder/vp9_mcomp.c", "vendor/libvpx/vp9/encoder/vp9_multi_thread.c",
-    "vendor/libvpx/vp9/encoder/vp9_noise_estimate.c", "vendor/libvpx/vp9/encoder/vp9_picklpf.c",
-    "vendor/libvpx/vp9/encoder/vp9_pickmode.c", "vendor/libvpx/vp9/encoder/vp9_quantize.c",
-    "vendor/libvpx/vp9/encoder/vp9_ratectrl.c", "vendor/libvpx/vp9/encoder/vp9_rd.c",
-    "vendor/libvpx/vp9/encoder/vp9_rdopt.c", "vendor/libvpx/vp9/encoder/vp9_resize.c",
-    "vendor/libvpx/vp9/encoder/vp9_segmentation.c", "vendor/libvpx/vp9/encoder/vp9_skin_detection.c",
-    "vendor/libvpx/vp9/encoder/vp9_speed_features.c", "vendor/libvpx/vp9/encoder/vp9_subexp.c",
-    "vendor/libvpx/vp9/encoder/vp9_svc_layercontext.c", "vendor/libvpx/vp9/encoder/vp9_tokenize.c",
-    "vendor/libvpx/vp9/encoder/vp9_tpl_model.c", "vendor/libvpx/vp9/encoder/vp9_treewriter.c",
-    "vendor/libvpx/vp9/vp9_cx_iface.c", "vendor/libvpx/vp9/vp9_dx_iface.c",
-    "vendor/libvpx/vp9/vp9_iface_common.c", "vendor/libvpx/vpx/src/vpx_codec.c",
-    "vendor/libvpx/vpx/src/vpx_decoder.c", "vendor/libvpx/vpx/src/vpx_encoder.c",
-    "vendor/libvpx/vpx/src/vpx_image.c", "vendor/libvpx/vpx_dsp/add_noise.c", "vendor/libvpx/vpx_dsp/avg.c",
-    "vendor/libvpx/vpx_dsp/bitreader.c", "vendor/libvpx/vpx_dsp/bitreader_buffer.c",
-    "vendor/libvpx/vpx_dsp/bitwriter.c", "vendor/libvpx/vpx_dsp/bitwriter_buffer.c",
-    "vendor/libvpx/vpx_dsp/deblock.c", "vendor/libvpx/vpx_dsp/fwd_txfm.c", "vendor/libvpx/vpx_dsp/intrapred.c",
-    "vendor/libvpx/vpx_dsp/inv_txfm.c", "vendor/libvpx/vpx_dsp/loopfilter.c", "vendor/libvpx/vpx_dsp/prob.c",
-    "vendor/libvpx/vpx_dsp/psnr.c", "vendor/libvpx/vpx_dsp/quantize.c", "vendor/libvpx/vpx_dsp/sad.c",
-    "vendor/libvpx/vpx_dsp/skin_detection.c", "vendor/libvpx/vpx_dsp/sse.c", "vendor/libvpx/vpx_dsp/subtract.c",
-    "vendor/libvpx/vpx_dsp/sum_squares.c", "vendor/libvpx/vpx_dsp/variance.c",
-    "vendor/libvpx/vpx_dsp/vpx_convolve.c", "vendor/libvpx/vpx_dsp/vpx_dsp_rtcd.c",
-    "vendor/libvpx/vpx_mem/vpx_mem.c", "vendor/libvpx/vpx_scale/generic/gen_scalers.c",
-    "vendor/libvpx/vpx_scale/generic/vpx_scale.c", "vendor/libvpx/vpx_scale/generic/yv12config.c",
-    "vendor/libvpx/vpx_scale/generic/yv12extend.c", "vendor/libvpx/vpx_scale/vpx_scale_rtcd.c",
-    "vendor/libvpx/vpx_util/vpx_thread.c", "vendor/libvpx/vpx_util/vpx_write_yuv_frame.c",
-    "vendor/libvpx/config/vpx_config.c",
     // dav1d without its assembly. The `_tmpl` files are compiled once for
     // eight bits and once for sixteen, which is what the two directories of
     // two-line files are: a source compiled twice needs two names.
@@ -1606,7 +2211,7 @@ pub const ICU_DATA_UNIT: &str = "vendor/icu/icudata.S";
 ///
 /// Both are compiled with the standard swapped and this project's warning set
 /// off, because the set is C's.
-pub const VENDOR_CXX_UNITS: [&str; 34] = [
+pub const VENDOR_CXX_UNITS: [&str; 31] = [
     "vendor/ada/ada.cpp", "vendor/fdlibm/ieee754.cc", "dtoa.cpp", "math.cpp", "cxxshim.cc",
     // libyuv, which converts a frame to RGB as Chrome's copy of one does,
     // and skcms, which is Skia's colour space arithmetic behind the draw.
@@ -1616,12 +2221,10 @@ pub const VENDOR_CXX_UNITS: [&str; 34] = [
     "vendor/libyuv/source/cpu_id.cc", "vendor/libyuv/source/planar_functions.cc",
     "vendor/libyuv/source/rotate.cc", "vendor/libyuv/source/rotate_any.cc",
     "vendor/libyuv/source/rotate_argb.cc", "vendor/libyuv/source/rotate_common.cc",
-    "vendor/libyuv/source/rotate_gcc.cc", "vendor/libyuv/source/rotate_neon64.cc",
-    "vendor/libyuv/source/row_any.cc", "vendor/libyuv/source/row_common.cc", "vendor/libyuv/source/row_gcc.cc",
-    "vendor/libyuv/source/row_neon64.cc", "vendor/libyuv/source/scale.cc", "vendor/libyuv/source/scale_any.cc",
+    "vendor/libyuv/source/rotate_gcc.cc", "vendor/libyuv/source/row_any.cc", "vendor/libyuv/source/row_common.cc", "vendor/libyuv/source/row_gcc.cc",
+    "vendor/libyuv/source/scale.cc", "vendor/libyuv/source/scale_any.cc",
     "vendor/libyuv/source/scale_argb.cc", "vendor/libyuv/source/scale_common.cc",
-    "vendor/libyuv/source/scale_gcc.cc", "vendor/libyuv/source/scale_neon64.cc",
-    "vendor/libyuv/source/scale_rgb.cc", "vendor/libyuv/source/scale_uv.cc",
+    "vendor/libyuv/source/scale_gcc.cc", "vendor/libyuv/source/scale_rgb.cc", "vendor/libyuv/source/scale_uv.cc",
     "vendor/libyuv/source/video_common.cc",
     "vendor/skcms/skcms.cc", "vendor/skcms/src/skcms_TransformBaseline.cc",
 ];

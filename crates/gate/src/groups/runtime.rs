@@ -34,6 +34,7 @@ pub struct Unit {
     pub name: String,
     pub flags: Vec<String>,
     pub cxx: bool,
+    pub asm: bool,
     pub kind: &'static str,
 }
 
@@ -97,7 +98,7 @@ pub fn plan(defines: &[&str]) -> Plan {
     cflags.extend(defines.iter().map(|d| (*d).to_string()));
     let units = runtime_units(&cflags, "-O2", false, &[], false, false, &tc)
         .into_iter()
-        .map(|u| Unit { kind: u.kind(), src: u.src, name: u.name, flags: u.flags, cxx: u.cxx })
+        .map(|u| Unit { kind: u.kind(), src: u.src, name: u.name, flags: u.flags, cxx: u.cxx, asm: u.asm })
         .collect();
     Plan { runtime_dir: runtime_dir(), include: vendor_include(), cc: tc.cc, cxx: tc.cxx, units }
 }
@@ -153,7 +154,7 @@ fn compile_all(ctx: &Ctx) -> Result<Objects, String> {
     let wanted: Vec<&Unit> = plan
         .units
         .iter()
-        .filter(|u| matches!(u.kind, "runtime" | "vendor" | "cxx"))
+        .filter(|u| matches!(u.kind, "runtime" | "vendor" | "cxx" | "asm"))
         .collect();
     let linkable = |u: &Unit| -> bool {
         !(u.name.starts_with("gfx") || u.name.starts_with("window_") || u.name.starts_with("webgpu")
@@ -210,9 +211,18 @@ fn compile_unit(ctx: &Ctx, plan: &Plan, u: &Unit, headers: u64) -> Result<PathBu
         return Ok(p);
     }
     let out = ctx.scratch.path(&format!("{}.o", u.name.replace('/', "_")));
-    let Some((prog, rest)) = driver.split_first() else { return Err("the plan names no compiler".into()) };
-    let mut cmd = command(prog);
-    cmd.args(rest).args(&u.flags).args(&plan.include).arg("-c").arg(&u.src).arg("-o").arg(&out);
+    let mut cmd = if u.asm {
+        // The assembler the compiler builds, from the runtime's root by the
+        // unit's name, as the compiler runs it.
+        let mut cmd = command(tsllvm::runtime::nasm::binary());
+        cmd.current_dir(&plan.runtime_dir).args(&u.flags).arg("-o").arg(&out).arg(&u.name);
+        cmd
+    } else {
+        let Some((prog, rest)) = driver.split_first() else { return Err("the plan names no compiler".into()) };
+        let mut cmd = command(prog);
+        cmd.args(rest).args(&u.flags).args(&plan.include).arg("-c").arg(&u.src).arg("-o").arg(&out);
+        cmd
+    };
     let r = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(600));
     if !r.ok() {
         return Err(r.stdout_str());

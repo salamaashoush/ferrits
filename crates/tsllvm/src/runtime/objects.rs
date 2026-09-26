@@ -369,7 +369,7 @@ const RUNTIME_ARCHIVE: &str = "libtsruntime.a";
 /// first. The archive's name is made of these two keys and nothing else, so it
 /// is knowable before a single object exists, and the objects are only ever
 /// wanted to make one.
-fn object_key(units: &[&Unit], tag: &str, content: &str, tc: &Toolchain) -> PathBuf {
+pub(super) fn object_key(units: &[&Unit], tag: &str, content: &str, tc: &Toolchain) -> PathBuf {
     use std::hash::{Hash, Hasher};
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -418,7 +418,7 @@ fn object_cache_hit(cache: &Path, units: &[&Unit]) -> bool {
 /// Reached only when the archive made of them is missing, which is what makes
 /// the lock below rare: on a machine that has built this runtime once, every
 /// later build answers from the archive and never comes here at all.
-fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> PathBuf {
+pub(super) fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> PathBuf {
     if object_cache_hit(&cache, units) {
         return cache;
     }
@@ -503,7 +503,8 @@ fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> PathBuf {
             Ok(s) if s.success() => {}
             Ok(_) => {
                 let _ = std::fs::remove_dir_all(&lock);
-                fail(&format!("clang failed to compile {}", units[i].src.display()))
+                let what = if units[i].asm { "nasm failed to assemble" } else { "clang failed to compile" };
+                fail(&format!("{what} {}", units[i].src.display()))
             }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&lock);
@@ -518,16 +519,19 @@ fn object_cache(cache: PathBuf, units: &[&Unit], tc: &Toolchain) -> PathBuf {
             done(running.remove(0));
         }
         let u = units[i];
-        match tc
-            .command(u.cxx)
-            .args(&u.flags)
-            .args(vendor_include())
-            .arg("-c")
-            .arg(&u.src)
-            .arg("-o")
-            .arg(staging.join(&u.obj))
-            .spawn()
-        {
+        let mut cmd = if u.asm {
+            // From the runtime's root and by the unit's name, which is the
+            // path the object's file symbol records, so an object is the same
+            // bytes whichever extraction of the runtime assembled it.
+            let mut c = std::process::Command::new(super::nasm::binary());
+            c.current_dir(runtime_dir()).args(&u.flags).arg("-o").arg(staging.join(&u.obj)).arg(&u.name);
+            c
+        } else {
+            let mut c = tc.command(u.cxx);
+            c.args(&u.flags).args(vendor_include()).arg("-c").arg(&u.src).arg("-o").arg(staging.join(&u.obj));
+            c
+        };
+        match cmd.spawn() {
             Ok(child) => running.push((i, child)),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&lock);
@@ -663,6 +667,7 @@ mod tests {
             flags: vec![format!("-I{root}/vendor"), super::super::units::source_prefix_map(Path::new(root)), extra.into()],
             vendored: true,
             cxx: false,
+            asm: false,
         };
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         hash_units(&[&unit], Path::new(root), &mut hash);
@@ -694,7 +699,7 @@ mod tests {
         std::fs::create_dir_all(&cache).unwrap();
         let unit = Unit {
             src: root.join("probe.c"), name: "probe.c".into(), obj: "probe.o".into(),
-            flags: Vec::new(), vendored: true, cxx: false,
+            flags: Vec::new(), vendored: true, cxx: false, asm: false,
         };
         std::fs::write(cache.join(&unit.obj), b"object").unwrap();
         let old = SystemTime::now() - Duration::from_secs(7200);

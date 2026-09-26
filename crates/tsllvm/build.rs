@@ -64,7 +64,9 @@ fn main() {
         // module rather than compiled: the page is the runtime there.
         // `flac` is data a unit `#embed`s, the HRTF database Web Audio's
         // panner is built from, which travels as the file it is.
-        matches!(ext, "c" | "h" | "cc" | "cpp" | "S" | "inc" | "dat" | "js" | "html" | "flac")
+        // `asm` is nasm's syntax, which the codecs' x86 kernels are written
+        // in and which the nasm built from `vendor/nasm` assembles.
+        matches!(ext, "c" | "h" | "cc" | "cpp" | "S" | "inc" | "dat" | "js" | "html" | "flac" | "asm")
             || name.starts_with("LICENSE")
             || name == "NOTICE"
     });

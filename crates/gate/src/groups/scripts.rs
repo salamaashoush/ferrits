@@ -156,8 +156,18 @@ pub fn linux(ctx: &Ctx) -> Vec<Check> {
             doc.push_str(d);
         }
         doc.push('\n');
+        // nasm's own sources first, which the container builds the assembler
+        // the `asm` units need from, as the compiler does on this side.
+        for u in tsllvm::runtime::nasm::units() {
+            let _ = write!(doc, "nasm\t{}", u.name);
+            for f in &u.flags {
+                doc.push('\t');
+                doc.push_str(&relative(f));
+            }
+            doc.push('\n');
+        }
         for u in &plan.units {
-            let driver = if u.cxx { "clang++" } else { "clang" };
+            let driver = if u.asm { "nasm" } else if u.cxx { "clang++" } else { "clang" };
             let _ = write!(doc, "unit\t{}\t{driver}\t{}", u.kind, u.name);
             for f in &u.flags {
                 doc.push('\t');

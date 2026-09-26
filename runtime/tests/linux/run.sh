@@ -115,12 +115,28 @@ mkdir -p /tmp/objt
 compile() { # <kind> <driver> <name> <flags...>
   local kind="$1" driver="$2" name="$3"; shift 3
   local o="/tmp/obj/$(echo "$name" | tr '/' '_').o"
+  if [ "$driver" = nasm ]; then
+    /tmp/nasm/nasm "$@" -o "$o" "runtime/$name" 2>"/tmp/obj/$(basename "$name").err" || return 1
+    return 0
+  fi
   "$driver" "$@" "${INC[@]}" -c "runtime/$name" -o "$o" 2>"/tmp/obj/$(basename "$name").err" || return 1
   if [ "$kind" = runtime ]; then
     "$driver" "$@" "${TEST_DEFINES[@]}" "${INC[@]}" -c "runtime/$name" -o "/tmp/objt/$(basename "$o")" \
       2>>"/tmp/obj/$(basename "$name").err" || return 1
   fi
 }
+
+# nasm, which the codecs' x86 assembly is written for, built from the
+# sources the runtime carries with the flags the plan gives them, as the
+# compiler builds it on the host side before the first `asm` unit.
+mkdir -p /tmp/nasm
+while IFS=$'\t' read -r -a f; do
+  [ "${f[0]}" = nasm ] || continue
+  clang "${f[@]:2}" -c "runtime/${f[1]}" -o "/tmp/nasm/$(echo "${f[1]}" | tr '/' '_').o" &
+  while [ "$(jobs -r | wc -l)" -ge "$JOBS" ]; do wait -n; done
+done < /src/runtime/tests/linux/stage/plan.tsv
+wait
+clang /tmp/nasm/*.o -o /tmp/nasm/nasm || { echo "FAIL  nasm did not build"; fail=1; }
 
 # The vendored libraries in parallel, bounded by the core count for the
 # reason `object_cache` has one: BoringSSL and ICU are eight hundred and
