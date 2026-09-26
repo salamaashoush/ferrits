@@ -5,8 +5,10 @@
 // carries the identification header.
 //
 // Above complexity 4 a packet in a few comes out a byte longer or shorter
-// than the page's, for a reason not yet found, so the default complexity is
-// held to its shape and not its bytes.
+// than the gate's Chromium, which links the system's libopus rather than the
+// one Chrome ships; against Chrome for Testing every packet at every
+// complexity is the same, but the gate asks the Chromium it finds, so the
+// default complexity is held to its shape here and not its bytes.
 
 function hex(b: Uint8Array): string {
   let s = "";
