@@ -174,6 +174,29 @@ outside the union is unreachable because the checker refused the program
 that could reach it. `tests/types/record_literal_keys.ts` holds reads,
 writes, enumeration and the numeric keys against node.
 
+A value enumerates in the order its properties were defined, and for most
+layouts that is decided while compiling: every value is made whole by a
+literal, the literal's order is the value's, and the walks that enumerate
+are straight-line code over it. Four things make the order the run's. A
+property that may be absent is written after the literal and goes to the end;
+`delete` takes one out and it goes to the end when it comes back; a spread's
+source may or may not have a property a later entry writes, which decides
+where that entry lands; and an object read out of a record or a JSON document
+has the document's order. A layout any of those reaches is `ordered`: its
+values carry the order as a list after the presence words, a byte a property
+naming its field, which the literal writes as constants where it can, a store
+appends to the first time it makes a property present, and a presence word
+stored whole prunes. `infer/keylog.rs` decides which layouts, from the syntax
+and the types checking recorded, and a copy of an ordered layout's value is
+ordered too. The walks read the list a word at a time into locals and shift
+it down a byte a turn, so an entry is the low byte of the first and a
+property is a switch arm; `console.table` hands each cell to the runtime by
+name for the same reason, the columns being the names in the order the rows
+first give them. What it costs is a word per four properties on the layouts
+that need it and a loop where the others have straight-line code.
+`tests/conformance/defined_property_order.ts` holds each of the four against
+node.
+
 ## Unions, sums and the tag in the pointer
 
 Five kinds of union exist: `T | null`, `T | undefined`, unions of string
@@ -260,6 +283,13 @@ the class the value is. The box's tag is per sum rather than the program's:
 `unknown` numbers it 6 and the `object` beside it numbers the same box 3, and
 `DescIs` carries the tag so `instanceof` compiles to one function per question
 with the right one.
+
+`JSON.stringify` of an `unknown` is the runtime's walk over an explicit stack,
+which has no arm for a box: it hands one back to a writer the builder emits
+once, a switch over every type the program boxes that `JSON.stringify`
+writes, and the writer is the same code a value of that type is written by.
+`tests/conformance/json_unknown_boxed.ts` has a box at the top and inside a
+record and an array of `unknown`s.
 
 An `unknown` read at a layout, `u as { x: number }`, is built by one reader
 per layout in `build/lit.rs`: a record's keys and a boxed class or wider

@@ -169,21 +169,23 @@ the answer.
   Symbol-key metadata still uses reserved names; separate string and Symbol
   enumeration is incomplete. `tests/types/y_symbol.ts` covers values,
   not complete property-key behavior.
-- A value enumerates in the order the literal that made it wrote, with the
-  declaration placing what no literal orders, so a property written after the
-  object was made takes its place in that order rather than the end:
-  `{ x?: number; y: number }` built as `{ y: 2 }` and then written to answers
-  `["x", "y"]` where node answers `["y", "x"]`. The set of names is exact
-  either way. A declaration makes no object, so
-  `const t: { b: number; a: number } = { a: 1, b: 2 }` enumerates `a` first,
-  as node does, and two literals of one layout in orders that disagree are two
-  orders, each value carrying which it was made in and a spread or a rest
-  carrying its source's. `console.table` over such values and `Object.assign`
-  into a new object from one are refused by name.
+- A value enumerates in the order its properties were defined, which is
+  node's order and no longer a divergence, and one limit is left of it. Where
+  every value of a layout is made whole by a literal the order is the
+  literal's, decided while compiling, with the declaration placing what no
+  literal orders; two literals in orders that disagree are two orders, each
+  value carrying which. Where the run decides it, because a property is
+  written after the literal, put back after a `delete`, landed by a spread
+  whose source may not have had it, or read out of a JSON document or a
+  record, the layout keeps the order as a list of each value's own, a byte a
+  property. A layout of more than 255 properties that would need the list is
+  refused by name. `tests/conformance/defined_property_order.ts`,
   `tests/conformance/declared_property_order.ts`,
-  `tests/conformance/property_order_per_value.ts`.
-- `delete` removes nothing but an optional property's presence bit, every
-  other property having a fixed offset, and is a compile error elsewhere.
+  `tests/conformance/property_order_per_value.ts`,
+  `tests/conformance/console_table_orders.ts`.
+- `delete` removes nothing but an optional property's presence bit and its
+  place in the order, every other property having a fixed offset, and is a
+  compile error elsewhere.
 - An iterator helper chain runs where it is written, as one loop over the
   snapshot the source hands over, rather than lazily where it is consumed; a
   chain stored and walked later has already run its callbacks. `flatMap` is a

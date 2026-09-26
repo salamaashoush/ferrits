@@ -301,10 +301,8 @@ constructor assigned it. `tests/conformance/optional_props.ts` pins all of it
 against node, including the two cases that look alike and are not, a
 property left out and one written as `undefined`.
 
-`for...in` and the `in` operator over an optional property are still a compile
-error naming the property: `x` is optional here, so whether it is present is
-not something the layout records. The presence word makes both answerable,
-and neither is a divergence today.
+`for...in` over a layout walks what `Object.keys` answers, which reads the
+presence word, and `in` over an optional property reads the same bit.
 
 `{ __proto__: v }` in an object literal is refused on exactly the spelling that
 diverges. Node answers `[]` to `Object.keys` for it and `{}` to
@@ -477,10 +475,8 @@ field that captured the target; an event's is not walked, events not being.
 
 ## What is left
 
-`for...in` and `in` over an optional property are refused and are now
-answerable from the presence word; neither is a divergence. A layout whose
-values were made in orders that disagree carries one word per value saying
-which, and `Object.keys` reads it; what it cannot answer is `console.table`
-and `Object.assign` into a new object, whose order would be the source's, and
-both are refused by name. Nothing else: an open world is costed at 7.6x on every method
+A layout whose values were made in orders that disagree carries one word per
+value saying which, and a layout whose order only the run knows keeps it as a
+list per value, which `types.md` has; `console.table` and `Object.assign` into
+a new object read either. Nothing else: an open world is costed at 7.6x on every method
 call in every program, for a feature no reachable file in 518 packages uses.

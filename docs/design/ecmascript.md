@@ -69,8 +69,9 @@ access permits concurrent enumeration of an otherwise immutable shared record.
 There is no additional word in a Map or record. Records too large for the
 cached count still take the full ordering check.
 
-This addresses string-key ordering in records. Runtime creation order for
-optional fixed-layout fields and Symbol-key enumeration require further work.
+This addresses string-key ordering in records. A fixed layout whose values
+define their properties in an order only the run knows keeps it per value,
+which `types.md` describes. Symbol-key enumeration requires further work.
 The permutation is not a property-descriptor or Proxy implementation.
 
 ## Builtin function values
