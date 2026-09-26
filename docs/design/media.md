@@ -312,7 +312,7 @@ H.264 is supported in a page, by FFmpeg's decoder, and not here yet:
 `isConfigSupported` answers false for it and `configure` closes the decoder.
 HEVC is unsupported in a headless page as it is here.
 
-## `VideoEncoder` over libvpx
+## `VideoEncoder` over libvpx and libaom
 
 VP8 and VP9 are libvpx's, configured the way `VpxVideoEncoder` configures
 it. One pass with no lag, so an encode's packet is out before `encode`
@@ -326,6 +326,21 @@ cyclic refresh under a constant bitrate. Temporal layers for `L1T2` and
 quantizer taken as the byte Chrome's signature makes of it. Nothing is ever
 dropped, the threshold that would drop being behind a feature Chrome ships
 off. `runtime/codec_video_encode.c` is that half.
+
+AV1 is libaom's encoder under `Av1VideoEncoder`'s configuration, which is the
+same shape with its own numbers. Real time only, the one usage Chrome builds
+libaom for, at speed 9 under a real-time latency mode and 7 otherwise. The
+quantizer between 10 and 56, or 1 to 63 in quantizer mode. Tiles from the
+thread count rather than the width: 2 by 2 for four threads, 4 by 2 for
+eight, 4 by 4 for sixteen. Order hints, OBMC, warped and global motion,
+reference motion vectors, and four of the intra tools off; palettes on for
+screen content only. libaom is told the time as a sum of frame durations in
+milliseconds, never the program's timestamps, so an irregular clock does not
+steer its rate control. Eight bits only, as Chrome builds it: the main profile
+takes 4:2:0, the high profile 4:4:4, and the professional profile is refused
+as Chrome refuses it. A scalability mode of `manual` gives libaom a reference
+configuration that refreshes and refers to nothing, which is what a page asks
+for when it cannot name a buffer.
 
 A frame reaches libvpx as `VpxVideoEncoder::Encode` hands it over. One of
 another size, format or chroma stride is converted first by
@@ -378,9 +393,15 @@ frames. The metadata and parameter arrays and a converted frame's memory are
 kept on the encoder and reused, as Chrome's frame pool reuses them, and libvpx
 has Chrome's kernels, which the next section is.
 
-AV1 through libaom and H.264 through OpenH264 encode in a page and not here
-yet: `isConfigSupported` answers false for them and `configure` closes the
-encoder with `Encoder creation error.`
+`tests/media/encode_av1.ts` holds AV1 to the page the same way, the tiled
+sizes and a second configure among it. Against a C loop over the same
+vendored libaom, 150 frames at 640 by 480 with identical output, the
+encoder's own path costs 1.0008 times the C loop's instructions once the
+frames are made; making them is the rest of the difference.
+
+H.264 through OpenH264 encodes in a page and not here yet: `isConfigSupported`
+answers false for it and `configure` closes the encoder with `Encoder creation
+error.`
 
 ## The codecs as Chrome builds them
 
@@ -400,11 +421,25 @@ architecture and uses what that machine has.
   config/` holds the three.
 - libyuv builds its NEON rows with dotprod and i8mm, its SVE rows on every
   arm64 target, and its SME ones on arm64 Linux, which are where Chromium's
-  `libyuv.gni` turns each on.
+  `libyuv.gni` turns each on. The SME rows call compiler-rt's SME support
+  routines, which Chrome's clang links and zig's runtime and libgcc before
+  14 do not have. `runtime/vendor/compiler-rt` carries them at the revision
+  Chrome 154's clang is, and they read whether the machine has SME from a
+  word `runtime/sme.c` fills from the kernel's hardware capabilities, not
+  from compiler-rt's own, which a toolchain may define already. A
+  rotation under qemu as a CPU with SME takes the SME transpose and gives
+  the NEON one's bytes.
 - dav1d is Chromium's configuration for each of `linux/x64`,
   `linux/arm64` and `apple/arm64`, forty-six files of nasm assembly on
   x86-64 and nineteen of GNU assembly on arm64, which clang reads, and its
   no-assembly one for WebAssembly.
+- libaom is Chromium's encoder-only build, real time and eight bits, its
+  `x64` configuration with the SSE2 to AVX2 intrinsics and fourteen files of
+  nasm assembly on x86-64, and `arm64-cpu-detect` with NEON, CRC32, dotprod,
+  i8mm, SVE and SVE2 on arm64 Linux and macOS alike. It is the one library
+  here whose arm64 answer depends on `-ffp-contract=off`, which Chromium
+  passes to everything: its rate control is in doubles, and a fused multiply
+  and add would choose other quantizers than the page does.
 - libopus keeps its x86 kernels, chosen at run time, and on arm64 takes its
   NEON ones, presumed present as Chromium presumes them.
 
@@ -429,7 +464,9 @@ SVE2 and i8mm writes the same bytes on all three. They agree with x86-64 in
 every case but the frame scaled on its way in, where libyuv's NEON box filter
 rounds otherwise than its x86 one; a page on arm64 runs the same NEON, and the
 gate on an arm64 Mac, holding pages to the mac-arm64 Chrome for Testing, is
-where that is checked.
+where that is checked. `tests/media/encode_av1.ts` is the same story: Chrome
+154's bytes on x86-64, and on all three emulated CPUs the same bytes as each
+other and as x86-64 but for that one scaled frame.
 
 Decoding is exact either way, and the aarch64 build's VP8, VP9 and AV1
 decodes, RGBA copies included, are Chrome 154's bytes under qemu as a
@@ -450,8 +487,8 @@ Here they are the widened 32-bit samples the label says.
 
 ## What is left
 
-H.264 decoding through the operating system's decoder; AV1 and H.264
-encoding through libaom and OpenH264;
+H.264 decoding through the operating system's decoder; H.264 encoding
+through OpenH264;
 `ImageDecoder`; a `VideoFrame` imported into WebGPU and copied into a
 texture; the tone map an HDR frame's RGB
 copy needs; the media elements; capture; `MediaRecorder`; and the four media

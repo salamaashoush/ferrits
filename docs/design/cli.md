@@ -514,7 +514,11 @@ since 2.36 and musl does not declare, so `runtime/core.c` grew
 whichever name a platform has for it, which is `getrandom` on every Linux
 either way. And `mallinfo2` is glibc's, so `process.memoryUsage` answers
 `heapTotal` and `heapUsed` of zero there, which is what macOS has always
-answered for the same reason. `statx` needed nothing, musl having it. Nothing
+answered for the same reason. A GNU triple below glibc 2.33, which zig's
+default for one is, has `mallinfo` instead, and the answer comes from that,
+exact up to four gigabytes; zig's headers are the newest glibc's whatever the
+triple and declare it deprecated, so `runtime/sys.c` names the symbol the way
+that library has it rather than through the declaration. `statx` needed nothing, musl having it. Nothing
 identifies musl and nothing needs to: it defines no macro of its own, which is
 deliberate on its part, and what the two sites above ask is whether this is
 glibc, which `__GLIBC__` answers.
