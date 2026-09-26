@@ -129,9 +129,12 @@ compiler configuration has them, an encode is the page's bytes: from 44.1 kHz at
 and 30 ms packets, and in stereo, `tests/media/encode_opus.ts`.
 
 Above complexity 4 a packet in a few comes out a byte longer or shorter than
-the page's, at 48 kHz from complexity 5 and at 16 kHz at complexities 0 to 2
-and from 5, on the same input. Capping the CPU level the kernels are chosen at
-changes nothing here, so it is not the kernels, and it is not yet found. The
+the gate's Chromium writes, at 48 kHz from complexity 5 and at 16 kHz at
+complexities 0 to 2 and from 5. That Chromium is the distribution's, which
+links the system's libopus 1.6.1 in place of the copy Chrome builds, and an
+encoder is not normative the way a decoder is. Against Chrome for Testing 154
+and 155, Google's own builds, every packet at every complexity is the same
+bytes, the default included. The gate asks whatever Chromium it finds, so the
 fixture holds the default complexity to its shape, the timestamps, durations
 and description, and not its bytes.
 

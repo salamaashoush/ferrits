@@ -310,6 +310,11 @@ writes, and the writer is the same code a value of that type is written by.
 `tests/conformance/json_unknown_boxed.ts` has a box at the top and inside a
 record and an array of `unknown`s.
 
+An `ArrayBuffer`, a `SharedArrayBuffer`, a `DataView`, a `Blob` and a `File`
+keep their state in internal slots, with no own enumerable property and no
+`toJSON`, so `JSON.stringify` writes each as `{}`, which is node's answer; a
+typed array writes its indices. `tests/conformance/json_buffers.ts`.
+
 An `unknown` read at a layout, `u as { x: number }`, is built by one reader
 per layout in `build/lit.rs`: a record's keys and a boxed class or wider
 layout's fields are read into it one at a time, each narrowed into its field,
@@ -822,6 +827,17 @@ is what lets `const tick = () => ++tick.n` and a listener that removes itself
 be written without a return annotation. A body whose return type depends on
 its own call is refused unless the two passes agree, where `tsc` refuses it
 outright; one they agree about has the type it was checked against.
+
+A body with no return annotation answers what every `return` in it answers,
+joined as `tsc` joins them: `if (c) return 1; return "s"` is `number | string`.
+The body is typed once with nothing reported, as the full pass types it, so a
+`return` reads under the test that narrowed around it and with a loop's or a
+case's bindings in scope, and a bare `return` or a path off the end adds
+`undefined`. A `return` whose value is `void` says nothing about the rest,
+being a call to something that answers nothing or to the body itself while its
+answer is still being read. A bare `return` from a body that answers something
+answers `undefined` as that answer's type; it used to answer nothing, and the
+caller read a value no path had written. `tests/conformance/inferred_returns.ts`.
 
 Compatibility lives in `relation.rs`, shared by inference and boxed-function
 adapters. Reading a boxed function tests its recorded type where adaptation is
