@@ -551,8 +551,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         // already undefined: with the addon after it, nothing had yet asked
         // for `napi_*` and the whole surface was left out, so `swc` failed to
         // link against a runtime that defines every symbol it imports.
-        .args(&module.napi)
-        .args(canvas_link(ir))
+        .args(published(tc, module.napi.iter().cloned().chain(canvas_link(ir))))
         .args(&runtime)
         .arg("-lm")
         // The display and the driver, for a program that reached `tsllvm:raylib`.
@@ -1402,6 +1401,23 @@ fn draws_2d(ir: &str) -> bool {
 /// Named prefixes rather than `-rdynamic`, for the reason `napi_link` gives:
 /// the whole program in `.dynsym` costs more and publishes everything else
 /// besides.
+/// The link flags a program's addons and its canvas ask for, with the
+/// symbols they publish named by prefix where the linker can do that. zig's
+/// cannot, taking `-rdynamic` and nothing narrower, so a cross build publishes
+/// the whole program instead: more of `.dynsym`, and the same answer to every
+/// `dlsym` the named prefixes would have given.
+fn published(tc: &Toolchain, flags: impl Iterator<Item = String>) -> Vec<String> {
+    let flags: Vec<String> = flags.collect();
+    if !tc.cross() || !flags.iter().any(|f| f.starts_with("-Wl,--export-dynamic-symbol=")) {
+        return flags;
+    }
+    flags
+        .into_iter()
+        .filter(|f| !f.starts_with("-Wl,--export-dynamic-symbol="))
+        .chain(["-rdynamic".to_string()])
+        .collect()
+}
+
 fn canvas_link(ir: &str) -> Vec<String> {
     if !draws_2d(ir) {
         return Vec::new();
@@ -1416,7 +1432,7 @@ fn canvas_link(ir: &str) -> Vec<String> {
     // itself, so without this the export list names symbols the binary does
     // not have and `dlopen` answers `undefined symbol: ubidi_setPara_78`.
     for symbol in SKIA_ICU {
-        out.push(format!("-Wl,--undefined={symbol}"));
+        out.push(format!("-Wl,-u,{symbol}"));
     }
     out
 }
