@@ -218,6 +218,13 @@ soak minutes="2":
 ledger:
     cargo gate ledger
 
+# The Chrome every page fixture is held to: the current Stable release as
+# Google builds it, fetched once per release beside the gate's cache.
+[group("checks")]
+[doc("Fetch the current Stable Chrome for Testing the page fixtures are held to")]
+chrome:
+    cargo gate chrome
+
 # The committed ledger against what the compiler answers now; `ready` runs it.
 [group("checks")]
 [doc("site/src/data/ledger.json is what the compiler answers today")]

@@ -1,14 +1,8 @@
 // WebCodecs' AudioEncoder over Opus: packets as a page's encoder writes them,
-// byte for byte, from 44.1 kHz resampled to 48, at 48 and 16 kHz with the
-// complexity at 4 or below, in 10 and 30 ms packets, and in stereo. Every
-// packet is timed from the first input by the frames before it, and the first
-// carries the identification header.
-//
-// Above complexity 4 a packet in a few comes out a byte longer or shorter
-// than the gate's Chromium, which links the system's libopus rather than the
-// one Chrome ships; against Chrome for Testing every packet at every
-// complexity is the same, but the gate asks the Chromium it finds, so the
-// default complexity is held to its shape here and not its bytes.
+// byte for byte, from 44.1 kHz resampled to 48, at 48 and 16 kHz, in 10 and
+// 30 ms packets, in stereo, and at the default complexity. Every packet is
+// timed from the first input by the frames before it, and the first carries
+// the identification header.
 
 function hex(b: Uint8Array): string {
   let s = "";
@@ -61,5 +55,5 @@ await run("mono 16k", { codec: "opus", sampleRate: 16000, numberOfChannels: 1, o
 await run("mono 10ms", { codec: "opus", sampleRate: 16000, numberOfChannels: 1, opus: { frameDuration: 10000, complexity: 4 } }, 3200, 500, true);
 await run("mono 30ms", { codec: "opus", sampleRate: 48000, numberOfChannels: 1, opus: { frameDuration: 30000, complexity: 4 } }, 4800, 960, true);
 await run("stereo", { codec: "opus", sampleRate: 48000, numberOfChannels: 2, opus: { complexity: 0 } }, 4800, 480, true);
-await run("default", { codec: "opus", sampleRate: 48000, numberOfChannels: 2 }, 4800, 480, false);
+await run("default", { codec: "opus", sampleRate: 48000, numberOfChannels: 2 }, 4800, 480, true);
 console.log("encode_opus: ok");

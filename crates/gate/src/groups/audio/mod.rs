@@ -224,7 +224,7 @@ fn against_chrome(ctx: &Ctx, p: &Program, tolerance: f64) -> Outcome {
         Err(o) => return o,
     };
     let Some(page) = oracle::chrome(ctx, p, &p.path, &ctx.root.join(CHROME)) else {
-        return Outcome::Skip("no Chrome to hold Web Audio to: set TSLLVM_CHROME".into());
+        return Outcome::Skip("no Chrome to hold the page to: `just chrome` fetches the Stable release".into());
     };
     let theirs = page.stdout_str();
     if theirs.trim().is_empty() {

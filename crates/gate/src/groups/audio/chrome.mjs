@@ -53,7 +53,13 @@ const server = createServer((req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const origin = `http://127.0.0.1:${server.address().port}/`;
 
+// `--disable-field-trial-config` because Chrome for Testing otherwise applies
+// Chromium's field trial testing configuration, which turns on features the
+// release ships off: Chrome 154 decoded Vorbis with Symphonia under it and
+// with FFmpeg without it. A page in Stable Chrome on a fresh profile has no
+// variations seed yet, so the code's own defaults are what it runs.
 const chrome = spawn(process.env.TSLLVM_CHROME, ["--headless=new", "--no-sandbox", "--disable-gpu",
+  "--disable-field-trial-config",
   "--remote-debugging-port=0", "--autoplay-policy=no-user-gesture-required",
   "--user-data-dir=" + join(dir, "profile"), "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 const url = await new Promise((resolve) => {

@@ -11,6 +11,7 @@
 mod bench;
 mod build;
 mod cache;
+mod chrome;
 mod ctx;
 mod groups;
 mod idl;
@@ -90,6 +91,7 @@ USAGE
     gate test262 PATH         attempt a local Test262 corpus; diagnostic report
     gate tui-update           rewrite the terminal golden files from the scenes
     gate cache [stats|clear]  what the gate remembers between runs
+    gate chrome               fetch the current Stable Chrome the page fixtures are held to
 
 OPTIONS
     -j, --jobs N       how many checks at once (default: the machine's cores)
@@ -223,6 +225,13 @@ fn main() {
             }
             return;
         }
+        "chrome" => match chrome::fetch() {
+            Ok((version, binary)) => {
+                println!("Chrome {version} at {}", binary.display());
+                return;
+            }
+            Err(e) => fatal(&e),
+        },
         _ => {}
     }
 
@@ -282,7 +291,7 @@ fn main() {
     }
     let st = sched::Style::detect_stderr();
     eprintln!(
-        "{} {} · {} checks in {} groups · {} jobs · compiler {} · node {} · cache {}",
+        "{} {} · {} checks in {} groups · {} jobs · compiler {} · node {} · {} · cache {}",
         st.bold("gate"),
         st.bold(match profile {
             Profile::Check => "check (-O1)",
@@ -293,6 +302,7 @@ fn main() {
         jobs,
         &format!("{:016x}", ctx.compiler_id)[..10],
         ctx.node.tool.version,
+        chrome::describe(),
         if ctx.use_cache { "on" } else { "off" },
     );
 

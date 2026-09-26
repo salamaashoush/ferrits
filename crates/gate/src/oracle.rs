@@ -68,13 +68,13 @@ pub fn bun(ctx: &Ctx, program: &Program, file: &Path, stdin: Option<&[u8]>, args
     Some(out)
 }
 
-/// Chrome running the file in a page, with the page's own Web Audio, where
-/// Chrome is installed: what a Web Audio program is held to, since node has
-/// none. `script` is the runner, which strips the types with node's own
+/// Chrome running the file in a page, with the page's own Web Audio and
+/// media: what a program using either is held to, since node has neither.
+/// Which Chrome is `crate::chrome::oracle`'s answer, the Stable release. `script` is the runner, which strips the types with node's own
 /// `stripTypeScriptTypes` and drives the page over the DevTools protocol.
 /// Keyed on the Chrome binary itself, so an update asks again.
 pub fn chrome(ctx: &Ctx, program: &Program, file: &Path, script: &Path) -> Option<Output> {
-    let chrome = tsllvm::browser::chrome()?;
+    let chrome = crate::chrome::oracle()?;
     let meta = std::fs::metadata(&chrome).ok()?;
     let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     let runner = std::fs::read(script).ok()?;
