@@ -57,3 +57,23 @@ export type {
   VideoDecoderSupport,
   VideoFrameOutputCallback,
 } from "./video_decoder.ts";
+export { VideoEncoder } from "./video_encoder.ts";
+export type {
+  AvcBitstreamFormat,
+  AvcEncoderConfig,
+  EncodedVideoChunkMetadata,
+  EncodedVideoChunkOutputCallback,
+  HevcBitstreamFormat,
+  HevcEncoderConfig,
+  LatencyMode,
+  SvcOutputMetadata,
+  VideoEncoderBitrateMode,
+  VideoEncoderConfig,
+  VideoEncoderEncodeOptions,
+  VideoEncoderEncodeOptionsForAv1,
+  VideoEncoderEncodeOptionsForAvc,
+  VideoEncoderEncodeOptionsForHevc,
+  VideoEncoderEncodeOptionsForVp9,
+  VideoEncoderInit,
+  VideoEncoderSupport,
+} from "./video_encoder.ts";

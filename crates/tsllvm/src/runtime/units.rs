@@ -596,6 +596,8 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("video_frame.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("video_color.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("codec_video.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("codec_video_encode.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("video_convert.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
 ];
 
 /// The units a WASI build leaves out and a browser build carries: raylib
@@ -702,7 +704,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 115] = [
+pub const RUNTIME_UNITS: [&str; 117] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -716,6 +718,8 @@ pub const RUNTIME_UNITS: [&str; 115] = [
     // A `VideoFrame`'s copies, and Skia's draw of one into RGB, which the
     // 2D context's `drawImage` of a frame is too.
     "video_frame.c", "video_color.c", "codec_video.c",
+    // Chrome's `VpxVideoEncoder` and the `VideoFrameConverter` in front of it.
+    "codec_video_encode.c", "video_convert.c",
     // `media::SincResampler`, which `decodeAudioData` and the Opus encoder
     // both resample through.
     "sinc.c",

@@ -30,4 +30,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_codec_video_next", "double", &["ptr", "ptr"], Flag::NONE),
     rt("ts_codec_video_take", "void", &["ptr", "ptr"], Flag::NONE),
     rt("ts_codec_video_key_frame", "double", &["double", "ptr"], Flag::NONE),
+    rt("ts_video_convert_scale", "double", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_codec_venc_open", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_codec_venc_change", "double", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_codec_venc_encode", "double", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_codec_venc_next", "double", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_codec_venc_take", "void", &["ptr", "ptr"], Flag::NONE),
 ];

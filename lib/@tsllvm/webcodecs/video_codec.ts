@@ -30,11 +30,20 @@ export interface MediaColor {
   range: number;
 }
 
+// Chroma sampling as `media::VideoChromaSampling` has it, nought where the
+// codec string says nothing.
+export const SAMPLING_420 = 420;
+export const SAMPLING_422 = 422;
+export const SAMPLING_444 = 444;
+export const SAMPLING_400 = 400;
+
 export interface VideoType {
   codec: number;
   profile: number;
   bitDepth: number;
   color: MediaColor;
+  subsampling: number;
+  level: number;
 }
 
 const UNSPECIFIED = 2;
@@ -81,9 +90,16 @@ function parseVp9(codec: string): VideoType | null {
   if (![10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62].includes(level)) return null;
   const bitDepth = values[2]!;
   if (bitDepth !== 8 && bitDepth !== 10 && bitDepth !== 12) return null;
-  const result: VideoType = { codec: VP9, profile, bitDepth, color: rec709() };
+  const result: VideoType = {
+    codec: VP9, profile, bitDepth, color: rec709(), subsampling: profile === 1 || profile === 3 ? SAMPLING_422 : SAMPLING_420,
+    level,
+  };
   if (values.length < 4) return result;
-  if (values[3]! > 3) return null;
+  const chroma = values[3]!;
+  if (chroma > 3) return null;
+  // Anything but 4:2:0 outside profiles 1 and 3 is read as 4:2:0.
+  result.subsampling = chroma === 3 ? SAMPLING_444 : chroma === 2 ? SAMPLING_422 : SAMPLING_420;
+  if (result.subsampling !== SAMPLING_420 && profile !== 1 && profile !== 3) result.subsampling = SAMPLING_420;
   if (values.length < 5) return result;
   const primaries = primaryId(values[4]!);
   if (primaries === 0) return null;
@@ -126,17 +142,28 @@ function parseAv1(codec: string): VideoType | null {
   if (values[2]! > 31) return null;
   const bitDepth = values[3]!;
   if (fields[3]!.length !== 2 || (bitDepth !== 8 && bitDepth !== 10 && bitDepth !== 12)) return null;
-  const result: VideoType = { codec: AV1, profile, bitDepth, color: rec709() };
+  const result: VideoType = {
+    codec: AV1, profile, bitDepth, color: rec709(), subsampling: profile === 1 ? SAMPLING_444 : SAMPLING_420,
+    level: values[2]!,
+  };
   if (values.length <= 4) return result;
   const monochrome = values[4]!;
   if (fields[4]!.length !== 1 || monochrome > 1) return null;
   if (monochrome === 1 && profile === 1) return null;
-  if (values.length <= 5) return result;
+  if (values.length <= 5) {
+    if (monochrome === 1) result.subsampling = SAMPLING_400;
+    return result;
+  }
   const sub = fields[5]!;
   if (sub.length !== 3) return null;
   const sx = sub[0]!, sy = sub[1]!, pos = sub[2]!;
   if (sx < "0" || sx > "1" || sy < "0" || sy > "1" || pos < "0" || pos > "3") return null;
   if ((sx === "0" || sy === "0") && pos !== "0") return null;
+  // A sampling the profile cannot carry leaves the profile's own.
+  if (monochrome === 0 && sx === "0" && sy === "0" && profile !== 0) result.subsampling = SAMPLING_444;
+  else if (monochrome === 0 && sx === "1" && sy === "0" && profile === 2) result.subsampling = SAMPLING_422;
+  else if (monochrome === 0 && sx === "1" && sy === "1") result.subsampling = SAMPLING_420;
+  else if (monochrome === 1 && sx === "1" && sy === "1") result.subsampling = SAMPLING_400;
   if (values.length <= 6) return result;
   const primaries = primaryId(values[6]!);
   if (fields[6]!.length !== 2 || primaries === 0) return null;
@@ -187,7 +214,7 @@ function parseAvc(codec: string): VideoType | null {
   const profile = (elem >> 16) & 0xff;
   if ((constraints & 3) !== 0) return null;
   if (!AVC_PROFILES.includes(profile)) return null;
-  return { codec: H264, profile, bitDepth: 8, color: rec709() };
+  return { codec: H264, profile, bitDepth: 8, color: rec709(), subsampling: 0, level: elem & 0xff };
 }
 
 // Base's `HexStringToUInt` and `StringToUint`.
@@ -255,14 +282,19 @@ function parseHevc(codec: string): VideoType | null {
     if (mono && (!max422 || !max420)) return null;
     if (max420 && !max422) return null;
   }
-  return { codec: HEVC, profile, bitDepth, color: { primaries: 2, transfer: 2, matrix: 2, range: RANGE_DERIVED } };
+  return {
+    codec: HEVC, profile, bitDepth, color: { primaries: 2, transfer: 2, matrix: 2, range: RANGE_DERIVED }, subsampling: 0,
+    level,
+  };
 }
 
 // `ParseVideoCodecString` with ambiguous matches refused, which is how
 // WebCodecs asks: null for a string it does not know or cannot place.
 export function parseVideoCodec(codec: string): VideoType | null {
-  if (codec === "vp8" || codec === "vp8.0") return { codec: VP8, profile: 0, bitDepth: 8, color: rec709() };
-  if (codec === "theora") return { codec: THEORA, profile: 0, bitDepth: 8, color: rec709() };
+  if (codec === "vp8" || codec === "vp8.0") {
+    return { codec: VP8, profile: 0, bitDepth: 8, color: rec709(), subsampling: 0, level: 0 };
+  }
+  if (codec === "theora") return { codec: THEORA, profile: 0, bitDepth: 8, color: rec709(), subsampling: 0, level: 0 };
   return parseVp9(codec) ?? parseAv1(codec) ?? parseAvc(legacyAvc(codec)) ?? parseHevc(codec);
 }
 

@@ -7,7 +7,8 @@
 // a specifier, one implementation spelt twice.
 
 export {
-  AudioData, AudioDecoder, AudioEncoder, EncodedAudioChunk, EncodedVideoChunk, VideoColorSpace, VideoDecoder, VideoFrame,
+  AudioData, AudioDecoder, AudioEncoder, EncodedAudioChunk, EncodedVideoChunk, VideoColorSpace, VideoDecoder,
+  VideoEncoder, VideoFrame,
 } from "tsllvm:webcodecs";
 
 export type {
@@ -53,4 +54,21 @@ export type {
   VideoMatrixCoefficients,
   VideoPixelFormat,
   VideoTransferCharacteristics,
+  AvcBitstreamFormat,
+  AvcEncoderConfig,
+  EncodedVideoChunkMetadata,
+  EncodedVideoChunkOutputCallback,
+  HevcBitstreamFormat,
+  HevcEncoderConfig,
+  LatencyMode,
+  SvcOutputMetadata,
+  VideoEncoderBitrateMode,
+  VideoEncoderConfig,
+  VideoEncoderEncodeOptions,
+  VideoEncoderEncodeOptionsForAv1,
+  VideoEncoderEncodeOptionsForAvc,
+  VideoEncoderEncodeOptionsForHevc,
+  VideoEncoderEncodeOptionsForVp9,
+  VideoEncoderInit,
+  VideoEncoderSupport,
 } from "tsllvm:webcodecs";
