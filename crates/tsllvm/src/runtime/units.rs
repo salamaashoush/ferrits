@@ -375,14 +375,19 @@ pub fn runtime_units(
         )
         .collect();
     // The kernels that need more than SSE2, each built for what it uses and
-    // called only where the CPU has it.
-    let opus_sse41: Vec<String> =
-        opus_flags.iter().cloned().chain(x86.then(|| "-msse4.1".to_string())).collect();
-    let opus_avx2: Vec<String> = opus_flags
-        .iter()
-        .cloned()
-        .chain(if x86 { vec!["-mavx".to_string(), "-mfma".to_string(), "-mavx2".to_string()] } else { Vec::new() })
-        .collect();
+    // called only where the CPU has it. Named to cc1 rather than as `-mavx2`
+    // because a program's `--target-features=-avx2` reaches cc1 the same way,
+    // after anything the driver made of an `-m` flag, and would win: these
+    // are the features the file is for, whatever the program runs on.
+    let kernel = |features: &[&str]| -> Vec<String> {
+        let enable = features
+            .iter()
+            .filter(|_| x86)
+            .flat_map(|f| ["-Xclang".to_string(), "-target-feature".into(), "-Xclang".into(), format!("+{f}")]);
+        opus_flags.iter().cloned().chain(enable).collect()
+    };
+    let opus_sse41 = kernel(&["sse4.1"]);
+    let opus_avx2 = kernel(&["avx", "fma", "avx2"]);
     for (i, p) in vendored.iter().enumerate() {
         let name = VENDOR_UNITS[i];
         let flags = match name {
