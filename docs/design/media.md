@@ -52,12 +52,23 @@ queue with `NotSupportedError`, the flush waiting behind it rejected with the
 same error. `tests/media/audio_decoder.ts` holds the states, the queue size,
 the messages and what a reset and a close do to a flush.
 
+The queue is `lib/@tsllvm/webcodecs/decoder.ts`, one generic class the audio
+and the video decoder both extend, the codec behind it being what each fills
+in. A flush sends the end of the stream and then opens the codec afresh with
+the configuration it had, which is what `OnFlushDone` does, so what is
+decoded after a flush starts over: Opus takes its pre-skip off the front
+again and the timestamps start from the next chunk's,
+`tests/media/decode_opus.ts`.
+
 Each codec is the decoder a page decodes it with, in the sample format that
 decoder answers:
 
 - Opus through libopus, interleaved `f32`, the identification header's
   pre-skip taken off the front where the description carries one, and its
-  channel mapping reordered as `OpusAudioDecoder` reorders it.
+  channel mapping reordered as `OpusAudioDecoder` reorders it. A page decodes
+  Opus with FFmpeg's own decoder rather than libopus, Chrome 152 leaving
+  `kDirectOpusAudioDecoding` off, and the two round a few samples a frame a
+  unit in the last place apart.
 - AAC through `audio_aac.c`, planar `f32`: raw access units behind an
   `AudioSpecificConfig`, or ADTS frames with no description, and HE-AAC whose
   rate the decoder learns is twice the configuration's.
@@ -76,7 +87,8 @@ gets its timestamps: the first chunk's timestamp, clamped at zero, is the base,
 and each output is the base plus the frames before it, whatever the chunks
 after the first said. A chunk that decoded to nothing still sets the base.
 
-What the fixtures measure against the page: Opus exact, FLAC and PCM exact,
+What the fixtures measure against the page: Opus within the eighth decimal,
+FLAC and PCM exact,
 AAC LC within the sixth decimal, HE-AAC within 5e-5 (FFmpeg's C and x86
 builds differ by 1.4e-5 on spectral band replication and a page runs the
 second), MP3 and Vorbis within the seventh decimal on a sample, which a sum
@@ -113,8 +125,7 @@ the seventh decimal place, which was put down to the order of summation in
 Chromium's x86 kernels. Built as `third_party/opus/BUILD.gn` builds it on x86,
 with run-time CPU detection choosing among the SSE, SSE4.1 and AVX2 kernels,
 `-ffp-contract=off` and `-fno-math-errno` on every file as Chromium's own
-compiler configuration has them, a decode is the page's to the bit, and an
-encode is the page's bytes: from 44.1 kHz at 32 kbps, at 48 and 16 kHz, in 10
+compiler configuration has them, an encode is the page's bytes: from 44.1 kHz at 32 kbps, at 48 and 16 kHz, in 10
 and 30 ms packets, and in stereo, `tests/media/encode_opus.ts`.
 
 Above complexity 4 a packet in a few comes out a byte longer or shorter than
@@ -189,6 +200,59 @@ A PQ or HLG frame copied to RGB is refused by name. A page draws one through
 Skia's global tone map as well, `skhdr::Metadata::makeToneMapColorFilter`,
 which is not carried over, and a copy without it would be the wrong pixels.
 
+## `VideoDecoder`
+
+The same queue with Chrome's video decoders behind it: libvpx for VP8 and VP9
+and dav1d for AV1, both vendored and built without assembly, which changes
+how fast a frame decodes and not its bytes, a decoder being exact by its
+specification. Each is opened with the settings `VpxVideoDecoder` and
+`Dav1dVideoDecoder` open it with: libvpx's thread count from the coded width
+the configuration hints at and VP9's loop filter option, dav1d's from its
+height, one frame of delay where the program asked for low latency, and no
+spatial layer but the highest. `runtime/codec_video.c` is the decoder half.
+
+What a page sees of a decoded frame is Chrome's wrapping of it, and each
+decoder wraps differently:
+
+- VP9's frame is wrapped where libvpx decoded it, so its coded width is
+  libvpx's row stride, borders and alignment included: 128 for a 64 pixel
+  frame. The copy out keeps those rows.
+- VP8's is copied into a frame of its visible size rounded up to the
+  sampling.
+- AV1's coded size is its visible size, and a monochrome picture gets chroma
+  planes at the middle value.
+- A frame's colour space is the configuration's where that is a whole one,
+  and the codec string's is REC709 unless it says otherwise, so libvpx's
+  frames almost always carry it; dav1d's take the sequence header's where
+  that is a whole one and the configuration's otherwise.
+- The display size is the visible size grown to a display aspect the
+  configuration gives, and the configuration's rotation and flip are the
+  frame's.
+- A chunk's duration reaches the frame with its timestamp, every chunk before
+  it being dropped from the lookup, as `MakeOutput` does it.
+
+dav1d reads a chunk from its frame threads after `dav1d_send_data` returns,
+so the chunk is copied into dav1d's own buffer rather than wrapped; wrapping
+it decoded the first frames and failed the rest once the program's chunk was
+freed.
+
+The codec strings are `ParseVideoCodecString` ported: `vp8`, the long VP9
+form, the AV1 form with its fixed widths, AVC and HEVC, with `vp9` and a bare
+`avc1` refused as ambiguous. What `isConfigSupported` answers comes from the
+codec string's colour space and not the configuration's, as it does in a
+page. A key frame is checked where `decode` is called, with libvpx's
+`vpx_codec_peek_stream_info` and, for AV1, the one question libgav1 is asked
+there, a sequence header and a key frame header in the chunk.
+
+`tests/media/decode_vpx.ts` and `tests/media/decode_av1.ts` hold every
+decoded frame to the page byte for byte, as `copyTo` lays it out and
+converted to RGBA, and `tests/media/video_decoder.ts` holds the support
+answers, the refusals and the messages.
+
+H.264 is supported in a page, by FFmpeg's decoder, and not here yet:
+`isConfigSupported` answers false for it and `configure` closes the decoder.
+HEVC is unsupported in a headless page as it is here.
+
 ## Found in Chrome on the way
 
 Chrome 152's renderer dies copying an `AudioData` a `pcm-s24` decoder made,
@@ -198,8 +262,9 @@ Here they are the widened 32-bit samples the label says.
 
 ## What is left
 
-`VideoDecoder`, `VideoEncoder` and `ImageDecoder`; a `VideoFrame` made from
-an image or a canvas, and drawn into one; the tone map an HDR frame's RGB
+H.264 decoding through the operating system's decoder; `VideoEncoder` and
+`ImageDecoder`; a `VideoFrame` made from an image or a canvas, and drawn into
+one; the tone map an HDR frame's RGB
 copy needs; the media elements; capture; `MediaRecorder`; and the four media
 nodes of Web Audio, which wait on an element and a stream. The coverage
 check owns a declaration once all of it is built, so its list in
