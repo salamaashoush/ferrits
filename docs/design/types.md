@@ -60,6 +60,15 @@ layout's fields cannot hold one of another type.
 `tests/conformance/widened_layout_walks.ts` has the walks,
 `tests/types/x_spread_widened.ts` and `x_values_widened.ts` the two refusals.
 
+A spread into a literal whose position declares the property takes the
+declared type for it, as a property written out does, and asks the relation
+whether the source's value goes there. That question is what records the
+pair: without it `{ ...(c ? { inner: { f } } : {}) }` put a value of the
+literal's own layout in a slot of the declared one that was never told it
+might hold one, and released it at the wrong size.
+`tests/conformance/spread_declared_field.ts` holds it, with a number made in
+the spread's own argument, which representation selection now walks.
+
 A layout may carry a brand. `new (_: never): T` is a construct signature
 nothing can invoke, no value of `never` existing, and TypeScript uses the
 form to make a structural type nominal: a plain object is refused where one
@@ -207,7 +216,10 @@ naming its field, which the literal writes as constants where it can, a store
 appends to the first time it makes a property present, and a presence word
 stored whole prunes. `infer/keylog.rs` decides which layouts, from the syntax
 and the types checking recorded, and a copy of an ordered layout's value is
-ordered too. The walks read the list a word at a time into locals and shift
+ordered too, as is every layout with the same fields, a value moving between
+two of those as one pointer; without that, a value made at the unordered one
+and read through the other enumerated in declaration order
+(`tests/conformance/twin_layout_order.ts`). The walks read the list a word at a time into locals and shift
 it down a byte a turn, so an entry is the low byte of the first and a
 property is a switch arm; `console.table` hands each cell to the runtime by
 name for the same reason, the columns being the names in the order the rows
