@@ -124,6 +124,71 @@ changes nothing here, so it is not the kernels, and it is not yet found. The
 fixture holds the default complexity to its shape, the timestamps, durations
 and description, and not its bytes.
 
+## `VideoFrame` and `VideoColorSpace`
+
+A `VideoFrame` is a handle on a frame, and the frame is `media::VideoFrame`'s
+model in `lib/@tsllvm/webcodecs/video_frame.ts`: bytes, an offset and a stride
+a plane, a coded size, a visible rectangle, a natural size, a colour space, a
+duration and a turn. Nothing changes a frame once it is made. A `VideoFrame`
+over another with a new rectangle, format or turn is a new frame over the
+same bytes, which is `WrapVideoFrame`, `clone` is a second handle on the one
+frame, and `close` lets go of the handle and keeps the timestamp and duration,
+which a closed frame still reports.
+
+A frame from bytes is made the way Blink makes one, and the edges show:
+
+- The bytes are copied, and only the visible rectangle of them, into a frame
+  whose coded size is that rectangle rounded up to the format's sampling, so
+  a 5 by 3 I420 frame reports a 6 by 4 coded size and one with a visible
+  rectangle reports that rectangle at the origin.
+- A transferred buffer is wrapped where it is, coded size and rectangle as
+  given. The transfer list is `TransferArrayBufferForSpan`'s: every buffer
+  checked, then all detached.
+- A rotation is floored, taken modulo a turn and snapped to the nearest
+  quarter with a half going up, and a turn added to a mirrored frame turns
+  the other way, `VideoTransformation`.
+- The init's members are read in code point order before anything else is
+  asked, which decides which of two bad members a page is told about, and the
+  12-bit formats with alpha are no format at all, Chrome 152's enum not
+  having them.
+- A partial colour space stays partial: each member the page did not give is
+  null on the frame.
+
+`copyTo` without a format copies each plane's rows under the rectangle. With
+an RGB format it is `ConvertAndCopyToRGB`, which in a page is the frame drawn
+onto a canvas, and that is carried over step for step in
+`runtime/video_frame.c` and `runtime/video_color.c`:
+
+- libyuv converts the YUV formats into Skia's native order with the matrix
+  `ToSkYUVColorSpace` picks, BT.601's limited range for a frame that names
+  none, premultiplying where the format has alpha, and the 12-bit 4:2:2 and
+  4:4:4 formats are shifted to eight bits first as Chrome shifts them. The RGB
+  formats are premultiplied into the same order the way `SkConvertPixels`
+  does it.
+- The draw is `SkBlitter::ChooseSprite`'s: a copy where no conversion is due
+  and the orders match, and otherwise the raster pipeline's highp stages,
+  converting into the target's space premultiplied, clamping, and
+  unpremultiplying as the blitter stores. An opaque source drawn into RGBA is
+  divided by whatever its padding byte holds, as the page's is.
+- The colour spaces are `CompatRGBColorSpace` and `ToSkColorSpace` of the
+  frame's, snapped by `SkColorSpace::MakeRGB`, and skcms, vendored from the
+  Skia Chrome 152 builds, computes the matrices and inverts the transfer
+  functions. The stages' multiply-adds are fused where Skia's AVX2 build fuses
+  them, and the approximate `pow` is Skia's to the bit.
+- A rectangle aligned only for RGB starts at the corner rounded down to the
+  format's sampling, luma included, because that is where `visible_data`
+  points.
+
+`tests/media/video_frame.ts` holds the model and every refusal to the page,
+and `tests/media/video_frame_rgb.ts` holds every conversion to it byte for
+byte: fifteen YUV formats at a width that takes libyuv's vector rows and their
+remainder, eleven colour spaces into sRGB and Display P3, and the RGB formats'
+premultiplied round trip.
+
+A PQ or HLG frame copied to RGB is refused by name. A page draws one through
+Skia's global tone map as well, `skhdr::Metadata::makeToneMapColorFilter`,
+which is not carried over, and a copy without it would be the wrong pixels.
+
 ## Found in Chrome on the way
 
 Chrome 152's renderer dies copying an `AudioData` a `pcm-s24` decoder made,
@@ -133,8 +198,9 @@ Here they are the widened 32-bit samples the label says.
 
 ## What is left
 
-`VideoDecoder`, `VideoEncoder`, `VideoFrame`, `VideoColorSpace` and
-`ImageDecoder`; the media elements; capture; `MediaRecorder`; and the four
-media nodes of Web Audio, which wait on an element and a stream. The coverage
+`VideoDecoder`, `VideoEncoder` and `ImageDecoder`; a `VideoFrame` made from
+an image or a canvas, and drawn into one; the tone map an HDR frame's RGB
+copy needs; the media elements; capture; `MediaRecorder`; and the four media
+nodes of Web Audio, which wait on an element and a stream. The coverage
 check owns a declaration once all of it is built, so its list in
 `crates/gate/src/groups/media.rs` is this section read the other way.

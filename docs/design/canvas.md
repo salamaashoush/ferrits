@@ -400,7 +400,8 @@ warn. Snapshots go through `SkSurfaces::AsImageCopy`, and `drawImage` of a
 rather than a canvas's: `lib/@tsllvm/geometry/` is the whole of
 `runtime/vendor/w3c/geometry.idl`, pinned from webref, and the eight
 interfaces are globals through `lib/global/geometry/` the way the WebGPU
-names are. A matrix is sixteen numbers in the standard's column-major
+names are, the five dictionaries beside them as the global types a page's
+program writes, `DOMRectInit` being what a `VideoFrame`'s rectangles take. A matrix is sixteen numbers in the standard's column-major
 order, with a flag for whether it is 2D that only a new matrix clears. A
 transform list in a string, `new DOMMatrix("rotate(45deg)")`, is read the
 way a page reads one, lengths in `px` and relative ones refused.
