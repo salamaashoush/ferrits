@@ -248,9 +248,8 @@ the canvas group uses.
 ## `VideoDecoder`
 
 The same queue with Chrome's video decoders behind it: libvpx for VP8 and VP9
-with Chrome's kernels, and dav1d for AV1, built without its assembly so far,
-which changes how fast a frame decodes and not its bytes, a decoder being
-exact by its specification. Each is opened with the settings `VpxVideoDecoder` and
+and dav1d for AV1, both with Chrome's kernels, which change how fast a frame
+decodes and not its bytes, a decoder being exact by its specification. Each is opened with the settings `VpxVideoDecoder` and
 `Dav1dVideoDecoder` open it with: libvpx's thread count from the coded width
 the configuration hints at and VP9's loop filter option, dav1d's from its
 height, one frame of delay where the program asked for low latency, and no
@@ -387,10 +386,14 @@ architecture and uses what that machine has.
 - libyuv builds its NEON rows with dotprod and i8mm, its SVE rows on every
   arm64 target, and its SME ones on arm64 Linux, which are where Chromium's
   `libyuv.gni` turns each on.
+- dav1d is Chromium's configuration for each of `linux/x64`,
+  `linux/arm64` and `apple/arm64`, forty-six files of nasm assembly on
+  x86-64 and nineteen of GNU assembly on arm64, which clang reads, and its
+  no-assembly one for WebAssembly.
 - libopus keeps its x86 kernels, chosen at run time, and on arm64 takes its
   NEON ones, presumed present as Chromium presumes them.
 
-nasm is the assembler libvpx's assembly is written for, and neither clang nor
+nasm is the assembler libvpx's and dav1d's x86 assembly is written for, and neither clang nor
 GNU as reads its syntax. Chromium builds its own from source as a host tool,
 and so does this compiler: `runtime/vendor/nasm` is nasm at the revision
 Chromium pins, built once per set of sources with the machine's clang into
@@ -413,9 +416,15 @@ rounds otherwise than its x86 one; a page on arm64 runs the same NEON, and the
 gate on an arm64 Mac, holding pages to the mac-arm64 Chrome for Testing, is
 where that is checked.
 
-What they are worth, measured as the encoder above is, 150 frames at 640 by
-480 with identical output: VP8 went from 4.05 to 1.15 billion cycles, 3.5
-times, and VP9 from 7.86 to 2.44, 3.2 times.
+Decoding is exact either way, and the aarch64 build's VP8, VP9 and AV1
+decodes, RGBA copies included, are Chrome 154's bytes under qemu as a
+Cortex-A72 and as a CPU with SVE2.
+
+What they are worth, measured with identical output. Encoding 150 frames at
+640 by 480, as the encoder above measures it: VP8 went from 4.05 to 1.15
+billion cycles, 3.5 times, and VP9 from 7.86 to 2.44, 3.2 times. Decoding
+four seconds of 720p AV1 on one thread went from 2.61 to 0.59 billion
+cycles, 4.4 times.
 
 ## Found in Chrome on the way
 
@@ -427,8 +436,7 @@ Here they are the widened 32-bit samples the label says.
 ## What is left
 
 H.264 decoding through the operating system's decoder; AV1 and H.264
-encoding through libaom and OpenH264; dav1d's assembly and skcms's AVX2 and
-AVX-512 kernels;
+encoding through libaom and OpenH264;
 `ImageDecoder`; a `VideoFrame` imported into WebGPU and copied into a
 texture; the tone map an HDR frame's RGB
 copy needs; the media elements; capture; `MediaRecorder`; and the four media
