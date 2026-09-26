@@ -165,11 +165,37 @@ impl<'a> Infer<'a> {
         let mut handles: HashMap<SymbolId, FileId> = HashMap::default();
         // The same for a channel, whose `new` is its own key.
         let mut channels: HashMap<SymbolId, NodeId> = HashMap::default();
+        // And an end destructured out of one where it was made,
+        // `const { port1, port2 } = new MessageChannel()`, by which end.
+        let mut ends: HashMap<SymbolId, (NodeId, usize)> = HashMap::default();
         let mut found: Vec<(End, &'a TSType<'a>)> = Vec::new();
         for node in self.sem().nodes().iter() {
             match node.kind() {
                 AstKind::VariableDeclarator(d) => {
                     let Some(Expression::NewExpression(ne)) = &d.init else { continue };
+                    if let BindingPattern::ObjectPattern(p) = &d.id
+                        && is_channel(ne)
+                    {
+                        for prop in &p.properties {
+                            let which = match crate::infer::prop_name(&prop.key).as_deref() {
+                                Some("port1") => 0,
+                                Some("port2") => 1,
+                                _ => continue,
+                            };
+                            let id = match &prop.value {
+                                BindingPattern::BindingIdentifier(id) => id,
+                                BindingPattern::AssignmentPattern(a) => match &a.left {
+                                    BindingPattern::BindingIdentifier(id) => id,
+                                    _ => continue,
+                                },
+                                _ => continue,
+                            };
+                            if let Some(s) = self.binding_sym(id) {
+                                ends.insert(s, (ne.node_id(), which));
+                            }
+                        }
+                        continue;
+                    }
                     let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
                     if let Some(class) = self.class_value(&ne.callee)
                         && self.worklet_side(&class) == Some(false)
@@ -208,7 +234,7 @@ impl<'a> Infer<'a> {
                 AstKind::CallExpression(c) => {
                     let Some(ann) = message_listener(c) else { continue };
                     let Expression::StaticMemberExpression(m) = &c.callee else { continue };
-                    if let Some(end) = self.end_of(&m.object, &handles, &channels) {
+                    if let Some(end) = self.end_of(&m.object, &handles, &channels, &ends) {
                         found.push((end, ann));
                     }
                 }
@@ -221,7 +247,7 @@ impl<'a> Infer<'a> {
                         continue;
                     }
                     let Some(ann) = first_param(&a.right).and_then(event_data) else { continue };
-                    if let Some(end) = self.end_of(&m.object, &handles, &channels) {
+                    if let Some(end) = self.end_of(&m.object, &handles, &channels, &ends) {
                         found.push((end, ann));
                     }
                 }
@@ -282,6 +308,7 @@ impl<'a> Infer<'a> {
         obj: &Expression<'a>,
         handles: &HashMap<SymbolId, FileId>,
         channels: &HashMap<SymbolId, NodeId>,
+        ends: &HashMap<SymbolId, (NodeId, usize)>,
     ) -> Option<End> {
         // `parentPort!` is how a program reads the one node types as nullable,
         // and it is the spelling every worker file has.
@@ -294,6 +321,9 @@ impl<'a> Infer<'a> {
                 let sym = self.sym_of(id)?;
                 if let Some(f) = handles.get(&sym) {
                     return Some(End::Worker(*f));
+                }
+                if let Some(&(at, which)) = ends.get(&sym) {
+                    return Some(End::Channel(at, which));
                 }
                 // The worklet's global scope's `port`, which hears what
                 // `audioWorklet.port` sends.
