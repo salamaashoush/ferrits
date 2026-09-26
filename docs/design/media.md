@@ -287,8 +287,11 @@ decoder wraps differently:
 - The display size is the visible size grown to a display aspect the
   configuration gives, and the configuration's rotation and flip are the
   frame's.
-- A chunk's duration reaches the frame with its timestamp, every chunk before
-  it being dropped from the lookup, as `MakeOutput` does it.
+- A chunk's duration reaches the frame with its timestamp, every timestamp up
+  to it being dropped from the lookup, as `MakeOutput` does it over a map
+  ordered by timestamp; B-frames come out in another order than they went
+  in, and dropping in decode order lost the durations of the frames after
+  them.
 
 dav1d reads a chunk from its frame threads after `dav1d_send_data` returns,
 so the chunk is copied into dav1d's own buffer rather than wrapped; wrapping
@@ -308,8 +311,72 @@ decoded frame to the page byte for byte, as `copyTo` lays it out and
 converted to RGBA, and `tests/media/video_decoder.ts` holds the support
 answers, the refusals and the messages.
 
-H.264 is supported in a page, by FFmpeg's decoder, and not here yet:
-`isConfigSupported` answers false for it and `configure` closes the decoder.
+H.264 is decoded by the machine's own decoder through VA-API, never by a
+decoder of this project's, which is the decision the brief made. A page
+without a hardware decoder, which is every headless page the gate asks,
+decodes it with FFmpeg's software decoder instead, and H.264 decoding is
+exact by its specification, so the pixels are the same either way; what
+differs is everything around them, and that is laid out as FFmpeg's frames
+are. Chrome's hardware path is ported to drive the hardware:
+`runtime/h264_parse.c` is `H264Parser` as far as a hardware decoder is
+handed its syntax, `runtime/h264_decode.c` is `H264Decoder` and `H264DPB`,
+the picture order counts, reference lists and their reordering, marking,
+frame number gaps and bumping, and `runtime/vaapi.c` is
+`H264VaapiVideoDecoderDelegate` with the calls of `VaapiWrapper` it needs.
+libva is opened at run time, so a machine without it answers that H.264 has
+no decoder rather than failing to start.
+
+There is one display for the process, opened on first use and kept, as
+Chrome's `VADisplayStateSingleton` is, and every call on it holds one lock.
+Initialising a driver is the expensive part of VA-API, a CUDA context on
+NVIDIA's, and opening a display for the support question and another for the
+decoder more than doubled what a short stream cost. A picture is copied
+once, out of the surface into the frame's own block, and nothing after that
+copies it: `videoTake` hands the block to the program as an `ArrayBuffer`
+over external storage, and `ArrayBuffer.prototype.transfer` to the same
+length and shape now takes the block as it is, the way V8 does, so the
+frame built over the transferred bytes costs nothing either. Decoding 150
+frames of 720p with B-frames, closing each frame costs 0.87 times the cycles
+of a C loop over the same port that copies each picture out once, and a
+`copyTo` of every frame, a second copy the C loop does not make, brings it
+to 1.1 times.
+
+What a page sees of an FFmpeg frame, and so of one here:
+
+- The coded size is FFmpeg's `avcodec_align_dimensions2` for H.264: the
+  width to 16 and at least 32, the height to 32 and two rows more, so a
+  320 by 240 stream's frames are 320 by 258.
+- The visible rectangle starts at the origin, where FFmpeg's cropping moves
+  the picture, and the pixel aspect in the SPS's VUI widens or heightens the
+  display size where the configuration gives no display aspect.
+- The colour space is the VUI's where it names any member, with a range that
+  is full unless it says limited, which is Chrome's reading of FFmpeg's
+  frame; a GBR matrix on 4:2:0 is taken for BT.709; a stream naming none
+  gets the configuration's.
+
+In front of the decoder is what blink puts there: an avcC read as
+`AVCDecoderConfigurationRecord` reads it, refused with "Failed to parse
+avcC.", and each chunk of an AVC stream turned into Annex B with the
+parameter sets before the first chunk after a configure or a flush, by
+`H264ToAnnexBBitstreamConverter`, `lib/@tsllvm/webcodecs/avc.ts`. A key
+frame is `AVC::AnalyzeAnnexB`'s: an IDR with an SPS and a PPS before it, or
+a recovery point that recovers at once.
+
+Two divergences follow from the decision, and both are the machine's answer
+rather than an approximation. A page's FFmpeg decodes the high 10, 4:2:2 and
+4:4:4 profiles, which no VA-API driver Chrome drives does, so here those are
+unsupported; and a stream smaller than the hardware's minimum, 64 by 48 on
+this machine's AMD and NVIDIA decoders alike, fails to decode where a page
+falls back to software.
+
+`tests/media/decode_h264.ts` holds four streams to Chrome 154 byte for byte,
+in the AVC format and as Annex B: baseline, main with a pyramid of B-frames,
+high with an 8x8 transform, a custom quantizer matrix, weighted prediction
+and two slices, and a cropped one with a VUI colour space and pixel aspect.
+They decode identically on this machine's AMD and NVIDIA decoders, and its
+`// hardware: vaapi` line makes the gate skip it where there is no libva or
+no render node.
+
 HEVC is unsupported in a headless page as it is here.
 
 ## `VideoEncoder` over libvpx, libaom and OpenH264
@@ -511,7 +578,8 @@ Here they are the widened 32-bit samples the label says.
 
 ## What is left
 
-H.264 decoding through the operating system's decoder;
+H.264 decoding through VideoToolbox on macOS, and HEVC through VA-API and
+VideoToolbox;
 `ImageDecoder`; a `VideoFrame` imported into WebGPU and copied into a
 texture; the tone map an HDR frame's RGB
 copy needs; the media elements; capture; `MediaRecorder`; and the four media
