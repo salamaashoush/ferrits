@@ -478,6 +478,17 @@ Two drivers, because `zig cc` has no C++ standard library headers: `ada.cpp`
 fails on `#include <memory>` under it, `zig c++` is the one that has them, and
 a unit's suffix picks the driver. Under a target the C++ library is libc++,
 which zig carries for every platform, rather than the machine's libstdc++.
+A codec's kernel under zig has its instruction set spelt as zig's own
+`-mcpu`, the base the rest of the program is built for with the kernel's
+features added, which is what Chromium's `-march=armv8.2-a+sve` is. zig's
+driver appends the target CPU's whole feature list after anything handed to
+cc1, which is how clang is told a kernel's features on the machine's own
+build, and takes them back off: an SVE file then fails to compile. And zig's
+linker takes `-rdynamic` and nothing narrower, where the machine's linkers
+take the named prefixes a Node-API addon and the canvas publish, so a cross
+build publishes the whole program instead, and pulls an archive member in with
+`-u`, which every linker here reads.
+
 
 And `wasm32-wasip1`, `wasm32-wasip2`, `wasm32-wasip3`,
 `wasm32-wasip1-threads` and `wasm32-browser`, which select neither:

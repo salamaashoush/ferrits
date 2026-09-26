@@ -248,9 +248,9 @@ the canvas group uses.
 ## `VideoDecoder`
 
 The same queue with Chrome's video decoders behind it: libvpx for VP8 and VP9
-and dav1d for AV1, both vendored and built without assembly, which changes
-how fast a frame decodes and not its bytes, a decoder being exact by its
-specification. Each is opened with the settings `VpxVideoDecoder` and
+with Chrome's kernels, and dav1d for AV1, built without its assembly so far,
+which changes how fast a frame decodes and not its bytes, a decoder being
+exact by its specification. Each is opened with the settings `VpxVideoDecoder` and
 `Dav1dVideoDecoder` open it with: libvpx's thread count from the coded width
 the configuration hints at and VP9's loop filter option, dav1d's from its
 height, one frame of delay where the program asked for low latency, and no
@@ -301,14 +301,14 @@ HEVC is unsupported in a headless page as it is here.
 ## `VideoEncoder` over libvpx
 
 VP8 and VP9 are libvpx's, configured the way `VpxVideoEncoder` configures
-it: one pass with no lag, so an encode's packet is out before `encode`
-returns and a flush has nothing to push; real time at speed 7 for VP9 and -6
-for VP8; the quantizer between 2 and 58, 12 at the bottom for VP8 screen
-content; a bitrate of two megabits for 720p at 30 frames scaled by the area
-and the rate where the program names none; threads by the frame's area up to
-the cores there are; VP9's tile columns by its width, row threading, and
-cyclic refresh under a constant bitrate; temporal layers for `L1T2` and
-`L1T3`; and in quantizer mode the whole 0 to 63 range with each frame's
+it. One pass with no lag, so an encode's packet is out before `encode`
+returns and a flush has nothing to push. Real time at speed 7 for VP9 and -6
+for VP8. The quantizer between 2 and 58, 12 at the bottom for VP8 screen
+content. A bitrate of two megabits for 720p at 30 frames, scaled by the area
+and the rate where the program names none. Threads by the frame's area, up to
+the cores there are. VP9's tile columns by its width, row threading, and
+cyclic refresh under a constant bitrate. Temporal layers for `L1T2` and
+`L1T3`. In quantizer mode, the whole 0 to 63 range, with each frame's
 quantizer taken as the byte Chrome's signature makes of it. Nothing is ever
 dropped, the threshold that would drop being behind a feature Chrome ships
 off. `runtime/codec_video_encode.c` is that half.
@@ -316,10 +316,10 @@ off. `runtime/codec_video_encode.c` is that half.
 A frame reaches libvpx as `VpxVideoEncoder::Encode` hands it over. One of
 another size, format or chroma stride is converted first by
 `VideoFrameConverter`'s rules as Chrome 153 rewrote them, ported in
-`runtime/video_convert.c`: libyuv's box filter for a change of size and no
-filter where only the sampling changes, NV12 split, I422 resampled, ten and
-twelve bits scaled at sixteen and either kept at ten or brought down to
-eight, and eight bits widened to ten for the ten bit profiles. An RGB frame
+`runtime/video_convert.c`. A change of size takes libyuv's box filter, and a
+change of sampling alone takes no filter. NV12 is split and I422 resampled.
+Ten and twelve bits are scaled at sixteen and either kept at ten or brought
+down to eight, and eight bits are widened to ten for the ten bit profiles. An RGB frame
 keeps its primaries, transfer and range and is converted under the YUV
 matrix they imply, BT.2020 for PQ, HLG or BT.2020 primaries, BT.601 for the
 SMPTE 170M and BT.470 ones and BT.709 otherwise, so an sRGB frame is BT.709
@@ -361,14 +361,61 @@ calling the same vendored libvpx with the same configuration, 150 frames at
 640 by 480 with identical output: 1.026 times the C loop's cycles for VP8 and
 1.021 for VP9, the difference being mostly the program generating its
 frames. The metadata and parameter arrays and a converted frame's memory are
-kept on the encoder and reused, as Chrome's frame pool reuses them. What
-remains between this and a page's encoder is libvpx itself, which is built
-here without the SSE2 and AVX2 kernels and the assembly Chrome selects at
-run time.
+kept on the encoder and reused, as Chrome's frame pool reuses them, and libvpx
+has Chrome's kernels, which the next section is.
 
 AV1 through libaom and H.264 through OpenH264 encode in a page and not here
 yet: `isConfigSupported` answers false for them and `configure` closes the
 encoder with `Encoder creation error.`
+
+## The codecs as Chrome builds them
+
+Each codec library is the revision Chrome's `DEPS` pins for the Stable
+release the gate asks, built with the configuration Chromium's own `BUILD.gn`
+gives it on each platform, kernels included. A kernel is a file of intrinsics
+or assembly for one instruction set, compiled for that set alone and reached
+only through the pointer the library's run-time dispatch chose for the CPU a
+program starts on, so a binary built here runs on any machine of its
+architecture and uses what that machine has.
+
+- libvpx is Chromium's `x64` configuration on x86-64, its MMX to AVX2
+  intrinsics and forty-four files of nasm assembly, and its `arm64-highbd`
+  one on arm64 Linux and macOS alike, NEON with the dotprod, i8mm, SVE and
+  SVE2 kernels beside it. WebAssembly takes the generic configuration, which
+  is C alone, as Chromium has no kernels for it either. `runtime/vendor/libvpx/
+  config/` holds the three.
+- libyuv builds its NEON rows with dotprod and i8mm, its SVE rows on every
+  arm64 target, and its SME ones on arm64 Linux, which are where Chromium's
+  `libyuv.gni` turns each on.
+- libopus keeps its x86 kernels, chosen at run time, and on arm64 takes its
+  NEON ones, presumed present as Chromium presumes them.
+
+nasm is the assembler libvpx's assembly is written for, and neither clang nor
+GNU as reads its syntax. Chromium builds its own from source as a host tool,
+and so does this compiler: `runtime/vendor/nasm` is nasm at the revision
+Chromium pins, built once per set of sources with the machine's clang into
+the cache the first time a build needs it, `crates/tsllvm/src/runtime/nasm.rs`.
+It runs from the runtime's root by each unit's name, which is the path its
+object records, so an object is the same bytes whichever extraction of the
+runtime assembled it.
+
+Kernels are not bitcode. Nothing calls one but a dispatch pointer, so the link
+has nothing to inline, and the link's code generator assembles inline
+assembly under the module's features rather than the function's, which
+libyuv's i8mm rows do not survive.
+
+libvpx's kernels are bit exact to its C, so the bytes are the same with them
+as without: `tests/media/encode_vpx.ts` is Chrome 154's bytes on x86-64, and
+an aarch64 build run under qemu as a Cortex-A72, a Neoverse N1 and a CPU with
+SVE2 and i8mm writes the same bytes on all three. They agree with x86-64 in
+every case but the frame scaled on its way in, where libyuv's NEON box filter
+rounds otherwise than its x86 one; a page on arm64 runs the same NEON, and the
+gate on an arm64 Mac, holding pages to the mac-arm64 Chrome for Testing, is
+where that is checked.
+
+What they are worth, measured as the encoder above is, 150 frames at 640 by
+480 with identical output: VP8 went from 4.05 to 1.15 billion cycles, 3.5
+times, and VP9 from 7.86 to 2.44, 3.2 times.
 
 ## Found in Chrome on the way
 
@@ -380,7 +427,8 @@ Here they are the widened 32-bit samples the label says.
 ## What is left
 
 H.264 decoding through the operating system's decoder; AV1 and H.264
-encoding through libaom and OpenH264; libvpx's and dav1d's SIMD kernels;
+encoding through libaom and OpenH264; dav1d's assembly and skcms's AVX2 and
+AVX-512 kernels;
 `ImageDecoder`; a `VideoFrame` imported into WebGPU and copied into a
 texture; the tone map an HDR frame's RGB
 copy needs; the media elements; capture; `MediaRecorder`; and the four media
