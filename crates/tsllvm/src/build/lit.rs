@@ -310,11 +310,113 @@ impl<'a> Builder<'a> {
     }
 
     fn record_shape(&mut self, record: &Operand, shape: u32) -> R<Operand> {
-        self.shape_from(shape, |b, field| {
+        // The record's keys are in the order its document wrote them, which
+        // is the order a layout that keeps one has to give back.
+        let order = match crate::infer::shape_log(self.a, shape) {
+            Some((_, words)) => {
+                let names = self.layout_names(shape);
+                let log = self.log_registers(words);
+                let listed = Ty::Array(Box::new(Ty::Str));
+                let keys = self.rt_call("ts_record_keys", vec![record.clone()], listed.clone(), Repr::F64);
+                let keys = self.into_temp(keys, listed, Repr::F64);
+                let base = keys.local().expect("`into_temp` answers a local");
+                self.each_index(&keys, |b, index| {
+                    let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
+                    let found = b.rt_call("ts_json_name_index", vec![names.clone(), key], Ty::Num, Repr::Int);
+                    let found = b.into_temp(found, Ty::Num, Repr::Int);
+                    let entry = b.into_temp(RValue::Binary(BinOp::Add, found, Operand::Const(Const::Int(1))), Ty::Num, Repr::Int);
+                    let ours = b.into_temp(RValue::Binary(BinOp::Ne, entry.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                    let (add, next) = (b.fresh(), b.fresh());
+                    b.terminate(Term::If { cond: ours, then: add, else_: next });
+                    b.start(add);
+                    b.log_append(&log, entry);
+                    b.terminate(Term::Goto(next));
+                    b.start(next);
+                    Ok(())
+                })?;
+                Some(log)
+            }
+            None => None,
+        };
+        self.shape_from(shape, order.as_deref(), |b, field| {
             let key = Operand::Const(Const::Str(b.intern(&field.name)));
             let load = b.dict_get(record.clone(), key, &Ty::Unknown, Ty::Unknown, Repr::F64);
             Ok((b.into_temp(load, Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64))
         })
+    }
+
+    /// A layout's names as the table `ts_json_read_key` and
+    /// `ts_json_name_index` read: each name's length in two bytes of seven
+    /// bits and then the name, in field order.
+    pub(in crate::build) fn layout_names(&mut self, shape: u32) -> Operand {
+        let mut table = String::new();
+        for field in &self.a.shapes[shape as usize].fields {
+            // The length of the name as the document spells it, which is its
+            // bytes in the program and not in the compiler: `ty::LONE`.
+            let length = crate::ty::wtf8(&field.name).0.len();
+            table.push(char::from((length >> 7) as u8));
+            table.push(char::from((length & 127) as u8));
+            table.push_str(&field.name);
+        }
+        Operand::Const(Const::Str(self.intern(&table)))
+    }
+
+    /// A list gathered while the run decided it, handed to the value being
+    /// made as the words of a spread whose every entry is its own field.
+    pub(in crate::build) fn gathered_log(
+        &mut self,
+        shape: u32,
+        log: &[LocalId],
+        spread: &mut Vec<(Operand, Vec<(u32, u32)>)>,
+    ) -> crate::mir::LogStep {
+        let first = spread.len() as u32;
+        let words = (log.len() - 1) as u32;
+        spread.extend(log[..log.len() - 1].iter().map(|w| (Operand::Copy(Place::Local(*w)), Vec::new())));
+        let fields = self.a.shapes[shape as usize].fields.len();
+        crate::mir::LogStep::Log { first, words, map: (1..=fields as u8).collect() }
+    }
+
+    /// The locals a list is gathered in while the run decides it: its words,
+    /// all nought, and the count of entries so far last.
+    pub(in crate::build) fn log_registers(&mut self, words: u32) -> Vec<LocalId> {
+        std::iter::repeat_with(|| {
+            let r = self.temp(Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(r), RValue::Use(Operand::Const(Const::Int(0)))));
+            r
+        })
+        .take(words as usize + 1)
+        .collect()
+    }
+
+    /// One more entry at the end of a list being gathered: the byte at the
+    /// count's position, which is a switch over the words where there is
+    /// more than one, since no local is indexed by a number the run decides.
+    pub(in crate::build) fn log_append(&mut self, log: &[LocalId], entry: Operand) {
+        let (words, count) = (&log[..log.len() - 1], log[log.len() - 1]);
+        let n = Operand::Copy(Place::Local(count));
+        let within = self.into_temp(RValue::Binary(BinOp::BitAnd, n.clone(), Operand::Const(Const::Int(3))), Ty::Num, Repr::Int);
+        let shift = self.into_temp(RValue::Binary(BinOp::Shl, within, Operand::Const(Const::Int(3))), Ty::Num, Repr::Int);
+        let byte = self.into_temp(RValue::Binary(BinOp::Shl, entry, shift), Ty::Num, Repr::Int);
+        let or_into = |b: &mut Self, w: LocalId| {
+            let with = b.into_temp(RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(w)), byte.clone()), Ty::Num, Repr::Int);
+            b.emit(StmtKind::Assign(Place::Local(w), RValue::Use(with)));
+        };
+        if let [only] = words {
+            or_into(self, *only);
+        } else {
+            let at = self.into_temp(RValue::Binary(BinOp::Shr, n.clone(), Operand::Const(Const::Int(2))), Ty::Num, Repr::Int);
+            let join = self.fresh();
+            let arms: Vec<(Const, BlockId)> = (0..words.len()).map(|w| (Const::Int(w as i64), self.fresh())).collect();
+            self.terminate(Term::Switch { scrutinee: at, arms: arms.clone(), default: join });
+            for (w, (_, block)) in arms.iter().enumerate() {
+                self.start(*block);
+                or_into(self, words[w]);
+                self.terminate(Term::Goto(join));
+            }
+            self.start(join);
+        }
+        let next = self.into_temp(RValue::Binary(BinOp::Add, n, Operand::Const(Const::Int(1))), Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(count), RValue::Use(next)));
     }
 
     /// An object of another type read into a layout: each of the layout's
@@ -322,7 +424,7 @@ impl<'a> Builder<'a> {
     /// `undefined` for one it has not.
     fn object_shape(&mut self, object: &Operand, from: &Ty, shape: u32) -> R<Operand> {
         let from = from.clone();
-        self.shape_from(shape, |b, field| {
+        self.shape_from(shape, None, |b, field| {
             match b.named_field_value(object, &from, &field.name, Span::default())? {
                 // A field held as the layout holds it is handed over as it
                 // is; one of another type goes through an `unknown` and is
@@ -353,7 +455,14 @@ impl<'a> Builder<'a> {
         got == want || (got.is_num() && want.is_num() && !got.is_opt() && !want.is_opt())
     }
 
-    fn shape_from(&mut self, shape: u32, mut read: impl FnMut(&mut Self, &crate::infer::Field) -> R<(Operand, Ty, Repr)>) -> R<Operand> {
+    /// A layout's value read field by field. `order` is the list gathered for
+    /// a layout that keeps one, where the source's order is the run's.
+    fn shape_from(
+        &mut self,
+        shape: u32,
+        order: Option<&[LocalId]>,
+        mut read: impl FnMut(&mut Self, &crate::infer::Field) -> R<(Operand, Ty, Repr)>,
+    ) -> R<Operand> {
         let Some(layout) = self.a.shapes.get(shape as usize).cloned() else {
             return err(self.file, self.span, "unknown object layout");
         };
@@ -403,12 +512,15 @@ impl<'a> Builder<'a> {
             };
             fields.push(value);
         }
-        let spread: Vec<(Operand, Vec<(u32, u32)>)> = words
+        let mut spread: Vec<(Operand, Vec<(u32, u32)>)> = words
             .iter()
             .zip(carried)
             .filter(|(_, pairs)| !pairs.is_empty())
             .map(|(word, pairs)| (Operand::Copy(Place::Local(*word)), pairs))
             .collect();
+        if let Some(log) = order {
+            present.log = Some(vec![self.gathered_log(shape, log, &mut spread)]);
+        }
         let object = RValue::Object { shape, fields, present, spread, on_stack: false };
         Ok(self.into_temp(object, self.a.shape_ty(shape), Repr::F64))
     }
@@ -523,6 +635,17 @@ impl<'a> Builder<'a> {
                 ));
             }
         }
+        if let Some((log, _)) = crate::infer::shape_log(self.a, idx) {
+            let Some(words) = self.known_log(idx, &present) else {
+                return err(self.file, o.span, "a literal whose order is the run's cannot be built into the caller's storage");
+            };
+            for (w, word) in words.into_iter().enumerate() {
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: slot, index: log + w as u32, owner: owner.clone() },
+                    RValue::Use(Operand::Const(Const::Int(word))),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -544,6 +667,9 @@ impl<'a> Builder<'a> {
         // A source whose values were made in more than one order: the copy
         // enumerates the way the source it was made from does.
         let mut order_from: Option<(LocalId, u32)> = None;
+        // The entries in the order they define properties, for a layout that
+        // keeps that order as a list of each value's own.
+        let mut steps: Vec<crate::mir::LogStep> = Vec::new();
         for (at_prop, prop) in o.properties.iter().enumerate() {
             // A spread is the source's fields read out one by one, because
             // both layouts are known here. Nothing enumerates at run time and
@@ -576,6 +702,7 @@ impl<'a> Builder<'a> {
                         let (rv, t, r) = self.convert(rv, t, r, &want.ty, want.repr);
                         values[at] = Some(self.materialise(rv, t, r));
                         written.set(at);
+                        steps.push(crate::mir::LogStep::Key(at as u32));
                     }
                     continue;
                 }
@@ -588,7 +715,9 @@ impl<'a> Builder<'a> {
                 let Some(base) = src.local() else {
                     return err(self.file, sp.span, "a spread source has to be in a local");
                 };
-                if crate::infer::shape_order_slot(self.a, si).is_some() {
+                if shape.ordered {
+                    self.spread_log(base, si, &shape, &mut steps, &mut spread);
+                } else if crate::infer::shape_order_slot(self.a, si).is_some() {
                     let known = self.a.spread_orders.get(&o.node_id()).is_some_and(|(at, orders)| {
                         *at as usize == at_prop && orders.len() == sshape.key_orders.len()
                     });
@@ -629,6 +758,7 @@ impl<'a> Builder<'a> {
             // to `Object.keys({ x: undefined })` and `{}` to `JSON.stringify`
             // of it, which are two different questions about the same slot.
             written.set(at);
+            steps.push(crate::mir::LogStep::Key(at as u32));
         }
 
         let mut fields = Vec::new();
@@ -639,6 +769,9 @@ impl<'a> Builder<'a> {
             });
         }
         written.order = self.literal_order(o.node_id(), idx);
+        if shape.ordered {
+            written.log = Some(steps);
+        }
         let object = RValue::Object { shape: idx, fields, present: written, spread, on_stack: false };
         let Some((from, source)) = order_from else {
             return Ok((object, ty, Repr::F64));
@@ -652,6 +785,92 @@ impl<'a> Builder<'a> {
         };
         self.carry_order(copy, idx, from, source, &orders);
         Ok((RValue::Use(made), ty, Repr::F64))
+    }
+
+    /// What a spread of a layout's value adds to the list an `ordered`
+    /// layout keeps: the source's own list where it keeps one, and otherwise
+    /// its properties in its order, each where the source has it. Anything
+    /// read off the source is read now, into the literal's `spread` words,
+    /// because the source may be released before the copy is made.
+    pub(in crate::build) fn spread_log(
+        &mut self,
+        base: LocalId,
+        source: u32,
+        target: &crate::infer::Shape,
+        steps: &mut Vec<crate::mir::LogStep>,
+        spread: &mut Vec<(Operand, Vec<(u32, u32)>)>,
+    ) {
+        use crate::mir::LogStep;
+        let sshape = self.a.shapes[source as usize].clone();
+        let into = |name: &str| target.fields.iter().position(|g| g.name == name);
+        let owner = FieldOwner::Shape(source);
+        if let Some((slot, words)) = crate::infer::shape_log(self.a, source) {
+            let first = spread.len() as u32;
+            for w in 0..words {
+                let word = self.into_temp(
+                    RValue::Load(Place::Field { base, index: slot + w, owner: owner.clone() }),
+                    Ty::Num,
+                    Repr::Int,
+                );
+                spread.push((word, Vec::new()));
+            }
+            let map = sshape.fields.iter().map(|f| into(&f.name).map_or(0, |at| at as u8 + 1)).collect();
+            steps.push(LogStep::Log { first, words, map });
+            return;
+        }
+        let presence = self.presence_of(&owner);
+        let mut loaded: HashMap<u32, u32> = HashMap::default();
+        for name in crate::build::json_key_order(&sshape) {
+            let Some(j) = sshape.fields.iter().position(|f| f.name == name) else { continue };
+            let Some(at) = into(&name) else { continue };
+            let Some(first) = presence.filter(|_| sshape.fields[j].may_be_absent()) else {
+                steps.push(LogStep::Key(at as u32));
+                continue;
+            };
+            let w = j as u32 / 32;
+            let word = match loaded.get(&w) {
+                Some(word) => *word,
+                None => {
+                    let bits = self.into_temp(
+                        RValue::Load(Place::Field { base, index: first + w, owner: owner.clone() }),
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    spread.push((bits, Vec::new()));
+                    let word = spread.len() as u32 - 1;
+                    loaded.insert(w, word);
+                    word
+                }
+            };
+            steps.push(LogStep::Carried { word, bit: j as u32 % 32, field: at as u32 });
+        }
+    }
+
+    /// The list an `ordered` layout's value starts with where every entry is
+    /// known while compiling, as the words it is stored in.
+    pub(in crate::build) fn known_log(&self, shape: u32, present: &crate::mir::Presence) -> Option<Vec<i64>> {
+        use crate::mir::LogStep;
+        let (_, words) = crate::infer::shape_log(self.a, shape)?;
+        let sh = &self.a.shapes[shape as usize];
+        let tracks = crate::infer::shape_presence_words(self.a, shape) != 0;
+        let steps: Vec<LogStep> = match &present.log {
+            Some(steps) => steps.clone(),
+            None => crate::build::json_key_order(sh)
+                .iter()
+                .filter_map(|name| sh.fields.iter().position(|f| &f.name == name))
+                .filter(|&i| !tracks || !sh.fields[i].may_be_absent() || present.word(i / 32) & (1u32 << (i % 32)) != 0)
+                .map(|i| LogStep::Key(i as u32))
+                .collect(),
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        for step in steps {
+            let LogStep::Key(k) = step else { return None };
+            if !bytes.contains(&(k as u8 + 1)) {
+                bytes.push(k as u8 + 1);
+            }
+        }
+        bytes.resize(4 * words as usize, 0);
+        Some(bytes.chunks(4).map(|c| i64::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect())
     }
 
     /// Sets which order a copy of a value was made in from the order the

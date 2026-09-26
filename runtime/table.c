@@ -5,10 +5,12 @@
 // cell measured in *display* columns, not bytes and not code points, so a CJK
 // ideograph counts two and a combining mark counts none.
 //
-// The compiler decides the columns, because it knows the shape of the rows: an
-// array of objects has the fields of that object, an array of anything else has
-// a single `Values` column, and a map has `Key` and `Values`. So this only
-// measures and draws.
+// The compiler decides the columns where the rows' type does: an array of
+// anything but objects has a single `Values` column, and a map has `Key` and
+// `Values`. An array of objects is node's own rule, every property any row has
+// in the order the rows first name them, because two values of one layout may
+// have different properties and define them in different orders; those cells
+// arrive by name and are placed when the table is drawn.
 #include "buf.h"
 #include "rt.h"
 #include "text.h"
@@ -30,6 +32,18 @@ static size_t ncols;
 // How many cells have been pushed into the row being built, so a row that ends
 // early is padded rather than shifting the ones after it.
 static size_t row_fill;
+// The rows begun, and the cells that name their column rather than fill the
+// next position: the names in the order first met, and each cell with its row
+// and its name's place among them.
+static size_t rows_begun;
+typedef struct {
+  size_t row, key;
+  Cell cell;
+} Named;
+static Cell *names;
+static size_t nnames, cnames;
+static Named *named;
+static size_t nnamed, cnamed;
 
 static void cells_push(size_t off, size_t len, size_t width) {
   if (ncells == ccells) {
@@ -87,6 +101,9 @@ void ts_table_begin(void) {
   ncells = 0;
   ncols = 0;
   row_fill = 0;
+  rows_begun = 0;
+  nnames = 0;
+  nnamed = 0;
 }
 
 // A column header. Every one is pushed before the first row, so their count is
@@ -106,6 +123,71 @@ void ts_table_row(void) {
     row_fill++;
   }
   row_fill = 0;
+  rows_begun++;
+}
+
+// A cell of the row being built under the property it came from, which is a
+// column of its own the first time any row names it.
+void ts_table_named(TsString *key, TsString *s) {
+  const char *k = ts_str_flatten(key);
+  size_t kn = (size_t)key->len;
+  size_t at = 0;
+  while (at < nnames && !(names[at].len == kn && memcmp(text.data + names[at].off, k, kn) == 0)) at++;
+  if (at == nnames) {
+    if (nnames == cnames) {
+      cnames = cnames ? cnames * 2 : 8;
+      Cell *grown = realloc(names, cnames * sizeof(Cell));
+      if (!grown) trap("out of memory building a table");
+      names = grown;
+    }
+    names[nnames].off = tsi_buf_put(&text, k, kn);
+    names[nnames].len = kn;
+    names[nnames].width = display_width(k, kn);
+    nnames++;
+  }
+  if (nnamed == cnamed) {
+    cnamed = cnamed ? cnamed * 2 : 32;
+    Named *grown = realloc(named, cnamed * sizeof(Named));
+    if (!grown) trap("out of memory building a table");
+    named = grown;
+  }
+  const char *d = ts_str_flatten(s);
+  size_t n = (size_t)s->len;
+  named[nnamed].row = rows_begun;
+  named[nnamed].key = at;
+  named[nnamed].cell.off = tsi_buf_put(&text, d, n);
+  named[nnamed].cell.len = n;
+  named[nnamed].cell.width = display_width(d, n);
+  nnamed++;
+}
+
+// The named cells placed: each row's positional cells and then one for every
+// name, the header's being the names, and an empty cell where a row has not
+// got the property.
+static void place_named(void) {
+  if (nnames == 0 || ncols == 0) return;
+  while (row_fill % ncols != 0) {
+    cells_push(0, 0, 0);
+    row_fill++;
+  }
+  size_t rows = ncells / ncols;
+  size_t wide = ncols + nnames;
+  Cell *placed = calloc(rows * wide, sizeof(Cell));
+  if (!placed) trap("out of memory building a table");
+  for (size_t r = 0; r < rows; r++) {
+    memcpy(&placed[r * wide], &cells[r * ncols], ncols * sizeof(Cell));
+  }
+  memcpy(&placed[ncols], names, nnames * sizeof(Cell));
+  for (size_t i = 0; i < nnamed; i++) {
+    if (named[i].row < rows) placed[named[i].row * wide + ncols + named[i].key] = named[i].cell;
+  }
+  free(cells);
+  cells = placed;
+  ncells = ccells = rows * wide;
+  ncols = wide;
+  row_fill = 0;
+  nnames = 0;
+  nnamed = 0;
 }
 
 // The row number, which node renders through `inspect` and which for a number
@@ -167,6 +249,7 @@ static void row(const Cell *c, const size_t *w) {
 }
 
 TsString *ts_table_end(void) {
+  place_named();
   if (ncols == 0) return ts_str_new_lit("");
   // The last row, padded the way `ts_table_row` pads the ones before it.
   while (row_fill % ncols != 0) {

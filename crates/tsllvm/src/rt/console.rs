@@ -53,6 +53,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_table_row", "void", &[], Flag::NOUNWIND),
     rt("ts_table_index", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_table_cell", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_table_named", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_table_end", "ptr", &[], Flag::NOUNWIND),
     // The rest of `console`. The group indentation is written by `begin`, so
     // these only move the counter; `count` and the timers keep a label table.

@@ -1024,8 +1024,14 @@ impl<'a> Infer<'a> {
         if self.a.cell_sum.is_some_and(|cell| *w == Ty::Sum(cell)) {
             return true;
         }
-        !matches!(w, Ty::Sum(_) | Ty::Unknown | Ty::Never | Ty::Void | Ty::Described)
-            && crate::ty::unknown_member_for(w).is_some()
+        let reads = !matches!(w, Ty::Sum(_) | Ty::Unknown | Ty::Never | Ty::Void | Ty::Described)
+            && crate::ty::unknown_member_for(w).is_some();
+        // Every layout the read builds keeps the order the value it is read
+        // out of has, which `settle_key_logs` gives it.
+        if reads && matches!(w, Ty::Shape(_) | Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_) | Ty::Union(_)) {
+            self.order_reads.borrow_mut().insert(want.clone());
+        }
+        reads
     }
 
     /// `compatible` without making a view: whether a value goes into the

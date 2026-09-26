@@ -674,6 +674,11 @@ impl<'a> Infer<'a> {
                 {
                     self.viewed.borrow_mut().insert(*shape);
                 }
+                if matches!(got.inner(), Ty::Unknown | Ty::Dict(_))
+                    && matches!(want.inner(), Ty::Shape(_) | Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_) | Ty::Union(_))
+                {
+                    self.order_reads.borrow_mut().insert(want.clone());
+                }
                 let narrowing = (matches!(got.inner(), Ty::Sum(_) | Ty::Unknown)
                     && (self.tagged_member_of(got.inner(), &want).is_some()
                         || (*got.inner() == Ty::Unknown && self.a.reads_from_unknown(&want))))

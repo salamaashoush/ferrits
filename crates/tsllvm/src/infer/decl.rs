@@ -5080,6 +5080,7 @@ impl<'a> Infer<'a> {
             key_conflict: false,
             null_proto,
             brands,
+            ordered: false,
         });
         self.shape_intern.insert(key, idx);
         if described {
@@ -5145,6 +5146,7 @@ impl<'a> Infer<'a> {
     /// is in each of them, less the names taken out.
     pub(super) fn note_rest_orders(&mut self, source: &Ty, rest: u32, named: &[String]) {
         let Ty::Shape(si) = source else { return };
+        self.order_edges.push((*si, rest));
         let orders = self.a.shapes[*si as usize].key_orders.clone();
         for order in orders {
             let left = order.into_iter().filter(|n| !named.contains(n)).collect();
@@ -9552,6 +9554,9 @@ impl<'a> Infer<'a> {
             // And the word saying which of its orders a value was made in.
             if sh.key_orders.len() > 1 {
                 words += 1;
+            }
+            if sh.ordered {
+                words += u64::from(crate::infer::log_words(sh.fields.len()));
             }
             if words != 0 {
                 size = size.div_ceil(4) * 4 + 4 * words;

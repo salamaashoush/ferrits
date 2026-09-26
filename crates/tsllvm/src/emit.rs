@@ -229,6 +229,9 @@ pub struct Emitter<'a> {
     /// Constants a body asked for while it was being written, which cannot go
     /// into the module text until that body is finished.
     pending_globals: Vec<String>,
+    /// The renaming each spread of an `ordered` layout's value hands its
+    /// list over through, by its bytes, each written once.
+    order_maps: HashMap<Vec<u8>, String>,
     /// Alias sets, one per distinct kind of location.
     tbaa: HashMap<String, u32>,
     /// Which `bigint` literals already have a slot, so one is declared once
@@ -414,6 +417,7 @@ impl<'a> Emitter<'a> {
             sql_cell_tags_written: false,
             unknown_tags_written: false,
             pending_globals: Vec::new(),
+            order_maps: HashMap::default(),
             tbaa: HashMap::default(),
             bigint_slots: std::collections::BTreeSet::new(),
             intl_slots: std::collections::BTreeSet::new(),
@@ -603,6 +607,9 @@ impl<'a> Emitter<'a> {
             fields.extend(std::iter::repeat_n("i32", words as usize));
             if crate::infer::shape_order_slot(self.a, i as u32).is_some() {
                 fields.push("i32");
+            }
+            if let Some((_, words)) = crate::infer::shape_log(self.a, i as u32) {
+                fields.extend(std::iter::repeat_n("i32", words as usize));
             }
             let _ = writeln!(m, "%S.{i} = type {{ {} }}", fields.join(", "));
         }
@@ -5730,6 +5737,7 @@ impl<'a> Emitter<'a> {
                 // ordinary `o.x = v` agree without any of them knowing about
                 // it. `delete` clears the same bit through `store_presence`.
                 self.mark_present(&obj, *index, owner);
+                self.forget_absent(&obj, *index, owner, v, ll);
                 if let FieldOwner::Tuple(shape) = owner
                     && let Some(fields) = self.a.shapes.get(*shape as usize).map(|s| s.fields.len())
                     && (*index as usize) < fields
@@ -6008,6 +6016,164 @@ impl<'a> Emitter<'a> {
         let set = self.t();
         self.line(format!("{set} = or i32 {cur}, {}", 1u32 << (index % 32)));
         self.line(format!("store i32 {set}, ptr {pp}"));
+        // A property written for the first time goes to the end of the
+        // order, which is the whole of what the list is for: the literal's
+        // order cannot say where a later one goes.
+        if let FieldOwner::Shape(shape) = owner
+            && let Some((slot, words)) = crate::infer::shape_log(self.a, *shape)
+        {
+            let was = self.t();
+            self.line(format!("{was} = and i32 {cur}, {}", 1u32 << (index % 32)));
+            let fresh = self.t();
+            self.line(format!("{fresh} = icmp eq i32 {was}, 0"));
+            let (add, done) = (self.cont_label(), self.cont_label());
+            self.line(format!("br i1 {fresh}, label %{add}, label %{done}"));
+            let _ = writeln!(self.body, "{add}:");
+            let log = self.t();
+            self.line(format!("{log} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
+            self.rt_used("ts_order_add");
+            self.line(format!("call void @ts_order_add(ptr {log}, i32 {}, i32 {})", words * 4, index + 1));
+            self.line(format!("br label %{done}"));
+            let _ = writeln!(self.body, "{done}:");
+        }
+    }
+
+    /// What a layout's own order says about a value built whole: each
+    /// property in the order the layout enumerates, where the value has it.
+    fn layout_log(&self, shape: u32, present: &crate::mir::Presence, spread: &[(Operand, Vec<(u32, u32)>)]) -> Vec<crate::mir::LogStep> {
+        use crate::mir::LogStep;
+        let sh = &self.a.shapes[shape as usize];
+        let tracks = crate::infer::shape_presence_words(self.a, shape) != 0;
+        let order = match sh.key_orders.get(present.order as usize) {
+            Some(order) if sh.key_orders.len() > 1 => order.clone(),
+            _ => crate::build::json_key_order(sh),
+        };
+        let mut steps = Vec::new();
+        for name in &order {
+            let Some(i) = sh.fields.iter().position(|f| &f.name == name) else { continue };
+            if !tracks || !sh.fields[i].may_be_absent() || present.word(i / 32) & (1u32 << (i % 32)) != 0 {
+                steps.push(LogStep::Key(i as u32));
+                continue;
+            }
+            for (at, (_, carried)) in spread.iter().enumerate() {
+                for (from, to) in carried {
+                    if *to as usize == i {
+                        steps.push(LogStep::Carried { word: at as u32, bit: *from, field: i as u32 });
+                    }
+                }
+            }
+        }
+        steps
+    }
+
+    /// The list an `ordered` layout's new value starts with. What the literal
+    /// knows is written as constants, and from the first entry that is the
+    /// run's to decide the rest go through the runtime, which keeps each
+    /// property where it first appeared.
+    fn write_log(&mut self, b: &Body, obj: &str, shape: u32, steps: &[crate::mir::LogStep], spread: &[(Operand, Vec<(u32, u32)>)]) {
+        use crate::mir::LogStep;
+        let Some((slot, words)) = crate::infer::shape_log(self.a, shape) else { return };
+        let cap = words * 4;
+        let mut known: Vec<u8> = Vec::new();
+        let mut rest = steps;
+        while let [LogStep::Key(k), tail @ ..] = rest {
+            let entry = (*k + 1) as u8;
+            if !known.contains(&entry) {
+                known.push(entry);
+            }
+            rest = tail;
+        }
+        known.resize(cap as usize, 0);
+        for w in 0..words {
+            let at = (4 * w) as usize;
+            let word = u32::from_le_bytes([known[at], known[at + 1], known[at + 2], known[at + 3]]);
+            let pp = self.t();
+            self.line(format!("{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {}", slot + w));
+            self.line(format!("store i32 {}, ptr {pp}", word as i32));
+        }
+        if rest.is_empty() {
+            return;
+        }
+        let log = self.t();
+        self.line(format!("{log} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
+        for step in rest {
+            match step {
+                LogStep::Key(k) => {
+                    self.rt_used("ts_order_add");
+                    self.line(format!("call void @ts_order_add(ptr {log}, i32 {cap}, i32 {})", k + 1));
+                }
+                LogStep::Carried { word, bit, field } => {
+                    let (wv, wll) = self.operand(b, &spread[*word as usize].0);
+                    let wv = self.coerce(&wv, &wll, "i32");
+                    let one = self.t();
+                    self.line(format!("{one} = lshr i32 {wv}, {bit}"));
+                    let has = self.t();
+                    self.line(format!("{has} = and i32 {one}, 1"));
+                    let entry = self.t();
+                    self.line(format!("{entry} = mul i32 {has}, {}", field + 1));
+                    self.rt_used("ts_order_add");
+                    self.line(format!("call void @ts_order_add(ptr {log}, i32 {cap}, i32 {entry})"));
+                }
+                LogStep::Log { first, words: n, map } => {
+                    let from = self.t();
+                    self.frame_allocas.push(format!("{from} = alloca [{n} x i32], align 4"));
+                    for j in 0..*n {
+                        let (wv, wll) = self.operand(b, &spread[(first + j) as usize].0);
+                        let wv = self.coerce(&wv, &wll, "i32");
+                        let pp = self.t();
+                        self.line(format!("{pp} = getelementptr inbounds [{n} x i32], ptr {from}, i32 0, i32 {j}"));
+                        self.line(format!("store i32 {wv}, ptr {pp}"));
+                    }
+                    let name = match self.order_maps.get(map) {
+                        Some(name) => name.clone(),
+                        None => {
+                            let name = format!("@ts.order.map.{}", self.order_maps.len());
+                            self.pending_globals.push(format!(
+                                "{name} = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+                                map.len(),
+                                escape(map)
+                            ));
+                            self.order_maps.insert(map.clone(), name.clone());
+                            name
+                        }
+                    };
+                    self.rt_used("ts_order_copy");
+                    self.line(format!(
+                        "call void @ts_order_copy(ptr {log}, i32 {cap}, ptr {from}, i32 {}, ptr {name})",
+                        n * 4
+                    ));
+                }
+            }
+        }
+    }
+
+    /// A presence word stored whole, which is what `delete` does: every
+    /// property it now says is absent comes out of the order too, so one put
+    /// back later goes to the end as node puts it.
+    fn forget_absent(&mut self, obj: &str, index: u32, owner: &FieldOwner, v: &str, ll: &str) {
+        let FieldOwner::Shape(shape) = owner else { return };
+        let Some((slot, words)) = crate::infer::shape_log(self.a, *shape) else { return };
+        let Some(first) = self.presence_slot(owner) else { return };
+        let presence = crate::infer::shape_presence_words(self.a, *shape);
+        if index < first || index >= first + presence {
+            return;
+        }
+        let word = index - first;
+        let optional = self.a.shapes[*shape as usize]
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| *i as u32 / 32 == word && f.may_be_absent())
+            .fold(0u32, |mask, (i, _)| mask | (1u32 << (i % 32)));
+        let bits = self.coerce(v, ll, "i32");
+        let absent = self.t();
+        self.line(format!("{absent} = xor i32 {bits}, -1"));
+        let mask = self.t();
+        self.line(format!("{mask} = and i32 {absent}, {}", optional as i32));
+        let log = self.t();
+        self.line(format!("{log} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
+        self.rt_used("ts_order_forget");
+        self.line(format!("call void @ts_order_forget(ptr {log}, i32 {}, i32 {}, i32 {mask})", words * 4, 32 * word));
     }
 
     /// Whether the field at this index can be absent, which is what having a
@@ -6649,6 +6815,13 @@ impl<'a> Emitter<'a> {
                     let pp = self.t();
                     self.line(format!("{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
                     self.line(format!("store i32 {}, ptr {pp}", present.order));
+                }
+                if crate::infer::shape_log(self.a, *shape).is_some() {
+                    let steps = match &present.log {
+                        Some(steps) => steps.clone(),
+                        None => self.layout_log(*shape, present, spread),
+                    };
+                    self.write_log(b, &obj, *shape, &steps, spread);
                 }
                 (obj, "ptr".into())
             }

@@ -1945,41 +1945,27 @@ impl<'a> Builder<'a> {
             let keys = self.into_temp(rv, arr_ty, Repr::F64);
             return self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false);
         }
+        // A layout's names are the ones the value has, in the order it
+        // defined them, which is `Object.keys`'s answer.
+        if let Ty::Shape(shape) = ot.inner() {
+            let keys = self.shape_keys(&subject, *shape, s.span)?;
+            return self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false);
+        }
         let names = self.enum_names(ot.inner(), s.span)?;
         let arr_ty = Ty::Array(Box::new(Ty::Str));
         let array = |b: &mut Self, names: &[String]| {
             let items = names.iter().map(|n| Operand::Const(Const::Str(b.intern(n)))).collect();
             RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false }
         };
-        // A layout values were made in more than one order of hands out the
-        // names in the order this one was.
-        if let Ty::Shape(shape) = ot.inner()
-            && crate::infer::shape_order_slot(self.a, *shape).is_some()
-            && let Some(base) = subject.local()
-        {
-            let keys = self.temp(arr_ty, Repr::F64);
-            self.each_key_order(base, *shape, |b, order| {
-                let rv = array(b, order);
-                b.emit(StmtKind::Assign(Place::Local(keys), rv));
-                Ok(())
-            })?;
-            return self.iterate_array(Operand::Copy(Place::Local(keys)), Ty::Str, &d.id, &s.body, s.span, false);
-        }
         let rv = array(self, &names);
         let keys = self.into_temp(rv, arr_ty, Repr::F64);
         self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false)
     }
 
-    /// The property names of a layout, in the order JavaScript enumerates
-    /// them, or why that order is not something the layout decides.
+    /// The property names of a class's instance, in the order JavaScript
+    /// enumerates them, or why that order is not something the class decides.
     fn enum_names(&self, ty: &Ty, span: Span) -> R<Vec<String>> {
         let (fields, keys) = match ty {
-            Ty::Shape(i) => {
-                let Some(sh) = self.a.shapes.get(*i as usize) else {
-                    return err(self.file, span, "unknown object layout");
-                };
-                (&sh.fields, sh.keys.clone())
-            }
             // A class declares its properties once and in one order, and a
             // base class's come first because that is the order the
             // constructors assign them in.

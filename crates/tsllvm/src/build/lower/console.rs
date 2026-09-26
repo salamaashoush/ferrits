@@ -902,7 +902,7 @@ impl<'a> Builder<'a> {
                 // The order is the one `Object.keys` answers in, which is the
                 // order the keys were written and not the layout order.
                 let owner = FieldOwner::Shape(sh);
-                self.each_key_order(base, sh, |b, order| b.inspect_fields(base, sh, &shape, &owner, order, depth))?;
+                self.each_key_order(base, sh, |b, order, _| b.inspect_fields(base, sh, &shape, &owner, order, depth))?;
                 call0(self, "ts_ins_end");
             }
             // A discriminated union prints as whichever member the layout
@@ -1698,10 +1698,10 @@ impl<'a> Builder<'a> {
 
     /// `console.table(rows)`.
     ///
-    /// node walks every row to find the union of their keys. Here the rows have
-    /// a type, so the header is a list of constants and the walk is a loop with
-    /// a fixed body: an array of a shape has that shape's columns, an array of
-    /// anything else has one `Values` column, and a map has `Key` and `Values`.
+    /// node walks every row to find the union of their keys. Where the rows
+    /// are not objects their type says the header, one `Values` column or a
+    /// map's `Key` and `Values`; rows of a layout hand each cell over under its
+    /// property's name, and the runtime keeps the names in the order met.
     fn console_table(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
         if c.arguments.len() > 1 {
             return err(
@@ -1746,35 +1746,16 @@ impl<'a> Builder<'a> {
 
         // What each row contributes past the index.
         enum Row {
-            Fields(u32, Vec<String>),
+            Fields(u32),
             Value,
             Pair,
         }
         let plan = match &inner {
             Ty::Array(elem) => match elem.inner() {
-                Ty::Shape(sh) => {
-                    let shape = match self.a.shapes.get(*sh as usize) {
-                        Some(s) => s.clone(),
-                        None => return err(self.file, c.span, "unknown object layout"),
-                    };
-                    // The columns are the rows' properties in the order they
-                    // are first met, which for rows made in more than one
-                    // order is known only as the table is walked.
-                    if shape.key_orders.len() > 1 {
-                        return err(
-                            self.file,
-                            c.span,
-                            "`console.table` over rows whose layout was made in more than one property \
-                             order is not built: the columns are in the order the rows first name them",
-                        );
-                    }
-                    let order: Vec<String> = if shape.keys.is_empty() {
-                        shape.fields.iter().map(|f| f.name.clone()).collect()
-                    } else {
-                        shape.keys
-                    };
-                    Row::Fields(*sh, order)
-                }
+                // The columns are the rows' properties in the order they are
+                // first met, which two rows of one layout may answer
+                // differently, so each cell goes to the runtime by name.
+                Ty::Shape(sh) => Row::Fields(*sh),
                 _ => Row::Value,
             },
             Ty::Map(..) => Row::Pair,
@@ -1837,11 +1818,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: any, then: with_cols, else_: after_cols });
         self.start(with_cols);
         match &plan {
-            Row::Fields(_, order) => {
-                for name in order.clone() {
-                    col(self, &name);
-                }
-            }
+            Row::Fields(_) => {}
             Row::Value => col(self, "Values"),
             Row::Pair => {
                 col(self, "Key");
@@ -1887,25 +1864,40 @@ impl<'a> Builder<'a> {
             kr,
         );
         match &plan {
-            Row::Fields(sh, order) => {
-                let shape = self.a.shapes[*sh as usize].clone();
-                for name in order {
-                    let Some((i, f)) = shape.field(name) else { continue };
-                    let (fty, frepr) = (f.ty.clone(), f.repr);
-                    let Some(eb) = elem.local() else {
-                        return err(self.file, c.span, "this row cannot be tabulated yet");
-                    };
-                    let fv = self.into_temp(
-                        RValue::Load(Place::Field {
-                            base: eb,
-                            index: i as u32,
-                            owner: FieldOwner::Shape(*sh),
-                        }),
-                        fty.clone(),
-                        frepr,
-                    );
-                    self.table_cell(fv, &fty, frepr)?;
-                }
+            Row::Fields(sh) => {
+                let (sh, shape) = (*sh, self.a.shapes[*sh as usize].clone());
+                let Some(eb) = elem.local() else {
+                    return err(self.file, c.span, "this row cannot be tabulated yet");
+                };
+                let owner = FieldOwner::Shape(sh);
+                self.each_key_order(eb, sh, |b, keys, _| {
+                    for name in keys {
+                        let Some((i, f)) = shape.field(name) else { continue };
+                        let (fty, frepr) = (f.ty.clone(), f.repr);
+                        let join = b.is_present(eb, &owner, i as u32).map(|cond| {
+                            let (there, join) = (b.fresh(), b.fresh());
+                            b.terminate(Term::If { cond, then: there, else_: join });
+                            b.start(there);
+                            join
+                        });
+                        let fv = b.into_temp(
+                            RValue::Load(Place::Field { base: eb, index: i as u32, owner: owner.clone() }),
+                            fty.clone(),
+                            frepr,
+                        );
+                        b.ins_one(fv, &fty, frepr, 2)?;
+                        let built = b.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
+                        let sv = b.materialise(built, Ty::Str, Repr::F64);
+                        let key = Operand::Const(Const::Str(b.intern(name)));
+                        let rv = b.rt_call("ts_table_named", vec![key, sv], Ty::Void, Repr::Int);
+                        b.emit(StmtKind::Eval(rv));
+                        if let Some(join) = join {
+                            b.terminate(Term::Goto(join));
+                            b.start(join);
+                        }
+                    }
+                    Ok(())
+                })?;
             }
             Row::Value => self.table_cell(elem, &kt, kr)?,
             Row::Pair => {

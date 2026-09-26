@@ -40,6 +40,7 @@ impl<'a> Builder<'a> {
             layout_readers: HashMap::default(),
             json_reviver: None,
             described_inspectors: HashMap::default(),
+            json_described: None,
             format_writers: HashMap::default(),
             fn_meta: std::collections::BTreeMap::new(),
             fn_meta_used: false,
@@ -591,19 +592,27 @@ impl<'a> Builder<'a> {
     /// Runs `visit` once for each order values of a layout were made in,
     /// under a switch on the word saying which this value was. A layout made
     /// in one order, nearly every one, is one visit and no switch.
+    ///
+    /// An `ordered` layout's value is walked in the order its list gives,
+    /// one property to a visit, and `whole` is false for each of those: the
+    /// visit is then one step of a loop and not the object from its start.
     pub(in crate::build) fn each_key_order(
         &mut self,
         base: LocalId,
         shape: u32,
-        mut visit: impl FnMut(&mut Self, &[String]) -> R<()>,
+        mut visit: impl FnMut(&mut Self, &[String], bool) -> R<()>,
     ) -> R<()> {
         let Some(sh) = self.a.shapes.get(shape as usize) else {
             return err(self.file, self.span, "unknown object layout");
         };
+        if sh.ordered {
+            let names: Vec<String> = sh.fields.iter().map(|f| f.name.clone()).collect();
+            return self.each_logged_key(base, shape, |b, i| visit(b, std::slice::from_ref(&names[i as usize]), false));
+        }
         let slot = crate::infer::shape_order_slot(self.a, shape);
         let (Some(slot), orders) = (slot, sh.key_orders.clone()) else {
             let order = crate::build::json_key_order(sh);
-            return visit(self, &order);
+            return visit(self, &order, true);
         };
         let which = self.into_temp(
             RValue::Load(Place::Field { base, index: slot, owner: FieldOwner::Shape(shape) }),
@@ -616,10 +625,83 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Switch { scrutinee: which, arms, default: blocks[0] });
         for (order, block) in orders.iter().zip(blocks) {
             self.start(block);
-            visit(self, order)?;
+            visit(self, order, true)?;
             self.terminate(Term::Goto(join));
         }
         self.start(join);
+        Ok(())
+    }
+
+    /// Runs `visit` for each property an `ordered` layout's value has, by its
+    /// field, in the order the value defined them.
+    ///
+    /// The list is read into locals a word at a time and shifted down a byte
+    /// a turn, so the entry is always the low byte of the first and nothing
+    /// indexes the object at a position only the run knows. A property is a
+    /// switch arm, and the first nought ends it.
+    pub(in crate::build) fn each_logged_key(
+        &mut self,
+        base: LocalId,
+        shape: u32,
+        mut visit: impl FnMut(&mut Self, u32) -> R<()>,
+    ) -> R<()> {
+        let Some((slot, words)) = crate::infer::shape_log(self.a, shape) else {
+            return err(self.file, self.span, "this layout keeps no order of its own");
+        };
+        let fields = self.a.shapes[shape as usize].fields.len();
+        let owner = FieldOwner::Shape(shape);
+        let regs: Vec<LocalId> = (0..words)
+            .map(|w| {
+                let r = self.temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(
+                    Place::Local(r),
+                    RValue::Load(Place::Field { base, index: slot + w, owner: owner.clone() }),
+                ));
+                r
+            })
+            .collect();
+        let (head, body, next, done) = (self.fresh(), self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let entry = self.into_temp(
+            RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(regs[0])), Operand::Const(Const::Int(255))),
+            Ty::Num,
+            Repr::Int,
+        );
+        let more = self.into_temp(RValue::Binary(BinOp::Ne, entry.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: more, then: body, else_: done });
+        self.start(body);
+        let arms: Vec<(Const, BlockId)> = (0..fields).map(|i| (Const::Int(i as i64 + 1), self.fresh())).collect();
+        self.terminate(Term::Switch { scrutinee: entry, arms: arms.clone(), default: next });
+        for (i, (_, block)) in arms.iter().enumerate() {
+            self.start(*block);
+            visit(self, i as u32)?;
+            self.terminate(Term::Goto(next));
+        }
+        self.start(next);
+        for w in 0..regs.len() {
+            let down = self.into_temp(
+                RValue::Binary(BinOp::UShr, Operand::Copy(Place::Local(regs[w])), Operand::Const(Const::Int(8))),
+                Ty::Num,
+                Repr::Int,
+            );
+            let kept = self.into_temp(RValue::Binary(BinOp::BitAnd, down, Operand::Const(Const::Int(0xFF_FFFF))), Ty::Num, Repr::Int);
+            let value = match regs.get(w + 1) {
+                Some(up) => {
+                    let low = self.into_temp(
+                        RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(*up)), Operand::Const(Const::Int(255))),
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    let top = self.into_temp(RValue::Binary(BinOp::Shl, low, Operand::Const(Const::Int(24))), Ty::Num, Repr::Int);
+                    RValue::Binary(BinOp::BitOr, kept, top)
+                }
+                None => RValue::Use(kept),
+            };
+            self.emit(StmtKind::Assign(Place::Local(regs[w]), value));
+        }
+        self.terminate(Term::Goto(head));
+        self.start(done);
         Ok(())
     }
 

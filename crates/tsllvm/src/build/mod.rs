@@ -411,6 +411,8 @@ pub struct Builder<'a> {
     /// an `unknown` or the document `JSON.parse` is given.
     layout_readers: HashMap<(u32, bool), String>,
     described_inspectors: HashMap<(Ty, Option<u32>, u32, bool), String>,
+    /// The writer `ts_json_unknown` hands a described box to, emitted once.
+    json_described: Option<String>,
     /// For each type a runtime format meets, the function that writes a value
     /// of it by the placeholder it met, so the placeholders' conversions are
     /// emitted once a type rather than once an argument.
@@ -689,7 +691,7 @@ fn is_bitwise(op: BinOp) -> bool {
 
 use crate::ty::json_quoted;
 
-pub(in crate::build) fn json_key_order(sh: &crate::infer::Shape) -> Vec<String> {
+pub(crate) fn json_key_order(sh: &crate::infer::Shape) -> Vec<String> {
     if sh.keys.is_empty() {
         return sh.fields.iter().map(|f| f.name.clone()).collect();
     }

@@ -302,8 +302,8 @@ impl<'a> Builder<'a> {
                 // while every property before it is certain to have been
                 // written. The first optional one ends that, because whether
                 // the next is the first in the object then depends on the run.
-                self.each_key_order(base, *idx, |b, keys| {
-                    let mut lead = b.json_compact.then_some("");
+                self.each_key_order(base, *idx, |b, keys, whole| {
+                    let mut lead = (whole && b.json_compact).then_some("");
                     for name in keys {
                         let Some(i) = sh.fields.iter().position(|f| &f.name == name) else { continue };
                         let f = sh.fields[i].clone();
@@ -328,12 +328,13 @@ impl<'a> Builder<'a> {
             // with the explicit stack walks it unchanged. What it is not is
             // `unknown`, and the described box is the whole of the difference.
             Ty::Unknown | Ty::Any => {
-                let call = self.rt_call("ts_json_unknown", vec![w.clone(), v], Ty::Void, Repr::Int);
+                let described = self.json_described_writer(span)?;
+                let call = self.rt_call("ts_json_unknown", vec![w.clone(), v, described], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(call));
                 return Ok(());
             }
             Ty::Sum(i) if self.a.cell_sum == Some(*i) => {
-                let call = self.rt_call("ts_json_unknown", vec![w.clone(), v], Ty::Void, Repr::Int);
+                let call = self.rt_call("ts_json_unknown", vec![w.clone(), v, Operand::Const(Const::Null)], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(call));
                 return Ok(());
             }
@@ -894,6 +895,65 @@ struct Spacing {
     num: Operand,
     text: Operand,
     compact: bool,
+}
+
+impl<'a> Builder<'a> {
+    /// The function the runtime's walk of an `unknown` calls for a described
+    /// box, which holds a value of a type the program boxed: a switch over
+    /// those types, each written as `JSON.stringify` of one is. Null where the
+    /// program boxes nothing the writer can write, and the walk then stops the
+    /// program by name as it always did.
+    pub(in crate::build) fn json_described_writer(&mut self, span: Span) -> R<Operand> {
+        let types = self.a.json_described.clone();
+        if types.is_empty() {
+            return Ok(Operand::Const(Const::Null));
+        }
+        if let Some(name) = &self.json_described {
+            return Ok(Operand::Const(Const::FnRef(name.clone())));
+        }
+        let name = "ts.json.described".to_string();
+        self.json_described = Some(name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        let w = self.body.new_local(Ty::Undef, Repr::F64, None);
+        self.body.params.push(w);
+        let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.push(value);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        // The writer's own state decides every separator here, since this is
+        // reached from inside a walk this body cannot see the start of.
+        let compact = std::mem::replace(&mut self.json_compact, false);
+        let built = (|| -> R<()> {
+            let (w, value) = (Operand::Copy(Place::Local(w)), Operand::Copy(Place::Local(value)));
+            let join = self.fresh();
+            let tag = self.desc_tag(&Ty::Unknown);
+            for ty in types {
+                let test = RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag };
+                let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                let (found, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond, then: found, else_: next });
+                self.start(found);
+                let raw = RValue::SumGet { value: value.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
+                let raw = self.into_temp(raw, ty.clone(), Repr::F64);
+                self.json_write(&w, raw, &ty, Repr::F64, span)?;
+                self.terminate(Term::Goto(join));
+                self.start(next);
+            }
+            let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            Ok(())
+        })();
+        self.json_compact = compact;
+        self.terminate(Term::Return(None));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(Operand::Const(Const::FnRef(name)))
+    }
 }
 
 /// Nullish assertions keep their operand's sentinel, so even a field narrowed

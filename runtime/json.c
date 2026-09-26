@@ -2115,6 +2115,19 @@ static inline int64_t json_name_len(const unsigned char *at) {
 // writes rather than a table of strings to build at startup. `hint` is the index after the last one read, tried first: a
 // document lists its properties in the order its writer did, and that is
 // usually the order the type does, so the common name costs one comparison.
+// Which of a layout's names, in the table `ts_json_read_key` reads, a
+// record's key is, or -1: what reading a record into a layout that keeps its
+// properties' order goes by, the record's keys being in the order it wants.
+int32_t ts_json_name_index(TsString *names, TsString *key) {
+  const unsigned char *table = (const unsigned char *)tsi_bytes(names);
+  const unsigned char *stop = table + names->len;
+  const unsigned char *at = table;
+  for (int32_t i = 0; at < stop; i++, at += 2 + json_name_len(at)) {
+    if (json_name_len(at) == key->len && memcmp(at + 2, tsi_bytes(key), (size_t)key->len) == 0) return i;
+  }
+  return -1;
+}
+
 int32_t ts_json_read_key(void *h, TsString *names, int32_t first, int32_t hint) {
   JsonR *r = h;
   for (;;) {
@@ -2276,7 +2289,7 @@ typedef struct {
 // number, which is how a runtime-built array of doubles says so.
 static int32_t slots_hold(const TsElemOps *ops) { return ops ? ops->any : TSI_ANY_F64; }
 
-void ts_json_unknown(void *w, void *v) {
+void ts_json_unknown(void *w, void *v, void (*described)(void *w, void *v)) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_unknown` needs "
          "`Flag::UNKNOWN` in `crates/tsllvm/src/rt/json.rs`");
@@ -2332,6 +2345,8 @@ void ts_json_unknown(void *w, void *v) {
       ts_json_num(w, d);
     } else if (slot == TSI_UNK_BOOL) {
       ts_json_bool(w, any == TSI_ANY_UNKNOWN ? bare == tsi_unknown_true : word != 0);
+    } else if (slot == TSI_UNK_DESC && described) {
+      described(w, v);
     } else if (slot == TSI_UNK_DESC) {
       if (st != small) free(st);
       ts_unknown_opaque();

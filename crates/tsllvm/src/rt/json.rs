@@ -73,6 +73,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_json_read_arr_next", "i32", &["ptr"], Flag::NONE),
     rt("ts_json_read_name", "ptr", &["ptr", "i32"], Flag::NONE),
     rt("ts_json_read_key", "i32", &["ptr", "ptr", "i32", "i32"], Flag::NONE),
+    rt("ts_json_name_index", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_json_read_kind", "i32", &["ptr"], Flag::NONE),
     rt("ts_json_read_tag", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_json_read_tag_num", "double", &["ptr", "ptr"], Flag::NONE),
@@ -83,5 +84,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // the layout being known there; an `unknown` holds an array of them and a
     // record of them, so the walk has no end at compile time and is a loop at
     // run time instead.
-    rt("ts_json_unknown", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    // The third is the writer the builder emits for a described box, which
+    // runs the program's own code and so may throw.
+    rt("ts_json_unknown", "void", &["ptr", "ptr", "ptr"], Flag::UNKNOWN),
 ];

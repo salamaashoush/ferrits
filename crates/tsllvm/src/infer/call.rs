@@ -873,7 +873,7 @@ impl<'a> Infer<'a> {
     /// What the standard defines is what is written, `{}` for a `Map` and a
     /// function left out included, node doing the same. What is left here is
     /// a type nothing has a writer for yet.
-    fn json_unwritable(&self, t: &Ty, seen: &mut Vec<u32>) -> Option<String> {
+    pub(super) fn json_unwritable(&self, t: &Ty, seen: &mut Vec<u32>) -> Option<String> {
         match t.inner() {
             Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)
             | Ty::Null | Ty::Undef | Ty::TypedArray(_) | Ty::RawJson => None,
@@ -947,13 +947,22 @@ impl<'a> Infer<'a> {
                 if inner == Ty::Unknown || Some(&inner) == self.a.cell_sum.map(Ty::Sum).as_ref() {
                     return None;
                 }
-                if members.iter().any(|m| Self::mentions(m, &inner)) {
+                // A sum reached again through another is made of itself as
+                // surely as one naming itself, and the walk has no end either.
+                let mark = match inner {
+                    Ty::Sum(i) => u32::MAX / 2 - i,
+                    _ => u32::MAX / 2,
+                };
+                if members.iter().any(|m| Self::mentions(m, &inner)) || seen.contains(&mark) {
                     return Some(format!(
                         "`JSON.stringify` of a `{inner}` needs a writer that calls itself, \
                          because a `{inner}` may hold another one; narrow it first"
                     ));
                 }
-                members.iter().find_map(|m| self.json_unwritable(m, seen))
+                seen.push(mark);
+                let found = members.iter().find_map(|m| self.json_unwritable(m, seen));
+                seen.pop();
+                found
             }
             // A `Date` has a `toJSON`, so the standard does *not* make it
             // `{}`: `JSON.stringify(new Date(0))` is the ISO string in every

@@ -1178,51 +1178,58 @@ impl<'a> Builder<'a> {
                     let rv = self.dict_new(&vty, want.clone());
                     self.into_temp(rv, want.clone(), Repr::F64)
                 };
-                for (index, f) in shape.fields.iter().enumerate() {
-                    let base = match src.place() {
-                        Some(Place::Local(l)) => *l,
-                        _ => break,
-                    };
-                    // A layout has a slot for an optional property whether or
-                    // not one was written, and JavaScript lists only the ones
-                    // that were: writing every slot in made `Object.keys` of
-                    // the record one longer than node's. The presence word is
-                    // what knows, and it is a run-time question, so the insert
-                    // is under it.
-                    let guard = self.is_present(base, &owner, index as u32);
-                    let done = guard.as_ref().map(|cond| {
-                        let yes = self.fresh();
-                        let join = self.fresh();
-                        self.terminate(Term::If {
-                            cond: cond.clone(),
-                            then: yes,
-                            else_: join,
+                let Some(Place::Local(base)) = src.place().cloned() else {
+                    return (RValue::Use(d), want.clone(), Repr::F64);
+                };
+                // In the order the value defined its properties, which is the
+                // record's order from then on.
+                self.each_key_order(base, *i, |b, keys, _| {
+                    for name in keys {
+                        let Some(index) = shape.fields.iter().position(|f| &f.name == name) else { continue };
+                        let f = &shape.fields[index];
+                        // A layout has a slot for an optional property whether or
+                        // not one was written, and JavaScript lists only the ones
+                        // that were: writing every slot in made `Object.keys` of
+                        // the record one longer than node's. The presence word is
+                        // what knows, and it is a run-time question, so the insert
+                        // is under it.
+                        let guard = b.is_present(base, &owner, index as u32);
+                        let done = guard.as_ref().map(|cond| {
+                            let yes = b.fresh();
+                            let join = b.fresh();
+                            b.terminate(Term::If {
+                                cond: cond.clone(),
+                                then: yes,
+                                else_: join,
+                            });
+                            b.start(yes);
+                            join
                         });
-                        self.start(yes);
-                        join
-                    });
-                    let read = RValue::Load(Place::Field {
-                        base,
-                        index: index as u32,
-                        owner: owner.clone(),
-                    });
-                    let fr = f.repr;
-                    let val = self.into_temp(read, f.ty.clone(), fr);
-                    let (crv, ct, cr) = self.convert(
-                        RValue::Use(val),
-                        f.ty.clone(),
-                        fr,
-                        &vty,
-                        Repr::F64,
-                    );
-                    let val = self.materialise(crv, ct, cr);
-                    let key = Operand::Const(Const::Str(self.intern(&f.name)));
-                    self.dict_set(d.clone(), key, val);
-                    if let Some(join) = done {
-                        self.terminate(Term::Goto(join));
-                        self.start(join);
+                        let read = RValue::Load(Place::Field {
+                            base,
+                            index: index as u32,
+                            owner: owner.clone(),
+                        });
+                        let fr = f.repr;
+                        let val = b.into_temp(read, f.ty.clone(), fr);
+                        let (crv, ct, cr) = b.convert(
+                            RValue::Use(val),
+                            f.ty.clone(),
+                            fr,
+                            &vty,
+                            Repr::F64,
+                        );
+                        let val = b.materialise(crv, ct, cr);
+                        let key = Operand::Const(Const::Str(b.intern(&f.name)));
+                        b.dict_set(d.clone(), key, val);
+                        if let Some(join) = done {
+                            b.terminate(Term::Goto(join));
+                            b.start(join);
+                        }
                     }
-                }
+                    Ok(())
+                })
+                .unwrap_or_else(|_| unreachable!("a layout the analysis holds has an order to walk"));
                 (RValue::Use(d), want.clone(), Repr::F64)
             }
             (Ty::Class(_), Ty::Class(_)) => (rv, want.clone(), wr),

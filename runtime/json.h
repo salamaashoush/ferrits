@@ -76,7 +76,7 @@ void *ts_json_parse(TsString *text);
 // `JSON.stringify` of one. The compiler walks every other type where the call
 // is, the layout being known there; an `unknown` is made of itself, so the
 // walk has to be a loop at run time and this is it.
-void ts_json_unknown(void *w, void *v);
+void ts_json_unknown(void *w, void *v, void (*described)(void *w, void *v));
 
 // `JSON.parse` that answers rather than raises, for `res.json()`, which
 // rejects where the global throws. NULL where the document does not parse,

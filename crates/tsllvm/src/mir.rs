@@ -1259,11 +1259,34 @@ pub struct Presence {
     /// Which of its layout's property orders the value was made in, for a
     /// layout values were made in more than one order of.
     pub order: u32,
+    /// How an `ordered` layout's list of its properties is written, for a
+    /// literal whose entries decide it; `None` lists them in the layout's own
+    /// order, each where the object has it.
+    pub log: Option<Vec<LogStep>>,
+}
+
+/// One entry of a literal, as it adds to the order an `ordered` layout keeps.
+///
+/// Whatever an entry reads at run time is a word in the literal's `spread`,
+/// named by its index there, because the object it came from may already be
+/// released by the time this one is made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogStep {
+    /// A property the literal writes, by its field.
+    Key(u32),
+    /// A property a spread hands over where the source has it: bit `bit` of
+    /// the word `spread[word]`.
+    Carried { word: u32, bit: u32, field: u32 },
+    /// Another object's list, as the words `spread[first..first + words]`,
+    /// each entry renamed by `map`: the source's field is the index, this
+    /// layout's entry is the byte, and nought is a property this layout has
+    /// not got.
+    Log { first: u32, words: u32, map: Vec<u8> },
 }
 
 impl Presence {
     pub fn all() -> Self {
-        Presence { all: true, words: Vec::new(), order: 0 }
+        Presence { all: true, words: Vec::new(), order: 0, log: None }
     }
 
     pub fn set(&mut self, index: usize) {
@@ -1285,7 +1308,7 @@ impl Presence {
 /// field I built" says the same of a wider layout.
 impl From<u32> for Presence {
     fn from(mask: u32) -> Self {
-        if mask == u32::MAX { Presence::all() } else { Presence { all: false, words: vec![mask], order: 0 } }
+        if mask == u32::MAX { Presence::all() } else { Presence { all: false, words: vec![mask], order: 0, log: None } }
     }
 }
 

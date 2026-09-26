@@ -185,7 +185,7 @@ impl<'a> Builder<'a> {
                     Ty::Shape(i) => {
                         let shape = self.a.shapes[*i as usize].clone();
                         let owner = FieldOwner::Shape(*i);
-                        self.each_key_order(base, *i, |b, keys| {
+                        self.each_key_order(base, *i, |b, keys, _| {
                             let ordered: Vec<_> = keys.iter()
                                 .filter_map(|name| shape.fields.iter().position(|f| &f.name == name))
                                 .map(|at| (at as u32, shape.fields[at].clone())).collect();
@@ -480,7 +480,8 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(done));
             self.start(plain);
         }
-        let call = self.rt_call("ts_json_unknown", vec![w, held], Ty::Void, Repr::Int);
+        let described = self.json_described_writer(self.span)?;
+        let call = self.rt_call("ts_json_unknown", vec![w, held, described], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(call));
         self.terminate(Term::Goto(done));
 

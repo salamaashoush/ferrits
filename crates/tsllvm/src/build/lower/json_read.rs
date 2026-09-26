@@ -294,6 +294,18 @@ impl<'a> Builder<'a> {
                         None => zero_of(&field.ty, field.repr),
                     });
                 }
+                if self.a.shapes[*shape as usize].ordered {
+                    let mut steps = Vec::new();
+                    for (name, _) in members {
+                        if let Some(at) = layout.iter().position(|f| &f.name == name) {
+                            let step = crate::mir::LogStep::Key(at as u32);
+                            if !steps.contains(&step) {
+                                steps.push(step);
+                            }
+                        }
+                    }
+                    present.log = Some(steps);
+                }
                 (RValue::Object { shape: *shape, fields, present, spread: Vec::new(), on_stack: false }, inner.clone(), Repr::F64)
             }
             _ => return err(self.file, self.span, "this document is not the type it is read at"),
@@ -633,16 +645,10 @@ impl<'a> Builder<'a> {
     /// table and the value is read by the code for that field's type.
     pub(in crate::build) fn json_read_layout(&mut self, cursor: &Operand, shape: u32) -> R<()> {
         let layout = self.a.shapes[shape as usize].fields.clone();
-        let mut table = String::new();
-        for field in &layout {
-            // The length of the name as the document spells it, which is its
-            // bytes in the program and not in the compiler: `ty::LONE`.
-            let length = crate::ty::wtf8(&field.name).0.len();
-            table.push(char::from((length >> 7) as u8));
-            table.push(char::from((length & 127) as u8));
-            table.push_str(&field.name);
-        }
-        let names = Operand::Const(Const::Str(self.intern(&table)));
+        let names = self.layout_names(shape);
+        // The document's order, for a layout that keeps one: a name the
+        // document repeats keeps the place it first had.
+        let log = crate::infer::shape_log(self.a, shape).map(|(_, words)| self.log_registers(words));
         let mut slots = Vec::with_capacity(layout.len());
         for field in &layout {
             let slot = self.temp(field.ty.clone(), field.repr);
@@ -664,6 +670,17 @@ impl<'a> Builder<'a> {
             self.start(*block);
             let value = self.json_read(cursor, &field.ty, field.repr)?;
             self.emit(StmtKind::Assign(Place::Local(slots[at]), RValue::Use(value)));
+            if let Some(log) = &log {
+                let had = self.into_temp(RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(seen)),
+                    Operand::Const(Const::Int(1i64 << at))), Ty::Num, Repr::Int);
+                let fresh = self.into_temp(RValue::Binary(BinOp::Eq, had, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                let (add, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: fresh, then: add, else_: next });
+                self.start(add);
+                self.log_append(log, Operand::Const(Const::Int(at as i64 + 1)));
+                self.terminate(Term::Goto(next));
+                self.start(next);
+            }
             let with = self.into_temp(RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(seen)),
                 Operand::Const(Const::Int(1i64 << at))), Ty::Num, Repr::Int);
             self.emit(StmtKind::Assign(Place::Local(seen), RValue::Use(with)));
@@ -702,6 +719,9 @@ impl<'a> Builder<'a> {
                     Operand::Const(Const::Int(0xFFFF_FFFF))), Ty::Num, Repr::Int);
                 spread.push((half, pairs));
             }
+        }
+        if let Some(log) = &log {
+            present.log = Some(vec![self.gathered_log(shape, log, &mut spread)]);
         }
         let fields = slots.iter().map(|slot| Operand::Copy(Place::Local(*slot))).collect();
         let object = RValue::Object { shape, fields, present, spread, on_stack: false };

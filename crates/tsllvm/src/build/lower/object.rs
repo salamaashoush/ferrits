@@ -288,13 +288,19 @@ impl<'a> Builder<'a> {
         // `Object.keys` answers in JavaScript's enumeration order, not in the
         // order the fields are laid out, and a layout values were made in more
         // than one order of answers in the one this value was.
+        if shape.ordered {
+            let Some(base) = o.local() else {
+                return err(self.file, c.span, "this object is not supported yet in the MIR builder");
+            };
+            return self.logged_enumeration(prop, base, idx, ty, c.span);
+        }
         if shape.key_orders.len() > 1 {
             let Some(base) = o.local() else {
                 return err(self.file, c.span, "this object is not supported yet in the MIR builder");
             };
             let out = self.temp(ty.clone(), Repr::F64);
             let span = c.span;
-            self.each_key_order(base, idx, |b, keys| {
+            self.each_key_order(base, idx, |b, keys, _| {
                 let (rv, _, _) = b.layout_enumeration(prop, &o, idx, keys, ty.clone(), span)?;
                 b.emit(StmtKind::Assign(Place::Local(out), rv));
                 Ok(())
@@ -302,6 +308,75 @@ impl<'a> Builder<'a> {
             return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64));
         }
         self.layout_enumeration(prop, &o, idx, &shape.keys, ty, c.span)
+    }
+
+    /// `Object.keys` of a layout's value, whichever of its orders it was made
+    /// in and whichever of its properties it has, which is what `for...in`
+    /// walks as well.
+    pub(in crate::build) fn shape_keys(&mut self, o: &Operand, idx: u32, span: Span) -> R<Operand> {
+        let ty = Ty::Array(Box::new(Ty::Str));
+        let Some(base) = o.local() else {
+            return err(self.file, span, "this object is not supported yet in the MIR builder");
+        };
+        let shape = self.a.shapes[idx as usize].clone();
+        if shape.ordered {
+            let (rv, _, _) = self.logged_enumeration("keys", base, idx, ty.clone(), span)?;
+            return Ok(self.into_temp(rv, ty, Repr::F64));
+        }
+        let out = self.temp(ty.clone(), Repr::F64);
+        self.each_key_order(base, idx, |b, keys, _| {
+            let (rv, _, _) = b.layout_enumeration("keys", o, idx, keys, ty.clone(), span)?;
+            b.emit(StmtKind::Assign(Place::Local(out), rv));
+            Ok(())
+        })?;
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// `Object.keys`, `values` or `entries` of an `ordered` layout's value,
+    /// a property at a time in the order its list gives, every one of which
+    /// the value has.
+    fn logged_enumeration(&mut self, prop: &str, base: LocalId, idx: u32, ty: Ty, span: Span) -> R<(RValue, Ty, Repr)> {
+        let Ty::Array(elem) = ty.inner().clone() else {
+            return err(self.file, span, format!("`Object.{prop}` should produce an array"));
+        };
+        let elem = (*elem).clone();
+        let pair = match (prop, elem.inner()) {
+            ("entries", Ty::Tuple(parts)) => {
+                let Some(&tshape) = self.a.tuple_shape.get(parts.as_slice()) else {
+                    return err(self.file, span, "this tuple type has no layout");
+                };
+                Some((tshape, parts.get(1).cloned().unwrap_or(Ty::Num)))
+            }
+            ("entries", _) => return err(self.file, span, "`Object.entries` should produce pairs"),
+            ("keys" | "values", _) => None,
+            (other, _) => return err(self.file, span, format!("`Object.{other}` is not supported yet in the MIR builder")),
+        };
+        let fields = self.a.shapes[idx as usize].fields.clone();
+        let arr = self.into_temp(
+            RValue::Array { elem: elem.clone(), elem_repr: Repr::F64, items: vec![], on_stack: false },
+            ty.clone(),
+            Repr::F64,
+        );
+        let owner = FieldOwner::Shape(idx);
+        self.each_logged_key(base, idx, |b, i| {
+            let f = &fields[i as usize];
+            let name = Operand::Const(Const::Str(b.intern(&f.name)));
+            let item = if prop == "keys" {
+                name
+            } else {
+                let want = pair.as_ref().map_or(&elem, |(_, v)| v).clone();
+                let load = RValue::Load(Place::Field { base, index: i, owner: owner.clone() });
+                let (conv, _, _) = b.convert(load, f.ty.clone(), f.repr, &want, Repr::F64);
+                let v = b.materialise(conv, want, Repr::F64);
+                match &pair {
+                    Some((tshape, _)) => b.into_temp(RValue::tuple(*tshape, vec![name, v]), elem.clone(), Repr::F64),
+                    None => v,
+                }
+            };
+            b.push_onto(&arr, item, &elem);
+            Ok(())
+        })?;
+        Ok((RValue::Use(arr), ty, Repr::F64))
     }
 
     /// `Object.keys`, `values` or `entries` of a layout, in one of its orders.
@@ -882,7 +957,7 @@ impl<'a> Builder<'a> {
         // layout has one order for them. Where the orders differ about those
         // properties, the answer would be the source's as it runs.
         let mut before: Vec<String> = Vec::new();
-        for (_, _, sowner) in &lowered {
+        for (_, _, sowner) in lowered.iter().filter(|_| !out.ordered) {
             let FieldOwner::Shape(si) = sowner else { continue };
             let sh = &self.a.shapes[*si as usize];
             for order in &sh.key_orders {
@@ -903,6 +978,7 @@ impl<'a> Builder<'a> {
         let mut values: Vec<Option<Operand>> = vec![None; out.fields.len()];
         let mut written = crate::mir::Presence::default();
         let mut spread: Vec<(Operand, Vec<(u32, u32)>)> = Vec::new();
+        let mut steps: Vec<crate::mir::LogStep> = Vec::new();
         for (src, sty, sowner) in &lowered {
             let FieldOwner::Shape(si) = sowner else {
                 return err(self.file, span, format!("`Object.assign` cannot merge a `{sty}` into a new object: only a structural layout is spread here"));
@@ -914,6 +990,9 @@ impl<'a> Builder<'a> {
             let Some(base) = src.local() else {
                 return err(self.file, span, "an `Object.assign` source has to be in a local");
             };
+            if out.ordered {
+                self.spread_log(base, si, &out, &mut steps, &mut spread);
+            }
             let mut carried: Vec<(u32, u32)> = Vec::new();
             for (j, f) in sshape.fields.iter().enumerate() {
                 let Some(at) = out.fields.iter().position(|g| g.name == f.name) else { continue };
@@ -923,6 +1002,9 @@ impl<'a> Builder<'a> {
                 values[at] = Some(self.spread_field(base, si, j as u32, f, &want, prev, span)?);
             }
             self.carried_presence(base, si, carried, &mut written, &mut spread);
+        }
+        if out.ordered {
+            written.log = Some(steps);
         }
         let fields: Vec<Operand> = values
             .into_iter()
@@ -940,7 +1022,7 @@ impl<'a> Builder<'a> {
         };
         let shape = self.a.shapes[si as usize].clone();
         let owner = FieldOwner::Shape(si);
-        self.each_key_order(base, si, |b, keys| {
+        self.each_key_order(base, si, |b, keys, _| {
             for name in keys {
                 let Some((i, f)) = shape.field(name) else { continue };
                 let join = b.is_present(base, &owner, i as u32).map(|cond| {
@@ -984,10 +1066,17 @@ impl<'a> Builder<'a> {
         let (Some(tbase), Some(sbase)) = (target.local(), src.local()) else {
             return err(self.file, span, "an `Object.assign` argument has to be in a local");
         };
-        for (j, f) in sfields.iter().enumerate() {
-            let Some(at) = tfields.iter().position(|g| g.name == f.name) else {
+        for f in &sfields {
+            if !tfields.iter().any(|g| g.name == f.name) {
                 return err(self.file, span, format!("`Object.assign`'s target has no property `{}`", f.name));
-            };
+            }
+        }
+        // Each property in the order the source defined it, since a
+        // property new to the target goes to the end of its order in the
+        // order the source hands them over.
+        let one = |b: &mut Self, j: usize| -> R<()> {
+            let f = &sfields[j];
+            let at = tfields.iter().position(|g| g.name == f.name).expect("checked above");
             let want = tfields[at].clone();
             let store = |b: &mut Self| -> R<()> {
                 let load =
@@ -1001,21 +1090,33 @@ impl<'a> Builder<'a> {
                 Ok(())
             };
             let optional = f.may_be_absent();
-            let cond = optional.then(|| self.is_present(sbase, sowner, j as u32)).flatten();
+            let cond = optional.then(|| b.is_present(sbase, sowner, j as u32)).flatten();
             match cond {
-                None => store(self)?,
+                None => store(b),
                 Some(cond) => {
-                    let there = self.fresh();
-                    let join = self.fresh();
-                    self.terminate(Term::If { cond, then: there, else_: join });
-                    self.start(there);
-                    store(self)?;
-                    self.terminate(Term::Goto(join));
-                    self.start(join);
+                    let there = b.fresh();
+                    let join = b.fresh();
+                    b.terminate(Term::If { cond, then: there, else_: join });
+                    b.start(there);
+                    store(b)?;
+                    b.terminate(Term::Goto(join));
+                    b.start(join);
+                    Ok(())
                 }
             }
+        };
+        if let FieldOwner::Shape(si) = sowner {
+            self.each_key_order(sbase, *si, |b, keys, _| {
+                for name in keys {
+                    if let Some(j) = sfields.iter().position(|f| &f.name == name) {
+                        one(b, j)?;
+                    }
+                }
+                Ok(())
+            })
+        } else {
+            (0..sfields.len()).try_for_each(|j| one(self, j))
         }
-        Ok(())
     }
 
     /// Which layout a value has, for the two kinds `Object.assign` writes

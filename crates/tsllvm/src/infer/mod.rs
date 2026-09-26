@@ -49,6 +49,7 @@ pub mod extend;
 mod fill;
 use fill::Empty;
 mod expando;
+mod keylog;
 
 // The pass files are where these live now; the crate has always named them
 // `infer::x`, so the module tree is not what callers see.
@@ -297,6 +298,20 @@ pub fn presence_words(fields: &[Field]) -> u32 {
 pub fn shape_order_slot(a: &Analysis, i: u32) -> Option<u32> {
     let sh = a.shapes.get(i as usize)?;
     (sh.key_orders.len() > 1).then(|| sh.fields.len() as u32 + shape_presence_words(a, i))
+}
+
+/// Where an `ordered` layout's value keeps its order, and in how many words.
+///
+/// One byte a property, the field's index plus one, in words of four after
+/// the order slot, nought ending it.
+pub fn shape_log(a: &Analysis, i: u32) -> Option<(u32, u32)> {
+    let sh = a.shapes.get(i as usize).filter(|sh| sh.ordered)?;
+    let slot = sh.fields.len() as u32 + shape_presence_words(a, i) + u32::from(sh.key_orders.len() > 1);
+    Some((slot, log_words(sh.fields.len())))
+}
+
+pub fn log_words(fields: usize) -> u32 {
+    fields.div_ceil(4) as u32
 }
 
 /// The same for a layout this analysis holds, with `shape_tracks_presence`'s
@@ -1540,7 +1555,15 @@ impl Analysis {
                 | Ty::Null | Ty::Undef | Ty::Unknown => true,
                 Ty::Array(e) | Ty::Dict(e) => go(a, e, seen),
                 Ty::Tuple(items) => items.iter().all(|i| go(a, i, seen)),
-                Ty::Sum(u) => a.sums[*u as usize].members.clone().iter().all(|m| go(a, m, seen)),
+                // A sum is marked past the layouts' indices, so one reached
+                // again through its own members is taken as readable, the way
+                // a layout reached again is.
+                Ty::Sum(u) => {
+                    let mark = u32::MAX - u;
+                    if seen.contains(&mark) { return true; }
+                    seen.push(mark);
+                    a.sums[*u as usize].members.clone().iter().all(|m| go(a, m, seen))
+                }
                 Ty::Union(u) => a.unions[*u as usize].members.iter().all(|(_, owner)| {
                     matches!(owner, FieldOwner::Shape(i) if go(a, &Ty::Shape(*i), seen))
                 }),
@@ -1817,6 +1840,9 @@ pub struct Analysis {
     /// what makes the seventh member present only where it can be reached:
     /// the narrowing, the printer and the release all read it.
     pub described: Vec<Ty>,
+    /// Those of `described` that `JSON.stringify` writes, which the walk of an
+    /// `unknown` hands back to a writer the builder emits over them.
+    pub json_described: Vec<Ty>,
     pub dynamic_prototypes: std::cell::Cell<bool>,
     pub value_views: std::cell::RefCell<std::collections::BTreeSet<(ValueProducer, Ty, Ty)>>,
     /// Indices with interchangeable physical layouts, including each index itself.
@@ -2762,6 +2788,14 @@ pub struct Shape {
     /// its fields go. The value itself pays nothing: the signature has no
     /// entry, so there is nothing for it to be at run time but the fields.
     pub brands: Vec<Ty>,
+    /// Values of this layout keep the order their properties were defined in
+    /// as a list of their own, because no order the program spells can say
+    /// it: a property written after the literal, or put back after a
+    /// `delete`, comes after every one already there, and an object read
+    /// out of a JSON document has the document's order. `shape_log` is where
+    /// the list lives and `settle_key_logs` is what decides which layouts
+    /// carry one; the walks that enumerate read it in place of `keys`.
+    pub ordered: bool,
 }
 
 impl Shape {
@@ -3125,6 +3159,12 @@ pub struct Infer<'a> {
     widened: std::cell::RefCell<HashSet<(u32, u32)>>,
     /// The layouts the relation made views of this pass: `TypeRelation::viewed`.
     viewed: std::cell::RefCell<HashSet<u32>>,
+    /// Types an `unknown` is read at, every layout in which is built from a
+    /// record or a document whose order it keeps. `settle_key_logs` reads it.
+    order_reads: std::cell::RefCell<HashSet<Ty>>,
+    /// A layout whose values are made from another's, as `(source, copy)`:
+    /// the copy keeps an order where the source does.
+    order_edges: Vec<(u32, u32)>,
     /// The properties `delete` took off a local, by the local: what
     /// `Object.assign` from it then leaves out. `delete (proto as any).toString`
     /// before `Object.assign(Class.prototype, proto)` is Effect's `YieldableError`.
@@ -3815,6 +3855,8 @@ fn analyze_once<'a>(
         assuming: std::cell::RefCell::new(HashSet::default()),
         widened: std::cell::RefCell::new(HashSet::default()),
         viewed: std::cell::RefCell::new(HashSet::default()),
+        order_reads: std::cell::RefCell::new(HashSet::default()),
+        order_edges: Vec::new(),
         deleted: HashMap::default(),
         const_ctx: false,
         tuple_context: None,
@@ -4239,6 +4281,10 @@ fn analyze_once<'a>(
             );
         }
     }
+    inf.settle_key_logs();
+    inf.a.json_described = inf.a.described.clone().into_iter()
+        .filter(|t| inf.json_unwritable(t, &mut Vec::new()).is_none())
+        .collect();
     inf.check_wasm_imports();
     if !inf.errors.is_empty() {
         return Err(inf.errors);
