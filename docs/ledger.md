@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5183** built
+- **5187** built
 - **1113** declared and refused by name
 - **1464** refused, and not in the API table at all
 - **338** on a type that does not exist here
 - **165** on a module this compiler does not implement
 - **717** known to the checker, no probe could call them
-- 8980 members in all
+- 8984 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -4256,10 +4256,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `tsllvm:tui/widgets`: 60 of 60 built
 
 
-### `tsllvm:webcodecs`: 5 of 5 built
+### `tsllvm:webcodecs`: 7 of 7 built
 
 
-### `tsllvm:webcodecs/raw`: 11 of 11 built
+### `tsllvm:webcodecs/raw`: 13 of 13 built
 
 
 ### `tsllvm:webgpu`: 42 of 42 built
