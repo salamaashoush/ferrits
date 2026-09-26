@@ -3342,6 +3342,10 @@ pub struct Infer<'a> {
     /// what `typeof p.member` in a later parameter or the return type reads
     /// before any body has bound the parameter.
     param_declared: HashMap<SymbolId, Ty>,
+    /// The same parameter as its body reads it, which a later parameter's
+    /// default reads before any body has bound it: a defaulted one is never
+    /// `undefined` there, where its signature type says a caller may omit it.
+    param_value: HashMap<SymbolId, Ty>,
     /// On-demand value resolution starts after module declarations are bound.
     initializers_ready: bool,
     resolving_constructors: HashSet<SymbolId>,
@@ -3794,6 +3798,7 @@ fn analyze_once<'a>(
         deferred_sigs: Vec::new(),
         const_initializers: HashMap::default(),
         param_declared: HashMap::default(),
+        param_value: HashMap::default(),
         initializers_ready: false,
         resolving_constructors: HashSet::default(),
         expandos: HashMap::default(),

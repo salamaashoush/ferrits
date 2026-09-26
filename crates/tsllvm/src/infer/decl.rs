@@ -7442,11 +7442,15 @@ impl<'a> Infer<'a> {
                     },
                 };
                 // `x?: T` is `T | undefined`, as it is in TypeScript.
+                let value = (t != PENDING).then(|| if p.optional { t.clone().opt() } else { t.clone() });
                 let t = if p.optional || p.initializer.is_some() { t.opt() } else { t };
                 if let BindingPattern::BindingIdentifier(id) = &p.pattern
                     && let Some(s) = self.binding_sym(id)
                 {
                     self.param_declared.insert(s, t.clone());
+                    if let Some(value) = value {
+                        self.param_value.insert(s, value);
+                    }
                 }
                 t
             })

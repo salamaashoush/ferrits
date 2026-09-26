@@ -784,6 +784,13 @@ impl<'a> Infer<'a> {
                     }
                     self.ensure_const_type(s);
                     self.ensure_fn_expando(s);
+                    // An earlier parameter, read by a later one's default
+                    // before the body that binds it has been typed.
+                    if self.var_ty_of(s).is_none()
+                        && let Some(t) = self.param_value.get(&s)
+                    {
+                        return t.clone();
+                    }
                     match self.var_ty_of(s) {
                         Some(t) => t.clone(),
                         None => match self.fn_sig(id.name.as_str()) {
