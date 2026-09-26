@@ -34,6 +34,21 @@ ships off, and a Stable page on a fresh profile has no variations seed and
 runs the code's own defaults. `TSLLVM_CHROME` names another binary where a
 question wants one.
 
+## Reading a dictionary
+
+A dictionary is read the way Chrome's bindings read it, before the interface
+looks at a single member: `[EnforceRange]` truncates and refuses NaN, the
+infinities and anything outside the type in three different sentences, an
+enum refuses a string it does not list, and a dictionary inside another is
+refused under both names, the outer member first. `lib/@tsllvm/webcodecs/idl.ts`
+is the one place those sentences are written, so `AudioData`, `VideoFrame`,
+the four codec configurations and `VideoColorSpace` cannot word one refusal
+two ways. What a configuration keeps is the truncated copy, and the copy
+`isConfigSupported` answers lists its members in code point order with the
+defaults Chrome's IDL declares, which is the order `JSON.stringify` shows a
+page. `tests/media/webidl_dictionaries.ts` holds every refusal and every copy
+to Chrome.
+
 ## `AudioData` and the encoded chunks
 
 An `AudioData` holds its samples in the format it was made with, and `copyTo`
