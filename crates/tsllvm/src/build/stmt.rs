@@ -651,6 +651,14 @@ impl<'a> Builder<'a> {
                 let inner = src_ty.inner().clone();
                 self.member_value(src, &inner, name, &field.ty)
             }
+            // A builtin's property, read the way `o.name` reads it:
+            // `const { port1, port2 } = new MessageChannel()`.
+            other if crate::api::property_on(other, name).is_some() => {
+                let m = crate::api::property_on(other, name).expect("checked");
+                let out = (m.ret)(other);
+                let base_ty = other.clone();
+                self.builtin_property_value(src, base_ty, m, &out, Repr::F64, span)
+            }
             other => err(self.file, 
                 span,
                 format!("destructuring {other} is not supported yet in the MIR builder"),
@@ -2254,9 +2262,27 @@ impl<'a> Builder<'a> {
             self.stop();
             return Ok(());
         }
+        // A bare `return` from a body whose answer went into the caller's
+        // storage wrote nothing there, which an answer that may be absent
+        // says with its word.
+        if self.ret_slot.is_some() && s.argument.is_none() {
+            self.run_cleanups(0)?;
+            let wrote = self.ret_slot_optional.then_some(Operand::Const(Const::Bool(false)));
+            self.terminate(Term::Return(wrote));
+            self.stop();
+            return Ok(());
+        }
         // The value is computed before the cleanups run, because a finally can
         // see and change the state the expression read.
         let val = match &s.argument {
+            // A bare `return` answers `undefined`, which a body that answers
+            // something has to hand back as its own type: returning nothing
+            // from it left the caller reading a value no path wrote.
+            None if self.body.ret.0 != Ty::Void => {
+                let (ty, repr) = self.body.ret.clone();
+                let (rv, t, r) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
+                Some(self.owned(rv, t, r))
+            }
             None => None,
             // `return log(x)` out of a void body: the call runs and the body
             // answers nothing, which is what the checker let through.
