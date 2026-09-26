@@ -321,10 +321,30 @@ TsBuffer *ts_buffer_transfer(TsBuffer *b, double len, int32_t fixed, int32_t giv
   if (b->detached) tsi_throw_named("TypeError", "ArrayBuffer is detached");
   if (b->detach_key) tsi_throw_named("TypeError", "ArrayBuffer cannot be transferred");
   int64_t n = given ? buffer_length_arg(len, "Invalid array buffer length") : b->len;
-  // The bytes move to a buffer of their own rather than being handed over,
-  // because the old one may have been allocated at a larger maximum and the
-  // new one takes its resizability from `fixed` rather than from the old.
   int32_t resizable = fixed ? 0 : b->resizable;
+  // A transfer to the same length and shape takes the block as it is, the
+  // way V8 does, so a frame built over a transferred buffer costs no copy;
+  // external storage goes with its finalizer.
+  if (n == b->len && resizable == b->resizable) {
+    TsBuffer *moved = tsi_xalloc_uninit_k(sizeof(TsBuffer), TS_K_OBJECT);
+    *moved = (TsBuffer){
+      .rc = 1, .kind = TS_OBJ_BUFFER, .len = b->len, .max_len = b->max_len, .data = b->data,
+      .resizable = b->resizable, .external = b->external, .external_drop = b->external_drop,
+      .external_context = b->external_context,
+    };
+    b->external = 0;
+    b->external_drop = NULL;
+    b->external_context = NULL;
+    b->data = detached_at;
+    b->len = 0;
+    b->max_len = 0;
+    b->detached = 1;
+    views_refresh(b);
+    return moved;
+  }
+  // Otherwise the bytes move to a buffer of their own, because the old one
+  // may have been allocated at a larger maximum and the new one takes its
+  // resizability from `fixed` rather than from the old.
   TsBuffer *out = ts_buffer_new((double)n, (double)(resizable ? b->max_len : n), resizable);
   int64_t copy = n < b->len ? n : b->len;
   if (copy > 0) memcpy(out->data, b->data, (size_t)copy);
@@ -352,7 +372,14 @@ TsBuffer *tsi_buffer_hand_over(TsBuffer *b) {
   if (b->shared) tsi_throw_named("TypeError", "SharedArrayBuffer cannot be transferred");
   if (b->detached) tsi_throw_named("TypeError", "ArrayBuffer is detached");
   if (b->detach_key) tsi_throw_named("TypeError", "ArrayBuffer cannot be transferred");
-  if (b->external) return ts_buffer_transfer(b, 0, 1, 0);
+  // External storage belongs to its owner's thread, and its finalizer may not
+  // run on another, so the bytes cross as a copy and the owner is told now.
+  if (b->external) {
+    TsBuffer *copy = ts_buffer_new((double)b->len, (double)b->len, 0);
+    if (b->len > 0) memcpy(copy->data, b->data, (size_t)b->len);
+    tsi_buffer_detach(b, NULL);
+    return copy;
+  }
   TsBuffer *out = tsi_xalloc_uninit_k(sizeof(TsBuffer), TS_K_OBJECT);
   out->rc = 1;
   out->kind = TS_OBJ_BUFFER;
