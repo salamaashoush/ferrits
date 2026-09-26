@@ -436,6 +436,17 @@ pub fn runtime_units(
     .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
     .chain(["-ffp-contract=off", "-w"].map(String::from))
     .collect();
+    // OpenH264's encoder as Chromium's `BUILD.gn` builds it: its C++ with the
+    // x86 assembly through nasm on x86-64, and C++ alone on arm64, where
+    // Chromium builds none of the assembly either.
+    let openh264_dir = super::pack::runtime_dir().join("vendor/openh264");
+    let openh264_flags: Vec<String> = OPENH264_INCLUDES
+        .iter()
+        .map(|d| format!("-I{}", openh264_dir.join(d).display()))
+        .chain(cxx_nothrow_flags.iter().cloned())
+        .chain(["-ffp-contract=off", "-w"].map(String::from))
+        .chain(x86_64.then(|| "-DX86_ASM".to_string()))
+        .collect();
     // dav1d as Chromium's `BUILD.gn` builds it on each platform: its
     // configuration for the target, the assembly for x86-64 through nasm and
     // for arm64 through clang, each picked by the CPU at run time, and its
@@ -583,6 +594,21 @@ pub fn runtime_units(
             .chain([aom_dir.clone(), aom_dir.join("config").join(aom_config)].iter().map(|d| format!("-I{}/", d.display())))
             .collect();
         aom(&AOM_X86_64_ASM, &asm_flags);
+    }
+    for name in OPENH264_UNITS {
+        units.push(Unit::new(&vendor_dir.join(name), name, &openh264_flags));
+    }
+    if x86_64 {
+        // Chromium's defines for Linux: the ABI, and every label hidden.
+        let asm_flags: Vec<String> =
+            ["-DPIC", "-felf64", "-DUNIX64", "-DWELS_PRIVATE_EXTERN=hidden", "-Wno-number-deprecated-hex"]
+                .map(String::from)
+                .into_iter()
+                .chain(OPENH264_INCLUDES.iter().map(|d| format!("-I{}/", openh264_dir.join(d).display())))
+                .collect();
+        for name in OPENH264_X86_64_ASM {
+            units.push(Unit::new(&vendor_dir.join(name), name, &asm_flags));
+        }
     }
     // `cxxshim.cc` is the one unit that must not be bitcode. Its
     // `__throw_out_of_range_fmt` is weak so that libstdc++'s real one wins
@@ -900,7 +926,7 @@ pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "ws_web.c", "dom.c", "dom_api
 /// The vendored directories no WASI build carries.
 pub const WASM_ABSENT_VENDOR: &[&str] = &[
     "vendor/raylib/", "vendor/raygui/", "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/",
-    "vendor/libyuv/", "vendor/skcms/", "vendor/libvpx/", "vendor/dav1d/", "vendor/libaom/",
+    "vendor/libyuv/", "vendor/skcms/", "vendor/libvpx/", "vendor/dav1d/", "vendor/libaom/", "vendor/openh264/",
 ];
 
 /// The ones a browser build leaves out too: a page has no terminal, and Web
@@ -908,7 +934,7 @@ pub const WASM_ABSENT_VENDOR: &[&str] = &[
 /// does not carry.
 pub const BROWSER_ABSENT_VENDOR: &[&str] = &[
     "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/", "vendor/libyuv/", "vendor/skcms/",
-    "vendor/libvpx/", "vendor/dav1d/", "vendor/libaom/",
+    "vendor/libvpx/", "vendor/dav1d/", "vendor/libaom/", "vendor/openh264/",
 ];
 
 /// The two that only the socket units read.
@@ -932,7 +958,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 117] = [
+pub const RUNTIME_UNITS: [&str; 118] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -946,9 +972,10 @@ pub const RUNTIME_UNITS: [&str; 117] = [
     // A `VideoFrame`'s copies, and Skia's draw of one into RGB, which the
     // 2D context's `drawImage` of a frame is too.
     "video_frame.c", "video_color.c", "codec_video.c",
-    // Chrome's `VpxVideoEncoder` and `Av1VideoEncoder`, and the
-    // `VideoFrameConverter` in front of them.
-    "codec_video_encode.c", "video_convert.c",
+    // Chrome's `VpxVideoEncoder`, `Av1VideoEncoder` and
+    // `OpenH264VideoEncoder`, the converter from Annex B the last writes
+    // through, and the `VideoFrameConverter` in front of all three.
+    "codec_video_encode.c", "h264_avc.c", "video_convert.c",
     // `media::SincResampler`, which `decodeAudioData` and the Opus encoder
     // both resample through.
     "sinc.c",
@@ -1443,6 +1470,123 @@ pub const AOM_ARM64_SVE: [&str; 5] = [
 /// The sve2 kernels.
 pub const AOM_ARM64_SVE2: [&str; 1] = [
     "vendor/libaom/av1/common/arm/convolve_sve2.c",
+];
+
+/// OpenH264's encoder, its preprocessing and what they share.
+pub const OPENH264_UNITS: [&str; 65] = [
+    "vendor/openh264/codec/common/src/WelsTaskThread.cpp",
+    "vendor/openh264/codec/common/src/WelsThread.cpp",
+    "vendor/openh264/codec/common/src/WelsThreadLib.cpp",
+    "vendor/openh264/codec/common/src/WelsThreadPool.cpp",
+    "vendor/openh264/codec/common/src/common_tables.cpp",
+    "vendor/openh264/codec/common/src/copy_mb.cpp",
+    "vendor/openh264/codec/common/src/cpu.cpp",
+    "vendor/openh264/codec/common/src/crt_util_safe_x.cpp",
+    "vendor/openh264/codec/common/src/deblocking_common.cpp",
+    "vendor/openh264/codec/common/src/expand_pic.cpp",
+    "vendor/openh264/codec/common/src/intra_pred_common.cpp",
+    "vendor/openh264/codec/common/src/mc.cpp",
+    "vendor/openh264/codec/common/src/memory_align.cpp",
+    "vendor/openh264/codec/common/src/sad_common.cpp",
+    "vendor/openh264/codec/common/src/utils.cpp",
+    "vendor/openh264/codec/common/src/welsCodecTrace.cpp",
+    "vendor/openh264/codec/encoder/core/src/au_set.cpp",
+    "vendor/openh264/codec/encoder/core/src/deblocking.cpp",
+    "vendor/openh264/codec/encoder/core/src/decode_mb_aux.cpp",
+    "vendor/openh264/codec/encoder/core/src/encode_mb_aux.cpp",
+    "vendor/openh264/codec/encoder/core/src/encoder.cpp",
+    "vendor/openh264/codec/encoder/core/src/encoder_data_tables.cpp",
+    "vendor/openh264/codec/encoder/core/src/encoder_ext.cpp",
+    "vendor/openh264/codec/encoder/core/src/get_intra_predictor.cpp",
+    "vendor/openh264/codec/encoder/core/src/md.cpp",
+    "vendor/openh264/codec/encoder/core/src/mv_pred.cpp",
+    "vendor/openh264/codec/encoder/core/src/nal_encap.cpp",
+    "vendor/openh264/codec/encoder/core/src/paraset_strategy.cpp",
+    "vendor/openh264/codec/encoder/core/src/picture_handle.cpp",
+    "vendor/openh264/codec/encoder/core/src/ratectl.cpp",
+    "vendor/openh264/codec/encoder/core/src/ref_list_mgr_svc.cpp",
+    "vendor/openh264/codec/encoder/core/src/sample.cpp",
+    "vendor/openh264/codec/encoder/core/src/set_mb_syn_cabac.cpp",
+    "vendor/openh264/codec/encoder/core/src/set_mb_syn_cavlc.cpp",
+    "vendor/openh264/codec/encoder/core/src/slice_multi_threading.cpp",
+    "vendor/openh264/codec/encoder/core/src/svc_base_layer_md.cpp",
+    "vendor/openh264/codec/encoder/core/src/svc_enc_slice_segment.cpp",
+    "vendor/openh264/codec/encoder/core/src/svc_encode_mb.cpp",
+    "vendor/openh264/codec/encoder/core/src/svc_encode_slice.cpp",
+    "vendor/openh264/codec/encoder/core/src/svc_mode_decision.cpp",
+    "vendor/openh264/codec/encoder/core/src/svc_motion_estimate.cpp",
+    "vendor/openh264/codec/encoder/core/src/svc_set_mb_syn_cabac.cpp",
+    "vendor/openh264/codec/encoder/core/src/svc_set_mb_syn_cavlc.cpp",
+    "vendor/openh264/codec/encoder/core/src/wels_preprocess.cpp",
+    "vendor/openh264/codec/encoder/core/src/wels_task_base.cpp",
+    "vendor/openh264/codec/encoder/core/src/wels_task_encoder.cpp",
+    "vendor/openh264/codec/encoder/core/src/wels_task_management.cpp",
+    "vendor/openh264/codec/encoder/plus/src/welsEncoderExt.cpp",
+    "vendor/openh264/codec/processing/src/adaptivequantization/AdaptiveQuantization.cpp",
+    "vendor/openh264/codec/processing/src/backgrounddetection/BackgroundDetection.cpp",
+    "vendor/openh264/codec/processing/src/common/WelsFrameWork.cpp",
+    "vendor/openh264/codec/processing/src/common/WelsFrameWorkEx.cpp",
+    "vendor/openh264/codec/processing/src/common/memory.cpp",
+    "vendor/openh264/codec/processing/src/complexityanalysis/ComplexityAnalysis.cpp",
+    "vendor/openh264/codec/processing/src/denoise/denoise.cpp",
+    "vendor/openh264/codec/processing/src/denoise/denoise_filter.cpp",
+    "vendor/openh264/codec/processing/src/downsample/downsample.cpp",
+    "vendor/openh264/codec/processing/src/downsample/downsamplefuncs.cpp",
+    "vendor/openh264/codec/processing/src/imagerotate/imagerotate.cpp",
+    "vendor/openh264/codec/processing/src/imagerotate/imagerotatefuncs.cpp",
+    "vendor/openh264/codec/processing/src/scenechangedetection/SceneChangeDetection.cpp",
+    "vendor/openh264/codec/processing/src/scrolldetection/ScrollDetection.cpp",
+    "vendor/openh264/codec/processing/src/scrolldetection/ScrollDetectionFuncs.cpp",
+    "vendor/openh264/codec/processing/src/vaacalc/vaacalcfuncs.cpp",
+    "vendor/openh264/codec/processing/src/vaacalc/vaacalculation.cpp",
+];
+
+/// The x86 assembly, nasm's syntax.
+pub const OPENH264_X86_64_ASM: [&str; 21] = [
+    "vendor/openh264/codec/common/x86/cpuid.asm",
+    "vendor/openh264/codec/common/x86/dct.asm",
+    "vendor/openh264/codec/common/x86/deblock.asm",
+    "vendor/openh264/codec/common/x86/expand_picture.asm",
+    "vendor/openh264/codec/common/x86/intra_pred_com.asm",
+    "vendor/openh264/codec/common/x86/mb_copy.asm",
+    "vendor/openh264/codec/common/x86/mc_chroma.asm",
+    "vendor/openh264/codec/common/x86/mc_luma.asm",
+    "vendor/openh264/codec/common/x86/satd_sad.asm",
+    "vendor/openh264/codec/common/x86/vaa.asm",
+    "vendor/openh264/codec/encoder/core/x86/coeff.asm",
+    "vendor/openh264/codec/encoder/core/x86/dct.asm",
+    "vendor/openh264/codec/encoder/core/x86/intra_pred.asm",
+    "vendor/openh264/codec/encoder/core/x86/matrix_transpose.asm",
+    "vendor/openh264/codec/encoder/core/x86/memzero.asm",
+    "vendor/openh264/codec/encoder/core/x86/quant.asm",
+    "vendor/openh264/codec/encoder/core/x86/sample_sc.asm",
+    "vendor/openh264/codec/encoder/core/x86/score.asm",
+    "vendor/openh264/codec/processing/src/x86/denoisefilter.asm",
+    "vendor/openh264/codec/processing/src/x86/downsample_bilinear.asm",
+    "vendor/openh264/codec/processing/src/x86/vaa.asm",
+];
+/// The directories OpenH264 names its headers from, Chromium's three lists joined.
+pub const OPENH264_INCLUDES: [&str; 20] = [
+    "codec/api/wels",
+    "codec/common/arm",
+    "codec/common/inc",
+    "codec/common/src",
+    "codec/common/x86",
+    "codec/encoder/core/inc",
+    "codec/encoder/core/src",
+    "codec/encoder/plus/inc",
+    "codec/encoder/plus/src",
+    "codec/processing/interface",
+    "codec/processing/src/adaptivequantization",
+    "codec/processing/src/backgrounddetection",
+    "codec/processing/src/common",
+    "codec/processing/src/complexityanalysis",
+    "codec/processing/src/denoise",
+    "codec/processing/src/downsample",
+    "codec/processing/src/imagerotate",
+    "codec/processing/src/scenechangedetection",
+    "codec/processing/src/scrolldetection",
+    "codec/processing/src/vaacalc",
 ];
 
 /// libvpx's C, Chromium's `libvpx_srcs_generic`, which every target compiles.

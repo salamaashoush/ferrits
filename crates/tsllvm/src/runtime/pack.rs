@@ -187,6 +187,7 @@ pub fn vendor_include() -> Vec<String> {
         // units include; their private ones stay on their own units' path.
         format!("-I{}", dir.join("vendor/libvpx").display()),
         format!("-I{}", dir.join("vendor/libaom").display()),
+        format!("-I{}", dir.join("vendor/openh264/codec/api").display()),
         format!("-I{}", dir.join("vendor/dav1d/include").display()),
         // ICU's two libraries, ahead of the machine's headers rather than
         // beside them: a box with `libicu-dev` on it has `unicode/uloc.h` on

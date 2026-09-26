@@ -204,6 +204,9 @@ function legacyAvc(codec: string): string {
 }
 
 const AVC_PROFILES = [66, 77, 83, 86, 88, 100, 110, 118, 122, 128, 244];
+// The `profile_idc` of each of Chrome's H.264 `VideoCodecProfile`s, in
+// that enum's order.
+export const AVC_RANKS = [66, 77, 88, 100, 110, 122, 244, 83, 86, 128, 118];
 
 function parseAvc(codec: string): VideoType | null {
   if (!codec.startsWith("avc1.") && !codec.startsWith("avc3.")) return null;
@@ -214,7 +217,14 @@ function parseAvc(codec: string): VideoType | null {
   const profile = (elem >> 16) & 0xff;
   if ((constraints & 3) !== 0) return null;
   if (!AVC_PROFILES.includes(profile)) return null;
-  return { codec: H264, profile, bitDepth: 8, color: rec709(), subsampling: 0, level: elem & 0xff };
+  // A constraint flag names the simpler profile a stream also conforms to,
+  // which is the one Chrome takes: `VideoCodecProfile`'s order, highest
+  // first, through extended, main and baseline.
+  let rank = AVC_RANKS.indexOf(profile);
+  if ((constraints & 0x20) !== 0 && rank > 2) rank = 2;
+  if ((constraints & 0x40) !== 0 && rank > 1) rank = 1;
+  if ((constraints & 0x80) !== 0 && rank > 0) rank = 0;
+  return { codec: H264, profile: AVC_RANKS[rank]!, bitDepth: 8, color: rec709(), subsampling: 0, level: elem & 0xff };
 }
 
 // Base's `HexStringToUInt` and `StringToUint`.

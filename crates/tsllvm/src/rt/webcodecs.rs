@@ -35,5 +35,5 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_codec_venc_change", "double", &["ptr", "ptr"], Flag::NONE),
     rt("ts_codec_venc_encode", "double", &["ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_codec_venc_next", "double", &["ptr", "ptr"], Flag::NONE),
-    rt("ts_codec_venc_take", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_codec_venc_take", "void", &["ptr", "ptr", "ptr"], Flag::NONE),
 ];

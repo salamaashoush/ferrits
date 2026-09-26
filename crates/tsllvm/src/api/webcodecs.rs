@@ -53,6 +53,7 @@ members! {
         fn videoEncode(MediaValue, (Prim<U8>), (Prim<F64>)) -> Num =
             Lower::Rt("ts_codec_venc_encode", &[At(0), At(1), At(2)]);
         fn videoEncodedNext(MediaValue, (Prim<F64>)) -> Num = Lower::Rt("ts_codec_venc_next", &[At(0), At(1)]);
-        fn videoEncodedTake(MediaValue, (Prim<U8>)) -> Void = Lower::Rt("ts_codec_venc_take", &[At(0), At(1)]);
+        fn videoEncodedTake(MediaValue, (Prim<U8>), (Prim<U8>)) -> Void =
+            Lower::Rt("ts_codec_venc_take", &[At(0), At(1), At(2)]);
     }
 }

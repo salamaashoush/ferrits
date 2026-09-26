@@ -1,13 +1,14 @@
 // `VideoEncoder`: `VideoFrame` in, `EncodedVideoChunk` out, over libvpx for
-// VP8 and VP9 and libaom for AV1, in `runtime/codec_video_encode.c`.
+// VP8 and VP9, libaom for AV1 and OpenH264 for H.264, in
+// `runtime/codec_video_encode.c`.
 //
 // Chrome's `EncoderBase` and its `VideoEncoder`: a request is worked the
 // moment nothing blocks the queue, so an `encode` after the configuration took
 // reaches the codec inside the call. A configure, a flush and a sixth encode
 // in flight are what block, and each finishes in a task of its own, the way a
 // codec offloaded to another thread reports back. A frame is converted and
-// scaled to the configured size the way `VpxVideoEncoder` and
-// `Av1VideoEncoder` do it, in `runtime/video_convert.c`.
+// scaled to the configured size the way Chrome's software encoders do it, in
+// `runtime/video_convert.c`.
 
 import * as raw from "tsllvm:webcodecs/raw";
 
@@ -36,6 +37,7 @@ import {
   VP8,
   VP9,
   AV1,
+  AVC_RANKS,
   type VideoType,
   colorSpaceFromMedia,
   parseVideoCodec,
@@ -152,13 +154,13 @@ const MODE_CONSTANT = 1;
 const MODE_QUANTIZER = 2;
 const HINT_NONE = 0;
 const HINT_SCREEN = 1;
-const O_STATUS = 10;
-const O_COUNT = 11;
+const O_STATUS = 11;
+const O_COUNT = 12;
 const S_OK = 0;
 const S_UNSUPPORTED_PROFILE = 1;
 const S_UNSUPPORTED_CONFIG = 2;
-const E_COUNT = 16;
-const P_COUNT = 7;
+const E_COUNT = 17;
+const P_COUNT = 8;
 
 const C_COUNT = 25;
 
@@ -391,11 +393,57 @@ function vpxRefusal(type: VideoType, p: Parsed): string | null {
   return null;
 }
 
+// `media::GetProfileName` for H.264, by `AVC_RANKS`.
+const AVC_NAMES = [
+  "h264 baseline", "h264 main", "h264 extended", "h264 high", "h264 high 10", "h264 high 4:2:2",
+  "h264 high 4:4:4 predictive", "h264 scalable baseline", "h264 scalable high", "h264 stereo high",
+  "h264 multiview high",
+];
+
+// OpenH264's `MAX_MBS_PER_FRAME`, past which it fails a frame without saying.
+const OPENH264_MAX_MBS = 36864;
+// `H264LevelToMaxFS` for level 6.1, the most any H.264 frame may have.
+const H264_MAX_FS = 139264;
+
+function macroblocks(width: number, height: number): [number, number] {
+  return [Math.floor((width + 15) / 16), Math.floor((height + 15) / 16)];
+}
+
+function tooLargeForOpenH264(width: number, height: number): boolean {
+  const [w, h] = macroblocks(width, height);
+  return w * h > OPENH264_MAX_MBS;
+}
+
+// The size checks `OpenH264VideoEncoder` makes on `Initialize` and on
+// `ChangeOptions`, as the message its status carries.
+function h264SizeRefusal(width: number, height: number): string | null {
+  if (height < 16 || width < 16) return "Unsupported frame size which is less than 16";
+  if (tooLargeForOpenH264(width, height)) return "Configured frame size exceeds OpenH264 max macroblocks";
+  const [w, h] = macroblocks(width, height);
+  if (w * h > H264_MAX_FS) return "Configured frame size exceeds H.264 level max macroblocks";
+  const most = Math.sqrt(H264_MAX_FS * 8);
+  if (w > most || h > most) return "Configured aspect ratio exceeds H.264 level limits";
+  return null;
+}
+
+// `OpenH264VideoEncoder::Initialize`'s refusals, in its order.
+function h264Refusal(type: VideoType, p: Parsed): string | null {
+  if ((type.subsampling !== 0 && type.subsampling !== SAMPLING_420) || type.bitDepth !== 8) {
+    return "Unsupported configuration parameters. (Unsupported subsampling or bit depth)";
+  }
+  const rank = AVC_RANKS.indexOf(type.profile);
+  if (rank > 3) return `Unsupported codec profile. (Unsupported profile: ${AVC_NAMES[rank]})`;
+  if (p.mode === MODE_QUANTIZER) return "Unsupported configuration parameters. (Unsupported bitrate mode)";
+  const size = h264SizeRefusal(p.width, p.height);
+  return size === null ? null : `Unsupported configuration parameters. (${size})`;
+}
+
 // What the software encoder's `Initialize` refuses a config for, as the
 // error its done callback is run with, or null. libaom is built for eight
 // bits and without the professional profile, as Chrome builds it.
 function refusal(p: Parsed): string | null {
   const type = p.type!;
+  if (type.codec === H264) return h264Refusal(type, p);
   if (type.codec !== AV1) {
     const why = vpxRefusal(type, p);
     return why === null ? null : `Unsupported configuration parameters. (${why})`;
@@ -410,17 +458,19 @@ function refusal(p: Parsed): string | null {
 
 function optionsOf(p: Parsed): Float64Array {
   const type = p.type!;
+  const code = type.codec === VP8 ? 1 : type.codec === VP9 ? 2 : type.codec === AV1 ? 3 : 4;
+  const annexb = type.codec === H264 && p.config.avc?.format === "annexb";
   return new Float64Array([
-    type.codec === VP8 ? 1 : type.codec === VP9 ? 2 : 3, type.codec === VP8 ? 0 : type.profile, p.width, p.height,
-    p.bitrate, p.mode,
-    p.framerate, p.realtime ? 1 : 0, p.hint, p.layers, 0,
+    code, type.codec === VP8 ? 0 : type.profile, p.width, p.height, p.bitrate, p.mode, p.framerate,
+    p.realtime ? 1 : 0, p.hint, p.layers, annexb ? 1 : 0, 0,
   ]);
 }
 
-// Whether the codec has an encoder here: libvpx's two and libaom's one.
+// Whether the codec has an encoder here: libvpx's two, libaom's and
+// OpenH264's.
 function hasSoftwareEncoder(p: Parsed): boolean {
   const type = p.type;
-  return type !== null && (type.codec === VP8 || type.codec === VP9 || type.codec === AV1);
+  return type !== null && (type.codec === VP8 || type.codec === VP9 || type.codec === AV1 || type.codec === H264);
 }
 
 // A codec made for a config, or the message its done callback is run with.
@@ -497,12 +547,15 @@ function destinationColor(format: VideoPixelFormat, color: MediaColor): MediaCol
   return { primaries, transfer, matrix, range: color.range };
 }
 
-// The planes the codec reads for one frame and the colour space they are in.
+// The planes the codec reads for one frame, their size, and the colour space
+// they are in.
 interface Input {
   bytes: Uint8Array;
   format: VideoPixelFormat;
   offsets: number[];
   strides: number[];
+  width: number;
+  height: number;
   color: MediaColor;
 }
 
@@ -529,7 +582,8 @@ class Scratch {
   readonly meta = new Float64Array(E_COUNT);
   readonly packet = new Float64Array(P_COUNT);
   readonly input: Input = {
-    bytes: new Uint8Array(0), format: "I420", offsets: [0, 0, 0], strides: [0, 0, 0], color: REC601,
+    bytes: new Uint8Array(0), format: "I420", offsets: [0, 0, 0], strides: [0, 0, 0], width: 0, height: 0,
+    color: REC601,
   };
   converted: Planes | null = null;
   space: VideoColorSpace | null = null;
@@ -556,11 +610,22 @@ class Scratch {
     }
     input.bytes = planes.bytes;
     input.format = planes.format;
+    input.width = planes.width;
+    input.height = planes.height;
     for (let i = 0; i < 3; i++) {
       input.offsets[i] = layout.offsets[i] ?? 0;
       input.strides[i] = layout.strides[i] ?? 0;
     }
   }
+}
+
+// `NeedsManualResizing`: OpenH264 scales a frame down itself, as long as
+// it keeps its shape and is not too large for it.
+function needsManualResizing(width: number, height: number, toWidth: number, toHeight: number): boolean {
+  if (width <= 0 || height <= 0 || toWidth <= 0 || toHeight <= 0) return true;
+  if (tooLargeForOpenH264(width, height)) return true;
+  if (toWidth > width || toHeight > height) return true;
+  return width / height !== toWidth / toHeight;
 }
 
 // The software encoders' preparation of a frame: converted and scaled
@@ -569,11 +634,20 @@ function inputOf(f: Frame, type: VideoType, width: number, height: number, scrat
   const format = opaque(f.format);
   const visible = f.visible;
   const planar = !isRGB(format) && format !== "NV12";
-  const copy = visible.width !== width || visible.height !== height || (planar && f.strides[1] !== f.strides[2]);
-  const target = conversionFormat(type, format, copy);
+  let target: VideoPixelFormat | null;
+  if (type.codec === H264) {
+    const copy = format !== "I420" || needsManualResizing(visible.width, visible.height, width, height) ||
+      f.strides[1] !== f.strides[2];
+    target = copy ? "I420" : null;
+  } else {
+    const copy = visible.width !== width || visible.height !== height || (planar && f.strides[1] !== f.strides[2]);
+    target = conversionFormat(type, format, copy);
+  }
   const input = scratch.input;
   input.bytes = f.bytes;
   input.format = format;
+  input.width = visible.width;
+  input.height = visible.height;
   input.color = scratch.colorOf(f.colorSpace);
   const planes = planeCount(format);
   for (let i = 0; i < 3; i++) {
@@ -637,9 +711,11 @@ function request(type: number, resetCount: number): Request {
   return { type, resetCount, parsed: null, frame: null, options: {}, resolve: null, reject: null };
 }
 
-// What one encode made, handed back in a task of its own.
+// What one encode made, handed back in a task of its own, with the decoder
+// description it came with where the parameter sets changed.
 interface Output {
   bytes: Uint8Array;
+  description: Uint8Array | null;
   key: boolean;
   temporal: number;
   timestamp: number;
@@ -648,11 +724,15 @@ interface Output {
 
 // What the decoder config of an output is made of, which a new one is
 // emitted for whenever it changes.
-function decoderKey(p: Parsed, color: MediaColor, rotation: number, flip: boolean): string {
+function decoderKey(p: Parsed, color: MediaColor, rotation: number, flip: boolean,
+    description: Uint8Array | null): string {
   const d = p.display;
   return `${p.codec}|${p.type?.profile}|${p.width}x${p.height}|${d === null ? "" : `${d[0]}x${d[1]}`}|` +
-    `${color.primaries},${color.transfer},${color.matrix},${color.range}|${rotation}|${flip}`;
+    `${color.primaries},${color.transfer},${color.matrix},${color.range}|${rotation}|${flip}|` +
+    (description === null ? "" : description.join(","));
 }
+
+const NO_DESCRIPTION = new Uint8Array(0);
 
 export class VideoEncoder extends EventTarget {
   _state: CodecState = "unconfigured";
@@ -666,6 +746,9 @@ export class VideoEncoder extends EventTarget {
   _active: Parsed | null = null;
   _codec: MediaValue | null = null;
   _lastDecoder: string | null = null;
+  // The last decoder description, which an output that brings none of its
+  // own is described by, as `last_decoder_config_`'s extra data is.
+  _lastDescription: Uint8Array | null = null;
   // The first frame's turn since the last `configure`, which every frame
   // after must share.
   _transform: [number, boolean] | null = null;
@@ -834,6 +917,7 @@ export class VideoEncoder extends EventTarget {
       return;
     }
     this._lastDecoder = null;
+    this._lastDescription = null;
     const made = openEncoder(parsed);
     if (typeof made !== "string") this._codec = made;
     setImmediate(() => {
@@ -924,6 +1008,8 @@ export class VideoEncoder extends EventTarget {
     meta[12] = input.color.transfer;
     meta[13] = input.color.matrix;
     meta[14] = input.color.range;
+    meta[15] = input.width;
+    meta[16] = input.height;
     if (raw.videoEncode(codec, input.bytes, meta) === 0) return null;
     const outputs: Output[] = [];
     const packet = this._scratch.packet;
@@ -931,9 +1017,12 @@ export class VideoEncoder extends EventTarget {
       const size = raw.videoEncodedNext(codec, packet);
       if (size === 0) break;
       const bytes = new Uint8Array(size);
-      raw.videoEncodedTake(codec, bytes);
+      const described = packet[7] ?? 0;
+      const description = described > 0 ? new Uint8Array(described) : null;
+      raw.videoEncodedTake(codec, bytes, description ?? NO_DESCRIPTION);
       outputs.push({
-        bytes, key: packet[0] !== 0, temporal: packet[1] ?? 0, timestamp: packet[2] ?? 0, color: input.color,
+        bytes, description, key: packet[0] !== 0, temporal: packet[1] ?? 0, timestamp: packet[2] ?? 0,
+        color: input.color,
       });
     }
     return outputs;
@@ -959,7 +1048,8 @@ export class VideoEncoder extends EventTarget {
     });
     const metadata: EncodedVideoChunkMetadata = {};
     const color = gfxValid(out.color) ? out.color : REC601;
-    const key = decoderKey(active, color, rotation, flip);
+    const description = out.description ?? this._lastDescription;
+    const key = decoderKey(active, color, rotation, flip, description);
     if (this._lastDecoder !== key) {
       const decoderConfig: VideoDecoderConfig = {
         codec: active.codec,
@@ -967,6 +1057,7 @@ export class VideoEncoder extends EventTarget {
         codedWidth: active.width,
         colorSpace: colorSpaceFromMedia(color).toJSON(),
       };
+      if (description !== null && description.length > 0) decoderConfig.description = description.slice().buffer;
       const display = active.display;
       if (display !== null) {
         decoderConfig.displayAspectHeight = display[1];
@@ -977,6 +1068,7 @@ export class VideoEncoder extends EventTarget {
       decoderConfig.rotation = rotation;
       metadata.decoderConfig = decoderConfig;
       this._lastDecoder = key;
+      this._lastDescription = description;
     }
     if (active.scalable) metadata.svc = { temporalLayerId: out.temporal };
     const callback = this._output;
@@ -1042,6 +1134,7 @@ export class VideoEncoder extends EventTarget {
     this._blocking = null;
     this._activeEncodes = 0;
     this._lastDecoder = null;
+    this._lastDescription = null;
     this._codec = null;
   }
 
