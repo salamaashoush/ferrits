@@ -4848,8 +4848,21 @@ impl<'a> Infer<'a> {
                         || members.iter().any(|member| matches!(member, Ty::Iface(_))))
                         && cur.inner() != &Ty::Unknown
                     {
+                        // The branch that failed rules out the members that
+                        // are the class or derive from it, which is what an
+                        // early return after the test leaves the rest of the
+                        // body with. A box or an interface in the sum may still
+                        // hold one, so those stay.
                         if !positive {
-                            return Vec::new();
+                            let hits: Vec<Ty> = members
+                                .iter()
+                                .filter(|m| matches!(m, Ty::Class(c) if *c == to || Self::derives_from(&self.a, c, &to)))
+                                .cloned()
+                                .collect();
+                            if hits.is_empty() {
+                                return Vec::new();
+                            }
+                            return self.narrow_shape(&b.left, false, move |m| hits.contains(m)).unwrap_or_default();
                         }
                         let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
                         return vec![(key, prev)];
