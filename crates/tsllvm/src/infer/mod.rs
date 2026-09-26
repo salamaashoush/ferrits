@@ -3189,6 +3189,11 @@ pub struct Infer<'a> {
     /// second look, and reporting it twice would be worse than not reporting
     /// it at all.
     quiet: bool,
+    /// The object literal an `as` is asserting a type of, which may write
+    /// properties the type has not got: `tsc` checks an assertion by
+    /// comparability, not by excess, and the literal is then built at a
+    /// layout of its own and read at the asserted one.
+    asserted_literal: Option<NodeId>,
     /// How many arguments the function type a callee was cast to takes,
     /// while the call under that cast is checked: `(o.m as (x?: number) => T)(1)`
     /// passes what the cast says and the member hands the rest to nothing.
@@ -3738,6 +3743,7 @@ fn analyze_once<'a>(
         this_dropped: false,
         binds_arguments: Vec::new(),
         quiet: false,
+        asserted_literal: None,
         cast_arity: None,
         destructure_groups: Vec::new(),
         destructured_in: HashMap::default(),

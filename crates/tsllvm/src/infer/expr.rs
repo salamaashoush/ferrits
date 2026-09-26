@@ -637,7 +637,13 @@ impl<'a> Infer<'a> {
                 if want == Ty::Never {
                     return self.tc_expr(&a.expression, hint);
                 }
+                let asserted = match a.expression.without_parentheses() {
+                    Expression::ObjectExpression(o) => Some(o.node_id()),
+                    _ => None,
+                };
+                let outer = std::mem::replace(&mut self.asserted_literal, asserted);
                 let got = self.tc_expr(&a.expression, Some(&want));
+                self.asserted_literal = outer;
                 // A constructor remains the same runtime value through an
                 // `any` assertion. Preserve its known entry and layout so a
                 // factory can return it through a construct signature.
@@ -1252,6 +1258,11 @@ impl<'a> Infer<'a> {
                 }
                 let a = self.tc_expr(&c.consequent, hint);
                 self.unnarrow(saved);
+                if hint.is_none()
+                    && let Some(joined) = self.joined_literal_arms(c, &a)
+                {
+                    return joined;
+                }
                 let saved = self.narrow(&c.test, false);
                 // Both arms answer to the same context, so the second is typed
                 // against the hint rather than against the first arm wherever
@@ -2046,7 +2057,9 @@ impl<'a> Infer<'a> {
                     }
                     for g in &fields {
                         if w.field(&g.name).is_none() {
-                            self.err(o.span, format!("`{}` is not a declared property here", g.name));
+                            if self.asserted_literal != Some(o.node_id()) {
+                                self.err(o.span, format!("`{}` is not a declared property here", g.name));
+                            }
                             ok = false;
                         }
                     }
@@ -2100,6 +2113,60 @@ impl<'a> Infer<'a> {
                 Ty::Error
             }
         }
+    }
+
+    /// Two object literals as the arms of a conditional, each writing
+    /// properties the other leaves out: one layout with every property
+    /// either writes, a property only one writes being one the other may
+    /// leave out. `c ? { b } : {}` is `{ b?: number }`, which is what a
+    /// spread of it hands over, and each arm is built at that layout with
+    /// what it did not write absent.
+    ///
+    /// `None` where the arms are not two literals, are already one layout, or
+    /// write one property with types that differ: that is a discriminant as
+    /// often as not, `ok ? { ok: true, value } : { ok: false, error }`, and
+    /// the union of the two layouts is what lets a test of it narrow.
+    fn joined_literal_arms(&mut self, c: &'a ConditionalExpression<'a>, a: &Ty) -> Option<Ty> {
+        let (Expression::ObjectExpression(_), Expression::ObjectExpression(_)) =
+            (c.consequent.without_parentheses(), c.alternate.without_parentheses())
+        else {
+            return None;
+        };
+        let Ty::Shape(ai) = a.inner() else { return None };
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let saved = self.narrow(&c.test, false);
+        let b = self.tc_expr(&c.alternate, None);
+        self.unnarrow(saved);
+        self.quiet = quiet;
+        let Ty::Shape(bi) = b.inner() else { return None };
+        let (left, right) = (self.a.shapes[*ai as usize].clone(), self.a.shapes[*bi as usize].clone());
+        if left.iface || right.iface || ai == bi {
+            return None;
+        }
+        let mut fields: Vec<Field> = Vec::new();
+        for f in left.fields.iter().chain(&right.fields) {
+            if fields.iter().any(|g| g.name == f.name) {
+                continue;
+            }
+            let (l, r) = (left.field(&f.name).map(|(_, g)| g.ty.clone()), right.field(&f.name).map(|(_, g)| g.ty.clone()));
+            let field = match (l, r) {
+                (Some(l), Some(r)) if l == r => Field { optional: false, name: f.name.clone(), ty: l, repr: Repr::F64 },
+                (Some(_), Some(_)) => return None,
+                (Some(t), None) | (None, Some(t)) => Field { optional: true, name: f.name.clone(), ty: t.opt(), repr: Repr::F64 },
+                (None, None) => unreachable!("the name came from one of the two"),
+            };
+            fields.push(field);
+        }
+        let joined = Ty::Shape(self.intern_shape(fields));
+        let saved = self.narrow(&c.test, true);
+        let got = self.tc_expr(&c.consequent, Some(&joined));
+        self.check(c.consequent.span(), &got, &joined);
+        self.unnarrow(saved);
+        let saved = self.narrow(&c.test, false);
+        let got = self.tc_expr(&c.alternate, Some(&joined));
+        self.check(c.alternate.span(), &got, &joined);
+        self.unnarrow(saved);
+        Some(joined)
     }
 
     /// The `this` a `function(this: T)` declares, resolved.
