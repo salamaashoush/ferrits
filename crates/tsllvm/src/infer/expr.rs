@@ -4904,8 +4904,14 @@ impl<'a> Infer<'a> {
                             .tagged_members(&of)
                             .is_some_and(|m| m.iter().any(|ty| matches!(ty, Ty::Described | Ty::Iface(_))));
                     if boxed && crate::ty::boxable(&named) {
+                        // The branch that failed rules out the members that
+                        // are the type named, as it does for a class: a box or
+                        // an interface in the sum may still hold one, so those
+                        // stay.
                         if !positive {
-                            return Vec::new();
+                            return self
+                                .narrow_shape(&b.left, false, |t| crate::ty::is_builtin_instance(t, &named))
+                                .unwrap_or_default();
                         }
                         let prev = self.narrowed.insert(key.clone(), self.one_boxed(named));
                         return vec![(key, prev)];
