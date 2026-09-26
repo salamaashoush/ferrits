@@ -883,6 +883,12 @@ impl<'a> Infer<'a> {
             // no property of their own to list.
             Ty::BigInt | Ty::Fn(_) | Ty::Symbol | Ty::UniqueSym(_) | Ty::Void
             | Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex => None,
+            // Objects whose state is internal slots and none of it an own
+            // enumerable property, and with no `toJSON`: `{}`.
+            Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::DataView | Ty::Blob | Ty::File => None,
+            // A view is written as the value it holds, by that value's own
+            // writer, which the view's tables carry an entry for.
+            Ty::Iface(_) => None,
             Ty::Array(e) => self.json_unwritable(e, seen),
             Ty::Tuple(es) => es.iter().find_map(|e| self.json_unwritable(e, seen)),
             Ty::Shape(i) => {

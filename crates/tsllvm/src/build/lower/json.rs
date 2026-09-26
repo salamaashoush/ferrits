@@ -174,8 +174,9 @@ impl<'a> Builder<'a> {
                 self.rt_call("ts_json_num", vec![w.clone(), d], Ty::Void, Repr::Int)
             }
             // The standard's answers for what has no document of its own: a
-            // `BigInt` is a `TypeError`, and these four are objects with no
-            // property of their own to list.
+            // `BigInt` is a `TypeError`, and the rest are objects with no own
+            // enumerable property to list and no `toJSON`, their state being
+            // internal slots.
             Ty::BigInt => {
                 let call = self.rt_call("ts_json_bigint", vec![w.clone()], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(call));
@@ -184,7 +185,8 @@ impl<'a> Builder<'a> {
                 self.start(dead);
                 return Ok(());
             }
-            Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex => {
+            Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex
+            | Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::DataView | Ty::Blob | Ty::File => {
                 let open = self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(open));
                 self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
