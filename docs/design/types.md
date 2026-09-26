@@ -164,6 +164,16 @@ reader and a table for the code that walks it, answers the union a record
 read answers rather than the per-key type; nothing is wrong at run time, what
 is missing is the precision.
 
+`Record<K, V>` whose `K` is a union of string or number literals is not a
+record at all but the object `tsc` expands it to, one field per key, so a
+read under one of those keys answers `V` and not `V | undefined`, and a
+literal missing a key is refused as it is for any other object. A key that
+is a variable of that union reads and writes through a switch over the
+names, `+=`, `++` and `??=` included, each arm the field it names, and a key
+outside the union is unreachable because the checker refused the program
+that could reach it. `tests/types/record_literal_keys.ts` holds reads,
+writes, enumeration and the numeric keys against node.
+
 ## Unions, sums and the tag in the pointer
 
 Five kinds of union exist: `T | null`, `T | undefined`, unions of string
