@@ -312,7 +312,7 @@ H.264 is supported in a page, by FFmpeg's decoder, and not here yet:
 `isConfigSupported` answers false for it and `configure` closes the decoder.
 HEVC is unsupported in a headless page as it is here.
 
-## `VideoEncoder` over libvpx and libaom
+## `VideoEncoder` over libvpx, libaom and OpenH264
 
 VP8 and VP9 are libvpx's, configured the way `VpxVideoEncoder` configures
 it. One pass with no lag, so an encode's packet is out before `encode`
@@ -341,6 +341,23 @@ takes 4:2:0, the high profile 4:4:4, and the professional profile is refused
 as Chrome refuses it. A scalability mode of `manual` gives libaom a reference
 configuration that refreshes and refers to nothing, which is what a page asks
 for when it cannot name a buffer.
+
+H.264 is OpenH264 under `OpenH264VideoEncoder`'s configuration: real time at
+medium complexity, a thread and a slice for each thread the frame's area
+earns, rate control only where a bitrate was given and none otherwise, and
+temporal layers, with screen content falling back to camera content past two
+layers, where OpenH264 asserts. It encodes baseline, main, extended and high,
+after the codec string's constraint flags have lowered the profile the way
+Chrome's parser lowers it, and refuses the rest by name. A frame larger than
+the configured size and of the same shape reaches OpenH264 as it is, and
+OpenH264 scales it down itself; any other frame is converted to I420 at the
+configured size first. A frame whose colour space is a whole one has it
+written into the stream, which takes initialising OpenH264 again, as Chrome
+does. Unless the configuration asks for Annex B, the stream goes through a
+port of `H264AnnexBToAvcBitstreamConverter`, `runtime/h264_avc.c`: units
+prefixed by their lengths, the parameter sets taken out, and an
+`AVCDecoderConfigurationRecord` for the chunk's metadata whenever they change.
+OpenH264's warnings go nowhere, as a page's renderer keeps them out of sight.
 
 A frame reaches libvpx as `VpxVideoEncoder::Encode` hands it over. One of
 another size, format or chroma stride is converted first by
@@ -399,9 +416,12 @@ vendored libaom, 150 frames at 640 by 480 with identical output, the
 encoder's own path costs 1.0008 times the C loop's instructions once the
 frames are made; making them is the rest of the difference.
 
-H.264 through OpenH264 encodes in a page and not here yet: `isConfigSupported`
-answers false for it and `configure` closes the encoder with `Encoder creation
-error.`
+`tests/media/encode_h264.ts` holds H.264 the same way, descriptions included.
+Where a frame is large enough for two threads its bytes are not held: the two
+slices are balanced by how long each took, which Chrome leaves on, and a page
+gives different bytes from one run to the next as well. At 320 by 240 on one
+thread the encoder's own path is 1.005 times a C loop's instructions over the
+same OpenH264 and 1.012 times its cycles, with identical output.
 
 ## The codecs as Chrome builds them
 
@@ -440,6 +460,10 @@ architecture and uses what that machine has.
   here whose arm64 answer depends on `-ffp-contract=off`, which Chromium
   passes to everything: its rate control is in doubles, and a fused multiply
   and add would choose other quantizers than the page does.
+- OpenH264 is Chromium's encoder build, its C++ with twenty-one files of
+  nasm assembly on x86-64 and the C++ alone on arm64, where Chromium builds
+  none of the assembly either. The arm64 build gives Chrome's x86-64 bytes
+  under qemu as a Cortex-A72 and as a CPU with SVE2.
 - libopus keeps its x86 kernels, chosen at run time, and on arm64 takes its
   NEON ones, presumed present as Chromium presumes them.
 
@@ -487,8 +511,7 @@ Here they are the widened 32-bit samples the label says.
 
 ## What is left
 
-H.264 decoding through the operating system's decoder; H.264 encoding
-through OpenH264;
+H.264 decoding through the operating system's decoder;
 `ImageDecoder`; a `VideoFrame` imported into WebGPU and copied into a
 texture; the tone map an HDR frame's RGB
 copy needs; the media elements; capture; `MediaRecorder`; and the four media
