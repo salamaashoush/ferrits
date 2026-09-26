@@ -21,4 +21,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_codec_opus_description", "void", &["ptr", "ptr"], Flag::NONE),
     rt("ts_codec_encoded_next", "double", &["ptr", "ptr"], Flag::NONE),
     rt("ts_codec_encoded_take", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_video_copy_plane", "void", &["ptr", "double", "double", "ptr", "double", "double", "double", "double"], Flag::NONE),
+    rt("ts_video_to_rgb", "void", &["ptr", "ptr", "ptr"], Flag::NONE),
 ];

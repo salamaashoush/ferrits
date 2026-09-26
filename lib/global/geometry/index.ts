@@ -16,3 +16,5 @@ export {
   DOMRectList,
   DOMRectReadOnly,
 } from "tsllvm:geometry";
+
+export type { DOMMatrix2DInit, DOMMatrixInit, DOMPointInit, DOMQuadInit, DOMRectInit } from "tsllvm:geometry";

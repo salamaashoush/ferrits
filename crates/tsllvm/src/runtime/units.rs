@@ -421,11 +421,27 @@ pub fn runtime_units(
         .filter(|f| f.as_str() != "-flto" && !sanitize_flags.contains(&f.as_str()))
         .cloned()
         .collect();
+    // libyuv as Chromium's `BUILD.gn` configures it, with the Arm
+    // extensions a build here does not select at run time left out.
+    let libyuv_flags: Vec<String> = cxx_nothrow_flags
+        .iter()
+        .cloned()
+        .chain(["-DCHROMIUM", "-DLIBYUV_DISABLE_SVE", "-DLIBYUV_DISABLE_SME", "-ffp-contract=fast"].map(String::from))
+        .collect();
+    // skcms with the transform kernels this runtime never calls left out,
+    // and nothing fused, as Chromium compiles every file.
+    let skcms_flags: Vec<String> = cxx_nothrow_flags
+        .iter()
+        .cloned()
+        .chain(["-DSKCMS_DISABLE_HSW", "-DSKCMS_DISABLE_SKX", "-ffp-contract=off"].map(String::from))
+        .collect();
     for (i, p) in vendored_cxx.iter().enumerate() {
         let name = VENDOR_CXX_UNITS[i];
         let flags = match name {
             "cxxshim.cc" => &shim_flags,
             n if CXX_THROWS.contains(&n) => &cxx_flags,
+            n if n.starts_with("vendor/libyuv/") => &libyuv_flags,
+            n if n.starts_with("vendor/skcms/") => &skcms_flags,
             _ => &cxx_nothrow_flags,
         };
         units.push(Unit::new(p, name, flags));
@@ -557,6 +573,8 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("codec_audio.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("codec_audio_encode.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("sinc.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("video_frame.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("video_color.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
 ];
 
 /// The units a WASI build leaves out and a browser build carries: raylib
@@ -659,7 +677,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 111] = [
+pub const RUNTIME_UNITS: [&str; 113] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -670,6 +688,9 @@ pub const RUNTIME_UNITS: [&str; 111] = [
     // The media surfaces. `media.c` is the counted handle they share and each
     // codec is a unit of its own, so a program decoding audio links no video.
     "media.c", "codec_audio.c", "codec_audio_encode.c",
+    // A `VideoFrame`'s copies, and Skia's draw of one into RGB, which the
+    // 2D context's `drawImage` of a frame is too.
+    "video_frame.c", "video_color.c",
     // `media::SincResampler`, which `decodeAudioData` and the Opus encoder
     // both resample through.
     "sinc.c",
@@ -1456,8 +1477,25 @@ pub const ICU_DATA_UNIT: &str = "vendor/icu/icudata.S";
 ///
 /// Both are compiled with the standard swapped and this project's warning set
 /// off, because the set is C's.
-pub const VENDOR_CXX_UNITS: [&str; 5] =
-    ["vendor/ada/ada.cpp", "vendor/fdlibm/ieee754.cc", "dtoa.cpp", "math.cpp", "cxxshim.cc"];
+pub const VENDOR_CXX_UNITS: [&str; 34] = [
+    "vendor/ada/ada.cpp", "vendor/fdlibm/ieee754.cc", "dtoa.cpp", "math.cpp", "cxxshim.cc",
+    // libyuv, which converts a frame to RGB as Chrome's copy of one does,
+    // and skcms, which is Skia's colour space arithmetic behind the draw.
+    "vendor/libyuv/source/convert.cc", "vendor/libyuv/source/convert_argb.cc",
+    "vendor/libyuv/source/convert_from.cc", "vendor/libyuv/source/convert_from_argb.cc",
+    "vendor/libyuv/source/convert_to_argb.cc", "vendor/libyuv/source/convert_to_i420.cc",
+    "vendor/libyuv/source/cpu_id.cc", "vendor/libyuv/source/planar_functions.cc",
+    "vendor/libyuv/source/rotate.cc", "vendor/libyuv/source/rotate_any.cc",
+    "vendor/libyuv/source/rotate_argb.cc", "vendor/libyuv/source/rotate_common.cc",
+    "vendor/libyuv/source/rotate_gcc.cc", "vendor/libyuv/source/rotate_neon64.cc",
+    "vendor/libyuv/source/row_any.cc", "vendor/libyuv/source/row_common.cc", "vendor/libyuv/source/row_gcc.cc",
+    "vendor/libyuv/source/row_neon64.cc", "vendor/libyuv/source/scale.cc", "vendor/libyuv/source/scale_any.cc",
+    "vendor/libyuv/source/scale_argb.cc", "vendor/libyuv/source/scale_common.cc",
+    "vendor/libyuv/source/scale_gcc.cc", "vendor/libyuv/source/scale_neon64.cc",
+    "vendor/libyuv/source/scale_rgb.cc", "vendor/libyuv/source/scale_uv.cc",
+    "vendor/libyuv/source/video_common.cc",
+    "vendor/skcms/skcms.cc", "vendor/skcms/src/skcms_TransformBaseline.cc",
+];
 
 /// The C++ units that can raise, which is the one that allocates.
 ///

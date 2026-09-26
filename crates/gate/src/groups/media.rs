@@ -43,6 +43,7 @@ const WEBCODECS: Standard = Standard {
 const WEBCODECS_OWNED: &[&str] = &[
     "AacBitstreamFormat",
     "AacEncoderConfig",
+    "AlphaOption",
     "AudioData",
     "AudioDataCopyToOptions",
     "AudioDataInit",
@@ -68,6 +69,17 @@ const WEBCODECS_OWNED: &[&str] = &[
     "OpusBitstreamFormat",
     "OpusEncoderConfig",
     "OpusSignal",
+    "PlaneLayout",
+    "VideoColorPrimaries",
+    "VideoColorSpace",
+    "VideoColorSpaceInit",
+    "VideoFrameBufferInit",
+    "VideoFrameCopyToOptions",
+    "VideoFrameInit",
+    "VideoFrameMetadata",
+    "VideoMatrixCoefficients",
+    "VideoPixelFormat",
+    "VideoTransferCharacteristics",
 ];
 
 pub fn checks(ctx: &Ctx) -> Vec<Check> {

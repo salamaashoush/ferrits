@@ -181,6 +181,8 @@ pub fn vendor_include() -> Vec<String> {
         // libopus's public headers, which `audio_decode.c` includes; its
         // private ones stay on its own units' path.
         format!("-I{}", dir.join("vendor/opus/include").display()),
+        format!("-I{}", dir.join("vendor/libyuv/include").display()),
+        format!("-I{}", dir.join("vendor/skcms").display()),
         // ICU's two libraries, ahead of the machine's headers rather than
         // beside them: a box with `libicu-dev` on it has `unicode/uloc.h` on
         // the default search path too, and `intl.c` compiled against those

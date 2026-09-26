@@ -24,5 +24,13 @@ members! {
             Lower::Rt("ts_codec_opus_description", &[At(0), At(1)]);
         fn encodedNext(MediaValue, (Prim<F64>)) -> Num = Lower::Rt("ts_codec_encoded_next", &[At(0), At(1)]);
         fn encodedTake(MediaValue, (Prim<U8>)) -> Void = Lower::Rt("ts_codec_encoded_take", &[At(0), At(1)]);
+        // A plane's rows from one buffer into another: source, its offset
+        // and stride, destination, its offset and stride, bytes a row, rows.
+        fn copyPlane((Prim<U8>), Num, Num, (Prim<U8>), Num, Num, Num, Num) -> Void =
+            Lower::Rt("ts_video_copy_plane", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
+        // A frame's rectangle into an RGB layout, the numbers being what
+        // `convertParams` in `video_frame.ts` lays out.
+        fn frameToRGB((Prim<U8>), (Prim<F64>), (Prim<U8>)) -> Void =
+            Lower::Rt("ts_video_to_rgb", &[At(0), At(1), At(2)]);
     }
 }

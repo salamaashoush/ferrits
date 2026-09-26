@@ -88,6 +88,20 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("EncodedAudioChunkType", "lib/global/webcodecs/index.ts"),
     ("EncodedVideoChunkInit", "lib/global/webcodecs/index.ts"),
     ("EncodedVideoChunkType", "lib/global/webcodecs/index.ts"),
+    ("VideoColorSpace", "lib/global/webcodecs/index.ts"),
+    ("VideoFrame", "lib/global/webcodecs/index.ts"),
+    ("AlphaOption", "lib/global/webcodecs/index.ts"),
+    ("PlaneLayout", "lib/global/webcodecs/index.ts"),
+    ("VideoColorPrimaries", "lib/global/webcodecs/index.ts"),
+    ("VideoColorSpaceInit", "lib/global/webcodecs/index.ts"),
+    ("VideoFrameBufferInit", "lib/global/webcodecs/index.ts"),
+    ("VideoFrameCopyToOptions", "lib/global/webcodecs/index.ts"),
+    ("VideoFrameInit", "lib/global/webcodecs/index.ts"),
+    ("VideoFrameMetadata", "lib/global/webcodecs/index.ts"),
+    ("VideoMatrixCoefficients", "lib/global/webcodecs/index.ts"),
+    ("VideoPixelFormat", "lib/global/webcodecs/index.ts"),
+    ("VideoTransferCharacteristics", "lib/global/webcodecs/index.ts"),
+    ("PredefinedColorSpace", "lib/global/webcodecs/index.ts"),
     // Web Audio, which a page has on the global object and node does not
     // have at all. `tsllvm:audio` is the same classes under a specifier.
     ("AnalyserNode", "lib/global/webaudio/index.ts"),
@@ -228,6 +242,11 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("DOMRect", "lib/global/geometry/index.ts"),
     ("DOMRectList", "lib/global/geometry/index.ts"),
     ("DOMRectReadOnly", "lib/global/geometry/index.ts"),
+    ("DOMMatrix2DInit", "lib/global/geometry/index.ts"),
+    ("DOMMatrixInit", "lib/global/geometry/index.ts"),
+    ("DOMPointInit", "lib/global/geometry/index.ts"),
+    ("DOMQuadInit", "lib/global/geometry/index.ts"),
+    ("DOMRectInit", "lib/global/geometry/index.ts"),
 ];
 
 /// The prefix this project's own packages are spelled under.

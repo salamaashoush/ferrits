@@ -31,3 +31,21 @@ export type {
   EncodedVideoChunkInit,
   EncodedVideoChunkType,
 } from "./chunk.ts";
+export { VideoColorSpace } from "./color_space.ts";
+export type {
+  VideoColorPrimaries,
+  VideoColorSpaceInit,
+  VideoMatrixCoefficients,
+  VideoTransferCharacteristics,
+} from "./color_space.ts";
+export { VideoFrame } from "./video_frame.ts";
+export type {
+  AlphaOption,
+  PlaneLayout,
+  PredefinedColorSpace,
+  VideoFrameBufferInit,
+  VideoFrameCopyToOptions,
+  VideoFrameInit,
+  VideoFrameMetadata,
+  VideoPixelFormat,
+} from "./video_frame.ts";
