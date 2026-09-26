@@ -388,12 +388,32 @@ pub fn runtime_units(
     };
     let opus_sse41 = kernel(&["sse4.1"]);
     let opus_avx2 = kernel(&["avx", "fma", "avx2"]);
+    // libvpx with the two defines Chromium's `libvpx_config` adds, its own
+    // configuration directory ahead of everything else's `config.h`.
+    let vpx_dir = super::pack::runtime_dir().join("vendor/libvpx");
+    let vpx_flags: Vec<String> = [format!("-I{}", vpx_dir.display()), format!("-I{}", vpx_dir.join("config").display())]
+        .into_iter()
+        .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
+        .chain(["-DCHROMIUM", "-DVPX_MAX_ALLOCABLE_MEMORY=((1ULL << 31) - (1 << 21))", "-w"].map(String::from))
+        .collect();
+    let dav1d_dir = super::pack::runtime_dir().join("vendor/dav1d");
+    let dav1d_flags: Vec<String> = [
+        format!("-I{}", dav1d_dir.display()),
+        format!("-I{}", dav1d_dir.join("include").display()),
+        format!("-I{}", dav1d_dir.join("include/dav1d").display()),
+    ]
+    .into_iter()
+    .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
+    .chain(["-w".to_string()])
+    .collect();
     for (i, p) in vendored.iter().enumerate() {
         let name = VENDOR_UNITS[i];
         let flags = match name {
             n if n.starts_with("vendor/opus/") && n.ends_with("_sse4_1.c") => &opus_sse41,
             n if n.starts_with("vendor/opus/") && (n.ends_with("_avx2.c") || n.ends_with("pitch_avx.c")) => &opus_avx2,
             n if n.starts_with("vendor/opus/") => &opus_flags,
+            n if n.starts_with("vendor/libvpx/") => &vpx_flags,
+            n if n.starts_with("vendor/dav1d/") => &dav1d_flags,
             n if n.starts_with("vendor/raylib/") || n.starts_with("vendor/raygui/") => {
                 &raylib_flags
             }
@@ -575,6 +595,7 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("sinc.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("video_frame.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("video_color.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("codec_video.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
 ];
 
 /// The units a WASI build leaves out and a browser build carries: raylib
@@ -647,14 +668,18 @@ pub const BROWSER_ABSENT: &[(&str, &str)] = &[
 pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "ws_web.c", "dom.c", "dom_api.c", "webgpu_web.c"];
 
 /// The vendored directories no WASI build carries.
-pub const WASM_ABSENT_VENDOR: &[&str] =
-    &["vendor/raylib/", "vendor/raygui/", "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/"];
+pub const WASM_ABSENT_VENDOR: &[&str] = &[
+    "vendor/raylib/", "vendor/raygui/", "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/",
+    "vendor/libyuv/", "vendor/skcms/", "vendor/libvpx/", "vendor/dav1d/",
+];
 
 /// The ones a browser build leaves out too: a page has no terminal, and Web
 /// Audio's transforms and decoders go with the engine, which a page build
 /// does not carry.
-pub const BROWSER_ABSENT_VENDOR: &[&str] =
-    &["vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/"];
+pub const BROWSER_ABSENT_VENDOR: &[&str] = &[
+    "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/", "vendor/libyuv/", "vendor/skcms/",
+    "vendor/libvpx/", "vendor/dav1d/",
+];
 
 /// The two that only the socket units read.
 pub const WASIP1_ABSENT_VENDOR: &[&str] = &["vendor/nghttp2/", "vendor/picohttpparser/"];
@@ -677,7 +702,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 113] = [
+pub const RUNTIME_UNITS: [&str; 114] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -690,7 +715,7 @@ pub const RUNTIME_UNITS: [&str; 113] = [
     "media.c", "codec_audio.c", "codec_audio_encode.c",
     // A `VideoFrame`'s copies, and Skia's draw of one into RGB, which the
     // 2D context's `drawImage` of a frame is too.
-    "video_frame.c", "video_color.c",
+    "video_frame.c", "video_color.c", "codec_video.c",
     // `media::SincResampler`, which `decodeAudioData` and the Opus encoder
     // both resample through.
     "sinc.c",
@@ -775,7 +800,7 @@ pub const RUNTIME_UNITS: [&str; 113] = [
 /// turning a single warning off for everyone to accommodate it would be worse.
 /// The standard, the optimisation level and `-flto` are still the same, so the
 /// object is the same kind of object every other unit produces.
-pub const VENDOR_UNITS: [&str; 216] = [
+pub const VENDOR_UNITS: [&str; 423] = [
     "vendor/picohttpparser/picohttpparser.c",
     // PFFFT, Chromium's copy: Web Audio's periodic waves, and the analyser's
     // and convolver's transforms.
@@ -928,6 +953,106 @@ pub const VENDOR_UNITS: [&str; 216] = [
     // while the parser is being generated. `runtime/vendor/NOTICE` carries the
     // define set, what each half of it measured, and why `THREADSAFE` is 2.
     "vendor/sqlite/sqlite3.c",
+    // libvpx, VP8 and VP9 both ways, from the list and the pregenerated
+    // configuration Chromium builds its generic, C only, target from.
+    "vendor/libvpx/vp8/common/alloccommon.c", "vendor/libvpx/vp8/common/blockd.c",
+    "vendor/libvpx/vp8/common/dequantize.c", "vendor/libvpx/vp8/common/entropy.c",
+    "vendor/libvpx/vp8/common/entropymode.c", "vendor/libvpx/vp8/common/entropymv.c",
+    "vendor/libvpx/vp8/common/extend.c", "vendor/libvpx/vp8/common/filter.c",
+    "vendor/libvpx/vp8/common/findnearmv.c", "vendor/libvpx/vp8/common/generic/systemdependent.c",
+    "vendor/libvpx/vp8/common/idct_blk.c", "vendor/libvpx/vp8/common/idctllm.c",
+    "vendor/libvpx/vp8/common/loopfilter_filters.c", "vendor/libvpx/vp8/common/mbpitch.c",
+    "vendor/libvpx/vp8/common/mfqe.c", "vendor/libvpx/vp8/common/modecont.c",
+    "vendor/libvpx/vp8/common/postproc.c", "vendor/libvpx/vp8/common/quant_common.c",
+    "vendor/libvpx/vp8/common/reconinter.c", "vendor/libvpx/vp8/common/reconintra.c",
+    "vendor/libvpx/vp8/common/reconintra4x4.c", "vendor/libvpx/vp8/common/rtcd.c",
+    "vendor/libvpx/vp8/common/setupintrarecon.c", "vendor/libvpx/vp8/common/swapyv12buffer.c",
+    "vendor/libvpx/vp8/common/treecoder.c", "vendor/libvpx/vp8/common/vp8_loopfilter.c",
+    "vendor/libvpx/vp8/common/vp8_skin_detection.c", "vendor/libvpx/vp8/decoder/dboolhuff.c",
+    "vendor/libvpx/vp8/decoder/decodeframe.c", "vendor/libvpx/vp8/decoder/decodemv.c",
+    "vendor/libvpx/vp8/decoder/detokenize.c", "vendor/libvpx/vp8/decoder/onyxd_if.c",
+    "vendor/libvpx/vp8/decoder/threading.c", "vendor/libvpx/vp8/encoder/bitstream.c",
+    "vendor/libvpx/vp8/encoder/boolhuff.c", "vendor/libvpx/vp8/encoder/copy_c.c",
+    "vendor/libvpx/vp8/encoder/dct.c", "vendor/libvpx/vp8/encoder/denoising.c",
+    "vendor/libvpx/vp8/encoder/encodeframe.c", "vendor/libvpx/vp8/encoder/encodeintra.c",
+    "vendor/libvpx/vp8/encoder/encodemb.c", "vendor/libvpx/vp8/encoder/encodemv.c",
+    "vendor/libvpx/vp8/encoder/ethreading.c", "vendor/libvpx/vp8/encoder/lookahead.c",
+    "vendor/libvpx/vp8/encoder/mcomp.c", "vendor/libvpx/vp8/encoder/modecosts.c",
+    "vendor/libvpx/vp8/encoder/mr_dissim.c", "vendor/libvpx/vp8/encoder/onyx_if.c",
+    "vendor/libvpx/vp8/encoder/pickinter.c", "vendor/libvpx/vp8/encoder/picklpf.c",
+    "vendor/libvpx/vp8/encoder/ratectrl.c", "vendor/libvpx/vp8/encoder/rdopt.c",
+    "vendor/libvpx/vp8/encoder/segmentation.c", "vendor/libvpx/vp8/encoder/tokenize.c",
+    "vendor/libvpx/vp8/encoder/treewriter.c", "vendor/libvpx/vp8/encoder/vp8_quantize.c",
+    "vendor/libvpx/vp8/vp8_cx_iface.c", "vendor/libvpx/vp8/vp8_dx_iface.c",
+    "vendor/libvpx/vp9/common/vp9_alloccommon.c", "vendor/libvpx/vp9/common/vp9_blockd.c",
+    "vendor/libvpx/vp9/common/vp9_common_data.c", "vendor/libvpx/vp9/common/vp9_entropy.c",
+    "vendor/libvpx/vp9/common/vp9_entropymode.c", "vendor/libvpx/vp9/common/vp9_entropymv.c",
+    "vendor/libvpx/vp9/common/vp9_filter.c", "vendor/libvpx/vp9/common/vp9_frame_buffers.c",
+    "vendor/libvpx/vp9/common/vp9_idct.c", "vendor/libvpx/vp9/common/vp9_loopfilter.c",
+    "vendor/libvpx/vp9/common/vp9_mvref_common.c", "vendor/libvpx/vp9/common/vp9_pred_common.c",
+    "vendor/libvpx/vp9/common/vp9_quant_common.c", "vendor/libvpx/vp9/common/vp9_reconinter.c",
+    "vendor/libvpx/vp9/common/vp9_reconintra.c", "vendor/libvpx/vp9/common/vp9_rtcd.c",
+    "vendor/libvpx/vp9/common/vp9_scale.c", "vendor/libvpx/vp9/common/vp9_scan.c",
+    "vendor/libvpx/vp9/common/vp9_seg_common.c", "vendor/libvpx/vp9/common/vp9_thread_common.c",
+    "vendor/libvpx/vp9/common/vp9_tile_common.c", "vendor/libvpx/vp9/decoder/vp9_decodeframe.c",
+    "vendor/libvpx/vp9/decoder/vp9_decodemv.c", "vendor/libvpx/vp9/decoder/vp9_decoder.c",
+    "vendor/libvpx/vp9/decoder/vp9_detokenize.c", "vendor/libvpx/vp9/decoder/vp9_dsubexp.c",
+    "vendor/libvpx/vp9/decoder/vp9_job_queue.c", "vendor/libvpx/vp9/encoder/vp9_aq_cyclicrefresh.c",
+    "vendor/libvpx/vp9/encoder/vp9_bitstream.c", "vendor/libvpx/vp9/encoder/vp9_context_tree.c",
+    "vendor/libvpx/vp9/encoder/vp9_cost.c", "vendor/libvpx/vp9/encoder/vp9_dct.c",
+    "vendor/libvpx/vp9/encoder/vp9_denoiser.c", "vendor/libvpx/vp9/encoder/vp9_encodeframe.c",
+    "vendor/libvpx/vp9/encoder/vp9_encodemb.c", "vendor/libvpx/vp9/encoder/vp9_encodemv.c",
+    "vendor/libvpx/vp9/encoder/vp9_encoder.c", "vendor/libvpx/vp9/encoder/vp9_ethread.c",
+    "vendor/libvpx/vp9/encoder/vp9_ext_ratectrl.c", "vendor/libvpx/vp9/encoder/vp9_extend.c",
+    "vendor/libvpx/vp9/encoder/vp9_frame_scale.c", "vendor/libvpx/vp9/encoder/vp9_lookahead.c",
+    "vendor/libvpx/vp9/encoder/vp9_mcomp.c", "vendor/libvpx/vp9/encoder/vp9_multi_thread.c",
+    "vendor/libvpx/vp9/encoder/vp9_noise_estimate.c", "vendor/libvpx/vp9/encoder/vp9_picklpf.c",
+    "vendor/libvpx/vp9/encoder/vp9_pickmode.c", "vendor/libvpx/vp9/encoder/vp9_quantize.c",
+    "vendor/libvpx/vp9/encoder/vp9_ratectrl.c", "vendor/libvpx/vp9/encoder/vp9_rd.c",
+    "vendor/libvpx/vp9/encoder/vp9_rdopt.c", "vendor/libvpx/vp9/encoder/vp9_resize.c",
+    "vendor/libvpx/vp9/encoder/vp9_segmentation.c", "vendor/libvpx/vp9/encoder/vp9_skin_detection.c",
+    "vendor/libvpx/vp9/encoder/vp9_speed_features.c", "vendor/libvpx/vp9/encoder/vp9_subexp.c",
+    "vendor/libvpx/vp9/encoder/vp9_svc_layercontext.c", "vendor/libvpx/vp9/encoder/vp9_tokenize.c",
+    "vendor/libvpx/vp9/encoder/vp9_tpl_model.c", "vendor/libvpx/vp9/encoder/vp9_treewriter.c",
+    "vendor/libvpx/vp9/vp9_cx_iface.c", "vendor/libvpx/vp9/vp9_dx_iface.c",
+    "vendor/libvpx/vp9/vp9_iface_common.c", "vendor/libvpx/vpx/src/vpx_codec.c",
+    "vendor/libvpx/vpx/src/vpx_decoder.c", "vendor/libvpx/vpx/src/vpx_encoder.c",
+    "vendor/libvpx/vpx/src/vpx_image.c", "vendor/libvpx/vpx_dsp/add_noise.c", "vendor/libvpx/vpx_dsp/avg.c",
+    "vendor/libvpx/vpx_dsp/bitreader.c", "vendor/libvpx/vpx_dsp/bitreader_buffer.c",
+    "vendor/libvpx/vpx_dsp/bitwriter.c", "vendor/libvpx/vpx_dsp/bitwriter_buffer.c",
+    "vendor/libvpx/vpx_dsp/deblock.c", "vendor/libvpx/vpx_dsp/fwd_txfm.c", "vendor/libvpx/vpx_dsp/intrapred.c",
+    "vendor/libvpx/vpx_dsp/inv_txfm.c", "vendor/libvpx/vpx_dsp/loopfilter.c", "vendor/libvpx/vpx_dsp/prob.c",
+    "vendor/libvpx/vpx_dsp/psnr.c", "vendor/libvpx/vpx_dsp/quantize.c", "vendor/libvpx/vpx_dsp/sad.c",
+    "vendor/libvpx/vpx_dsp/skin_detection.c", "vendor/libvpx/vpx_dsp/sse.c", "vendor/libvpx/vpx_dsp/subtract.c",
+    "vendor/libvpx/vpx_dsp/sum_squares.c", "vendor/libvpx/vpx_dsp/variance.c",
+    "vendor/libvpx/vpx_dsp/vpx_convolve.c", "vendor/libvpx/vpx_dsp/vpx_dsp_rtcd.c",
+    "vendor/libvpx/vpx_mem/vpx_mem.c", "vendor/libvpx/vpx_scale/generic/gen_scalers.c",
+    "vendor/libvpx/vpx_scale/generic/vpx_scale.c", "vendor/libvpx/vpx_scale/generic/yv12config.c",
+    "vendor/libvpx/vpx_scale/generic/yv12extend.c", "vendor/libvpx/vpx_scale/vpx_scale_rtcd.c",
+    "vendor/libvpx/vpx_util/vpx_thread.c", "vendor/libvpx/vpx_util/vpx_write_yuv_frame.c",
+    "vendor/libvpx/config/vpx_config.c",
+    // dav1d without its assembly. The `_tmpl` files are compiled once for
+    // eight bits and once for sixteen, which is what the two directories of
+    // two-line files are: a source compiled twice needs two names.
+    "vendor/dav1d/src/cdf.c", "vendor/dav1d/src/cpu.c", "vendor/dav1d/src/ctx.c", "vendor/dav1d/src/data.c",
+    "vendor/dav1d/src/decode.c", "vendor/dav1d/src/dequant_tables.c", "vendor/dav1d/src/getbits.c",
+    "vendor/dav1d/src/intra_edge.c", "vendor/dav1d/src/itx_1d.c", "vendor/dav1d/src/lf_mask.c",
+    "vendor/dav1d/src/lib.c", "vendor/dav1d/src/log.c", "vendor/dav1d/src/mem.c", "vendor/dav1d/src/msac.c",
+    "vendor/dav1d/src/obu.c", "vendor/dav1d/src/pal.c", "vendor/dav1d/src/picture.c", "vendor/dav1d/src/qm.c",
+    "vendor/dav1d/src/ref.c", "vendor/dav1d/src/refmvs.c", "vendor/dav1d/src/scan.c",
+    "vendor/dav1d/src/tables.c", "vendor/dav1d/src/thread_task.c", "vendor/dav1d/src/warpmv.c",
+    "vendor/dav1d/src/wedge.c", "vendor/dav1d/bitdepth8/cdef.c", "vendor/dav1d/bitdepth8/cdef_apply.c",
+    "vendor/dav1d/bitdepth8/fg_apply.c", "vendor/dav1d/bitdepth8/filmgrain.c", "vendor/dav1d/bitdepth8/ipred.c",
+    "vendor/dav1d/bitdepth8/ipred_prepare.c", "vendor/dav1d/bitdepth8/itx.c",
+    "vendor/dav1d/bitdepth8/lf_apply.c", "vendor/dav1d/bitdepth8/loopfilter.c",
+    "vendor/dav1d/bitdepth8/looprestoration.c", "vendor/dav1d/bitdepth8/lr_apply.c",
+    "vendor/dav1d/bitdepth8/mc.c", "vendor/dav1d/bitdepth8/recon.c", "vendor/dav1d/bitdepth16/cdef.c",
+    "vendor/dav1d/bitdepth16/cdef_apply.c", "vendor/dav1d/bitdepth16/fg_apply.c",
+    "vendor/dav1d/bitdepth16/filmgrain.c", "vendor/dav1d/bitdepth16/ipred.c",
+    "vendor/dav1d/bitdepth16/ipred_prepare.c", "vendor/dav1d/bitdepth16/itx.c",
+    "vendor/dav1d/bitdepth16/lf_apply.c", "vendor/dav1d/bitdepth16/loopfilter.c",
+    "vendor/dav1d/bitdepth16/looprestoration.c", "vendor/dav1d/bitdepth16/lr_apply.c",
+    "vendor/dav1d/bitdepth16/mc.c", "vendor/dav1d/bitdepth16/recon.c",
 ];
 
 /// SQLite's defines, which are in `sqlite_defines.rs` beside `Cargo.toml`.

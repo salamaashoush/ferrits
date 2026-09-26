@@ -23,4 +23,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_codec_encoded_take", "void", &["ptr", "ptr"], Flag::NONE),
     rt("ts_video_copy_plane", "void", &["ptr", "double", "double", "ptr", "double", "double", "double", "double"], Flag::NONE),
     rt("ts_video_to_rgb", "void", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_codec_video_decoder", "ptr", &["double", "double", "double", "double"], Flag::NONE),
+    rt("ts_codec_video_decode", "double", &["ptr", "ptr", "double"], Flag::NONE),
+    rt("ts_codec_video_flush", "double", &["ptr", "double", "double", "double"], Flag::NONE),
+    rt("ts_codec_video_reset", "void", &["ptr"], Flag::NONE),
+    rt("ts_codec_video_next", "double", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_codec_video_take", "void", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_codec_video_key_frame", "double", &["double", "ptr"], Flag::NONE),
 ];

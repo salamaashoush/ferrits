@@ -32,5 +32,17 @@ members! {
         // `convertParams` in `video_frame.ts` lays out.
         fn frameToRGB((Prim<U8>), (Prim<F64>), (Prim<U8>)) -> Void =
             Lower::Rt("ts_video_to_rgb", &[At(0), At(1), At(2)]);
+        // A `VideoDecoder`'s codec: the codec's number, the coded size the
+        // configuration hints at, and whether it asked for low latency. Null
+        // where the codec does not open.
+        fn videoDecoder(Num, Num, Num, Num) -> (Null<MediaValue>) =
+            Lower::Rt("ts_codec_video_decoder", &[At(0), At(1), At(2), At(3)]);
+        fn videoDecode(MediaValue, (Prim<U8>), Num) -> Num = Lower::Rt("ts_codec_video_decode", &[At(0), At(1), At(2)]);
+        fn videoFlush(MediaValue, Num, Num, Num) -> Num =
+            Lower::Rt("ts_codec_video_flush", &[At(0), At(1), At(2), At(3)]);
+        fn videoReset(MediaValue) -> Void = Lower::Rt("ts_codec_video_reset", &[At(0)]);
+        fn videoNext(MediaValue, (Prim<F64>)) -> Num = Lower::Rt("ts_codec_video_next", &[At(0), At(1)]);
+        fn videoTake(MediaValue, (Prim<U8>)) -> Void = Lower::Rt("ts_codec_video_take", &[At(0), At(1)]);
+        fn videoKeyFrame(Num, (Prim<U8>)) -> Num = Lower::Rt("ts_codec_video_key_frame", &[At(0), At(1)]);
     }
 }

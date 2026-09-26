@@ -104,4 +104,29 @@ for (const s of STREAMS) {
   }
   if (decoder.state !== "closed") decoder.close();
 }
+// A flush opens the decoder afresh, so what comes after one starts over: the
+// pre-skip comes off the front again and the timestamps start from the next
+// chunk's.
+{
+  const s = STREAMS[0]!;
+  const outputs: AudioData[] = [];
+  const decoder = new AudioDecoder({
+    output: (d: AudioData) => { outputs.push(d); },
+    error: (e: DOMException) => { console.log("after a flush error", e.name, e.message); },
+  });
+  const config: AudioDecoderConfig = { codec: s.codec, sampleRate: s.rate, numberOfChannels: s.channels };
+  if (s.description !== null) config.description = bytes(s.description);
+  decoder.configure(config);
+  for (let i = 0; i < s.packets.length; i++) {
+    const [timestamp, duration, data] = s.packets[i]!;
+    decoder.decode(new EncodedAudioChunk({ type: "key", timestamp, duration, data: bytes(data) }));
+    if (i === 2) await decoder.flush();
+  }
+  await decoder.flush();
+  for (const d of outputs) {
+    console.log("after a flush", d.numberOfFrames, d.timestamp, d.duration, digest(d));
+    d.close();
+  }
+  decoder.close();
+}
 console.log("decode_opus: ok");

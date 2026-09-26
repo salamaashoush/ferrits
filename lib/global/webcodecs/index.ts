@@ -7,7 +7,7 @@
 // a specifier, one implementation spelt twice.
 
 export {
-  AudioData, AudioDecoder, AudioEncoder, EncodedAudioChunk, EncodedVideoChunk, VideoColorSpace, VideoFrame,
+  AudioData, AudioDecoder, AudioEncoder, EncodedAudioChunk, EncodedVideoChunk, VideoColorSpace, VideoDecoder, VideoFrame,
 } from "tsllvm:webcodecs";
 
 export type {
@@ -39,6 +39,11 @@ export type {
   AlphaOption,
   PlaneLayout,
   PredefinedColorSpace,
+  HardwareAcceleration,
+  VideoDecoderConfig,
+  VideoDecoderInit,
+  VideoDecoderSupport,
+  VideoFrameOutputCallback,
   VideoColorPrimaries,
   VideoColorSpaceInit,
   VideoFrameBufferInit,

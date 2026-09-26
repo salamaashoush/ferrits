@@ -183,6 +183,10 @@ pub fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/opus/include").display()),
         format!("-I{}", dir.join("vendor/libyuv/include").display()),
         format!("-I{}", dir.join("vendor/skcms").display()),
+        // libvpx's and dav1d's public headers, which `codec_video.c`
+        // includes; their private ones stay on their own units' path.
+        format!("-I{}", dir.join("vendor/libvpx").display()),
+        format!("-I{}", dir.join("vendor/dav1d/include").display()),
         // ICU's two libraries, ahead of the machine's headers rather than
         // beside them: a box with `libicu-dev` on it has `unicode/uloc.h` on
         // the default search path too, and `intl.c` compiled against those

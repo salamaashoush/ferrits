@@ -71,7 +71,7 @@ export interface VideoFrameCopyToOptions {
 }
 
 // The enum's order, which is also the number a format is to the runtime.
-const FORMATS: VideoPixelFormat[] = [
+export const FORMATS: VideoPixelFormat[] = [
   "I420", "I420P10", "I420P12", "I420A", "I420AP10", "I420AP12",
   "I422", "I422P10", "I422P12", "I422A", "I422AP10", "I422AP12",
   "I444", "I444P10", "I444P12", "I444A", "I444AP10", "I444AP12",

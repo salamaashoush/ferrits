@@ -49,3 +49,11 @@ export type {
   VideoFrameMetadata,
   VideoPixelFormat,
 } from "./video_frame.ts";
+export { VideoDecoder } from "./video_decoder.ts";
+export type {
+  HardwareAcceleration,
+  VideoDecoderConfig,
+  VideoDecoderInit,
+  VideoDecoderSupport,
+  VideoFrameOutputCallback,
+} from "./video_decoder.ts";

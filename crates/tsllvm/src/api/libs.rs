@@ -102,6 +102,12 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("VideoPixelFormat", "lib/global/webcodecs/index.ts"),
     ("VideoTransferCharacteristics", "lib/global/webcodecs/index.ts"),
     ("PredefinedColorSpace", "lib/global/webcodecs/index.ts"),
+    ("VideoDecoder", "lib/global/webcodecs/index.ts"),
+    ("HardwareAcceleration", "lib/global/webcodecs/index.ts"),
+    ("VideoDecoderConfig", "lib/global/webcodecs/index.ts"),
+    ("VideoDecoderInit", "lib/global/webcodecs/index.ts"),
+    ("VideoDecoderSupport", "lib/global/webcodecs/index.ts"),
+    ("VideoFrameOutputCallback", "lib/global/webcodecs/index.ts"),
     // Web Audio, which a page has on the global object and node does not
     // have at all. `tsllvm:audio` is the same classes under a specifier.
     ("AnalyserNode", "lib/global/webaudio/index.ts"),

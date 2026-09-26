@@ -1,25 +1,13 @@
 // `AudioDecoder`: encoded chunks in, `AudioData` out, over the codecs
-// `runtime/codec_audio.c` holds.
-//
-// The control queue is Chrome's `DecoderTemplate`: a method validates and
-// throws where the program called it, and what it asks for is a request
-// worked through in a task of its own, so an output, an error and a settled
-// flush reach the program after the call that caused them returns.
+// `runtime/codec_audio.c` holds, behind the control queue `decoder.ts` is.
 
 import * as raw from "tsllvm:webcodecs/raw";
 
 import { AudioData, type AudioSampleFormat } from "./audio_data.ts";
 import { type AllowSharedBufferSource, bytesOf, domException } from "./buffers.ts";
 import { EncodedAudioChunk } from "./chunk.ts";
-import {
-  type CodecState,
-  type WebCodecsErrorCallback,
-  abortError,
-  closedError,
-  prefix,
-  report,
-  unconfiguredError,
-} from "./codec.ts";
+import { type WebCodecsErrorCallback, prefix } from "./codec.ts";
+import { DecoderTemplate } from "./decoder.ts";
 
 export interface AudioDecoderConfig {
   codec: string;
@@ -115,178 +103,63 @@ function copyConfig(config: AudioDecoderConfig): AudioDecoderConfig {
   return copy;
 }
 
-const CONFIGURE = 0;
-const DECODE = 1;
-const FLUSH = 2;
-const RESET = 3;
-
-interface Request {
-  type: number;
-  generation: number;
-  codec: number;
-  config: AudioDecoderConfig | null;
-  // Why `configure` will fail once it is worked, which Chrome decides at
-  // the call and reports from the queue.
-  refusal: string | null;
-  chunk: EncodedAudioChunk | null;
-  resolve: (() => void) | null;
-  reject: ((error: DOMException) => void) | null;
-}
-
-function request(type: number, generation: number): Request {
-  return { type, generation, codec: UNKNOWN, config: null, refusal: null, chunk: null, resolve: null, reject: null };
-}
-
-export class AudioDecoder extends EventTarget {
-  _state: CodecState = "unconfigured";
-  _output: ((output: AudioData) => void) | null;
-  _error: WebCodecsErrorCallback | null;
-  _requests: Request[] = [];
-  _pending = 0;
-  _generation = 0;
-  _requireKey = true;
+export class AudioDecoder extends DecoderTemplate<AudioDecoderConfig, EncodedAudioChunk, AudioData> {
   _codec: MediaValue | null = null;
-  _working = false;
-  _dequeueOwed = false;
-  _closing = false;
-  _failure: DOMException | null = null;
-  _ondequeue: ((event: Event) => void) | null = null;
-  _ondequeueListening = false;
 
   constructor(init: AudioDecoderInit) {
-    super();
-    this._output = init.output;
-    this._error = init.error;
-  }
-
-  get state(): CodecState { return this._state; }
-  get decodeQueueSize(): number { return this._pending; }
-
-  get ondequeue(): ((event: Event) => void) | null { return this._ondequeue; }
-  set ondequeue(handler: ((event: Event) => void) | null) {
-    this._ondequeue = handler;
-    if (handler !== null && !this._ondequeueListening) {
-      this._ondequeueListening = true;
-      this.addEventListener("dequeue", (event: Event) => {
-        const current = this._ondequeue;
-        if (current !== null) current(event);
-      });
-    }
-  }
-
-  configure(config: AudioDecoderConfig): void {
-    if (this._state === "closed") throw closedError("configure", "decode", OWNER);
-    const why = invalid(config);
-    if (why !== null) throw new TypeError(prefix("configure", OWNER) + why);
-    const r = request(CONFIGURE, this._generation);
-    r.codec = codecOf(config.codec);
-    r.config = copyConfig(config);
-    if (r.codec === UNKNOWN) {
-      r.refusal = "Unknown or ambiguous codec name.";
-    } else if (config.codec === "opus" && config.description !== undefined &&
-        (bytesOf(config.description)?.byteLength ?? 0) < 19) {
-      r.refusal = "Invalid config; description is too short.";
-    }
-    this._state = "configured";
-    this._requireKey = true;
-    this._push(r);
-  }
-
-  decode(chunk: EncodedAudioChunk): void {
-    if (this._state === "closed") throw closedError("decode", "decode", OWNER);
-    if (this._state === "unconfigured") throw unconfiguredError("decode", OWNER);
-    if (this._requireKey && chunk.type !== "key") {
-      throw domException("DataError", `Failed to execute 'decode' on '${OWNER}'`);
-    }
-    this._requireKey = false;
-    const r = request(DECODE, this._generation);
-    r.chunk = chunk;
-    this._pending++;
-    this._push(r);
-  }
-
-  flush(): Promise<void> {
-    if (this._state === "closed") return Promise.reject(closedError("flush", "flush", OWNER));
-    if (this._state === "unconfigured") return Promise.reject(unconfiguredError("flush", OWNER));
-    this._requireKey = true;
-    const r = request(FLUSH, this._generation);
-    const done = new Promise<void>((resolve, reject) => {
-      r.resolve = resolve;
-      r.reject = reject;
-    });
-    this._push(r);
-    return done;
-  }
-
-  reset(): void {
-    if (this._state === "closed") throw closedError("reset", "reset", OWNER);
-    this._resetAlgorithm();
-  }
-
-  close(): void {
-    if (this._state === "closed") throw closedError("close", "close", OWNER);
-    this._shutdown(null);
+    super(init.output, init.error);
   }
 
   static isConfigSupported(config: AudioDecoderConfig): Promise<AudioDecoderSupport> {
     const why = invalid(config);
-    if (why !== null) throw new TypeError(prefix("isConfigSupported", OWNER) + why);
+    if (why !== null) return Promise.reject(new TypeError(prefix("isConfigSupported", OWNER) + why));
     const codec = codecOf(config.codec);
     return Promise.resolve({ supported: codec !== UNKNOWN, config: copyConfig(config) });
   }
 
-  _push(r: Request): void {
-    this._requests.push(r);
-    if (!this._working) {
-      this._working = true;
-      setImmediate(() => this._work());
+  _name(): string { return OWNER; }
+  _invalid(config: AudioDecoderConfig): string | null { return invalid(config); }
+  _copy(config: AudioDecoderConfig): AudioDecoderConfig { return copyConfig(config); }
+
+  _refusal(config: AudioDecoderConfig): string | null {
+    if (codecOf(config.codec) === UNKNOWN) return "Unknown or ambiguous codec name.";
+    if (config.codec === "opus" && config.description !== undefined &&
+        (bytesOf(config.description)?.byteLength ?? 0) < 19) {
+      return "Invalid config; description is too short.";
     }
+    return null;
   }
 
-  // Every request a task has, in order. One whose generation a reset or a
-  // close has passed is dropped, and a flush among them is told why.
-  _work(): void {
-    this._working = false;
-    while (this._requests.length > 0 && this._state !== "closed") {
-      const r = this._requests.shift()!;
-      if (r.generation !== this._generation) {
-        if (r.reject !== null) r.reject(this._failure ?? abortError(this._closing));
-        continue;
-      }
-      if (r.type === CONFIGURE) {
-        if (!this._configure(r)) return;
-      } else if (r.type === DECODE) {
-        this._pending--;
-        this._scheduleDequeue();
-        if (!this._decode(r.chunk!)) return;
-      } else if (r.type === FLUSH) {
-        if (r.resolve !== null) r.resolve();
-      } else if (r.type === RESET) {
-        const codec = this._codec;
-        if (codec !== null) raw.audioReset(codec);
-      }
-    }
+  _keyError(chunk: EncodedAudioChunk, verify: boolean): string | null {
+    return verify && chunk.type !== "key" ? `Failed to execute 'decode' on '${OWNER}'` : null;
   }
 
-  _configure(r: Request): boolean {
-    if (r.refusal !== null) {
-      this._shutdown(domException("NotSupportedError", r.refusal));
-      return false;
-    }
-    const config = r.config!;
+  _open(config: AudioDecoderConfig): boolean {
     const description = config.description === undefined ? null : bytesOf(config.description);
-    const codec = raw.audioDecoder(r.codec, config.sampleRate, config.numberOfChannels,
+    const codec = raw.audioDecoder(codecOf(config.codec), config.sampleRate, config.numberOfChannels,
       description ?? new Uint8Array(0));
-    if (codec === null) {
-      this._shutdown(domException("NotSupportedError",
-        "Unsupported configuration. Check isConfigSupported() prior to calling configure()."));
-      return false;
-    }
     this._codec = codec;
-    return true;
+    return codec !== null;
   }
 
-  _decode(chunk: EncodedAudioChunk): boolean {
+  _openError(): DOMException {
+    return domException("NotSupportedError",
+      "Unsupported configuration. Check isConfigSupported() prior to calling configure().");
+  }
+
+  _drain(config: AudioDecoderConfig): boolean {
+    this._closeCodec();
+    return this._open(config);
+  }
+
+  _resetCodec(): void {
+    const codec = this._codec;
+    if (codec !== null) raw.audioReset(codec);
+  }
+
+  _closeCodec(): void { this._codec = null; }
+
+  _decodeChunk(chunk: EncodedAudioChunk): boolean {
     const codec = this._codec;
     if (codec === null) return true;
     if (chunk.byteLength === 0) {
@@ -314,60 +187,8 @@ export class AudioDecoder extends EventTarget {
         data: bytes,
         transfer: [bytes.buffer],
       });
-      const callback = this._output;
-      if (callback !== null) {
-        try {
-          callback(output);
-        } catch (e) {
-          report(e);
-        }
-      }
+      this._emit(output, generation);
     }
     return true;
-  }
-
-  _scheduleDequeue(): void {
-    if (this._dequeueOwed) return;
-    this._dequeueOwed = true;
-    setImmediate(() => {
-      this._dequeueOwed = false;
-      this.dispatchEvent(new Event("dequeue"));
-    });
-  }
-
-  _resetAlgorithm(): void {
-    if (this._state === "unconfigured") return;
-    this._state = "unconfigured";
-    this._generation++;
-    this._pending = 0;
-    this._scheduleDequeue();
-    const passed = this._requests;
-    this._requests = [];
-    for (const r of passed) if (r.reject !== null) r.reject(this._failure ?? abortError(this._closing));
-    this._push(request(RESET, this._generation));
-  }
-
-  // Chrome's `Shutdown`: what is waiting is rejected with the error, or as
-  // aborted by a close, the codec goes, and the error callback is told last.
-  _shutdown(error: DOMException | null): void {
-    if (this._state === "closed") return;
-    this._closing = true;
-    this._failure = error;
-    this._resetAlgorithm();
-    this._requests = [];
-    this._state = "closed";
-    const callback = this._error;
-    this._output = null;
-    this._error = null;
-    this._codec = null;
-    this._pending = 0;
-    this._scheduleDequeue();
-    if (error !== null && callback !== null) {
-      try {
-        callback(error);
-      } catch (e) {
-        report(e);
-      }
-    }
   }
 }
