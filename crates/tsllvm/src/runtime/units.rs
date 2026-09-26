@@ -417,6 +417,25 @@ pub fn runtime_units(
     .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
     .chain(["-DCHROMIUM", "-DVPX_MAX_ALLOCABLE_MEMORY=((1ULL << 31) - (1 << 21))", "-w"].map(String::from))
     .collect();
+    // libaom's encoder as Chromium's `BUILD.gn` builds it: real time only,
+    // eight bits and no decoder, which is dav1d's. Its `x64` configuration
+    // with the SSE2 to AVX2 kernels and the assembly on x86-64, and
+    // `arm64-cpu-detect` with NEON to SVE2 on arm64, Linux and macOS alike,
+    // each picked by the CPU at startup; C alone elsewhere. Chromium's
+    // `-ffp-contract=off` is load-bearing here as it is not for libvpx: the
+    // rate control is in doubles, and arm64 would otherwise fuse its
+    // multiplies and adds and choose other quantizers than the page does.
+    let aom_config = if x86_64 { "x64" } else if aarch64 { "arm64" } else { "generic" };
+    let aom_dir = super::pack::runtime_dir().join("vendor/libaom");
+    let aom_flags: Vec<String> = [
+        format!("-I{}", aom_dir.display()),
+        format!("-I{}", aom_dir.join("config").join(aom_config).display()),
+        format!("-I{}", aom_dir.join("config").display()),
+    ]
+    .into_iter()
+    .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
+    .chain(["-ffp-contract=off", "-w"].map(String::from))
+    .collect();
     // dav1d as Chromium's `BUILD.gn` builds it on each platform: its
     // configuration for the target, the assembly for x86-64 through nasm and
     // for arm64 through clang, each picked by the CPU at run time, and its
@@ -534,6 +553,37 @@ pub fn runtime_units(
             .collect();
         vpx(&VPX_X86_64_ASM, &asm_flags);
     }
+    let aom_kernel = |set: &[&str]| -> Vec<String> { native(&aom_flags).chain(kernel_features(tc, set)).collect() };
+    let mut aom = |list: &[&str], flags: &[String]| {
+        for name in list {
+            units.push(Unit::new(&vendor_dir.join(name), name, flags));
+        }
+    };
+    aom(&AOM_UNITS, &aom_flags);
+    if aarch64 {
+        aom(&AOM_ARM64, &aom_flags);
+        aom(&AOM_ARM64_NEON, &aom_flags);
+        aom(&AOM_ARM64_CRC32, &aom_kernel(&["crc"]));
+        aom(&AOM_ARM64_NEON_DOTPROD, &aom_kernel(&["dotprod"]));
+        aom(&AOM_ARM64_NEON_I8MM, &aom_kernel(&["dotprod", "i8mm"]));
+        aom(&AOM_ARM64_SVE, &aom_kernel(&["dotprod", "i8mm", "sve"]));
+        aom(&AOM_ARM64_SVE2, &aom_kernel(&["dotprod", "i8mm", "sve", "sve2"]));
+    }
+    if x86_64 {
+        aom(&AOM_X86_64_SSE2, &aom_kernel(&["sse2"]));
+        aom(&AOM_X86_64_SSE3, &aom_kernel(&["sse3"]));
+        aom(&AOM_X86_64_SSSE3, &aom_kernel(&["ssse3"]));
+        aom(&AOM_X86_64_SSE4_1, &aom_kernel(&["sse4.1"]));
+        aom(&AOM_X86_64_SSE4_2, &aom_kernel(&["sse4.2"]));
+        aom(&AOM_X86_64_AVX, &aom_kernel(&["avx"]));
+        aom(&AOM_X86_64_AVX2, &aom_kernel(&["avx", "avx2"]));
+        let asm_flags: Vec<String> = ["-DPIC", "-felf64", "-DCHROMIUM"]
+            .map(String::from)
+            .into_iter()
+            .chain([aom_dir.clone(), aom_dir.join("config").join(aom_config)].iter().map(|d| format!("-I{}/", d.display())))
+            .collect();
+        aom(&AOM_X86_64_ASM, &asm_flags);
+    }
     // `cxxshim.cc` is the one unit that must not be bitcode. Its
     // `__throw_out_of_range_fmt` is weak so that libstdc++'s real one wins
     // wherever `ada` puts that library on the line, and weak resolution
@@ -599,6 +649,14 @@ pub fn runtime_units(
             for name in LIBYUV_SME {
                 units.push(Unit::new(&dir.join(name), name, &sme));
             }
+            // The SME support routines those rows call, compiler-rt's own,
+            // hidden as compiler-rt builds them and reading `sme.c`'s word
+            // for the one they were written against.
+            units.push(Unit::new(&dir.join("sme.c"), "sme.c", cflags));
+            let abi: Vec<String> = native(cflags)
+                .chain(["-DVISIBILITY_HIDDEN", "-D__aarch64_cpu_features=tsi_aarch64_cpu_features"].map(String::from))
+                .collect();
+            units.push(Unit::new(&dir.join(SME_ABI), SME_ABI, &abi));
         }
     }
     for (i, p) in boringssl.iter().enumerate() {
@@ -842,7 +900,7 @@ pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "ws_web.c", "dom.c", "dom_api
 /// The vendored directories no WASI build carries.
 pub const WASM_ABSENT_VENDOR: &[&str] = &[
     "vendor/raylib/", "vendor/raygui/", "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/",
-    "vendor/libyuv/", "vendor/skcms/", "vendor/libvpx/", "vendor/dav1d/",
+    "vendor/libyuv/", "vendor/skcms/", "vendor/libvpx/", "vendor/dav1d/", "vendor/libaom/",
 ];
 
 /// The ones a browser build leaves out too: a page has no terminal, and Web
@@ -850,7 +908,7 @@ pub const WASM_ABSENT_VENDOR: &[&str] = &[
 /// does not carry.
 pub const BROWSER_ABSENT_VENDOR: &[&str] = &[
     "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/", "vendor/libyuv/", "vendor/skcms/",
-    "vendor/libvpx/", "vendor/dav1d/",
+    "vendor/libvpx/", "vendor/dav1d/", "vendor/libaom/",
 ];
 
 /// The two that only the socket units read.
@@ -888,7 +946,8 @@ pub const RUNTIME_UNITS: [&str; 117] = [
     // A `VideoFrame`'s copies, and Skia's draw of one into RGB, which the
     // 2D context's `drawImage` of a frame is too.
     "video_frame.c", "video_color.c", "codec_video.c",
-    // Chrome's `VpxVideoEncoder` and the `VideoFrameConverter` in front of it.
+    // Chrome's `VpxVideoEncoder` and `Av1VideoEncoder`, and the
+    // `VideoFrameConverter` in front of them.
     "codec_video_encode.c", "video_convert.c",
     // `media::SincResampler`, which `decodeAudioData` and the Opus encoder
     // both resample through.
@@ -981,6 +1040,8 @@ pub const LIBYUV_NEON: [&str; 3] = [
     "vendor/libyuv/source/row_neon64.cc",
     "vendor/libyuv/source/scale_neon64.cc",
 ];
+/// compiler-rt's SME support routines, which libyuv's SME rows call.
+pub const SME_ABI: &str = "vendor/compiler-rt/lib/builtins/aarch64/sme-abi.S";
 pub const LIBYUV_SVE: [&str; 1] = ["vendor/libyuv/source/row_sve.cc"];
 pub const LIBYUV_SME: [&str; 3] = [
     "vendor/libyuv/source/rotate_sme.cc",
@@ -1016,6 +1077,372 @@ pub const OPUS_ARM64: [&str; 6] = [
     "vendor/opus/silk/arm/NSQ_del_dec_neon_intr.c",
     "vendor/opus/silk/arm/NSQ_neon.c",
     "vendor/opus/silk/arm/biquad_alt_neon_intr.c",
+];
+
+/// libaom's encoder, which every target compiles.
+pub const AOM_UNITS: [&str; 129] = [
+    "vendor/libaom/aom/src/aom_codec.c",
+    "vendor/libaom/aom/src/aom_encoder.c",
+    "vendor/libaom/aom/src/aom_image.c",
+    "vendor/libaom/aom/src/aom_integer.c",
+    "vendor/libaom/aom_dsp/aom_convolve.c",
+    "vendor/libaom/aom_dsp/aom_dsp_rtcd.c",
+    "vendor/libaom/aom_dsp/avg.c",
+    "vendor/libaom/aom_dsp/bitreader_buffer.c",
+    "vendor/libaom/aom_dsp/bitwriter.c",
+    "vendor/libaom/aom_dsp/bitwriter_buffer.c",
+    "vendor/libaom/aom_dsp/blend_a64_hmask.c",
+    "vendor/libaom/aom_dsp/blend_a64_mask.c",
+    "vendor/libaom/aom_dsp/blend_a64_vmask.c",
+    "vendor/libaom/aom_dsp/blk_sse_sum.c",
+    "vendor/libaom/aom_dsp/entcode.c",
+    "vendor/libaom/aom_dsp/entenc.c",
+    "vendor/libaom/aom_dsp/fft.c",
+    "vendor/libaom/aom_dsp/fwd_txfm.c",
+    "vendor/libaom/aom_dsp/intrapred.c",
+    "vendor/libaom/aom_dsp/loopfilter.c",
+    "vendor/libaom/aom_dsp/odintrin.c",
+    "vendor/libaom/aom_dsp/psnr.c",
+    "vendor/libaom/aom_dsp/quantize.c",
+    "vendor/libaom/aom_dsp/sad.c",
+    "vendor/libaom/aom_dsp/sad_av1.c",
+    "vendor/libaom/aom_dsp/sse.c",
+    "vendor/libaom/aom_dsp/ssim.c",
+    "vendor/libaom/aom_dsp/subtract.c",
+    "vendor/libaom/aom_dsp/sum_squares.c",
+    "vendor/libaom/aom_dsp/variance.c",
+    "vendor/libaom/aom_mem/aom_mem.c",
+    "vendor/libaom/aom_scale/aom_scale_rtcd.c",
+    "vendor/libaom/aom_scale/generic/yv12config.c",
+    "vendor/libaom/aom_scale/generic/yv12extend.c",
+    "vendor/libaom/aom_util/aom_thread.c",
+    "vendor/libaom/av1/arg_defs.c",
+    "vendor/libaom/av1/av1_cx_iface.c",
+    "vendor/libaom/av1/common/alloccommon.c",
+    "vendor/libaom/av1/common/av1_inv_txfm1d.c",
+    "vendor/libaom/av1/common/av1_inv_txfm2d.c",
+    "vendor/libaom/av1/common/av1_loopfilter.c",
+    "vendor/libaom/av1/common/av1_rtcd.c",
+    "vendor/libaom/av1/common/av1_txfm.c",
+    "vendor/libaom/av1/common/blockd.c",
+    "vendor/libaom/av1/common/cdef.c",
+    "vendor/libaom/av1/common/cdef_block.c",
+    "vendor/libaom/av1/common/common_data.c",
+    "vendor/libaom/av1/common/convolve.c",
+    "vendor/libaom/av1/common/debugmodes.c",
+    "vendor/libaom/av1/common/entropy.c",
+    "vendor/libaom/av1/common/entropymode.c",
+    "vendor/libaom/av1/common/entropymv.c",
+    "vendor/libaom/av1/common/frame_buffers.c",
+    "vendor/libaom/av1/common/idct.c",
+    "vendor/libaom/av1/common/mvref_common.c",
+    "vendor/libaom/av1/common/obu_util.c",
+    "vendor/libaom/av1/common/pred_common.c",
+    "vendor/libaom/av1/common/quant_common.c",
+    "vendor/libaom/av1/common/reconinter.c",
+    "vendor/libaom/av1/common/reconintra.c",
+    "vendor/libaom/av1/common/resize.c",
+    "vendor/libaom/av1/common/scale.c",
+    "vendor/libaom/av1/common/scan.c",
+    "vendor/libaom/av1/common/seg_common.c",
+    "vendor/libaom/av1/common/thread_common.c",
+    "vendor/libaom/av1/common/tile_common.c",
+    "vendor/libaom/av1/common/timing.c",
+    "vendor/libaom/av1/common/txb_common.c",
+    "vendor/libaom/av1/encoder/allintra_vis.c",
+    "vendor/libaom/av1/encoder/aq_complexity.c",
+    "vendor/libaom/av1/encoder/aq_cyclicrefresh.c",
+    "vendor/libaom/av1/encoder/aq_variance.c",
+    "vendor/libaom/av1/encoder/av1_ext_ratectrl.c",
+    "vendor/libaom/av1/encoder/av1_fwd_txfm1d.c",
+    "vendor/libaom/av1/encoder/av1_fwd_txfm2d.c",
+    "vendor/libaom/av1/encoder/av1_noise_estimate.c",
+    "vendor/libaom/av1/encoder/av1_quantize.c",
+    "vendor/libaom/av1/encoder/bitstream.c",
+    "vendor/libaom/av1/encoder/compound_type.c",
+    "vendor/libaom/av1/encoder/context_tree.c",
+    "vendor/libaom/av1/encoder/cost.c",
+    "vendor/libaom/av1/encoder/dwt.c",
+    "vendor/libaom/av1/encoder/encode_strategy.c",
+    "vendor/libaom/av1/encoder/encodeframe.c",
+    "vendor/libaom/av1/encoder/encodeframe_utils.c",
+    "vendor/libaom/av1/encoder/encodemb.c",
+    "vendor/libaom/av1/encoder/encodemv.c",
+    "vendor/libaom/av1/encoder/encoder.c",
+    "vendor/libaom/av1/encoder/encoder_utils.c",
+    "vendor/libaom/av1/encoder/encodetxb.c",
+    "vendor/libaom/av1/encoder/ethread.c",
+    "vendor/libaom/av1/encoder/extend.c",
+    "vendor/libaom/av1/encoder/external_partition.c",
+    "vendor/libaom/av1/encoder/hash.c",
+    "vendor/libaom/av1/encoder/hash_motion.c",
+    "vendor/libaom/av1/encoder/hybrid_fwd_txfm.c",
+    "vendor/libaom/av1/encoder/interp_search.c",
+    "vendor/libaom/av1/encoder/intra_mode_search.c",
+    "vendor/libaom/av1/encoder/level.c",
+    "vendor/libaom/av1/encoder/lookahead.c",
+    "vendor/libaom/av1/encoder/mcomp.c",
+    "vendor/libaom/av1/encoder/ml.c",
+    "vendor/libaom/av1/encoder/motion_search_facade.c",
+    "vendor/libaom/av1/encoder/mv_prec.c",
+    "vendor/libaom/av1/encoder/nonrd_opt.c",
+    "vendor/libaom/av1/encoder/nonrd_pickmode.c",
+    "vendor/libaom/av1/encoder/palette.c",
+    "vendor/libaom/av1/encoder/partition_search.c",
+    "vendor/libaom/av1/encoder/partition_strategy.c",
+    "vendor/libaom/av1/encoder/pickcdef.c",
+    "vendor/libaom/av1/encoder/picklpf.c",
+    "vendor/libaom/av1/encoder/ratectrl.c",
+    "vendor/libaom/av1/encoder/rd.c",
+    "vendor/libaom/av1/encoder/rdopt.c",
+    "vendor/libaom/av1/encoder/reconinter_enc.c",
+    "vendor/libaom/av1/encoder/segmentation.c",
+    "vendor/libaom/av1/encoder/speed_features.c",
+    "vendor/libaom/av1/encoder/superres_scale.c",
+    "vendor/libaom/av1/encoder/svc_layercontext.c",
+    "vendor/libaom/av1/encoder/tokenize.c",
+    "vendor/libaom/av1/encoder/tx_search.c",
+    "vendor/libaom/av1/encoder/txb_rdopt.c",
+    "vendor/libaom/av1/encoder/var_based_part.c",
+    "vendor/libaom/av1/encoder/wedge_utils.c",
+    "vendor/libaom/common/args_helper.c",
+    "vendor/libaom/third_party/fastfeat/fast.c",
+    "vendor/libaom/third_party/fastfeat/fast_9.c",
+    "vendor/libaom/third_party/fastfeat/nonmax.c",
+    "vendor/libaom/third_party/vector/vector.c",
+];
+
+/// The sse2 kernels.
+pub const AOM_X86_64_SSE2: [&str; 22] = [
+    "vendor/libaom/aom_dsp/x86/aom_convolve_copy_sse2.c",
+    "vendor/libaom/aom_dsp/x86/avg_intrin_sse2.c",
+    "vendor/libaom/aom_dsp/x86/blk_sse_sum_sse2.c",
+    "vendor/libaom/aom_dsp/x86/fft_sse2.c",
+    "vendor/libaom/aom_dsp/x86/fwd_txfm_sse2.c",
+    "vendor/libaom/aom_dsp/x86/intrapred_sse2.c",
+    "vendor/libaom/aom_dsp/x86/loopfilter_sse2.c",
+    "vendor/libaom/aom_dsp/x86/quantize_sse2.c",
+    "vendor/libaom/aom_dsp/x86/sum_squares_sse2.c",
+    "vendor/libaom/aom_dsp/x86/variance_sse2.c",
+    "vendor/libaom/av1/common/x86/convolve_2d_sse2.c",
+    "vendor/libaom/av1/common/x86/convolve_sse2.c",
+    "vendor/libaom/av1/common/x86/jnt_convolve_sse2.c",
+    "vendor/libaom/av1/common/x86/resize_sse2.c",
+    "vendor/libaom/av1/encoder/x86/av1_fwd_txfm_sse2.c",
+    "vendor/libaom/av1/encoder/x86/av1_k_means_sse2.c",
+    "vendor/libaom/av1/encoder/x86/av1_quantize_sse2.c",
+    "vendor/libaom/av1/encoder/x86/encodetxb_sse2.c",
+    "vendor/libaom/av1/encoder/x86/error_intrin_sse2.c",
+    "vendor/libaom/av1/encoder/x86/model_rd_sse2.c",
+    "vendor/libaom/av1/encoder/x86/reconinter_enc_sse2.c",
+    "vendor/libaom/av1/encoder/x86/wedge_utils_sse2.c",
+];
+
+/// The sse3 kernels.
+pub const AOM_X86_64_SSE3: [&str; 1] = [
+    "vendor/libaom/av1/encoder/x86/ml_sse3.c",
+];
+
+/// The ssse3 kernels.
+pub const AOM_X86_64_SSSE3: [&str; 10] = [
+    "vendor/libaom/aom_dsp/x86/aom_subpixel_8t_intrin_ssse3.c",
+    "vendor/libaom/aom_dsp/x86/intrapred_ssse3.c",
+    "vendor/libaom/aom_dsp/x86/masked_sad_intrin_ssse3.c",
+    "vendor/libaom/aom_dsp/x86/masked_variance_intrin_ssse3.c",
+    "vendor/libaom/aom_dsp/x86/quantize_ssse3.c",
+    "vendor/libaom/aom_dsp/x86/variance_impl_ssse3.c",
+    "vendor/libaom/aom_dsp/x86/variance_ssse3.c",
+    "vendor/libaom/av1/common/x86/av1_inv_txfm_ssse3.c",
+    "vendor/libaom/av1/common/x86/jnt_convolve_ssse3.c",
+    "vendor/libaom/av1/common/x86/resize_ssse3.c",
+];
+
+/// The sse4.1 kernels.
+pub const AOM_X86_64_SSE4_1: [&str; 19] = [
+    "vendor/libaom/aom_dsp/x86/avg_intrin_sse4.c",
+    "vendor/libaom/aom_dsp/x86/blend_a64_hmask_sse4.c",
+    "vendor/libaom/aom_dsp/x86/blend_a64_mask_sse4.c",
+    "vendor/libaom/aom_dsp/x86/blend_a64_vmask_sse4.c",
+    "vendor/libaom/aom_dsp/x86/intrapred_sse4.c",
+    "vendor/libaom/aom_dsp/x86/sse_sse4.c",
+    "vendor/libaom/av1/common/x86/av1_convolve_horiz_rs_sse4.c",
+    "vendor/libaom/av1/common/x86/av1_convolve_scale_sse4.c",
+    "vendor/libaom/av1/common/x86/av1_txfm_sse4.c",
+    "vendor/libaom/av1/common/x86/cdef_block_sse4.c",
+    "vendor/libaom/av1/common/x86/filterintra_sse4.c",
+    "vendor/libaom/av1/common/x86/highbd_inv_txfm_sse4.c",
+    "vendor/libaom/av1/common/x86/intra_edge_sse4.c",
+    "vendor/libaom/av1/common/x86/reconinter_sse4.c",
+    "vendor/libaom/av1/encoder/x86/av1_fwd_txfm1d_sse4.c",
+    "vendor/libaom/av1/encoder/x86/av1_fwd_txfm2d_sse4.c",
+    "vendor/libaom/av1/encoder/x86/encodetxb_sse4.c",
+    "vendor/libaom/av1/encoder/x86/highbd_fwd_txfm_sse4.c",
+    "vendor/libaom/av1/encoder/x86/rdopt_sse4.c",
+];
+
+/// The sse4.2 kernels.
+pub const AOM_X86_64_SSE4_2: [&str; 1] = [
+    "vendor/libaom/av1/encoder/x86/hash_sse42.c",
+];
+
+/// The avx kernels.
+pub const AOM_X86_64_AVX: [&str; 1] = [
+    "vendor/libaom/aom_dsp/x86/aom_quantize_avx.c",
+];
+
+/// The avx2 kernels.
+pub const AOM_X86_64_AVX2: [&str; 35] = [
+    "vendor/libaom/aom_dsp/x86/aom_convolve_copy_avx2.c",
+    "vendor/libaom/aom_dsp/x86/aom_subpixel_8t_intrin_avx2.c",
+    "vendor/libaom/aom_dsp/x86/avg_intrin_avx2.c",
+    "vendor/libaom/aom_dsp/x86/blend_a64_mask_avx2.c",
+    "vendor/libaom/aom_dsp/x86/blk_sse_sum_avx2.c",
+    "vendor/libaom/aom_dsp/x86/fft_avx2.c",
+    "vendor/libaom/aom_dsp/x86/intrapred_avx2.c",
+    "vendor/libaom/aom_dsp/x86/loopfilter_avx2.c",
+    "vendor/libaom/aom_dsp/x86/masked_sad_intrin_avx2.c",
+    "vendor/libaom/aom_dsp/x86/quantize_avx2.c",
+    "vendor/libaom/aom_dsp/x86/sad4d_avx2.c",
+    "vendor/libaom/aom_dsp/x86/sad_avx2.c",
+    "vendor/libaom/aom_dsp/x86/sad_impl_avx2.c",
+    "vendor/libaom/aom_dsp/x86/sse_avx2.c",
+    "vendor/libaom/aom_dsp/x86/subtract_avx2.c",
+    "vendor/libaom/aom_dsp/x86/sum_squares_avx2.c",
+    "vendor/libaom/aom_dsp/x86/variance_avx2.c",
+    "vendor/libaom/aom_dsp/x86/variance_impl_avx2.c",
+    "vendor/libaom/av1/common/x86/av1_inv_txfm_avx2.c",
+    "vendor/libaom/av1/common/x86/cdef_block_avx2.c",
+    "vendor/libaom/av1/common/x86/convolve_2d_avx2.c",
+    "vendor/libaom/av1/common/x86/convolve_avx2.c",
+    "vendor/libaom/av1/common/x86/highbd_inv_txfm_avx2.c",
+    "vendor/libaom/av1/common/x86/jnt_convolve_avx2.c",
+    "vendor/libaom/av1/common/x86/reconinter_avx2.c",
+    "vendor/libaom/av1/common/x86/resize_avx2.c",
+    "vendor/libaom/av1/encoder/x86/av1_fwd_txfm2d_avx2.c",
+    "vendor/libaom/av1/encoder/x86/av1_k_means_avx2.c",
+    "vendor/libaom/av1/encoder/x86/av1_quantize_avx2.c",
+    "vendor/libaom/av1/encoder/x86/encodetxb_avx2.c",
+    "vendor/libaom/av1/encoder/x86/error_intrin_avx2.c",
+    "vendor/libaom/av1/encoder/x86/highbd_fwd_txfm_avx2.c",
+    "vendor/libaom/av1/encoder/x86/ml_avx2.c",
+    "vendor/libaom/av1/encoder/x86/rdopt_avx2.c",
+    "vendor/libaom/av1/encoder/x86/wedge_utils_avx2.c",
+];
+
+/// The assembly, nasm's syntax.
+pub const AOM_X86_64_ASM: [&str; 14] = [
+    "vendor/libaom/aom_dsp/x86/aom_subpixel_8t_ssse3.asm",
+    "vendor/libaom/aom_dsp/x86/aom_subpixel_bilinear_ssse3.asm",
+    "vendor/libaom/aom_dsp/x86/fwd_txfm_ssse3_x86_64.asm",
+    "vendor/libaom/aom_dsp/x86/intrapred_asm_sse2.asm",
+    "vendor/libaom/aom_dsp/x86/quantize_ssse3_x86_64.asm",
+    "vendor/libaom/aom_dsp/x86/sad4d_sse2.asm",
+    "vendor/libaom/aom_dsp/x86/sad_sse2.asm",
+    "vendor/libaom/aom_dsp/x86/ssim_sse2_x86_64.asm",
+    "vendor/libaom/aom_dsp/x86/subpel_variance_ssse3.asm",
+    "vendor/libaom/aom_dsp/x86/subtract_sse2.asm",
+    "vendor/libaom/aom_ports/float.asm",
+    "vendor/libaom/av1/encoder/x86/av1_quantize_ssse3_x86_64.asm",
+    "vendor/libaom/av1/encoder/x86/dct_sse2.asm",
+    "vendor/libaom/av1/encoder/x86/error_sse2.asm",
+];
+
+/// What an arm64 build asks the machine.
+pub const AOM_ARM64: [&str; 1] = [
+    "vendor/libaom/aom_ports/aarch64_cpudetect.c",
+];
+
+/// The neon kernels.
+pub const AOM_ARM64_NEON: [&str; 43] = [
+    "vendor/libaom/aom_dsp/arm/aom_convolve8_neon.c",
+    "vendor/libaom/aom_dsp/arm/aom_convolve_copy_neon.c",
+    "vendor/libaom/aom_dsp/arm/aom_scaled_convolve8_neon.c",
+    "vendor/libaom/aom_dsp/arm/avg_neon.c",
+    "vendor/libaom/aom_dsp/arm/avg_pred_neon.c",
+    "vendor/libaom/aom_dsp/arm/blend_a64_mask_neon.c",
+    "vendor/libaom/aom_dsp/arm/blk_sse_sum_neon.c",
+    "vendor/libaom/aom_dsp/arm/fwd_txfm_neon.c",
+    "vendor/libaom/aom_dsp/arm/hadamard_neon.c",
+    "vendor/libaom/aom_dsp/arm/intrapred_neon.c",
+    "vendor/libaom/aom_dsp/arm/loopfilter_neon.c",
+    "vendor/libaom/aom_dsp/arm/masked_sad_neon.c",
+    "vendor/libaom/aom_dsp/arm/sad_neon.c",
+    "vendor/libaom/aom_dsp/arm/sadxd_neon.c",
+    "vendor/libaom/aom_dsp/arm/sse_neon.c",
+    "vendor/libaom/aom_dsp/arm/subpel_variance_neon.c",
+    "vendor/libaom/aom_dsp/arm/subtract_neon.c",
+    "vendor/libaom/aom_dsp/arm/sum_squares_neon.c",
+    "vendor/libaom/aom_dsp/arm/variance_neon.c",
+    "vendor/libaom/av1/common/arm/av1_convolve_horiz_rs_neon.c",
+    "vendor/libaom/av1/common/arm/av1_convolve_scale_neon.c",
+    "vendor/libaom/av1/common/arm/av1_inv_txfm_neon.c",
+    "vendor/libaom/av1/common/arm/av1_txfm_neon.c",
+    "vendor/libaom/av1/common/arm/blend_a64_hmask_neon.c",
+    "vendor/libaom/av1/common/arm/blend_a64_vmask_neon.c",
+    "vendor/libaom/av1/common/arm/cdef_block_neon.c",
+    "vendor/libaom/av1/common/arm/compound_convolve_neon.c",
+    "vendor/libaom/av1/common/arm/convolve_neon.c",
+    "vendor/libaom/av1/common/arm/highbd_inv_txfm_neon.c",
+    "vendor/libaom/av1/common/arm/reconinter_neon.c",
+    "vendor/libaom/av1/common/arm/reconintra_neon.c",
+    "vendor/libaom/av1/common/arm/resize_neon.c",
+    "vendor/libaom/av1/encoder/arm/av1_error_neon.c",
+    "vendor/libaom/av1/encoder/arm/av1_fwd_txfm2d_neon.c",
+    "vendor/libaom/av1/encoder/arm/av1_k_means_neon.c",
+    "vendor/libaom/av1/encoder/arm/encodetxb_neon.c",
+    "vendor/libaom/av1/encoder/arm/highbd_fwd_txfm_neon.c",
+    "vendor/libaom/av1/encoder/arm/hybrid_fwd_txfm_neon.c",
+    "vendor/libaom/av1/encoder/arm/ml_neon.c",
+    "vendor/libaom/av1/encoder/arm/quantize_neon.c",
+    "vendor/libaom/av1/encoder/arm/rdopt_neon.c",
+    "vendor/libaom/av1/encoder/arm/reconinter_enc_neon.c",
+    "vendor/libaom/av1/encoder/arm/wedge_utils_neon.c",
+];
+
+/// The crc32 kernels.
+pub const AOM_ARM64_CRC32: [&str; 1] = [
+    "vendor/libaom/av1/encoder/arm/hash_arm_crc32.c",
+];
+
+/// The neon dotprod kernels.
+pub const AOM_ARM64_NEON_DOTPROD: [&str; 12] = [
+    "vendor/libaom/aom_dsp/arm/aom_convolve8_neon_dotprod.c",
+    "vendor/libaom/aom_dsp/arm/aom_scaled_convolve8_neon_dotprod.c",
+    "vendor/libaom/aom_dsp/arm/sad_neon_dotprod.c",
+    "vendor/libaom/aom_dsp/arm/sadxd_neon_dotprod.c",
+    "vendor/libaom/aom_dsp/arm/sse_neon_dotprod.c",
+    "vendor/libaom/aom_dsp/arm/subpel_variance_neon_dotprod.c",
+    "vendor/libaom/aom_dsp/arm/sum_squares_neon_dotprod.c",
+    "vendor/libaom/aom_dsp/arm/variance_neon_dotprod.c",
+    "vendor/libaom/av1/common/arm/av1_convolve_scale_neon_dotprod.c",
+    "vendor/libaom/av1/common/arm/compound_convolve_neon_dotprod.c",
+    "vendor/libaom/av1/common/arm/convolve_neon_dotprod.c",
+    "vendor/libaom/av1/common/arm/resize_neon_dotprod.c",
+];
+
+/// The neon i8mm kernels.
+pub const AOM_ARM64_NEON_I8MM: [&str; 7] = [
+    "vendor/libaom/aom_dsp/arm/aom_convolve8_neon_i8mm.c",
+    "vendor/libaom/aom_dsp/arm/aom_scaled_convolve8_neon_i8mm.c",
+    "vendor/libaom/av1/common/arm/av1_convolve_scale_neon_i8mm.c",
+    "vendor/libaom/av1/common/arm/compound_convolve_neon_i8mm.c",
+    "vendor/libaom/av1/common/arm/convolve_neon_i8mm.c",
+    "vendor/libaom/av1/common/arm/reconintra_neon_i8mm.c",
+    "vendor/libaom/av1/common/arm/resize_neon_i8mm.c",
+];
+
+/// The sve kernels.
+pub const AOM_ARM64_SVE: [&str; 5] = [
+    "vendor/libaom/aom_dsp/arm/avg_sve.c",
+    "vendor/libaom/aom_dsp/arm/blk_sse_sum_sve.c",
+    "vendor/libaom/aom_dsp/arm/sum_squares_sve.c",
+    "vendor/libaom/av1/encoder/arm/av1_error_sve.c",
+    "vendor/libaom/av1/encoder/arm/wedge_utils_sve.c",
+];
+
+/// The sve2 kernels.
+pub const AOM_ARM64_SVE2: [&str; 1] = [
+    "vendor/libaom/av1/common/arm/convolve_sve2.c",
 ];
 
 /// libvpx's C, Chromium's `libvpx_srcs_generic`, which every target compiles.
