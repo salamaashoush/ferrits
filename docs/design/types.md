@@ -394,6 +394,12 @@ optional pointer asserted to its own payload is the payload, the way `!` reads i
 an object type no class was ever assigned to, still stops through
 `ts_unknown_cast`.
 
+A union that may also be `undefined`, `A | B | undefined` asserted to `B`,
+narrows by the tag as the union without the `undefined` does, which is how an
+overloaded constructor's implementation reads the options either overload
+passed it. An `undefined` there fails the tag test and stops through the same
+`ts_unknown_cast`, where node hands it on and fails at the first read of it.
+
 Adapters now carry a non-owning pointer to the original function's identity,
 kept alive by the captured closure. Equality and listener registration compare
 that identity, including through multiple adapters. This adds one pointer to
