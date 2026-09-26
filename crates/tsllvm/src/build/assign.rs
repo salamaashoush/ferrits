@@ -37,7 +37,7 @@ impl<'a> Builder<'a> {
 
     /// The place a named field of a layout is at: `o.k = v` and `o[k] = v`
     /// with `k` known both store there.
-    fn field_place(&self, base: crate::mir::LocalId, ot: &Ty, prop: &str, span: Span) -> R<(Place, Ty, Repr)> {
+    pub(in crate::build) fn field_place(&self, base: crate::mir::LocalId, ot: &Ty, prop: &str, span: Span) -> R<(Place, Ty, Repr)> {
         match ot.inner() {
             Ty::Shape(idx) => {
                 let Some(shape) = self.a.shapes.get(*idx as usize).cloned() else {
@@ -655,6 +655,79 @@ impl<'a> Builder<'a> {
         Ok(Some((RValue::Use(value), ty, repr)))
     }
 
+    /// `o[k] = v` where `k` is one of a set of names and `o` a layout with a
+    /// property for each: a switch on the key, a branch a property, each the
+    /// store or the read `o.name` would be. What the checker allowed is one
+    /// type across the set, so every branch converts to the same value.
+    fn assign_keyed_set(&mut self, a: &'a AssignmentExpression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+        let Some(m) = computed_target(&a.left) else { return Ok(None) };
+        let Some(crate::infer::IndexKey::Set(names)) = self.a.index_plan(self.scope, m.expression.node_id()).cloned()
+        else {
+            return Ok(None);
+        };
+        if !matches!(self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone()), Some(Ty::Shape(_) | Ty::Class(_))) {
+            return Ok(None);
+        }
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let recv = self.materialise(orv, ot.clone(), or_);
+        let Some(base) = recv.local() else {
+            return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
+        };
+        let (krv, kt, kr) = self.expr(&m.expression)?;
+        let key = self.materialise(krv, kt, kr);
+        let Some(first) = names.first() else { return Ok(None) };
+        let (_, want, wr) = self.field_place(base, &ot, first, m.span)?;
+        let node = m.node_id();
+        let span = m.span;
+        let read_ty = want.clone();
+        let read = &mut |b: &mut Self| -> R<(RValue, Ty, Repr)> {
+            let output = b.temp(read_ty.clone(), wr);
+            b.keyed_switch(&key, &names, &mut |b, name| {
+                let (rv, got, r) = b.member_on((recv.clone(), ot.clone(), or_), name, node, span)?;
+                let (rv, _, _) = b.convert(rv, got, r, &read_ty, wr);
+                b.emit(StmtKind::Assign(Place::Local(output), rv));
+                Ok(())
+            })?;
+            Ok((RValue::Use(Operand::Copy(Place::Local(output))), read_ty.clone(), wr))
+        };
+        let write = &mut |b: &mut Self, v: Operand| -> R<()> {
+            b.keyed_switch(&key, &names, &mut |b, name| {
+                let (place, ty, repr) = b.field_place(base, &ot, name, span)?;
+                b.store_into(&place, RValue::Use(v.clone()), &ty, repr);
+                Ok(())
+            })
+        };
+        self.through_accessor(a, (want, wr), read, write).map(Some)
+    }
+
+    /// A branch a name, taken where the key is that name, joined after. A key
+    /// that is none of them is a value the checker did not allow, and stops.
+    pub(in crate::build) fn keyed_switch(
+        &mut self,
+        key: &Operand,
+        names: &[String],
+        each: &mut dyn FnMut(&mut Self, &str) -> R<()>,
+    ) -> R<()> {
+        let join = self.fresh();
+        for name in names {
+            let literal = self.intern(name);
+            let test = self.rt_call("ts_str_eq", vec![key.clone(), Operand::Const(Const::Str(literal))], Ty::Bool, Repr::Int);
+            let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+            let found = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond, then: found, else_: next });
+            self.start(found);
+            each(self, name)?;
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(invalid));
+        self.terminate(Term::Unreachable);
+        self.start(join);
+        Ok(())
+    }
+
     pub(in crate::build) fn assign(&mut self, a: &'a AssignmentExpression<'a>) -> R<(RValue, Ty, Repr)> {
         // Taken rather than read, because the right hand side is built from
         // here and an assignment inside it answers for itself.
@@ -671,6 +744,7 @@ impl<'a> Builder<'a> {
         }
         if let Some(result) = self.detached_write(a)? { return Ok(result); }
         if let Some(result) = self.assign_property_operation(a)? { return Ok(result); }
+        if let Some(result) = self.assign_keyed_set(a)? { return Ok(result); }
         // A property backed by a setter is a call, not a store, so the target
         // is resolved before anything asks for a place it does not have.
         if let Some(m) = static_target(&a.left) {

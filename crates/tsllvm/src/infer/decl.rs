@@ -5863,15 +5863,25 @@ impl<'a> Infer<'a> {
                 "Record" => {
                     let k = arg(self, 0);
                     let v = self.in_type_container(|this| arg(this, 1));
-                    // A literal key type is a `string` at run time, so
-                    // `Record<"a" | "b", T>` is the same map as
-                    // `Record<string, T>`. What the literal set buys is
-                    // the checker's, and rejecting it here rejected an
-                    // ordinary lookup table for being precise about its
-                    // keys.
                     let keys = self.property_key_ty(span);
                     if !self.compatible(&k, &keys) {
                         self.err(span, format!("`Record` keys must be strings, numbers or symbols; `{k}` is not"));
+                    }
+                    // Over a set of literal keys it is the object type with
+                    // one required property each, which is `tsc`'s mapped
+                    // type: `R.a` is a `V` and never `undefined`. Any other
+                    // key type is the open map.
+                    let literal: Option<Vec<String>> = match k.inner() {
+                        Ty::StrLit(_) | Ty::StrSet(_) => k.string_literals().map(<[String]>::to_vec),
+                        Ty::NumSet(ns) => Some(ns.iter().map(|n| n.to_string()).collect()),
+                        _ => None,
+                    };
+                    if let Some(names) = literal.filter(|names| !names.is_empty()) {
+                        let fields = names
+                            .into_iter()
+                            .map(|name| Field { optional: false, name, ty: v.clone(), repr: Repr::Int })
+                            .collect();
+                        return Ty::Shape(self.intern_spelled(fields));
                     }
                     return Ty::Dict(Box::new(v));
                 }

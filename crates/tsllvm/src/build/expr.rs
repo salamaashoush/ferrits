@@ -4537,6 +4537,33 @@ impl<'a> Builder<'a> {
             let result = if u.prefix { next } else { old };
             return Ok((RValue::Use(result), Ty::Num, wr));
         }
+        // `o[k]++` where `k` is one of a set of names: the same three steps in
+        // a branch a name, as `o[k] += 1` takes them.
+        if let Upd::Index(m) = update_target(&u.argument)
+            && let Some(crate::infer::IndexKey::Set(names)) = self.a.index_plan(self.scope, m.expression.node_id()).cloned()
+            && matches!(self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone()), Some(Ty::Shape(_) | Ty::Class(_)))
+        {
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let recv = self.materialise(orv, ot.clone(), or_);
+            let Some(base) = recv.local() else {
+                return err(self.file, m.span, "this update target is not supported yet in the MIR builder");
+            };
+            let (krv, kt, kr) = self.expr(&m.expression)?;
+            let key = self.materialise(krv, kt, kr);
+            let wr = self.node_repr(u.node_id());
+            let result = self.temp(Ty::Num, wr);
+            let span = m.span;
+            self.keyed_switch(&key, &names, &mut |b, name| {
+                let (place, ty, repr) = b.field_place(base, &ot, name, span)?;
+                let old = b.into_temp(RValue::Load(place.clone()), ty.clone(), repr);
+                let (old, next) = b.update_number(u, old, &ty, repr, wr)?;
+                let (stored, _, _) = b.convert(RValue::Use(next.clone()), Ty::Num, wr, &ty, repr);
+                b.emit(StmtKind::Assign(place, stored));
+                b.emit(StmtKind::Assign(Place::Local(result), RValue::Use(if u.prefix { next } else { old })));
+                Ok(())
+            })?;
+            return Ok((RValue::Use(Operand::Copy(Place::Local(result))), Ty::Num, wr));
+        }
         let (place, ty, repr) = match update_target(&u.argument) {
             Upd::Ident(id) => self.ident_place(id)?,
             Upd::Member(m) => self.member_place(m)?,

@@ -2860,9 +2860,12 @@ impl<'a> Infer<'a> {
                 // `self[ReferenceTypeId] = ReferenceTypeId` is how Effect
                 // marks a value with the symbol it is keyed by.
                 if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Fn(_)) {
-                    let (_, named) = self.keyed_name(&m.expression);
+                    let (k, named) = self.keyed_name(&m.expression);
                     if let Some(name) = named {
                         return self.tc_member_of(obj.inner().clone(), &name, m.span);
+                    }
+                    if let Some(t) = self.tc_keyed_write(m, &obj, &k) {
+                        return t;
                     }
                     let o = self.a.show(&obj);
                     self.err(m.span, format!("cannot index into `{o}`"));
@@ -2979,6 +2982,12 @@ impl<'a> Infer<'a> {
             }
             SimpleAssignmentTarget::ComputedMemberExpression(m) => {
                 let obj = self.tc_expr(&m.object, None);
+                if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_)) {
+                    let (k, _) = self.keyed_name(&m.expression);
+                    if let Some(t) = self.tc_keyed_write(m, &obj, &k) {
+                        return t;
+                    }
+                }
                 self.tc_expr(&m.expression, Some(&Ty::Num));
                 match obj.inner() {
                     Ty::Array(e) => (**e).clone(),
@@ -2996,6 +3005,25 @@ impl<'a> Infer<'a> {
                 Ty::Error
             }
         }
+    }
+
+    /// A key from a set of names writes whichever of those properties it
+    /// holds, so it takes what all of them take: one type, which is what a
+    /// `Record` over the set has. `None` where the key is not such a set.
+    fn tc_keyed_write(&mut self, m: &'a ComputedMemberExpression<'a>, obj: &Ty, k: &Ty) -> Option<Ty> {
+        let Ty::StrSet(names) = k.inner().clone() else { return None };
+        if !matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_)) {
+            return None;
+        }
+        self.record_index_key(m.expression.node_id(), IndexKey::Set(names.clone()));
+        let types: Vec<Ty> = names.iter().map(|name| self.tc_member_of(obj.inner().clone(), name, m.span)).collect();
+        Some(match types.split_first() {
+            Some((first, rest)) if rest.iter().all(|t| t == first) => first.clone(),
+            _ => {
+                self.err(m.span, "the properties this key may name are of different types; write each by its name");
+                Ty::Error
+            }
+        })
     }
 
     fn tc_tagged(&mut self, t: &'a TaggedTemplateExpression<'a>) -> Ty {
