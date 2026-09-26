@@ -61,6 +61,20 @@ impl<'a> Infer<'a> {
                     changed = true;
                 }
             }
+            // Twins are one layout in memory, a value of either moved into a
+            // slot of the other with no conversion and released as the
+            // slot's, so a list on one of them is a list on all of them.
+            for group in self.a.layout_twins.clone() {
+                if !group.iter().any(|&i| eligible(&self.a, i) && self.a.shapes[i as usize].ordered) {
+                    continue;
+                }
+                for i in group {
+                    if eligible(&self.a, i) && !self.a.shapes[i as usize].ordered {
+                        self.a.shapes[i as usize].ordered = true;
+                        changed = true;
+                    }
+                }
+            }
             if !changed {
                 break;
             }
