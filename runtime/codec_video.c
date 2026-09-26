@@ -1,6 +1,9 @@
 // WebCodecs' `VideoDecoder` over the decoders a page has for the royalty-free
 // codecs: libvpx for VP8 and VP9 and dav1d for AV1, each opened with the
 // settings Chrome's `VpxVideoDecoder` and `Dav1dVideoDecoder` open it with.
+// H.264 is the machine's own decoder through VA-API, `vaapi.c`, and its
+// frames are laid out as the frames a page's FFmpeg decoder makes, which is
+// the H.264 decoder a page without one uses.
 //
 // A decoded picture is copied out as the frame Chrome makes of it. VP9's is
 // wrapped where libvpx put it, so its coded width is the row stride, borders
@@ -12,6 +15,10 @@
 
 #include "except.h"
 
+#include "h264_decode.h"
+#include "h264_parse.h"
+#include "vaapi.h"
+
 #include "dav1d/dav1d.h"
 #include "vpx/vp8dx.h"
 #include "vpx/vpx_decoder.h"
@@ -21,7 +28,7 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { CODEC_VP8 = 1, CODEC_VP9 = 2, CODEC_AV1 = 3 };
+enum { CODEC_VP8 = 1, CODEC_VP9 = 2, CODEC_AV1 = 3, CODEC_H264 = 4 };
 
 // `VideoPixelFormat` as `lib/@tsllvm/webcodecs/video_frame.ts` numbers it.
 enum { F_I420 = 0, F_I420P10 = 1, F_I420P12 = 2, F_I422 = 6, F_I422P10 = 7, F_I422P12 = 8, F_I444 = 12,
@@ -30,7 +37,7 @@ enum { F_I420 = 0, F_I420P10 = 1, F_I420P12 = 2, F_I422 = 6, F_I422P10 = 7, F_I4
 // What `video_decoder.ts` reads for a frame, in this order.
 enum {
   M_FORMAT, M_CODED_W, M_CODED_H, M_VISIBLE_W, M_VISIBLE_H, M_OFFSET, M_STRIDE = M_OFFSET + 3,
-  M_PRIMARIES = M_STRIDE + 3, M_TRANSFER, M_MATRIX, M_RANGE, M_TIMESTAMP, M_COUNT,
+  M_PRIMARIES = M_STRIDE + 3, M_TRANSFER, M_MATRIX, M_RANGE, M_TIMESTAMP, M_SAR_W, M_SAR_H, M_COUNT,
 };
 
 typedef struct Picture {
@@ -40,11 +47,19 @@ typedef struct Picture {
   uint8_t bytes[];
 } Picture;
 
+enum { STAMPS = 64 };
+
 typedef struct VideoDecoder {
   int codec;
   bool vpx_open;
   vpx_codec_ctx_t vpx;
   Dav1dContext *dav1d;
+  TsiVa *va;
+  H264Decoder *h264;
+  // The timestamp of each chunk still in the decoder, by the id it was
+  // decoded under.
+  double stamps[STAMPS];
+  int next_id;
   Picture *head, *tail;
 } VideoDecoder;
 
@@ -64,6 +79,10 @@ static void clear(VideoDecoder *d) {
 }
 
 static void close_codec(VideoDecoder *d) {
+  h264_decoder_free(d->h264);
+  d->h264 = NULL;
+  tsi_va_close(d->va);
+  d->va = NULL;
   if (d->vpx_open) vpx_codec_destroy(&d->vpx);
   d->vpx_open = false;
   if (d->dav1d) dav1d_close(&d->dav1d);
@@ -91,9 +110,18 @@ static int recommended_threads(int desired) {
   return desired > 16 ? 16 : desired;
 }
 
+static bool h264_output(void *ctx, const TsiVaPicture *surface);
+
 // `InitializeVpxContext`, and for AV1 the settings `Dav1dVideoDecoder`
 // opens dav1d with, both from the configuration's coded size.
 static bool open_codec(VideoDecoder *d, int width, int height, bool low_delay) {
+  if (d->codec == CODEC_H264) {
+    H264Accel accel;
+    d->va = tsi_va_h264_open(h264_output, d, &accel);
+    if (!d->va) return false;
+    d->h264 = h264_decoder_new(accel);
+    return true;
+  }
   if (d->codec == CODEC_VP8 || d->codec == CODEC_VP9) {
     int threads = 2;
     if (d->codec == CODEC_VP9) threads = width >= 3840 ? 16 : width >= 2560 ? 8 : width >= 1280 ? 4 : 2;
@@ -120,7 +148,7 @@ TsMediaValue *ts_codec_video_decoder(double codec, double width, double height, 
   VideoDecoder *d = calloc(1, sizeof *d);
   if (!d) tsi_throw_named("RangeError", "out of memory making a VideoDecoder");
   d->codec = (int)codec;
-  if ((d->codec != CODEC_VP8 && d->codec != CODEC_VP9 && d->codec != CODEC_AV1) ||
+  if ((d->codec != CODEC_VP8 && d->codec != CODEC_VP9 && d->codec != CODEC_AV1 && d->codec != CODEC_H264) ||
       !open_codec(d, (int)width, (int)height, low_delay != 0)) {
     release(d);
     return (TsMediaValue *)tsi_null;
@@ -129,13 +157,20 @@ TsMediaValue *ts_codec_video_decoder(double codec, double width, double height, 
 }
 
 // A picture of `planes` planes, each `rows[i]` rows of `row_bytes[i]` bytes
-// copied tight from `src[i]` at `stride[i]`.
+// copied tight from `src[i]` at `stride[i]`. A plane with no source starts
+// zeroed, as a pool frame's memory does; one every row of which is copied is
+// not zeroed first, which at 720p is a megabyte and a half a frame.
 static Picture *picture(int planes, const uint8_t *const *src, const ptrdiff_t *stride, const size_t *row_bytes,
                         const int *rows, const double *meta) {
   size_t size = 0;
-  for (int i = 0; i < planes; i++) size += row_bytes[i] * (size_t)rows[i];
-  Picture *p = calloc(1, sizeof *p + size);
+  bool whole = true;
+  for (int i = 0; i < planes; i++) {
+    size += row_bytes[i] * (size_t)rows[i];
+    whole = whole && src[i] != NULL;
+  }
+  Picture *p = whole ? malloc(sizeof *p + size) : calloc(1, sizeof *p + size);
   if (!p) return NULL;
+  p->next = NULL;
   memcpy(p->meta, meta, sizeof p->meta);
   p->size = size;
   size_t at = 0;
@@ -321,11 +356,96 @@ static bool dav1d_decode(VideoDecoder *d, const uint8_t *bytes, size_t size, dou
   return true;
 }
 
+
+// `avcodec_align_dimensions2` for H.264 in 4:2:0: the width to 16 and at
+// least 32, the height to 32 and two rows more, which is the coded size of
+// the frame a page's FFmpeg decoder allocates.
+static int ffmpeg_coded_width(int width) {
+  const int w = (width + 15) & ~15;
+  return w < 32 ? 32 : w;
+}
+
+static int ffmpeg_coded_height(int height) {
+  return ((height + 31) & ~31) + 2;
+}
+
+// A picture read back from the surface, NV12 into the I420 frame FFmpeg
+// would have made: the visible area at the frame's origin, which is where
+// FFmpeg's cropping leaves it, and the rest of its rows zero. Only that rest is
+// cleared, the visible area being written over at once.
+static bool h264_output(void *ctx, const TsiVaPicture *surface) {
+  VideoDecoder *d = ctx;
+  const H264Pic *pic = surface->pic;
+  const int coded_w = ffmpeg_coded_width(surface->width), coded_h = ffmpeg_coded_height(surface->height);
+  const size_t cw = (size_t)coded_w / 2, ch = (size_t)coded_h / 2;
+  const size_t y_size = (size_t)coded_w * (size_t)coded_h, c_size = cw * ch;
+  Picture *p = malloc(sizeof *p + y_size + 2 * c_size);
+  if (!p) return false;
+  p->next = NULL;
+  p->size = y_size + 2 * c_size;
+  memset(p->meta, 0, sizeof p->meta);
+  p->meta[M_FORMAT] = F_I420;
+  p->meta[M_CODED_W] = coded_w;
+  p->meta[M_CODED_H] = coded_h;
+  p->meta[M_VISIBLE_W] = pic->visible_w;
+  p->meta[M_VISIBLE_H] = pic->visible_h;
+  p->meta[M_OFFSET] = 0;
+  p->meta[M_OFFSET + 1] = (double)y_size;
+  p->meta[M_OFFSET + 2] = (double)(y_size + c_size);
+  p->meta[M_STRIDE] = coded_w;
+  p->meta[M_STRIDE + 1] = p->meta[M_STRIDE + 2] = (double)cw;
+  p->meta[M_PRIMARIES] = pic->primaries;
+  p->meta[M_TRANSFER] = pic->transfer;
+  p->meta[M_MATRIX] = pic->matrix;
+  p->meta[M_RANGE] = pic->range;
+  p->meta[M_TIMESTAMP] = d->stamps[pic->bitstream_id % STAMPS];
+  p->meta[M_SAR_W] = pic->sar_w;
+  p->meta[M_SAR_H] = pic->sar_h;
+  uint8_t *y = p->bytes, *u = p->bytes + y_size, *v = u + c_size;
+  const size_t x0 = (size_t)pic->visible_x, y0 = (size_t)pic->visible_y;
+  const size_t w = (size_t)pic->visible_w, h = (size_t)pic->visible_h;
+  for (size_t row = 0; row < h; row++) {
+    uint8_t *out = y + row * (size_t)coded_w;
+    memcpy(out, surface->y + (y0 + row) * surface->y_stride + x0, w);
+    memset(out + w, 0, (size_t)coded_w - w);
+  }
+  memset(y + h * (size_t)coded_w, 0, ((size_t)coded_h - h) * (size_t)coded_w);
+  const size_t cw_visible = (w + 1) / 2, ch_visible = (h + 1) / 2;
+  for (size_t row = 0; row < ch_visible; row++) {
+    const uint8_t *src = surface->uv + (y0 / 2 + row) * surface->uv_stride + (x0 / 2) * 2;
+    uint8_t *ur = u + row * cw, *vr = v + row * cw;
+    for (size_t col = 0; col < cw_visible; col++) {
+      ur[col] = src[2 * col];
+      vr[col] = src[2 * col + 1];
+    }
+    memset(ur + cw_visible, 0, cw - cw_visible);
+    memset(vr + cw_visible, 0, cw - cw_visible);
+  }
+  memset(u + ch_visible * cw, 0, (ch - ch_visible) * cw);
+  memset(v + ch_visible * cw, 0, (ch - ch_visible) * cw);
+  queue(d, p);
+  return true;
+}
+
+static bool h264_decode_chunk(VideoDecoder *d, const uint8_t *data, size_t size, double timestamp) {
+  const int id = d->next_id++;
+  if (d->next_id < 0) d->next_id = 0;
+  d->stamps[id % STAMPS] = timestamp;
+  return h264_decode(d->h264, id, data, size) == H264_DECODE_OK;
+}
+
+// Whether VA-API decodes H.264 of this profile here, which is what support
+// is, a page's software decoder being one this compiler does not carry.
+double ts_codec_video_supported(double codec, double profile) {
+  return (int)codec == CODEC_H264 && tsi_va_h264_supported((int)profile) ? 1 : 0;
+}
+
 double ts_codec_video_decode(TsMediaValue *value, TsArray *bytes, double timestamp) {
   VideoDecoder *d = decoder_of(value);
   size_t len = 0;
   const uint8_t *p = tsi_media_bytes(bytes, &len);
   if (d->codec == CODEC_AV1) return dav1d_decode(d, p, len, timestamp, false) ? 1 : 0;
+  if (d->codec == CODEC_H264) return h264_decode_chunk(d, p, len, timestamp) ? 1 : 0;
   return vpx_decode(d, p, len, timestamp) ? 1 : 0;
 }
 
@@ -335,6 +455,7 @@ double ts_codec_video_decode(TsMediaValue *value, TsArray *bytes, double timesta
 double ts_codec_video_flush(TsMediaValue *value, double width, double height, double low_delay) {
   VideoDecoder *d = decoder_of(value);
   if (d->codec == CODEC_AV1 && !dav1d_decode(d, NULL, 0, 0, true)) return 0;
+  if (d->codec == CODEC_H264 && !h264_decoder_flush(d->h264)) return 0;
   close_codec(d);
   return open_codec(d, (int)width, (int)height, low_delay != 0) ? 1 : 0;
 }
@@ -344,6 +465,7 @@ double ts_codec_video_flush(TsMediaValue *value, double width, double height, do
 void ts_codec_video_reset(TsMediaValue *value) {
   VideoDecoder *d = decoder_of(value);
   if (d->dav1d) dav1d_flush(d->dav1d);
+  if (d->h264) h264_decoder_reset(d->h264);
   clear(d);
 }
 
@@ -355,16 +477,21 @@ double ts_codec_video_next(TsMediaValue *value, TsArray *meta) {
   return (double)d->head->size;
 }
 
-void ts_codec_video_take(TsMediaValue *value, TsArray *dest) {
+static void release_picture(void *picture) { free(picture); }
+
+// The next picture as a `Uint8Array` over its own bytes, which the array's
+// buffer frees when the program lets go of it: a decoded frame is handed over,
+// never copied, as a page's frame wraps the decoder's pool buffer.
+TsArray *ts_codec_video_take(TsMediaValue *value) {
   VideoDecoder *d = decoder_of(value);
-  tsi_view_validate(dest);
   Picture *p = d->head;
-  if (!p) return;
-  const size_t n = (size_t)dest->len < p->size ? (size_t)dest->len : p->size;
-  if (n) memcpy(dest->data, p->bytes, n);
+  if (!p) tsi_throw_named("InvalidStateError", "no decoded picture to take");
   d->head = p->next;
   if (!d->head) d->tail = NULL;
-  free(p);
+  TsBuffer *buffer = tsi_buffer_external(p->bytes, (int64_t)p->size, release_picture, p, NULL);
+  TsArray *view = tsi_buffer_view_at(buffer, 1, 0, (int64_t)p->size, 1);
+  ts_buffer_drop(buffer);
+  return view;
 }
 
 // ---- key frames ----------------------------------------------------------
@@ -443,5 +570,6 @@ double ts_codec_video_key_frame(double codec, TsArray *bytes) {
     return status == VPX_CODEC_OK && si.is_kf ? 1 : 0;
   }
   if (c == CODEC_AV1) return p && av1_key_frame(p, len) ? 1 : 0;
+  if (c == CODEC_H264) return p && h264_is_key_frame(p, len) ? 1 : 0;
   return 1;
 }

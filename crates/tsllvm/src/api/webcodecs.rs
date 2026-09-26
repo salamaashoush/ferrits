@@ -42,8 +42,9 @@ members! {
             Lower::Rt("ts_codec_video_flush", &[At(0), At(1), At(2), At(3)]);
         fn videoReset(MediaValue) -> Void = Lower::Rt("ts_codec_video_reset", &[At(0)]);
         fn videoNext(MediaValue, (Prim<F64>)) -> Num = Lower::Rt("ts_codec_video_next", &[At(0), At(1)]);
-        fn videoTake(MediaValue, (Prim<U8>)) -> Void = Lower::Rt("ts_codec_video_take", &[At(0), At(1)]);
+        fn videoTake(MediaValue) -> (Prim<U8>) = Lower::Rt("ts_codec_video_take", &[At(0)]);
         fn videoKeyFrame(Num, (Prim<U8>)) -> Num = Lower::Rt("ts_codec_video_key_frame", &[At(0), At(1)]);
+        fn videoSupported(Num, Num) -> Num = Lower::Rt("ts_codec_video_supported", &[At(0), At(1)]);
         // A frame converted and scaled into an encoder's planes, by the
         // parameters `inputOf` in `video_encoder.ts` lays out.
         fn convertScale((Prim<U8>), (Prim<F64>), (Prim<U8>)) -> Num =

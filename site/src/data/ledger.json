@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 5202,
+      "built": 5203,
       "declared": 1113,
       "undeclared": 1464,
       "no-type": 338,
       "no-module": 165,
       "unclear": 717,
-      "total": 8999
+      "total": 9000
     },
     "realms": {
       "ecmascript": {
@@ -72,13 +72,13 @@
         "total": 3135
       },
       "tsllvm": {
-        "built": 3409,
+        "built": 3410,
         "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 4328
+        "total": 4329
       }
     },
     "editions": {
@@ -100607,6 +100607,15 @@
       "group": "tsllvm:webcodecs/raw",
       "surface": "tsllvm:webcodecs/raw",
       "name": "videoReset",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "videoSupported",
       "kind": "method",
       "verdict": "built",
       "source": "table"

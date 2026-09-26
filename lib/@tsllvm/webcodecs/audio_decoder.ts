@@ -149,7 +149,7 @@ export class AudioDecoder extends DecoderTemplate<AudioDecoderConfig, EncodedAud
     return null;
   }
 
-  _keyError(chunk: EncodedAudioChunk, verify: boolean): string | null {
+  _keyError(chunk: EncodedAudioChunk, verify: boolean, _input: Uint8Array | null): string | null {
     return verify && chunk.type !== "key" ? `Failed to execute 'decode' on '${OWNER}'` : null;
   }
 
@@ -178,7 +178,7 @@ export class AudioDecoder extends DecoderTemplate<AudioDecoderConfig, EncodedAud
 
   _closeCodec(): void { this._codec = null; }
 
-  _decodeChunk(chunk: EncodedAudioChunk): boolean {
+  _decodeChunk(chunk: EncodedAudioChunk, _input: Uint8Array | null): boolean {
     const codec = this._codec;
     if (codec === null) return true;
     if (chunk.byteLength === 0) {

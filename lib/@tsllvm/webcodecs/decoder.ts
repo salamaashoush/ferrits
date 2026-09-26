@@ -29,12 +29,19 @@ export interface DecodeRequest<C, K> {
   // call and reports from the queue.
   refusal: string | null;
   chunk: K | null;
+  // What `MakeInput` made of the chunk for the codec, where that is not the
+  // chunk's own bytes, and why it made nothing, which the request fails with
+  // once it is worked.
+  input: Uint8Array | null;
+  status: string | null;
   resolve: (() => void) | null;
   reject: ((error: DOMException) => void) | null;
 }
 
 function request<C, K>(type: number, generation: number): DecodeRequest<C, K> {
-  return { type, generation, config: null, refusal: null, chunk: null, resolve: null, reject: null };
+  return {
+    type, generation, config: null, refusal: null, chunk: null, input: null, status: null, resolve: null, reject: null,
+  };
 }
 
 export abstract class DecoderTemplate<C, K, O> extends EventTarget {
@@ -67,12 +74,17 @@ export abstract class DecoderTemplate<C, K, O> extends EventTarget {
   abstract _copy(config: C): C;
   abstract _refusal(config: C): string | null;
   // `MakeInput`'s key frame check: the message a `DataError` carries, or null.
-  abstract _keyError(chunk: K, verify: boolean): string | null;
+  abstract _keyError(chunk: K, verify: boolean, input: Uint8Array | null): string | null;
+  // The bytes the codec is handed for a chunk, where they are not the
+  // chunk's own, or why there are none.
+  _makeInput(_chunk: K, _verify: boolean): [Uint8Array | null, string | null] {
+    return [null, null];
+  }
   // The codec for a configuration, false where there is none, and what the
   // program is told then.
   abstract _open(config: C): boolean;
   abstract _openError(): DOMException;
-  abstract _decodeChunk(chunk: K): boolean;
+  abstract _decodeChunk(chunk: K, input: Uint8Array | null): boolean;
   // The end of the stream sent and the codec opened afresh.
   abstract _drain(config: C): boolean;
   abstract _resetCodec(): void;
@@ -110,11 +122,16 @@ export abstract class DecoderTemplate<C, K, O> extends EventTarget {
     const owner = this._name();
     if (this._state === "closed") throw closedError("decode", "decode", owner);
     if (this._state === "unconfigured") throw unconfiguredError("decode", owner);
-    const key = this._keyError(chunk, this._requireKey);
-    if (key !== null) throw domException("DataError", key);
-    this._requireKey = false;
+    const [input, status] = this._makeInput(chunk, this._requireKey);
+    if (status === null) {
+      const key = this._keyError(chunk, this._requireKey, input);
+      if (key !== null) throw domException("DataError", key);
+      this._requireKey = false;
+    }
     const r = request<C, K>(DECODE, this._generation);
     r.chunk = chunk;
+    r.input = input;
+    r.status = status;
     this._pending++;
     this._push(r);
   }
@@ -166,7 +183,11 @@ export abstract class DecoderTemplate<C, K, O> extends EventTarget {
       } else if (r.type === DECODE) {
         this._pending--;
         this._scheduleDequeue();
-        if (!this._decodeChunk(r.chunk!)) return;
+        if (r.status !== null) {
+          this._shutdown(domException("EncodingError", "Decoder error."));
+          return;
+        }
+        if (!this._decodeChunk(r.chunk!, r.input)) return;
       } else if (r.type === FLUSH) {
         const active = this._active;
         if (active !== null && !this._drain(active)) {

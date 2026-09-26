@@ -851,6 +851,9 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("video_color.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("codec_video.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("codec_video_encode.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("h264_parse.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("h264_decode.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("vaapi.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("video_convert.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
 ];
 
@@ -958,7 +961,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 118] = [
+pub const RUNTIME_UNITS: [&str; 121] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -976,6 +979,9 @@ pub const RUNTIME_UNITS: [&str; 118] = [
     // `OpenH264VideoEncoder`, the converter from Annex B the last writes
     // through, and the `VideoFrameConverter` in front of all three.
     "codec_video_encode.c", "h264_avc.c", "video_convert.c",
+    // H.264 decoded on the machine's own decoder: Chrome's `H264Parser`,
+    // its `H264Decoder` and the VA-API delegate that drives the hardware.
+    "h264_parse.c", "h264_decode.c", "vaapi.c",
     // `media::SincResampler`, which `decodeAudioData` and the Opus encoder
     // both resample through.
     "sinc.c",

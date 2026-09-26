@@ -188,6 +188,9 @@ pub fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/libvpx").display()),
         format!("-I{}", dir.join("vendor/libaom").display()),
         format!("-I{}", dir.join("vendor/openh264/codec/api").display()),
+        // libva's headers, which `vaapi.c` compiles against wherever it is
+        // built; the library itself is opened at run time.
+        format!("-I{}", dir.join("vendor/libva").display()),
         format!("-I{}", dir.join("vendor/dav1d/include").display()),
         // ICU's two libraries, ahead of the machine's headers rather than
         // beside them: a box with `libicu-dev` on it has `unicode/uloc.h` on
