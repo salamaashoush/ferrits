@@ -12,6 +12,7 @@ import { AudioData } from "./audio_data.ts";
 import type { AudioDecoderConfig } from "./audio_decoder.ts";
 import { domException } from "./buffers.ts";
 import { EncodedAudioChunk } from "./chunk.ts";
+import { enforceRange, enumMember, nested } from "./idl.ts";
 import {
   type CodecState,
   type WebCodecsErrorCallback,
@@ -186,30 +187,82 @@ function unsupported(p: Parsed): string | null {
   return null;
 }
 
-function copyConfig(config: AudioEncoderConfig): AudioEncoderConfig {
-  const copy: AudioEncoderConfig = {
-    codec: config.codec,
-    sampleRate: config.sampleRate,
-    numberOfChannels: config.numberOfChannels,
-  };
-  if (config.bitrate !== undefined) copy.bitrate = config.bitrate;
-  if (config.bitrateMode !== undefined) copy.bitrateMode = config.bitrateMode;
-  const opus = config.opus;
+const DICT = "AudioEncoderConfig";
+const OPUS_DICT = "OpusEncoderConfig";
+const U32 = 4294967295;
+const I53 = 9007199254740991;
+
+// Web IDL's reading of the dictionary, member by member in code point order
+// and each inner dictionary under its outer member, before anything else
+// looks at it; what comes back is the dictionary as converted, integers
+// truncated. Chrome's own IDL has the channel count an `unsigned short` and
+// no `flac` member at all, so neither is read the way the standard's says.
+function readConfig(config: AudioEncoderConfig, where: string): AudioEncoderConfig {
+  const aac = config.aac;
+  if (aac !== undefined && aac.format !== undefined) {
+    enumMember(aac.format, ["aac", "adts"], "format", "AacEncoderConfig", "AacBitstreamFormat", nested(where, "aac", DICT));
+  }
+  const bitrate = config.bitrate === undefined ? undefined
+    : enforceRange(config.bitrate, "bitrate", DICT, "unsigned long long", 0, I53, where);
+  if (config.bitrateMode !== undefined) {
+    enumMember(config.bitrateMode, ["constant", "variable"], "bitrateMode", DICT, "BitrateMode", where);
+  }
+  const channels = enforceRange(config.numberOfChannels, "numberOfChannels", DICT, "unsigned short", 0, 65535, where);
+  let opus = config.opus;
   if (opus !== undefined) {
-    copy.opus = {
-      format: opus.format ?? "opus",
-      signal: opus.signal ?? "auto",
-      application: opus.application ?? "audio",
-      frameDuration: opus.frameDuration ?? 20000,
-      complexity: opus.complexity ?? DEFAULT_COMPLEXITY,
-      packetlossperc: opus.packetlossperc ?? 0,
-      useinbandfec: opus.useinbandfec ?? false,
-      usedtx: opus.usedtx ?? false,
+    const at = nested(where, "opus", DICT);
+    if (opus.application !== undefined) {
+      enumMember(opus.application, ["voip", "audio", "lowdelay"], "application", OPUS_DICT, "OpusApplication", at);
+    }
+    const complexity = opus.complexity === undefined ? undefined
+      : enforceRange(opus.complexity, "complexity", OPUS_DICT, "unsigned long", 0, U32, at);
+    if (opus.format !== undefined) enumMember(opus.format, ["opus", "ogg"], "format", OPUS_DICT, "OpusBitstreamFormat", at);
+    const duration = opus.frameDuration === undefined ? undefined
+      : enforceRange(opus.frameDuration, "frameDuration", OPUS_DICT, "unsigned long long", 0, I53, at);
+    const loss = opus.packetlossperc === undefined ? undefined
+      : enforceRange(opus.packetlossperc, "packetlossperc", OPUS_DICT, "unsigned long", 0, U32, at);
+    if (opus.signal !== undefined) enumMember(opus.signal, ["auto", "music", "voice"], "signal", OPUS_DICT, "OpusSignal", at);
+    opus = {
+      ...opus,
+      ...(complexity !== undefined ? { complexity } : {}),
+      ...(duration !== undefined ? { frameDuration: duration } : {}),
+      ...(loss !== undefined ? { packetlossperc: loss } : {}),
     };
   }
-  const aac = config.aac;
-  if (aac !== undefined) copy.aac = { format: aac.format ?? "aac" };
-  return copy;
+  const rate = enforceRange(config.sampleRate, "sampleRate", DICT, "unsigned long", 0, U32, where);
+  return {
+    ...config,
+    ...(bitrate !== undefined ? { bitrate } : {}),
+    numberOfChannels: channels,
+    ...(opus !== undefined ? { opus } : {}),
+    sampleRate: rate,
+  };
+}
+
+// `CopyConfig`, whose members come out in code point order, `bitrateMode`
+// always, and an Opus dictionary with every default filled in.
+function copyConfig(config: AudioEncoderConfig): AudioEncoderConfig {
+  const aac = config.aac, opus = config.opus, bitrate = config.bitrate;
+  return {
+    ...(aac !== undefined ? { aac: { format: aac.format ?? "aac" } } : {}),
+    ...(bitrate !== undefined ? { bitrate } : {}),
+    bitrateMode: config.bitrateMode ?? "variable",
+    codec: config.codec,
+    numberOfChannels: config.numberOfChannels,
+    ...(opus !== undefined ? {
+      opus: {
+        application: opus.application ?? "audio",
+        complexity: opus.complexity ?? DEFAULT_COMPLEXITY,
+        format: opus.format ?? "opus",
+        frameDuration: opus.frameDuration ?? 20000,
+        packetlossperc: opus.packetlossperc ?? 0,
+        signal: opus.signal ?? "auto",
+        usedtx: opus.usedtx ?? false,
+        useinbandfec: opus.useinbandfec ?? false,
+      },
+    } : {}),
+    sampleRate: config.sampleRate,
+  };
 }
 
 const CONFIGURE = 0;
@@ -265,7 +318,8 @@ export class AudioEncoder extends EventTarget {
     }
   }
 
-  configure(config: AudioEncoderConfig): void {
+  configure(given: AudioEncoderConfig): void {
+    const config = readConfig(given, prefix("configure", OWNER));
     if (this._state === "closed") throw closedError("configure", "configure", OWNER);
     const parsed = parse(config, "configure");
     // A config Chrome can apply to the encoder it has changes nothing.
@@ -316,8 +370,15 @@ export class AudioEncoder extends EventTarget {
     this._error = null;
   }
 
-  static isConfigSupported(config: AudioEncoderConfig): Promise<AudioEncoderSupport> {
-    const parsed = parse(config, "isConfigSupported");
+  static isConfigSupported(given: AudioEncoderConfig): Promise<AudioEncoderSupport> {
+    let config: AudioEncoderConfig;
+    let parsed: Parsed;
+    try {
+      config = readConfig(given, prefix("isConfigSupported", OWNER));
+      parsed = parse(config, "isConfigSupported");
+    } catch (e) {
+      return Promise.reject(e);
+    }
     return Promise.resolve({ supported: unsupported(parsed) === null, config: copyConfig(config) });
   }
 

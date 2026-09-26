@@ -22,7 +22,8 @@ import {
   report,
   unconfiguredError,
 } from "./codec.ts";
-import { type VideoColorSpace, enumMember } from "./color_space.ts";
+import type { VideoColorSpace } from "./color_space.ts";
+import { enforceRange, enumMember, nested } from "./idl.ts";
 import type { HardwareAcceleration, VideoDecoderConfig } from "./video_decoder.ts";
 import {
   H264,
@@ -187,16 +188,8 @@ interface Parsed {
   type: VideoType | null;
 }
 
-// Web IDL's `[EnforceRange]` for the integer members.
 function enforce(value: number | undefined, member: string, type: string, max: number, where: string): void {
-  if (value === undefined) return;
-  if (!Number.isFinite(value)) {
-    throw new TypeError(`${where}Failed to read the '${member}' property from '${DICT}': Value is not a finite number.`);
-  }
-  const n = Math.trunc(value);
-  if (n < 0 || n > max) {
-    throw new TypeError(`${where}Failed to read the '${member}' property from '${DICT}': Value is outside the '${type}' value range.`);
-  }
+  if (value !== undefined) enforceRange(value, member, DICT, type, 0, max, where);
 }
 
 // Web IDL's reading of the dictionary, member by member in code point order,
@@ -205,7 +198,7 @@ function readConfig(config: VideoEncoderConfig, where: string): void {
   if (config.alpha !== undefined) enumMember(config.alpha, ALPHAS, "alpha", DICT, "AlphaOption", where);
   const avc = config.avc;
   if (avc !== undefined && avc.format !== undefined) {
-    enumMember(avc.format, AVC_FORMATS, "format", "AvcEncoderConfig", "AvcBitstreamFormat", where);
+    enumMember(avc.format, AVC_FORMATS, "format", "AvcEncoderConfig", "AvcBitstreamFormat", nested(where, "avc", DICT));
   }
   enforce(config.bitrate, "bitrate", "unsigned long long", 9007199254740991, where);
   if (config.bitrateMode !== undefined) {
@@ -223,7 +216,7 @@ function readConfig(config: VideoEncoderConfig, where: string): void {
   enforce(config.height, "height", "unsigned long", 4294967295, where);
   const hevc = config.hevc;
   if (hevc !== undefined && hevc.format !== undefined) {
-    enumMember(hevc.format, HEVC_FORMATS, "format", "HevcEncoderConfig", "HevcBitstreamFormat", where);
+    enumMember(hevc.format, HEVC_FORMATS, "format", "HevcEncoderConfig", "HevcBitstreamFormat", nested(where, "hevc", DICT));
   }
   if (config.latencyMode !== undefined) {
     enumMember(config.latencyMode, LATENCIES, "latencyMode", DICT, "LatencyMode", where);

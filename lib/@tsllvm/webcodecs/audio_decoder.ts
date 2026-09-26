@@ -8,6 +8,7 @@ import { type AllowSharedBufferSource, bytesOf, domException } from "./buffers.t
 import { EncodedAudioChunk } from "./chunk.ts";
 import { type WebCodecsErrorCallback, prefix } from "./codec.ts";
 import { DecoderTemplate } from "./decoder.ts";
+import { enforceRange } from "./idl.ts";
 
 export interface AudioDecoderConfig {
   codec: string;
@@ -89,18 +90,26 @@ function invalid(config: AudioDecoderConfig): string | null {
   return null;
 }
 
+// Web IDL's reading of the dictionary, member by member in code point order,
+// before anything else looks at it; what comes back is the dictionary as
+// converted, its integers truncated.
+function readConfig(config: AudioDecoderConfig, where: string): AudioDecoderConfig {
+  const channels = enforceRange(config.numberOfChannels, "numberOfChannels", "AudioDecoderConfig", "unsigned long", 0,
+    4294967295, where);
+  const rate = enforceRange(config.sampleRate, "sampleRate", "AudioDecoderConfig", "unsigned long", 0, 4294967295, where);
+  return { ...config, numberOfChannels: channels, sampleRate: rate };
+}
+
+// `CopyConfig`, whose members come out in code point order.
 function copyConfig(config: AudioDecoderConfig): AudioDecoderConfig {
-  const copy: AudioDecoderConfig = {
-    codec: config.codec,
-    sampleRate: config.sampleRate,
-    numberOfChannels: config.numberOfChannels,
-  };
   const description = config.description;
-  if (description !== undefined) {
-    const bytes = bytesOf(description);
-    if (bytes !== null && bytes.byteLength > 0) copy.description = bytes.slice().buffer;
-  }
-  return copy;
+  const bytes = description === undefined ? null : bytesOf(description);
+  return {
+    codec: config.codec,
+    ...(bytes !== null && bytes.byteLength > 0 ? { description: bytes.slice().buffer } : {}),
+    numberOfChannels: config.numberOfChannels,
+    sampleRate: config.sampleRate,
+  };
 }
 
 export class AudioDecoder extends DecoderTemplate<AudioDecoderConfig, EncodedAudioChunk, AudioData> {
@@ -110,11 +119,21 @@ export class AudioDecoder extends DecoderTemplate<AudioDecoderConfig, EncodedAud
     super(init.output, init.error);
   }
 
-  static isConfigSupported(config: AudioDecoderConfig): Promise<AudioDecoderSupport> {
+  static isConfigSupported(given: AudioDecoderConfig): Promise<AudioDecoderSupport> {
+    let config: AudioDecoderConfig;
+    try {
+      config = readConfig(given, prefix("isConfigSupported", OWNER));
+    } catch (e) {
+      return Promise.reject(e);
+    }
     const why = invalid(config);
     if (why !== null) return Promise.reject(new TypeError(prefix("isConfigSupported", OWNER) + why));
     const codec = codecOf(config.codec);
     return Promise.resolve({ supported: codec !== UNKNOWN, config: copyConfig(config) });
+  }
+
+  configure(config: AudioDecoderConfig): void {
+    super.configure(readConfig(config, prefix("configure", OWNER)));
   }
 
   _name(): string { return OWNER; }

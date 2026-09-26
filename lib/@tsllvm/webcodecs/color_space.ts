@@ -1,6 +1,8 @@
 // `VideoColorSpace`: four fields, each of which may be unknown, and what a
 // frame's colour space answers when it is read back.
 
+import { enumMember } from "./idl.ts";
+
 export type VideoColorPrimaries = "bt709" | "bt470bg" | "smpte170m" | "bt2020" | "smpte432";
 export type VideoTransferCharacteristics = "bt709" | "smpte170m" | "iec61966-2-1" | "linear" | "pq" | "hlg";
 export type VideoMatrixCoefficients = "rgb" | "bt709" | "bt470bg" | "smpte170m" | "bt2020-ncl";
@@ -15,17 +17,6 @@ export interface VideoColorSpaceInit {
 const PRIMARIES: VideoColorPrimaries[] = ["bt709", "bt470bg", "smpte170m", "bt2020", "smpte432"];
 const TRANSFERS: VideoTransferCharacteristics[] = ["bt709", "smpte170m", "iec61966-2-1", "linear", "pq", "hlg"];
 const MATRICES: VideoMatrixCoefficients[] = ["rgb", "bt709", "bt470bg", "smpte170m", "bt2020-ncl"];
-
-// Web IDL's reading of an enum member of a dictionary, which refuses a string
-// the enum does not list.
-export function enumMember<T extends string>(value: T, allowed: T[], member: string, dictionary: string,
-    type: string, prefix: string): T {
-  if (!allowed.includes(value)) {
-    throw new TypeError(`${prefix}Failed to read the '${member}' property from '${dictionary}': `
-      + `The provided value '${value}' is not a valid enum value of type ${type}.`);
-  }
-  return value;
-}
 
 // The members read the way Web IDL reads a dictionary, in code point order,
 // so a string an enum does not list is refused under the prefix of whatever

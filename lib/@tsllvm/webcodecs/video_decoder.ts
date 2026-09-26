@@ -6,7 +6,8 @@ import * as raw from "tsllvm:webcodecs/raw";
 import { type AllowSharedBufferSource, bytesOf, domException } from "./buffers.ts";
 import { EncodedVideoChunk } from "./chunk.ts";
 import { type WebCodecsErrorCallback, prefix } from "./codec.ts";
-import { VideoColorSpace, colorSpaceOf, enumMember, type VideoColorSpaceInit } from "./color_space.ts";
+import { VideoColorSpace, colorSpaceOf, type VideoColorSpaceInit } from "./color_space.ts";
+import { enforceRange, enumMember, nested } from "./idl.ts";
 import { DecoderTemplate } from "./decoder.ts";
 import {
   AV1,
@@ -56,18 +57,11 @@ const ACCELERATIONS: HardwareAcceleration[] = ["no-preference", "prefer-hardware
 // before anything else looks at it.
 function readConfig(config: VideoDecoderConfig, where: string): void {
   const unsigned = (value: number | undefined, member: string): void => {
-    if (value === undefined) return;
-    if (!Number.isFinite(value)) {
-      throw new TypeError(`${where}Failed to read the '${member}' property from '${DICT}': Value is not a finite number.`);
-    }
-    const n = Math.trunc(value);
-    if (n < 0 || n > 4294967295) {
-      throw new TypeError(`${where}Failed to read the '${member}' property from '${DICT}': Value is outside the 'unsigned long' value range.`);
-    }
+    if (value !== undefined) enforceRange(value, member, DICT, "unsigned long", 0, 4294967295, where);
   };
   unsigned(config.codedHeight, "codedHeight");
   unsigned(config.codedWidth, "codedWidth");
-  if (config.colorSpace !== undefined) colorSpaceOf(config.colorSpace, where);
+  if (config.colorSpace !== undefined) colorSpaceOf(config.colorSpace, nested(where, "colorSpace", DICT));
   unsigned(config.displayAspectHeight, "displayAspectHeight");
   unsigned(config.displayAspectWidth, "displayAspectWidth");
   if (config.hardwareAcceleration !== undefined) {

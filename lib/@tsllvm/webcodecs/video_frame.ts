@@ -16,7 +16,8 @@ import * as canvasRaw from "tsllvm:canvas/raw";
 import { ImageBitmap, OffscreenCanvas } from "tsllvm:canvas";
 import { DOMRectReadOnly, type DOMRectInit } from "tsllvm:geometry";
 import { type AllowSharedBufferSource, bytesOf, domException } from "./buffers.ts";
-import { VideoColorSpace, colorSpaceOf, enumMember, type VideoColorSpaceInit } from "./color_space.ts";
+import { VideoColorSpace, colorSpaceOf, type VideoColorSpaceInit } from "./color_space.ts";
+import { enforceRange, enumMember, finiteDouble, nested } from "./idl.ts";
 
 export type VideoPixelFormat =
   | "I420" | "I420P10" | "I420P12" | "I420A" | "I420AP10" | "I420AP12"
@@ -153,28 +154,8 @@ function planeSize(frameSize: number, sampleSize: number): number {
 // A rectangle in whole pixels, which is what a `gfx::Rect` is.
 export interface Rect { x: number; y: number; width: number; height: number; }
 
-// Web IDL's reading of an `[EnforceRange]` integer member.
-function enforce(value: number, member: string, dictionary: string, type: string, lo: number, hi: number,
-    prefix: string): number {
-  if (!Number.isFinite(value)) {
-    throw new TypeError(`${prefix}Failed to read the '${member}' property from '${dictionary}': Value is not a finite number.`);
-  }
-  const n = Math.trunc(value);
-  if (n < lo || n > hi) {
-    throw new TypeError(`${prefix}Failed to read the '${member}' property from '${dictionary}': Value is outside the '${type}' value range.`);
-  }
-  return n;
-}
-
 const U32 = 4294967295;
 const I53 = 9007199254740991;
-
-function finiteDouble(value: number, member: string, dictionary: string, prefix: string): number {
-  if (!Number.isFinite(value)) {
-    throw new TypeError(`${prefix}Failed to read the '${member}' property from '${dictionary}': The provided double value is non-finite.`);
-  }
-  return value;
-}
 
 const TWO_64 = 18446744073709551616;
 
@@ -241,8 +222,10 @@ export class FrameLayout {
   readonly width: number;
   readonly height: number;
 
+  // `read` is the prefix a member of a `PlaneLayout` is refused under, which
+  // names the dictionary member the layout came in; `prefix` is the call's.
   constructor(format: VideoPixelFormat, width: number, height: number, given: PlaneLayout[] | undefined,
-      prefix: string) {
+      prefix: string, read = prefix) {
     this.format = format;
     this.width = width;
     this.height = height;
@@ -262,8 +245,8 @@ export class FrameLayout {
     }
     const ends: number[] = [];
     for (let i = 0; i < planes; i++) {
-      const offset = enforce(given[i]!.offset, "offset", "PlaneLayout", "unsigned long", 0, U32, prefix);
-      const stride = enforce(given[i]!.stride, "stride", "PlaneLayout", "unsigned long", 0, U32, prefix);
+      const offset = enforceRange(given[i]!.offset, "offset", "PlaneLayout", "unsigned long", 0, U32, read);
+      const stride = enforceRange(given[i]!.stride, "stride", "PlaneLayout", "unsigned long", 0, U32, read);
       const rows = planeSize(height, sampleHeight(format, i));
       const least = planeSize(width, sampleWidth(format, i)) * bytesPerElement(format, i);
       if (stride < least) {
@@ -611,8 +594,8 @@ function fromCanvas(source: ImageBitmap | OffscreenCanvas, init: AnyFrameInit): 
   }
   if (init.timestamp === undefined) throw new TypeError(`${CONSTRUCT}VideoFrameInit must provide timestamp`);
   const alpha = enumMember(init.alpha ?? "keep", ["keep", "discard"], "alpha", dict, "AlphaOption", CONSTRUCT);
-  if (init.displayHeight !== undefined) enforce(init.displayHeight, "displayHeight", dict, "unsigned long", 0, U32, CONSTRUCT);
-  if (init.displayWidth !== undefined) enforce(init.displayWidth, "displayWidth", dict, "unsigned long", 0, U32, CONSTRUCT);
+  if (init.displayHeight !== undefined) enforceRange(init.displayHeight, "displayHeight", dict, "unsigned long", 0, U32, CONSTRUCT);
+  if (init.displayWidth !== undefined) enforceRange(init.displayWidth, "displayWidth", dict, "unsigned long", 0, U32, CONSTRUCT);
   const duration = init.duration === undefined ? null : unsignedLongLong(init.duration);
   const rotation = finiteDouble(init.rotation ?? 0, "rotation", dict, CONSTRUCT);
   const timestamp = longLong(init.timestamp);
@@ -657,17 +640,17 @@ function fromBytes(data: AllowSharedBufferSource, init: AnyFrameInit): [Frame, n
   const dict = "VideoFrameBufferInit";
   // Every member converted in code point order before anything else is
   // asked, which decides which of two bad members is reported.
-  const codedHeight = enforce(init.codedHeight ?? 0, "codedHeight", dict, "unsigned long", 0, U32, CONSTRUCT);
-  const codedWidth = enforce(init.codedWidth ?? 0, "codedWidth", dict, "unsigned long", 0, U32, CONSTRUCT);
+  const codedHeight = enforceRange(init.codedHeight ?? 0, "codedHeight", dict, "unsigned long", 0, U32, CONSTRUCT);
+  const codedWidth = enforceRange(init.codedWidth ?? 0, "codedWidth", dict, "unsigned long", 0, U32, CONSTRUCT);
   const colorInit = init.colorSpace;
-  const color = colorInit === undefined ? null : colorSpaceOf(colorInit, CONSTRUCT);
-  if (init.displayHeight !== undefined) enforce(init.displayHeight, "displayHeight", dict, "unsigned long", 0, U32, CONSTRUCT);
-  if (init.displayWidth !== undefined) enforce(init.displayWidth, "displayWidth", dict, "unsigned long", 0, U32, CONSTRUCT);
+  const color = colorInit === undefined ? null : colorSpaceOf(colorInit, nested(CONSTRUCT, "colorSpace", dict));
+  if (init.displayHeight !== undefined) enforceRange(init.displayHeight, "displayHeight", dict, "unsigned long", 0, U32, CONSTRUCT);
+  if (init.displayWidth !== undefined) enforceRange(init.displayWidth, "displayWidth", dict, "unsigned long", 0, U32, CONSTRUCT);
   const duration = init.duration === undefined ? null
-    : enforce(init.duration, "duration", dict, "unsigned long long", 0, I53, CONSTRUCT);
+    : enforceRange(init.duration, "duration", dict, "unsigned long long", 0, I53, CONSTRUCT);
   const format = enumMember(init.format ?? ("" as VideoPixelFormat), CHROME_FORMATS, "format", dict, "VideoPixelFormat", CONSTRUCT);
   const rotation = finiteDouble(init.rotation ?? 0, "rotation", dict, CONSTRUCT);
-  const timestamp = enforce(init.timestamp ?? 0, "timestamp", dict, "long long", -I53, I53, CONSTRUCT);
+  const timestamp = enforceRange(init.timestamp ?? 0, "timestamp", dict, "long long", -I53, I53, CONSTRUCT);
 
   if (codedWidth === 0) throw new TypeError(`${CONSTRUCT}codedWidth must be nonzero.`);
   if (codedHeight === 0) throw new TypeError(`${CONSTRUCT}codedHeight must be nonzero.`);
@@ -679,7 +662,8 @@ function fromBytes(data: AllowSharedBufferSource, init: AnyFrameInit): [Frame, n
     visible = toRect(init.visibleRect, "visibleRect", codedWidth, codedHeight, CONSTRUCT);
     checkAlignment(format, visible, "visibleRect", CONSTRUCT);
   }
-  const layout = new FrameLayout(format, codedWidth, codedHeight, init.layout, CONSTRUCT);
+  const layout = new FrameLayout(format, codedWidth, codedHeight, init.layout, CONSTRUCT,
+    nested(CONSTRUCT, "layout", dict));
   const bytes = bytesOf(data);
   if (bytes === null) throw new TypeError(`${CONSTRUCT}data is detached.`);
   if (bytes.byteLength < layout.size()) throw new TypeError(`${CONSTRUCT}data is not large enough.`);
@@ -706,8 +690,8 @@ function fromBytes(data: AllowSharedBufferSource, init: AnyFrameInit): [Frame, n
 function fromFrame(source: VideoFrame, init: AnyFrameInit): Frame {
   const dict = "VideoFrameInit";
   const alpha = enumMember(init.alpha ?? "keep", ["keep", "discard"], "alpha", dict, "AlphaOption", CONSTRUCT);
-  if (init.displayHeight !== undefined) enforce(init.displayHeight, "displayHeight", dict, "unsigned long", 0, U32, CONSTRUCT);
-  if (init.displayWidth !== undefined) enforce(init.displayWidth, "displayWidth", dict, "unsigned long", 0, U32, CONSTRUCT);
+  if (init.displayHeight !== undefined) enforceRange(init.displayHeight, "displayHeight", dict, "unsigned long", 0, U32, CONSTRUCT);
+  if (init.displayWidth !== undefined) enforceRange(init.displayWidth, "displayWidth", dict, "unsigned long", 0, U32, CONSTRUCT);
   const duration = init.duration === undefined ? null : unsignedLongLong(init.duration);
   const rotation = finiteDouble(init.rotation ?? 0, "rotation", dict, CONSTRUCT);
   const f = source._frame;
@@ -764,7 +748,8 @@ function parseCopy(f: Frame, options: VideoFrameCopyToOptions, prefix: string): 
   let rect = f.visible;
   if (options.rect !== undefined) rect = toRect(options.rect, "rect", f.codedWidth, f.codedHeight, prefix);
   checkAlignment(format, rect, options.rect !== undefined ? "rect" : "visibleRect", prefix);
-  const layout = new FrameLayout(format, rect.width, rect.height, options.layout, prefix);
+  const layout = new FrameLayout(format, rect.width, rect.height, options.layout, prefix,
+    nested(prefix, "layout", "VideoFrameCopyToOptions"));
   return { layout, rect };
 }
 

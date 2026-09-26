@@ -6,6 +6,7 @@
 // and every step in float rather than double.
 
 import { type AllowSharedBufferSource, bytesOf, domException, transfer } from "./buffers.ts";
+import { enforceRange } from "./idl.ts";
 
 export type AudioSampleFormat =
   | "u8" | "s16" | "s32" | "f32"
@@ -100,18 +101,6 @@ function write(k: number, view: DataView, at: number, v: number): void {
   else view.setFloat32(at * 4, v, true);
 }
 
-// Web IDL's `[EnforceRange] unsigned long`.
-function enforce(value: number, what: string, prefix: string, max: number): number {
-  if (!Number.isFinite(value)) {
-    throw new TypeError(`${prefix}Failed to read the '${what}' property from 'AudioDataInit': Value is not a finite number.`);
-  }
-  const n = Math.trunc(value);
-  if (n < 0 || n > max) {
-    throw new TypeError(`${prefix}Failed to read the '${what}' property from 'AudioDataInit': Value is outside the '${max === 4294967295 ? "unsigned long" : "long long"}' value range.`);
-  }
-  return n;
-}
-
 const CONSTRUCT = "Failed to construct 'AudioData': ";
 
 export class AudioData {
@@ -126,9 +115,10 @@ export class AudioData {
   _bus: Float32Array[] | null = null;
 
   constructor(init: AudioDataInit) {
-    const channels = enforce(init.numberOfChannels, "numberOfChannels", CONSTRUCT, 4294967295);
-    const frames = enforce(init.numberOfFrames, "numberOfFrames", CONSTRUCT, 4294967295);
-    const timestamp = Math.trunc(init.timestamp);
+    const channels = enforceRange(init.numberOfChannels, "numberOfChannels", "AudioDataInit", "unsigned long", 0, 4294967295, CONSTRUCT);
+    const frames = enforceRange(init.numberOfFrames, "numberOfFrames", "AudioDataInit", "unsigned long", 0, 4294967295, CONSTRUCT);
+    const timestamp = enforceRange(init.timestamp, "timestamp", "AudioDataInit", "long long", -9007199254740991,
+      9007199254740991, CONSTRUCT);
     if (!Number.isFinite(init.sampleRate)) {
       throw new TypeError(`${CONSTRUCT}Failed to read the 'sampleRate' property from 'AudioDataInit': The provided float value is non-finite.`);
     }
