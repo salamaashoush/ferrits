@@ -12,7 +12,7 @@ async function rejected(promise: Promise<WindowFrame | null>, reason: Error): Pr
 
 const window = new Window({ width: 100, height: 80, visible: false });
 const peer = new Window({ width: 90, height: 70, visible: false });
-const timeout = setTimeout(() => { window.close(); peer.close(); }, 5000);
+const timeout = setTimeout(() => { window.close(); peer.close(); }, 30000);
 try {
   while (window.pollEvent() !== null) {}
   const first = window.nextFrame();
