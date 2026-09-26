@@ -1680,9 +1680,21 @@ TsRecMemoryUsage *ts_memory_usage(const TsElemOps *ops) {
   // at all, so both answer the zero above; counting it here instead would put
   // an add on every allocation, which is what `--stats` is for and what an
   // ordinary build is deliberately without.
+#if __GLIBC__ > 2 || __GLIBC_MINOR__ >= 33
   struct mallinfo2 mi = mallinfo2();
   r->heapTotal = (double)(mi.arena + mi.hblkhd);
   r->heapUsed = (double)mi.uordblks;
+#else
+  // A GNU triple pinned below 2.33, or zig's default glibc, which is older,
+  // has only `mallinfo`, whose `int` fields wrap past two gigabytes; read as
+  // unsigned they are right up to four. zig's headers are the newest glibc's
+  // whatever the triple, and declare it deprecated in favour of the function
+  // this library does not have, so it is named here as the library has it.
+  extern struct mallinfo tsi_mallinfo(void) __asm__("mallinfo");
+  struct mallinfo mi = tsi_mallinfo();
+  r->heapTotal = (double)(unsigned)mi.arena + (double)(unsigned)mi.hblkhd;
+  r->heapUsed = (double)(unsigned)mi.uordblks;
+#endif
 #endif
   // Neither means anything without an engine holding buffers outside its heap,
   // and every byte here is in the one above.
