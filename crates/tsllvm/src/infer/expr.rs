@@ -1920,7 +1920,17 @@ impl<'a> Infer<'a> {
                             );
                             continue;
                         }
-                        for f in order {
+                        for mut f in order {
+                            // A property the position declares is held at
+                            // the declared type, as a written one is: the
+                            // source's own layout for it may be another, and
+                            // asking the relation is what records that a
+                            // slot of the declared one holds it.
+                            if let Some((_, declared)) = want.as_ref().and_then(|w| w.field(&f.name)) {
+                                let declared = declared.ty.clone();
+                                self.check_assign(sp.span, &f.ty, &declared);
+                                f.ty = declared;
+                            }
                             match fields.iter_mut().find(|g| g.name == f.name) {
                                 Some(g) => {
                                     g.ty = f.ty.clone();

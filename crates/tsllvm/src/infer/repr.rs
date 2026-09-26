@@ -1839,7 +1839,24 @@ impl<'a> Infer<'a> {
                     _ => None,
                 };
                 for prop in &o.properties {
-                    let ObjectPropertyKind::ObjectProperty(pr) = prop else { continue };
+                    let ObjectPropertyKind::ObjectProperty(pr) = prop else {
+                        // A spread's argument is an expression like any
+                        // other, and may make a literal of its own, which
+                        // is `...(c ? { n } : {})`. A number it hands over as
+                        // a double is one here too.
+                        let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
+                        self.rp_expr(&sp.argument);
+                        let source = match self.ty_at_opt(sp.argument.node_id()).as_ref().map(|t| t.inner()) {
+                            Some(Ty::Shape(i)) => self.a.shapes.get(*i as usize).map(|s| s.fields.clone()),
+                            _ => None,
+                        };
+                        if let (Some(shape), Some(fields)) = (shape, source) {
+                            for f in fields {
+                                self.demote_shape_field(shape, &f.name, f.repr);
+                            }
+                        }
+                        continue;
+                    };
                     let r = self.rp_expr(&pr.value);
                     let (Some(shape), Some(name)) = (shape, prop_name(&pr.key)) else {
                         continue;
