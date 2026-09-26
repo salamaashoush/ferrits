@@ -417,21 +417,35 @@ pub fn runtime_units(
     .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
     .chain(["-DCHROMIUM", "-DVPX_MAX_ALLOCABLE_MEMORY=((1ULL << 31) - (1 << 21))", "-w"].map(String::from))
     .collect();
+    // dav1d as Chromium's `BUILD.gn` builds it on each platform: its
+    // configuration for the target, the assembly for x86-64 through nasm and
+    // for arm64 through clang, each picked by the CPU at run time, and its
+    // no-assembly configuration elsewhere.
+    let apple = tc.target.as_deref().map_or(cfg!(target_os = "macos"), |t| t.contains("apple") || t.contains("macos"));
+    let dav1d_config = match (x86_64, aarch64) {
+        (true, _) => "x64",
+        (_, true) if apple => "arm64-apple",
+        (_, true) => "arm64-linux",
+        _ => "generic",
+    };
     let dav1d_dir = super::pack::runtime_dir().join("vendor/dav1d");
     let dav1d_flags: Vec<String> = [
         format!("-I{}", dav1d_dir.display()),
         format!("-I{}", dav1d_dir.join("include").display()),
         format!("-I{}", dav1d_dir.join("include/dav1d").display()),
+        format!("-I{}", dav1d_dir.join("config").join(dav1d_config).display()),
     ]
     .into_iter()
     .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
-    .chain(["-w".to_string()])
+    .chain(["-DCONFIG_LOG=0", "-DDAV1D_API=", "-D_FILE_OFFSET_BITS=64", "-w"].map(String::from))
+    .chain(linux.then(|| ["-DHAVE_PTHREAD_GETAFFINITY_NP=1", "-DHAVE_PTHREAD_SETAFFINITY_NP=1"].map(String::from)).into_iter().flatten())
+    .chain(apple.then(|| ["-D_DARWIN_C_SOURCE".to_string(), "-DPREFIX".to_string()]).into_iter().flatten())
+    .chain(aarch64.then(|| "-fno-align-functions".to_string()))
     .collect();
     for (i, p) in vendored.iter().enumerate() {
         let name = VENDOR_UNITS[i];
         let flags = match name {
             n if n.starts_with("vendor/opus/") => &opus_flags,
-            n if n.starts_with("vendor/dav1d/") => &dav1d_flags,
             n if n.starts_with("vendor/raylib/") || n.starts_with("vendor/raygui/") => {
                 &raylib_flags
             }
@@ -457,6 +471,30 @@ pub fn runtime_units(
     if aarch64 {
         for name in OPUS_ARM64 {
             units.push(Unit::new(&vendor_dir.join(name), name, &opus_flags));
+        }
+    }
+    for name in DAV1D_UNITS {
+        units.push(Unit::new(&vendor_dir.join(name), name, &dav1d_flags));
+    }
+    if x86_64 {
+        for name in DAV1D_X86 {
+            units.push(Unit::new(&vendor_dir.join(name), name, &dav1d_flags));
+        }
+        // nasm's include paths end in a separator; `-P` is the configuration
+        // every file assumes, which Chromium passes the same way.
+        let config = dav1d_dir.join("config").join(dav1d_config);
+        let asm: Vec<String> = ["-DPIC".to_string(), "-felf64".into(), "-P".into(), config.join("config.asm").display().to_string()]
+            .into_iter()
+            .chain([dav1d_dir.join("src"), config].iter().map(|d| format!("-I{}/", d.display())))
+            .collect();
+        for name in DAV1D_X86_ASM {
+            units.push(Unit::new(&vendor_dir.join(name), name, &asm));
+        }
+    }
+    if aarch64 {
+        let native: Vec<String> = native(&dav1d_flags).collect();
+        for name in DAV1D_ARM64 {
+            units.push(Unit::new(&vendor_dir.join(name), name, &native));
         }
     }
     let mut vpx = |list: &[&str], flags: &[String]| {
@@ -1405,6 +1443,140 @@ pub const VPX_ARM64_SVE2: [&str; 1] = [
     "vendor/libvpx/vpx_dsp/arm/highbd_vpx_convolve8_sve2.c",
 ];
 
+/// dav1d, Chromium's `c_sources`, and its templates once at each bit depth.
+pub const DAV1D_UNITS: [&str; 51] = [
+    "vendor/dav1d/src/cdf.c",
+    "vendor/dav1d/src/cpu.c",
+    "vendor/dav1d/src/ctx.c",
+    "vendor/dav1d/src/data.c",
+    "vendor/dav1d/src/decode.c",
+    "vendor/dav1d/src/dequant_tables.c",
+    "vendor/dav1d/src/getbits.c",
+    "vendor/dav1d/src/intra_edge.c",
+    "vendor/dav1d/src/itx_1d.c",
+    "vendor/dav1d/src/lf_mask.c",
+    "vendor/dav1d/src/lib.c",
+    "vendor/dav1d/src/log.c",
+    "vendor/dav1d/src/mem.c",
+    "vendor/dav1d/src/msac.c",
+    "vendor/dav1d/src/obu.c",
+    "vendor/dav1d/src/pal.c",
+    "vendor/dav1d/src/picture.c",
+    "vendor/dav1d/src/qm.c",
+    "vendor/dav1d/src/ref.c",
+    "vendor/dav1d/src/refmvs.c",
+    "vendor/dav1d/src/scan.c",
+    "vendor/dav1d/src/tables.c",
+    "vendor/dav1d/src/thread_task.c",
+    "vendor/dav1d/src/warpmv.c",
+    "vendor/dav1d/src/wedge.c",
+    "vendor/dav1d/bitdepth8/cdef_apply.c",
+    "vendor/dav1d/bitdepth8/cdef.c",
+    "vendor/dav1d/bitdepth8/fg_apply.c",
+    "vendor/dav1d/bitdepth8/filmgrain.c",
+    "vendor/dav1d/bitdepth8/ipred_prepare.c",
+    "vendor/dav1d/bitdepth8/ipred.c",
+    "vendor/dav1d/bitdepth8/itx.c",
+    "vendor/dav1d/bitdepth8/lf_apply.c",
+    "vendor/dav1d/bitdepth8/loopfilter.c",
+    "vendor/dav1d/bitdepth8/looprestoration.c",
+    "vendor/dav1d/bitdepth8/lr_apply.c",
+    "vendor/dav1d/bitdepth8/mc.c",
+    "vendor/dav1d/bitdepth8/recon.c",
+    "vendor/dav1d/bitdepth16/cdef_apply.c",
+    "vendor/dav1d/bitdepth16/cdef.c",
+    "vendor/dav1d/bitdepth16/fg_apply.c",
+    "vendor/dav1d/bitdepth16/filmgrain.c",
+    "vendor/dav1d/bitdepth16/ipred_prepare.c",
+    "vendor/dav1d/bitdepth16/ipred.c",
+    "vendor/dav1d/bitdepth16/itx.c",
+    "vendor/dav1d/bitdepth16/lf_apply.c",
+    "vendor/dav1d/bitdepth16/loopfilter.c",
+    "vendor/dav1d/bitdepth16/looprestoration.c",
+    "vendor/dav1d/bitdepth16/lr_apply.c",
+    "vendor/dav1d/bitdepth16/mc.c",
+    "vendor/dav1d/bitdepth16/recon.c",
+];
+
+/// What an x86-64 build adds: the CPU check its dispatch asks.
+pub const DAV1D_X86: [&str; 1] = [
+    "vendor/dav1d/src/x86/cpu.c",
+];
+
+/// The assembly, nasm's syntax.
+pub const DAV1D_X86_ASM: [&str; 46] = [
+    "vendor/dav1d/src/x86/cdef16_avx2.asm",
+    "vendor/dav1d/src/x86/cdef16_avx512.asm",
+    "vendor/dav1d/src/x86/cdef16_sse.asm",
+    "vendor/dav1d/src/x86/cdef_avx2.asm",
+    "vendor/dav1d/src/x86/cdef_avx512.asm",
+    "vendor/dav1d/src/x86/cdef_sse.asm",
+    "vendor/dav1d/src/x86/cpuid.asm",
+    "vendor/dav1d/src/x86/filmgrain16_avx2.asm",
+    "vendor/dav1d/src/x86/filmgrain16_avx512.asm",
+    "vendor/dav1d/src/x86/filmgrain16_sse.asm",
+    "vendor/dav1d/src/x86/filmgrain_avx2.asm",
+    "vendor/dav1d/src/x86/filmgrain_avx512.asm",
+    "vendor/dav1d/src/x86/filmgrain_sse.asm",
+    "vendor/dav1d/src/x86/ipred16_avx2.asm",
+    "vendor/dav1d/src/x86/ipred16_avx512.asm",
+    "vendor/dav1d/src/x86/ipred16_sse.asm",
+    "vendor/dav1d/src/x86/ipred_avx2.asm",
+    "vendor/dav1d/src/x86/ipred_avx512.asm",
+    "vendor/dav1d/src/x86/ipred_sse.asm",
+    "vendor/dav1d/src/x86/itx16_avx2.asm",
+    "vendor/dav1d/src/x86/itx16_avx512.asm",
+    "vendor/dav1d/src/x86/itx16_sse.asm",
+    "vendor/dav1d/src/x86/itx_avx2.asm",
+    "vendor/dav1d/src/x86/itx_avx512.asm",
+    "vendor/dav1d/src/x86/itx_sse.asm",
+    "vendor/dav1d/src/x86/loopfilter16_avx2.asm",
+    "vendor/dav1d/src/x86/loopfilter16_avx512.asm",
+    "vendor/dav1d/src/x86/loopfilter16_sse.asm",
+    "vendor/dav1d/src/x86/loopfilter_avx2.asm",
+    "vendor/dav1d/src/x86/loopfilter_avx512.asm",
+    "vendor/dav1d/src/x86/loopfilter_sse.asm",
+    "vendor/dav1d/src/x86/looprestoration16_avx2.asm",
+    "vendor/dav1d/src/x86/looprestoration16_avx512.asm",
+    "vendor/dav1d/src/x86/looprestoration16_sse.asm",
+    "vendor/dav1d/src/x86/looprestoration_avx2.asm",
+    "vendor/dav1d/src/x86/looprestoration_avx512.asm",
+    "vendor/dav1d/src/x86/looprestoration_sse.asm",
+    "vendor/dav1d/src/x86/mc16_avx2.asm",
+    "vendor/dav1d/src/x86/mc16_avx512.asm",
+    "vendor/dav1d/src/x86/mc16_sse.asm",
+    "vendor/dav1d/src/x86/mc_avx2.asm",
+    "vendor/dav1d/src/x86/mc_avx512.asm",
+    "vendor/dav1d/src/x86/mc_sse.asm",
+    "vendor/dav1d/src/x86/msac.asm",
+    "vendor/dav1d/src/x86/pal.asm",
+    "vendor/dav1d/src/x86/refmvs.asm",
+];
+
+/// What an arm64 build adds: the CPU check and the assembly, which clang reads.
+pub const DAV1D_ARM64: [&str; 20] = [
+    "vendor/dav1d/src/arm/cpu.c",
+    "vendor/dav1d/src/arm/64/cdef.S",
+    "vendor/dav1d/src/arm/64/cdef16.S",
+    "vendor/dav1d/src/arm/64/filmgrain.S",
+    "vendor/dav1d/src/arm/64/filmgrain16.S",
+    "vendor/dav1d/src/arm/64/ipred.S",
+    "vendor/dav1d/src/arm/64/ipred16.S",
+    "vendor/dav1d/src/arm/64/itx.S",
+    "vendor/dav1d/src/arm/64/itx16.S",
+    "vendor/dav1d/src/arm/64/loopfilter.S",
+    "vendor/dav1d/src/arm/64/loopfilter16.S",
+    "vendor/dav1d/src/arm/64/looprestoration.S",
+    "vendor/dav1d/src/arm/64/looprestoration16.S",
+    "vendor/dav1d/src/arm/64/looprestoration_common.S",
+    "vendor/dav1d/src/arm/64/mc.S",
+    "vendor/dav1d/src/arm/64/mc16.S",
+    "vendor/dav1d/src/arm/64/mc16_sve.S",
+    "vendor/dav1d/src/arm/64/mc_dotprod.S",
+    "vendor/dav1d/src/arm/64/msac.S",
+    "vendor/dav1d/src/arm/64/refmvs.S",
+];
+
 /// nasm's sources, Chromium's `nasm_sources.gni` whole, which `nasm::binary`
 /// builds into the assembler the codecs' x86 kernels are written for. Not
 /// runtime units: nothing a program links is made of them.
@@ -1495,7 +1667,7 @@ pub const NASM_UNITS: [&str; 84] = [
     "zlib/zutil.c",
 ];
 
-pub const VENDOR_UNITS: [&str; 252] = [
+pub const VENDOR_UNITS: [&str; 201] = [
     "vendor/picohttpparser/picohttpparser.c",
     // PFFFT, Chromium's copy: Web Audio's periodic waves, and the analyser's
     // and convolver's transforms.
@@ -1640,28 +1812,6 @@ pub const VENDOR_UNITS: [&str; 252] = [
     // while the parser is being generated. `runtime/vendor/NOTICE` carries the
     // define set, what each half of it measured, and why `THREADSAFE` is 2.
     "vendor/sqlite/sqlite3.c",
-    // dav1d without its assembly. The `_tmpl` files are compiled once for
-    // eight bits and once for sixteen, which is what the two directories of
-    // two-line files are: a source compiled twice needs two names.
-    "vendor/dav1d/src/cdf.c", "vendor/dav1d/src/cpu.c", "vendor/dav1d/src/ctx.c", "vendor/dav1d/src/data.c",
-    "vendor/dav1d/src/decode.c", "vendor/dav1d/src/dequant_tables.c", "vendor/dav1d/src/getbits.c",
-    "vendor/dav1d/src/intra_edge.c", "vendor/dav1d/src/itx_1d.c", "vendor/dav1d/src/lf_mask.c",
-    "vendor/dav1d/src/lib.c", "vendor/dav1d/src/log.c", "vendor/dav1d/src/mem.c", "vendor/dav1d/src/msac.c",
-    "vendor/dav1d/src/obu.c", "vendor/dav1d/src/pal.c", "vendor/dav1d/src/picture.c", "vendor/dav1d/src/qm.c",
-    "vendor/dav1d/src/ref.c", "vendor/dav1d/src/refmvs.c", "vendor/dav1d/src/scan.c",
-    "vendor/dav1d/src/tables.c", "vendor/dav1d/src/thread_task.c", "vendor/dav1d/src/warpmv.c",
-    "vendor/dav1d/src/wedge.c", "vendor/dav1d/bitdepth8/cdef.c", "vendor/dav1d/bitdepth8/cdef_apply.c",
-    "vendor/dav1d/bitdepth8/fg_apply.c", "vendor/dav1d/bitdepth8/filmgrain.c", "vendor/dav1d/bitdepth8/ipred.c",
-    "vendor/dav1d/bitdepth8/ipred_prepare.c", "vendor/dav1d/bitdepth8/itx.c",
-    "vendor/dav1d/bitdepth8/lf_apply.c", "vendor/dav1d/bitdepth8/loopfilter.c",
-    "vendor/dav1d/bitdepth8/looprestoration.c", "vendor/dav1d/bitdepth8/lr_apply.c",
-    "vendor/dav1d/bitdepth8/mc.c", "vendor/dav1d/bitdepth8/recon.c", "vendor/dav1d/bitdepth16/cdef.c",
-    "vendor/dav1d/bitdepth16/cdef_apply.c", "vendor/dav1d/bitdepth16/fg_apply.c",
-    "vendor/dav1d/bitdepth16/filmgrain.c", "vendor/dav1d/bitdepth16/ipred.c",
-    "vendor/dav1d/bitdepth16/ipred_prepare.c", "vendor/dav1d/bitdepth16/itx.c",
-    "vendor/dav1d/bitdepth16/lf_apply.c", "vendor/dav1d/bitdepth16/loopfilter.c",
-    "vendor/dav1d/bitdepth16/looprestoration.c", "vendor/dav1d/bitdepth16/lr_apply.c",
-    "vendor/dav1d/bitdepth16/mc.c", "vendor/dav1d/bitdepth16/recon.c",
 ];
 
 /// SQLite's defines, which are in `sqlite_defines.rs` beside `Cargo.toml`.
