@@ -183,6 +183,14 @@ the answer.
   `tests/conformance/declared_property_order.ts`,
   `tests/conformance/property_order_per_value.ts`,
   `tests/conformance/console_table_orders.ts`.
+- A slot of one layout may hold a value of a wider one by the prefix rule.
+  Printing, JSON, enumeration and a copy into a record go by the layout the
+  value was made at. A spread, a rest or `Object.assign` copying one into a
+  layout laid out while compiling, and `Object.values`, `Object.entries` or a
+  record whose element type cannot hold the wider value's other properties,
+  are refused by name where the program has such a value.
+  `tests/conformance/widened_layout_walks.ts`,
+  `tests/types/x_spread_widened.ts`, `tests/types/x_values_widened.ts`.
 - `delete` removes nothing but an optional property's presence bit and its
   place in the order, every other property having a fixed offset, and is a
   compile error elsewhere.

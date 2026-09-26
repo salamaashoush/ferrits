@@ -48,6 +48,18 @@ its number into the header's `kind` word at allocation, where a union member
 already keeps one. The narrower layout's release reads it back and runs the
 wider one's. [contract.md](contract.md) carries what that closed.
 
+The walks that list a value's properties read the same number. The wider
+value's properties past the prefix are still its own, and node prints them,
+writes them as JSON, enumerates them and copies them into a record, so
+`each_widened` switches on the header over the layouts the record says may be
+in the slot and walks the one the value was made at. Two copies cannot be
+made that way and are refused by name: a spread, rest or `Object.assign`
+whose copy is laid out while compiling has no place for the wider value's
+other properties, and `Object.values` or a record typed by the narrower
+layout's fields cannot hold one of another type.
+`tests/conformance/widened_layout_walks.ts` has the walks,
+`tests/types/x_spread_widened.ts` and `x_values_widened.ts` the two refusals.
+
 A layout may carry a brand. `new (_: never): T` is a construct signature
 nothing can invoke, no value of `never` existing, and TypeScript uses the
 form to make a structural type nominal: a plain object is refused where one
@@ -136,6 +148,13 @@ replacement remains visible. Its table carries a canonical-identity operation
 alongside the receiver release, preserving equality across function adapters.
 Data-property views and dynamically optional function-property views still need
 separate support; this does not turn those interfaces into concrete layouts.
+
+A view is printed, written as JSON and listed by `Object.keys` and `for...in`
+as the value it holds, with every property that value has: node has no view,
+only the object. Each of the three is an entry the view's tables carry beside
+the member rows, built the way a dynamic property's is, so a table made after
+the walk was asked for still gets one, and the entry is the held type's own
+walk. `tests/conformance/view_walks.ts`.
 
 Optional payload conversion uses one nullish split for tagged values, callable
 adapters, and interface views. It preserves null and undefined separately and
@@ -423,6 +442,19 @@ value may not have expects. `null as unknown as T` is a null of `T`, and an
 optional pointer asserted to its own payload is the payload, the way `!` reads it. An `unknown` a program only ever boxed a class into, read at
 an object type no class was ever assigned to, still stops through
 `ts_unknown_cast`.
+
+An object literal under `as` may write properties the asserted type has not
+got, which is `tsc`'s comparability rather than its excess property check:
+the literal is built at a layout of its own, each property still typed by the
+asserted type's where it has one, and read at `T` by the prefix rule or as a
+view. `tests/conformance/asserted_literal.ts`.
+
+The two arms of a conditional that are object literals writing different
+properties are one layout with every property either writes, a property only
+one arm writes being optional, so `c ? { b } : {}` is `{ b?: number }` and a
+spread of it hands `b` over where it was written. Arms writing one property at
+two types stay the union of their layouts, that being a discriminant as often
+as not. `tests/conformance/conditional_literal_arms.ts`.
 
 A union that may also be `undefined`, `A | B | undefined` asserted to `B`,
 narrows by the tag as the union without the `undefined` does, which is how an
