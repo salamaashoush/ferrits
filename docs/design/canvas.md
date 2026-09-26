@@ -394,6 +394,17 @@ time, and a surface read back while a legacy snapshot is cached makes Skia
 warn. Snapshots go through `SkSurfaces::AsImageCopy`, and `drawImage` of a
 2D canvas keeps its copy until the surface's generation moves.
 
+## Globals, frames of video, and the errors a page throws
+
+`OffscreenCanvas`, its context, `ImageBitmap`, `ImageData`, `Path2D` and
+`createImageBitmap` are globals as they are in a page and a worker,
+`lib/global/canvas/`, the same objects `tsllvm:canvas` exports. A
+`VideoFrame` is a `CanvasImageSource` through `CanvasVideoFrame`, the three
+methods it answers its picture and its display size by, and
+`docs/design/media.md` has what that picture is. A refusal is a
+`DOMException` under the standard's name, as a page's is, rather than an
+`Error` whose message starts with the name.
+
 ## The geometry under it
 
 `getTransform` answers a `DOMMatrix`, which is the Geometry Interfaces'

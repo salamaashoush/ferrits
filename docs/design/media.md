@@ -203,6 +203,42 @@ A PQ or HLG frame copied to RGB is refused by name. A page draws one through
 Skia's global tone map as well, `skhdr::Metadata::makeToneMapColorFilter`,
 which is not carried over, and a copy without it would be the wrong pixels.
 
+## A `VideoFrame` and a canvas
+
+Both ways go through Chrome's software path, which is what a headless page
+takes, and both are the page's bytes, `tests/media/video_frame_canvas.ts`.
+
+**A frame from an `OffscreenCanvas` or an `ImageBitmap`** holds the pixels
+as the image draws them, read back as premultiplied BGRA whatever the frame
+calls itself: `VideoFrame::Create` keeps the historical premultiplied
+`SkImage`, and the frame is labelled `BGRA`, or `BGRX` under
+`alpha: "discard"`, in sRGB with the full range. A `copyTo` into RGBA then
+reads those bytes as the unpremultiplied BGRA the label says, which is
+where a page's `26` for a `25` comes from, and this does the same because it
+is the same conversion. The timestamp is required, and the rest of the
+`VideoFrameInit` reads the way it does over another frame.
+
+**A frame drawn into a canvas or made into an `ImageBitmap`** is the picture
+`CreateImageFromVideoFrame` makes: the visible rectangle as `copyTo` writes
+it in RGBA, turned clockwise by the rotation and then mirrored, and scaled
+to the display size with the bilinear filter a canvas draws at by default.
+The scaling is Skia's raster pipeline, the one a page's is, rather than the
+device's, so a frame shown at another size than it is coded at is the
+page's pixels too, and its display size is what `drawImage`'s source
+rectangle is measured in. What is drawn after that is the canvas's own
+`drawImage`, which is Graphite on the device and does not claim the page's
+pixels when it scales or blends; a frame drawn at its own size over nothing
+is them.
+
+The canvas names a frame by what it can do, `CanvasVideoFrame`, three
+methods a `VideoFrame` has, so drawing on a canvas does not make every canvas
+program compile the codecs; the codecs import the canvas for the images a
+frame is made from. `OffscreenCanvas`, `ImageBitmap`, `ImageData`, `Path2D`
+and `createImageBitmap` are globals as a page has them, `lib/global/canvas/`,
+and `tsllvm:canvas` is the same objects under a specifier. A fixture that
+draws needs Dawn and the Skia shim and is skipped without them, in the words
+the canvas group uses.
+
 ## `VideoDecoder`
 
 The same queue with Chrome's video decoders behind it: libvpx for VP8 and VP9
@@ -266,8 +302,8 @@ Here they are the widened 32-bit samples the label says.
 ## What is left
 
 H.264 decoding through the operating system's decoder; `VideoEncoder` and
-`ImageDecoder`; a `VideoFrame` made from an image or a canvas, and drawn into
-one; the tone map an HDR frame's RGB
+`ImageDecoder`; a `VideoFrame` imported into WebGPU and copied into a
+texture; the tone map an HDR frame's RGB
 copy needs; the media elements; capture; `MediaRecorder`; and the four media
 nodes of Web Audio, which wait on an element and a stream. The coverage
 check owns a declaration once all of it is built, so its list in
