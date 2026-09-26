@@ -88,7 +88,11 @@ pub fn chrome(ctx: &Ctx, program: &Program, file: &Path, script: &Path) -> Optio
     let mut cmd = command(&ctx.node.tool.path);
     cmd.current_dir(&ctx.root).arg(script).arg(file).env("TSLLVM_CHROME", &chrome);
     let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(120));
-    keep(ctx, key, &out);
+    // The harness exits 0 whatever the page printed, so anything else is the
+    // harness failing, and that is not an answer to keep for the next run.
+    if out.status == Some(0) {
+        keep(ctx, key, &out);
+    }
     Some(out)
 }
 

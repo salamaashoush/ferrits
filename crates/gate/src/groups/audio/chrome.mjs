@@ -95,7 +95,13 @@ while (Date.now() < deadline) {
 }
 process.stdout.write(lines.map((l) => l + "\n").join(""));
 ws.close();
-chrome.kill();
+// The profile is Chrome's until it has exited: removing it while the browser
+// is still writing its last files fails with ENOTEMPTY and prints node's
+// stack after the page's lines.
+await new Promise((resolve) => {
+  chrome.once("exit", resolve);
+  chrome.kill();
+});
 server.close();
-rmSync(dir, { recursive: true, force: true });
+rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 process.exit(0);
