@@ -22,6 +22,18 @@ leaves the numbers to the implementation, and a program sees Chrome's. Where
 Chrome's answer comes from a library, this calls the same library built the
 same way; where it comes from Chrome's own code, that code is ported.
 
+Which Chrome is the current Stable release as Google builds it: `just
+chrome` fetches it from Chrome for Testing into `~/.cache/tsllvm-chrome`,
+and the gate's header names the version it asks. A distribution's package on
+the path is the wrong answer twice over, lagging the release by weeks and,
+for Arch's Chromium, linking the system's libopus and OpenH264 rather than
+the copies Chrome ships. The page runs with `--disable-field-trial-config`,
+because Chrome for Testing otherwise applies Chromium's field trial testing
+configuration: under it 154 decodes Vorbis with Symphonia, which the release
+ships off, and a Stable page on a fresh profile has no variations seed and
+runs the code's own defaults. `TSLLVM_CHROME` names another binary where a
+question wants one.
+
 ## `AudioData` and the encoded chunks
 
 An `AudioData` holds its samples in the format it was made with, and `copyTo`
@@ -126,17 +138,11 @@ Chromium's x86 kernels. Built as `third_party/opus/BUILD.gn` builds it on x86,
 with run-time CPU detection choosing among the SSE, SSE4.1 and AVX2 kernels,
 `-ffp-contract=off` and `-fno-math-errno` on every file as Chromium's own
 compiler configuration has them, an encode is the page's bytes: from 44.1 kHz at 32 kbps, at 48 and 16 kHz, in 10
-and 30 ms packets, and in stereo, `tests/media/encode_opus.ts`.
-
-Above complexity 4 a packet in a few comes out a byte longer or shorter than
-the gate's Chromium writes, at 48 kHz from complexity 5 and at 16 kHz at
-complexities 0 to 2 and from 5. That Chromium is the distribution's, which
-links the system's libopus 1.6.1 in place of the copy Chrome builds, and an
-encoder is not normative the way a decoder is. Against Chrome for Testing 154
-and 155, Google's own builds, every packet at every complexity is the same
-bytes, the default included. The gate asks whatever Chromium it finds, so the
-fixture holds the default complexity to its shape, the timestamps, durations
-and description, and not its bytes.
+and 30 ms packets, in stereo and at the default complexity,
+`tests/media/encode_opus.ts`. An encoder is not normative the way a decoder
+is, and Arch's Chromium, which links the system's libopus 1.6.1, writes a
+packet in a few a byte longer or shorter; against Google's builds every
+packet at every complexity is the same bytes.
 
 ## `VideoFrame` and `VideoColorSpace`
 
@@ -292,6 +298,78 @@ H.264 is supported in a page, by FFmpeg's decoder, and not here yet:
 `isConfigSupported` answers false for it and `configure` closes the decoder.
 HEVC is unsupported in a headless page as it is here.
 
+## `VideoEncoder` over libvpx
+
+VP8 and VP9 are libvpx's, configured the way `VpxVideoEncoder` configures
+it: one pass with no lag, so an encode's packet is out before `encode`
+returns and a flush has nothing to push; real time at speed 7 for VP9 and -6
+for VP8; the quantizer between 2 and 58, 12 at the bottom for VP8 screen
+content; a bitrate of two megabits for 720p at 30 frames scaled by the area
+and the rate where the program names none; threads by the frame's area up to
+the cores there are; VP9's tile columns by its width, row threading, and
+cyclic refresh under a constant bitrate; temporal layers for `L1T2` and
+`L1T3`; and in quantizer mode the whole 0 to 63 range with each frame's
+quantizer taken as the byte Chrome's signature makes of it. Nothing is ever
+dropped, the threshold that would drop being behind a feature Chrome ships
+off. `runtime/codec_video_encode.c` is that half.
+
+A frame reaches libvpx as `VpxVideoEncoder::Encode` hands it over. One of
+another size, format or chroma stride is converted first by
+`VideoFrameConverter`'s rules as Chrome 153 rewrote them, ported in
+`runtime/video_convert.c`: libyuv's box filter for a change of size and no
+filter where only the sampling changes, NV12 split, I422 resampled, ten and
+twelve bits scaled at sixteen and either kept at ten or brought down to
+eight, and eight bits widened to ten for the ten bit profiles. An RGB frame
+keeps its primaries, transfer and range and is converted under the YUV
+matrix they imply, BT.2020 for PQ, HLG or BT.2020 primaries, BT.601 for the
+SMPTE 170M and BT.470 ones and BT.709 otherwise, so an sRGB frame is BT.709
+full range; one whose colour space is not a whole one is BT.709 limited. A
+frame with alpha is encoded without it.
+
+The colour space is the frame's after that conversion. A change of it forces a key frame and is told to VP9, and the image
+libvpx is handed keeps the last one told until a change of format or size
+remakes it, which is Chrome's `vpx_image_` outliving a frame. The decoder
+configuration a chunk carries is emitted on the first output and again
+whenever what it would say changed: the codec string, the size, the display
+aspect, the frame's turn and the colour space, BT.601 where the frame's is
+not a whole one.
+
+The control queue is Chrome's `EncoderBase` with its `VideoEncoder`: a
+request is worked the moment nothing blocks, so an `encode` after the
+configuration took reaches libvpx inside the call; a configure, a flush and a
+sixth encode in flight block, and each finishes in a task of its own, the way
+Chrome's offloaded encoder reports back. A second configure with the same
+codec, profile and level changes the encoder's options in place, and VP9
+refuses to grow past the size it was opened at, which configures it afresh.
+Every frame after the first must share its turn, or `encode` throws
+`DataError`. The dictionary is read the way Web IDL reads it before any of
+that, `[EnforceRange]` and the enums in code point order, and the copy
+`isConfigSupported` answers has Chrome's five defaults, `contentHint` among
+them, whose empty string Chrome's IDL declares and the standard's does not.
+HEVC's main, main 10 and range extension profiles pass the checks and have
+no encoder, which is Chrome's answer too.
+
+`tests/media/encode_vpx.ts` holds every chunk to the page's bytes across
+the sizes, formats, profiles, layers, modes and colour changes, and
+`tests/media/video_encoder.ts` the support answers, the refusals, the
+messages and the queue. Chrome 152 converted RGB to BT.601 whatever the
+frame said and could not convert I422 at all; 153 and 154 give the same
+bytes as each other for every one of these.
+
+What the encoder costs over libvpx itself is measured against a C loop
+calling the same vendored libvpx with the same configuration, 150 frames at
+640 by 480 with identical output: 1.026 times the C loop's cycles for VP8 and
+1.021 for VP9, the difference being mostly the program generating its
+frames. The metadata and parameter arrays and a converted frame's memory are
+kept on the encoder and reused, as Chrome's frame pool reuses them. What
+remains between this and a page's encoder is libvpx itself, which is built
+here without the SSE2 and AVX2 kernels and the assembly Chrome selects at
+run time.
+
+AV1 through libaom and H.264 through OpenH264 encode in a page and not here
+yet: `isConfigSupported` answers false for them and `configure` closes the
+encoder with `Encoder creation error.`
+
 ## Found in Chrome on the way
 
 Chrome 152's renderer dies copying an `AudioData` a `pcm-s24` decoder made,
@@ -301,7 +379,8 @@ Here they are the widened 32-bit samples the label says.
 
 ## What is left
 
-H.264 decoding through the operating system's decoder; `VideoEncoder` and
+H.264 decoding through the operating system's decoder; AV1 and H.264
+encoding through libaom and OpenH264; libvpx's and dav1d's SIMD kernels;
 `ImageDecoder`; a `VideoFrame` imported into WebGPU and copied into a
 texture; the tone map an HDR frame's RGB
 copy needs; the media elements; capture; `MediaRecorder`; and the four media

@@ -13,7 +13,8 @@ here is the page, and the gate's `audio` group runs every fixture under
 headless Chrome page with Chrome's own implementation
 (`crates/gate/src/groups/audio/chrome.mjs`). The two outputs are compared line
 by line, numbers to a tolerance a fixture names; without one it is a
-millionth.
+millionth. The page is the current Stable release as `just chrome` fetches it,
+with the code's own feature defaults, which [media.md](media.md) explains.
 
 That choice decided most of the engine. The standard leaves the rounding to
 the implementation: which frame a start time between two frames lands on, the
@@ -133,7 +134,7 @@ delay covering the whole first packet drops that front, and a delay of a
 packet or more drops the last packet where it carries an end. Opus loses its
 pre-skip inside FFmpeg's decoder and the skip in the helper, and Vorbis's
 first packet answers nothing. A fragmented file's samples carry no edit.
-`tests/audio/decode_mp4.ts` holds thirty-six files and edits to Chrome 152.
+`tests/audio/decode_mp4.ts` holds thirty-six files and edits to the page.
 
 AAC is `audio_aac.c`, a decoder of this project's own written from ISO/IEC
 14496-3, since FFmpeg's is LGPL and this runtime is MIT. A page decodes
@@ -157,7 +158,7 @@ Chrome ignores for AAC, keeps the priming and loses the end of its last frame
 to a packet duration counted in whole milliseconds. Bytes between two ADTS
 frames that are not an ID3 tag end the decode, FFmpeg's parser running them
 into one packet with the rest of the file. `tests/audio/decode_aac.ts` holds
-twenty-five files to Chrome 152; Main, LTP, pulses, coupling and 960-sample
+twenty-five files to the page; Main, LTP, pulses, coupling and 960-sample
 frames there are FFmpeg's LC with its bits rewritten, since no encoder here
 writes them, and the ISO/IEC 14496-26 conformance streams for each were
 measured against Chrome too.
