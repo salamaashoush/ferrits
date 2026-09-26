@@ -415,6 +415,32 @@ impl<'a> Builder<'a> {
     /// left with is the part nothing static can answer, which is how wide each
     /// rendered child came out.
     /// A layout's properties, in one of the orders its values were made in.
+    /// A value made at this layout, in the order `Object.keys` answers,
+    /// which is the order the keys were written and not the layout order.
+    fn ins_layout(&mut self, o: &Operand, sh: u32, depth: u32) -> R<()> {
+        let Some(shape) = self.a.shapes.get(sh as usize).cloned() else {
+            return err(self.file, Span::default(), "unknown object layout");
+        };
+        // What node writes in front of an object made without a prototype,
+        // which a `SELECT`'s row is. The layout carries the flag and is
+        // interned apart from the one with the same fields, so nothing a
+        // program wrote picks this up.
+        if shape.null_proto {
+            let rv = self.rt_call("ts_ins_null_proto_layout", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+        }
+        let begin = self.rt_call("ts_ins_begin", vec![Operand::Const(Const::Int(0))], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(begin));
+        let Some(base) = o.local() else {
+            return err(self.file, Span::default(), "this object cannot be printed yet");
+        };
+        let owner = FieldOwner::Shape(sh);
+        self.each_key_order(base, sh, |b, order, _| b.inspect_fields(base, sh, &shape, &owner, order, depth))?;
+        let end = self.rt_call("ts_ins_end", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(end));
+        Ok(())
+    }
+
     fn inspect_fields(
         &mut self,
         base: LocalId,
@@ -876,34 +902,7 @@ impl<'a> Builder<'a> {
                     word(self, "[Object]");
                     return Ok(());
                 }
-                let shape = match self.a.shapes.get(sh as usize) {
-                    Some(s) => s.clone(),
-                    None => return err(self.file, Span::default(), "unknown object layout"),
-                };
-                // What node writes in front of an object made without a
-                // prototype, which a `SELECT`'s row is. The layout carries the
-                // flag and is interned apart from the one with the same
-                // fields, so nothing a program wrote picks this up.
-                if shape.null_proto {
-                    let rv =
-                        self.rt_call("ts_ins_null_proto_layout", vec![], Ty::Void, Repr::Int);
-                    self.emit(StmtKind::Eval(rv));
-                }
-                let begin = self.rt_call(
-                    "ts_ins_begin",
-                    vec![Operand::Const(Const::Int(0))],
-                    Ty::Void,
-                    Repr::Int,
-                );
-                self.emit(StmtKind::Eval(begin));
-                let Some(base) = o.local() else {
-                    return err(self.file, Span::default(), "this object cannot be printed yet");
-                };
-                // The order is the one `Object.keys` answers in, which is the
-                // order the keys were written and not the layout order.
-                let owner = FieldOwner::Shape(sh);
-                self.each_key_order(base, sh, |b, order, _| b.inspect_fields(base, sh, &shape, &owner, order, depth))?;
-                call0(self, "ts_ins_end");
+                self.each_widened(&o, sh, |b, value, layout| b.ins_layout(&value, layout, depth))?;
             }
             // A discriminated union prints as whichever member the layout
             // number in its header says it is.
@@ -1045,6 +1044,9 @@ impl<'a> Builder<'a> {
             }
             Ty::Class(class) => self.ins_class(o, &class, depth)?,
             Ty::Fn(_) => self.ins_function(o, depth)?,
+            // A view prints as the value it holds, which is the value's own
+            // type and every property it has.
+            Ty::Iface(view) => self.view_walk(o, view, crate::build::witness::PropertyAccess::Inspect(depth)),
             other => {
                 return err(
                     self.file,

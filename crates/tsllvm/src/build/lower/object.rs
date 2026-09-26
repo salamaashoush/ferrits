@@ -276,56 +276,100 @@ impl<'a> Builder<'a> {
             let rv = self.class_keys(&o, class, ty.clone(), c.span)?;
             return Ok((rv, ty, Repr::F64));
         }
+        if let Ty::Iface(view) = at.inner()
+            && prop == "keys" && !own_names
+        {
+            let rv = self.view_keys(o, *view);
+            return Ok((rv, ty, Repr::F64));
+        }
         let Ty::Shape(idx) = at.inner().clone() else {
             return err(self.file, 
                 c.span,
                 format!("`Object.{prop}` over {at} is not supported yet in the MIR builder"),
             );
         };
-        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
-            return err(self.file, c.span, "unknown object layout");
+        let out = self.temp(ty.clone(), Repr::F64);
+        let span = c.span;
+        self.each_widened(&o, idx, |b, value, layout| {
+            if layout != idx && prop != "keys" {
+                b.widened_values_fit(prop, idx, layout, &ty, span)?;
+            }
+            let (rv, _, _) = b.shape_enumeration(prop, &value, layout, ty.clone(), span)?;
+            b.emit(StmtKind::Assign(Place::Local(out), rv));
+            Ok(())
+        })?;
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64))
+    }
+
+    /// Whether every value a wider layout in the slot has can be one of the
+    /// answer's elements. `tsc` types `Object.values` of a layout by the
+    /// layout's own fields, and a wider value's other properties are in the
+    /// answer node gives; an element this answer cannot hold is refused here
+    /// by name rather than written as a value of a type it is not.
+    fn widened_values_fit(&self, prop: &str, slot: u32, layout: u32, ty: &Ty, span: Span) -> R<()> {
+        let Ty::Array(elem) = ty.inner() else { return Ok(()) };
+        let want = match (prop, elem.inner()) {
+            ("entries", Ty::Tuple(parts)) => parts.get(1).cloned().unwrap_or(Ty::Unknown),
+            _ => (**elem).clone(),
         };
-        // `Object.keys` answers in JavaScript's enumeration order, not in the
-        // order the fields are laid out, and a layout values were made in more
-        // than one order of answers in the one this value was.
+        let Some((name, got)) = self.wider_misfit(slot, layout, &want) else { return Ok(()) };
+        err(self.file, span, widened_misfit(&format!("`Object.{prop}` of"), self.a, slot, layout, &name, &got, ty))
+    }
+
+    /// `Object.keys`, `values` or `entries` of a value made at this layout.
+    ///
+    /// JavaScript's enumeration order is not the order the fields are laid
+    /// out in, and a layout values were made in more than one order of
+    /// answers in the one this value was.
+    fn shape_enumeration(&mut self, prop: &str, o: &Operand, idx: u32, ty: Ty, span: Span) -> R<(RValue, Ty, Repr)> {
+        let Some(shape) = self.a.shapes.get(idx as usize).cloned() else {
+            return err(self.file, span, "unknown object layout");
+        };
+        let Some(base) = o.local() else {
+            return err(self.file, span, "this object is not supported yet in the MIR builder");
+        };
         if shape.ordered {
-            let Some(base) = o.local() else {
-                return err(self.file, c.span, "this object is not supported yet in the MIR builder");
-            };
-            return self.logged_enumeration(prop, base, idx, ty, c.span);
+            return self.logged_enumeration(prop, base, idx, ty, span);
         }
         if shape.key_orders.len() > 1 {
-            let Some(base) = o.local() else {
-                return err(self.file, c.span, "this object is not supported yet in the MIR builder");
-            };
             let out = self.temp(ty.clone(), Repr::F64);
-            let span = c.span;
             self.each_key_order(base, idx, |b, keys, _| {
-                let (rv, _, _) = b.layout_enumeration(prop, &o, idx, keys, ty.clone(), span)?;
+                let (rv, _, _) = b.layout_enumeration(prop, o, idx, keys, ty.clone(), span)?;
                 b.emit(StmtKind::Assign(Place::Local(out), rv));
                 Ok(())
             })?;
             return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, Repr::F64));
         }
-        self.layout_enumeration(prop, &o, idx, &shape.keys, ty, c.span)
+        self.layout_enumeration(prop, o, idx, &shape.keys, ty, span)
     }
 
-    /// `Object.keys` of a layout's value, whichever of its orders it was made
-    /// in and whichever of its properties it has, which is what `for...in`
-    /// walks as well.
+    /// `Object.keys` of any value that has properties: a layout's, a class
+    /// instance's, a function's, a record's, and a view's, which are those of
+    /// the value it holds.
+    pub(in crate::build) fn own_keys(&mut self, o: &Operand, ty: &Ty, span: Span) -> R<Operand> {
+        let names = Ty::Array(Box::new(Ty::Str));
+        let rv = match ty.inner() {
+            Ty::Shape(idx) => return self.shape_keys(o, *idx, span),
+            Ty::Class(class) => {
+                let class = class.clone();
+                self.class_keys(o, &class, names.clone(), span)?
+            }
+            Ty::Iface(view) => self.view_keys(o.clone(), *view),
+            Ty::Fn(_) => self.rt_call("ts_function_property_keys", vec![o.clone()], names.clone(), Repr::F64),
+            Ty::Dict(_) => self.rt_call("ts_record_keys", vec![o.clone()], names.clone(), Repr::F64),
+            other => return err(self.file, span, format!("the own properties of a `{}` are not built", self.a.show(other))),
+        };
+        Ok(self.into_temp(rv, names, Repr::F64))
+    }
+
+    /// `Object.keys` of a layout's value, whichever layout it was made at, in
+    /// whichever of its orders and with whichever of its properties it has,
+    /// which is what `for...in` walks as well.
     pub(in crate::build) fn shape_keys(&mut self, o: &Operand, idx: u32, span: Span) -> R<Operand> {
         let ty = Ty::Array(Box::new(Ty::Str));
-        let Some(base) = o.local() else {
-            return err(self.file, span, "this object is not supported yet in the MIR builder");
-        };
-        let shape = self.a.shapes[idx as usize].clone();
-        if shape.ordered {
-            let (rv, _, _) = self.logged_enumeration("keys", base, idx, ty.clone(), span)?;
-            return Ok(self.into_temp(rv, ty, Repr::F64));
-        }
         let out = self.temp(ty.clone(), Repr::F64);
-        self.each_key_order(base, idx, |b, keys, _| {
-            let (rv, _, _) = b.layout_enumeration("keys", o, idx, keys, ty.clone(), span)?;
+        self.each_widened(o, idx, |b, value, layout| {
+            let (rv, _, _) = b.shape_enumeration("keys", &value, layout, ty.clone(), span)?;
             b.emit(StmtKind::Assign(Place::Local(out), rv));
             Ok(())
         })?;
@@ -990,6 +1034,9 @@ impl<'a> Builder<'a> {
             let Some(base) = src.local() else {
                 return err(self.file, span, "an `Object.assign` source has to be in a local");
             };
+            if let Some(found) = self.wider_extra(si, &out.fields) {
+                return self.refuse_wider_copy("`Object.assign` from", si, found, span);
+            }
             if out.ordered {
                 self.spread_log(base, si, &out, &mut steps, &mut spread);
             }
@@ -1016,7 +1063,17 @@ impl<'a> Builder<'a> {
 
     /// A layout's own properties set on a record, in the order the layout's
     /// value was made in, a property it records as absent left out.
-    fn layout_into_record(&mut self, target: &Operand, source: &Operand, si: u32, value_ty: &Ty, span: Span) -> R<()> {
+    pub(in crate::build) fn layout_into_record(&mut self, target: &Operand, source: &Operand, slot: u32, value_ty: &Ty, span: Span) -> R<()> {
+        let record = Ty::Dict(Box::new(value_ty.clone()));
+        self.each_widened(source, slot, |b, value, layout| {
+            if let Some((name, got)) = b.wider_misfit(slot, layout, value_ty) {
+                return err(b.file, span, widened_misfit("copying", b.a, slot, layout, &name, &got, &record));
+            }
+            b.layout_record_entries(target, &value, layout, value_ty, span)
+        })
+    }
+
+    fn layout_record_entries(&mut self, target: &Operand, source: &Operand, si: u32, value_ty: &Ty, span: Span) -> R<()> {
         let Some(base) = source.local() else {
             return err(self.file, span, "an `Object.assign` source has to be in a local");
         };
@@ -1070,6 +1127,11 @@ impl<'a> Builder<'a> {
             if !tfields.iter().any(|g| g.name == f.name) {
                 return err(self.file, span, format!("`Object.assign`'s target has no property `{}`", f.name));
             }
+        }
+        if let FieldOwner::Shape(si) = sowner
+            && let Some(found) = self.wider_extra(*si, &tfields)
+        {
+            return self.refuse_wider_copy("`Object.assign` from", *si, found, span);
         }
         // Each property in the order the source defined it, since a
         // property new to the target goes to the end of its order in the
@@ -1284,4 +1346,18 @@ pub fn from_entries<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
 
     b.start(exit);
     Ok((RValue::Use(d), cx.ty, Repr::F64))
+}
+
+/// Why a walk of a slot's value into `into` is refused: the slot may hold a
+/// value of a wider layout, whose property past the slot's own is of a type
+/// `into` cannot hold, and node's answer has it.
+pub(in crate::build) fn widened_misfit(what: &str, a: &crate::infer::Analysis, slot: u32, layout: u32, name: &str, got: &Ty, into: &Ty) -> String {
+    format!(
+        "{what} a `{}` into a `{}` would write a `{}` held in its place, whose `{name}` is a `{}`; \
+         node's answer holds it, so name the wider type where this reads it",
+        a.show(&Ty::Shape(slot)),
+        a.show(into),
+        a.show(&Ty::Shape(layout)),
+        a.show(got),
+    )
 }

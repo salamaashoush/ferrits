@@ -41,6 +41,7 @@ impl<'a> Builder<'a> {
             json_reviver: None,
             described_inspectors: HashMap::default(),
             json_described: None,
+            refused: None,
             format_writers: HashMap::default(),
             fn_meta: std::collections::BTreeMap::new(),
             fn_meta_used: false,
@@ -630,6 +631,96 @@ impl<'a> Builder<'a> {
         }
         self.start(join);
         Ok(())
+    }
+
+    /// Runs `visit` with a layout's value at the layout it was made at.
+    ///
+    /// The prefix rule lets a slot of one layout hold a value of a wider one,
+    /// whose properties past the prefix are still its own, enumerated,
+    /// printed and written as JSON. Every object's header says which layout
+    /// it is, so this is a switch on that over the layouts `Analysis::widened`
+    /// says may be in the slot, and a single visit where there are none.
+    pub(in crate::build) fn each_widened(
+        &mut self,
+        v: &Operand,
+        shape: u32,
+        mut visit: impl FnMut(&mut Self, Operand, u32) -> R<()>,
+    ) -> R<()> {
+        let wider: Vec<u32> = self
+            .a
+            .widened
+            .get(&shape)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|w| *w != shape && matches!(self.a.shape_ty(*w), Ty::Shape(_)))
+            .collect();
+        let Some(base) = v.local().filter(|_| !wider.is_empty()) else {
+            return visit(self, v.clone(), shape);
+        };
+        let which = self.into_temp(RValue::UnionIndex(v.clone()), Ty::Num, Repr::Int);
+        let (join, default) = (self.fresh(), self.fresh());
+        let arms: Vec<(Const, BlockId)> = wider.iter().map(|w| (Const::Int(i64::from(*w)), self.fresh())).collect();
+        self.terminate(Term::Switch { scrutinee: which, arms: arms.clone(), default });
+        for (w, (_, block)) in wider.iter().zip(&arms) {
+            self.start(*block);
+            let at = self.borrow_temp(RValue::Use(v.clone()), Ty::Shape(*w), Repr::F64, base);
+            visit(self, at, *w)?;
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
+        visit(self, v.clone(), shape)?;
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(())
+    }
+
+    /// A property a wider layout in a slot has past the slot's own that `want`
+    /// cannot hold, which is what a walk of the slot's value into a record or
+    /// a list of `want`s would have to write.
+    pub(in crate::build) fn wider_misfit(&self, slot: u32, layout: u32, want: &Ty) -> Option<(String, Ty)> {
+        let boxed = std::cell::RefCell::default();
+        let assuming = std::cell::RefCell::default();
+        let widened = std::cell::RefCell::default();
+        let viewed = std::cell::RefCell::default();
+        let relation = crate::relation::TypeRelation {
+            a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false,
+        };
+        let narrow = &self.a.shapes[slot as usize];
+        self.a.shapes[layout as usize]
+            .fields
+            .iter()
+            .find(|f| narrow.field(&f.name).is_none() && !relation.compatible(&f.ty, want))
+            .map(|f| (f.name.clone(), f.ty.clone()))
+    }
+
+    /// A layout in a slot, wider than the slot's own, with a property a copy
+    /// of the slot's value into `into` has no place for, and the property.
+    /// node's copy has it, and a copy laid out while compiling cannot.
+    pub(in crate::build) fn wider_extra(&self, slot: u32, into: &[crate::infer::Field]) -> Option<(u32, String)> {
+        let narrow = &self.a.shapes[slot as usize];
+        self.a.widened.get(&slot).into_iter().flatten().copied().filter(|w| *w != slot).find_map(|w| {
+            self.a.shapes[w as usize]
+                .fields
+                .iter()
+                .find(|f| narrow.field(&f.name).is_none() && !into.iter().any(|g| g.name == f.name))
+                .map(|f| (w, f.name.clone()))
+        })
+    }
+
+    /// The refusal `wider_extra` found, worded for the copy `what` names.
+    pub(in crate::build) fn refuse_wider_copy<T>(&self, what: &str, slot: u32, found: (u32, String), span: Span) -> R<T> {
+        let (layout, name) = found;
+        err(
+            self.file,
+            span,
+            format!(
+                "{what} a `{}` here may copy a `{}` held in its place, whose `{name}` the copy has no \
+                 property for; node's copy has it, so name the wider type where this reads it",
+                self.a.show(&Ty::Shape(slot)),
+                self.a.show(&Ty::Shape(layout)),
+            ),
+        )
     }
 
     /// Runs `visit` for each property an `ordered` layout's value has, by its

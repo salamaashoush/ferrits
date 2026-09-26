@@ -7,6 +7,9 @@ impl<'a> Builder<'a> {
     /// Lower an expression, returning its rvalue and the type it produced.
     pub(in crate::build) fn expr(&mut self, e: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
         let (rv, ty, repr) = self.expr_inner(e)?;
+        if let Some((span, why)) = self.refused.take() {
+            return err(self.file, span, why);
+        }
         Ok((rv, if ty == Ty::Any { Ty::Unknown } else { ty }, repr))
     }
 
@@ -1171,63 +1174,54 @@ impl<'a> Builder<'a> {
             // its own offset either way.
             (Ty::Dict(v), Ty::Shape(i)) => {
                 let vty = (**v).clone();
-                let shape = self.a.shapes[*i as usize].clone();
-                let owner = FieldOwner::Shape(*i);
                 let src = self.materialise(rv, ty.clone(), repr);
                 let d = {
                     let rv = self.dict_new(&vty, want.clone());
                     self.into_temp(rv, want.clone(), Repr::F64)
                 };
-                let Some(Place::Local(base)) = src.place().cloned() else {
-                    return (RValue::Use(d), want.clone(), Repr::F64);
-                };
-                // In the order the value defined its properties, which is the
-                // record's order from then on.
-                self.each_key_order(base, *i, |b, keys, _| {
-                    for name in keys {
-                        let Some(index) = shape.fields.iter().position(|f| &f.name == name) else { continue };
-                        let f = &shape.fields[index];
-                        // A layout has a slot for an optional property whether or
-                        // not one was written, and JavaScript lists only the ones
-                        // that were: writing every slot in made `Object.keys` of
-                        // the record one longer than node's. The presence word is
-                        // what knows, and it is a run-time question, so the insert
-                        // is under it.
-                        let guard = b.is_present(base, &owner, index as u32);
-                        let done = guard.as_ref().map(|cond| {
-                            let yes = b.fresh();
-                            let join = b.fresh();
-                            b.terminate(Term::If {
-                                cond: cond.clone(),
-                                then: yes,
-                                else_: join,
-                            });
-                            b.start(yes);
-                            join
-                        });
-                        let read = RValue::Load(Place::Field {
-                            base,
-                            index: index as u32,
-                            owner: owner.clone(),
-                        });
-                        let fr = f.repr;
-                        let val = b.into_temp(read, f.ty.clone(), fr);
-                        let (crv, ct, cr) = b.convert(
-                            RValue::Use(val),
-                            f.ty.clone(),
-                            fr,
-                            &vty,
-                            Repr::F64,
-                        );
-                        let val = b.materialise(crv, ct, cr);
-                        let key = Operand::Const(Const::Str(b.intern(&f.name)));
-                        b.dict_set(d.clone(), key, val);
-                        if let Some(join) = done {
-                            b.terminate(Term::Goto(join));
-                            b.start(join);
-                        }
+                // Every property the value has, at the layout it was made at,
+                // in the order it defined them, which is the record's order
+                // from then on.
+                let slot = *i;
+                self.each_widened(&src, slot, |b, value, layout| {
+                    let Some(base) = value.local() else { return Ok(()) };
+                    if let Some((name, got)) = b.wider_misfit(slot, layout, &vty) {
+                        let why = crate::build::lower::object::widened_misfit("converting", b.a, slot, layout, &name, &got, want);
+                        b.refused.get_or_insert((b.span, why));
+                        return Ok(());
                     }
-                    Ok(())
+                    let shape = b.a.shapes[layout as usize].clone();
+                    let owner = FieldOwner::Shape(layout);
+                    b.each_key_order(base, layout, |b, keys, _| {
+                        for name in keys {
+                            let Some(index) = shape.fields.iter().position(|f| &f.name == name) else { continue };
+                            let f = &shape.fields[index];
+                            // A layout has a slot for an optional property
+                            // whether or not one was written, and JavaScript
+                            // lists only the ones that were: writing every
+                            // slot in made `Object.keys` of the record one
+                            // longer than node's. The presence word is what
+                            // knows, and it is a run-time question, so the
+                            // insert is under it.
+                            let done = b.is_present(base, &owner, index as u32).map(|cond| {
+                                let (yes, join) = (b.fresh(), b.fresh());
+                                b.terminate(Term::If { cond, then: yes, else_: join });
+                                b.start(yes);
+                                join
+                            });
+                            let read = RValue::Load(Place::Field { base, index: index as u32, owner: owner.clone() });
+                            let val = b.into_temp(read, f.ty.clone(), f.repr);
+                            let (crv, ct, cr) = b.convert(RValue::Use(val), f.ty.clone(), f.repr, &vty, Repr::F64);
+                            let val = b.materialise(crv, ct, cr);
+                            let key = Operand::Const(Const::Str(b.intern(&f.name)));
+                            b.dict_set(d.clone(), key, val);
+                            if let Some(join) = done {
+                                b.terminate(Term::Goto(join));
+                                b.start(join);
+                            }
+                        }
+                        Ok(())
+                    })
                 })
                 .unwrap_or_else(|_| unreachable!("a layout the analysis holds has an order to walk"));
                 (RValue::Use(d), want.clone(), Repr::F64)

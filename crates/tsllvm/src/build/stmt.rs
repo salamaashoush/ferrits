@@ -18,6 +18,14 @@ impl SyncIterator {
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn stmt(&mut self, stmt: &'a Statement<'a>) -> R<()> {
+        self.stmt_inner(stmt)?;
+        match self.refused.take() {
+            Some((span, why)) => err(self.file, span, why),
+            None => Ok(()),
+        }
+    }
+
+    fn stmt_inner(&mut self, stmt: &'a Statement<'a>) -> R<()> {
         self.span = stmt.span();
         match stmt {
             Statement::VariableDeclaration(d) => self.var_decl(d),
@@ -1947,8 +1955,8 @@ impl<'a> Builder<'a> {
         }
         // A layout's names are the ones the value has, in the order it
         // defined them, which is `Object.keys`'s answer.
-        if let Ty::Shape(shape) = ot.inner() {
-            let keys = self.shape_keys(&subject, *shape, s.span)?;
+        if let Ty::Shape(_) | Ty::Iface(_) = ot.inner() {
+            let keys = self.own_keys(&subject, &ot, s.span)?;
             return self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false);
         }
         let names = self.enum_names(ot.inner(), s.span)?;

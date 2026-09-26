@@ -289,34 +289,9 @@ impl<'a> Builder<'a> {
             // observable, so a layout values were made in more than one order
             // of writes the one this value was.
             Ty::Shape(idx) => {
-                let Some(sh) = self.a.shapes.get(*idx as usize).cloned() else {
-                    return err(self.file, span, "unknown object layout");
-                };
-                let Some(base) = v.local() else {
-                    return err(self.file, span, "writing this object is not supported yet in the MIR builder");
-                };
-                let open =
-                    self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(open));
-                // A property can say what it owes in front of its name only
-                // while every property before it is certain to have been
-                // written. The first optional one ends that, because whether
-                // the next is the first in the object then depends on the run.
-                self.each_key_order(base, *idx, |b, keys, whole| {
-                    let mut lead = (whole && b.json_compact).then_some("");
-                    for name in keys {
-                        let Some(i) = sh.fields.iter().position(|f| &f.name == name) else { continue };
-                        let f = sh.fields[i].clone();
-                        if json_field_unwritten(&f.ty) {
-                            continue;
-                        }
-                        let skips = json_field_may_be_absent(&f.ty);
-                        b.json_field(w, base, i as u32, FieldOwner::Shape(*idx), &f, lead, span)?;
-                        lead = if skips { None } else { lead.map(|_| ",") };
-                    }
-                    Ok(())
-                })?;
-                self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
+                let idx = *idx;
+                self.each_widened(&v, idx, |b, value, layout| b.json_layout(w, &value, layout, span))?;
+                return Ok(());
             }
             // An `unknown` is the one type this cannot write out here: two of
             // its six shapes are made of it, so the switch would have no end.
@@ -524,6 +499,14 @@ impl<'a> Builder<'a> {
                     lead = if skips { None } else { lead.map(|_| ",") };
                 }
                 self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
+            }
+            // A view is read through a table, and what JSON writes is every
+            // property the value it holds has, which is the value's own type:
+            // the table's entry for it is that type's writer.
+            Ty::Iface(view) => {
+                let view = *view;
+                self.view_walk(v, view, crate::build::witness::PropertyAccess::Json);
+                return Ok(());
             }
             other => {
                 return err(
@@ -898,6 +881,42 @@ struct Spacing {
 }
 
 impl<'a> Builder<'a> {
+    /// A layout's value as an object, in the order this value defined its
+    /// properties rather than the order the layout holds them in. Those
+    /// differ because a layout is shared between every spelling of the same
+    /// fields, and JSON key order is observable.
+    fn json_layout(&mut self, w: &Operand, v: &Operand, idx: u32, span: Span) -> R<()> {
+        let Some(sh) = self.a.shapes.get(idx as usize).cloned() else {
+            return err(self.file, span, "unknown object layout");
+        };
+        let Some(base) = v.local() else {
+            return err(self.file, span, "writing this object is not supported yet in the MIR builder");
+        };
+        let open = self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(open));
+        // A property can say what it owes in front of its name only while
+        // every property before it is certain to have been written. The first
+        // optional one ends that, because whether the next is the first in the
+        // object then depends on the run.
+        self.each_key_order(base, idx, |b, keys, whole| {
+            let mut lead = (whole && b.json_compact).then_some("");
+            for name in keys {
+                let Some(i) = sh.fields.iter().position(|f| &f.name == name) else { continue };
+                let f = sh.fields[i].clone();
+                if json_field_unwritten(&f.ty) {
+                    continue;
+                }
+                let skips = json_field_may_be_absent(&f.ty);
+                b.json_field(w, base, i as u32, FieldOwner::Shape(idx), &f, lead, span)?;
+                lead = if skips { None } else { lead.map(|_| ",") };
+            }
+            Ok(())
+        })?;
+        let close = self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(close));
+        Ok(())
+    }
+
     /// The function the runtime's walk of an `unknown` calls for a described
     /// box, which holds a value of a type the program boxed: a switch over
     /// those types, each written as `JSON.stringify` of one is. Null where the

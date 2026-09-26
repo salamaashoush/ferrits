@@ -183,13 +183,17 @@ impl<'a> Builder<'a> {
                 let outer = self.json_key.clone();
                 match ty {
                     Ty::Shape(i) => {
-                        let shape = self.a.shapes[*i as usize].clone();
-                        let owner = FieldOwner::Shape(*i);
-                        self.each_key_order(base, *i, |b, keys, _| {
-                            let ordered: Vec<_> = keys.iter()
-                                .filter_map(|name| shape.fields.iter().position(|f| &f.name == name))
-                                .map(|at| (at as u32, shape.fields[at].clone())).collect();
-                            b.json_plain_fields(w, base, &owner, ordered, &record, span)
+                        let v = Operand::Copy(Place::Local(base));
+                        self.each_widened(&v, *i, |b, value, layout| {
+                            let Some(base) = value.local() else { return Ok(()) };
+                            let shape = b.a.shapes[layout as usize].clone();
+                            let owner = FieldOwner::Shape(layout);
+                            b.each_key_order(base, layout, |b, keys, _| {
+                                let ordered: Vec<_> = keys.iter()
+                                    .filter_map(|name| shape.fields.iter().position(|f| &f.name == name))
+                                    .map(|at| (at as u32, shape.fields[at].clone())).collect();
+                                b.json_plain_fields(w, base, &owner, ordered, &record, span)
+                            })
                         })?;
                     }
                     Ty::Class(c) => {

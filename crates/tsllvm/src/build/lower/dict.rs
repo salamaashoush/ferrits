@@ -89,10 +89,16 @@ impl<'a> Builder<'a> {
                         );
                         self.emit(StmtKind::Eval(call));
                     }
+                    // A layout's value spreads the properties it has, at the
+                    // layout it was made at, in the order it defined them.
+                    Ty::Shape(si) => {
+                        let si = *si;
+                        self.layout_into_record(&d, &src, si, vty, sp.span)?;
+                    }
                     // A value with a layout spreads its own enumerable
                     // properties in, each read the way `o.k` reads it and
                     // stored under its name.
-                    Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) => {
+                    Ty::Class(_) | Ty::Iface(_) => {
                         let inner = st.inner().clone();
                         for f in self.a.enumerable_fields(&inner).unwrap_or_default() {
                             let read = if let Ty::Iface(_) = &inner {

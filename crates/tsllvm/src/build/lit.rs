@@ -715,6 +715,9 @@ impl<'a> Builder<'a> {
                 let Some(base) = src.local() else {
                     return err(self.file, sp.span, "a spread source has to be in a local");
                 };
+                if let Some(found) = self.wider_extra(si, &shape.fields) {
+                    return self.refuse_wider_copy("spreading", si, found, sp.span);
+                }
                 if shape.ordered {
                     self.spread_log(base, si, &shape, &mut steps, &mut spread);
                 } else if crate::infer::shape_order_slot(self.a, si).is_some() {
@@ -949,6 +952,11 @@ impl<'a> Builder<'a> {
         let mut spread = Vec::new();
         match src_ty.inner().clone() {
             Ty::Shape(si) => {
+                let mut kept = layout.clone();
+                kept.extend(named.iter().map(|n| crate::infer::Field { optional: false, name: n.clone(), ty: Ty::Unknown, repr: Repr::F64 }));
+                if let Some(found) = self.wider_extra(si, &kept) {
+                    return self.refuse_wider_copy("the rest of", si, found, span);
+                }
                 let source = self.a.shapes[si as usize].fields.clone();
                 let Some(base) = src.local() else { return err(self.file, span, "a rest binding's source has to be in a local") };
                 let mut carried = Vec::new();

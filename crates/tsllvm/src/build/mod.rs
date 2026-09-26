@@ -413,6 +413,9 @@ pub struct Builder<'a> {
     described_inspectors: HashMap<(Ty, Option<u32>, u32, bool), String>,
     /// The writer `ts_json_unknown` hands a described box to, emitted once.
     json_described: Option<String>,
+    /// Why a conversion, which answers no error of its own, cannot be made;
+    /// the expression or statement being built reports it.
+    refused: Option<(Span, String)>,
     /// For each type a runtime format meets, the function that writes a value
     /// of it by the placeholder it met, so the placeholders' conversions are
     /// emitted once a type rather than once an argument.

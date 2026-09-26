@@ -4,7 +4,18 @@ use super::*;
 use super::lambda::AdapterInput;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PropertyAccess { Read, Write, Index, Has(bool) }
+pub(super) enum PropertyAccess {
+    Read,
+    Write,
+    Index,
+    Has(bool),
+    /// The value written as JSON into the writer `ts_json_active` answers.
+    Json,
+    /// The value printed at this depth into the inspector's buffer.
+    Inspect(u32),
+    /// The value's own property names, as `Object.keys` answers them.
+    Keys,
+}
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn ensure_witness_table(&mut self, symbol: &str, receiver: &Ty, shape: u32) {
@@ -96,7 +107,7 @@ impl<'a> Builder<'a> {
 
     /// Extend the table only with property operations the program requests.
     /// Existing and future receivers share the same stable slots.
-    fn view_property_slot(&mut self, view: u32, name: &str, access: PropertyAccess) -> u32 {
+    pub(in crate::build) fn view_property_slot(&mut self, view: u32, name: &str, access: PropertyAccess) -> u32 {
         let properties = self.view_properties.entry(view).or_default();
         let index = match properties.iter().position(|(n, a)| n == name && *a == access) {
             Some(index) => index,
@@ -115,6 +126,18 @@ impl<'a> Builder<'a> {
         let name = format!("{symbol}.property.{index}");
         table.properties[index] = Some(name.clone());
         let receiver = table.receiver.clone();
+        // What a view holds is written and printed as the value it is, with
+        // every property it has, so the entry is that value's own walk.
+        if matches!(access, PropertyAccess::Json | PropertyAccess::Inspect(_) | PropertyAccess::Keys) {
+            let saved = self.swap_out();
+            let built = self.witness_walk(&name, &receiver, access);
+            self.swap_in(saved);
+            match built {
+                Ok(body) => self.extra.push(body),
+                Err(error) => self.refusals.push(error),
+            }
+            return;
+        }
         if matches!(access, PropertyAccess::Index | PropertyAccess::Has(_)) {
             let getter = if let PropertyAccess::Has(inherited) = access { self.property_has_getter(&receiver, inherited) }
                 else { self.property_getter(&receiver) };
@@ -133,6 +156,7 @@ impl<'a> Builder<'a> {
         let saved = self.swap_out();
         let built = match access {
             PropertyAccess::Index | PropertyAccess::Has(_) => unreachable!("indexed queries use shared property adapters"),
+            PropertyAccess::Json | PropertyAccess::Inspect(_) | PropertyAccess::Keys => unreachable!("walks are built above"),
             PropertyAccess::Read => self.witness_getter(&name, &receiver, &member, held.as_ref(), &Ty::Unknown),
             PropertyAccess::Write => match held {
                 Some(held) => self.witness_setter(&name, &receiver, &member, &held, &Ty::Unknown),
@@ -203,6 +227,51 @@ impl<'a> Builder<'a> {
 
     /// The entry that reads one data member off the value a witness
     /// carries, answering it as the member's type in the view.
+    /// The entry that writes or prints the value a witness carries, as the
+    /// value's own type.
+    fn witness_walk(&mut self, symbol: &str, receiver: &Ty, access: PropertyAccess) -> R<Body> {
+        let names = Ty::Array(Box::new(Ty::Str));
+        let ret = if access == PropertyAccess::Keys { names.clone() } else { Ty::Void };
+        let target = crate::ty::FnTy::new(Vec::new(), ret);
+        let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
+        let recv = Operand::Copy(Place::Local(data));
+        let span = self.span;
+        if access == PropertyAccess::Keys {
+            let keys = self.own_keys(&recv, receiver, span)?;
+            return Ok(self.finish_adapter_body(RValue::Use(keys), names.clone(), Repr::F64, &names));
+        }
+        match access {
+            PropertyAccess::Json => {
+                let w = self.rt_call("ts_json_active", vec![], Ty::Undef, Repr::F64);
+                let w = self.into_temp(w, Ty::Undef, Repr::F64);
+                let compact = std::mem::replace(&mut self.json_compact, false);
+                let written = self.json_write(&w, recv, receiver, Repr::F64, span);
+                self.json_compact = compact;
+                written?;
+            }
+            PropertyAccess::Inspect(depth) => self.ins_one(recv, receiver, Repr::F64, depth)?,
+            _ => unreachable!("only the two walks are built here"),
+        }
+        Ok(self.finish_adapter_body(RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int, &Ty::Void))
+    }
+
+    /// The own property names of the value a view holds, which are the
+    /// value's and not the view's.
+    pub(in crate::build) fn view_keys(&mut self, recv: Operand, view: u32) -> RValue {
+        let slot = self.view_property_slot(view, "", PropertyAccess::Keys);
+        self.require_property_receiver(recv.clone());
+        self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Array(Box::new(Ty::Str)), Repr::F64)
+    }
+
+    /// Writes or prints a view as the value it holds, through the entry each
+    /// of the view's tables carries for it.
+    pub(in crate::build) fn view_walk(&mut self, recv: Operand, view: u32, access: PropertyAccess) {
+        let slot = self.view_property_slot(view, "", access);
+        self.require_property_receiver(recv.clone());
+        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+    }
+
     fn witness_getter(
         &mut self, symbol: &str, receiver: &Ty, member: &str, held: Option<&Ty>, want: &Ty,
     ) -> R<Body> {
