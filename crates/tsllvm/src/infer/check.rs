@@ -177,7 +177,7 @@ impl<'a> Infer<'a> {
         let prev = self.cur_fn.replace(FnKey::Free(name.to_string()));
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
         let found = match body_syntax {
-            LamBody::Block(block) => self.first_return_ty(&block.statements),
+            LamBody::Block(block) => self.body_return_ty(&block.statements),
             LamBody::Expr(expr) => Some(self.tc_expr(expr, None)),
         };
         if let Some(class) = self.callable_return_origin(body) {
@@ -390,7 +390,7 @@ impl<'a> Infer<'a> {
                         self.bind_params(&method.value.params, &sig.params);
                         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
                         let found = method.value.body.as_ref()
-                            .and_then(|body| self.first_return_ty(&body.statements));
+                            .and_then(|body| self.body_return_ty(&body.statements));
                         self.in_async = prev_async;
                         found
                     }
@@ -1543,6 +1543,16 @@ impl<'a> Infer<'a> {
                 }
             }
             Statement::ReturnStatement(r) => {
+                if self.return_collect.as_ref().is_some_and(|(owner, _)| *owner == self.cur_fn) {
+                    let found = match &r.argument {
+                        Some(e) => (false, self.tc_expr(e, None)),
+                        None => (true, Ty::Void),
+                    };
+                    if let Some((_, all)) = &mut self.return_collect {
+                        all.push(found);
+                    }
+                    return;
+                }
                 let want = self.cur_ret();
                 match (&r.argument, want) {
                     (None, Ty::Void | Ty::Unknown) => {}

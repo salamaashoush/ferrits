@@ -383,69 +383,52 @@ impl<'a> Infer<'a> {
     /// property `id` from a pass that is not the one that checks the body.
     /// The real check runs afterwards and reports what is actually wrong,
     /// which is why nothing here should speak.
-    pub(super) fn first_return_ty(&mut self, stmts: &'a [Statement<'a>]) -> Option<Ty> {
+    /// What a body answers, read off it with nothing reported: every
+    /// `return` it has, each typed where it is, under whatever the tests
+    /// around it narrowed, with the loops' bindings and the cases' in scope,
+    /// which is the body typed the way the full pass types it. The answer is
+    /// their join, `undefined` joining it where one is bare or a path runs off
+    /// the end, which is `tsc`'s.
+    pub(super) fn body_return_ty(&mut self, stmts: &'a [Statement<'a>]) -> Option<Ty> {
         let quiet = std::mem::replace(&mut self.quiet, true);
-        let found = self.return_ty_scan(stmts);
+        let outer = self.return_collect.replace((self.cur_fn.clone(), Vec::new()));
+        let narrowed = self.narrowed.clone();
+        self.tc_seq(stmts);
+        self.narrowed = narrowed;
+        let mut found = std::mem::replace(&mut self.return_collect, outer).map(|(_, all)| all).unwrap_or_default();
         self.quiet = quiet;
-        found
+        // A path off the end answers `undefined` as a bare `return` does.
+        let falls_off = {
+            let ex = self.exhaustive_in(self.file);
+            !super::check::always_returns(stmts, &ex)
+        };
+        if !found.is_empty() && falls_off {
+            found.push((true, Ty::Void));
+        }
+        self.join_returns(found)
     }
 
-    fn return_ty_scan(&mut self, stmts: &'a [Statement<'a>]) -> Option<Ty> {
-        for s in stmts {
-            match s {
-                Statement::ReturnStatement(r) => {
-                    return Some(match &r.argument {
-                        Some(e) => self.tc_expr(e, None),
-                        None => Ty::Void,
-                    })
-                }
-                // A binding the `return` below may name. Typing it is what
-                // puts it in scope for the expression that reads it.
-                Statement::VariableDeclaration(_) | Statement::ClassDeclaration(_) => self.tc_stmt(s),
-                Statement::BlockStatement(b) => {
-                    if let Some(t) = self.return_ty_scan(&b.body) {
-                        return Some(t);
-                    }
-                }
-                Statement::IfStatement(i) => {
-                    if let Some(t) = self.return_ty_scan(std::slice::from_ref(&i.consequent)) {
-                        return Some(t);
-                    }
-                    if let Some(a) = &i.alternate
-                        && let Some(t) = self.return_ty_scan(std::slice::from_ref(a))
-                    {
-                        return Some(t);
-                    }
-                }
-                Statement::ForStatement(f) => {
-                    if let Some(t) = self.return_ty_scan(std::slice::from_ref(&f.body)) {
-                        return Some(t);
-                    }
-                }
-                Statement::ForOfStatement(f) => {
-                    if let Some(t) = self.return_ty_scan(std::slice::from_ref(&f.body)) {
-                        return Some(t);
-                    }
-                }
-                Statement::ForInStatement(f) => {
-                    if let Some(t) = self.return_ty_scan(std::slice::from_ref(&f.body)) {
-                        return Some(t);
-                    }
-                }
-                Statement::WhileStatement(w) => {
-                    if let Some(t) = self.return_ty_scan(std::slice::from_ref(&w.body)) {
-                        return Some(t);
-                    }
-                }
-                Statement::TryStatement(t) => {
-                    if let Some(x) = self.return_ty_scan(&t.block.body) {
-                        return Some(x);
-                    }
-                }
-                _ => {}
+    /// The one type a body's `return`s answer. One whose value is `void` is a
+    /// call to a function that answers nothing, or to this one while its own
+    /// answer is still being read, and says nothing about the rest.
+    fn join_returns(&mut self, found: Vec<(bool, Ty)>) -> Option<Ty> {
+        let first = found.first()?.1.clone();
+        let valued: Vec<Ty> = found
+            .iter()
+            .filter(|(bare, t)| !bare && !matches!(t, Ty::Error | Ty::Void))
+            .map(|(_, t)| t.clone())
+            .collect();
+        let Some(mut joined) = valued.first().cloned() else { return Some(first) };
+        for t in &valued[1..] {
+            if *t == joined || self.compatible(t, &joined) {
+                continue;
             }
+            joined = if self.compatible(&joined, t) { t.clone() } else { self.either(Span::default(), &joined, t) };
         }
-        None
+        if found.iter().any(|(bare, _)| *bare) && !joined.is_opt() {
+            joined = joined.opt();
+        }
+        Some(joined)
     }
 
     /// A function value's own type parameters, in scope while it is typed.
@@ -712,7 +695,7 @@ impl<'a> Infer<'a> {
             Some(t) => t,
             None => match &body {
                 LamBody::Expr(e) => self.tc_expr(e, None),
-                LamBody::Block(b) => self.first_return_ty(&b.statements).unwrap_or(Ty::Void),
+                LamBody::Block(b) => self.body_return_ty(&b.statements).unwrap_or(Ty::Void),
             },
         };
         // What the body itself answers, which for an `async` one is what its

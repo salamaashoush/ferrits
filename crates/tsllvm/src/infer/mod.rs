@@ -2820,6 +2820,10 @@ impl Shape {
     }
 }
 
+/// The function a gathering of `return`s started in, and each `return` it
+/// found with whether it was bare.
+type ReturnsSeen = (Option<FnKey>, Vec<(bool, Ty)>);
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum FnKey {
     Free(String),
@@ -3481,6 +3485,10 @@ pub struct Infer<'a> {
     pub a: Analysis,
     pub errors: Vec<Error>,
     cur_fn: Option<FnKey>,
+    /// The `return`s of the body whose answer is being read, each with
+    /// whether it was bare, gathered where `cur_fn` is the function the
+    /// gathering started in: a nested function's own are its own.
+    return_collect: Option<ReturnsSeen>,
     /// The getters that said nothing about what they answer, waiting to see
     /// whether their bodies do.
     ///
@@ -3840,6 +3848,7 @@ fn analyze_once<'a>(
         unchecked_index: opts.unchecked_index,
         in_async: false,
         ret_hinted: false,
+        return_collect: None,
         yield_ty: None,
         yield_probe: None,
         narrowed: Narrowed::default(),

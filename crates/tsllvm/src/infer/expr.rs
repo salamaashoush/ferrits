@@ -600,6 +600,14 @@ impl<'a> Infer<'a> {
                 // narrowest type the expression can have, which for everything
                 // this compiler holds is the one it already has.
                 if is_const_assertion(&a.type_annotation) {
+                    // `true as const` is `true`, which is what makes it a
+                    // discriminant: `ok ? { ok: true as const, value } :
+                    // { ok: false as const, error }` narrows on `r.ok`.
+                    if let Expression::BooleanLiteral(b) = a.expression.without_parentheses() {
+                        let t = Ty::BoolLit(b.value);
+                        self.set_ty(a.expression.node_id(), t.clone());
+                        return t;
+                    }
                     // `[a, b] as const` is a pair rather than a list of
                     // whatever the two have in common, which is the whole
                     // reason a program writes it: without the assertion the
@@ -2122,10 +2130,11 @@ impl<'a> Infer<'a> {
     /// spread of it hands over, and each arm is built at that layout with
     /// what it did not write absent.
     ///
-    /// `None` where the arms are not two literals, are already one layout, or
-    /// write one property with types that differ: that is a discriminant as
-    /// often as not, `ok ? { ok: true, value } : { ok: false, error }`, and
-    /// the union of the two layouts is what lets a test of it narrow.
+    /// Arms writing one property with types that differ are the union of the
+    /// two layouts, that being a discriminant as often as not,
+    /// `ok ? { ok: true, value } : { ok: false, error }`, and the union what
+    /// lets a test of it narrow. `None` where the arms are not two literals or
+    /// are already one layout.
     fn joined_literal_arms(&mut self, c: &'a ConditionalExpression<'a>, a: &Ty) -> Option<Ty> {
         let (Expression::ObjectExpression(_), Expression::ObjectExpression(_)) =
             (c.consequent.without_parentheses(), c.alternate.without_parentheses())
@@ -2151,7 +2160,15 @@ impl<'a> Infer<'a> {
             let (l, r) = (left.field(&f.name).map(|(_, g)| g.ty.clone()), right.field(&f.name).map(|(_, g)| g.ty.clone()));
             let field = match (l, r) {
                 (Some(l), Some(r)) if l == r => Field { optional: false, name: f.name.clone(), ty: l, repr: Repr::F64 },
-                (Some(_), Some(_)) => return None,
+                // Each arm is its own layout then, and the answer is the two:
+                // typing the second against the first refused the value the
+                // program wrote for being the other arm's type.
+                (Some(_), Some(_)) => {
+                    let saved = self.narrow(&c.test, false);
+                    let b = self.tc_expr(&c.alternate, None);
+                    self.unnarrow(saved);
+                    return Some(self.either(c.span, a, &b));
+                }
                 (Some(t), None) | (None, Some(t)) => Field { optional: true, name: f.name.clone(), ty: t.opt(), repr: Repr::F64 },
                 (None, None) => unreachable!("the name came from one of the two"),
             };
@@ -4324,7 +4341,7 @@ impl<'a> Infer<'a> {
     /// `a ?? b` and `a && b` each answer one operand or the other, so where
     /// neither stands in for the other the answer is both. Before there was a
     /// general union that was an error; now it is the type it always was.
-    fn either(&mut self, span: Span, a: &Ty, b: &Ty) -> Ty {
+    pub(super) fn either(&mut self, span: Span, a: &Ty, b: &Ty) -> Ty {
         // Two classes in one hierarchy are their nearest common base. A union
         // of them would be a second way to say a relationship the layouts
         // already have, and there is no tag to tell the members apart with:
