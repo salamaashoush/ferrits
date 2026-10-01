@@ -222,7 +222,7 @@ impl<'a> Infer<'a> {
     /// `const m = require("./m")` names the module; `const { a } = require(...)`
     /// names what it exports. Either way the binding is resolved here rather
     /// than being a value at run time.
-    fn bind_module_pattern(&mut self, pat: &'a BindingPattern<'a>, dep: Dep) {
+    pub(super) fn bind_module_pattern(&mut self, pat: &'a BindingPattern<'a>, dep: Dep) {
         match pat {
             BindingPattern::BindingIdentifier(id) => {
                 // `require("./x.json")` is the value, not a namespace over it.

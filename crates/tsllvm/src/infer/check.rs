@@ -2437,8 +2437,17 @@ impl<'a> Infer<'a> {
         }
         for d in &decl.declarations {
             // A declarator that names a module was bound when imports were
-            // collected. There is no value to check.
+            // collected. There is no value to check. Collecting walks the
+            // statements a module's top level runs, so one inside a function,
+            // `const { f } = await import("./m.ts")`, is bound here.
             if self.module_binding(d) {
+                if self.cur_fn.is_some()
+                    && let Some(dep) = d.init.as_ref()
+                        .and_then(crate::loader::module_specifier)
+                        .and_then(|spec| self.dep_of(spec))
+                {
+                    self.bind_module_pattern(&d.id, dep);
+                }
                 continue;
             }
             let mutable = decl.kind != VariableDeclarationKind::Const;
