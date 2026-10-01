@@ -4491,30 +4491,7 @@ impl<'a> Infer<'a> {
             return self.tc_surface_call(nested, &prop, c, m.span);
         }
         if let Some(dep) = self.module_of(&m.object) {
-            // A `const` holding a function is a value in a module slot,
-            // so a call to it is the indirect one any function value
-            // gets. The export list carries no `func` for one, and this
-            // path knew only that, so `Effect.map(...)` read as `map` is
-            // not a function: that is Effect's whole public surface.
-            if let Dep::File(file) = dep
-                && let Some(symbol) = self.exports[file as usize].get(&prop).and_then(|export| export.var)
-            {
-                self.ensure_const_type(symbol);
-            }
-            // A `const` under a generic annotation is a value too, and a
-            // call by name is the function's: the body compiled for this
-            // call rather than the entry compiled at the bounds.
-            if let Dep::File(file) = dep
-                && let Some(g) = self.exports[file as usize].get(&prop).and_then(|e| e.generic_fn.clone())
-                && g.body.is_some()
-                && matches!(g.decl, GenericSyntax::Sig(_) | GenericSyntax::FnType(_))
-            {
-                return self.tc_generic_call(c, &g, hint);
-            }
-            if crate::infer::module_value_fn(&self.a, dep, &prop) {
-                return self.tc_value_call(c, hint);
-            }
-            return self.tc_module_call(dep, &prop, c, m.span, hint);
+            return self.tc_module_member_call(dep, &prop, c, m, hint);
         }
         if let Some(cls) = self.class_value(&m.object) {
             // A generic static has no signature until this call says what
@@ -4933,6 +4910,9 @@ impl<'a> Infer<'a> {
         // `a?.m()` is typed as it is where it runs, on the value that is
         // there: the `undefined` of a chain that stopped is the whole
         // chain's, and its `ChainExpression` is what adds it.
+        if let Ty::Module(dep) = obj.inner() {
+            return self.tc_module_member_call(*dep, &prop, c, m, hint);
+        }
         let recv = Self::member_receiver(&self.a, obj.widen_lits().inner().clone(), &prop);
         // A receiver an error has already been reported for. Saying so
         // again at every use is how one undefined name produced four
@@ -6638,6 +6618,43 @@ impl<'a> Infer<'a> {
             self.collect_member(m.ret.clone(), &mut returns);
         }
         self.assemble_union(c.span, returns)
+    }
+
+    /// A call to a member of a module, `m.f(x)`, whether the module is
+    /// named by a binding or held as a value the receiver was typed as.
+    fn tc_module_member_call(
+        &mut self,
+        dep: Dep,
+        prop: &str,
+        c: &'a CallExpression<'a>,
+        m: &'a StaticMemberExpression<'a>,
+        hint: Option<&Ty>,
+    ) -> Ty {
+        let prop = prop.to_string();
+        // A `const` holding a function is a value in a module slot,
+        // so a call to it is the indirect one any function value
+        // gets. The export list carries no `func` for one, and this
+        // path knew only that, so `Effect.map(...)` read as `map` is
+        // not a function: that is Effect's whole public surface.
+        if let Dep::File(file) = dep
+            && let Some(symbol) = self.exports[file as usize].get(&prop).and_then(|export| export.var)
+        {
+            self.ensure_const_type(symbol);
+        }
+        // A `const` under a generic annotation is a value too, and a
+        // call by name is the function's: the body compiled for this
+        // call rather than the entry compiled at the bounds.
+        if let Dep::File(file) = dep
+            && let Some(g) = self.exports[file as usize].get(&prop).and_then(|e| e.generic_fn.clone())
+            && g.body.is_some()
+            && matches!(g.decl, GenericSyntax::Sig(_) | GenericSyntax::FnType(_))
+        {
+            return self.tc_generic_call(c, &g, hint);
+        }
+        if crate::infer::module_value_fn(&self.a, dep, &prop) {
+            return self.tc_value_call(c, hint);
+        }
+        self.tc_module_call(dep, &prop, c, m.span, hint)
     }
 
     /// A call whose callee is a value rather than a name the tables carry: a

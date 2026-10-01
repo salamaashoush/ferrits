@@ -126,7 +126,7 @@ impl<'a> Infer<'a> {
             return g.ty.clone();
         }
         if let Some(m) = crate::infer::global_module(name) {
-            return Ty::Module(m);
+            return Ty::Module(Dep::Builtin(m));
         }
         if let Some(module) = crate::api::exported_by(name) {
             self.err(

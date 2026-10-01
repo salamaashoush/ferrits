@@ -195,8 +195,10 @@ impl<'a> Builder<'a> {
             let ty = self.node_ty(node);
             let repr = self.node_repr(node);
             // A module held as a value: the call is the module's own.
-            if let Some(dep @ Dep::Builtin(_)) = self.module_of(&m.object) {
-                let _ = base;
+            if let Some(dep) = self.module_of(&m.object).or(match base.1.inner() {
+                Ty::Module(dep) => Some(*dep),
+                _ => None,
+            }) {
                 return self.module_call(dep, m.property.name.as_str(), call, ty, repr);
             }
             return self.method_on(base, m.property.name.as_str(), call, ty, repr, m.span);
@@ -400,7 +402,7 @@ impl<'a> Builder<'a> {
         if self.global_module_read(m)
             && let Some(module) = crate::infer::global_module(m.property.name.as_str())
         {
-            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Module(module), Repr::F64));
+            return Ok(self.module_word(Dep::Builtin(module)));
         }
         // A worklet node's or processor's `port`, which the library declares
         // once for every node and the checker typed by the processor's name.

@@ -234,7 +234,7 @@ fn process_on_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         let what = if exit { "the status the process exits with" } else { "the signal's name" };
         return Err(format!("this listener is handed {what}, a `{takes}`, and nothing else"));
     }
-    Ok(Ty::Module("process"))
+    Ok(Ty::Module(crate::loader::Dep::Builtin("process")))
 }
 
 /// What `getBuiltinModule` answers: the module its specifier names, or
@@ -248,7 +248,7 @@ fn builtin_module_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         );
     };
     Ok(match crate::api::normalise_specifier(&spec) {
-        Some(m) => Ty::Module(m),
+        Some(m) => Ty::Module(crate::loader::Dep::Builtin(m)),
         None => Ty::Undef,
     })
 }

@@ -549,6 +549,18 @@ impl<'a> Builder<'a> {
                 Some(fb) => self.lambda(f.node_id(), &f.params, LamBody::Block(fb), f.span),
                 None => err(self.file, f.span, "a function expression needs a body"),
             },
+            Expression::ImportExpression(i) => {
+                let ty = self.node_ty(e.node_id());
+                let Ty::Promise(held) = &ty else {
+                    return err(self.file, i.span, "this `import()` was not typed as a module");
+                };
+                let Ty::Module(dep) = **held else {
+                    return err(self.file, i.span, "this `import()` was not typed as a module");
+                };
+                let (rv, t, r) = self.module_word(dep);
+                let o = self.materialise(rv, t.clone(), r);
+                Ok((self.resolved_promise(o, t, r, ty.clone(), Repr::F64), ty, Repr::F64))
+            }
             Expression::ThisExpression(t) if self.detached => self.detached_this(t),
             Expression::ThisExpression(t) => match self.this_local {
                 Some(l) => {
@@ -2016,6 +2028,15 @@ impl<'a> Builder<'a> {
     ///
     /// A number or a boolean is not counted and has no such problem, and has to
     /// go over as bits because that is the only way a double fits.
+    /// A module's namespace as a value. The type is the whole of it, so the
+    /// word holds nothing, but it is a word that is there: `undefined` is
+    /// the null pointer, and a `typeof import("./m") | undefined` has to
+    /// tell the two apart. A static string is never counted or freed.
+    pub(in crate::build) fn module_word(&mut self, dep: Dep) -> (RValue, Ty, Repr) {
+        let word = Operand::Const(Const::Str(self.intern("module")));
+        (RValue::Use(word), Ty::Module(dep), Repr::F64)
+    }
+
     pub(in crate::build) fn resolved_promise(
         &mut self,
         o: Operand,
@@ -2261,13 +2282,16 @@ impl<'a> Builder<'a> {
         }
         let Some(sym) = self.sym_of_ref(id) else {
             if let Some(module) = crate::infer::global_module(id.name.as_str()) {
-                return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Module(module), Repr::F64));
+                return Ok(self.module_word(Dep::Builtin(module)));
             }
             return err(self.file, 
                 id.span,
                 format!("`{}` is not supported yet in the MIR builder", id.name),
             );
         };
+        if let Some(dep @ (Dep::File(_) | Dep::Builtin(_))) = self.a.namespaces.get(&sym).copied() {
+            return Ok(self.module_word(dep));
+        }
         if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
             // The worklet scope's `port`, which the library declares once and
             // the checker typed by the conversation's pair. The value is the

@@ -1273,6 +1273,10 @@ impl Analysis {
                 Some(n) => f.write_str(n),
                 None => self.write_ty(f, &Ty::Shape(*i), d),
             },
+            Ty::Module(crate::loader::Dep::File(file)) => match self.file_names.get(*file as usize) {
+                Some(n) => write!(f, "typeof import({n})"),
+                None => write!(f, "{t}"),
+            },
             Ty::Shape(i) => match self.shapes.get(*i as usize) {
                 Some(sh) => match &sh.name {
                     Some(n) => f.write_str(n),
@@ -2012,6 +2016,8 @@ pub struct Analysis {
     /// Per file, what each exported name names once types are gone, which is
     /// what a namespace member access resolves against.
     pub exports: Vec<HashMap<String, ExportVal>>,
+    /// Each file as a diagnostic names it, for a namespace held as a value.
+    pub file_names: Vec<String>,
     /// For each `for` statement whose induction variable this pass bounded,
     /// the arrays a length test outside the loop would let the stores inside
     /// it stop growing. Keyed by the statement so the builder can split the
@@ -4172,6 +4178,7 @@ fn typed<'a>(
     // own are defined: the shape being merged into has to exist and hold its
     // own fields before anything is added to it.
     inf.apply_augmentations();
+    inf.a.file_names = graph.units.iter().map(|u| u.display()).collect();
     inf.a.exports = inf
         .exports
         .iter()

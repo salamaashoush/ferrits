@@ -40,7 +40,7 @@ pub type FileId = u32;
 pub(crate) fn builtin_types_key(module: &str) -> String { format!("\0builtin-types:{module}") }
 
 /// What one import specifier names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Dep {
     File(FileId),
     /// A `node:` module the runtime already implements.

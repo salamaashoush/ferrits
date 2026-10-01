@@ -3269,7 +3269,7 @@ impl<'a> Builder<'a> {
             return self.graph.unit(self.file).dep(spec);
         }
         if let Some(m) = self.module_value(crate::loader::see_parens(e)) {
-            return Some(Dep::Builtin(m));
+            return Some(m);
         }
         let Expression::Identifier(id) = crate::loader::see_parens(e) else { return None };
         match self.sym_of_ref(id) {
@@ -3284,13 +3284,13 @@ impl<'a> Builder<'a> {
     }
 
     /// A module held as a value, as `infer::decl::module_value` read it.
-    pub(in crate::build) fn module_value(&self, e: &'a Expression<'a>) -> Option<&'static str> {
-        let module = |t: &Ty| match t.inner() {
+    pub(in crate::build) fn module_value(&self, e: &'a Expression<'a>) -> Option<Dep> {
+        let module = |t: &Ty| match t {
             Ty::Module(m) => Some(*m),
             _ => None,
         };
-        if let Some(m) = self.node_ty_opt(e.node_id()).as_ref().and_then(module) {
-            return Some(m);
+        if let Some(t) = self.node_ty_opt(e.node_id()) {
+            return module(&t);
         }
         match e {
             Expression::Identifier(id) => module(&self.var_ty(self.sym_of_ref(id)?)),
@@ -3298,7 +3298,7 @@ impl<'a> Builder<'a> {
                 let prop = m.property.name.as_str();
                 let Expression::Identifier(o) = crate::loader::see_parens(&m.object) else { return None };
                 let Some(s) = self.sym_of_ref(o) else {
-                    return (o.name == "globalThis").then(|| crate::infer::global_module(prop)).flatten();
+                    return (o.name == "globalThis").then(|| crate::infer::global_module(prop)).flatten().map(Dep::Builtin);
                 };
                 let field = match self.var_ty(s).inner() {
                     Ty::Shape(i) | Ty::Iface(i) => self.a.shapes[*i as usize].field(prop).map(|(_, f)| f.ty.clone()),
@@ -3315,15 +3315,15 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn builtin_module_call(&self, c: &'a CallExpression<'a>) -> Option<&'static str> {
+    fn builtin_module_call(&self, c: &'a CallExpression<'a>) -> Option<Dep> {
         let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else { return None };
-        if m.property.name != "getBuiltinModule" || self.module_value(&m.object) != Some("process") {
+        if m.property.name != "getBuiltinModule" || self.module_value(&m.object) != Some(Dep::Builtin("process")) {
             return None;
         }
         let Some(Expression::StringLiteral(spec)) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return None;
         };
-        crate::api::normalise_specifier(spec.value.as_str())
+        crate::api::normalise_specifier(spec.value.as_str()).map(Dep::Builtin)
     }
 
     /// The surface a chain of names reaches, as `infer` resolved the same

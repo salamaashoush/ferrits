@@ -788,6 +788,9 @@ impl<'a> Infer<'a> {
                             return t;
                         }
                     }
+                    if let Some(dep @ (Dep::File(_) | Dep::Builtin(_))) = self.a.namespaces.get(&s).copied() {
+                        return Ty::Module(dep);
+                    }
                     // A `const` not typed yet, read while signatures are
                     // collected (`function f(win = WIN)`), says the signature
                     // is read again once every initializer is typed.
@@ -2135,6 +2138,13 @@ impl<'a> Infer<'a> {
                 self.note_spread_variants(o.node_id(), idx, &variants);
                 Ty::Shape(idx)
             }
+            Expression::ImportExpression(i) => match self.imported_module(i) {
+                Some(dep) => Ty::Promise(Box::new(Ty::Module(dep))),
+                None => {
+                    self.err(i.span, "this `import()` names a module that is not one a namespace can be held for");
+                    Ty::Error
+                }
+            },
             other => {
                 let what = match other {
                     Expression::ClassExpression(_) => Some(
@@ -3677,7 +3687,7 @@ impl<'a> Infer<'a> {
             && self.sym_of(g).is_none()
             && let Some(module) = crate::infer::global_module(&prop)
         {
-            return Ty::Module(module);
+            return Ty::Module(Dep::Builtin(module));
         }
         if is_import_meta(&m.object) {
             if self.graph.unit(self.file).meta(&prop).is_none() {
@@ -3743,6 +3753,9 @@ impl<'a> Infer<'a> {
         }
         if prop == "port" && let Some(t) = self.worklet_port(m, &obj) {
             return t;
+        }
+        if let Ty::Module(dep) = obj.inner() {
+            return self.module_member_ty(*dep, &prop, m.span, m.node_id());
         }
         // What the member is where the chain reaches it, on the value that
         // is there; the chain's own `undefined` is added once, at its root.
@@ -4631,6 +4644,17 @@ impl<'a> Infer<'a> {
     pub(super) fn member_key(&self, m: &StaticMemberExpression<'_>) -> Option<String> {
         let base = self.path_key(&m.object)?;
         Some(format!("{base}.{}", m.property.name))
+    }
+
+    /// The module an `import("...")` names, where its namespace can be a
+    /// value: a file of the program or a builtin. The loader linked it ahead
+    /// of time, so the promise is already settled with it.
+    pub(super) fn imported_module(&self, i: &ImportExpression<'_>) -> Option<Dep> {
+        let Expression::StringLiteral(spec) = &i.source else { return None };
+        match self.graph.unit(self.file).dep(spec.value.as_str())? {
+            dep @ (Dep::File(_) | Dep::Builtin(_)) => Some(dep),
+            _ => None,
+        }
     }
 
     pub(super) fn private_key(&self, p: &PrivateFieldExpression<'_>) -> Option<String> {

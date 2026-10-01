@@ -43,7 +43,7 @@ pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let mode = Operand::Const(Const::F64(f64::to_bits(mode)));
     let call = b.rt_call("ts_process_on", vec![name, cb, mode], Ty::Void, Repr::Int);
     b.emit(StmtKind::Eval(call));
-    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Module("process"), Repr::F64))
+    Ok(b.module_word(crate::loader::Dep::Builtin("process")))
 }
 
 /// `process.getBuiltinModule("node:fs")`: the module the checker typed the

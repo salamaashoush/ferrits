@@ -252,6 +252,11 @@ impl<'a> Builder<'a> {
             if let Some(v) = init_val {
                 let dest = if boxed { Place::Cell(l) } else { Place::Local(l) };
                 self.emit(StmtKind::Assign(dest, RValue::Use(v)));
+            } else if !boxed && ty.nullish().is_some_and(|n| n.undef) {
+                // `let x;` holds `undefined`. A counted local is nulled where
+                // the function starts and this store is dead there; one that
+                // is not counted, a module held as a value, was never written.
+                self.emit(StmtKind::Assign(Place::Local(l), RValue::Use(zero_of(&ty, repr))));
             }
             if boxed {
                 boxed_locals.push(l);
