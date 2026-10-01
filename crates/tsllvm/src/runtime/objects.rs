@@ -642,10 +642,11 @@ pub fn icu_data_object(
 }
 
 /// What `--icu` asked for.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub enum IcuSlice {
     /// The locales the program writes, which is the default and is what makes
     /// a formatting program small.
+    #[default]
     Reached,
     /// A set named at the command line, for a program whose tag arrives in a
     /// request rather than in its source.

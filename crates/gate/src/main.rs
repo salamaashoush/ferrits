@@ -16,6 +16,7 @@ mod ctx;
 mod groups;
 mod idl;
 mod ledger;
+mod tsdiff;
 mod oracle;
 mod proc;
 mod program;
@@ -86,6 +87,8 @@ USAGE
     gate run GROUP... [--profile check|ready]
     gate ledger [--check]     probe every member of the surface; write docs/ledger.md,
                               site/src/data/ledger.json and the counts in docs/roadmap.md
+    gate tsdiff [ENTRY...]    where this checker and tsc disagree about what a value
+                              may be; the fixtures, or the programs named
     gate list                 the groups and what each holds
     gate bench [...]          the benchmarks; `gate bench --help`
     gate test262 PATH         attempt a local Test262 corpus; diagnostic report
@@ -167,11 +170,11 @@ fn parse(argv: &[String]) -> Args {
                 });
             }
             "-h" | "--help" => usage(),
-            s if s.starts_with('-') && a.command != "bench" && a.command != "ledger" => {
+            s if s.starts_with('-') && !matches!(a.command.as_str(), "bench" | "ledger" | "tsdiff") => {
                 fatal(&format!("unknown option {s}; `gate --help`"))
             }
             s if a.command.is_empty() => a.command = s.to_string(),
-            s if matches!(a.command.as_str(), "bench" | "cache" | "ledger" | "test262") => a.rest.push(s.to_string()),
+            s if matches!(a.command.as_str(), "bench" | "cache" | "ledger" | "test262" | "tsdiff") => a.rest.push(s.to_string()),
             s => a.groups.push(s.to_string()),
         }
     }
@@ -238,7 +241,7 @@ fn main() {
     let profile = match args.command.as_str() {
         "check" => args.profile.unwrap_or(Profile::Check),
         "ready" | "full" => args.profile.unwrap_or(Profile::Full),
-        "run" | "bench" | "tui-update" | "ledger" | "test262" => args.profile.unwrap_or(Profile::Check),
+        "run" | "bench" | "tui-update" | "ledger" | "test262" | "tsdiff" => args.profile.unwrap_or(Profile::Check),
         other => fatal(&format!("no command called {other}; `gate --help`")),
     };
     let jobs = args.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get));
@@ -258,6 +261,10 @@ fn main() {
     }
     if args.command == "ledger" {
         let ok = ledger::main(&ctx, &args.rest);
+        std::process::exit(i32::from(!ok));
+    }
+    if args.command == "tsdiff" {
+        let ok = tsdiff::main(&ctx, &args.rest);
         std::process::exit(i32::from(!ok));
     }
     if args.command == "test262" {

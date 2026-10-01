@@ -218,6 +218,15 @@ soak minutes="2":
 ledger:
     cargo gate ledger
 
+# Where this checker and tsc disagree about what a value may be, site by
+# site, over the fixtures or over the programs named. The kinds of value each
+# admits are compared rather than the types, a layout and a graph node not
+# being the same thing; every site goes to `target/gate/tsdiff.txt`.
+[group("measure")]
+[doc("Where this checker and tsc disagree about what a value may be")]
+tsdiff *entries:
+    cargo gate tsdiff {{entries}}
+
 # The Chrome every page fixture is held to: the current Stable release as
 # Google builds it, fetched once per release beside the gate's cache.
 [group("checks")]

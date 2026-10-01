@@ -56,6 +56,7 @@ impl std::str::FromStr for Lto {
 /// `None` here is what lets the file speak: `link` resolves each against the
 /// config and then the default, so a flag on the command line wins over the
 /// file and the file over what `--release` implies.
+#[derive(Default)]
 pub struct Options {
     pub project_entry: Option<std::path::PathBuf>,
     pub testing: bool,

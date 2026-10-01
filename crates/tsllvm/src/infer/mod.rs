@@ -50,6 +50,7 @@ mod fill;
 use fill::Empty;
 mod expando;
 mod keylog;
+pub mod probe;
 
 // The pass files are where these live now; the crate has always named them
 // `infer::x`, so the module tree is not what callers see.
@@ -3793,13 +3794,17 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
     analyze_once(graph, opts, &boxed, &mut Vec::new())
 }
 
-fn analyze_once<'a>(
+/// Every expression typed, every body checked, and nothing laid out: the
+/// half of the analysis that answers what TypeScript answers.
+///
+/// `keep_going` reads past the checkpoint between the declarations and the
+/// bodies, so a program with errors in both is still typed throughout.
+fn typed<'a>(
     graph: &'a Graph<'a>,
     opts: Options,
     described: &[Ty],
-    boxed_out: &mut Vec<Ty>,
-) -> Result<Analysis, Vec<Error>> {
-    let strict_f64 = opts.strict_f64;
+    keep_going: bool,
+) -> Result<Infer<'a>, (Vec<Error>, Vec<Ty>)> {
     let n = graph.units.len();
     let mut inf = Infer {
         graph,
@@ -4202,9 +4207,9 @@ fn analyze_once<'a>(
     // `TSLLVM_MAX_ERRORS`, it is for that and for nothing a program should
     // depend on; a body typed over a broken declaration reports about the
     // recovery type as often as about the program.
-    if !inf.errors.is_empty() && std::env::var("TSLLVM_NO_CHECKPOINT").is_err() {
-        *boxed_out = inf.boxed_types();
-        return Err(inf.errors);
+    if !inf.errors.is_empty() && !keep_going && std::env::var("TSLLVM_NO_CHECKPOINT").is_err() {
+        let boxed = inf.boxed_types();
+        return Err((inf.errors, boxed));
     }
 
     // Every statement the program writes out, prepared by sqlite against the
@@ -4257,6 +4262,32 @@ fn analyze_once<'a>(
             break;
         }
     }
+    Ok(inf)
+}
+
+/// The types `typed` settled, and every error it reported on the way.
+pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) {
+    crate::rc::set_native_classes(HashMap::default());
+    match typed(graph, opts, &[], true) {
+        Ok(inf) => (inf.a, inf.errors),
+        Err((errors, _)) => (Analysis::default(), errors),
+    }
+}
+
+fn analyze_once<'a>(
+    graph: &'a Graph<'a>,
+    opts: Options,
+    described: &[Ty],
+    boxed_out: &mut Vec<Ty>,
+) -> Result<Analysis, Vec<Error>> {
+    let strict_f64 = opts.strict_f64;
+    let mut inf = match typed(graph, opts, described, false) {
+        Ok(inf) => inf,
+        Err((errors, boxed)) => {
+            *boxed_out = boxed;
+            return Err(errors);
+        }
+    };
     if !inf.errors.is_empty() {
         *boxed_out = inf.boxed_types();
         return Err(inf.errors);
