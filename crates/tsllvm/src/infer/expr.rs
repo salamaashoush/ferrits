@@ -1881,7 +1881,8 @@ impl<'a> Infer<'a> {
                     // An interface of methods is a view, and a literal built
                     // for one is built at its layout: its members are what
                     // types each property, `update(chunk) {}` included.
-                    Some(Ty::Shape(i) | Ty::Iface(i)) => Some(*i),
+                    Some(Ty::Shape(i)) => Some(*i),
+                    Some(Ty::Iface(i)) if self.a.shapes[*i as usize].index_value.is_none() => Some(*i),
                     Some(Ty::Union(u)) => {
                         let info = self.a.unions[*u as usize].clone();
                         let written = object_literal_str(o, &info.tag);
