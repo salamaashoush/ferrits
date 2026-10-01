@@ -625,7 +625,7 @@ impl<'a> Builder<'a> {
                 // per widening in two of its five slots, so `unknown[]` scanned
                 // by the word compared where each element was put rather than
                 // what was put there.
-                let same = if *elem == Ty::Str {
+                let same = if elem.is_str() {
                     self.rt_call(
                         "ts_str_eq",
                         vec![item, needle],
