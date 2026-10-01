@@ -103,6 +103,7 @@ pub struct Checker<'a> {
     pub(crate) relation_caches: crate::relater::RelationCaches,
     pub(crate) regular_literals: FxHashMap<TypeId, TypeId>,
     pub(crate) widening: crate::widening::WideningCaches,
+    pub(crate) enums: crate::enums::EnumCaches,
     pub(crate) markers: [Option<TypeId>; 3],
     pub(crate) anonymous_by_decl: FxHashMap<(Decl, Vec<SignatureId>, Vec<SignatureId>), TypeId>,
     pub options: Options,
@@ -187,6 +188,7 @@ impl<'a> Checker<'a> {
             relation_caches: crate::relater::RelationCaches::default(),
             regular_literals: FxHashMap::default(),
             widening: crate::widening::WideningCaches::default(),
+            enums: crate::enums::EnumCaches::default(),
             markers: [None, None, None],
             anonymous_by_decl: FxHashMap::default(),
             options: Options::default(),
@@ -290,14 +292,12 @@ impl<'a> Checker<'a> {
         self.add(Type::new(flags, TypeData::Intrinsic { name }))
     }
 
-    fn link_fresh(&mut self, regular: TypeId, fresh: TypeId) {
-        if let TypeData::Literal { fresh: f, regular: r, .. } = &mut self.types[regular.0 as usize].data {
-            *f = Some(fresh);
-            *r = Some(regular);
-        }
-        if let TypeData::Literal { fresh: f, regular: r, .. } = &mut self.types[fresh.0 as usize].data {
-            *f = Some(fresh);
-            *r = Some(regular);
+    pub(crate) fn link_fresh(&mut self, regular: TypeId, fresh: TypeId) {
+        for t in [regular, fresh] {
+            if let TypeData::Literal { fresh: f, regular: r, .. } | TypeData::ComputedEnum { fresh: f, regular: r } = &mut self.types[t.0 as usize].data {
+                *f = Some(fresh);
+                *r = Some(regular);
+            }
         }
     }
 
@@ -369,20 +369,20 @@ impl<'a> Checker<'a> {
 
     pub fn get_fresh_literal(&self, t: TypeId) -> TypeId {
         match &self.ty(t).data {
-            TypeData::Literal { fresh: Some(f), .. } => *f,
+            TypeData::Literal { fresh: Some(f), .. } | TypeData::ComputedEnum { fresh: Some(f), .. } => *f,
             _ => t,
         }
     }
 
     pub fn get_regular_type(&self, t: TypeId) -> TypeId {
         match &self.ty(t).data {
-            TypeData::Literal { regular: Some(r), .. } => *r,
+            TypeData::Literal { regular: Some(r), .. } | TypeData::ComputedEnum { regular: Some(r), .. } => *r,
             _ => t,
         }
     }
 
     pub fn is_fresh_literal(&self, t: TypeId) -> bool {
-        matches!(&self.ty(t).data, TypeData::Literal { fresh: Some(f), .. } if *f == t)
+        matches!(&self.ty(t).data, TypeData::Literal { fresh: Some(f), .. } | TypeData::ComputedEnum { fresh: Some(f), .. } if *f == t)
     }
 
     // --------------------------------------------------------------- unions
@@ -979,17 +979,18 @@ impl<'a> Checker<'a> {
             (Some(a), Some(b)) if a == b => Ordering::Equal,
             (Some(a), Some(b)) => {
                 let (s1, s2) = (self.symbols.get(a), self.symbols.get(b));
-                s1.name.cmp(&s2.name).then_with(|| {
-                    let d1 = s1.declarations.first();
-                    let d2 = s2.declarations.first();
-                    match (d1, d2) {
-                        (Some(d1), Some(d2)) => d1
-                            .file
-                            .cmp(&d2.file)
-                            .then_with(|| self.node_start(*d1).cmp(&self.node_start(*d2))),
-                        _ => Ordering::Equal,
+                match (s1.declarations.first(), s2.declarations.first()) {
+                    (Some(d1), Some(d2)) => {
+                        let c = d1.file.cmp(&d2.file).then_with(|| self.node_start(*d1).cmp(&self.node_start(*d2)));
+                        if c != Ordering::Equal {
+                            return c;
+                        }
                     }
-                })
+                    (Some(_), None) => return Ordering::Less,
+                    (None, Some(_)) => return Ordering::Greater,
+                    (None, None) => {}
+                }
+                s1.name.cmp(&s2.name).then_with(|| a.0.cmp(&b.0))
             }
         }
     }

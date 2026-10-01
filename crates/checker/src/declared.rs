@@ -573,8 +573,10 @@ impl<'a> Checker<'a> {
             self.declared_type_of_type_alias(sym)
         } else if flags.intersects(SymbolFlags::TYPE_PARAMETER) {
             self.declared_type_of_type_parameter(sym)
+        } else if flags.intersects(SymbolFlags::ENUM_MEMBER) {
+            self.declared_type_of_enum_member(sym)
         } else if flags.intersects(SymbolFlags::ENUM) {
-            self.number
+            self.declared_type_of_enum(sym)
         } else {
             self.error
         };

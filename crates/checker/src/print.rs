@@ -79,7 +79,11 @@ impl Checker<'_> {
         }
         match &ty.data {
             TypeData::Intrinsic { name } => (if *name == "error" { "any" } else { name }).to_string(),
+            TypeData::Literal { .. } | TypeData::ComputedEnum { .. } if ty.flags.intersects(TypeFlags::ENUM_LIKE) && ty.symbol.is_some() => {
+                self.print_enum_like(t, ty.symbol.expect("an enum-like type has a symbol"))
+            }
             TypeData::Literal { value, .. } => literal_text(value),
+            TypeData::ComputedEnum { .. } => "number".to_string(),
             TypeData::UniqueSymbol { name } => format!("typeof {name}"),
             TypeData::Union { types, .. } => {
                 let parts = self.format_union_types(types);
@@ -141,6 +145,25 @@ impl Checker<'_> {
                 }
                 _ => self.print_object(t, &ty, kind, ctx, seen),
             },
+        }
+    }
+
+    /// An enum member's type as `E.A`, or `E` where the member is the
+    /// whole enum.
+    fn print_enum_like(&mut self, t: TypeId, sym: SymbolId) -> String {
+        let s = self.symbols.get(sym).clone();
+        if !s.flags.intersects(SymbolFlags::ENUM_MEMBER) {
+            return self.qualified_name(sym);
+        }
+        let Some(parent) = s.parent else { return s.name };
+        let parent_name = self.qualified_name(parent);
+        if self.get_declared_type_of_symbol(parent) == self.get_regular_type(t) {
+            return parent_name;
+        }
+        if is_identifier_text(&s.name) {
+            format!("{parent_name}.{}", s.name)
+        } else {
+            format!("(typeof {parent_name})[\"{}\"]", s.name)
         }
     }
 
@@ -445,8 +468,12 @@ fn literal_text(v: &Literal) -> String {
 /// A property name as a type literal prints it: an identifier as itself,
 /// anything else quoted.
 fn property_name_text(name: &str) -> String {
-    let ident = name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
-        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    let ident = is_identifier_text(name);
     let numeric = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit());
     if ident || numeric { name.to_string() } else { format!("\"{name}\"") }
+}
+
+/// `isIdentifierText`.
+fn is_identifier_text(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$') && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }

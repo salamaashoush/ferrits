@@ -283,6 +283,9 @@ impl Checker<'_> {
     /// or a union of them.
     pub fn get_widened_literal_type(&mut self, t: TypeId) -> TypeId {
         let f = self.flags(t);
+        if f.intersects(TypeFlags::ENUM_LIKE) && self.is_fresh_literal(t) {
+            return self.base_type_of_enum_like_type(t);
+        }
         if f.intersects(TypeFlags::STRING_LITERAL) && self.is_fresh_literal(t) {
             return self.string;
         }
@@ -303,11 +306,5 @@ impl Checker<'_> {
             }
         }
         t
-    }
-
-    /// A `const`'s declared type: the literal it was initialised with, no
-    /// longer fresh.
-    pub fn widen_type_for_const(&mut self, t: TypeId) -> TypeId {
-        self.get_regular_type(t)
     }
 }

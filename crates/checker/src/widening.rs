@@ -119,6 +119,7 @@ impl Checker<'_> {
                 }
             }
         }
+        members.sort_by(|a, b| self.compare_symbols(Some(*a), Some(*b)));
         let index_infos: Vec<IndexInfo> = self
             .index_infos_of_type(t)
             .into_iter()

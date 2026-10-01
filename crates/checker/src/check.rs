@@ -121,13 +121,7 @@ impl<'a> Checker<'a> {
                 }
             },
             Statement::TSNamespaceDeclaration(n) => self.check_namespace(f, n),
-            Statement::TSEnumDeclaration(e) => {
-                for m in &e.body.members {
-                    if let Some(init) = &m.initializer {
-                        self.check_expression_cached(f, init);
-                    }
-                }
-            }
+            Statement::TSEnumDeclaration(e) => self.check_enum_declaration(f, e),
             Statement::TSExportAssignment(e) => {
                 self.check_expression_cached(f, &e.expression);
             }
@@ -148,6 +142,7 @@ impl<'a> Checker<'a> {
             Declaration::FunctionDeclaration(func) => self.check_function_body(f, func),
             Declaration::ClassDeclaration(c) => self.check_class(f, c),
             Declaration::TSNamespaceDeclaration(n) => self.check_namespace(f, n),
+            Declaration::TSEnumDeclaration(e) => self.check_enum_declaration(f, e),
             _ => {}
         }
     }
@@ -247,6 +242,17 @@ impl<'a> Checker<'a> {
                 }
                 ClassElement::StaticBlock(b) => self.check_statements(f, &b.body),
                 ClassElement::TSIndexSignature(_) => {}
+            }
+        }
+    }
+
+    /// `checkEnumDeclaration`: the members' values, and each initializer
+    /// checked.
+    fn check_enum_declaration(&mut self, f: FileId, e: &'a TSEnumDeclaration<'a>) {
+        for m in &e.body.members {
+            self.enum_member_value(Self::decl(f, m.node_id()));
+            if let Some(init) = &m.initializer {
+                self.check_expression_cached(f, init);
             }
         }
     }

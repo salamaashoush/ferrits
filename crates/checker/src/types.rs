@@ -209,6 +209,9 @@ pub enum ObjectKind {
 pub enum TypeData {
     Intrinsic { name: &'static str },
     Literal { value: Literal, fresh: Option<TypeId>, regular: Option<TypeId> },
+    /// An enum member whose value is not known, or an enum with no members
+    /// (`createComputedEnumType`).
+    ComputedEnum { fresh: Option<TypeId>, regular: Option<TypeId> },
     UniqueSymbol { name: String },
     Union { types: Vec<TypeId>, origin: Option<TypeId> },
     Intersection { types: Vec<TypeId> },

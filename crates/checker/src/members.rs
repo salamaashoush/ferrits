@@ -431,28 +431,163 @@ impl<'a> Checker<'a> {
         t
     }
 
+    /// `getTypeOfSymbol`'s dispatch, in its order.
     fn type_of_symbol_worker(&mut self, s: SymbolId, sym: &crate::symbol::Symbol) -> TypeId {
         let flags = sym.flags;
+        if flags.intersects(SymbolFlags::ACCESSOR) {
+            return self.type_of_accessors(sym);
+        }
+        if flags.intersects(SymbolFlags::VARIABLE | SymbolFlags::PROPERTY) {
+            let Some(d) = sym.value_declaration.or_else(|| sym.declarations.first().copied()) else {
+                return self.error;
+            };
+            return self.type_of_declaration(s, d);
+        }
+        if flags.intersects(SymbolFlags::FUNCTION | SymbolFlags::METHOD | SymbolFlags::CLASS | SymbolFlags::ENUM | SymbolFlags::VALUE_MODULE) {
+            let t = self.create_anonymous_type(Some(s), None);
+            if flags.intersects(SymbolFlags::OPTIONAL) && !flags.intersects(SymbolFlags::CLASS) {
+                return self.get_optional_type(t);
+            }
+            return t;
+        }
+        if flags.intersects(SymbolFlags::ENUM_MEMBER) {
+            return self.get_declared_type_of_symbol(s);
+        }
         if flags.intersects(SymbolFlags::ALIAS) {
             let target = self.resolve_alias(s);
             return if target == s { self.error } else { self.get_type_of_symbol(target) };
         }
-        if flags.intersects(SymbolFlags::FUNCTION | SymbolFlags::METHOD | SymbolFlags::CLASS | SymbolFlags::ENUM | SymbolFlags::VALUE_MODULE) {
-            return self.create_anonymous_type(Some(s), None);
+        self.error
+    }
+
+    /// `getOptionalType`: `T | undefined`, where `undefined` is not already
+    /// its first constituent.
+    pub(crate) fn get_optional_type(&mut self, t: TypeId) -> TypeId {
+        if t == self.undefined || (self.flags(t).intersects(TypeFlags::UNION) && self.ty(t).types()[0] == self.undefined) {
+            return t;
         }
-        if flags.intersects(SymbolFlags::ENUM_MEMBER) {
-            return self.number;
+        self.get_union_type(&[t, self.undefined])
+    }
+
+    /// `getWidenedTypeForVariableLikeDeclaration`.
+    fn widened_type_for_variable_like_declaration(&mut self, s: SymbolId, d: Decl) -> TypeId {
+        let t = self.type_for_variable_like_declaration(s, d, true);
+        match t {
+            Some(t) => {
+                let t = if self.flags(t).intersects(TypeFlags::UNIQUE_ES_SYMBOL) && self.ty(t).symbol != Some(s) && !self.has_type_annotation(d) {
+                    self.es_symbol
+                } else {
+                    t
+                };
+                self.get_widened_type(t)
+            }
+            None if matches!(self.kind(d), AstKind::FormalParameterRest(_)) => self.any_array_type,
+            None => self.any,
         }
-        if flags.intersects(SymbolFlags::ACCESSOR) {
-            let t = self.type_of_accessors(sym);
-            return if flags.intersects(SymbolFlags::OPTIONAL) { self.add_optionality(t) } else { t };
+    }
+
+    fn has_type_annotation(&self, d: Decl) -> bool {
+        match self.kind(d) {
+            AstKind::VariableDeclarator(v) => v.type_annotation.is_some(),
+            AstKind::FormalParameter(p) => p.type_annotation.is_some(),
+            AstKind::FormalParameterRest(r) => r.type_annotation.is_some(),
+            AstKind::PropertyDefinition(p) => p.type_annotation.is_some(),
+            AstKind::TSPropertySignature(p) => p.type_annotation.is_some(),
+            _ => false,
         }
-        let Some(d) = sym.value_declaration.or_else(|| sym.declarations.first().copied()) else {
-            return self.error;
+    }
+
+    /// `getTypeForVariableLikeDeclaration`.
+    fn type_for_variable_like_declaration(&mut self, s: SymbolId, d: Decl, include_optionality: bool) -> Option<TypeId> {
+        let f = d.file;
+        let kind = self.kind(d);
+        if let AstKind::VariableDeclarator(v) = kind {
+            if !matches!(v.id, BindingPattern::BindingIdentifier(_)) {
+                return Some(self.type_of_binding_element(s, d));
+            }
+            let nodes = self.sem(f).nodes();
+            let stmt = nodes.parent_id(nodes.parent_id(d.node));
+            match nodes.kind(stmt) {
+                AstKind::ForInStatement(st) => {
+                    let e = self.check_expression(f, &st.right);
+                    let e = self.get_non_nullable_type(e);
+                    let index = self.get_index_type(e);
+                    if self.flags(index).intersects(TypeFlags::TYPE_PARAMETER | TypeFlags::INDEX) {
+                        return Some(self.get_intersection_type(&[index, self.string], None));
+                    }
+                    return Some(self.string);
+                }
+                AstKind::ForOfStatement(st) => return Some(self.check_right_hand_side_of_for_of(f, st)),
+                _ => {}
+            }
+        }
+        let (optional, annotation, initializer) = match kind {
+            AstKind::VariableDeclarator(v) => (false, v.type_annotation.as_deref(), v.init.as_ref()),
+            AstKind::FormalParameter(p) => (p.optional, p.type_annotation.as_deref(), p.initializer.as_deref()),
+            AstKind::FormalParameterRest(r) => (false, r.type_annotation.as_deref(), None),
+            AstKind::PropertyDefinition(p) => (p.optional, p.type_annotation.as_deref(), p.value.as_ref()),
+            AstKind::TSPropertySignature(p) => (p.optional, p.type_annotation.as_deref(), None),
+            _ => return None,
         };
-        let optional = flags.intersects(SymbolFlags::OPTIONAL);
-        let declared = self.type_of_declaration(s, d);
-        if optional { self.add_optionality(declared) } else { declared }
+        let is_optional = include_optionality && optional;
+        let optionality = |c: &mut Self, t: TypeId| if is_optional { c.get_optional_type(t) } else { t };
+        if let Some(a) = annotation {
+            let t = self.get_type_from_type_node(f, &a.type_annotation);
+            return Some(optionality(self, t));
+        }
+        if let AstKind::VariableDeclarator(v) = kind
+            && let Some(auto) = self.auto_type_of_declarator(d, v)
+        {
+            return Some(auto);
+        }
+        if matches!(kind, AstKind::FormalParameter(_) | AstKind::FormalParameterRest(_)) {
+            if let Some(t) = self.setter_parameter_type_from_getter(d) {
+                return Some(t);
+            }
+            if let Some(t) = self.contextual_parameter_type(d) {
+                return Some(optionality(self, t));
+            }
+        }
+        if let Some(init) = initializer {
+            let t = self.check_declaration_initializer(f, init);
+            let t = self.widened_literal_type_for_initializer(d, t);
+            return Some(optionality(self, t));
+        }
+        None
+    }
+
+    /// `getWidenedLiteralTypeForInitializer`: a `const` or `readonly`
+    /// declaration keeps its initializer's literal type, fresh or not.
+    fn widened_literal_type_for_initializer(&mut self, d: Decl, t: TypeId) -> TypeId {
+        let nodes = self.sem(d.file).nodes();
+        let constant = match self.kind(d) {
+            AstKind::VariableDeclarator(_) => matches!(nodes.parent_kind(d.node), AstKind::VariableDeclaration(v) if matches!(v.kind, VariableDeclarationKind::Const | VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing)),
+            AstKind::PropertyDefinition(p) => p.readonly,
+            AstKind::FormalParameter(p) => p.readonly,
+            _ => false,
+        };
+        if constant { t } else { self.get_widened_literal_type(t) }
+    }
+
+    /// A set accessor's parameter takes the getter's return type.
+    fn setter_parameter_type_from_getter(&mut self, d: Decl) -> Option<TypeId> {
+        let nodes = self.sem(d.file).nodes();
+        let params = nodes.parent_id(d.node);
+        let func = nodes.parent_id(params);
+        let method = nodes.parent_id(func);
+        let accessor = match nodes.kind(method) {
+            AstKind::MethodDefinition(m) if m.kind == MethodDefinitionKind::Set => Self::decl(d.file, method),
+            AstKind::ObjectProperty(p) if p.kind == PropertyKind::Set => Self::decl(d.file, method),
+            _ => return None,
+        };
+        let sym = self.symbols.declared.get(&accessor).copied()?;
+        let getter = self.symbols.get(sym).declarations.clone().into_iter().find_map(|x| match self.kind(x) {
+            AstKind::MethodDefinition(m) if m.kind == MethodDefinitionKind::Get => Some(Self::decl(x.file, m.value.node_id())),
+            AstKind::ObjectProperty(p) if p.kind == PropertyKind::Get => Some(Self::decl(x.file, p.value.node_id())),
+            _ => None,
+        })?;
+        let sig = self.signature_of_declaration(getter)?;
+        Some(self.return_type_of_signature(sig))
     }
 
     /// The type a variable, parameter or property declaration gives its
@@ -460,66 +595,11 @@ impl<'a> Checker<'a> {
     fn type_of_declaration(&mut self, s: SymbolId, d: Decl) -> TypeId {
         let f = d.file;
         match self.kind(d) {
-            AstKind::VariableDeclarator(v) => {
-                // A destructuring declares several names at one declarator.
-                if !matches!(v.id, BindingPattern::BindingIdentifier(_)) {
-                    return self.type_of_binding_element(s, d);
-                }
-                if let Some(a) = &v.type_annotation {
-                    return self.get_type_from_type_node(f, &a.type_annotation);
-                }
-                if let Some(auto) = self.auto_type_of_declarator(d, v) {
-                    return auto;
-                }
-                match &v.init {
-                    Some(init) => {
-                        let t = self.check_declaration_initializer(f, init);
-                        let is_const = matches!(self.sem(f).nodes().parent_kind(d.node), AstKind::VariableDeclaration(decl) if decl.kind == VariableDeclarationKind::Const);
-                        if is_const { self.widen_type_for_const(t) } else { self.get_widened_literal_type(t) }
-                    }
-                    None => {
-                        let nodes = self.sem(f).nodes();
-                        let stmt = nodes.parent_id(nodes.parent_id(d.node));
-                        match nodes.kind(stmt) {
-                            AstKind::ForInStatement(_) => self.string,
-                            AstKind::ForOfStatement(s) => self.check_right_hand_side_of_for_of(f, s),
-                            _ => self.any,
-                        }
-                    }
-                }
-            }
-            AstKind::FormalParameter(p) => {
-                let base = match &p.type_annotation {
-                    Some(a) => self.get_type_from_type_node(f, &a.type_annotation),
-                    None => match self.contextual_parameter_type(d) {
-                        Some(t) => t,
-                        None => match &p.initializer {
-                            Some(init) => {
-                                let t = self.check_expression_cached(f, init);
-                                self.get_widened_literal_type(t)
-                            }
-                            None => self.any,
-                        },
-                    },
-                };
-                if p.optional && !base_is_any(self, base) { self.add_optionality(base) } else { base }
-            }
-            AstKind::FormalParameterRest(r) => match &r.type_annotation {
-                Some(a) => self.get_type_from_type_node(f, &a.type_annotation),
-                None => self.create_array_type(self.any, false),
-            },
-            AstKind::TSPropertySignature(p) => match &p.type_annotation {
-                Some(a) => self.get_type_from_type_node(f, &a.type_annotation),
-                None => self.any,
-            },
-            AstKind::PropertyDefinition(p) => match (&p.type_annotation, &p.value) {
-                (Some(a), _) => self.get_type_from_type_node(f, &a.type_annotation),
-                (None, Some(init)) => {
-                    let t = self.check_expression_cached(f, init);
-                    self.get_widened_literal_type(t)
-                }
-                (None, None) => self.any,
-            },
+            AstKind::VariableDeclarator(_)
+            | AstKind::FormalParameter(_)
+            | AstKind::FormalParameterRest(_)
+            | AstKind::TSPropertySignature(_)
+            | AstKind::PropertyDefinition(_) => self.widened_type_for_variable_like_declaration(s, d),
             AstKind::TSMethodSignature(m) if matches!(m.kind, TSMethodSignatureKind::Get) => match &m.return_type {
                 Some(r) => self.get_type_from_type_node(f, &r.type_annotation),
                 None => self.any,
@@ -752,6 +832,3 @@ fn pattern_node(p: &BindingPattern<'_>) -> oxc_syntax::node::NodeId {
     }
 }
 
-fn base_is_any(c: &Checker<'_>, t: TypeId) -> bool {
-    c.flags(t).intersects(TypeFlags::ANY)
-}

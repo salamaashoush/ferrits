@@ -20,6 +20,7 @@ mod checker;
 mod conditional;
 mod contextual;
 mod declared;
+mod enums;
 mod expr;
 mod facts;
 mod flow;
