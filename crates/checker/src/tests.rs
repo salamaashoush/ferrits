@@ -121,3 +121,26 @@ fn lib_globals() {
     let s = c.symbols.get(a);
     assert!(s.flags.intersects(crate::SymbolFlags::INTERFACE), "{:?} with {} declarations", s.flags, s.declarations.len());
 }
+
+#[test]
+fn type_argument_inference() {
+    check(
+        "declare function id<T>(x: T): T; const a = id(1); let b = id(1);\
+         declare const s: symbol; const ws = new WeakSet([s]);\
+         const m = [1, 2].map(x => String(x));\
+         declare function f<T, U>(a: T[], g: (x: T) => U): U[]; const r = f([1], x => x + 1);\
+         declare function pair<T>(a: T, b: T): T; const p = pair(1, \"x\");",
+        &[
+            "id: <T>(x: T) => T",
+            "a: 1",
+            "b: number",
+            "s: symbol",
+            "ws: WeakSet<symbol>",
+            "m: string[]",
+            "f: <T, U>(a: T[], g: (x: T) => U) => U[]",
+            "r: number[]",
+            "pair: <T>(a: T, b: T) => T",
+            "p: 1",
+        ],
+    );
+}

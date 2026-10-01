@@ -86,6 +86,7 @@ pub struct Checker<'a> {
     /// Anonymous types by their original and their outer type parameters'
     /// values.
     pub(crate) object_instantiations: FxHashMap<(TypeId, Vec<TypeId>), TypeId>,
+    pub(crate) signature_instantiations: FxHashMap<(SignatureId, Vec<TypeId>), SignatureId>,
     pub(crate) instantiation_depth: u32,
     pub(crate) outer_params: FxHashMap<Decl, Vec<TypeId>>,
     pub(crate) relation_caches: crate::relater::RelationCaches,
@@ -145,6 +146,7 @@ impl<'a> Checker<'a> {
             tuple_targets: FxHashMap::default(),
             mapper_ids: FxHashMap::default(),
             instantiations: FxHashMap::default(),
+            signature_instantiations: FxHashMap::default(),
             object_instantiations: FxHashMap::default(),
             instantiation_depth: 0,
             outer_params: FxHashMap::default(),

@@ -1072,34 +1072,21 @@ impl Checker<'_> {
         if params.is_empty() {
             return s;
         }
-        let anys = vec![self.any; params.len()];
-        let m = self.mapper(crate::mapper::Mapper::Array { sources: params, targets: anys });
-        let inst = self.instantiate_signature(s, m);
-        self.signatures[inst.0 as usize].type_parameters.clear();
-        inst
+        self.get_signature_instantiation(s, vec![self.any; params.len()])
     }
 
     /// `instantiateSignatureInContextOf`: a generic source's type parameters
     /// inferred from the target's parameter types.
     fn instantiate_signature_in_context_of(&mut self, source: SignatureId, target: SignatureId) -> SignatureId {
         let params = self.signature(source).type_parameters.clone();
-        let mut inferences: FxHashMap<TypeId, Vec<TypeId>> = params.iter().map(|p| (*p, Vec::new())).collect();
+        let mut ctx = self.new_inference_context(&params, Some(source));
         let n = self.signature(source).parameters.len().min(self.signature(target).parameters.len());
         for i in 0..n {
             let (Some(s), Some(t)) = (self.signature_parameter_type(source, i), self.signature_parameter_type(target, i)) else { continue };
-            self.infer_from_types(t, s, &mut inferences, 0);
+            self.infer_types(&mut ctx, t, s, 0, false);
         }
-        let targets: Vec<TypeId> = params
-            .iter()
-            .map(|p| {
-                let c = inferences.get(p).cloned().unwrap_or_default();
-                if c.is_empty() { self.unknown } else { self.get_union_type(&c) }
-            })
-            .collect();
-        let m = self.mapper(crate::mapper::Mapper::Array { sources: params, targets });
-        let inst = self.instantiate_signature(source, m);
-        self.signatures[inst.0 as usize].type_parameters.clear();
-        inst
+        let targets = self.get_inferred_types(&mut ctx);
+        self.get_signature_instantiation(source, targets)
     }
 
     /// `indexSignaturesRelatedTo`.

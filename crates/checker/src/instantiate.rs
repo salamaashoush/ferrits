@@ -262,17 +262,37 @@ impl Checker<'_> {
     /// `instantiateSignature`: type parameters of its own are freshened so a
     /// generic method of a generic class stays generic.
     pub fn instantiate_signature(&mut self, s: SignatureId, m: MapperId) -> SignatureId {
+        self.instantiate_signature_ex(s, m, false)
+    }
+
+    /// `getSignatureInstantiation`: a generic signature with its own type
+    /// parameters replaced by `args`, one per list of arguments.
+    pub(crate) fn get_signature_instantiation(&mut self, s: SignatureId, args: Vec<TypeId>) -> SignatureId {
+        if let Some(done) = self.signature_instantiations.get(&(s, args.clone())) {
+            return *done;
+        }
+        let params = self.signature(s).type_parameters.clone();
+        let m = self.mapper(Mapper::Array { sources: params, targets: args.clone() });
+        let inst = self.instantiate_signature_ex(s, m, true);
+        self.signature_instantiations.insert((s, args), inst);
+        inst
+    }
+
+    /// `instantiateSignatureEx`. Unless erased, the signature's own type
+    /// parameters are cloned so the copy is generic in parameters of its own
+    /// whose constraints see the mapper.
+    pub(crate) fn instantiate_signature_ex(&mut self, s: SignatureId, m: MapperId, erase: bool) -> SignatureId {
         let sig = self.signature(s).clone();
         let mut mapper = m;
         let mut fresh = Vec::new();
-        if !sig.type_parameters.is_empty() {
+        if !sig.type_parameters.is_empty() && !erase {
             for tp in &sig.type_parameters {
                 let mut copy = self.ty(*tp).clone();
                 copy.data = TypeData::TypeParameter { constraint: None, is_this: false, target: Some(*tp), mapper: None };
                 fresh.push(self.add(copy));
             }
             let own = self.mapper(Mapper::Array { sources: sig.type_parameters.clone(), targets: fresh.clone() });
-            mapper = self.mapper(Mapper::Merged(own, m));
+            mapper = self.mapper(Mapper::Composite(own, m));
             for f in &fresh {
                 if let TypeData::TypeParameter { mapper: fm, .. } = &mut self.types[f.0 as usize].data {
                     *fm = Some(mapper);

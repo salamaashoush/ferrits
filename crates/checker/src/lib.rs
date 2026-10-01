@@ -20,6 +20,7 @@ mod contextual;
 mod declared;
 mod expr;
 mod facts;
+mod inference;
 mod flags;
 mod instantiate;
 mod libs;

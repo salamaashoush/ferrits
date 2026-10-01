@@ -9,7 +9,6 @@ use oxc_syntax::node::NodeId;
 use rustc_hash::FxHashMap;
 
 use crate::checker::Checker;
-use crate::mapper::Mapper;
 use crate::symbol::{Decl, FileId};
 use crate::types::*;
 
@@ -131,7 +130,7 @@ impl<'a> Checker<'a> {
         let candidates = if candidates.is_empty() { sigs } else { candidates };
         let mut chosen = None;
         for &cand in &candidates {
-            let inst = self.instantiate_candidate(cand, type_args, &arg_types);
+            let inst = self.instantiate_candidate(f, node, cand, type_args, &arg_types);
             self.resolved_signatures.insert(key, Some(inst));
             if self.arguments_applicable(inst, &arg_types) {
                 chosen = Some((cand, inst));
@@ -140,7 +139,7 @@ impl<'a> Checker<'a> {
         }
         let (cand, mut inst) = chosen.unwrap_or_else(|| {
             let c = candidates[0];
-            let i = self.instantiate_candidate(c, type_args, &arg_types);
+            let i = self.instantiate_candidate(f, node, c, type_args, &arg_types);
             (c, i)
         });
         self.resolved_signatures.insert(key, Some(inst));
@@ -161,7 +160,7 @@ impl<'a> Checker<'a> {
             changed = true;
         }
         if changed && !self.signature(cand).type_parameters.is_empty() && type_args.is_empty() {
-            inst = self.instantiate_candidate(cand, type_args, &arg_types);
+            inst = self.instantiate_candidate(f, node, cand, type_args, &arg_types);
             self.resolved_signatures.insert(key, Some(inst));
         }
         Some(inst)
@@ -202,7 +201,7 @@ impl<'a> Checker<'a> {
 
     /// A candidate instantiated with the type arguments written, or those
     /// inferred from the arguments typed so far.
-    fn instantiate_candidate(&mut self, s: SignatureId, type_args: &[TypeId], arg_types: &[Option<TypeId>]) -> SignatureId {
+    fn instantiate_candidate(&mut self, f: FileId, node: NodeId, s: SignatureId, type_args: &[TypeId], arg_types: &[Option<TypeId>]) -> SignatureId {
         let params = self.signature(s).type_parameters.clone();
         if params.is_empty() {
             return s;
@@ -210,165 +209,27 @@ impl<'a> Checker<'a> {
         let targets = if !type_args.is_empty() {
             self.fill_missing_type_arguments(&params, type_args.to_vec())
         } else {
-            self.infer_type_arguments(s, &params, arg_types)
+            self.infer_type_arguments(f, node, s, &params, arg_types)
         };
-        let m = self.mapper(Mapper::Array { sources: params, targets });
-        let inst = self.instantiate_signature(s, m);
-        // An instantiated signature has no type parameters of its own left.
-        self.signatures[inst.0 as usize].type_parameters.clear();
-        inst
+        self.get_signature_instantiation(s, targets)
     }
 
-    /// `inferTypeArguments`: each type parameter's candidates from the
-    /// argument types against the parameter types, then
-    /// `getInferredType`.
-    fn infer_type_arguments(&mut self, s: SignatureId, params: &[TypeId], arg_types: &[Option<TypeId>]) -> Vec<TypeId> {
-        let mut inferences: FxHashMap<TypeId, Vec<TypeId>> = FxHashMap::default();
-        for tp in params {
-            inferences.insert(*tp, Vec::new());
+    /// `inferTypeArguments`: the contextual type into the return type at
+    /// the lowest priority, then each argument into its parameter.
+    fn infer_type_arguments(&mut self, f: FileId, node: NodeId, s: SignatureId, params: &[TypeId], arg_types: &[Option<TypeId>]) -> Vec<TypeId> {
+        let mut ctx = self.new_inference_context(params, Some(s));
+        if let Some(contextual) = self.get_contextual_type(f, node) {
+            let ret = self.return_type_of_signature(s);
+            if self.could_contain_type_variables(ret, &mut FxHashMap::default()) {
+                self.infer_types(&mut ctx, contextual, ret, crate::inference::P_RETURN_TYPE, false);
+            }
         }
         for (i, a) in arg_types.iter().enumerate() {
             let Some(a) = a else { continue };
             let Some(p) = self.signature_parameter_type(s, i) else { continue };
-            self.infer_from_types(*a, p, &mut inferences, 0);
+            self.infer_types(&mut ctx, *a, p, 0, false);
         }
-        let mut out = Vec::new();
-        for (i, tp) in params.iter().enumerate() {
-            let candidates = inferences.get(tp).cloned().unwrap_or_default();
-            let t = if candidates.is_empty() {
-                match self.default_of_type_parameter(*tp) {
-                    Some(d) => {
-                        let m = self.mapper(Mapper::Array { sources: params[..i].to_vec(), targets: out.clone() });
-                        self.instantiate_type(d, Some(m))
-                    }
-                    None => self.unknown,
-                }
-            } else {
-                let primitive_constraint = self
-                    .constraint_of_type_parameter(*tp)
-                    .is_some_and(|c| self.maybe_type_of_kind(c, TypeFlags::PRIMITIVE | TypeFlags::INDEX));
-                let widened: Vec<TypeId> =
-                    if primitive_constraint { candidates } else { candidates.iter().map(|c| self.get_widened_literal_type(*c)).collect() };
-                self.get_union_type_ex(&widened, crate::checker::UnionReduction::Subtype, None, None)
-            };
-            out.push(t);
-        }
-        out
-    }
-
-    /// `inferFromTypes`, the structural part: a type parameter target takes
-    /// the source as a candidate; unions, references, object members and
-    /// signatures are walked in step.
-    pub(crate) fn infer_from_types(&mut self, source: TypeId, target: TypeId, inferences: &mut FxHashMap<TypeId, Vec<TypeId>>, depth: u32) {
-        if depth > 8 || source == target {
-            return;
-        }
-        if let Some(c) = inferences.get_mut(&target) {
-            if !c.contains(&source) {
-                c.push(source);
-            }
-            return;
-        }
-        let tf = self.flags(target);
-        if tf.intersects(TypeFlags::UNION) {
-            // Infer to the members that are type parameters from what the
-            // other members do not already match.
-            let members = self.ty(target).types().to_vec();
-            let (vars, fixed): (Vec<TypeId>, Vec<TypeId>) = members.iter().partition(|m| inferences.contains_key(m));
-            let source_members = if self.flags(source).intersects(TypeFlags::UNION) { self.ty(source).types().to_vec() } else { vec![source] };
-            let remaining: Vec<TypeId> = source_members
-                .into_iter()
-                .filter(|s| !fixed.iter().any(|t| self.is_type_identical_or_literal_of(*s, *t)))
-                .collect();
-            for t in &fixed {
-                for s in &remaining {
-                    self.infer_from_types(*s, *t, inferences, depth + 1);
-                }
-            }
-            if vars.len() == 1 && !remaining.is_empty() {
-                let rest = self.get_union_type(&remaining);
-                self.infer_from_types(rest, vars[0], inferences, depth + 1);
-            }
-            return;
-        }
-        if self.flags(source).intersects(TypeFlags::UNION) {
-            let members = self.ty(source).types().to_vec();
-            for m in members {
-                self.infer_from_types(m, target, inferences, depth + 1);
-            }
-            return;
-        }
-        if tf.intersects(TypeFlags::INTERSECTION) {
-            let members = self.ty(target).types().to_vec();
-            for m in members {
-                self.infer_from_types(source, m, inferences, depth + 1);
-            }
-            return;
-        }
-        let (sd, td) = (self.ty(source).data.clone(), self.ty(target).data.clone());
-        if let (TypeData::Object(ObjectKind::Reference { target: st, args: sa }), TypeData::Object(ObjectKind::Reference { target: tt, args: ta })) = (&sd, &td)
-            && st == tt
-        {
-            for (s, t) in sa.iter().zip(ta) {
-                self.infer_from_types(*s, *t, inferences, depth + 1);
-            }
-            return;
-        }
-        // A tuple or array source against an array target: the elements.
-        if let Some(te) = self.array_element_type(target) {
-            if let Some(se) = self.array_element_type(source) {
-                self.infer_from_types(se, te, inferences, depth + 1);
-                return;
-            }
-            if let TypeData::Object(ObjectKind::Reference { target: st, args }) = &sd
-                && matches!(self.ty(*st).data, TypeData::Object(ObjectKind::TupleTarget { .. }))
-            {
-                let u = self.get_union_type(args);
-                self.infer_from_types(u, te, inferences, depth + 1);
-                return;
-            }
-        }
-        if !self.flags(source).intersects(TypeFlags::OBJECT) || !tf.intersects(TypeFlags::OBJECT) {
-            return;
-        }
-        // Properties, signatures and index signatures, member by member.
-        let target_props = self.get_properties_of_type(target);
-        for p in target_props {
-            let name = self.symbols.get(p).name.clone();
-            if let Some(sp) = self.get_property_of_type(source, &name) {
-                let st = self.get_type_of_symbol(sp);
-                let tt = self.get_type_of_symbol(p);
-                self.infer_from_types(st, tt, inferences, depth + 1);
-            }
-        }
-        let sr = self.resolve_structured_type_members(source);
-        let tr = self.resolve_structured_type_members(target);
-        for (ss, ts) in sr.call_signatures.iter().zip(&tr.call_signatures) {
-            self.infer_from_signatures(*ss, *ts, inferences, depth + 1);
-        }
-        for (ss, ts) in sr.construct_signatures.iter().zip(&tr.construct_signatures) {
-            self.infer_from_signatures(*ss, *ts, inferences, depth + 1);
-        }
-        for ti in &tr.index_infos {
-            if let Some(si) = sr.index_infos.iter().find(|i| i.key == ti.key) {
-                self.infer_from_types(si.value, ti.value, inferences, depth + 1);
-            }
-        }
-    }
-
-    fn infer_from_signatures(&mut self, source: SignatureId, target: SignatureId, inferences: &mut FxHashMap<TypeId, Vec<TypeId>>, depth: u32) {
-        let n = self.signature(source).parameters.len().min(self.signature(target).parameters.len());
-        for i in 0..n {
-            let (Some(s), Some(t)) = (self.signature_parameter_type(source, i), self.signature_parameter_type(target, i)) else { continue };
-            self.infer_from_types(s, t, inferences, depth + 1);
-        }
-        let sr = self.return_type_of_signature(source);
-        let tr = self.return_type_of_signature(target);
-        self.infer_from_types(sr, tr, inferences, depth + 1);
-    }
-
-    fn is_type_identical_or_literal_of(&self, s: TypeId, t: TypeId) -> bool {
-        s == t || self.get_regular_type(s) == t
+        self.get_inferred_types(&mut ctx)
     }
 
     /// The type an argument at `index` of a call is expected to have.
@@ -411,10 +272,7 @@ impl<'a> Checker<'a> {
             if params.len() != args.len() {
                 continue;
             }
-            let m = self.mapper(Mapper::Array { sources: params, targets: args.to_vec() });
-            let inst = self.instantiate_signature(s, m);
-            self.signatures[inst.0 as usize].type_parameters.clear();
-            calls.push(inst);
+            calls.push(self.get_signature_instantiation(s, args.to_vec()));
         }
         if calls.is_empty() {
             return t;
