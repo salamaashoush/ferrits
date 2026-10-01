@@ -342,6 +342,14 @@ impl<'a> VisitMut<'a> for Forward<'a> {
     }
 
     fn visit_call_expression(&mut self, it: &mut CallExpression<'a>) {
+        // `(err ? console.error : console.log)(text)`: a callee chosen among
+        // values is one of them, where `console.log(text)` is a call.
+        if matches!(
+            it.callee.without_parentheses(),
+            Expression::ConditionalExpression(_) | Expression::LogicalExpression(_)
+        ) {
+            self.value(&mut it.callee);
+        }
         for a in it.arguments.iter_mut() {
             if let Some(e) = a.as_expression_mut() {
                 self.value(e);
