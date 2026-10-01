@@ -2418,7 +2418,26 @@ impl<'a> Infer<'a> {
                         want
                     }
                     (Some(a), None) => self.resolve(&a.type_annotation),
-                    (None, Some(e)) => self.tc_expr(e, None),
+                    (None, Some(e)) => {
+                        if let BindingPattern::ObjectPattern(op) = &d.id
+                            && op.rest.is_none()
+                            && let Some(left) = empty_fallback(e)
+                        {
+                            let held = self.tc_expr(left, None);
+                            self.a.empty_fallback.insert(e.node_id());
+                            let present = held.inner().clone();
+                            for prop in &op.properties {
+                                let Some(name) = prop_name(&prop.key).filter(|_| !prop.computed) else {
+                                    self.err(prop.span, "computed keys are not supported here");
+                                    continue;
+                                };
+                                let ft = self.tc_member_of(present.clone(), &name, prop.span);
+                                self.bind_pattern(&prop.value, ft.opt(), mutable);
+                            }
+                            continue;
+                        }
+                        self.tc_expr(e, None)
+                    }
                     (None, None) => {
                         self.err(d.span, "a destructuring declaration needs an initializer");
                         Ty::Error
@@ -2790,5 +2809,17 @@ pub fn sub_member(a: &Analysis, got: &Ty, want: &Ty) -> bool {
         // the same thing where a slot rather than a union is being filled.
         (Ty::Class(x), Ty::Class(y)) => Infer::derives_from(a, x, y),
         _ => false,
+    }
+}
+
+/// `x ?? {}` or `x || {}`, answering `x`.
+pub(crate) fn empty_fallback<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
+    let Expression::LogicalExpression(l) = e.without_parentheses() else { return None };
+    if !matches!(l.operator, LogicalOperator::Coalesce | LogicalOperator::Or) {
+        return None;
+    }
+    match l.right.without_parentheses() {
+        Expression::ObjectExpression(o) if o.properties.is_empty() => Some(&l.left),
+        _ => None,
     }
 }

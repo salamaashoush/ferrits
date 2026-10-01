@@ -171,6 +171,13 @@ impl<'a> Builder<'a> {
                 let Some(init) = &d.init else {
                     return err(self.file, d.span, "a destructuring binding needs an initialiser");
                 };
+                if self.a.empty_fallback.contains(&init.node_id())
+                    && let BindingPattern::ObjectPattern(op) = &d.id
+                    && let Some(left) = crate::infer::check::empty_fallback(init)
+                {
+                    self.bind_fallback(op, left)?;
+                    continue;
+                }
                 let (rv, t, r) = self.expr(init)?;
                 let src = self.materialise(rv, t.clone(), r);
                 let pattern_ty = if self.node_ty(init.node_id()) == Ty::Any { Ty::Any } else { t };
@@ -423,6 +430,44 @@ impl<'a> Builder<'a> {
     /// The source is read once and each name is a field or an index into it,
     /// so `const { x, y } = p` costs two loads rather than two evaluations of
     /// p. Nested patterns recurse, which is what makes `[{ a }, b]` work.
+    /// `const { a, b } = x ?? {}`: each name read off `x` where it is there
+    /// and `undefined` where it is not, with nothing built for the `{}`.
+    fn bind_fallback(&mut self, op: &'a ObjectPattern<'a>, left: &'a Expression<'a>) -> R<()> {
+        let (rv, t, r) = self.expr(left)?;
+        let held = self.materialise(rv, t.clone(), r);
+        let present = t.inner().clone();
+        for prop in &op.properties {
+            let Some(name) = crate::infer::prop_name(&prop.key) else {
+                return err(self.file, op.span, "a computed key is not supported yet in the MIR builder");
+            };
+            let Some(want) = self.pattern_target_ty(&prop.value) else {
+                return err(self.file, prop.span, "this binding has no type");
+            };
+            let want = want.opt();
+            let out = self.temp(want.clone(), Repr::F64);
+            let absent = self.is_nullish(held.clone(), &t);
+            let none = self.fresh();
+            let some = self.fresh();
+            let done = self.fresh();
+            self.terminate(Term::If { cond: absent, then: none, else_: some });
+            self.start(none);
+            let (urv, _, _) =
+                self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &want, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(out), urv));
+            self.terminate(Term::Goto(done));
+            self.start(some);
+            let (inner, _, ir) = self.convert(RValue::Use(held.clone()), t.clone(), r, &present, r);
+            let inner = self.materialise(inner, present.clone(), ir);
+            let (frv, fty, fr) = self.member_of(inner, &present, &name, prop.span)?;
+            let (conv, _, _) = self.convert(frv, fty, fr, &want, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(out), conv));
+            self.terminate(Term::Goto(done));
+            self.start(done);
+            self.bind_pattern(&prop.value, Operand::Copy(Place::Local(out)), &want, Repr::F64)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::build) fn bind_pattern(
         &mut self,
         pattern: &'a BindingPattern<'a>,

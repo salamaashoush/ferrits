@@ -2179,6 +2179,11 @@ pub struct Analysis {
     /// making it one: the pattern is still known, for what does not read the
     /// object's `lastIndex`.
     pub regex_object_of: HashMap<SymbolId, u32>,
+    /// `x ?? {}` and `x || {}` destructured by an object pattern: each name
+    /// is read off `x` where it is there and is `undefined` where it is not,
+    /// which is the type `tsc`'s literal normalisation gives the union. No
+    /// object is built for the `{}`.
+    pub empty_fallback: HashSet<NodeId>,
     /// What each `Intl` construction resolved its options to, and which one a
     /// `resolvedOptions()` belongs to.
     ///
