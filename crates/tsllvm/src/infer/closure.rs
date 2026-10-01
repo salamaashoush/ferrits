@@ -181,7 +181,15 @@ impl<'a> Infer<'a> {
     /// initializer's ordinary checking pass. Resolve immutable values from
     /// their source instead of inventing a numeric type for a missing entry.
     pub(super) fn ensure_const_type(&mut self, symbol: SymbolId) {
-        if !self.initializers_ready || self.var_ty_of(symbol).is_some() { return; }
+        if self.var_ty_of(symbol).is_some() { return; }
+        // Before the walk an initialiser is typed only where it reads
+        // nothing, `["a", "b"] as const`: `getTypeOfSymbol` is lazy in `tsc`,
+        // and `(typeof GROUPS)[number]` in an alias asks before the walk.
+        if !self.initializers_ready
+            && !self.const_initializers.get(&symbol).is_some_and(|i| reads_nothing(i.expression))
+        {
+            return;
+        }
         self.with_const_initializer(symbol, |me, initializer| {
             me.type_const_initializer(symbol, initializer);
             Some(())
@@ -1005,5 +1013,34 @@ impl<'a> Infer<'a> {
         self.tc_expr(&c.callee, None);
         self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, "this function");
         ft.ret.clone()
+    }
+}
+
+/// Whether an expression is literals all the way down, so typing it needs no
+/// other declaration's type.
+fn reads_nothing(e: &Expression<'_>) -> bool {
+    match e.without_parentheses() {
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_) => true,
+        Expression::TemplateLiteral(t) => t.expressions.is_empty(),
+        Expression::UnaryExpression(u) => {
+            u.operator == oxc_syntax::operator::UnaryOperator::UnaryNegation && reads_nothing(&u.argument)
+        }
+        Expression::ArrayExpression(a) => a.elements.iter().all(|el| el.as_expression().is_some_and(reads_nothing)),
+        Expression::ObjectExpression(o) => o.properties.iter().all(|p| match p {
+            ObjectPropertyKind::ObjectProperty(p) => {
+                !p.computed && !p.method && p.kind == PropertyKind::Init && reads_nothing(&p.value)
+            }
+            ObjectPropertyKind::SpreadProperty(_) => false,
+        }),
+        Expression::TSAsExpression(a) => {
+            matches!(&a.type_annotation, TSType::TSTypeReference(r)
+                if matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name == "const"))
+                && reads_nothing(&a.expression)
+        }
+        Expression::TSSatisfiesExpression(s) => reads_nothing(&s.expression),
+        _ => false,
     }
 }
