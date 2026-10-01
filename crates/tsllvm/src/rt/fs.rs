@@ -62,6 +62,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_uv_error_text", "ptr", &["double", "i32"], Flag::NONE),
     rt("ts_uv_error_map", "ptr", &[], Flag::NOUNWIND),
     rt("ts_glob", "ptr", &["ptr", "ptr", "i32", "ptr"], Flag::NONE),
+    rt("ts_path_matches_glob", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_readv_sync", "double", &["double", "ptr", "double"], Flag::NONE),
     rt("ts_writev_sync", "double", &["double", "ptr", "double"], Flag::NONE),
     // The descriptor half, which answers and takes a number.

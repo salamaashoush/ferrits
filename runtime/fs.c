@@ -3611,6 +3611,29 @@ static int glob_split(char *pattern, GlobPat *out) {
   }
 }
 
+// `path.matchesGlob`: the same matcher `ts_glob` walks a tree with, asked
+// about one path. Each `{a,b}` alternative is tried in turn, and a trailing
+// `/` on the path is the directory it names.
+int32_t ts_path_matches_glob(TsString *path, TsString *pattern) {
+  const char *pat = ts_str_flatten(pattern);
+  char *raw[GLOB_MAX_PATTERNS];
+  int np = glob_expand(pat, raw, 0, GLOB_MAX_PATTERNS);
+  const char *s = ts_str_flatten(path);
+  size_t n = strlen(s);
+  char *trimmed = NULL;
+  if (n > 1 && s[n - 1] == '/') {
+    trimmed = strndup(s, n - 1);
+    s = trimmed;
+  }
+  int hit = 0;
+  for (int i = 0; i < np; i++) {
+    if (!hit && glob_here(raw[i], s, 1)) hit = 1;
+    free(raw[i]);
+  }
+  free(trimmed);
+  return hit;
+}
+
 TsArray *ts_glob(TsString *pattern, TsString *cwd, int32_t types,
                  const TsElemOps *ops) {
   (void)ops;

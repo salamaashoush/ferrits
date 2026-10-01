@@ -40,10 +40,9 @@ members! {
         fn toNamespacedPath(Str) -> Str =
             Lower::Custom(crate::build::lower::path::identity);
 
-        // Declared and not built. `matchesGlob` is a pattern language of its
-        // own, and this project compiles patterns rather than interpreting
-        // them: it belongs beside `src/regex/`, not behind a call.
-        fn matchesGlob(Str, Str) -> Bool = Lower::Todo;
+        // The matcher `fs.globSync` walks with, asked about one path, so the
+        // two agree about what a pattern means.
+        fn matchesGlob(Str, Str) -> Bool = Lower::Rt("ts_path_matches_glob", &[At(0), At(1)]);
     }
 
     // `path.posix` is this same surface under another name, which is what node
@@ -67,7 +66,7 @@ members! {
             Lower::Custom(crate::build::lower::path::format);
         fn toNamespacedPath(Str) -> Str =
             Lower::Custom(crate::build::lower::path::identity);
-        fn matchesGlob(Str, Str) -> Bool = Lower::Todo;
+        fn matchesGlob(Str, Str) -> Bool = Lower::Rt("ts_path_matches_glob", &[At(0), At(1)]);
     }
 }
 
