@@ -43,9 +43,13 @@ impl<'a> Infer<'a> {
             });
             return;
         }
-        if self.errors.len() < max_errors() {
-            let file = self.file;
-            self.errors.push(Error { file, span, msg: msg.into() });
+        // A lambda's body is typed once while its call is inferred and again
+        // at the answer, and says the same thing both times; `tsc`'s
+        // diagnostic collection keeps one of each too.
+        let msg = msg.into();
+        let file = self.file;
+        if self.errors.len() < max_errors() && !self.errors.iter().any(|e| e.file == file && e.span == span && e.msg == msg) {
+            self.errors.push(Error { file, span, msg });
         }
     }
 
