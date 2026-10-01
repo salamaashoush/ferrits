@@ -222,19 +222,19 @@ impl<'a> Checker<'a> {
     /// `inferTypeArguments`: the contextual type into the return type at
     /// the lowest priority, then each argument into its parameter.
     fn infer_type_arguments(&mut self, f: FileId, node: NodeId, s: SignatureId, params: &[TypeId], arg_types: &[Option<TypeId>]) -> Vec<TypeId> {
-        let mut ctx = self.new_inference_context(params, Some(s));
+        let ctx = self.new_inference_context(params, Some(s), crate::inference::IF_NONE, None);
         if let Some(contextual) = self.get_contextual_type(f, node) {
             let ret = self.return_type_of_signature(s);
             if self.could_contain_type_variables(ret, &mut FxHashMap::default()) {
-                self.infer_types(&mut ctx, contextual, ret, crate::inference::P_RETURN_TYPE, false);
+                self.infer_types(ctx, contextual, ret, crate::inference::P_RETURN_TYPE, false);
             }
         }
         for (i, a) in arg_types.iter().enumerate() {
             let Some(a) = a else { continue };
             let Some(p) = self.signature_parameter_type(s, i) else { continue };
-            self.infer_types(&mut ctx, *a, p, 0, false);
+            self.infer_types(ctx, *a, p, crate::inference::P_NONE, false);
         }
-        self.get_inferred_types(&mut ctx)
+        self.get_inferred_types(ctx)
     }
 
     /// The type an argument at `index` of a call is expected to have.

@@ -31,6 +31,8 @@ impl Checker<'_> {
             Mapper::Restrictive => {
                 if self.flags(t).intersects(TypeFlags::TYPE_PARAMETER) { self.restrictive_type_parameter(t) } else { t }
             }
+            Mapper::Fixing(ctx) => self.map_through_inference(ctx, t, true),
+            Mapper::NonFixing(ctx) => self.map_through_inference(ctx, t, false),
             Mapper::ReportUnreliable => self.report_marker(t, false),
             Mapper::ReportUnmeasurable => self.report_marker(t, true),
         }

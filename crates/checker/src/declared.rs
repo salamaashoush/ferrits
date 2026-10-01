@@ -704,7 +704,7 @@ impl<'a> Checker<'a> {
     /// `getConstraintOfTypeParameter`.
     pub fn constraint_of_type_parameter(&mut self, tp: TypeId) -> Option<TypeId> {
         match &self.ty(tp).data {
-            TypeData::TypeParameter { constraint: Some(c), .. } => return Some(*c),
+            TypeData::TypeParameter { constraint: Some(c), .. } => return if *c == self.no_constraint { None } else { Some(*c) },
             TypeData::TypeParameter { target: Some(target), mapper, .. } => {
                 let (target, mapper) = (*target, *mapper);
                 let c = self.constraint_of_type_parameter(target)?;
@@ -713,31 +713,102 @@ impl<'a> Checker<'a> {
             _ => {}
         }
         let c = match self.type_parameter_declaration(tp) {
-            Some((f, decl)) => {
-                let c = self.get_type_from_type_node(f, decl.constraint.as_ref()?);
-                if self.flags(c).intersects(TypeFlags::ANY) && c != self.error { self.unknown } else { c }
-            }
-            None => {
+            Some((f, decl)) => match &decl.constraint {
+                Some(node) => {
+                    let c = self.get_type_from_type_node(f, node);
+                    Some(if self.flags(c).intersects(TypeFlags::ANY) && c != self.error { self.unknown } else { c })
+                }
+                None => self.inferred_type_parameter_constraint(tp, false),
+            },
+            None => self.mapped_type_of_key(tp).map(|(f, mapped)| {
                 // A mapped type's key, whose constraint is the type it ranges
                 // over; `any` there ranges over every key.
-                let (f, mapped) = self.mapped_type_of_key(tp)?;
                 let c = self.get_type_from_type_node(f, &mapped.constraint);
                 if self.flags(c).intersects(TypeFlags::ANY) && c != self.error { self.string_number_symbol } else { c }
-            }
+            }),
         };
         if let TypeData::TypeParameter { constraint, .. } = &mut self.types[tp.0 as usize].data {
-            *constraint = Some(c);
+            *constraint = Some(c.unwrap_or(self.no_constraint));
         }
-        Some(c)
+        c
+    }
+
+    /// `getInferredTypeParameterConstraint`: what an `infer T` with no
+    /// constraint of its own must be, from where it is written.
+    pub(crate) fn inferred_type_parameter_constraint(&mut self, tp: TypeId, omit_type_references: bool) -> Option<TypeId> {
+        let sym = self.ty(tp).symbol?;
+        let mut inferences = Vec::new();
+        for d in self.symbols.get(sym).declarations.clone() {
+            let nodes = self.sem(d.file).nodes();
+            let infer = nodes.parent_id(d.node);
+            if !matches!(nodes.kind(infer), AstKind::TSInferType(_)) {
+                continue;
+            }
+            let mut child = infer;
+            let mut parent = nodes.parent_id(child);
+            while matches!(nodes.kind(parent), AstKind::TSParenthesizedType(_)) {
+                child = parent;
+                parent = nodes.parent_id(child);
+            }
+            match nodes.kind(parent) {
+                AstKind::TSTypeParameterInstantiation(args) if !omit_type_references => {
+                    let reference = nodes.parent_id(parent);
+                    let AstKind::TSTypeReference(r) = nodes.kind(reference) else { continue };
+                    let Some(index) = args.params.iter().position(|a| a.node_id() == child) else { continue };
+                    let Some(target) = self.resolve_type_name(d.file, &r.type_name) else { continue };
+                    let params = self.local_type_parameters_of_symbol(target);
+                    let Some(&param) = params.get(index) else { continue };
+                    let Some(declared) = self.constraint_of_type_parameter(param) else { continue };
+                    let written: Vec<TypeId> = args.params.iter().map(|a| self.get_type_from_type_node(d.file, a)).collect();
+                    let filled = self.fill_missing_type_arguments(&params, written);
+                    let m = self.mapper(Mapper::Array { sources: params, targets: filled });
+                    let c = self.instantiate_type(declared, Some(m));
+                    if c != tp {
+                        inferences.push(c);
+                    }
+                }
+                AstKind::TSRestType(_) => inferences.push(self.create_array_type(self.unknown, false)),
+                AstKind::TSNamedTupleMember(_) if matches!(nodes.parent_kind(parent), AstKind::TSRestType(_)) => {
+                    inferences.push(self.create_array_type(self.unknown, false));
+                }
+                AstKind::TSTypeAnnotation(_) if matches!(nodes.parent_kind(parent), AstKind::FormalParameterRest(_)) => {
+                    inferences.push(self.create_array_type(self.unknown, false));
+                }
+                AstKind::TSTemplateLiteralType(_) => inferences.push(self.string),
+                _ => {}
+            }
+        }
+        if inferences.is_empty() { None } else { Some(self.get_intersection_type(&inferences, None)) }
+    }
+
+    /// The type parameters a reference to a class, an interface or an
+    /// alias supplies arguments for.
+    fn local_type_parameters_of_symbol(&mut self, sym: SymbolId) -> Vec<TypeId> {
+        let flags = self.symbols.get(sym).flags;
+        if flags.intersects(SymbolFlags::TYPE_ALIAS) {
+            self.get_declared_type_of_symbol(sym);
+            return self.links(sym).type_parameters.clone();
+        }
+        if flags.intersects(SymbolFlags::CLASS | SymbolFlags::INTERFACE) {
+            let declared = self.get_declared_type_of_symbol(sym);
+            return match &self.ty(declared).data {
+                TypeData::Object(ObjectKind::Interface { local_type_parameters, .. }) => local_type_parameters.clone(),
+                _ => Vec::new(),
+            };
+        }
+        Vec::new()
     }
 
     /// The mapped type a type parameter is the key of.
     fn mapped_type_of_key(&self, tp: TypeId) -> Option<(FileId, &'a TSMappedType<'a>)> {
         let sym = self.ty(tp).symbol?;
         let d = *self.symbols.get(sym).declarations.first()?;
-        match self.sem(d.file).nodes().parent_kind(d.node) {
+        match self.kind(d) {
             AstKind::TSMappedType(m) => Some((d.file, m)),
-            _ => None,
+            _ => match self.sem(d.file).nodes().parent_kind(d.node) {
+                AstKind::TSMappedType(m) => Some((d.file, m)),
+                _ => None,
+            },
         }
     }
 

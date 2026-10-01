@@ -50,6 +50,9 @@ pub struct SymbolLinks {
     pub key_type: Option<TypeId>,
     pub containing_type: Option<TypeId>,
     pub synthetic_origin: Option<SymbolId>,
+    /// A reverse mapped type's property: the source property's type, the
+    /// mapped type and the constraint it is reversed through.
+    pub reverse_mapped: Option<(TypeId, TypeId, TypeId)>,
 }
 
 /// `UnionReduction`.
@@ -104,6 +107,7 @@ pub struct Checker<'a> {
     pub(crate) regular_literals: FxHashMap<TypeId, TypeId>,
     pub(crate) widening: crate::widening::WideningCaches,
     pub(crate) enums: crate::enums::EnumCaches,
+    pub(crate) inference: crate::inference::InferenceArena,
     pub(crate) markers: [Option<TypeId>; 3],
     pub(crate) anonymous_by_decl: FxHashMap<(Decl, Vec<SignatureId>, Vec<SignatureId>), TypeId>,
     pub options: Options,
@@ -189,6 +193,7 @@ impl<'a> Checker<'a> {
             regular_literals: FxHashMap::default(),
             widening: crate::widening::WideningCaches::default(),
             enums: crate::enums::EnumCaches::default(),
+            inference: crate::inference::InferenceArena::default(),
             markers: [None, None, None],
             anonymous_by_decl: FxHashMap::default(),
             options: Options::default(),

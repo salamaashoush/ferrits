@@ -1563,9 +1563,9 @@ impl Checker<'_> {
                 let mut source_extends = extends;
                 let mut mapper = None;
                 if !params.is_empty() {
-                    let mut ctx = self.new_inference_context(&params, None);
-                    self.infer_types(&mut ctx, te, source_extends, crate::inference::P_NO_CONSTRAINTS | crate::inference::P_ALWAYS_STRICT, false);
-                    let m = self.inference_mapper(&mut ctx);
+                    let ctx = self.new_inference_context(&params, None, crate::inference::IF_NONE, Some(r.relation));
+                    self.infer_types(ctx, te, source_extends, crate::inference::P_NO_CONSTRAINTS | crate::inference::P_ALWAYS_STRICT, false);
+                    let m = self.inference_context(ctx).mapper;
                     source_extends = self.instantiate_type(source_extends, Some(m));
                     mapper = Some(m);
                 }
@@ -2221,12 +2221,28 @@ impl Checker<'_> {
     /// `getUnmatchedProperty`: a property the target requires and the
     /// source does not have.
     pub(crate) fn get_unmatched_property(&mut self, source: TypeId, target: TypeId, require_optional: bool) -> Option<SymbolId> {
+        self.get_unmatched_property_ex(source, target, require_optional, false)
+    }
+
+    /// `getUnmatchedProperty`, with a unit-typed target property also
+    /// unmatched where the source's has another value.
+    pub(crate) fn get_unmatched_property_ex(&mut self, source: TypeId, target: TypeId, require_optional: bool, match_discriminant: bool) -> Option<SymbolId> {
         for tp in self.get_properties_of_type(target) {
             let sym = self.symbols.get(tp);
             if require_optional || (!sym.flags.intersects(SymbolFlags::OPTIONAL) && !sym.check_flags.intersects(CheckFlags::PARTIAL)) {
                 let name = sym.name.clone();
-                if self.get_property_of_type(source, &name).is_none() {
-                    return Some(tp);
+                match self.get_property_of_type(source, &name) {
+                    None => return Some(tp),
+                    Some(sp) if match_discriminant => {
+                        let tt = self.get_type_of_symbol(tp);
+                        if self.flags(tt).intersects(TypeFlags::UNIT) {
+                            let st = self.get_type_of_symbol(sp);
+                            if !(self.flags(st).intersects(TypeFlags::ANY) || self.get_regular_type(st) == self.get_regular_type(tt)) {
+                                return Some(tp);
+                            }
+                        }
+                    }
+                    Some(_) => {}
                 }
             }
         }
@@ -2704,16 +2720,14 @@ impl Checker<'_> {
     /// parameter and return types.
     fn instantiate_signature_in_context_of(&mut self, source: SignatureId, target: SignatureId) -> SignatureId {
         let params = self.signature(source).type_parameters.clone();
-        let mut ctx = self.new_inference_context(&params, Some(source));
+        let ctx = self.new_inference_context(&params, Some(source), crate::inference::IF_NONE, None);
         for (s, t) in self.parameter_type_pairs(target, source) {
-            self.infer_types(&mut ctx, s, t, 0, false);
+            self.infer_types(ctx, s, t, crate::inference::P_NONE, false);
         }
-        let tr = self.return_type_of_signature(source);
-        if self.could_contain_type_variables(tr, &mut FxHashMap::default()) {
-            let sr = self.return_type_of_signature(target);
-            self.infer_types(&mut ctx, sr, tr, crate::inference::P_RETURN_TYPE, false);
+        for (s, t) in self.return_type_pairs(target, source) {
+            self.infer_types(ctx, s, t, crate::inference::P_RETURN_TYPE, false);
         }
-        let targets = self.get_inferred_types(&mut ctx);
+        let targets = self.get_inferred_types(ctx);
         self.get_signature_instantiation(source, targets)
     }
 

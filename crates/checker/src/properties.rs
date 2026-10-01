@@ -627,13 +627,8 @@ impl Checker<'_> {
 
     /// `getRestTypeOfTupleType`.
     pub(crate) fn rest_type_of_tuple_type(&mut self, t: TypeId) -> Option<TypeId> {
-        let TypeData::Object(ObjectKind::Reference { target, args }) = self.ty(t).data.clone() else { return None };
-        let TypeData::Object(ObjectKind::TupleTarget { element_flags, fixed_length, .. }) = self.ty(target).data.clone() else { return None };
-        if !element_flags.iter().any(|f| f.intersects(ElementFlags::VARIABLE)) {
-            return None;
-        }
-        let rest: Vec<TypeId> = args[fixed_length..].to_vec();
-        Some(self.get_union_type(&rest))
+        let fixed = self.tuple_info(t)?.fixed_length;
+        self.element_type_of_slice_of_tuple_type(t, fixed, 0, false, false)
     }
 }
 

@@ -281,7 +281,8 @@ impl Checker<'_> {
         const TUPLE: u64 = 1;
         const ROOT: u64 = 2;
         const TYPE: u64 = 3;
-        let tag = |kind: u64, id: u32| (u64::from(id) << 2) | kind;
+        const MAPPED: u64 = 4;
+        let tag = |kind: u64, id: u32| (u64::from(id) << 3) | kind;
         if ty.flags.intersects(TypeFlags::OBJECT) && !ty.object_flags.intersects(ObjectFlags::OBJECT_LITERAL | ObjectFlags::ARRAY_LITERAL) {
             let class_static = ty.object_flags.intersects(ObjectFlags::ANONYMOUS)
                 && ty.symbol.is_some_and(|s| self.symbols.get(s).flags.intersects(crate::symbol::SymbolFlags::CLASS));
@@ -289,6 +290,11 @@ impl Checker<'_> {
                 && !class_static
             {
                 return tag(SYMBOL, s.0);
+            }
+            // A mapped type is named by the symbol of its declaration in
+            // `tsc`, which is one per declaration.
+            if let TypeData::Object(ObjectKind::Mapped { decl, .. }) = ty.data {
+                return (((u64::from(decl.file) << 32) | u64::from(decl.node.index() as u32)) << 3) | MAPPED;
             }
             if let TypeData::Object(ObjectKind::Reference { target, .. }) = ty.data
                 && self.is_tuple_type(t)
@@ -456,25 +462,34 @@ impl Checker<'_> {
                 .collect();
             return if writing { self.get_intersection_type(&types, None) } else { self.get_union_type(&types) };
         }
-        if !self.flags(index_type).intersects(TypeFlags::INSTANTIABLE) {
-            let of = self.flags(object_type);
-            if of.intersects(TypeFlags::UNION) || (of.intersects(TypeFlags::INTERSECTION) && !self.should_defer_index_type(object_type)) {
-                let members = self.ty(object_type).types().to_vec();
-                let types: Vec<TypeId> = members
-                    .into_iter()
-                    .map(|m| {
-                        let x = self.get_indexed_access_type(m, index_type);
-                        self.get_simplified_type(x, writing)
-                    })
-                    .collect();
-                return if of.intersects(TypeFlags::INTERSECTION) || writing { self.get_intersection_type(&types, None) } else { self.get_union_type(&types) };
-            }
+        if !self.flags(index_type).intersects(TypeFlags::INSTANTIABLE)
+            && let Some(d) = self.distribute_index_over_object_type(object_type, index_type, writing)
+        {
+            return d;
         }
         if self.is_generic_mapped_type(object_type) && !self.mapped_type_name_type_is_remapping(object_type) {
             let s = self.substitute_indexed_mapped_type(object_type, index);
             return self.map_type(s, |c, x| c.get_simplified_type(x, writing));
         }
         t
+    }
+
+    /// `distributeIndexOverObjectType`: `(T | U)[K]` as `T[K] | U[K]`
+    /// (an intersection when writing), `(T & U)[K]` as `T[K] & U[K]`.
+    pub(crate) fn distribute_index_over_object_type(&mut self, object: TypeId, index: TypeId, writing: bool) -> Option<TypeId> {
+        let of = self.flags(object);
+        if !(of.intersects(TypeFlags::UNION) || (of.intersects(TypeFlags::INTERSECTION) && !self.should_defer_index_type(object))) {
+            return None;
+        }
+        let members = self.ty(object).types().to_vec();
+        let types: Vec<TypeId> = members
+            .into_iter()
+            .map(|m| {
+                let x = self.get_indexed_access_type(m, index);
+                self.get_simplified_type(x, writing)
+            })
+            .collect();
+        Some(if of.intersects(TypeFlags::INTERSECTION) || writing { self.get_intersection_type(&types, None) } else { self.get_union_type(&types) })
     }
 
     fn simplified_conditional_type(&mut self, t: TypeId, writing: bool) -> TypeId {

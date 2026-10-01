@@ -110,6 +110,50 @@ impl Checker<'_> {
         self.get_union_type(&keys)
     }
 
+    /// `sliceTupleType`: the elements from `index` to `end_skip` before the
+    /// end.
+    pub(crate) fn slice_tuple_type(&mut self, t: TypeId, index: usize, end_skip: isize) -> TypeId {
+        let Some(info) = self.tuple_info(t) else { return t };
+        let end = (self.type_reference_arity(t) as isize - end_skip.max(0)).max(0) as usize;
+        if index > info.fixed_length {
+            return match self.rest_array_type_of_tuple_type(t) {
+                Some(r) => r,
+                None => self.create_tuple_type(Vec::new(), Vec::new(), false, Vec::new()),
+            };
+        }
+        if index >= end {
+            return self.create_tuple_type(Vec::new(), Vec::new(), false, Vec::new());
+        }
+        let args = self.type_arguments(t)[index..end].to_vec();
+        self.create_tuple_type(args, info.element_flags[index..end].to_vec(), false, Vec::new())
+    }
+
+    /// `getElementTypeOfSliceOfTupleType`.
+    pub(crate) fn element_type_of_slice_of_tuple_type(&mut self, t: TypeId, index: usize, end_skip: usize, writing: bool, no_reductions: bool) -> Option<TypeId> {
+        let info = self.tuple_info(t)?;
+        let length = self.type_reference_arity(t).checked_sub(end_skip)?;
+        if index >= length {
+            return None;
+        }
+        let args = self.type_arguments(t);
+        let mut elements = Vec::with_capacity(length - index);
+        for (i, &e) in args.iter().enumerate().take(length).skip(index) {
+            elements.push(if info.element_flags[i].intersects(ElementFlags::VARIADIC) { self.get_indexed_access_type(e, self.number) } else { e });
+        }
+        if writing {
+            return Some(self.get_intersection_type(&elements, None));
+        }
+        let reduction = if no_reductions { crate::checker::UnionReduction::None } else { crate::checker::UnionReduction::Literal };
+        Some(self.get_union_type_ex(&elements, reduction, None, None))
+    }
+
+    /// `getRestArrayTypeOfTupleType`.
+    pub(crate) fn rest_array_type_of_tuple_type(&mut self, t: TypeId) -> Option<TypeId> {
+        let fixed = self.tuple_info(t)?.fixed_length;
+        let rest = self.element_type_of_slice_of_tuple_type(t, fixed, 0, false, false)?;
+        Some(self.create_array_type(rest, false))
+    }
+
     /// `isEmptyArrayLiteralType`: `[]` under `strictNullChecks`, whose
     /// element is the implicit `never`.
     pub(crate) fn is_empty_array_literal_type(&self, t: TypeId) -> bool {

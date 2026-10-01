@@ -198,6 +198,11 @@ impl<'a> Checker<'a> {
     }
 
     /// `getHomomorphicTypeVariable`: the `T` of `{ [P in keyof T]: X }`.
+    /// `getHomomorphicTypeVariable`.
+    pub(crate) fn homomorphic_type_variable_of(&mut self, t: TypeId) -> Option<TypeId> {
+        self.homomorphic_type_variable(t)
+    }
+
     fn homomorphic_type_variable(&mut self, t: TypeId) -> Option<TypeId> {
         let c = self.constraint_type_from_mapped_type(t);
         if let TypeData::Index { target } = self.ty(c).data {

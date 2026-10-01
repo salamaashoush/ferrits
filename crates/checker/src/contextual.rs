@@ -173,18 +173,10 @@ impl<'a> Checker<'a> {
         self.signature_parameter_type(sig, index)
     }
 
-    /// The type a signature expects at argument position `i`, a rest
-    /// parameter's element past the fixed ones.
+    /// The type a signature expects at argument position `i`
+    /// (`tryGetTypeAtPosition`).
     pub fn signature_parameter_type(&mut self, sig: SignatureId, i: usize) -> Option<TypeId> {
-        let s = self.signature(sig).clone();
-        let n = s.parameters.len();
-        if s.has_rest && n > 0 && i + 1 >= n {
-            let rest = self.get_type_of_symbol(s.parameters[n - 1]);
-            return Some(self.array_element_type(rest).unwrap_or(rest));
-        }
-        let p = *s.parameters.get(i)?;
-        let t = self.get_type_of_symbol(p);
-        Some(t)
+        self.try_type_at_position(sig, i)
     }
 
     fn contextual_element_type(&mut self, ctx: TypeId, index: usize) -> Option<TypeId> {

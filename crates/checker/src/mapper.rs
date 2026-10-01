@@ -24,4 +24,9 @@ pub enum Mapper {
     /// (`reportUnreliableMapper` and `reportUnmeasurableMapper`).
     ReportUnreliable,
     ReportUnmeasurable,
+    /// An inference context's type parameters to what they have inferred,
+    /// fixing each as it is read (`InferenceContext.mapper`) or not
+    /// (`nonFixingMapper`).
+    Fixing(crate::inference::InferenceContextId),
+    NonFixing(crate::inference::InferenceContextId),
 }

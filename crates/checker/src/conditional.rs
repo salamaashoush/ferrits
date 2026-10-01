@@ -142,13 +142,16 @@ impl<'a> Checker<'a> {
             let infer_params = self.generic.roots[root as usize].infer_params.clone();
             let mut combined = None;
             if !infer_params.is_empty() {
-                let mut ctx = self.new_inference_context(&infer_params, None);
-                ctx.outer_mapper = mapper;
-                if !check_deferred {
-                    self.infer_types(&mut ctx, check, extends, crate::inference::P_NO_CONSTRAINTS | crate::inference::P_ALWAYS_STRICT, false);
+                let ctx = self.new_inference_context(&infer_params, None, crate::inference::IF_NONE, None);
+                if let Some(m) = mapper {
+                    let non_fixing = self.inference_context(ctx).non_fixing_mapper;
+                    let c = self.mapper(Mapper::Composite(non_fixing, m));
+                    self.inference_context_mut(ctx).non_fixing_mapper = c;
                 }
-                let inferred = self.get_inferred_types(&mut ctx);
-                let ctx_mapper = self.mapper(Mapper::Array { sources: infer_params, targets: inferred });
+                if !check_deferred {
+                    self.infer_types(ctx, check, extends, crate::inference::P_NO_CONSTRAINTS | crate::inference::P_ALWAYS_STRICT, false);
+                }
+                let ctx_mapper = self.inference_context(ctx).mapper;
                 combined = Some(match mapper {
                     Some(m) => self.mapper(Mapper::Composite(ctx_mapper, m)),
                     None => ctx_mapper,

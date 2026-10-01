@@ -276,6 +276,15 @@ impl Checker<'_> {
                 s
             }
             ObjectKind::EvolvingArray { element } => format!("{}[]", self.print(*element, Ctx::Element, seen)),
+            ObjectKind::ReverseMapped { .. } => {
+                if seen.contains(&t) {
+                    return "...".to_string();
+                }
+                seen.push(t);
+                let s = self.print_anonymous(t, ctx, seen);
+                seen.pop();
+                s
+            }
             ObjectKind::Mapped { .. } => {
                 if seen.contains(&t) {
                     return "...".to_string();

@@ -52,22 +52,9 @@ impl Checker<'_> {
         let rest = self.rest_parameter_type(s)?;
         match self.tuple_target_shape(rest) {
             None => Some(if self.flags(rest).intersects(TypeFlags::ANY) { self.any_array_type } else { rest }),
-            Some((flags, fixed, _)) if flags.iter().any(|f| f.intersects(ElementFlags::VARIABLE)) => Some(self.slice_tuple_type(rest, fixed)),
+            Some((flags, fixed, _)) if flags.iter().any(|f| f.intersects(ElementFlags::VARIABLE)) => Some(self.slice_tuple_type(rest, fixed, 0)),
             Some(_) => None,
         }
-    }
-
-    /// `sliceTupleType` from `index` to the end.
-    fn slice_tuple_type(&mut self, t: TypeId, index: usize) -> TypeId {
-        let TypeData::Object(ObjectKind::Reference { target, args }) = self.ty(t).data.clone() else { return t };
-        let TypeData::Object(ObjectKind::TupleTarget { element_flags, readonly, labels, .. }) = self.ty(target).data.clone() else { return t };
-        if index == 0 {
-            return t;
-        }
-        if index >= args.len() {
-            return self.create_tuple_type(Vec::new(), Vec::new(), readonly, Vec::new());
-        }
-        self.create_tuple_type(args[index..].to_vec(), element_flags[index..].to_vec(), readonly, labels.get(index..).map(<[_]>::to_vec).unwrap_or_default())
     }
 
     /// `getTypeAtPosition`.

@@ -63,6 +63,7 @@ impl<'a> Checker<'a> {
                 self.instantiate_resolved(&declared, m)
             }
             TypeData::Object(ObjectKind::Mapped { .. }) => self.resolve_mapped_type_members(t),
+            TypeData::Object(ObjectKind::ReverseMapped { .. }) => self.resolve_reverse_mapped_type_members(t),
             TypeData::Object(ObjectKind::Anonymous { mapper, .. }) => {
                 let Some(sym) = ty.symbol else { return Resolved::default() };
                 let flags = self.symbols.get(sym).flags;
@@ -404,6 +405,11 @@ impl<'a> Checker<'a> {
             }
             let t = self.type_of_mapped_symbol(s);
             self.pop_resolution();
+            self.links(s).ty = Some(t);
+            return t;
+        }
+        if sym.check_flags.intersects(CheckFlags::REVERSE_MAPPED) {
+            let t = self.type_of_reverse_mapped_symbol(s);
             self.links(s).ty = Some(t);
             return t;
         }

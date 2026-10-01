@@ -203,6 +203,9 @@ pub enum ObjectKind {
     EvolvingArray { element: TypeId },
     /// `{ [P in K]: T }`, read from its declaration under a mapper.
     Mapped { decl: crate::symbol::Decl, mapper: Option<crate::mapper::MapperId>, target: Option<TypeId> },
+    /// What a homomorphic mapped type was applied to, inferred back from
+    /// the source it produced (`ReverseMappedType`).
+    ReverseMapped { source: TypeId, mapped: TypeId, constraint: TypeId },
 }
 
 #[derive(Clone, Debug)]

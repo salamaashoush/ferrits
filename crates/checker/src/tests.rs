@@ -230,3 +230,19 @@ fn conditional_mapped_and_template_types() {
         ],
     );
 }
+
+#[test]
+fn template_literal_infer() {
+    check(
+        "type H<K extends string> = K extends `${infer A}.${infer B}` ? [A, B] : never; declare const h: H<\"x.y\">; declare const r: Record<\"c\", number>; type N<K extends string, V> = K extends `${infer K0}.${infer KR}` ? { [P in K0]: N<KR, V> } : Record<K, V>; declare const n: N<\"x.y\", number>;",
+        &["h: [\"x\", \"y\"]", "r: Record<\"c\", number>", "n: { x: Record<\"y\", number>; }"],
+    );
+}
+
+#[test]
+fn infer_in_template_literal_has_string_constraint() {
+    check(
+        "type N<K extends string, V> = K extends `${infer K0}.${infer KR}` ? { [P in K0]: N<KR, V> } : Record<K, V>; declare const a: N<\"y\", number>; type M<K extends string, V> = K extends `${infer K0}.${infer KR}` ? [KR, Record<KR, V>] : never; declare const b: M<\"x.y\", number>;",
+        &["a: Record<\"y\", number>", "b: [\"y\", Record<\"y\", number>]"],
+    );
+}
