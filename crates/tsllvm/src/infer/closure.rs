@@ -517,6 +517,7 @@ impl<'a> Infer<'a> {
         // builder is what makes it true here.
         let mut binds: Vec<Ty> = Vec::new();
         for (i, p) in params.items.iter().enumerate() {
+            let mut from_default = false;
             let t = match &p.type_annotation {
                 // Inside a generic function's instance, the position says
                 // what the parameter is more exactly than the annotation
@@ -545,6 +546,12 @@ impl<'a> Infer<'a> {
                     Some(t) => t,
                     None => match forwarded(params, &body) {
                         Some(declared) => declared.get(i).cloned().unwrap_or(Ty::Unknown),
+                        // `(n = 1) =>` is a `number`, as `function f(n = 1)`
+                        // is: the default's type, widened, typed once below.
+                        None if p.initializer.is_some() => {
+                            from_default = true;
+                            Ty::Unknown
+                        }
                         None => {
                             self.err(p.span, "cannot infer this parameter's type; annotate it");
                             Ty::Error
@@ -562,8 +569,13 @@ impl<'a> Infer<'a> {
                     // outside the body and built inside it: a module-scope
                     // name it reads is read from a lifted body and so needs a
                     // global slot, exactly as a named function's default does.
-                    let got = self.in_body_elsewhere(init, Some(&t));
-                    self.check_assign(init.span(), &got, &t);
+                    let t = if from_default {
+                        self.in_body_elsewhere(init, None).widen_lits()
+                    } else {
+                        let got = self.in_body_elsewhere(init, Some(&t));
+                        self.check_assign(init.span(), &got, &t);
+                        t
+                    };
                     binds.push(t.clone().without_undef());
                     // And the absence goes into the ABI, which is the half the
                     // comment above promises and only the hint used to supply.
