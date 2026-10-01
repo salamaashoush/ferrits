@@ -1396,6 +1396,11 @@ impl<'a> Infer<'a> {
                         // the same way. It is what makes a variable given a
                         // value on the branch where it had none readable after
                         // the branch rejoins.
+                        // The expression is worth what was stored, which `tsc`
+                        // types as the right side: `set(k, (v = f()))` hands
+                        // over a `string` where `v` may also be absent.
+                        let worth = (target.is_opt() && !got.is_opt() && got.widen_lits() == *target.inner())
+                            .then(|| target.inner().clone());
                         match self.assign_key(&a.left) {
                             Some(key) => {
                                 self.clear_path(&key);
@@ -1407,6 +1412,9 @@ impl<'a> Infer<'a> {
                                 self.narrowed.insert(key, held);
                             }
                             None => self.clear_target(&a.left),
+                        }
+                        if let Some(worth) = worth {
+                            return worth;
                         }
                     }
                     // Every arithmetic and bitwise operator the binary form
@@ -1485,6 +1493,18 @@ impl<'a> Infer<'a> {
                                 Some(t) => { self.narrowed.insert(k, t); }
                                 None => { self.narrowed.remove(&k); }
                             }
+                        }
+                        // What is stored has to fit the target as declared:
+                        // `text ??= await read()` where `read` may answer
+                        // nothing leaves `text` possibly absent, which is a
+                        // narrowing not taken rather than an error.
+                        let stored_may_be_absent = a.operator == AssignmentOperator::LogicalNullish
+                            && got.is_opt()
+                            && target.is_opt();
+                        if stored_may_be_absent {
+                            self.check(a.right.span(), &got, &target);
+                            self.clear_target(&a.left);
+                            return target;
                         }
                         self.check(a.right.span(), &got, &want);
                         self.clear_target(&a.left);
@@ -1796,8 +1816,11 @@ impl<'a> Infer<'a> {
                     Some(Ty::Dict(_)) => None,
                     _ => o.properties.iter().find_map(|prop| {
                         let ObjectPropertyKind::SpreadProperty(sp) = prop else { return None };
-                        match self.tc_expr(&sp.argument, None).inner() {
-                            Ty::Dict(v) => Some(Ty::Dict(v.clone())),
+                        match self.spread_source(&sp.argument) {
+                            (t, false) => match t.inner() {
+                                Ty::Dict(v) => Some(Ty::Dict(v.clone())),
+                                _ => None,
+                            },
                             _ => None,
                         }
                     }),
@@ -1855,7 +1878,10 @@ impl<'a> Infer<'a> {
                 // this the fields get no hint at all, so `status: "fulfilled"`
                 // stays a `string` and the literal matches no member.
                 let want_shape = match hint.map(|h| h.inner()) {
-                    Some(Ty::Shape(i)) => Some(*i),
+                    // An interface of methods is a view, and a literal built
+                    // for one is built at its layout: its members are what
+                    // types each property, `update(chunk) {}` included.
+                    Some(Ty::Shape(i) | Ty::Iface(i)) => Some(*i),
                     Some(Ty::Union(u)) => {
                         let info = self.a.unions[*u as usize].clone();
                         let written = object_literal_str(o, &info.tag);
@@ -1908,7 +1934,10 @@ impl<'a> Infer<'a> {
                     // which is the order the standard gives.
                     let ObjectPropertyKind::ObjectProperty(pr) = prop else {
                         let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
-                        let from = self.tc_expr(&sp.argument, None);
+                        let (from, conditional) = self.spread_source(&sp.argument);
+                        if conditional {
+                            self.a.conditional_spreads.insert(sp.argument.node_id());
+                        }
                         spread_types.push((at_prop, from.clone()));
                         if let Ty::Class(name) = from.inner() {
                             self.a.observed_class_properties.insert(name.clone());
@@ -1932,6 +1961,10 @@ impl<'a> Infer<'a> {
                             continue;
                         }
                         for mut f in order {
+                            if conditional {
+                                f.optional = true;
+                                f.ty = f.ty.opt();
+                            }
                             // A property the position declares is held at
                             // the declared type, as a written one is: the
                             // source's own layout for it may be another, and
@@ -1943,6 +1976,18 @@ impl<'a> Infer<'a> {
                                 f.ty = declared;
                             }
                             match fields.iter_mut().find(|g| g.name == f.name) {
+                                Some(g) if conditional && g.ty != f.ty => {
+                                    self.err(
+                                        sp.span,
+                                        format!(
+                                            "`{}` is `{}` before this spread and `{}` in it, and a spread \
+                                             that may not happen leaves either",
+                                            f.name,
+                                            self.a.show(&g.ty),
+                                            self.a.show(&f.ty)
+                                        ),
+                                    );
+                                }
                                 Some(g) => {
                                     g.ty = f.ty.clone();
                                     g.optional &= f.optional;
@@ -2157,6 +2202,27 @@ impl<'a> Infer<'a> {
                 Ty::Error
             }
         }
+    }
+
+    /// What a spread hands over, and whether it may hand over nothing: a
+    /// falsy or nullish value spreads nothing, so `a && { x }` and a value
+    /// that may be absent each hand over their layout's properties as ones
+    /// the literal may not have.
+    fn spread_source(&mut self, arg: &'a Expression<'a>) -> (Ty, bool) {
+        if let Expression::LogicalExpression(l) = arg.without_parentheses()
+            && l.operator == LogicalOperator::And
+        {
+            self.tc_expr(&l.left, None);
+            let saved = self.narrow(&l.left, true);
+            let b = self.tc_expr(&l.right, None);
+            self.unnarrow(saved);
+            return (b, true);
+        }
+        let t = self.tc_expr(arg, None);
+        if t.is_opt() && self.a.enumerable_fields(t.inner()).is_some() {
+            return (t.inner().clone(), true);
+        }
+        (t, false)
     }
 
     /// Two object literals as the arms of a conditional, each writing

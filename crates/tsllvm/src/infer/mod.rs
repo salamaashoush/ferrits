@@ -2184,6 +2184,10 @@ pub struct Analysis {
     /// which is the type `tsc`'s literal normalisation gives the union. No
     /// object is built for the `{}`.
     pub empty_fallback: HashSet<NodeId>,
+    /// `...(a && { x })` and `...(maybe)`: a spread of what may be falsy or
+    /// nullish, which spreads nothing then. The literal's fields from it are
+    /// optional, and the builder copies them only where the value is there.
+    pub conditional_spreads: HashSet<NodeId>,
     /// What each `Intl` construction resolved its options to, and which one a
     /// `resolvedOptions()` belongs to.
     ///
