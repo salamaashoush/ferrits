@@ -223,12 +223,38 @@ impl<'a> Infer<'a> {
                 return Some(p);
             }
         }
+        // `getTypeWithFacts(t, Truthy)` and `Falsy` over a union's members:
+        // `false | Module` is the module where the test passed, and an
+        // object is never what failed one.
+        if matches!(t.inner(), Ty::Sum(_))
+            && let Some(n) = self.by_truth_facts(t, assume)
+        {
+            return Some(if assume { self.by_nullish(&n, Nullish::BOTH, true, false).unwrap_or(n) } else { n });
+        }
         // A failed truth test can still be zero, false or an empty string, so
         // only the branch that passed says the value is there.
         if !assume {
             return None;
         }
         self.by_nullish(t, Nullish::BOTH, true, false)
+    }
+
+    /// The members of a tagged union a truth test rules out: those never
+    /// truthy where it passed, those never falsy where it failed. Each
+    /// member is kept whole, so `boolean` stays `boolean` and not `true`.
+    fn by_truth_facts(&mut self, t: &Ty, assume: bool) -> Option<Ty> {
+        let members = self.a.tagged_members(t.inner())?;
+        let mut gone = Vec::new();
+        for m in members {
+            let possible = if assume { self.truthy_part(&m).is_some() } else { self.falsy_part(&m).is_some() };
+            if !possible && !matches!(m, Ty::Null | Ty::Undef) {
+                gone.push(m);
+            }
+        }
+        if gone.is_empty() {
+            return None;
+        }
+        self.by_shape(t, false, |m| gone.contains(m))
     }
 
     /// `remove` ruled out of `t` on the branch where the value is there

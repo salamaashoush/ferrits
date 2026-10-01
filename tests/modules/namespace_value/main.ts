@@ -30,3 +30,13 @@ console.log((await reader("x")).name, reads.size, (await reader("x")).name, read
 
 const maybe = await import("./dep.ts").catch(() => undefined);
 console.log(maybe ? maybe.twice(1) : -1);
+
+const WIN = process.platform === "win32";
+async function choose(): Promise<number> {
+  const here = !WIN && (await import("./dep.ts"));
+  if (here) return here.twice(2);
+  const there = WIN && (await import("./dep.ts"));
+  const n = there && there.twice(3);
+  return n ? n : 0;
+}
+console.log(await choose(), await import("./dep.ts").then(({ twice }) => twice(5)));

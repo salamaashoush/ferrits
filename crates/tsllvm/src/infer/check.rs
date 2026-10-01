@@ -2086,8 +2086,11 @@ impl<'a> Infer<'a> {
                         self.err(prop.span, format!("a member of `{shown}` is taken out by its name, to a name"));
                         continue;
                     };
-                    if mutable {
-                        self.err(prop.span, format!("`{}` is a member of `{shown}`, which a `const` takes out", id.name));
+                    // Taken out it is an import, which nothing can assign:
+                    // a parameter or a `let` is one as long as nothing does.
+                    let written = id.symbol_id.get().is_none_or(|s| self.sem().scoping().symbol_is_mutated(s));
+                    if mutable && written {
+                        self.err(prop.span, format!("`{}` is a member of `{shown}`, and a name it is taken out to is not assigned", id.name));
                         continue;
                     }
                     self.bind_import(m, &name, id.name.as_str(), id, prop.span, false);

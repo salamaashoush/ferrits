@@ -4383,7 +4383,7 @@ impl<'a> Builder<'a> {
             self.start(b);
             let v = if matches!(
                 m,
-                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::Bool | Ty::BoolLit(_)
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_)
             ) {
                 // The cell holds all sixty-four bits whatever representation a
                 // `number` has elsewhere in the program.

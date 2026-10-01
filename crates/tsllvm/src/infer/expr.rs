@@ -4449,7 +4449,10 @@ impl<'a> Infer<'a> {
             Ty::BoolLit(false) => Some(t.clone()),
             Ty::BoolLit(true) => None,
             Ty::Null | Ty::Undef | Ty::Never => Some(t.clone()),
-            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num => Some(t.clone()),
+            Ty::StrLit(s) if !s.is_empty() => None,
+            Ty::StrSet(v) if v.iter().all(|s| !s.is_empty()) => None,
+            Ty::NumSet(v) if v.iter().all(|n| *n != 0) => None,
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) => Some(t.clone()),
             // What may be absent is falsy exactly where it is, plus whatever
             // the payload's own falsy half is.
             Ty::Opt(inner, n) => Some(match self.falsy_part(inner) {
@@ -4521,6 +4524,9 @@ impl<'a> Infer<'a> {
             Ty::BoolLit(true) => Some(t.clone()),
             Ty::BoolLit(false) => None,
             Ty::Null | Ty::Undef | Ty::Never | Ty::Void => None,
+            Ty::StrLit(s) if s.is_empty() => None,
+            Ty::StrSet(v) if v.iter().all(|s| s.is_empty()) => None,
+            Ty::NumSet(v) if v.iter().all(|n| *n == 0) => None,
             Ty::Opt(inner, _) => self.truthy_part(inner),
             Ty::Sum(_) => self.tagged_half(t, true),
             _ => Some(t.clone()),
