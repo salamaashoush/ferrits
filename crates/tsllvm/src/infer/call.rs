@@ -4762,9 +4762,16 @@ impl<'a> Infer<'a> {
                             // range rather than a map.
                             _ => Ty::Undef,
                         };
+                        // What the map answers is the element the position
+                        // wants, where it says: `const bins: Bin[] =
+                        // Array.from({ length }, () => ({ data: [] }))`.
+                        let answer = match hint.map(Ty::inner) {
+                            Some(Ty::Array(x)) => (**x).clone(),
+                            _ => Ty::Never,
+                        };
                         let want = Ty::Fn(Box::new(crate::ty::FnTy::new(
                             vec![value, Ty::Num],
-                            Ty::Never,
+                            answer,
                         )));
                         let got = self.tc_expr(cb, Some(&want));
                         let Ty::Fn(f) = got.inner() else {
@@ -5306,7 +5313,11 @@ impl<'a> Infer<'a> {
                 // either, so the handler's type is half of it rather
                 // than something the promise's type constrains.
                 let reason = self.catch_reason(e);
-                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![reason], Ty::Never)));
+                // An array the promise settles with is what an empty one the
+                // handler answers is read as: `readdir(d).catch(() => [])`,
+                // where `tsc` has `never[]` and the union is the array.
+                let answer = if matches!(value.inner(), Ty::Array(_)) { value.clone() } else { Ty::Never };
+                let cb = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![reason], answer)));
                 let got = self.tc_expr(e, Some(&cb));
                 let Ty::Fn(f) = got.inner() else {
                     self.err(e.span(), format!("`catch` takes a function, found `{}`", self.a.show(&got)));
