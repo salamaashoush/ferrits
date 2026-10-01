@@ -166,8 +166,9 @@ impl Checker<'_> {
             match kind {
                 K::TSConditionalType(c) => out.extend(self.infer_type_parameters(decl.file, c)),
                 K::TSMappedType(m) => {
-                    let mapped = self.type_from_mapped_type_node(decl.file, m);
-                    out.push(self.type_parameter_from_mapped_type(mapped));
+                    if let Some(sym) = self.binding_symbol(decl.file, &m.key) {
+                        out.push(self.declared_type_of_type_parameter(sym));
+                    }
                 }
                 _ => {}
             }

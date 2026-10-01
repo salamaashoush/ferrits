@@ -29,6 +29,17 @@ impl Checker<'_> {
         match self.kind(d) {
             AstKind::BindingIdentifier(id) => {
                 let s = self.binding_symbol(f, id)?;
+                // `isTypeDeclarationName`: a class declaration's, an
+                // interface's, an alias's or an enum's name is the type it
+                // declares.
+                let type_declaration = match self.sem(f).nodes().kind(parent) {
+                    AstKind::Class(c) => c.r#type == oxc_ast::ast::ClassType::ClassDeclaration,
+                    AstKind::TSInterfaceDeclaration(_) | AstKind::TSTypeAliasDeclaration(_) | AstKind::TSEnumDeclaration(_) | AstKind::TSTypeParameter(_) => true,
+                    _ => false,
+                };
+                if type_declaration {
+                    return Some(self.get_declared_type_of_symbol(s));
+                }
                 return Some(self.get_type_of_symbol(s));
             }
             AstKind::IdentifierReference(id) => {

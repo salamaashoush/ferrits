@@ -710,12 +710,33 @@ impl<'a> Checker<'a> {
             }
             _ => {}
         }
-        let (f, decl) = self.type_parameter_declaration(tp)?;
-        let c = self.get_type_from_type_node(f, decl.constraint.as_ref()?);
+        let c = match self.type_parameter_declaration(tp) {
+            Some((f, decl)) => {
+                let c = self.get_type_from_type_node(f, decl.constraint.as_ref()?);
+                if self.flags(c).intersects(TypeFlags::ANY) && c != self.error { self.unknown } else { c }
+            }
+            None => {
+                // A mapped type's key, whose constraint is the type it ranges
+                // over; `any` there ranges over every key.
+                let (f, mapped) = self.mapped_type_of_key(tp)?;
+                let c = self.get_type_from_type_node(f, &mapped.constraint);
+                if self.flags(c).intersects(TypeFlags::ANY) && c != self.error { self.string_number_symbol } else { c }
+            }
+        };
         if let TypeData::TypeParameter { constraint, .. } = &mut self.types[tp.0 as usize].data {
             *constraint = Some(c);
         }
         Some(c)
+    }
+
+    /// The mapped type a type parameter is the key of.
+    fn mapped_type_of_key(&self, tp: TypeId) -> Option<(FileId, &'a TSMappedType<'a>)> {
+        let sym = self.ty(tp).symbol?;
+        let d = *self.symbols.get(sym).declarations.first()?;
+        match self.sem(d.file).nodes().parent_kind(d.node) {
+            AstKind::TSMappedType(m) => Some((d.file, m)),
+            _ => None,
+        }
     }
 
     pub fn default_of_type_parameter(&mut self, tp: TypeId) -> Option<TypeId> {

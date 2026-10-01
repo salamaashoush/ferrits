@@ -219,18 +219,24 @@ impl Checker<'_> {
                     return if readonly { format!("readonly {s}") } else { s };
                 }
                 let name = ty.symbol.map(|s| self.qualified_name(s)).unwrap_or_default();
-                let params = self.interface_type_parameters(*target);
-                // Arguments that are the target's own parameters print as the
-                // bare name, the declared type seen from inside.
-                if args.is_empty() || args == &params {
+                let arity = self.interface_type_parameters(*target).len().min(args.len());
+                if arity == 0 {
                     return name;
                 }
-                let text: Vec<String> = args.iter().map(|a| self.print(*a, Ctx::Top, seen)).collect();
+                let text: Vec<String> = args[..arity].iter().map(|a| self.print(*a, Ctx::Top, seen)).collect();
                 format!("{name}<{}>", text.join(", "))
             }
-            ObjectKind::Interface { .. } | ObjectKind::TupleTarget { .. } => {
-                ty.symbol.map(|s| self.qualified_name(s)).unwrap_or_default()
+            ObjectKind::Interface { local_type_parameters, .. } => {
+                // A generic class or interface is a reference to itself over
+                // its own type parameters.
+                let name = ty.symbol.map(|s| self.qualified_name(s)).unwrap_or_default();
+                if local_type_parameters.is_empty() {
+                    return name;
+                }
+                let text: Vec<String> = local_type_parameters.clone().iter().map(|a| self.print(*a, Ctx::Top, seen)).collect();
+                format!("{name}<{}>", text.join(", "))
             }
+            ObjectKind::TupleTarget { .. } => ty.symbol.map(|s| self.qualified_name(s)).unwrap_or_default(),
             ObjectKind::Anonymous { .. } => {
                 if let Some(s) = ty.symbol {
                     let sym = self.symbols.get(s);

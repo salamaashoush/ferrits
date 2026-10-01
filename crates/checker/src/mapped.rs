@@ -66,15 +66,6 @@ impl<'a> Checker<'a> {
             Some(sym) => self.declared_type_of_type_parameter(sym),
             None => self.error,
         };
-        if let TypeData::TypeParameter { constraint, .. } = &self.ty(tp).data
-            && constraint.is_none()
-        {
-            let c = self.get_type_from_type_node(f, &node.constraint);
-            let c = if self.flags(c).intersects(TypeFlags::ANY) && c != self.error { self.string_number_symbol } else { c };
-            if let TypeData::TypeParameter { constraint, .. } = &mut self.types[tp.0 as usize].data {
-                *constraint = Some(c);
-            }
-        }
         self.mapped_links(t).type_parameter = Some(tp);
         tp
     }
