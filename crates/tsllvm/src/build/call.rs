@@ -1546,10 +1546,21 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// `String.raw`, where `String` is the global.
+    fn is_string_raw(&self, tag: &Expression<'a>) -> bool {
+        matches!(tag.without_parentheses(), Expression::StaticMemberExpression(m)
+            if m.property.name == "raw"
+                && matches!(&m.object, Expression::Identifier(id)
+                    if id.name == "String" && self.sym_of_ref(id).is_none()))
+    }
+
     /// A call into one of the `node:` modules. The table in `modules.rs` says
     /// which helper it becomes and how the arguments line up, so nothing about
     /// the shape of a built-in is written down twice.
     pub(in crate::build) fn tagged(&mut self, t: &'a TaggedTemplateExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        if self.is_string_raw(&t.tag) {
+            return self.template_text(&t.quasi, true);
+        }
         let Expression::Identifier(id) = &t.tag else {
             return err(self.file, t.span, "a template tag has to be a named function");
         };

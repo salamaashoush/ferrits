@@ -3136,6 +3136,21 @@ impl<'a> Infer<'a> {
     }
 
     fn tc_tagged(&mut self, t: &'a TaggedTemplateExpression<'a>) -> Ty {
+        // `String.raw`, the pieces as written with the values between them.
+        if let Expression::StaticMemberExpression(m) = t.tag.without_parentheses()
+            && m.property.name == "raw"
+            && let Expression::Identifier(id) = &m.object
+            && id.name == "String"
+            && self.sym_of(id).is_none()
+        {
+            for e in &t.quasi.expressions {
+                let ty = self.tc_expr(e, None);
+                if matches!(ty, Ty::Void) {
+                    self.err(e.span(), format!("cannot interpolate a `{}`", self.a.show(&ty)));
+                }
+            }
+            return Ty::Str;
+        }
         let Expression::Identifier(id) = &t.tag else {
             self.err(t.span, "a template tag has to be a named function");
             return Ty::Str;

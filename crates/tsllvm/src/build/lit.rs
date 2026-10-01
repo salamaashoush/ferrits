@@ -1338,11 +1338,24 @@ impl<'a> Builder<'a> {
     /// A template literal is a left-to-right fold of concatenations, with each
     /// interpolation converted by what it is.
     pub(in crate::build) fn template(&mut self, t: &'a TemplateLiteral<'a>) -> R<(RValue, Ty, Repr)> {
+        self.template_text(t, false)
+    }
+
+    /// The same over each piece's text as written, which is `String.raw`.
+    pub(in crate::build) fn template_text(
+        &mut self,
+        t: &'a TemplateLiteral<'a>,
+        written: bool,
+    ) -> R<(RValue, Ty, Repr)> {
         let mut parts: Vec<Operand> = Vec::new();
         let mut exprs = t.expressions.iter();
         let mut seen = 0usize;
         for (i, q) in t.quasis.iter().enumerate() {
-            let raw = q.value.cooked.as_ref().map(|c| c.to_string()).unwrap_or_default();
+            let raw = if written {
+                q.value.raw.to_string()
+            } else {
+                q.value.cooked.as_ref().map(|c| c.to_string()).unwrap_or_default()
+            };
             if !raw.is_empty() || (i == 0 && t.quasis.len() == 1) {
                 let s = self.intern(&raw);
                 parts.push(Operand::Const(Const::Str(s)));
