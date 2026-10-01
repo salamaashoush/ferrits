@@ -27,14 +27,14 @@ rust-version = "1.98"
 publish = false
 
 [workspace.dependencies]
-oxc_allocator = "=0.147.0"
-oxc_ast = "=0.147.0"
-oxc_ast_visit = "=0.147.0"
-oxc_parser = "=0.147.0"
-oxc_regular_expression = "=0.147.0"
-oxc_semantic = "=0.147.0"
-oxc_span = "=0.147.0"
-oxc_syntax = "=0.147.0"
+oxc_allocator = "=0.152.0"
+oxc_ast = "=0.152.0"
+oxc_ast_visit = "=0.152.0"
+oxc_parser = "=0.152.0"
+oxc_regular_expression = "=0.152.0"
+oxc_semantic = "=0.152.0"
+oxc_span = "=0.152.0"
+oxc_syntax = "=0.152.0"
 # Node and TypeScript module resolution, which is a specification rather than
 # an algorithm anyone should transcribe twice. It shares the organisation's
 # name and none of its crates, so it is not held to the pin above.
