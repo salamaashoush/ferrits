@@ -87,7 +87,8 @@ fn run(repo: &Path, rest: &[String]) -> bool {
                 let checker_options = checker::Options {
                     no_unchecked_indexed_access: opts.get("nouncheckedindexedaccess").is_some_and(|v| v == "true"),
                 };
-                run_case(&libs, &name, &text, &expected, checker_options, &mut tally, &mut report);
+                let lib_files = libs.for_case(&opts);
+                run_case(&lib_files, &name, &text, &expected, checker_options, &mut tally, &mut report);
             }
         }
     }
@@ -168,23 +169,38 @@ fn options(text: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// The default library, parsed once and shared by every case.
+/// The default library files, each parsed once and shared by every case
+/// that names it.
 struct Libs {
-    files: Vec<(String, &'static Program<'static>, &'static Semantic<'static>)>,
+    alloc: &'static Allocator,
+    parsed: std::cell::RefCell<std::collections::HashMap<&'static str, (&'static Program<'static>, &'static Semantic<'static>)>>,
 }
 
 impl Libs {
     fn load() -> Self {
-        let alloc: &'static Allocator = Box::leak(Box::default());
-        let mut files = Vec::new();
-        for (name, text) in checker::lib_closure("es2024") {
-            let program = Parser::new(alloc, text, SourceType::d_ts()).parse().program;
-            let program: &'static Program<'static> = alloc.alloc(program);
-            let semantic: &'static Semantic<'static> =
-                Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
-            files.push((format!("lib.{name}.d.ts"), program, semantic));
+        Libs { alloc: Box::leak(Box::default()), parsed: std::cell::RefCell::default() }
+    }
+
+    /// The files a case is checked against, from its `@target` and `@lib`.
+    fn for_case(&self, opts: &BTreeMap<String, String>) -> Vec<(String, &'static Program<'static>, &'static Semantic<'static>)> {
+        let libs: Vec<String> = opts
+            .get("lib")
+            .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        let target = opts.get("target").map(String::as_str);
+        let mut out = Vec::new();
+        for (name, text) in checker::default_libs(target, &libs) {
+            let mut parsed = self.parsed.borrow_mut();
+            let (p, s) = *parsed.entry(name).or_insert_with(|| {
+                let program = Parser::new(self.alloc, text, SourceType::d_ts()).parse().program;
+                let program: &'static Program<'static> = self.alloc.alloc(program);
+                let semantic: &'static Semantic<'static> =
+                    Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
+                (program, semantic)
+            });
+            out.push((format!("lib.{name}.d.ts"), p, s));
         }
-        Libs { files }
+        out
     }
 }
 
@@ -210,7 +226,7 @@ fn parse_baseline(text: &str) -> Vec<Entry> {
     out
 }
 
-fn run_case(libs: &Libs, name: &str, text: &str, expected: &str, opts: checker::Options, tally: &mut Tally, report: &mut String) {
+fn run_case(libs: &[(String, &'static Program<'static>, &'static Semantic<'static>)], name: &str, text: &str, expected: &str, opts: checker::Options, tally: &mut Tally, report: &mut String) {
     if std::env::var_os("TSCBASE_TRACE").is_some() {
         eprintln!("{name}");
     }
@@ -219,7 +235,6 @@ fn run_case(libs: &Libs, name: &str, text: &str, expected: &str, opts: checker::
     let program = Parser::new(&alloc, text, SourceType::ts()).parse().program;
     let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
     let mut files: Vec<checker::SourceFile<'_>> = libs
-        .files
         .iter()
         .map(|(n, p, s)| checker::SourceFile { name: n.clone(), program: p, semantic: s })
         .collect();

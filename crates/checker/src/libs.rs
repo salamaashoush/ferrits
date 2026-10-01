@@ -33,3 +33,33 @@ fn visit(name: &str, seen: &mut Vec<String>, out: &mut Vec<(&'static str, &'stat
     }
     out.push((short, text));
 }
+
+/// The library a program is checked against: each `@lib` named, or the
+/// full default of its target (`GetDefaultLibFileName`), ES2025's when it
+/// names none.
+pub fn default_libs(target: Option<&str>, libs: &[String]) -> Vec<(&'static str, &'static str)> {
+    let alias = |n: &str| match n {
+        "es6" => "es2015".to_string(),
+        "es7" => "es2016".to_string(),
+        other => other.to_string(),
+    };
+    if !libs.is_empty() {
+        let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+        for l in libs {
+            for f in closure(&alias(&l.to_ascii_lowercase())) {
+                if !out.iter().any(|(n, _)| *n == f.0) {
+                    out.push(f);
+                }
+            }
+        }
+        return out;
+    }
+    let entry = match target.map(str::to_ascii_lowercase).as_deref() {
+        Some("es3" | "es5") => "lib".to_string(),
+        Some("es6" | "es2015") => "es6".to_string(),
+        Some("esnext") => "esnext.full".to_string(),
+        Some(t) if t.starts_with("es20") => format!("{t}.full"),
+        _ => "es2025.full".to_string(),
+    };
+    closure(&entry)
+}

@@ -33,7 +33,7 @@ mod symbol;
 mod types;
 
 pub use binder::SourceFile;
-pub use libs::{closure as lib_closure, lib};
+pub use libs::{closure as lib_closure, default_libs, lib};
 pub use checker::{Checker, Diagnostic, Options};
 pub use relater::Relation;
 pub use symbol::{Decl, FileId, Symbol, SymbolFlags, SymbolId};

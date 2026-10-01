@@ -20,6 +20,21 @@ enum Ctx {
 }
 
 impl Checker<'_> {
+    /// A symbol's name as a type prints it: qualified by the namespaces it
+    /// was declared in (`symbolToString` from outside them).
+    pub fn qualified_name(&self, s: SymbolId) -> String {
+        let sym = self.symbols.get(s);
+        match sym.parent {
+            Some(p)
+                if self.symbols.get(p).flags.intersects(SymbolFlags::MODULE)
+                    && !self.symbols.get(p).name.starts_with('"') =>
+            {
+                format!("{}.{}", self.qualified_name(p), sym.name)
+            }
+            _ => sym.name.clone(),
+        }
+    }
+
     pub fn type_to_string(&mut self, t: TypeId) -> String {
         let mut seen = Vec::new();
         self.print(t, Ctx::Top, &mut seen)
@@ -28,7 +43,7 @@ impl Checker<'_> {
     fn print(&mut self, t: TypeId, ctx: Ctx, seen: &mut Vec<TypeId>) -> String {
         let ty = self.ty(t).clone();
         if let Some(alias) = &ty.alias {
-            let name = self.symbols.get(alias.symbol).name.clone();
+            let name = self.qualified_name(alias.symbol);
             if alias.args.is_empty() {
                 return name;
             }
@@ -129,7 +144,7 @@ impl Checker<'_> {
                     let s = format!("{}[]", self.print(e, Ctx::Element, seen));
                     return if readonly { format!("readonly {s}") } else { s };
                 }
-                let name = ty.symbol.map(|s| self.symbols.get(s).name.clone()).unwrap_or_default();
+                let name = ty.symbol.map(|s| self.qualified_name(s)).unwrap_or_default();
                 let params = self.interface_type_parameters(*target);
                 // Arguments that are the target's own parameters print as the
                 // bare name, the declared type seen from inside.
@@ -140,16 +155,13 @@ impl Checker<'_> {
                 format!("{name}<{}>", text.join(", "))
             }
             ObjectKind::Interface { .. } | ObjectKind::TupleTarget { .. } => {
-                ty.symbol.map(|s| self.symbols.get(s).name.clone()).unwrap_or_default()
+                ty.symbol.map(|s| self.qualified_name(s)).unwrap_or_default()
             }
             ObjectKind::Anonymous { .. } => {
                 if let Some(s) = ty.symbol {
                     let sym = self.symbols.get(s);
-                    if sym.flags.intersects(SymbolFlags::CLASS) {
-                        return format!("typeof {}", sym.name);
-                    }
-                    if sym.flags.intersects(SymbolFlags::ENUM | SymbolFlags::VALUE_MODULE) {
-                        return format!("typeof {}", sym.name);
+                    if sym.flags.intersects(SymbolFlags::CLASS | SymbolFlags::ENUM | SymbolFlags::VALUE_MODULE) {
+                        return format!("typeof {}", self.qualified_name(s));
                     }
                 }
                 if seen.contains(&t) {

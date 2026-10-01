@@ -16,7 +16,8 @@ fn main() {
     names.sort();
     let mut out = String::from("pub static LIBS: &[(&str, &str)] = &[\n");
     for n in names {
-        let short = n.trim_start_matches("lib.").trim_end_matches(".d.ts");
+        // `lib.d.ts` is the ES5 default with the DOM, named `lib` here.
+        let short = if n == "lib.d.ts" { "lib" } else { n.trim_start_matches("lib.").trim_end_matches(".d.ts") };
         writeln!(out, "    ({short:?}, include_str!({:?})),", dir.join(&n).display().to_string()).expect("writing to a string");
     }
     out.push_str("];\n");

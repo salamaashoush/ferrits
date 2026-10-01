@@ -145,7 +145,7 @@ pub fn bind(files: &[SourceFile<'_>]) -> Symbols {
         bind_locals(&mut s, i as FileId, file);
     }
     for (i, file) in files.iter().enumerate() {
-        let mut members = Members { s: &mut s, file: i as FileId };
+        let mut members = Members { s: &mut s, file: i as FileId, ambient_file: file.name.ends_with(".d.ts") };
         oxc_ast_visit::Visit::visit_program(&mut members, file.program);
         bind_exports(&mut s, i as FileId, file);
     }
@@ -285,6 +285,8 @@ pub fn number_name(v: f64) -> String {
 struct Members<'s> {
     s: &'s mut Symbols,
     file: FileId,
+    /// A declaration file, where every namespace is ambient.
+    ambient_file: bool,
 }
 
 impl<'a> Members<'_> {
@@ -446,14 +448,24 @@ impl<'a> oxc_ast_visit::Visit<'a> for Members<'_> {
         if let Some(owner) = self.owner_of(it.node_id())
             && let TSNamespaceDeclarationBody::TSModuleBlock(block) = &it.body
         {
+            // In an ambient namespace every declaration is exported.
+            let ambient = it.declare || self.ambient_file;
             for stmt in &block.body {
-                let Statement::ExportDeclaration(e) = stmt else { continue };
-                for id in declared_bindings(&e.declaration) {
+                let declaration = match stmt {
+                    Statement::ExportDeclaration(e) => &e.declaration,
+                    other if ambient => match other.as_declaration() {
+                        Some(d) => d,
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                for id in declared_bindings(declaration) {
                     let Some(local) = id.symbol_id.get() else { continue };
                     let sym = self.s.locals[self.file as usize][local.index()];
                     if let Some(t) = self.s.get_mut(owner).exports.as_mut() {
                         t.insert(id.name.to_string(), sym);
                     }
+                    self.s.get_mut(sym).parent = Some(owner);
                 }
             }
         }
