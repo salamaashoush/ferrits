@@ -1,0 +1,252 @@
+//! `checkSourceFile` and `checkSourceElement`: every statement of a file
+//! checked once, which checks every expression in it and leaves its type
+//! where `getTypeAtLocation` reads it.
+
+use oxc_ast::ast::*;
+
+use crate::checker::Checker;
+use crate::symbol::FileId;
+
+impl<'a> Checker<'a> {
+    pub fn check_source_file(&mut self, f: FileId) {
+        if !self.checked_files.insert(f) {
+            return;
+        }
+        let program: &'a Program<'a> = self.files[f as usize].program;
+        self.check_statements(f, &program.body);
+        while let Some(d) = self.deferred.pop() {
+            self.check_function_expression_body(d);
+        }
+    }
+
+    fn check_statements(&mut self, f: FileId, list: &'a [Statement<'a>]) {
+        for s in list {
+            self.check_statement(f, s);
+        }
+    }
+
+    pub(crate) fn check_statement_in_body(&mut self, f: FileId, s: &'a Statement<'a>) {
+        self.check_statement(f, s);
+    }
+
+    fn check_statement(&mut self, f: FileId, s: &'a Statement<'a>) {
+        match s {
+            Statement::ExpressionStatement(e) => {
+                self.check_expression_cached(f, &e.expression);
+            }
+            Statement::BlockStatement(b) => self.check_statements(f, &b.body),
+            Statement::ReturnStatement(r) => {
+                if let Some(e) = &r.argument {
+                    self.check_expression_cached(f, e);
+                }
+            }
+            Statement::IfStatement(i) => {
+                self.check_expression_cached(f, &i.test);
+                self.check_statement(f, &i.consequent);
+                if let Some(a) = &i.alternate {
+                    self.check_statement(f, a);
+                }
+            }
+            Statement::ForStatement(x) => {
+                if let Some(init) = &x.init {
+                    match init {
+                        ForStatementInit::VariableDeclaration(v) => self.check_variable_declaration(f, v),
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                self.check_expression_cached(f, e);
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = &x.test {
+                    self.check_expression_cached(f, t);
+                }
+                if let Some(u) = &x.update {
+                    self.check_expression_cached(f, u);
+                }
+                self.check_statement(f, &x.body);
+            }
+            Statement::ForInStatement(x) => {
+                self.check_expression_cached(f, &x.right);
+                self.check_for_left(f, &x.left);
+                self.check_statement(f, &x.body);
+            }
+            Statement::ForOfStatement(x) => {
+                self.check_expression_cached(f, &x.right);
+                self.check_for_left(f, &x.left);
+                self.check_statement(f, &x.body);
+            }
+            Statement::WhileStatement(w) => {
+                self.check_expression_cached(f, &w.test);
+                self.check_statement(f, &w.body);
+            }
+            Statement::DoWhileStatement(w) => {
+                self.check_statement(f, &w.body);
+                self.check_expression_cached(f, &w.test);
+            }
+            Statement::ThrowStatement(t) => {
+                self.check_expression_cached(f, &t.argument);
+            }
+            Statement::TryStatement(t) => {
+                self.check_statements(f, &t.block.body);
+                if let Some(h) = &t.handler {
+                    self.check_statements(f, &h.body.body);
+                }
+                if let Some(fin) = &t.finalizer {
+                    self.check_statements(f, &fin.body);
+                }
+            }
+            Statement::SwitchStatement(sw) => {
+                self.check_expression_cached(f, &sw.discriminant);
+                for c in &sw.cases {
+                    if let Some(t) = &c.test {
+                        self.check_expression_cached(f, t);
+                    }
+                    self.check_statements(f, &c.consequent);
+                }
+            }
+            Statement::LabeledStatement(l) => self.check_statement(f, &l.body),
+            Statement::VariableDeclaration(v) => self.check_variable_declaration(f, v),
+            Statement::FunctionDeclaration(func) => self.check_function_body(f, func),
+            Statement::ClassDeclaration(c) => self.check_class(f, c),
+            Statement::ExportDeclaration(e) => self.check_declaration(f, &e.declaration),
+            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(func) => self.check_function_body(f, func),
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => self.check_class(f, c),
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        self.check_expression_cached(f, e);
+                    }
+                }
+            },
+            Statement::TSNamespaceDeclaration(n) => self.check_namespace(f, n),
+            Statement::TSEnumDeclaration(e) => {
+                for m in &e.body.members {
+                    if let Some(init) = &m.initializer {
+                        self.check_expression_cached(f, init);
+                    }
+                }
+            }
+            Statement::TSExportAssignment(e) => {
+                self.check_expression_cached(f, &e.expression);
+            }
+            _ => {}
+        }
+    }
+
+    fn check_namespace(&mut self, f: FileId, n: &'a TSNamespaceDeclaration<'a>) {
+        match &n.body {
+            TSNamespaceDeclarationBody::TSModuleBlock(b) => self.check_statements(f, &b.body),
+            TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => self.check_namespace(f, inner),
+        }
+    }
+
+    fn check_declaration(&mut self, f: FileId, d: &'a Declaration<'a>) {
+        match d {
+            Declaration::VariableDeclaration(v) => self.check_variable_declaration(f, v),
+            Declaration::FunctionDeclaration(func) => self.check_function_body(f, func),
+            Declaration::ClassDeclaration(c) => self.check_class(f, c),
+            Declaration::TSNamespaceDeclaration(n) => self.check_namespace(f, n),
+            _ => {}
+        }
+    }
+
+    fn check_for_left(&mut self, f: FileId, left: &'a ForStatementLeft<'a>) {
+        if let ForStatementLeft::VariableDeclaration(v) = left {
+            for d in &v.declarations {
+                self.check_binding_pattern_defaults(f, &d.id);
+            }
+        }
+    }
+
+    pub(crate) fn check_variable_declaration(&mut self, f: FileId, v: &'a VariableDeclaration<'a>) {
+        for d in &v.declarations {
+            if let Some(init) = &d.init {
+                self.check_expression_cached(f, init);
+            }
+            self.check_binding_pattern_defaults(f, &d.id);
+        }
+    }
+
+    fn check_binding_pattern_defaults(&mut self, f: FileId, p: &'a BindingPattern<'a>) {
+        match p {
+            BindingPattern::AssignmentPattern(a) => {
+                self.check_expression_cached(f, &a.right);
+                self.check_binding_pattern_defaults(f, &a.left);
+            }
+            BindingPattern::ObjectPattern(o) => {
+                for prop in &o.properties {
+                    if prop.computed
+                        && let Some(k) = prop.key.as_expression()
+                    {
+                        self.check_expression_cached(f, k);
+                    }
+                    self.check_binding_pattern_defaults(f, &prop.value);
+                }
+                if let Some(r) = &o.rest {
+                    self.check_binding_pattern_defaults(f, &r.argument);
+                }
+            }
+            BindingPattern::ArrayPattern(a) => {
+                for el in a.elements.iter().flatten() {
+                    self.check_binding_pattern_defaults(f, el);
+                }
+                if let Some(r) = &a.rest {
+                    self.check_binding_pattern_defaults(f, &r.argument);
+                }
+            }
+            BindingPattern::BindingIdentifier(_) => {}
+        }
+    }
+
+    pub(crate) fn check_parameters(&mut self, f: FileId, params: &'a FormalParameters<'a>) {
+        for p in &params.items {
+            if let Some(i) = &p.initializer {
+                self.check_expression_cached(f, i);
+            }
+            self.check_binding_pattern_defaults(f, &p.pattern);
+        }
+    }
+
+    pub(crate) fn check_function_body(&mut self, f: FileId, func: &'a Function<'a>) {
+        self.check_parameters(f, &func.params);
+        if let Some(b) = &func.body {
+            self.check_statements(f, &b.statements);
+        }
+    }
+
+    pub(crate) fn check_class(&mut self, f: FileId, c: &'a Class<'a>) {
+        if let Some(h) = &c.heritage {
+            self.check_expression_cached(f, &h.expression);
+        }
+        for el in &c.body.body {
+            match el {
+                ClassElement::MethodDefinition(m) => {
+                    if m.computed
+                        && let Some(k) = m.key.as_expression()
+                    {
+                        self.check_expression_cached(f, k);
+                    }
+                    self.check_function_body(f, &m.value);
+                }
+                ClassElement::PropertyDefinition(p) => {
+                    if p.computed
+                        && let Some(k) = p.key.as_expression()
+                    {
+                        self.check_expression_cached(f, k);
+                    }
+                    if let Some(v) = &p.value {
+                        self.check_expression_cached(f, v);
+                    }
+                }
+                ClassElement::AccessorProperty(p) => {
+                    if let Some(v) = &p.value {
+                        self.check_expression_cached(f, v);
+                    }
+                }
+                ClassElement::StaticBlock(b) => self.check_statements(f, &b.body),
+                ClassElement::TSIndexSignature(_) => {}
+            }
+        }
+    }
+}

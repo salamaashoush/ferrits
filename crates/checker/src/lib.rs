@@ -13,9 +13,13 @@
 //! `instantiateType`, `relater.rs` `relater.go`, `print.rs` `typeToString`.
 
 mod binder;
+mod call;
+mod check;
 mod checker;
+mod contextual;
 mod declared;
 mod expr;
+mod facts;
 mod flags;
 mod instantiate;
 mod libs;
@@ -30,7 +34,7 @@ mod types;
 
 pub use binder::SourceFile;
 pub use libs::{closure as lib_closure, lib};
-pub use checker::{Checker, Diagnostic};
+pub use checker::{Checker, Diagnostic, Options};
 pub use relater::Relation;
 pub use symbol::{Decl, FileId, Symbol, SymbolFlags, SymbolId};
 pub use types::{TypeFlags, TypeId};

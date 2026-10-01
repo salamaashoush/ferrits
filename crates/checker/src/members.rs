@@ -62,7 +62,7 @@ impl<'a> Checker<'a> {
                 let m = self.mapper(Mapper::Array { sources, targets });
                 self.instantiate_resolved(&declared, m)
             }
-            TypeData::Object(ObjectKind::Anonymous { mapper }) => {
+            TypeData::Object(ObjectKind::Anonymous { mapper, .. }) => {
                 let Some(sym) = ty.symbol else { return Resolved::default() };
                 let flags = self.symbols.get(sym).flags;
                 let base = if flags.intersects(SymbolFlags::TYPE_LITERAL) {
@@ -552,12 +552,15 @@ impl<'a> Checker<'a> {
             AstKind::FormalParameter(p) => {
                 let base = match &p.type_annotation {
                     Some(a) => self.get_type_from_type_node(f, &a.type_annotation),
-                    None => match &p.initializer {
-                        Some(init) => {
-                            let t = self.check_expression_cached(f, init);
-                            self.get_widened_literal_type(t)
-                        }
-                        None => self.any,
+                    None => match self.contextual_parameter_type(d) {
+                        Some(t) => t,
+                        None => match &p.initializer {
+                            Some(init) => {
+                                let t = self.check_expression_cached(f, init);
+                                self.get_widened_literal_type(t)
+                            }
+                            None => self.any,
+                        },
                     },
                 };
                 if p.optional && !base_is_any(self, base) { self.add_optionality(base) } else { base }
@@ -587,10 +590,25 @@ impl<'a> Checker<'a> {
                 Some(r) => self.get_type_from_type_node(f, &r.type_annotation),
                 None => self.any,
             },
-            AstKind::ObjectProperty(p) => {
-                let t = self.check_expression_cached(f, &p.value);
-                self.get_widened_literal_type(t)
+            AstKind::ObjectProperty(p) if p.method || matches!(p.kind, PropertyKind::Get) => {
+                match &p.value {
+                    Expression::FunctionExpression(func) if p.kind == PropertyKind::Get => match &func.return_type {
+                        Some(r) => self.get_type_from_type_node(f, &r.type_annotation),
+                        None => {
+                            let sig = self.signature_of_declaration(Self::decl(f, func.node_id()));
+                            match sig {
+                                Some(sig) => self.return_type_of_signature(sig),
+                                None => self.any,
+                            }
+                        }
+                    },
+                    _ => {
+                        let t = self.check_expression_cached(f, &p.value);
+                        self.get_widened_literal_type(t)
+                    }
+                }
             }
+            AstKind::ObjectProperty(p) => self.check_expression_for_mutable_location(f, &p.value),
             AstKind::CatchParameter(_) => self.unknown,
             _ => self.any,
         }

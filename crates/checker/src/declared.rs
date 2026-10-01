@@ -187,7 +187,7 @@ impl<'a> Checker<'a> {
                     Some(&ft.return_type.type_annotation),
                     false,
                 );
-                self.anonymous_with_signatures(vec![sig], Vec::new())
+                self.anonymous_for(Self::decl(f, ft.node_id()), vec![sig], Vec::new())
             }
             TSType::TSConstructorType(ct) => {
                 let sig = self.signature_from_parts(
@@ -198,7 +198,7 @@ impl<'a> Checker<'a> {
                     Some(&ct.return_type.type_annotation),
                     true,
                 );
-                self.anonymous_with_signatures(Vec::new(), vec![sig])
+                self.anonymous_for(Self::decl(f, ct.node_id()), Vec::new(), vec![sig])
             }
             TSType::TSIndexedAccessType(i) => {
                 let object = self.get_type_from_type_node(f, &i.object_type);
@@ -666,10 +666,26 @@ impl<'a> Checker<'a> {
 
     /// An anonymous object type named by the symbol whose members it has.
     pub fn create_anonymous_type(&mut self, symbol: Option<SymbolId>, mapper: Option<crate::mapper::MapperId>) -> TypeId {
-        let mut t = Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper }));
+        let decl = symbol.and_then(|s| self.symbols.get(s).declarations.first().copied());
+        let mut t = Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper, decl, target: None }));
         t.object_flags = ObjectFlags::ANONYMOUS;
         t.symbol = symbol;
         self.add(t)
+    }
+
+    /// An anonymous type whose members are known here, a function type's,
+    /// made from the syntax at `decl`.
+    pub fn anonymous_for(&mut self, decl: Decl, calls: Vec<SignatureId>, constructs: Vec<SignatureId>) -> TypeId {
+        let key = (decl, calls.clone(), constructs.clone());
+        if let Some(t) = self.anonymous_by_decl.get(&key) {
+            return *t;
+        }
+        let id = self.anonymous_with_signatures(calls, constructs);
+        if let TypeData::Object(ObjectKind::Anonymous { decl: d, .. }) = &mut self.types[id.0 as usize].data {
+            *d = Some(decl);
+        }
+        self.anonymous_by_decl.insert(key, id);
+        id
     }
 
     /// An anonymous type whose members are known here, a function type's.

@@ -11,19 +11,19 @@ use crate::symbol::{CheckFlags, Symbol, SymbolFlags, SymbolId};
 use crate::types::*;
 
 impl Checker<'_> {
-    pub fn map_type(&mut self, m: MapperId, t: TypeId) -> TypeId {
+    pub fn map_through(&mut self, m: MapperId, t: TypeId) -> TypeId {
         match self.mappers[m.0 as usize].clone() {
             Mapper::Array { sources, targets } => match sources.iter().position(|s| *s == t) {
                 Some(i) => targets.get(i).copied().unwrap_or(self.any),
                 None => t,
             },
             Mapper::Composite(first, second) => {
-                let x = self.map_type(first, t);
+                let x = self.map_through(first, t);
                 self.instantiate_type(x, Some(second))
             }
             Mapper::Merged(first, second) => {
-                let x = self.map_type(first, t);
-                if x != t { x } else { self.map_type(second, t) }
+                let x = self.map_through(first, t);
+                if x != t { x } else { self.map_through(second, t) }
             }
         }
     }
@@ -43,8 +43,113 @@ impl Checker<'_> {
         if let Some(done) = self.instantiations.get(&(t, m)) {
             return *done;
         }
+        // `instantiationDepth`: past a hundred nested instantiations `tsc`
+        // reports the type as excessively deep and answers the error type.
+        if self.instantiation_depth >= 100 {
+            return self.error;
+        }
+        self.instantiation_depth += 1;
         let out = self.instantiate_worker(t, m);
+        self.instantiation_depth -= 1;
         self.instantiations.insert((t, m), out);
+        out
+    }
+
+    /// `getObjectTypeInstantiation`: one instantiation per set of values of
+    /// the type parameters the declaration can see, however the mapper that
+    /// produced them was composed.
+    fn object_type_instantiation(&mut self, t: TypeId, m: MapperId) -> TypeId {
+        let TypeData::Object(ObjectKind::Anonymous { mapper, decl, target }) = self.ty(t).data.clone() else { return t };
+        let Some(decl) = decl else { return t };
+        let target = target.unwrap_or(t);
+        let params = self.outer_type_parameters(decl);
+        if params.is_empty() {
+            return t;
+        }
+        let mut args = Vec::with_capacity(params.len());
+        for p in &params {
+            let x = match mapper {
+                Some(old) => self.map_through(old, *p),
+                None => *p,
+            };
+            args.push(self.instantiate_type(x, Some(m)));
+        }
+        if args == params {
+            return target;
+        }
+        let key = (target, args.clone());
+        if let Some(done) = self.object_instantiations.get(&key) {
+            return *done;
+        }
+        let new_mapper = self.mapper(Mapper::Array { sources: params, targets: args });
+        let mut copy = self.ty(target).clone();
+        copy.data = TypeData::Object(ObjectKind::Anonymous { mapper: Some(new_mapper), decl: Some(decl), target: Some(target) });
+        copy.object_flags |= ObjectFlags::INSTANTIATED;
+        copy.alias = self.instantiate_alias(t, m);
+        let id = self.add(copy);
+        self.object_instantiations.insert(key, id);
+        // Members known where the type was made, a function type's, are
+        // instantiated now: there is no symbol to read them from again.
+        if self.ty(target).symbol.is_none()
+            && let Some(r) = self.resolved.get(&target).cloned()
+        {
+            let r = self.instantiate_resolved(&r, new_mapper);
+            self.resolved.insert(id, r);
+        }
+        id
+    }
+
+    /// `getOuterTypeParameters`: every type parameter in scope where `decl`
+    /// is written, outermost first, and the `this` types of the classes and
+    /// interfaces around it.
+    pub(crate) fn outer_type_parameters(&mut self, decl: crate::symbol::Decl) -> Vec<TypeId> {
+        if let Some(p) = self.outer_params.get(&decl) {
+            return p.clone();
+        }
+        use oxc_ast::AstKind as K;
+        let nodes = self.sem(decl.file).nodes();
+        let mut chain = Vec::new();
+        for anc in nodes.ancestor_ids(decl.node).skip(1) {
+            chain.push(anc);
+        }
+        chain.reverse();
+        let mut out = Vec::new();
+        for anc in chain {
+            let kind = nodes.kind(anc);
+            let tps = match kind {
+                K::Class(c) => c.type_parameters.as_deref(),
+                K::TSInterfaceDeclaration(i) => i.type_parameters.as_deref(),
+                K::TSTypeAliasDeclaration(a) => a.type_parameters.as_deref(),
+                K::Function(func) => func.type_parameters.as_deref(),
+                K::ArrowFunctionExpression(a) => a.type_parameters.as_deref(),
+                K::TSMethodSignature(m) => m.type_parameters.as_deref(),
+                K::TSCallSignatureDeclaration(c) => c.type_parameters.as_deref(),
+                K::TSConstructSignatureDeclaration(c) => c.type_parameters.as_deref(),
+                K::TSFunctionType(ft) => ft.type_parameters.as_deref(),
+                K::TSConstructorType(ct) => ct.type_parameters.as_deref(),
+                _ => None,
+            };
+            if let Some(tps) = tps {
+                // A class's or an interface's parameters are its declared
+                // type's, merged across declarations.
+                let declared_owner = matches!(kind, K::Class(_) | K::TSInterfaceDeclaration(_));
+                if declared_owner && let Some(sym) = self.symbols.declared.get(&crate::symbol::Decl { file: decl.file, node: anc }).copied() {
+                    let declared = self.get_declared_type_of_symbol(sym);
+                    out.extend(self.interface_type_parameters(declared));
+                } else {
+                    out.extend(self.type_parameters_of(decl.file, Some(tps)));
+                }
+            }
+            if matches!(kind, K::Class(_) | K::TSInterfaceDeclaration(_))
+                && let Some(sym) = self.symbols.declared.get(&crate::symbol::Decl { file: decl.file, node: anc }).copied()
+            {
+                let declared = self.get_declared_type_of_symbol(sym);
+                if let TypeData::Object(ObjectKind::Interface { this_type: Some(this), .. }) = &self.ty(declared).data {
+                    out.push(*this);
+                }
+            }
+        }
+        self.outer_params.insert(decl, out.clone());
         out
     }
 
@@ -56,7 +161,7 @@ impl Checker<'_> {
 
     fn instantiate_worker(&mut self, t: TypeId, m: MapperId) -> TypeId {
         match self.ty(t).data.clone() {
-            TypeData::TypeParameter { .. } => self.map_type(m, t),
+            TypeData::TypeParameter { .. } => self.map_through(m, t),
             TypeData::Union { types, .. } => {
                 let mapped: Vec<TypeId> = types.iter().map(|x| self.instantiate_type(*x, Some(m))).collect();
                 let alias = self.instantiate_alias(t, m);
@@ -75,24 +180,7 @@ impl Checker<'_> {
                     None => r,
                 }
             }
-            TypeData::Object(ObjectKind::Anonymous { mapper }) => {
-                let composed = self.combine_mappers(mapper, m);
-                let mut copy = self.ty(t).clone();
-                copy.data = TypeData::Object(ObjectKind::Anonymous { mapper: Some(composed) });
-                copy.object_flags |= ObjectFlags::INSTANTIATED;
-                copy.alias = self.instantiate_alias(t, m);
-                let id = self.add(copy);
-                // A type whose members were known where it was made, a
-                // function type's, has them instantiated now: there is no
-                // symbol to read them from again.
-                if self.ty(t).symbol.is_none()
-                    && let Some(r) = self.resolved.get(&t).cloned()
-                {
-                    let r = self.instantiate_resolved(&r, m);
-                    self.resolved.insert(id, r);
-                }
-                id
-            }
+            TypeData::Object(ObjectKind::Anonymous { .. }) => self.object_type_instantiation(t, m),
             TypeData::Index { target } => {
                 let x = self.instantiate_type(target, Some(m));
                 self.get_index_type(x)

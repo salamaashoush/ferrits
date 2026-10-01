@@ -11,6 +11,12 @@ use crate::mapper::{Mapper, MapperId};
 use crate::symbol::{Decl, SymbolId};
 use crate::types::*;
 
+/// The compiler options that change what a type is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    pub no_unchecked_indexed_access: bool,
+}
+
 /// A union's constituents, its origin and its alias, which together name it.
 type UnionKey = (Vec<TypeId>, Option<TypeId>, Option<Alias>);
 
@@ -54,6 +60,7 @@ pub(crate) enum Resolving {
     Type(SymbolId),
     Declared(SymbolId),
     Members(TypeId),
+    Return(SignatureId),
 }
 
 pub struct Checker<'a> {
@@ -76,8 +83,19 @@ pub struct Checker<'a> {
     pub(crate) tuple_targets: FxHashMap<(Vec<ElementFlags>, bool), TypeId>,
     mapper_ids: FxHashMap<Mapper, MapperId>,
     pub(crate) instantiations: FxHashMap<(TypeId, MapperId), TypeId>,
-    /// Per file, every expression by its node (`query.rs`).
-    pub(crate) expressions: FxHashMap<u32, FxHashMap<oxc_syntax::node::NodeId, &'a oxc_ast::ast::Expression<'a>>>,
+    /// Anonymous types by their original and their outer type parameters'
+    /// values.
+    pub(crate) object_instantiations: FxHashMap<(TypeId, Vec<TypeId>), TypeId>,
+    pub(crate) instantiation_depth: u32,
+    pub(crate) outer_params: FxHashMap<Decl, Vec<TypeId>>,
+    pub(crate) anonymous_by_decl: FxHashMap<(Decl, Vec<SignatureId>, Vec<SignatureId>), TypeId>,
+    pub options: Options,
+    pub(crate) checked_files: rustc_hash::FxHashSet<u32>,
+    /// Function expression bodies waiting to be checked (`checkNodeDeferred`).
+    pub(crate) deferred: Vec<Decl>,
+    /// The signature each call picked, `None` while it is being resolved.
+    pub(crate) resolved_signatures: FxHashMap<Decl, Option<SignatureId>>,
+    _files: std::marker::PhantomData<&'a ()>,
 
     pub any: TypeId,
     pub error: TypeId,
@@ -123,7 +141,15 @@ impl<'a> Checker<'a> {
             tuple_targets: FxHashMap::default(),
             mapper_ids: FxHashMap::default(),
             instantiations: FxHashMap::default(),
-            expressions: FxHashMap::default(),
+            object_instantiations: FxHashMap::default(),
+            instantiation_depth: 0,
+            outer_params: FxHashMap::default(),
+            anonymous_by_decl: FxHashMap::default(),
+            options: Options::default(),
+            checked_files: rustc_hash::FxHashSet::default(),
+            deferred: Vec::new(),
+            resolved_signatures: FxHashMap::default(),
+            _files: std::marker::PhantomData,
             any: placeholder,
             error: placeholder,
             unknown: placeholder,
@@ -164,7 +190,7 @@ impl<'a> Checker<'a> {
         c.void = c.intrinsic(TypeFlags::VOID, "void");
         c.never = c.intrinsic(TypeFlags::NEVER, "never");
         c.non_primitive = c.intrinsic(TypeFlags::NON_PRIMITIVE, "object");
-        c.empty_object = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None })));
+        c.empty_object = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
         c.types[c.empty_object.0 as usize].object_flags = ObjectFlags::ANONYMOUS;
         c.resolved.insert(c.empty_object, Resolved::default());
         c

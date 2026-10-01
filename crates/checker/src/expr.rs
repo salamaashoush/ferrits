@@ -1,12 +1,16 @@
-//! `checkExpression`: the type of an expression where it is written. This
-//! holds the forms a declaration's initialiser most often is; calls,
-//! contextual typing and inference are ported after the relations they
-//! stand on.
+//! `checkExpression`: the type of an expression where it is written, every
+//! form `checkExpressionWorker` dispatches, each answer kept per node as
+//! `tsc` keeps it in node links.
 
+use std::fmt::Write as _;
+
+use oxc_ast::AstKind;
 use oxc_ast::ast::*;
+use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator};
 
 use crate::checker::{Checker, UnionReduction};
-use crate::symbol::FileId;
+use crate::facts::TypeFacts;
+use crate::symbol::{Decl, FileId, SymbolFlags};
 use crate::types::*;
 
 impl<'a> Checker<'a> {
@@ -20,162 +24,976 @@ impl<'a> Checker<'a> {
         t
     }
 
+    fn record(&mut self, f: FileId, node: oxc_syntax::node::NodeId, t: TypeId) {
+        self.node_types.insert(Self::decl(f, node), t);
+    }
+
+    /// `checkExpressionForMutableLocation`: a literal widened unless the
+    /// position's contextual type asks for literals.
+    pub fn check_expression_for_mutable_location(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
+        let t = self.check_expression_cached(f, e);
+        if self.is_const_context(f, e.node_id()) {
+            return self.get_regular_type(t);
+        }
+        let contextual = self.get_contextual_type(f, e.node_id());
+        self.widened_literal_like_for_contextual(t, contextual)
+    }
+
+    /// `getWidenedLiteralLikeTypeForContextualType`.
+    pub fn widened_literal_like_for_contextual(&mut self, t: TypeId, contextual: Option<TypeId>) -> TypeId {
+        if let Some(c) = contextual
+            && self.is_literal_of_contextual_type(t, c)
+        {
+            return self.get_regular_type(t);
+        }
+        self.get_widened_literal_type(t)
+    }
+
+    /// `isLiteralOfContextualType`: the contextual type holds literals of the
+    /// candidate's kind, or a type parameter constrained to them.
+    fn is_literal_of_contextual_type(&mut self, candidate: TypeId, contextual: TypeId) -> bool {
+        let cf = self.flags(contextual);
+        if cf.intersects(TypeFlags::UNION_OR_INTERSECTION) {
+            let members = self.ty(contextual).types().to_vec();
+            return members.into_iter().any(|m| self.is_literal_of_contextual_type(candidate, m));
+        }
+        if cf.intersects(TypeFlags::INSTANTIABLE) {
+            let constraint = self.base_constraint_of_type(contextual).unwrap_or(self.unknown);
+            let k = self.flags(constraint);
+            return k.intersects(TypeFlags::STRING) && self.flags(candidate).intersects(TypeFlags::STRING_LIKE)
+                || k.intersects(TypeFlags::NUMBER) && self.flags(candidate).intersects(TypeFlags::NUMBER_LIKE)
+                || k.intersects(TypeFlags::BIG_INT) && self.flags(candidate).intersects(TypeFlags::BIG_INT_LIKE)
+                || k.intersects(TypeFlags::BOOLEAN) && self.flags(candidate).intersects(TypeFlags::BOOLEAN_LIKE)
+                || self.is_literal_of_contextual_type(candidate, constraint);
+        }
+        let k = self.flags(candidate);
+        cf.intersects(TypeFlags::STRING_LITERAL | TypeFlags::INDEX | TypeFlags::TEMPLATE_LITERAL | TypeFlags::STRING_MAPPING)
+            && k.intersects(TypeFlags::STRING_LITERAL)
+            || cf.intersects(TypeFlags::NUMBER_LITERAL) && k.intersects(TypeFlags::NUMBER_LITERAL)
+            || cf.intersects(TypeFlags::BIG_INT_LITERAL) && k.intersects(TypeFlags::BIG_INT_LITERAL)
+            || cf.intersects(TypeFlags::BOOLEAN_LITERAL) && k.intersects(TypeFlags::BOOLEAN_LITERAL)
+            || cf.intersects(TypeFlags::UNIQUE_ES_SYMBOL) && k.intersects(TypeFlags::UNIQUE_ES_SYMBOL)
+    }
+
     pub fn check_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
         match e {
-            Expression::StringLiteral(s) => {
-                let t = self.get_literal_type(Literal::Str(s.value.to_string()));
-                self.get_fresh_literal(t)
-            }
-            Expression::NumericLiteral(n) => {
-                let t = self.get_literal_type(Literal::num(n.value));
-                self.get_fresh_literal(t)
-            }
-            Expression::BigIntLiteral(b) => {
-                let t = self.get_literal_type(Literal::BigInt(b.value.to_string()));
-                self.get_fresh_literal(t)
-            }
+            Expression::StringLiteral(s) => self.fresh_literal(Literal::Str(s.value.to_string())),
+            Expression::NumericLiteral(n) => self.fresh_literal(Literal::num(n.value)),
+            Expression::BigIntLiteral(b) => self.fresh_literal(Literal::BigInt(bigint_text(b.value.as_str()))),
             Expression::BooleanLiteral(b) => if b.value { self.true_fresh } else { self.false_fresh },
             Expression::NullLiteral(_) => self.null,
-            Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
-                let text: String = t.quasis.iter().map(|q| q.value.cooked.as_ref().map_or_else(|| q.value.raw.to_string(), ToString::to_string)).collect();
-                let lit = self.get_literal_type(Literal::Str(text));
-                self.get_fresh_literal(lit)
-            }
+            Expression::RegExpLiteral(_) => self.global_type("RegExp").unwrap_or(self.error),
             Expression::TemplateLiteral(t) => {
                 for x in &t.expressions {
                     self.check_expression_cached(f, x);
                 }
-                self.string
-            }
-            Expression::RegExpLiteral(_) => self.global_type("RegExp").unwrap_or(self.error),
-            Expression::ParenthesizedExpression(p) => self.check_expression_cached(f, &p.expression),
-            Expression::Identifier(id) if id.name == "undefined" && self.resolve_reference(f, id).is_none_or(|s| self.symbols.globals.get("undefined") == Some(&s)) => {
-                self.undefined
-            }
-            Expression::Identifier(id) => match self.resolve_reference(f, id) {
-                Some(s) => {
-                    let s = self.resolve_alias(s);
-                    self.get_type_of_symbol(s)
-                }
-                None => self.error,
-            },
-            Expression::UnaryExpression(u) => {
-                use oxc_syntax::operator::UnaryOperator as U;
-                match (u.operator, &u.argument) {
-                    (U::UnaryNegation, Expression::NumericLiteral(n)) => {
-                        let t = self.get_literal_type(Literal::num(-n.value));
-                        self.get_fresh_literal(t)
-                    }
-                    (U::Typeof, _) => self.string,
-                    (U::LogicalNot, _) => self.boolean,
-                    (U::Void, _) => self.undefined,
-                    _ => self.number,
-                }
-            }
-            Expression::ArrayExpression(a) => {
-                let mut elems = Vec::new();
-                for el in &a.elements {
-                    match el {
-                        ArrayExpressionElement::SpreadElement(s) => {
-                            let t = self.check_expression_cached(f, &s.argument);
-                            elems.push(self.array_element_type(t).unwrap_or(self.any));
-                        }
-                        ArrayExpressionElement::Elision(_) => elems.push(self.undefined),
-                        other => {
-                            if let Some(x) = other.as_expression() {
-                                let t = self.check_expression_cached(f, x);
-                                elems.push(t);
-                            }
-                        }
-                    }
-                }
-                let element = if elems.is_empty() {
-                    self.never
+                if t.expressions.is_empty() {
+                    let text = template_text(t);
+                    self.fresh_literal(Literal::Str(text))
                 } else {
-                    let widened: Vec<TypeId> = elems.iter().map(|t| self.get_widened_literal_type(*t)).collect();
-                    self.get_union_type_ex(&widened, UnionReduction::Subtype, None, None)
-                };
-                self.create_array_type(element, false)
+                    self.string
+                }
             }
-            Expression::ObjectExpression(o) => {
-                let sym = self.symbols.declared.get(&Self::decl(f, o.node_id())).copied();
-                let t = self.create_anonymous_type(sym, None);
-                self.types[t.0 as usize].object_flags |= ObjectFlags::OBJECT_LITERAL | ObjectFlags::FRESH_LITERAL;
+            Expression::TaggedTemplateExpression(t) => {
+                for x in &t.quasi.expressions {
+                    self.check_expression_cached(f, x);
+                }
+                let tag = self.check_expression_cached(f, &t.tag);
+                self.call_result_of_type(tag, &[])
+            }
+            Expression::ParenthesizedExpression(p) => self.check_expression_cached(f, &p.expression),
+            Expression::Identifier(id) => self.check_identifier(f, id),
+            Expression::ThisExpression(t) => self.check_this(f, t.node_id()),
+            Expression::Super(s) => self.check_super(f, s.node_id()),
+            Expression::UnaryExpression(u) => self.check_unary(f, u),
+            Expression::UpdateExpression(u) => {
+                let t = self.check_simple_assignment_target(f, &u.argument);
+                let _ = u.operator == UpdateOperator::Increment;
+                if self.maybe_type_of_kind(t, TypeFlags::BIG_INT_LIKE) { self.bigint } else { self.number }
+            }
+            Expression::BinaryExpression(b) => self.check_binary(f, b),
+            Expression::LogicalExpression(l) => self.check_logical(f, l),
+            Expression::AssignmentExpression(a) => self.check_assignment(f, a),
+            Expression::ConditionalExpression(c) => {
+                self.check_expression_cached(f, &c.test);
+                let t1 = self.check_expression_cached(f, &c.consequent);
+                let t2 = self.check_expression_cached(f, &c.alternate);
+                self.get_union_type_ex(&[t1, t2], UnionReduction::Subtype, None, None)
+            }
+            Expression::SequenceExpression(s) => {
+                let mut last = self.undefined;
+                for x in &s.expressions {
+                    last = self.check_expression_cached(f, x);
+                }
+                last
+            }
+            Expression::ArrayExpression(a) => self.check_array_literal(f, a),
+            Expression::ObjectExpression(o) => self.check_object_literal(f, o),
+            Expression::StaticMemberExpression(m) => {
+                let object = self.check_expression_cached(f, &m.object);
+                let t = self.check_property_access(f, object, m.property.name.as_str(), e.node_id(), false);
+                self.record(f, m.property.node_id(), t);
                 t
             }
+            Expression::PrivateFieldExpression(m) => {
+                let object = self.check_expression_cached(f, &m.object);
+                let name = format!("#{}", m.field.name);
+                let t = self.check_property_access(f, object, &name, e.node_id(), false);
+                self.record(f, m.field.node_id(), t);
+                t
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let object = self.check_expression_cached(f, &m.object);
+                let index = self.check_expression_cached(f, &m.expression);
+                self.check_element_access(f, object, index, e.node_id(), false)
+            }
+            Expression::ChainExpression(c) => self.check_chain(f, c),
+            Expression::CallExpression(c) => self.check_call_expression(f, c),
+            Expression::NewExpression(n) => self.check_new_expression(f, n),
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                let d = Self::decl(f, e.node_id());
+                self.check_function_expression(d)
+            }
+            Expression::ClassExpression(c) => {
+                self.check_class(f, c);
+                let sym = self.symbols.declared.get(&Self::decl(f, c.node_id())).copied();
+                self.create_anonymous_type(sym, None)
+            }
             Expression::TSAsExpression(a) => {
-                let is_const = matches!(&a.type_annotation, TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const"));
+                let is_const = is_const_reference(&a.type_annotation);
                 let inner = self.check_expression_cached(f, &a.expression);
                 if is_const { self.get_regular_type(inner) } else { self.get_type_from_type_node(f, &a.type_annotation) }
             }
-            Expression::TSSatisfiesExpression(s) => self.check_expression_cached(f, &s.expression),
+            Expression::TSTypeAssertion(a) => {
+                self.check_expression_cached(f, &a.expression);
+                self.get_type_from_type_node(f, &a.type_annotation)
+            }
+            Expression::TSSatisfiesExpression(s) => {
+                let t = self.check_expression_cached(f, &s.expression);
+                self.get_type_from_type_node(f, &s.type_annotation);
+                t
+            }
             Expression::TSNonNullExpression(n) => {
                 let t = self.check_expression_cached(f, &n.expression);
-                self.remove_nullable(t)
+                self.get_non_nullable_type(t)
             }
-            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
-                let d = Self::decl(f, e.node_id());
-                match self.signature_of_function_expression(d) {
-                    Some(sig) => self.anonymous_with_signatures(vec![sig], Vec::new()),
-                    None => self.error,
+            Expression::TSInstantiationExpression(i) => {
+                let t = self.check_expression_cached(f, &i.expression);
+                let args: Vec<TypeId> = i.type_arguments.params.iter().map(|x| self.get_type_from_type_node(f, x)).collect();
+                self.instantiate_type_with_type_arguments(t, &args)
+            }
+            Expression::AwaitExpression(a) => {
+                let t = self.check_expression_cached(f, &a.argument);
+                self.get_awaited_type(t)
+            }
+            Expression::YieldExpression(y) => {
+                if let Some(a) = &y.argument {
+                    self.check_expression_cached(f, a);
+                }
+                self.any
+            }
+            Expression::ImportExpression(i) => {
+                self.check_expression_cached(f, &i.source);
+                let promise = self.global_symbol("Promise");
+                match promise {
+                    Some(p) => self.type_reference_to_symbol(p, vec![self.any]),
+                    None => self.any,
                 }
             }
+            Expression::ImportMeta(_) => self.global_type("ImportMeta").unwrap_or(self.any),
+            Expression::NewTarget(_) => self.any,
             _ => self.any,
         }
     }
 
-    fn signature_of_function_expression(&mut self, d: crate::symbol::Decl) -> Option<SignatureId> {
+    fn fresh_literal(&mut self, v: Literal) -> TypeId {
+        let t = self.get_literal_type(v);
+        self.get_fresh_literal(t)
+    }
+
+    // ------------------------------------------------------- identifiers
+
+    fn check_identifier(&mut self, f: FileId, id: &'a IdentifierReference<'a>) -> TypeId {
+        let Some(sym) = self.resolve_reference(f, id) else {
+            if id.name == "undefined" {
+                return self.undefined;
+            }
+            return self.error;
+        };
+        if id.name == "undefined" && self.symbols.globals.get("undefined") == Some(&sym) {
+            return self.undefined;
+        }
+        let sym = self.resolve_alias(sym);
+        let declared = self.get_type_of_symbol(sym);
+        if self.symbols.get(sym).flags.intersects(SymbolFlags::VARIABLE) || self.is_parameter(sym) {
+            return self.get_flow_type_of_identifier(f, id, sym, declared);
+        }
+        declared
+    }
+
+    fn is_parameter(&self, sym: crate::symbol::SymbolId) -> bool {
+        self.symbols
+            .get(sym)
+            .value_declaration
+            .is_some_and(|d| matches!(self.kind(d), AstKind::FormalParameter(_) | AstKind::FormalParameterRest(_)))
+    }
+
+    /// The type a variable holds where it is read; narrowing by the flow
+    /// graph is the next port, so this is its declared type for now.
+    fn get_flow_type_of_identifier(&mut self, _f: FileId, _id: &'a IdentifierReference<'a>, _sym: crate::symbol::SymbolId, declared: TypeId) -> TypeId {
+        declared
+    }
+
+    // -------------------------------------------------------------- this
+
+    /// `checkThisExpression`: the class's `this` type in an instance member,
+    /// its static side in a static one.
+    fn check_this(&mut self, f: FileId, node: oxc_syntax::node::NodeId) -> TypeId {
+        let nodes = self.sem(f).nodes();
+        let mut is_static = false;
+        for anc in nodes.ancestor_ids(node) {
+            match nodes.kind(anc) {
+                AstKind::ArrowFunctionExpression(_) => continue,
+                AstKind::Function(func) => {
+                    let parent = nodes.parent_kind(anc);
+                    match parent {
+                        AstKind::MethodDefinition(m) => {
+                            is_static = m.r#static;
+                            continue;
+                        }
+                        AstKind::ObjectProperty(_) => {
+                            let obj = nodes.parent_id(nodes.parent_id(anc));
+                            if let AstKind::ObjectExpression(o) = nodes.kind(obj) {
+                                return self.check_expression_cached_by_kind(f, o);
+                            }
+                            return self.any;
+                        }
+                        _ => {
+                            let _ = func;
+                            return self.any;
+                        }
+                    }
+                }
+                AstKind::PropertyDefinition(p) => {
+                    is_static = p.r#static;
+                }
+                AstKind::StaticBlock(_) => is_static = true,
+                AstKind::Class(_) => {
+                    let Some(sym) = self.symbols.declared.get(&Self::decl(f, anc)).copied() else { return self.any };
+                    if is_static {
+                        return self.get_type_of_symbol(sym);
+                    }
+                    let declared = self.get_declared_type_of_symbol(sym);
+                    if let TypeData::Object(ObjectKind::Interface { this_type: Some(t), .. }) = &self.ty(declared).data {
+                        return *t;
+                    }
+                    return declared;
+                }
+                AstKind::Program(_) => return self.undefined,
+                _ => {}
+            }
+        }
+        self.any
+    }
+
+    fn check_expression_cached_by_kind(&mut self, f: FileId, o: &'a ObjectExpression<'a>) -> TypeId {
+        let key = Self::decl(f, o.node_id());
+        if let Some(t) = self.node_types.get(&key) {
+            return *t;
+        }
+        let t = self.check_object_literal(f, o);
+        self.node_types.insert(key, t);
+        t
+    }
+
+    fn check_super(&mut self, f: FileId, node: oxc_syntax::node::NodeId) -> TypeId {
+        let nodes = self.sem(f).nodes();
+        for anc in nodes.ancestor_ids(node) {
+            if let AstKind::Class(_) = nodes.kind(anc) {
+                let Some(sym) = self.symbols.declared.get(&Self::decl(f, anc)).copied() else { return self.any };
+                let declared = self.get_declared_type_of_symbol(sym);
+                return self.get_base_types(declared).first().copied().unwrap_or(self.any);
+            }
+        }
+        self.any
+    }
+
+    // ------------------------------------------------------------ unary
+
+    fn check_unary(&mut self, f: FileId, u: &'a UnaryExpression<'a>) -> TypeId {
+        // `-1` is the literal `-1`, not the negation of one.
+        if u.operator == UnaryOperator::UnaryNegation {
+            match &u.argument {
+                Expression::NumericLiteral(n) => {
+                    self.check_expression_cached(f, &u.argument);
+                    return self.fresh_literal(Literal::num(-n.value));
+                }
+                Expression::BigIntLiteral(b) => {
+                    self.check_expression_cached(f, &u.argument);
+                    return self.fresh_literal(Literal::BigInt(format!("-{}", bigint_text(b.value.as_str()))));
+                }
+                _ => {}
+            }
+        }
+        if u.operator == UnaryOperator::UnaryPlus
+            && let Expression::NumericLiteral(n) = &u.argument
+        {
+            self.check_expression_cached(f, &u.argument);
+            return self.fresh_literal(Literal::num(n.value));
+        }
+        let t = self.check_expression_cached(f, &u.argument);
+        match u.operator {
+            UnaryOperator::Typeof => self.typeof_type(),
+            UnaryOperator::Delete | UnaryOperator::LogicalNot => self.boolean,
+            UnaryOperator::Void => self.undefined,
+            UnaryOperator::UnaryPlus => self.number,
+            UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot => {
+                if self.maybe_type_of_kind(t, TypeFlags::BIG_INT_LIKE) { self.bigint } else { self.number }
+            }
+        }
+    }
+
+    /// `typeofType`: every word `typeof` answers.
+    fn typeof_type(&mut self) -> TypeId {
+        let words = ["bigint", "boolean", "function", "number", "object", "string", "symbol", "undefined"];
+        let types: Vec<TypeId> = words.iter().map(|w| self.get_literal_type(Literal::Str((*w).to_string()))).collect();
+        self.get_union_type(&types)
+    }
+
+    pub fn maybe_type_of_kind(&self, t: TypeId, kind: TypeFlags) -> bool {
+        let f = self.flags(t);
+        if f.intersects(kind) {
+            return true;
+        }
+        if f.intersects(TypeFlags::UNION_OR_INTERSECTION) {
+            return self.ty(t).types().iter().any(|m| self.maybe_type_of_kind(*m, kind));
+        }
+        false
+    }
+
+    /// `isTypeAssignableToKind`.
+    pub fn is_type_assignable_to_kind(&mut self, t: TypeId, kind: TypeFlags, strict: bool) -> bool {
+        let f = self.flags(t);
+        if f.intersects(kind) {
+            return true;
+        }
+        if strict && f.intersects(TypeFlags::ANY_OR_UNKNOWN | TypeFlags::VOID | TypeFlags::UNDEFINED | TypeFlags::NULL) {
+            return false;
+        }
+        (kind.intersects(TypeFlags::NUMBER_LIKE) && self.is_type_assignable_to(t, self.number))
+            || (kind.intersects(TypeFlags::BIG_INT_LIKE) && self.is_type_assignable_to(t, self.bigint))
+            || (kind.intersects(TypeFlags::STRING_LIKE) && self.is_type_assignable_to(t, self.string))
+            || (kind.intersects(TypeFlags::BOOLEAN_LIKE) && self.is_type_assignable_to(t, self.boolean))
+            || (kind.intersects(TypeFlags::VOID) && self.is_type_assignable_to(t, self.void))
+            || (kind.intersects(TypeFlags::NEVER) && self.is_type_assignable_to(t, self.never))
+            || (kind.intersects(TypeFlags::NULL) && self.is_type_assignable_to(t, self.null))
+            || (kind.intersects(TypeFlags::UNDEFINED) && self.is_type_assignable_to(t, self.undefined))
+            || (kind.intersects(TypeFlags::ES_SYMBOL) && self.is_type_assignable_to(t, self.es_symbol))
+            || (kind.intersects(TypeFlags::NON_PRIMITIVE) && self.is_type_assignable_to(t, self.non_primitive))
+    }
+
+    // ----------------------------------------------------------- binary
+
+    fn check_binary(&mut self, f: FileId, b: &'a BinaryExpression<'a>) -> TypeId {
+        let left = self.check_expression_cached(f, &b.left);
+        let right = self.check_expression_cached(f, &b.right);
+        self.binary_result(b.operator, left, right)
+    }
+
+    /// `checkBinaryLikeExpression`'s result for an arithmetic, comparison,
+    /// equality or relational operator.
+    fn binary_result(&mut self, op: BinaryOperator, left: TypeId, right: TypeId) -> TypeId {
+        use BinaryOperator as B;
+        match op {
+            B::Addition => {
+                let (l, r) = if !self.is_type_assignable_to_kind(left, TypeFlags::STRING_LIKE, false)
+                    && !self.is_type_assignable_to_kind(right, TypeFlags::STRING_LIKE, false)
+                {
+                    (self.get_non_nullable_type(left), self.get_non_nullable_type(right))
+                } else {
+                    (left, right)
+                };
+                if self.is_type_assignable_to_kind(l, TypeFlags::NUMBER_LIKE, true) && self.is_type_assignable_to_kind(r, TypeFlags::NUMBER_LIKE, true) {
+                    self.number
+                } else if self.is_type_assignable_to_kind(l, TypeFlags::BIG_INT_LIKE, true)
+                    && self.is_type_assignable_to_kind(r, TypeFlags::BIG_INT_LIKE, true)
+                {
+                    self.bigint
+                } else if self.is_type_assignable_to_kind(l, TypeFlags::STRING_LIKE, true)
+                    || self.is_type_assignable_to_kind(r, TypeFlags::STRING_LIKE, true)
+                {
+                    self.string
+                } else if self.flags(l).intersects(TypeFlags::ANY) || self.flags(r).intersects(TypeFlags::ANY) {
+                    if l == self.error || r == self.error { self.error } else { self.any }
+                } else {
+                    self.any
+                }
+            }
+            B::Subtraction | B::Multiplication | B::Division | B::Remainder | B::Exponential | B::ShiftLeft
+            | B::ShiftRight | B::ShiftRightZeroFill | B::BitwiseOR | B::BitwiseXOR | B::BitwiseAnd => {
+                let l = self.get_non_nullable_type(left);
+                let r = self.get_non_nullable_type(right);
+                let any_like = |c: &mut Self, t: TypeId| c.is_type_assignable_to_kind(t, TypeFlags::ANY_OR_UNKNOWN, false);
+                if (any_like(self, l) && any_like(self, r))
+                    || (!self.maybe_type_of_kind(l, TypeFlags::BIG_INT_LIKE) && !self.maybe_type_of_kind(r, TypeFlags::BIG_INT_LIKE))
+                {
+                    self.number
+                } else if self.is_type_assignable_to_kind(l, TypeFlags::BIG_INT_LIKE, false) && self.is_type_assignable_to_kind(r, TypeFlags::BIG_INT_LIKE, false) {
+                    self.bigint
+                } else {
+                    self.error
+                }
+            }
+            B::LessThan | B::GreaterThan | B::LessEqualThan | B::GreaterEqualThan | B::Equality | B::Inequality
+            | B::StrictEquality | B::StrictInequality | B::Instanceof | B::In => self.boolean,
+        }
+    }
+
+    fn check_logical(&mut self, f: FileId, l: &'a LogicalExpression<'a>) -> TypeId {
+        let left = self.check_expression_cached(f, &l.left);
+        let right = self.check_expression_cached(f, &l.right);
+        self.logical_result(l.operator, left, right)
+    }
+
+    fn logical_result(&mut self, op: LogicalOperator, left: TypeId, right: TypeId) -> TypeId {
+        match op {
+            LogicalOperator::And => {
+                if self.has_type_facts(left, TypeFacts::TRUTHY) {
+                    let falsy = self.extract_definitely_falsy_types(left);
+                    self.get_union_type(&[falsy, right])
+                } else {
+                    left
+                }
+            }
+            LogicalOperator::Or => {
+                if self.has_type_facts(left, TypeFacts::FALSY) {
+                    let truthy = self.remove_definitely_falsy_types(left);
+                    let truthy = self.get_non_nullable_type(truthy);
+                    self.get_union_type_ex(&[truthy, right], UnionReduction::Subtype, None, None)
+                } else {
+                    left
+                }
+            }
+            LogicalOperator::Coalesce => {
+                if self.has_type_facts(left, TypeFacts::EQ_UNDEFINED_OR_NULL) {
+                    let present = self.get_non_nullable_type(left);
+                    self.get_union_type_ex(&[present, right], UnionReduction::Subtype, None, None)
+                } else {
+                    left
+                }
+            }
+        }
+    }
+
+    fn check_assignment(&mut self, f: FileId, a: &'a AssignmentExpression<'a>) -> TypeId {
+        let left = self.check_assignment_target(f, &a.left);
+        let right = self.check_expression_cached(f, &a.right);
+        match a.operator {
+            AssignmentOperator::Assign => right,
+            AssignmentOperator::LogicalAnd => self.logical_result(LogicalOperator::And, left, right),
+            AssignmentOperator::LogicalOr => self.logical_result(LogicalOperator::Or, left, right),
+            AssignmentOperator::LogicalNullish => self.logical_result(LogicalOperator::Coalesce, left, right),
+            other => match other.to_binary_operator() {
+                Some(op) => self.binary_result(op, left, right),
+                None => right,
+            },
+        }
+    }
+
+    /// The type an assignment target holds before the store: what a read of
+    /// it would give, recorded for its node.
+    fn check_assignment_target(&mut self, f: FileId, t: &'a AssignmentTarget<'a>) -> TypeId {
+        match t {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                let ty = self.check_identifier(f, id);
+                self.record(f, id.node_id(), ty);
+                ty
+            }
+            AssignmentTarget::StaticMemberExpression(m) => {
+                let object = self.check_expression_cached(f, &m.object);
+                let ty = self.check_property_access(f, object, m.property.name.as_str(), m.node_id(), true);
+                self.record(f, m.node_id(), ty);
+                self.record(f, m.property.node_id(), ty);
+                ty
+            }
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                let object = self.check_expression_cached(f, &m.object);
+                let index = self.check_expression_cached(f, &m.expression);
+                let ty = self.check_element_access(f, object, index, m.node_id(), true);
+                self.record(f, m.node_id(), ty);
+                ty
+            }
+            AssignmentTarget::PrivateFieldExpression(m) => {
+                let object = self.check_expression_cached(f, &m.object);
+                let name = format!("#{}", m.field.name);
+                let ty = self.check_property_access(f, object, &name, m.node_id(), true);
+                self.record(f, m.node_id(), ty);
+                ty
+            }
+            AssignmentTarget::TSNonNullExpression(n) => self.check_assignment_target_expr(f, &n.expression),
+            AssignmentTarget::TSAsExpression(a) => self.check_assignment_target_expr(f, &a.expression),
+            AssignmentTarget::TSSatisfiesExpression(a) => self.check_assignment_target_expr(f, &a.expression),
+            AssignmentTarget::TSTypeAssertion(a) => self.check_assignment_target_expr(f, &a.expression),
+            _ => self.any,
+        }
+    }
+
+    fn check_assignment_target_expr(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
+        self.check_expression_cached(f, e)
+    }
+
+    fn check_simple_assignment_target(&mut self, f: FileId, t: &'a SimpleAssignmentTarget<'a>) -> TypeId {
+        match t {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                let ty = self.check_identifier(f, id);
+                self.record(f, id.node_id(), ty);
+                ty
+            }
+            SimpleAssignmentTarget::TSAsExpression(a) => self.check_expression_cached(f, &a.expression),
+            SimpleAssignmentTarget::TSSatisfiesExpression(a) => self.check_expression_cached(f, &a.expression),
+            SimpleAssignmentTarget::TSNonNullExpression(a) => self.check_expression_cached(f, &a.expression),
+            SimpleAssignmentTarget::TSTypeAssertion(a) => self.check_expression_cached(f, &a.expression),
+            other => match other.as_member_expression() {
+                Some(MemberExpression::StaticMemberExpression(m)) => {
+                    let object = self.check_expression_cached(f, &m.object);
+                    let ty = self.check_property_access(f, object, m.property.name.as_str(), m.node_id(), false);
+                    self.record(f, m.node_id(), ty);
+                    self.record(f, m.property.node_id(), ty);
+                    ty
+                }
+                Some(MemberExpression::ComputedMemberExpression(m)) => {
+                    let object = self.check_expression_cached(f, &m.object);
+                    let index = self.check_expression_cached(f, &m.expression);
+                    let ty = self.check_element_access(f, object, index, m.node_id(), false);
+                    self.record(f, m.node_id(), ty);
+                    ty
+                }
+                Some(MemberExpression::PrivateFieldExpression(m)) => {
+                    let object = self.check_expression_cached(f, &m.object);
+                    let ty = self.check_property_access(f, object, &format!("#{}", m.field.name), m.node_id(), false);
+                    self.record(f, m.node_id(), ty);
+                    ty
+                }
+                None => self.any,
+            },
+        }
+    }
+
+    // ---------------------------------------------------- property access
+
+    /// `checkPropertyAccessExpressionOrQualifiedName`, without diagnostics.
+    pub fn check_property_access(&mut self, _f: FileId, object: TypeId, name: &str, _node: oxc_syntax::node::NodeId, write: bool) -> TypeId {
+        let apparent = self.apparent_type(object);
+        let apparent = self.get_non_nullable_type(apparent);
+        if self.flags(apparent).intersects(TypeFlags::ANY) {
+            return if apparent == self.error { self.error } else { apparent };
+        }
+        match self.get_property_of_type(apparent, name) {
+            Some(p) => {
+                let _ = write;
+                self.get_type_of_symbol(p)
+            }
+            None => {
+                let r = self.resolve_structured_type_members(apparent);
+                match r.index_infos.iter().find(|i| i.key == self.string).map(|i| i.value) {
+                    Some(v) => {
+                        if self.options.no_unchecked_indexed_access && !write {
+                            self.get_union_type(&[v, self.undefined])
+                        } else {
+                            v
+                        }
+                    }
+                    None => self.error,
+                }
+            }
+        }
+    }
+
+    fn check_element_access(&mut self, f: FileId, object: TypeId, index: TypeId, node: oxc_syntax::node::NodeId, write: bool) -> TypeId {
+        let object = self.get_non_nullable_type(object);
+        if self.flags(object).intersects(TypeFlags::ANY) {
+            return object;
+        }
+        // A literal key reads the property it names.
+        if let TypeData::Literal { value, .. } = self.ty(self.get_regular_type(index)).data.clone() {
+            let name = match value {
+                Literal::Str(s) => Some(s),
+                Literal::Num(bits) => Some(crate::binder::number_name(f64::from_bits(bits))),
+                _ => None,
+            };
+            if let Some(name) = name {
+                let apparent = self.apparent_type(object);
+                if self.get_property_of_type(apparent, &name).is_some() {
+                    return self.check_property_access(f, object, &name, node, write);
+                }
+            }
+        }
+        let apparent = self.apparent_type(object);
+        let r = self.resolve_structured_type_members(apparent);
+        let index_is_number = self.flags(index).intersects(TypeFlags::NUMBER_LIKE | TypeFlags::ANY);
+        let info = r
+            .index_infos
+            .iter()
+            .find(|i| i.key == self.number && index_is_number)
+            .or_else(|| r.index_infos.iter().find(|i| i.key == self.string))
+            .map(|i| i.value);
+        match info {
+            Some(v) => {
+                if self.options.no_unchecked_indexed_access && !write {
+                    self.get_union_type(&[v, self.undefined])
+                } else {
+                    v
+                }
+            }
+            None => self.any,
+        }
+    }
+
+    fn check_chain(&mut self, f: FileId, c: &'a ChainExpression<'a>) -> TypeId {
+        match &c.expression {
+            ChainElement::StaticMemberExpression(m) => {
+                let object = self.check_expression_cached(f, &m.object);
+                let t = self.check_property_access(f, object, m.property.name.as_str(), m.node_id(), false);
+                self.record(f, m.property.node_id(), t);
+                self.optional_result(object, t, m.optional)
+            }
+            ChainElement::ComputedMemberExpression(m) => {
+                let object = self.check_expression_cached(f, &m.object);
+                let index = self.check_expression_cached(f, &m.expression);
+                let t = self.check_element_access(f, object, index, m.node_id(), false);
+                self.optional_result(object, t, m.optional)
+            }
+            ChainElement::PrivateFieldExpression(m) => {
+                let object = self.check_expression_cached(f, &m.object);
+                let t = self.check_property_access(f, object, &format!("#{}", m.field.name), m.node_id(), false);
+                self.optional_result(object, t, m.optional)
+            }
+            ChainElement::CallExpression(call) => {
+                let callee = self.check_expression_cached(f, &call.callee);
+                let t = self.check_call_expression(f, call);
+                self.optional_result(callee, t, call.optional)
+            }
+            ChainElement::TSNonNullExpression(n) => {
+                let t = self.check_expression_cached(f, &n.expression);
+                self.get_non_nullable_type(t)
+            }
+        }
+    }
+
+    /// `a?.b`: the property's type, or `undefined` where `a` may be absent.
+    fn optional_result(&mut self, object: TypeId, t: TypeId, optional: bool) -> TypeId {
+        if optional && self.has_type_facts(object, TypeFacts::EQ_UNDEFINED_OR_NULL) {
+            self.get_union_type(&[t, self.undefined])
+        } else {
+            t
+        }
+    }
+
+    // ---------------------------------------------------------- literals
+
+    /// `checkArrayLiteral`: the union of the elements, widened where the
+    /// position is mutable, as an array; a tuple where the contextual type or
+    /// a `const` context asks for one.
+    fn check_array_literal(&mut self, f: FileId, a: &'a ArrayExpression<'a>) -> TypeId {
+        let in_const = self.is_const_context(f, a.node_id());
+        let contextual = self.get_contextual_type(f, a.node_id());
+        let tuple_like = in_const || contextual.is_some_and(|c| self.is_tuple_like(c));
+        let mut elements = Vec::new();
+        let mut flags = Vec::new();
+        for el in &a.elements {
+            match el {
+                ArrayExpressionElement::SpreadElement(s) => {
+                    let t = self.check_expression_cached(f, &s.argument);
+                    match self.array_element_type(t).or_else(|| self.iterated_type(t)) {
+                        Some(e) => {
+                            elements.push(e);
+                            flags.push(ElementFlags::REST);
+                        }
+                        None => {
+                            elements.push(t);
+                            flags.push(ElementFlags::VARIADIC);
+                        }
+                    }
+                }
+                ArrayExpressionElement::Elision(_) => {
+                    elements.push(self.undefined);
+                    flags.push(ElementFlags::OPTIONAL);
+                }
+                other => {
+                    let Some(x) = other.as_expression() else { continue };
+                    let t = self.check_expression_for_mutable_location(f, x);
+                    elements.push(t);
+                    flags.push(ElementFlags::REQUIRED);
+                }
+            }
+        }
+        if tuple_like && flags.iter().all(|f| f.intersects(ElementFlags::REQUIRED | ElementFlags::OPTIONAL)) {
+            let labels = vec![None; elements.len()];
+            return self.create_tuple_type(elements, flags, in_const, labels);
+        }
+        let element = if elements.is_empty() {
+            self.never
+        } else {
+            self.get_union_type_ex(&elements, UnionReduction::Subtype, None, None)
+        };
+        self.create_array_type(element, in_const)
+    }
+
+    fn is_tuple_like(&mut self, t: TypeId) -> bool {
+        if let TypeData::Object(ObjectKind::Reference { target, .. }) = &self.ty(t).data
+            && matches!(self.ty(*target).data, TypeData::Object(ObjectKind::TupleTarget { .. }))
+        {
+            return true;
+        }
+        if self.flags(t).intersects(TypeFlags::UNION) {
+            let members = self.ty(t).types().to_vec();
+            return members.into_iter().any(|m| self.is_tuple_like(m));
+        }
+        false
+    }
+
+    /// The element type a `for..of` or a spread reads off an iterable that
+    /// is not an array: its `[Symbol.iterator]()`'s answer, approximated by
+    /// the first type argument of an iterable reference.
+    fn iterated_type(&mut self, t: TypeId) -> Option<TypeId> {
+        if self.flags(t).intersects(TypeFlags::STRING_LIKE) {
+            return Some(self.string);
+        }
+        if let TypeData::Object(ObjectKind::Reference { args, .. }) = &self.ty(t).data {
+            return args.first().copied();
+        }
+        None
+    }
+
+    /// `checkObjectLiteral`: an anonymous type named by the literal's symbol,
+    /// fresh, its properties typed from their values.
+    fn check_object_literal(&mut self, f: FileId, o: &'a ObjectExpression<'a>) -> TypeId {
+        for p in &o.properties {
+            match p {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    if p.computed
+                        && let Some(k) = p.key.as_expression()
+                    {
+                        self.check_expression_cached(f, k);
+                    }
+                    let t = self.check_expression_cached(f, &p.value);
+                    let _ = t;
+                }
+                ObjectPropertyKind::SpreadProperty(s) => {
+                    self.check_expression_cached(f, &s.argument);
+                }
+            }
+        }
+        let sym = self.symbols.declared.get(&Self::decl(f, o.node_id())).copied();
+        let spreads: Vec<&'a Expression<'a>> = o
+            .properties
+            .iter()
+            .filter_map(|p| match p {
+                ObjectPropertyKind::SpreadProperty(s) => Some(&s.argument),
+                ObjectPropertyKind::ObjectProperty(_) => None,
+            })
+            .collect();
+        let t = self.create_anonymous_type(sym, None);
+        self.types[t.0 as usize].object_flags |= ObjectFlags::OBJECT_LITERAL | ObjectFlags::FRESH_LITERAL;
+        if spreads.is_empty() {
+            return t;
+        }
+        // A spread contributes its properties before the ones written after
+        // it (`getSpreadType`), so the members are resolved here.
+        let mut props: Vec<crate::symbol::SymbolId> = Vec::new();
+        for p in &o.properties {
+            match p {
+                ObjectPropertyKind::SpreadProperty(s) => {
+                    let st = self.check_expression_cached(f, &s.argument);
+                    let st = self.get_non_nullable_type(st);
+                    for q in self.get_properties_of_type(st) {
+                        let name = self.symbols.get(q).name.clone();
+                        props.retain(|x| self.symbols.get(*x).name != name);
+                        props.push(q);
+                    }
+                }
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    if let Some(id) = self.symbols.declared.get(&Self::decl(f, p.node_id())).copied() {
+                        let name = self.symbols.get(id).name.clone();
+                        props.retain(|x| self.symbols.get(*x).name != name);
+                        props.push(id);
+                    }
+                }
+            }
+        }
+        self.resolved.insert(t, Resolved { properties: props, ..Resolved::default() });
+        t
+    }
+
+    // --------------------------------------------------------- functions
+
+    /// A function expression or an arrow: an anonymous type with its one
+    /// signature, the body checked.
+    pub(crate) fn check_function_expression(&mut self, d: Decl) -> TypeId {
+        self.deferred.push(d);
+        match self.signature_of_declaration(d) {
+            Some(sig) => self.anonymous_for(d, vec![sig], Vec::new()),
+            None => self.error,
+        }
+    }
+
+    /// A deferred function body, checked once the expression around it is.
+    pub(crate) fn check_function_expression_body(&mut self, d: Decl) {
         match self.kind(d) {
-            oxc_ast::AstKind::ArrowFunctionExpression(_) => self.signature_of_declaration(d),
-            oxc_ast::AstKind::Function(_) => self.signature_of_declaration(d),
-            _ => None,
+            AstKind::ArrowFunctionExpression(a) => {
+                self.check_parameters(d.file, &a.params);
+                match &a.body {
+                    ArrowFunctionBody::FunctionBody(b) => {
+                        for s in &b.statements {
+                            self.check_statement_public(d.file, s);
+                        }
+                    }
+                    other => {
+                        if let Some(e) = other.as_expression() {
+                            self.check_expression_cached(d.file, e);
+                        }
+                    }
+                }
+            }
+            AstKind::Function(func) => self.check_function_body(d.file, func),
+            _ => {}
+        }
+    }
+
+    /// A signature with no annotated return: the union of what its return
+    /// statements give, widened, `void` where there is none (the inferred
+    /// return type of `getReturnTypeFromBody`).
+    pub(crate) fn inferred_return_type(&mut self, s: SignatureId) -> TypeId {
+        let Some(d) = self.signature(s).declaration else { return self.any };
+        let (body, is_async, is_generator): (Option<&'a FunctionBody<'a>>, bool, bool) = match self.kind(d) {
+            AstKind::Function(func) => (func.body.as_deref(), func.r#async, func.generator),
+            AstKind::MethodDefinition(m) => (m.value.body.as_deref(), m.value.r#async, m.value.generator),
+            AstKind::ArrowFunctionExpression(a) => match &a.body {
+                ArrowFunctionBody::FunctionBody(b) => (Some(&**b), a.r#async, false),
+                other => {
+                    let Some(e) = other.as_expression() else { return self.any };
+                    let t = self.check_expression_cached(d.file, e);
+                    let contextual = self.contextual_return_type(d);
+                    let t = self.widened_literal_like_for_contextual(t, contextual);
+                    let t = self.widen_for_return(t);
+                    return if a.r#async { self.create_promise_type(t) } else { t };
+                }
+            },
+            _ => (None, false, false),
+        };
+        let Some(body) = body else { return self.any };
+        if is_generator {
+            return self.any;
+        }
+        let mut returns = Vec::new();
+        collect_returns(&body.statements, &mut returns);
+        let t = if returns.is_empty() {
+            self.void
+        } else {
+            let contextual = self.contextual_return_type(d);
+            let mut types = Vec::new();
+            for r in returns {
+                match r {
+                    Some(e) => {
+                        let t = self.check_expression_cached(d.file, e);
+                        let t = if is_async { self.get_awaited_type(t) } else { t };
+                        types.push(self.widened_literal_like_for_contextual(t, contextual));
+                    }
+                    None => types.push(self.undefined),
+                }
+            }
+            let t = self.get_union_type_ex(&types, UnionReduction::Subtype, None, None);
+            self.widen_for_return(t)
+        };
+        if is_async { self.create_promise_type(t) } else { t }
+    }
+
+    /// `getWidenedType` over a return type: an object literal's fresh
+    /// literal properties widened.
+    fn widen_for_return(&mut self, t: TypeId) -> TypeId {
+        t
+    }
+
+    pub fn create_promise_type(&mut self, t: TypeId) -> TypeId {
+        match self.global_symbol("Promise") {
+            Some(p) => self.type_reference_to_symbol(p, vec![t]),
+            None => self.any,
+        }
+    }
+
+    /// `getAwaitedType`: what `await` gives, the promise's value followed
+    /// through nested promises.
+    pub fn get_awaited_type(&mut self, t: TypeId) -> TypeId {
+        if self.flags(t).intersects(TypeFlags::UNION) {
+            return self.map_type(t, |c, m| c.get_awaited_type(m));
+        }
+        if let TypeData::Object(ObjectKind::Reference { target, args }) = self.ty(t).data.clone()
+            && let Some(s) = self.ty(target).symbol
+        {
+            let name = self.symbols.get(s).name.clone();
+            if (name == "Promise" || name == "PromiseLike") && self.global_symbol(&name) == Some(s) && args.len() == 1 {
+                return self.get_awaited_type(args[0]);
+            }
+        }
+        t
+    }
+
+    /// `checkStatement` for a body met inside an expression.
+    pub(crate) fn check_statement_public(&mut self, f: FileId, s: &'a Statement<'a>) {
+        let list = std::slice::from_ref(s);
+        for st in list {
+            self.check_statement_in_body(f, st);
         }
     }
 
     pub fn remove_nullable(&mut self, t: TypeId) -> TypeId {
-        if !self.flags(t).intersects(TypeFlags::UNION) {
-            return if self.flags(t).intersects(TypeFlags::NULLABLE) { self.never } else { t };
-        }
-        let kept: Vec<TypeId> = self.ty(t).types().iter().copied().filter(|m| !self.flags(*m).intersects(TypeFlags::NULLABLE)).collect();
-        self.get_union_type(&kept)
-    }
-
-    /// A signature with no annotated return: `void` where the body returns
-    /// nothing, `any` until return statements are checked.
-    pub(crate) fn inferred_return_type(&mut self, s: SignatureId) -> TypeId {
-        let Some(d) = self.signature(s).declaration else { return self.any };
-        let body = match self.kind(d) {
-            oxc_ast::AstKind::Function(func) => func.body.as_deref(),
-            oxc_ast::AstKind::MethodDefinition(m) => m.value.body.as_deref(),
-            oxc_ast::AstKind::ArrowFunctionExpression(a) => match &a.body {
-                ArrowFunctionBody::FunctionBody(b) => Some(&**b),
-                other => {
-                    let Some(e) = other.as_expression() else { return self.any };
-                    let t = self.check_expression_cached(d.file, e);
-                    return self.get_widened_literal_type(t);
-                }
-            },
-            _ => None,
-        };
-        let Some(body) = body else { return self.any };
-        let mut returns = Vec::new();
-        collect_returns(&body.statements, &mut returns);
-        if returns.is_empty() {
-            return self.void;
-        }
-        let mut types = Vec::new();
-        for r in returns {
-            match r {
-                Some(e) => types.push(self.check_expression_cached(d.file, e)),
-                None => types.push(self.undefined),
-            }
-        }
-        let t = self.get_union_type_ex(&types, UnionReduction::Subtype, None, None);
-        self.get_widened_literal_type(t)
+        self.get_non_nullable_type(t)
     }
 }
 
-fn collect_returns<'a>(stmts: &'a [Statement<'a>], out: &mut Vec<Option<&'a Expression<'a>>>) {
+fn is_const_reference(t: &TSType<'_>) -> bool {
+    matches!(t, TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const"))
+}
+
+fn template_text(t: &TemplateLiteral<'_>) -> String {
+    t.quasis.iter().map(|q| q.value.cooked.as_ref().map_or_else(|| q.value.raw.to_string(), ToString::to_string)).collect()
+}
+
+/// A bigint literal's digits as a decimal, which is how `tsc` keeps its
+/// value: `0x10n` is `16n`.
+fn bigint_text(raw: &str) -> String {
+    let s = raw.trim_end_matches('n').replace('_', "");
+    let (radix, digits) = if let Some(d) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (16, d)
+    } else if let Some(d) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        (8, d)
+    } else if let Some(d) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        (2, d)
+    } else {
+        return s.trim_start_matches('0').to_string().chars().next().map_or_else(|| "0".to_string(), |_| s.trim_start_matches('0').to_string());
+    };
+    let mut value: Vec<u32> = vec![0];
+    for ch in digits.chars() {
+        let Some(d) = ch.to_digit(radix) else { continue };
+        let mut carry = d;
+        for limb in &mut value {
+            let x = u64::from(*limb) * u64::from(radix) + u64::from(carry);
+            *limb = (x % 1_000_000_000) as u32;
+            carry = (x / 1_000_000_000) as u32;
+        }
+        while carry > 0 {
+            value.push(carry % 1_000_000_000);
+            carry /= 1_000_000_000;
+        }
+    }
+    let mut out = value.last().copied().unwrap_or(0).to_string();
+    for limb in value.iter().rev().skip(1) {
+        let _ = write!(out, "{limb:09}");
+    }
+    out
+}
+
+pub(crate) fn collect_returns<'a>(stmts: &'a [Statement<'a>], out: &mut Vec<Option<&'a Expression<'a>>>) {
     for s in stmts {
         collect_returns_stmt(s, out);
     }

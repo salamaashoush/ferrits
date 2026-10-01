@@ -182,8 +182,14 @@ pub enum ObjectKind {
     Reference { target: TypeId, args: Vec<TypeId> },
     /// A type literal, a function type, an object literal, a class's static
     /// side: an object type named by the symbol whose members it has, under a
-    /// mapper where it was instantiated.
-    Anonymous { mapper: Option<crate::mapper::MapperId> },
+    /// mapper where it was instantiated. `decl` is the syntax it was made
+    /// from and `target` the uninstantiated original, which together key its
+    /// instantiations (`getObjectTypeInstantiation`).
+    Anonymous {
+        mapper: Option<crate::mapper::MapperId>,
+        decl: Option<crate::symbol::Decl>,
+        target: Option<TypeId>,
+    },
 }
 
 #[derive(Clone, Debug)]

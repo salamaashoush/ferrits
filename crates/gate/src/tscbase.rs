@@ -41,6 +41,19 @@ struct Tally {
 }
 
 pub fn main(ctx: &Ctx, rest: &[String]) -> bool {
+    // A checker walk over a deeply recursive type is deep; `tsc` runs on a
+    // JavaScript stack of the same order.
+    let root = ctx.root.clone();
+    let rest = rest.to_vec();
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || run(&root, &rest))
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or(false)
+}
+
+fn run(repo: &Path, rest: &[String]) -> bool {
     let Some(root) = rest.first().map(PathBuf::from) else {
         crate::fatal("tscbase needs a typescript-go checkout");
     };
@@ -70,11 +83,15 @@ pub fn main(ctx: &Ctx, rest: &[String]) -> bool {
             Some(why) => *tally.skipped.entry(why).or_default() += 1,
             None => {
                 let Ok(expected) = std::fs::read_to_string(&baseline) else { continue };
-                run_case(&libs, &name, &text, &expected, &mut tally, &mut report);
+                let opts = options(&text);
+                let checker_options = checker::Options {
+                    no_unchecked_indexed_access: opts.get("nouncheckedindexedaccess").is_some_and(|v| v == "true"),
+                };
+                run_case(&libs, &name, &text, &expected, checker_options, &mut tally, &mut report);
             }
         }
     }
-    let out = ctx.root.join("target/gate/tscbase.txt");
+    let out = repo.join("target/gate/tscbase.txt");
     if let Some(dir) = out.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -193,7 +210,10 @@ fn parse_baseline(text: &str) -> Vec<Entry> {
     out
 }
 
-fn run_case(libs: &Libs, name: &str, text: &str, expected: &str, tally: &mut Tally, report: &mut String) {
+fn run_case(libs: &Libs, name: &str, text: &str, expected: &str, opts: checker::Options, tally: &mut Tally, report: &mut String) {
+    if std::env::var_os("TSCBASE_TRACE").is_some() {
+        eprintln!("{name}");
+    }
     let entries = parse_baseline(expected);
     let alloc = Allocator::default();
     let program = Parser::new(&alloc, text, SourceType::ts()).parse().program;
@@ -209,7 +229,13 @@ fn run_case(libs: &Libs, name: &str, text: &str, expected: &str, tally: &mut Tal
     // which is pre-order as the baseline's walk is: the k-th line about a
     // text is the k-th span with that text.
     let mut by_text: std::collections::HashMap<String, Vec<(u32, u32, Vec<oxc_syntax::node::NodeId>)>> = std::collections::HashMap::new();
-    for n in semantic.nodes().iter() {
+    let nodes = semantic.nodes();
+    for n in nodes.iter() {
+        // A node in type syntax is not one the baseline asks about
+        // (`isPartOfTypeNode`), and would take another's place in the count.
+        if nodes.ancestor_kinds(n.id()).any(is_type_syntax) {
+            continue;
+        }
         let span = n.kind().span();
         let t = text.get(span.start as usize..span.end as usize).unwrap_or("").replace(['\r', '\n'], "");
         let spans = by_text.entry(t).or_default();
@@ -220,6 +246,7 @@ fn run_case(libs: &Libs, name: &str, text: &str, expected: &str, tally: &mut Tal
     }
     let mut taken: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut c = checker::Checker::new(files);
+    c.options = opts;
     let mut clean = true;
     let mut lines = String::new();
     let mut agreed = 0usize;
@@ -265,4 +292,35 @@ fn run_case(libs: &Libs, name: &str, text: &str, expected: &str, tally: &mut Tal
     } else {
         let _ = writeln!(report, "{name}\n{lines}");
     }
+}
+
+fn is_type_syntax(k: oxc_ast::AstKind<'_>) -> bool {
+    use oxc_ast::AstKind as K;
+    matches!(
+        k,
+        K::TSTypeAnnotation(_)
+            | K::TSTypeLiteral(_)
+            | K::TSFunctionType(_)
+            | K::TSConstructorType(_)
+            | K::TSTupleType(_)
+            | K::TSUnionType(_)
+            | K::TSIntersectionType(_)
+            | K::TSArrayType(_)
+            | K::TSTypeReference(_)
+            | K::TSTypeQuery(_)
+            | K::TSIndexedAccessType(_)
+            | K::TSConditionalType(_)
+            | K::TSMappedType(_)
+            | K::TSTypeOperator(_)
+            | K::TSTypeParameterInstantiation(_)
+            | K::TSTypeParameterDeclaration(_)
+            | K::TSInterfaceHeritage(_)
+            | K::TSClassImplements(_)
+            | K::TSTypePredicate(_)
+            | K::TSLiteralType(_)
+            | K::TSTemplateLiteralType(_)
+            | K::TSImportType(_)
+            | K::TSParenthesizedType(_)
+            | K::TSNamedTupleMember(_)
+    )
 }
