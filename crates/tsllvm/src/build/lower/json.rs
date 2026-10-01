@@ -315,6 +315,19 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(call));
                 return Ok(());
             }
+            // `{}` and `object` hold the described box among `unknown`'s
+            // other shapes, and a box is written by the runtime's walk over
+            // the types the program boxes, which is `unknown`'s writer. The
+            // value is converted to `unknown` first, the two tagging their
+            // members differently.
+            Ty::Sum(i) if self.a.sums[*i as usize].members.contains(&Ty::Described) => {
+                let (rv, t, r) = self.convert(RValue::Use(v), ty.clone(), repr, &Ty::Unknown, Repr::F64);
+                let value = self.materialise(rv, t, r);
+                let described = self.json_described_writer(span)?;
+                let call = self.rt_call("ts_json_unknown", vec![w.clone(), value, described], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                return Ok(());
+            }
             // A discriminated union writes whichever member the layout number
             // in its header says it is.
             Ty::Union(_) => {
