@@ -3618,6 +3618,16 @@ pub struct Infer<'a> {
     /// Whether a binding is written from another function, by file and the
     /// file's own symbol.
     flow_elsewhere: HashMap<(FileId, SymbolId), bool>,
+    /// What a reference held at each label a walk joined at, by file,
+    /// scope, label, reference and its declared type hashed, for later walks
+    /// passing the same label: `tsc`'s flow type cache. Valid while
+    /// `flow_epoch` stands, which moves whenever a stored value's recorded
+    /// type changes.
+    flow_labels: HashMap<flow::LabelKey, (u64, Option<flow::Flowed>)>,
+    flow_epoch: u64,
+    /// Every node a store takes its value from, whose type a flow answer
+    /// reads; a change to one moves `flow_epoch`.
+    flow_stored: HashSet<NodeId>,
     /// `const ok = x !== undefined && ...`: a test held in a `const`, which
     /// narrows where the name is tested as it would have where it was written.
     condition_aliases: HashMap<SymbolId, (FileId, &'a Expression<'a>)>,
@@ -3923,6 +3933,9 @@ fn typed<'a>(
         flow_ref_at: HashMap::default(),
         flow_any: HashMap::default(),
         flow_elsewhere: HashMap::default(),
+        flow_labels: HashMap::default(),
+        flow_epoch: 0,
+        flow_stored: HashSet::default(),
         condition_aliases: HashMap::default(),
         unify_nested: 0,
         recording: false,

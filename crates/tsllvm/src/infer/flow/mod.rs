@@ -17,7 +17,7 @@ mod query;
 mod refs;
 
 pub(in crate::infer) use facts::FileFacts;
-pub(in crate::infer) use query::Settled;
+pub(in crate::infer) use query::{Flowed, Settled};
 pub(in crate::infer) use refs::Refs;
 
 use oxc_ast::ast::*;
@@ -28,6 +28,10 @@ use rustc_hash::FxHashMap as HashMap;
 pub use bind::bind;
 
 pub type FlowId = u32;
+
+/// A label's answer for one reference: the file, the scope node types were
+/// read under, the label, the reference and its declared type hashed.
+pub type LabelKey = (u32, u32, FlowId, u32, u64);
 
 /// The node every path that cannot be taken ends at.
 pub const UNREACHABLE: FlowId = 0;

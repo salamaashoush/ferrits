@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use oxc_ast::ast::*;
 
-use super::facts::{Facts, FileFacts};
+use super::facts::{Facts, FileFacts, NOT_LINEAR, bit};
 use super::refs::RefId;
 use super::{Flow, FlowId, Graph, Source, Target, bind};
 use crate::infer::Infer;
@@ -36,12 +36,18 @@ struct Walk<'g, 'a> {
     /// function was made, which only a binding nothing can have changed
     /// since may: asked the first time a walk reaches a function's start.
     settled: Settled<'a>,
+    /// Whether the answer read a store whose value is not typed yet, or a
+    /// loop's partial answer, and so is not one to keep for the next read.
+    incomplete: bool,
+    /// `declared`, hashed, which an answer kept at a label is kept under:
+    /// a member's declared type follows what its object was read as.
+    fingerprint: u64,
 }
 
 /// What a walk found: the declared type, kept unspelled because it is the
 /// common answer and may be large, or something narrower.
 #[derive(Clone, PartialEq)]
-enum Flowed {
+pub(in crate::infer) enum Flowed {
     Declared,
     Ty(Ty),
 }
@@ -108,6 +114,8 @@ impl<'a> Infer<'a> {
             done: Vec::new(),
             reduced: Vec::new(),
             settled,
+            incomplete: false,
+            fingerprint: fingerprint(declared),
         };
         Some(match self.flow_walk(&mut w, at) {
             Some(Flowed::Ty(t)) => t,
@@ -155,7 +163,16 @@ impl<'a> Infer<'a> {
 
     /// The type at `f`, or `None` where no path reaches it.
     fn flow_walk(&mut self, w: &mut Walk<'_, 'a>, mut f: FlowId) -> Option<Flowed> {
+        let mask = bit(w.reference) | bit(w.root);
         loop {
+            // Past every node that cannot be about the reference.
+            loop {
+                let (prev, bloom) = w.facts.skip[f as usize];
+                if prev == NOT_LINEAR || bloom & mask != 0 {
+                    break;
+                }
+                f = prev;
+            }
             match w.g.node(f) {
                 Flow::Unreachable => return None,
                 Flow::Start(func) => {
@@ -188,6 +205,11 @@ impl<'a> Infer<'a> {
                                 Flowed::Declared => Flowed::Declared,
                             });
                         }
+                        if let Source::Value(e) = source
+                            && self.ty_at_opt(e.node_id()).is_none()
+                        {
+                            w.incomplete = true;
+                        }
                         let store = matches!(target, Target::Name(_) | Target::Member(_));
                         let t = self.assigned(source, w.declared, store);
                         return Some(if t == *w.declared { Flowed::Declared } else { Flowed::Ty(t) });
@@ -201,6 +223,11 @@ impl<'a> Infer<'a> {
                         continue;
                     }
                     let (test, positive, optional, prev) = (*test, *positive, *optional, *prev);
+                    // A test a back edge reaches before it was typed says less
+                    // than it will once it is.
+                    if self.ty_at_opt(test.node_id()).is_none() {
+                        w.incomplete = true;
+                    }
                     let t = self.flow_walk(w, prev)?;
                     let t = Self::spelled(w, t);
                     let n = if optional {
@@ -248,16 +275,23 @@ impl<'a> Infer<'a> {
                     if let Some((_, t)) = w.done.iter().find(|(d, _)| *d == f) {
                         return t.clone();
                     }
-                    let ants = match w.reduced.iter().rev().find(|(l, _)| *l == f) {
-                        Some((_, r)) => r.clone(),
-                        None => ants.clone(),
-                    };
+                    let reduced = w.reduced.iter().rev().find(|(l, _)| *l == f).map(|(_, r)| r.clone());
+                    let shared = reduced.is_none();
+                    if shared && let Some(t) = self.label_cached(w, f) {
+                        return t;
+                    }
+                    let ants = reduced.unwrap_or_else(|| ants.clone());
+                    let outer = std::mem::replace(&mut w.incomplete, false);
                     let mut paths = Vec::with_capacity(ants.len());
                     for a in &ants {
                         paths.push(self.flow_walk(w, *a));
                     }
                     let t = self.join_flowed(w, paths);
                     w.done.push((f, t.clone()));
+                    if shared {
+                        self.label_keep(w, f, &t);
+                    }
+                    w.incomplete |= outer;
                     return t;
                 }
                 Flow::Loop(ants) => {
@@ -266,8 +300,13 @@ impl<'a> Infer<'a> {
                     }
                     if let Some((_, partial)) = w.open.iter().find(|(l, _)| *l == f) {
                         let partial = partial.clone();
+                        w.incomplete = true;
                         return self.join_flowed(w, partial);
                     }
+                    if let Some(t) = self.label_cached(w, f) {
+                        return t;
+                    }
+                    let outer = std::mem::replace(&mut w.incomplete, false);
                     let ants = ants.clone();
                     w.open.push((f, Vec::new()));
                     let mut paths = Vec::with_capacity(ants.len());
@@ -281,6 +320,8 @@ impl<'a> Infer<'a> {
                     w.open.retain(|(l, _)| *l != f);
                     let t = self.join_flowed(w, paths);
                     w.done.push((f, t.clone()));
+                    self.label_keep(w, f, &t);
+                    w.incomplete |= outer;
                     return t;
                 }
                 Flow::Reduce { target, antecedents, prev } => {
@@ -292,6 +333,22 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+    }
+
+    /// What a label answered for this reference on an earlier read's walk,
+    /// which is `tsc`'s cache of a flow type at a node more than one path
+    /// reaches. A read late in a long body would otherwise walk every branch
+    /// back to its start again.
+    fn label_cached(&self, w: &Walk<'_, 'a>, f: FlowId) -> Option<Option<Flowed>> {
+        let (epoch, t) = self.flow_labels.get(&(self.file, self.scope, f, w.reference, w.fingerprint))?;
+        (*epoch == self.flow_epoch).then(|| t.clone())
+    }
+
+    fn label_keep(&mut self, w: &Walk<'_, 'a>, f: FlowId, t: &Option<Flowed>) {
+        if w.incomplete {
+            return;
+        }
+        self.flow_labels.insert((self.file, self.scope, f, w.reference, w.fingerprint), (self.flow_epoch, t.clone()));
     }
 
     fn join_flowed(&mut self, w: &Walk<'_, 'a>, paths: Vec<Option<Flowed>>) -> Option<Flowed> {
@@ -417,4 +474,11 @@ fn present_or_absent(t: Ty, present: bool) -> Ty {
         (Ty::Unknown | Ty::Any | Ty::Error, false) => t,
         (_, false) => Ty::Never,
     }
+}
+
+fn fingerprint(t: &Ty) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    t.hash(&mut h);
+    h.finish()
 }

@@ -13,6 +13,14 @@ use super::refs::RefId;
 use super::{Flow, FlowId, Graph, Target};
 use crate::infer::Infer;
 
+/// The antecedent of a node that is not one antecedent and a fact.
+pub(in crate::infer) const NOT_LINEAR: FlowId = FlowId::MAX;
+
+/// A reference's bit in a node's bloom.
+pub(in crate::infer) fn bit(r: RefId) -> u64 {
+    1 << (r % 64)
+}
+
 #[derive(Default)]
 pub(in crate::infer) struct Facts {
     /// What an assignment writes.
@@ -29,6 +37,11 @@ pub(in crate::infer) struct Facts {
 /// touch: a reference none of them touches holds what it was declared.
 pub(in crate::infer) struct FileFacts {
     pub nodes: Vec<Facts>,
+    /// For a node with one antecedent and nothing else to it (an assignment,
+    /// a test, a call), that antecedent and a bloom of the references the
+    /// node writes the root of or reads. A walk whose reference's bits are
+    /// not in it passes the node without looking at it.
+    pub skip: Vec<(FlowId, u64)>,
     pub tested: HashSet<RefId>,
     pub written: HashSet<RefId>,
     /// The bases of stores through a computed key.
@@ -47,6 +60,7 @@ impl<'a> Infer<'a> {
         }
         let mut all = FileFacts {
             nodes: Vec::with_capacity(g.nodes.len()),
+            skip: Vec::with_capacity(g.nodes.len()),
             tested: HashSet::default(),
             written: HashSet::default(),
             anywhere: Vec::new(),
@@ -63,6 +77,9 @@ impl<'a> Infer<'a> {
                     }
                 }
                 Flow::Assign { .. } | Flow::Tested { .. } => {
+                    if let Flow::Assign { source: super::Source::Value(e), .. } = g.node(f) {
+                        self.flow_stored.insert(e.node_id());
+                    }
                     if let Some(w) = facts.written {
                         if facts.anywhere {
                             all.anywhere.push(w);
@@ -73,6 +90,22 @@ impl<'a> Infer<'a> {
                 }
                 _ => {}
             }
+            let prev = match g.node(f) {
+                Flow::Assign { prev, .. }
+                | Flow::Cond { prev, .. }
+                | Flow::Tested { prev, .. }
+                | Flow::Switch { prev, .. }
+                | Flow::Call { prev, .. } => *prev,
+                _ => NOT_LINEAR,
+            };
+            let mut bloom = 0u64;
+            if let Some(w) = facts.written {
+                bloom |= bit(self.flow_refs.root(w));
+            }
+            for r in &facts.reads {
+                bloom |= bit(*r);
+            }
+            all.skip.push((prev, bloom));
             all.nodes.push(facts);
         }
         let r = Rc::new(all);
