@@ -3611,7 +3611,7 @@ pub struct Infer<'a> {
     narrowed: Narrowed,
     /// `const ok = x !== undefined && ...`: a test held in a `const`, which
     /// narrows where the name is tested as it would have where it was written.
-    condition_aliases: HashMap<SymbolId, &'a Expression<'a>>,
+    condition_aliases: HashMap<SymbolId, (FileId, &'a Expression<'a>)>,
     /// Final pass: record per-node reprs instead of only propagating.
     recording: bool,
     /// Which instantiation is being typed, or zero for the program itself.

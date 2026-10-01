@@ -5017,7 +5017,8 @@ impl<'a> Infer<'a> {
         // reassigned since: `const again = own !== undefined; again ? own : r`.
         if let Expression::Identifier(id) = test.without_parentheses()
             && let Some(s) = self.sym_of(id)
-            && let Some(alias) = self.condition_aliases.get(&s).copied()
+            && let Some((home, alias)) = self.condition_aliases.get(&s).copied()
+            && home == self.file
             && self.reads_only_consts(alias)
         {
             let mut out = self.narrow(alias, positive);

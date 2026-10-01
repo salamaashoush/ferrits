@@ -2669,7 +2669,7 @@ impl<'a> Infer<'a> {
                         Expression::BinaryExpression(_) | Expression::LogicalExpression(_) | Expression::UnaryExpression(_)
                     )
                 {
-                    self.condition_aliases.insert(s, init);
+                    self.condition_aliases.insert(s, (self.file, init));
                 }
                 self.set_var_ty(s, ty);
                 self.a
