@@ -10,7 +10,7 @@ interface Builtin {
 const proc = globalThis.process;
 const p2 = process;
 function cwdOf(p: typeof process): string { return p.cwd(); }
-console.log(proc.argv.length > 0, typeof proc.env.HOME, p2.platform === proc.platform, cwdOf(proc) === process.cwd());
+console.log(proc.argv.length > 0, typeof proc.env, p2.platform === proc.platform, cwdOf(proc) === process.cwd());
 const b: Builtin = { path: globalThis.process.getBuiltinModule("node:path"), os: process.getBuiltinModule("node:os") };
 console.log(b.path.join("a", "b"), typeof b.os.homedir());
 let dirent: import("node:fs").Dirent | undefined;

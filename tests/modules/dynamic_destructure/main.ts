@@ -7,3 +7,4 @@ async function run() {
   console.log(found.dir, found.proofs, metadataDir("/s"), VERSION);
 }
 await run();
+export {};

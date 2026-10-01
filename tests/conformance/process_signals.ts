@@ -1,4 +1,6 @@
 // exits: 3
+// engine-lacks: wasi a process to signal, a module having no pid of its own
+// engine-lacks: browser a process to signal, a page having no pid of its own
 // `process.on` for a signal named by a variable and by a literal, `once`,
 // `off`, and `exit`, which runs with the status the process leaves with.
 

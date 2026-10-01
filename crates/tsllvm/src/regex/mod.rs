@@ -757,10 +757,10 @@ mod tests {
     }
 
     #[test]
-    fn what_needs_a_stack_is_refused_by_name() {
+    fn what_needs_a_stack_goes_to_the_backtracking_engine() {
         for p in [r"(ab)+", r"(?=x)", r"(a)\1", r"(?<=x)"] {
-            let e = parse(p, "").expect_err(p);
-            assert!(e.contains("not supported") || e.contains("stack"), "{p}: {e}");
+            let re = parse(p, "").unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert!(re.backtrack, "{p} would run on the matcher that has no stack");
         }
     }
 
