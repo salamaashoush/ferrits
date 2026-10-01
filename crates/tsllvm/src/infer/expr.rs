@@ -1297,7 +1297,11 @@ impl<'a> Infer<'a> {
                         Ty::StrLit(_) | Ty::StrSet(_) | Ty::Union(_) | Ty::Sum(_)
                     )
                 });
-                let b = self.tc_expr(&c.alternate, lit_hint.or(Some(&a)));
+                // An arm that is `undefined` or `null` says nothing about the
+                // other, which takes the position's hint instead:
+                // `ok ? undefined : { version: (v) => v }` as a `View | undefined`.
+                let after_absent = hint.filter(|_| matches!(a, Ty::Undef | Ty::Null));
+                let b = self.tc_expr(&c.alternate, after_absent.or(lit_hint).or(Some(&a)));
                 self.unnarrow(saved);
                 if let Some(j) = join_str_lits(&a, &b) {
                     return j;

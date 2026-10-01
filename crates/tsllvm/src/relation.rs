@@ -350,7 +350,10 @@ impl TypeRelation<'_> {
             //
             // A layout of data members is not this: it stays what it is, and
             // an options bag pays nothing.
-            (g, Ty::Iface(i)) if !matches!(g, Ty::Undef | Ty::Null | Ty::Never) => {
+            // A value that may be absent is not one: the witness has to be
+            // made from something, and `View | undefined` into a `View` was
+            // accepted and then called through the null pointer.
+            (g, Ty::Iface(i)) if !matches!(g, Ty::Undef | Ty::Null | Ty::Never) && g.nullish().is_none() => {
                 self.same_iface(g, *i) || self.satisfies(g, *i)
             }
             // A layout that begins with another layout is one of them, the
