@@ -443,6 +443,10 @@ impl<'a> Checker<'a> {
         if flags.intersects(SymbolFlags::ENUM_MEMBER) {
             return self.number;
         }
+        if flags.intersects(SymbolFlags::ACCESSOR) {
+            let t = self.type_of_accessors(sym);
+            return if flags.intersects(SymbolFlags::OPTIONAL) { self.add_optionality(t) } else { t };
+        }
         let Some(d) = sym.value_declaration.or_else(|| sym.declarations.first().copied()) else {
             return self.error;
         };
@@ -547,6 +551,66 @@ impl<'a> Checker<'a> {
             AstKind::CatchParameter(_) => self.unknown,
             _ => self.any,
         }
+    }
+
+    /// `getTypeOfAccessors`: the getter's annotation, the setter's, then
+    /// what the getter's body returns.
+    fn type_of_accessors(&mut self, sym: &crate::symbol::Symbol) -> TypeId {
+        let mut getter = None;
+        let mut setter = None;
+        for d in &sym.declarations {
+            if let Some((func, is_get)) = self.accessor_function(*d) {
+                if is_get {
+                    getter.get_or_insert(func);
+                } else {
+                    setter.get_or_insert(func);
+                }
+            }
+        }
+        if let Some(t) = getter.and_then(|g| self.annotated_accessor_type(g, true)) {
+            return t;
+        }
+        if let Some(t) = setter.and_then(|s| self.annotated_accessor_type(s, false)) {
+            return t;
+        }
+        if let Some(g) = getter
+            && let Some(sig) = self.signature_of_declaration(g)
+            && self.has_body(g)
+        {
+            return self.return_type_of_signature(sig);
+        }
+        self.any
+    }
+
+    /// An accessor declaration's function and whether it is the getter.
+    fn accessor_function(&self, d: Decl) -> Option<(Decl, bool)> {
+        match self.kind(d) {
+            AstKind::MethodDefinition(m) if matches!(m.kind, MethodDefinitionKind::Get | MethodDefinitionKind::Set) => {
+                Some((Self::decl(d.file, m.value.node_id()), m.kind == MethodDefinitionKind::Get))
+            }
+            AstKind::ObjectProperty(p) if matches!(p.kind, PropertyKind::Get | PropertyKind::Set) => {
+                Some((Self::decl(d.file, p.value.node_id()), p.kind == PropertyKind::Get))
+            }
+            AstKind::TSMethodSignature(m) if matches!(m.kind, TSMethodSignatureKind::Get | TSMethodSignatureKind::Set) => Some((d, m.kind == TSMethodSignatureKind::Get)),
+            _ => None,
+        }
+    }
+
+    /// `getAnnotatedAccessorType`: a getter's return annotation or a
+    /// setter's parameter annotation.
+    fn annotated_accessor_type(&mut self, d: Decl, is_get: bool) -> Option<TypeId> {
+        let (return_type, params) = match self.kind(d) {
+            AstKind::Function(func) => (func.return_type.as_deref(), Some(&*func.params)),
+            AstKind::TSMethodSignature(m) => (m.return_type.as_deref(), Some(&*m.params)),
+            _ => return None,
+        };
+        let node = if is_get {
+            &return_type?.type_annotation
+        } else {
+            let p = params?.items.first()?;
+            &p.type_annotation.as_ref()?.type_annotation
+        };
+        Some(self.get_type_from_type_node(d.file, node))
     }
 
     /// `T | undefined` for an optional position (`addOptionality`).
