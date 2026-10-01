@@ -94,45 +94,7 @@ impl<'a> Infer<'a> {
         self.type_params.pop();
         self.file = save;
 
-        let mut out = Vec::new();
-        for (i, want) in declared.iter().enumerate() {
-            let Some(e) = c.arguments.get(i).and_then(|a| a.as_expression()) else { continue };
-            // An object literal has no layout until its position gives it
-            // one, so the hint builds it at the parameter's and there is
-            // nothing to specialise against. Only a value that already has a
-            // layout of its own can hand the callee a different one.
-            if matches!(e, Expression::ObjectExpression(_)) {
-                continue;
-            }
-            if !matches!(want.inner(), Ty::Shape(_) | Ty::Gen(_)) {
-                continue;
-            }
-            // Quietly, and at no hint: this is a question about the layout the
-            // argument already has, and `tc_sig_call` is what types it for
-            // real once the body has been picked. Reporting from here would
-            // say what a literal looks like before its hint reached it.
-            let quiet = std::mem::replace(&mut self.quiet, true);
-            let got = self.tc_expr(e, None);
-            self.quiet = quiet;
-            if let Some(with) = self.iterable_override(want, &got) {
-                out.push((i, with));
-                continue;
-            }
-            if !matches!(want.inner(), Ty::Shape(_)) {
-                continue;
-            }
-            if self.compatible(&got, want) || !self.contains_layout(&got, want) {
-                continue;
-            }
-            // The absent case travels with it: a parameter declared optional
-            // stays optional at the layout it was given.
-            let with = match want.nullish() {
-                Some(n) => Ty::Opt(Box::new(got.inner().clone()), n),
-                None => got.inner().clone(),
-            };
-            out.push((i, with));
-        }
-        out
+        self.param_overrides(c, &declared)
     }
 
     /// What one step of an iterable hands over, where the type alone decides.
@@ -143,7 +105,7 @@ impl<'a> Infer<'a> {
     /// already names.
     pub(super) fn iterable_elem(&self, t: &Ty) -> Option<Ty> {
         match t.inner() {
-            Ty::Array(e) | Ty::Set(e) | Ty::Gen(e) | Ty::AsyncGen(e) => Some((**e).clone()),
+            Ty::Array(e) | Ty::Set(e) | Ty::Gen(e) | Ty::AsyncGen(e) | Ty::Iter(e) => Some((**e).clone()),
             Ty::TypedArray(_) => Some(Ty::Num),
             Ty::Str => Some(Ty::Str),
             Ty::Map(k, v) => Some(Ty::tuple(vec![(**k).clone(), (**v).clone()])),
@@ -192,43 +154,7 @@ impl<'a> Infer<'a> {
         // resolves to.
         let key = self.fn_key(name)?.clone();
         let (decl, decl_file) = *self.plain_fns.get(&key)?;
-        let mut over = Vec::new();
-        for (i, want) in sig.params.iter().enumerate() {
-            // An argument that was left off says nothing about the layout, and
-            // giving up on the whole call for one is what kept `runMain(cmd)`
-            // from specialising at all: its second parameter is optional.
-            let Some(e) = c.arguments.get(i).and_then(|a| a.as_expression()) else {
-                continue;
-            };
-            // An object literal has no layout until its position gives it
-            // one, so the hint builds it at the parameter's and there is
-            // nothing to specialise against. Only a value that already has a
-            // layout of its own can hand the callee a different one.
-            if matches!(e, Expression::ObjectExpression(_)) {
-                continue;
-            }
-            if !matches!(want.inner(), Ty::Shape(_) | Ty::Gen(_)) {
-                continue;
-            }
-            let quiet = std::mem::replace(&mut self.quiet, true);
-            let got = self.tc_expr(e, None);
-            self.quiet = quiet;
-            if let Some(with) = self.iterable_override(want, &got) {
-                over.push((i, with));
-                continue;
-            }
-            if !matches!(want.inner(), Ty::Shape(_)) {
-                continue;
-            }
-            if self.compatible(&got, want) || !self.contains_layout(&got, want) {
-                continue;
-            }
-            let with = match want.nullish() {
-                Some(n) => Ty::Opt(Box::new(got.inner().clone()), n),
-                None => got.inner().clone(),
-            };
-            over.push((i, with));
-        }
+        let over = self.param_overrides(c, &sig.params);
         if over.is_empty() {
             return None;
         }
@@ -442,6 +368,104 @@ impl<'a> Infer<'a> {
     /// Whether every field the wanted layout names is in this one, at the same
     /// type. The offsets are not shared, which is the whole reason the callee
     /// is compiled again rather than the value being converted.
+    /// The parameters a call hands a value of another layout than declared,
+    /// and the type the callee is compiled against for each.
+    ///
+    /// `{ stdout, stderr }` and a `RunIO` share both fields and neither is at
+    /// the other's offset, layout order being alphabetical. A per-call
+    /// compiler has to copy, which loses the value's identity; a whole-program
+    /// one compiles the callee against what it was handed, and a parameter
+    /// the body only reads costs nothing for it. The same holds inside a
+    /// container: `Workspace[]` handed to `{ path, name }[]` is a body that
+    /// walks `Workspace`s, and a body that stores a narrower value into one is
+    /// a refusal in that body rather than a wrong answer here.
+    fn param_overrides(&mut self, c: &'a CallExpression<'a>, params: &[Ty]) -> Vec<(usize, Ty)> {
+        let mut out = Vec::new();
+        for (i, want) in params.iter().enumerate() {
+            // An argument left off says nothing about the layout.
+            let Some(e) = c.arguments.get(i).and_then(|a| a.as_expression()) else { continue };
+            // An object literal has no layout until its position gives it
+            // one, so the hint builds it at the parameter's.
+            if matches!(e, Expression::ObjectExpression(_)) || !holds_layout(want) {
+                continue;
+            }
+            // Quietly, and at no hint: this is a question about the type the
+            // argument already has, and `tc_sig_call` types it for real once
+            // the body has been picked.
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let got = self.tc_expr(e, None);
+            self.quiet = quiet;
+            if let Some(with) = self.iterable_override(want, &got) {
+                out.push((i, with));
+                continue;
+            }
+            // An array literal is built at the parameter's element type too.
+            if matches!(e, Expression::ArrayExpression(_)) || self.compatible(&got, want) {
+                continue;
+            }
+            if let Some(with) = self.layout_override(want, &got, 0) {
+                out.push((i, with));
+            }
+        }
+        out
+    }
+
+    /// `got` where it holds `want`'s layouts at different ones, at any depth
+    /// of array, tuple, set and map, or `None` where it does not. An element
+    /// declared `unknown` takes whatever the argument holds.
+    fn layout_override(&mut self, want: &Ty, got: &Ty, depth: u32) -> Option<Ty> {
+        if depth > 8 {
+            return None;
+        }
+        let (w, g) = (want.inner(), got.inner());
+        if got.is_opt() && !want.is_opt() {
+            return None;
+        }
+        let present = match (w, g) {
+            _ if w == g => return None,
+            (Ty::Shape(_), Ty::Shape(_)) if self.contains_layout(g, w) => g.clone(),
+            (Ty::Unknown, _) if depth > 0 && !g.is_opt() => g.clone(),
+            (Ty::Array(we), Ty::Array(ge)) => Ty::Array(Box::new(self.element_override(we, ge, depth)?)),
+            (Ty::Set(we), Ty::Set(ge)) => Ty::Set(Box::new(self.element_override(we, ge, depth)?)),
+            (Ty::Map(wk, wv), Ty::Map(gk, gv)) if wk == gk => {
+                Ty::Map(gk.clone(), Box::new(self.element_override(wv, gv, depth)?))
+            }
+            (Ty::Tuple(ws), Ty::Tuple(gs)) if ws.len() == gs.len() => {
+                let mut items = Vec::with_capacity(ws.len());
+                let mut changed = false;
+                for (we, ge) in ws.iter().zip(gs.iter()) {
+                    if we == ge {
+                        items.push(we.clone());
+                    } else {
+                        items.push(self.element_override(we, ge, depth)?);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return None;
+                }
+                Ty::tuple(items)
+            }
+            _ => return None,
+        };
+        Some(match want.nullish() {
+            Some(n) if !present.is_opt() => Ty::Opt(Box::new(present), n),
+            _ => present,
+        })
+    }
+
+    /// One element's override, or the argument's own element where it
+    /// already fits the declared one.
+    fn element_override(&mut self, want: &Ty, got: &Ty, depth: u32) -> Option<Ty> {
+        if want == got {
+            return Some(want.clone());
+        }
+        if let Some(t) = self.layout_override(want, got, depth + 1) {
+            return Some(t);
+        }
+        self.compatible(got, want).then(|| got.clone())
+    }
+
     fn contains_layout(&mut self, got: &Ty, want: &Ty) -> bool {
         let (Ty::Shape(w), Ty::Shape(gi)) = (want.inner(), got.inner()) else { return false };
         let wf = match self.a.shapes.get(*w as usize) {
@@ -1822,5 +1846,17 @@ impl<'a> Infer<'a> {
         // caller reading them positionally needs every one, so this answers
         // only where all of them were found.
         names.iter().map(|n| out.get(n).cloned()).collect()
+    }
+}
+
+/// Whether a parameter's type holds a layout anywhere a call may hand it a
+/// different one, or is an iterable a call may hand any of.
+fn holds_layout(t: &Ty) -> bool {
+    match t.inner() {
+        Ty::Shape(_) | Ty::Gen(_) | Ty::Unknown => true,
+        Ty::Array(e) | Ty::Set(e) => holds_layout(e),
+        Ty::Map(_, v) => holds_layout(v),
+        Ty::Tuple(items) => items.iter().any(holds_layout),
+        _ => false,
     }
 }
