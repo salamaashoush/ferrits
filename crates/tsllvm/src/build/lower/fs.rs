@@ -1081,3 +1081,77 @@ pub fn watcher<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.emit(StmtKind::Eval(call));
     Ok((RValue::Use(recv), Ty::StatWatcher, cx.repr))
 }
+
+/// A time argument as the seconds node reads it: a number as it is, and a
+/// `Date` as its milliseconds over a thousand.
+fn seconds_at<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, i: usize) -> R<Operand> {
+    let Some(e) = cx.call.arguments.get(i).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "a time is missing here");
+    };
+    if matches!(b.node_ty(e.node_id()).inner(), Ty::Date) {
+        let (rv, t, r) = b.expr(e)?;
+        let date = b.materialise(rv, t, r);
+        let ms = b.rt_call("ts_date_time", vec![date], Ty::Num, Repr::F64);
+        let ms = b.materialise(ms, Ty::Num, Repr::F64);
+        let s = RValue::Binary(BinOp::Div, ms, Operand::Const(Const::F64(1000f64.to_bits())));
+        return Ok(b.materialise(s, Ty::Num, Repr::F64));
+    }
+    if matches!(b.node_ty(e.node_id()).inner(), Ty::Str | Ty::StrLit(_)) {
+        let (rv, t, r) = b.expr(e)?;
+        let text = b.materialise(rv, t.clone(), r);
+        let (rv, t, r) = b.to_number_op(text, &t, r, Repr::F64, e.span())?;
+        return Ok(b.materialise(rv, t, r));
+    }
+    let (rv, t, r) = b.expr_as(e, &Ty::Num, Repr::F64)?;
+    Ok(b.materialise(rv, t, r))
+}
+
+fn utimes_args<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, first: &Ty) -> R<Vec<Operand>> {
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "a path or a descriptor is missing here");
+    };
+    let (rv, t, r) = b.expr_as(e, first, Repr::F64)?;
+    let target = b.materialise(rv, t, r);
+    let atime = seconds_at(b, cx, 1)?;
+    let mtime = seconds_at(b, cx, 2)?;
+    Ok(vec![target, atime, mtime])
+}
+
+fn utimes_on<'a>(b: &mut Builder<'a>, cx: Cx<'a>, follow_not: bool) -> R<(RValue, Ty, Repr)> {
+    let mut args = utimes_args(b, &cx, &Ty::Str)?;
+    args.push(Operand::Const(Const::Bool(follow_not)));
+    let call = b.rt_call("ts_utimes", args, Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+pub fn utimes_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    utimes_on(b, cx, false)
+}
+
+pub fn lutimes_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    utimes_on(b, cx, true)
+}
+
+pub fn futimes_sync<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let args = utimes_args(b, &cx, &Ty::Num)?;
+    let call = b.rt_call("ts_futimes_sync", args, Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+fn utimes_promise<'a>(b: &mut Builder<'a>, cx: Cx<'a>, follow_not: bool) -> R<(RValue, Ty, Repr)> {
+    let mut args = utimes_args(b, &cx, &Ty::Str)?;
+    args.push(Operand::Const(Const::Bool(follow_not)));
+    let out = Ty::Promise(Box::new(Ty::Void));
+    let rv = b.rt_call("ts_utimes_async", args, out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
+pub fn utimes_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    utimes_promise(b, cx, false)
+}
+
+pub fn lutimes_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    utimes_promise(b, cx, true)
+}

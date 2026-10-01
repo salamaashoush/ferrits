@@ -77,18 +77,19 @@ members! {
             Lower::Rt("ts_chown", &[At(0), At(1), At(2), Const(B(true))]);
         fn linkSync(Str, Str) -> Void =
             Lower::Rt("ts_link", &[At(0), At(1), Const(B(false))]);
-        fn symlinkSync(Str, Str) -> Void =
+        // The third argument is the link's kind, which only Windows reads.
+        opt2 symlinkSync(Str, Str, (Opt<Str>)) -> Void =
             Lower::Rt("ts_link", &[At(0), At(1), Const(B(true))]);
         fn readlinkSync(Str) -> Str = Lower::Rt("ts_readlink", &[At(0)]);
         fn realpathSync(Str) -> Str = Lower::Rt("ts_realpath", &[At(0)]);
         opt1 truncateSync(Str, Num) -> Void =
             Lower::Rt("ts_truncate", &[At(0), AtOr(1, F(0.0))]);
-        // Seconds since the epoch, which is what node takes when it is handed
-        // numbers rather than dates.
-        fn utimesSync(Str, Num, Num) -> Void =
-            Lower::Rt("ts_utimes", &[At(0), At(1), At(2), Const(B(false))]);
-        fn lutimesSync(Str, Num, Num) -> Void =
-            Lower::Rt("ts_utimes", &[At(0), At(1), At(2), Const(B(true))]);
+        // Seconds since the epoch, or a `Date`, which node reads as its
+        // milliseconds over a thousand.
+        fn utimesSync(Str, _, _) -> Void from utimes_ty =
+            Lower::Custom(crate::build::lower::fs::utimes_sync);
+        fn lutimesSync(Str, _, _) -> Void from utimes_ty =
+            Lower::Custom(crate::build::lower::fs::lutimes_sync);
         fn mkdtempSync(Str) -> Str = Lower::Rt("ts_mkdtemp", &[At(0)]);
 
         // What filesystem a path is on. `bigint: true` answers the same eight
@@ -115,8 +116,8 @@ members! {
             Lower::Rt("ts_fchmod_sync", &[At(0), At(1)]);
         fn fchownSync(Num, Num, Num) -> Void =
             Lower::Rt("ts_fchown_sync", &[At(0), At(1), At(2)]);
-        fn futimesSync(Num, Num, Num) -> Void =
-            Lower::Rt("ts_futimes_sync", &[At(0), At(1), At(2)]);
+        fn futimesSync(Num, _, _) -> Void from utimes_ty =
+            Lower::Custom(crate::build::lower::fs::futimes_sync);
         fn fsyncSync(Num) -> Void =
             Lower::Rt("ts_fsync_sync", &[At(0), Const(B(false))]);
         fn fdatasyncSync(Num) -> Void =
@@ -517,4 +518,15 @@ fn glob_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         _ => Ty::Str,
     };
     Ok(Ty::Array(Box::new(elem)))
+}
+
+/// The times `utimes` and its siblings take: seconds since the epoch, as a
+/// number or a numeric string, or a `Date`.
+pub(super) fn utimes_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    for t in r.args().iter().skip(1).take(2) {
+        if !matches!(t.inner(), Ty::Num | Ty::NumSet(_) | Ty::Date | Ty::Str | Ty::StrLit(_)) {
+            return Err(format!("a time here is seconds since the epoch or a `Date`, and this is a `{t}`"));
+        }
+    }
+    Ok(Ty::Void)
 }

@@ -85,7 +85,7 @@ members! {
             Lower::Rt("ts_chown_async", &[At(0), At(1), At(2), Const(B(true))]);
         fn link(Str, Str) -> (Promise<Void>) =
             Lower::Rt("ts_link_async", &[At(0), At(1), Const(B(false))]);
-        fn symlink(Str, Str) -> (Promise<Void>) =
+        opt2 symlink(Str, Str, (Opt<Str>)) -> (Promise<Void>) =
             Lower::Rt("ts_link_async", &[At(0), At(1), Const(B(true))]);
         fn readlink(Str) -> (Promise<Str>) =
             Lower::Rt("ts_readlink_async", &[At(0)]);
@@ -95,12 +95,12 @@ members! {
         // is reported against `open` rather than against `truncate`.
         fn truncate(Str, Num) -> (Promise<Void>) =
             Lower::Rt("ts_truncate_async", &[At(0), AtOr(1, F(0.0))]);
-        // Seconds since the epoch, which is what node takes when it is handed
-        // numbers rather than dates.
-        fn utimes(Str, Num, Num) -> (Promise<Void>) =
-            Lower::Rt("ts_utimes_async", &[At(0), At(1), At(2), Const(B(false))]);
-        fn lutimes(Str, Num, Num) -> (Promise<Void>) =
-            Lower::Rt("ts_utimes_async", &[At(0), At(1), At(2), Const(B(true))]);
+        // Seconds since the epoch, or a `Date`, which node reads as its
+        // milliseconds over a thousand.
+        fn utimes(Str, _, _) -> (Promise<Void>) from utimes_promise_ty =
+            Lower::Custom(crate::build::lower::fs::utimes_async);
+        fn lutimes(Str, _, _) -> (Promise<Void>) from utimes_promise_ty =
+            Lower::Custom(crate::build::lower::fs::lutimes_async);
         // Six `X`s are appended to the prefix and the directory that was made
         // is what comes back.
         fn mkdtemp(Str) -> (Promise<Str>) = Lower::Rt("ts_mkdtemp_async", &[At(0)]);
@@ -172,4 +172,9 @@ fn readdir_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// What `statfs` answers, which is `statfsSync`'s answer in a promise.
 fn statfs_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Promise(Box::new(record::ty(r, "StatFs")?)))
+}
+
+fn utimes_promise_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    super::fs::utimes_ty(r)?;
+    Ok(Ty::Promise(Box::new(Ty::Void)))
 }
