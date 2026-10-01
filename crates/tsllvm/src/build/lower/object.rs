@@ -1249,6 +1249,23 @@ impl<'a> Builder<'a> {
                 let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(refuse));
                 self.terminate(Term::Unreachable);
+            } else if let Ty::Array(elem) = &m {
+                let elem = (**elem).clone();
+                let rv = self.sum_get(of, &m, o.clone());
+                let list = self.into_temp(rv, m.clone(), Repr::F64);
+                let rv = self.dict_new(&Ty::Unknown, record.clone());
+                let filled = self.into_temp(rv, record.clone(), Repr::F64);
+                let base = list.local().expect("a temporary is a local");
+                self.each_index(&list, |b, index| {
+                    let key = b.rt_call("ts_int_to_str", vec![index.clone()], Ty::Str, Repr::F64);
+                    let key = b.into_temp(key, Ty::Str, Repr::F64);
+                    let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                    let value = b.into_temp(load, elem.clone(), Repr::F64);
+                    b.dict_set(filled.clone(), key, value);
+                    Ok(())
+                })?;
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(filled)));
+                self.terminate(Term::Goto(done));
             } else {
                 let rv = self.sum_get(of, &m, o.clone());
                 let (rv, _, _) = self.convert(rv, m.clone(), Repr::F64, &record, Repr::F64);

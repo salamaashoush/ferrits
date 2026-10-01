@@ -291,11 +291,14 @@ fn bind_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Fn(Box::new(out)))
 }
 
-/// An `unknown` narrowed to an object, or an `object`, without its arrays:
-/// a record or a described box, each read as a record of `unknown`.
+/// An `unknown` narrowed to an object, or an `object`: a record, an array
+/// or a described box, each read as a record of `unknown`, an array's keys
+/// being its indices.
 pub fn open_object(members: &[Ty]) -> bool {
     !members.is_empty()
-        && members.iter().all(|m| matches!(m, Ty::Described) || matches!(m, Ty::Dict(v) if **v == Ty::Unknown))
+        && members.iter().all(|m| {
+            matches!(m, Ty::Described) || matches!(m, Ty::Dict(v) | Ty::Array(v) if **v == Ty::Unknown)
+        })
 }
 
 fn open_arg(r: &dyn Ret) -> bool {

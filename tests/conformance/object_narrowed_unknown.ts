@@ -21,3 +21,10 @@ console.log(canonical({ b: 1, a: { d: [1, { z: 1, y: 2 }], c: null } }));
 const held: object = { x: 1 };
 const asUnknown: unknown = held;
 console.log(JSON.stringify(asUnknown));
+
+const set = (value: unknown) => value !== null && typeof value === "object" && Object.keys(value).length > 0;
+console.log(set({}), set({ a: 1 }), set([]), set([1, 2]), set("x"), set(null));
+const u: unknown = JSON.parse('[5,"six",{"k":7}]');
+if (u && typeof u === "object") console.log(Object.keys(u), Object.values(u), Object.entries(u));
+function keysOf(o: object): string[] { return Object.keys(o); }
+console.log(keysOf({ q: 1 }), keysOf([3, 4]));
