@@ -35,6 +35,9 @@ struct Tally {
     entries: usize,
     agree: usize,
     unmatched: usize,
+    /// Each case's share of agreeing types, summed, so one generated case
+    /// of twenty thousand lines weighs what any other case does.
+    case_share: f64,
 }
 
 pub fn main(ctx: &Ctx, rest: &[String]) -> bool {
@@ -78,10 +81,11 @@ pub fn main(ctx: &Ctx, rest: &[String]) -> bool {
     let _ = std::fs::write(&out, &report);
     let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
     println!(
-        "{} cases, {} clean ({:.1}%); {} of {} types agree ({:.1}%), {} sites not found",
+        "{} cases, {} clean ({:.1}%), {:.1}% per case; {} of {} types agree ({:.1}%), {} sites not found",
         tally.cases,
         tally.clean,
         pct(tally.clean, tally.cases),
+        if tally.cases == 0 { 0.0 } else { 100.0 * tally.case_share / tally.cases as f64 },
         tally.agree,
         tally.entries,
         pct(tally.agree, tally.entries),
@@ -201,42 +205,39 @@ fn run_case(libs: &Libs, name: &str, text: &str, expected: &str, tally: &mut Tal
         .collect();
     files.push(checker::SourceFile { name: format!("{name}.ts"), program: &program, semantic: &semantic });
     let me = (files.len() - 1) as u32;
-    // The nodes a baseline line can be about, in source order, by text.
-    let mut nodes: Vec<(u32, String, oxc_syntax::node::NodeId)> = semantic
-        .nodes()
-        .iter()
-        .map(|n| {
-            let span = n.kind().span();
-            let t = text.get(span.start as usize..span.end as usize).unwrap_or("").replace(['\r', '\n'], "");
-            (span.start, t, n.id())
-        })
-        .collect();
-    nodes.sort_by_key(|(start, _, _)| *start);
+    // Every node by its text, each distinct span once, in oxc's node order,
+    // which is pre-order as the baseline's walk is: the k-th line about a
+    // text is the k-th span with that text.
+    let mut by_text: std::collections::HashMap<String, Vec<(u32, u32, Vec<oxc_syntax::node::NodeId>)>> = std::collections::HashMap::new();
+    for n in semantic.nodes().iter() {
+        let span = n.kind().span();
+        let t = text.get(span.start as usize..span.end as usize).unwrap_or("").replace(['\r', '\n'], "");
+        let spans = by_text.entry(t).or_default();
+        match spans.iter_mut().find(|(s, e, _)| *s == span.start && *e == span.end) {
+            Some((_, _, ids)) => ids.push(n.id()),
+            None => spans.push((span.start, span.end, vec![n.id()])),
+        }
+    }
+    let mut taken: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut c = checker::Checker::new(files);
     let mut clean = true;
     let mut lines = String::new();
-    let mut cursor = 0usize;
+    let mut agreed = 0usize;
     for e in &entries {
         let want = e.text.replace(['\r', '\n'], "");
-        let found = nodes[cursor..].iter().position(|(_, t, _)| *t == want).map(|i| cursor + i);
         tally.entries += 1;
-        let Some(at) = found else {
+        let k = taken.entry(want.clone()).or_default();
+        let Some((_, _, ids)) = by_text.get(&want).and_then(|v| v.get(*k)) else {
             tally.unmatched += 1;
             clean = false;
             let _ = writeln!(lines, "  ? {} : {}", e.text, e.ty);
             continue;
         };
+        *k += 1;
         // Several nodes share a span (`x` is an expression and its
         // identifier): any of them answering the type counts.
-        let start = nodes[at].0;
         let mut got = None;
-        for (s, t, id) in &nodes[at..] {
-            if *s != start {
-                break;
-            }
-            if *t != want {
-                continue;
-            }
+        for id in ids {
             if let Some(ty) = c.type_at_node(me, *id) {
                 let shown = c.type_to_string(ty);
                 if shown == e.ty {
@@ -246,9 +247,11 @@ fn run_case(libs: &Libs, name: &str, text: &str, expected: &str, tally: &mut Tal
                 got.get_or_insert(shown);
             }
         }
-        cursor = at;
         match got {
-            Some(g) if g == e.ty => tally.agree += 1,
+            Some(g) if g == e.ty => {
+                tally.agree += 1;
+                agreed += 1;
+            }
             other => {
                 clean = false;
                 let _ = writeln!(lines, "  ✗ {} : {}  (ours: {})", e.text, e.ty, other.unwrap_or_else(|| "-".into()));
@@ -256,6 +259,7 @@ fn run_case(libs: &Libs, name: &str, text: &str, expected: &str, tally: &mut Tal
         }
     }
     tally.cases += 1;
+    tally.case_share += if entries.is_empty() { 1.0 } else { agreed as f64 / entries.len() as f64 };
     if clean {
         tally.clean += 1;
     } else {
