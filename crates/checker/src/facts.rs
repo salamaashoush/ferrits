@@ -179,30 +179,6 @@ impl Checker<'_> {
         !r.call_signatures.is_empty() || !r.construct_signatures.is_empty()
     }
 
-    /// `getBaseConstraintOfType`, to the depth facts need it: a type
-    /// parameter's constraint, an intersection as itself.
-    pub fn base_constraint_of_type(&mut self, t: TypeId) -> Option<TypeId> {
-        if self.flags(t).intersects(TypeFlags::TYPE_PARAMETER) {
-            let mut seen = Vec::new();
-            let mut cur = t;
-            while self.flags(cur).intersects(TypeFlags::TYPE_PARAMETER) {
-                if seen.contains(&cur) {
-                    return None;
-                }
-                seen.push(cur);
-                cur = self.constraint_of_type_parameter(cur)?;
-            }
-            return Some(cur);
-        }
-        if self.flags(t).intersects(TypeFlags::INTERSECTION) {
-            return Some(t);
-        }
-        if self.flags(t).intersects(TypeFlags::INDEXED_ACCESS | TypeFlags::INDEX) {
-            return None;
-        }
-        Some(t)
-    }
-
     /// `filterType`: the constituents that pass, the origin kept where it can
     /// be.
     pub fn filter_type(&mut self, t: TypeId, mut keep: impl FnMut(&mut Self, TypeId) -> bool) -> TypeId {
@@ -224,22 +200,35 @@ impl Checker<'_> {
     }
 
     /// `mapType`: each constituent through `f`, the results unioned.
+    /// `mapType`: each constituent of a union through `f`, the union's
+    /// origin where it has one; `never` is left alone.
     pub fn map_type(&mut self, t: TypeId, mut f: impl FnMut(&mut Self, TypeId) -> TypeId) -> TypeId {
+        self.map_type_ex(t, &mut f, false)
+    }
+
+    /// `mapTypeEx`.
+    pub(crate) fn map_type_ex(&mut self, t: TypeId, f: &mut dyn FnMut(&mut Self, TypeId) -> TypeId, no_reductions: bool) -> TypeId {
+        if self.flags(t).intersects(TypeFlags::NEVER) {
+            return t;
+        }
         if !self.flags(t).intersects(TypeFlags::UNION) {
             return f(self, t);
         }
-        let types = self.ty(t).types().to_vec();
+        let types = match &self.ty(t).data {
+            TypeData::Union { origin: Some(o), .. } if self.flags(*o).intersects(TypeFlags::UNION) => self.ty(*o).types().to_vec(),
+            _ => self.ty(t).types().to_vec(),
+        };
         let mut out = Vec::with_capacity(types.len());
         let mut changed = false;
         for m in types {
-            let x = f(self, m);
+            let x = if self.flags(m).intersects(TypeFlags::UNION) { self.map_type_ex(m, f, no_reductions) } else { f(self, m) };
             changed |= x != m;
             out.push(x);
         }
         if !changed {
             return t;
         }
-        self.get_union_type_ex(&out, UnionReduction::Literal, None, None)
+        self.get_union_type_ex(&out, if no_reductions { UnionReduction::None } else { UnionReduction::Literal }, None, None)
     }
 
     pub fn get_type_with_facts(&mut self, t: TypeId, include: TypeFacts) -> TypeId {

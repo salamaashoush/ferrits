@@ -18,6 +18,7 @@ pub(crate) type Priority = i32;
 pub(crate) const P_NAKED_TYPE_VARIABLE: Priority = 1 << 0;
 pub(crate) const P_RETURN_TYPE: Priority = 1 << 7;
 pub(crate) const P_NO_CONSTRAINTS: Priority = 1 << 9;
+pub(crate) const P_ALWAYS_STRICT: Priority = 1 << 10;
 const P_MAX: Priority = 1 << 11;
 const P_CIRCULARITY: Priority = -1;
 const P_IMPLIES_COMBINATION: Priority = P_RETURN_TYPE | (1 << 5) | (1 << 8);
@@ -53,6 +54,10 @@ impl InferenceInfo {
 pub(crate) struct InferenceContext {
     pub inferences: Vec<InferenceInfo>,
     pub signature: Option<SignatureId>,
+    /// The mapper of the instantiation the inference happens under, which
+    /// a constraint is also read through (`nonFixingMapper` combined with
+    /// it).
+    pub outer_mapper: Option<crate::mapper::MapperId>,
 }
 
 /// One `inferTypes` walk's state.
@@ -70,7 +75,7 @@ struct State {
 
 impl Checker<'_> {
     pub(crate) fn new_inference_context(&self, params: &[TypeId], signature: Option<SignatureId>) -> InferenceContext {
-        InferenceContext { inferences: params.iter().map(|p| InferenceInfo::new(*p)).collect(), signature }
+        InferenceContext { inferences: params.iter().map(|p| InferenceInfo::new(*p)).collect(), signature, outer_mapper: None }
     }
 
     /// `inferTypes`.
@@ -486,20 +491,26 @@ impl Checker<'_> {
     /// method), the return covariantly.
     fn infer_from_signature(&mut self, n: &mut State, ctx: &mut InferenceContext, source: SignatureId, target: SignatureId) {
         let save = n.bivariant;
-        let method_like = self
-            .signature(target)
-            .declaration
-            .is_some_and(|d| matches!(self.kind(d), oxc_ast::AstKind::MethodDefinition(_) | oxc_ast::AstKind::TSMethodSignature(_)));
+        let method_like = self.signature(target).declaration.is_some_and(|d| match self.kind(d) {
+            oxc_ast::AstKind::MethodDefinition(_) | oxc_ast::AstKind::TSMethodSignature(_) => true,
+            oxc_ast::AstKind::Function(_) => matches!(self.sem(d.file).nodes().parent_kind(d.node), oxc_ast::AstKind::MethodDefinition(_)),
+            _ => false,
+        });
         n.bivariant = n.bivariant || method_like;
-        let count = self.signature(source).parameters.len().min(self.signature(target).parameters.len());
-        let count = if self.signature(target).has_rest { self.signature(source).parameters.len().max(count) } else { count };
-        for i in 0..count {
-            let (Some(s), Some(t)) = (self.signature_parameter_type(source, i), self.signature_parameter_type(target, i)) else {
-                continue;
-            };
+        for (s, t) in self.parameter_type_pairs(source, target) {
             self.infer_from_contravariant(n, ctx, s, t);
         }
         n.bivariant = save;
+        // `applyToReturnTypes`: matching type predicates infer from their
+        // types, everything else from the return types.
+        if let Some(tp) = self.get_type_predicate_of_signature(target)
+            && let Some(sp) = self.get_type_predicate_of_signature(source)
+            && sp.kind == tp.kind
+            && let (Some(st), Some(tt)) = (sp.ty, tp.ty)
+        {
+            self.infer_from(n, ctx, st, tt);
+            return;
+        }
         let tr = self.return_type_of_signature(target);
         if self.could_contain_type_variables(tr, &mut FxHashMap::default()) {
             let sr = self.return_type_of_signature(source);
@@ -545,6 +556,11 @@ impl Checker<'_> {
                     (Some(c), Some(_)) => {
                         !self.flags(c).intersects(TypeFlags::NEVER | TypeFlags::ANY)
                             && info.contra_candidates.clone().into_iter().any(|t| self.is_type_assignable_to(c, t))
+                            && (0..ctx.inferences.len()).all(|j| {
+                                let other = ctx.inferences[j].clone();
+                                (j != index && self.constraint_of_type_parameter(other.type_parameter) != Some(info.type_parameter))
+                                    || other.candidates.iter().all(|t| self.is_type_assignable_to(*t, c))
+                            })
                     }
                     _ => false,
                 };
@@ -556,10 +572,12 @@ impl Checker<'_> {
                     fallback = covariant;
                 }
             } else if let Some(d) = self.default_of_type_parameter(info.type_parameter) {
-                // The default over what the parameters before it inferred.
-                let before: Vec<TypeId> = ctx.inferences[..index].iter().map(|i| i.type_parameter).collect();
-                let values: Vec<TypeId> = (0..index).map(|i| self.get_inferred_type(ctx, i)).collect();
-                let m = self.mapper(Mapper::Array { sources: before, targets: values });
+                // Forward references in a default are `unknown`, and backward
+                // ones what their parameters inferred.
+                let all: Vec<TypeId> = ctx.inferences.iter().map(|i| i.type_parameter).collect();
+                let forward = self.mapper(Mapper::Array { sources: all[index..].to_vec(), targets: vec![self.unknown; all.len() - index] });
+                let non_fixing = self.non_fixing_mapper(ctx, index);
+                let m = self.mapper(Mapper::Merged(forward, non_fixing));
                 inferred = Some(self.instantiate_type(d, Some(m)));
             }
         } else if !info.candidates.is_empty() {
@@ -567,22 +585,43 @@ impl Checker<'_> {
         } else if !info.contra_candidates.is_empty() {
             inferred = Some(self.get_intersection_type(&info.contra_candidates, None));
         }
-        let mut result = inferred.unwrap_or(self.unknown);
+        ctx.inferences[index].inferred = Some(inferred.unwrap_or(self.unknown));
         if let Some(constraint) = self.constraint_of_type_parameter(info.type_parameter) {
-            let sources: Vec<TypeId> = ctx.inferences.iter().map(|i| i.type_parameter).collect();
-            let targets: Vec<TypeId> = ctx.inferences.iter().map(|i| i.inferred.unwrap_or(i.type_parameter)).collect();
-            let m = self.mapper(Mapper::Array { sources, targets });
-            let constraint = self.instantiate_type(constraint, Some(m));
-            let ok = inferred.is_some_and(|t| self.is_type_assignable_to(t, constraint));
-            if !ok {
-                result = match fallback {
-                    Some(f) if self.is_type_assignable_to(f, constraint) => f,
-                    _ => constraint,
+            let non_fixing = self.non_fixing_mapper(ctx, ctx.inferences.len());
+            let instantiated = self.instantiate_type(constraint, Some(non_fixing));
+            if let Some(t) = inferred
+                && !self.is_type_assignable_to(t, instantiated)
+            {
+                let filtered = if info.priority == P_RETURN_TYPE {
+                    Some(self.map_type(t, |c, x| if c.is_type_assignable_to(x, instantiated) { x } else { c.never }))
+                } else {
+                    None
                 };
+                inferred = filtered.filter(|f| !self.flags(*f).intersects(TypeFlags::NEVER));
             }
+            let result = match inferred {
+                Some(t) => t,
+                None => match fallback {
+                    Some(f) if self.is_type_assignable_to(f, instantiated) => f,
+                    _ => instantiated,
+                },
+            };
+            ctx.inferences[index].inferred = Some(result);
         }
-        ctx.inferences[index].inferred = Some(result);
-        result
+        ctx.inferences[index].inferred.expect("set above")
+    }
+
+    /// `nonFixingMapper`: the type parameters before `upto` to what they
+    /// have inferred so far, through the mapper the inference happens under.
+    /// `tsc`'s is lazy and only ever asked about those.
+    fn non_fixing_mapper(&mut self, ctx: &mut InferenceContext, upto: usize) -> crate::mapper::MapperId {
+        let sources: Vec<TypeId> = ctx.inferences[..upto].iter().map(|i| i.type_parameter).collect();
+        let targets: Vec<TypeId> = (0..upto).map(|i| self.get_inferred_type(ctx, i)).collect();
+        let m = self.mapper(Mapper::Array { sources, targets });
+        match ctx.outer_mapper {
+            Some(outer) => self.mapper(Mapper::Composite(m, outer)),
+            None => m,
+        }
     }
 
     /// `getCovariantInference`.

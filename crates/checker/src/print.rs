@@ -35,9 +35,30 @@ impl Checker<'_> {
         }
     }
 
+    /// A type printed inside another, sharing its cycle guard.
+    pub(crate) fn print_type_in(&mut self, t: TypeId, seen: &mut Vec<TypeId>) -> String {
+        self.print(t, Ctx::Top, seen)
+    }
+
     pub fn type_to_string(&mut self, t: TypeId) -> String {
         let mut seen = Vec::new();
-        self.print(t, Ctx::Top, &mut seen)
+        let saved = std::mem::take(&mut self.generic.print_depths);
+        let s = self.print(t, Ctx::Top, &mut seen);
+        self.generic.print_depths = saved;
+        s
+    }
+
+    /// `visitAndTransformType`'s guard: instantiations of one anonymous
+    /// type or conditional nested more than ten deep print as `...`.
+    fn print_nested(&mut self, key: (bool, u32), body: impl FnOnce(&mut Self) -> String) -> String {
+        let depth = self.generic.print_depths.get(&key).copied().unwrap_or(0);
+        if depth > 10 {
+            return "...".to_string();
+        }
+        self.generic.print_depths.insert(key, depth + 1);
+        let s = body(self);
+        self.generic.print_depths.insert(key, depth);
+        s
     }
 
     fn print(&mut self, t: TypeId, ctx: Ctx, seen: &mut Vec<TypeId>) -> String {
@@ -72,13 +93,62 @@ impl Checker<'_> {
                 if ctx == Ctx::Element { format!("({s})") } else { s }
             }
             TypeData::TypeParameter { is_this: true, .. } => "this".to_string(),
-            TypeData::TypeParameter { .. } => ty.symbol.map(|s| self.symbols.get(s).name.clone()).unwrap_or_else(|| "T".into()),
+            TypeData::TypeParameter { .. } => {
+                let name = ty.symbol.map(|s| self.symbols.get(s).name.clone()).unwrap_or_else(|| "T".into());
+                let is_infer = self.generic.printing_infer.last().is_some_and(|r| self.is_infer_type_parameter_of(t, *r));
+                if !is_infer {
+                    return name;
+                }
+                match self.constraint_of_type_parameter(t) {
+                    Some(c) => format!("infer {name} extends {}", self.print(c, Ctx::Top, seen)),
+                    None => format!("infer {name}"),
+                }
+            }
+            TypeData::Conditional { root, check, extends, .. } => {
+                let (root, check, extends) = (*root, *check, *extends);
+                self.print_nested((false, root), |c| c.print_conditional(t, root, check, extends, ctx, seen))
+            }
+            TypeData::Substitution { base, constraint } if self.flags(*constraint).intersects(TypeFlags::UNKNOWN) => {
+                format!("NoInfer<{}>", self.print(*base, Ctx::Top, seen))
+            }
+            TypeData::Substitution { base, .. } => self.print(*base, ctx, seen),
+            TypeData::TemplateLiteral { texts, types } => {
+                let mut s = String::from("`");
+                s.push_str(&escape_template(&texts[0]));
+                for (i, x) in types.iter().enumerate() {
+                    let _ = write!(s, "${{{}}}", self.print(*x, Ctx::Top, seen));
+                    s.push_str(&escape_template(&texts[i + 1]));
+                }
+                s.push('`');
+                s
+            }
+            TypeData::StringMapping { symbol, target } => {
+                let name = self.symbols.get(*symbol).name.clone();
+                format!("{name}<{}>", self.print(*target, Ctx::Top, seen))
+            }
             TypeData::Index { target } => format!("keyof {}", self.print(*target, Ctx::Element, seen)),
             TypeData::IndexedAccess { object, index } => {
                 format!("{}[{}]", self.print(*object, Ctx::Element, seen), self.print(*index, Ctx::Top, seen))
             }
-            TypeData::Object(kind) => self.print_object(t, &ty, kind, ctx, seen),
+            TypeData::Object(kind) => match (kind, ty.symbol) {
+                (ObjectKind::Anonymous { .. } | ObjectKind::Mapped { .. }, Some(sym)) => {
+                    let kind = kind.clone();
+                    self.print_nested((true, sym.0), |c| c.print_object(t, &ty, &kind, ctx, seen))
+                }
+                _ => self.print_object(t, &ty, kind, ctx, seen),
+            },
         }
+    }
+
+    fn print_conditional(&mut self, t: TypeId, root: u32, check: TypeId, extends: TypeId, ctx: Ctx, seen: &mut Vec<TypeId>) -> String {
+        let check_text = self.print(check, Ctx::Union, seen);
+        self.generic.printing_infer.push(root);
+        let extends_text = self.print(extends, Ctx::Union, seen);
+        self.generic.printing_infer.pop();
+        let true_type = self.true_type_from_conditional_type(t);
+        let false_type = self.false_type_from_conditional_type(t);
+        let s = format!("{check_text} extends {extends_text} ? {} : {}", self.print(true_type, Ctx::Top, seen), self.print(false_type, Ctx::Top, seen));
+        if ctx == Ctx::Top { s } else { format!("({s})") }
     }
 
     /// `formatUnionTypes`: `true | false` as `boolean`, and `null` and
@@ -173,6 +243,18 @@ impl Checker<'_> {
                 s
             }
             ObjectKind::EvolvingArray { element } => format!("{}[]", self.print(*element, Ctx::Element, seen)),
+            ObjectKind::Mapped { .. } => {
+                if self.is_generic_mapped_type(t) {
+                    return self.print_mapped(t, seen);
+                }
+                if seen.contains(&t) {
+                    return "...".to_string();
+                }
+                seen.push(t);
+                let s = self.print_anonymous(t, ctx, seen);
+                seen.pop();
+                s
+            }
         }
     }
 
@@ -323,6 +405,20 @@ impl Checker<'_> {
         self.signatures[s.0 as usize].resolved_return = Some(t);
         t
     }
+}
+
+fn escape_template(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '`' => out.push_str("\\`"),
+            '$' => out.push_str("\\$"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn literal_text(v: &Literal) -> String {

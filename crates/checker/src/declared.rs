@@ -203,8 +203,16 @@ impl<'a> Checker<'a> {
             TSType::TSIndexedAccessType(i) => {
                 let object = self.get_type_from_type_node(f, &i.object_type);
                 let index = self.get_type_from_type_node(f, &i.index_type);
-                self.get_indexed_access_type(object, index)
+                let alias = self.alias_for_type_node(f, i.node_id());
+                self.get_indexed_access_type_for_node(object, index, alias)
             }
+            TSType::TSConditionalType(c) => self.type_from_conditional_type_node(f, c),
+            TSType::TSMappedType(m) => self.type_from_mapped_type_node(f, m),
+            TSType::TSTemplateLiteralType(t) => self.type_from_template_type_node(f, t),
+            TSType::TSInferType(i) => match self.binding_symbol(f, &i.type_parameter.name) {
+                Some(sym) => self.declared_type_of_type_parameter(sym),
+                None => self.error,
+            },
             TSType::TSTypePredicate(p) => {
                 if p.asserts { self.void } else { self.boolean }
             }
@@ -262,7 +270,59 @@ impl<'a> Checker<'a> {
             Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(f, t)).collect(),
             None => Vec::new(),
         };
-        self.type_reference_to_symbol(sym, args)
+        let t = self.type_reference_to_symbol(sym, args);
+        self.conditional_flow_type_of_type(t, f, r.node_id())
+    }
+
+    /// `getConditionalFlowTypeOfType`: a type read in the true branch of a
+    /// conditional type that checks it is known to be the extends type
+    /// there, which a substitution type records.
+    fn conditional_flow_type_of_type(&mut self, t: TypeId, f: FileId, node: oxc_syntax::node::NodeId) -> TypeId {
+        let mut constraints = Vec::new();
+        let mut covariant = true;
+        let nodes = self.sem(f).nodes();
+        let mut child = node;
+        loop {
+            let parent = nodes.parent_id(child);
+            if parent == child {
+                break;
+            }
+            let kind = nodes.kind(parent);
+            if kind.is_statement() || matches!(kind, AstKind::Program(_)) {
+                break;
+            }
+            if matches!(kind, AstKind::FormalParameter(_)) {
+                covariant = !covariant;
+            }
+            if let AstKind::TSConditionalType(c) = kind
+                && (covariant || self.flags(t).intersects(TypeFlags::TYPE_VARIABLE))
+                && ts_type_node_id(&c.true_type) == child
+                && let Some(constraint) = self.implied_constraint(t, f, &c.check_type, &c.extends_type)
+            {
+                constraints.push(constraint);
+            }
+            child = parent;
+        }
+        if constraints.is_empty() {
+            return t;
+        }
+        let i = self.get_intersection_type(&constraints, None);
+        self.get_substitution_type(t, i)
+    }
+
+    /// `getImpliedConstraint`.
+    fn implied_constraint(&mut self, t: TypeId, f: FileId, check: &'a TSType<'a>, extends: &'a TSType<'a>) -> Option<TypeId> {
+        if let (TSType::TSTupleType(a), TSType::TSTupleType(b)) = (check, extends)
+            && a.element_types.len() == 1
+            && b.element_types.len() == 1
+            && let (Some(x), Some(y)) = (a.element_types[0].as_ts_type(), b.element_types[0].as_ts_type())
+        {
+            return self.implied_constraint(t, f, x, y);
+        }
+        let c = self.get_type_from_type_node(f, check);
+        let actual_check = self.actual_type_variable(c);
+        let actual_t = self.actual_type_variable(t);
+        if actual_check == actual_t { Some(self.get_type_from_type_node(f, extends)) } else { None }
     }
 
     /// `getTypeReferenceType`: a class or interface instantiated with the
@@ -279,13 +339,20 @@ impl<'a> Checker<'a> {
             return self.create_type_reference(declared, args);
         }
         if flags.intersects(SymbolFlags::TYPE_ALIAS) {
+            if self.is_intrinsic_alias(sym) {
+                let name = self.symbols.get(sym).name.clone();
+                if let (Some(kind), Some(&arg)) = (crate::template::intrinsic_kind(&name), args.first()) {
+                    return if kind == crate::template::IntrinsicKind::NoInfer { self.get_no_infer_type(arg) } else { self.get_string_mapping_type(sym, arg) };
+                }
+                return self.error;
+            }
             let declared = self.get_declared_type_of_symbol(sym);
             let params = self.links(sym).type_parameters.clone();
             if params.is_empty() {
                 return declared;
             }
             let args = self.fill_missing_type_arguments(&params, args);
-            return self.type_alias_instantiation(sym, declared, &params, args);
+            return self.type_alias_instantiation(declared, &params, args);
         }
         if flags.intersects(SymbolFlags::TYPE_PARAMETER | SymbolFlags::ENUM) {
             return self.get_declared_type_of_symbol(sym);
@@ -293,15 +360,18 @@ impl<'a> Checker<'a> {
         self.error
     }
 
-    fn type_alias_instantiation(&mut self, sym: SymbolId, declared: TypeId, params: &[TypeId], args: Vec<TypeId>) -> TypeId {
-        let m = self.mapper(Mapper::Array { sources: params.to_vec(), targets: args.clone() });
-        let t = self.instantiate_type(declared, Some(m));
-        if self.ty(t).alias.is_none() || self.ty(t).alias.as_ref().is_some_and(|a| a.symbol == sym) {
-            // The instantiation prints as the alias with its arguments.
-            let alias = Alias { symbol: sym, args };
-            return self.with_alias(t, alias);
-        }
-        t
+    /// A lib alias declared `= intrinsic`, which the checker implements.
+    fn is_intrinsic_alias(&self, sym: SymbolId) -> bool {
+        self.symbols
+            .get(sym)
+            .declarations
+            .iter()
+            .any(|d| matches!(self.kind(*d), AstKind::TSTypeAliasDeclaration(a) if matches!(a.type_annotation, TSType::TSIntrinsicKeyword(_))))
+    }
+
+    fn type_alias_instantiation(&mut self, declared: TypeId, params: &[TypeId], args: Vec<TypeId>) -> TypeId {
+        let m = self.mapper(Mapper::Array { sources: params.to_vec(), targets: args });
+        self.instantiate_type(declared, Some(m))
     }
 
     /// A copy of a type under an alias, interned where the type is.

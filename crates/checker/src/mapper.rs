@@ -13,6 +13,11 @@ pub enum Mapper {
     Array { sources: Vec<TypeId>, targets: Vec<TypeId> },
     /// The first, then the second over what it answered.
     Composite(MapperId, MapperId),
-    /// The first, and the second where the first left a type unchanged.
+    /// The second over what the first answered, with no instantiation
+    /// between (`MergedTypeMapper`).
     Merged(MapperId, MapperId),
+    /// Every type parameter to the wildcard type.
+    Permissive,
+    /// Every type parameter to a copy of it with no constraint.
+    Restrictive,
 }

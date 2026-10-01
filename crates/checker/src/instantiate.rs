@@ -23,7 +23,13 @@ impl Checker<'_> {
             }
             Mapper::Merged(first, second) => {
                 let x = self.map_through(first, t);
-                if x != t { x } else { self.map_through(second, t) }
+                self.map_through(second, x)
+            }
+            Mapper::Permissive => {
+                if self.flags(t).intersects(TypeFlags::TYPE_PARAMETER) { self.wildcard } else { t }
+            }
+            Mapper::Restrictive => {
+                if self.flags(t).intersects(TypeFlags::TYPE_PARAMETER) { self.restrictive_type_parameter(t) } else { t }
             }
         }
     }
@@ -109,7 +115,7 @@ impl Checker<'_> {
         use oxc_ast::AstKind as K;
         let nodes = self.sem(decl.file).nodes();
         let mut chain = Vec::new();
-        for anc in nodes.ancestor_ids(decl.node).skip(1) {
+        for anc in nodes.ancestor_ids(decl.node) {
             chain.push(anc);
         }
         chain.reverse();
@@ -129,6 +135,14 @@ impl Checker<'_> {
                 K::TSConstructorType(ct) => ct.type_parameters.as_deref(),
                 _ => None,
             };
+            match kind {
+                K::TSConditionalType(c) => out.extend(self.infer_type_parameters(decl.file, c)),
+                K::TSMappedType(m) => {
+                    let mapped = self.type_from_mapped_type_node(decl.file, m);
+                    out.push(self.type_parameter_from_mapped_type(mapped));
+                }
+                _ => {}
+            }
             if let Some(tps) = tps {
                 // A class's or an interface's parameters are its declared
                 // type's, merged across declarations.
@@ -188,7 +202,47 @@ impl Checker<'_> {
             TypeData::IndexedAccess { object, index } => {
                 let o = self.instantiate_type(object, Some(m));
                 let i = self.instantiate_type(index, Some(m));
-                self.get_indexed_access_type(o, i)
+                let alias = self.instantiate_alias(t, m);
+                self.get_indexed_access_type_for_node(o, i, alias)
+            }
+            TypeData::Object(ObjectKind::Mapped { .. }) => {
+                let alias = self.instantiate_alias(t, m);
+                self.instantiate_mapped_type(t, m, alias)
+            }
+            TypeData::Conditional { mapper, .. } => {
+                let combined = self.combine_mappers(mapper, m);
+                self.conditional_type_instantiation(t, combined, false, None)
+            }
+            TypeData::TemplateLiteral { texts, types } => {
+                let mapped = types.iter().map(|x| self.instantiate_type(*x, Some(m))).collect();
+                self.get_template_literal_type(texts, mapped)
+            }
+            TypeData::StringMapping { symbol, target } => {
+                let x = self.instantiate_type(target, Some(m));
+                self.get_string_mapping_type(symbol, x)
+            }
+            TypeData::Substitution { base, constraint } => {
+                let new_base = self.instantiate_type(base, Some(m));
+                if self.flags(constraint).intersects(TypeFlags::UNKNOWN) {
+                    return self.get_no_infer_type(new_base);
+                }
+                let new_constraint = self.instantiate_type(constraint, Some(m));
+                // Resolved to the base where the conditional type it came from
+                // resolves to its true branch: the base then satisfies it.
+                if self.flags(new_base).intersects(TypeFlags::TYPE_VARIABLE) && self.is_generic_type(new_constraint) {
+                    return self.get_substitution_type(new_base, new_constraint);
+                }
+                if self.flags(new_constraint).intersects(TypeFlags::ANY_OR_UNKNOWN) || {
+                    let rb = self.restrictive_instantiation(new_base);
+                    let rc = self.restrictive_instantiation(new_constraint);
+                    self.is_type_assignable_to(rb, rc)
+                } {
+                    return new_base;
+                }
+                if self.flags(new_base).intersects(TypeFlags::TYPE_VARIABLE) {
+                    return self.get_substitution_type(new_base, new_constraint);
+                }
+                self.get_intersection_type(&[new_constraint, new_base], None)
             }
             _ => t,
         }
@@ -211,7 +265,8 @@ impl Checker<'_> {
                 TypeData::Object(ObjectKind::Reference { args, .. }) => args.iter().any(|x| self.could_contain_type_variables(*x, seen)),
                 // An anonymous type may name its enclosing declaration's type
                 // parameters in any member; finding out means resolving them.
-                TypeData::Object(ObjectKind::Anonymous { .. }) => true,
+                TypeData::Object(ObjectKind::Anonymous { .. } | ObjectKind::Mapped { .. }) => true,
+                TypeData::TemplateLiteral { types, .. } => types.iter().any(|x| self.could_contain_type_variables(*x, seen)),
                 _ => false,
             };
         seen.insert(t, v);

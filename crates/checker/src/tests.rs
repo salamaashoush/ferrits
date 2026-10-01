@@ -207,3 +207,26 @@ fn evolving_arrays_and_discriminants() {
     check_flow("declare const e: Date | string; if (e instanceof Date) { e; } else { e; }", &["Date", "string"]);
     check_flow("function isS(v: unknown): v is string { return typeof v === \"string\"; } declare const g: string | number; if (isS(g)) { g; } else { g; }", &["string", "number"]);
 }
+
+#[test]
+fn conditional_mapped_and_template_types() {
+    check(
+        "type IsStr<T> = T extends string ? \"y\" : \"n\"; declare const a: IsStr<\"x\">; declare const b: IsStr<1 | \"x\">;\
+         type Elem<T> = T extends (infer U)[] ? U : never; declare const c: Elem<number[]>;\
+         declare const d: Partial<{ a: string; b: number }>; declare const e: Record<\"k\", number>;\
+         declare const g: Pick<{ a: string; b: number }, \"a\">; declare const h: `id-${1 | 2}`; declare const i: Uppercase<\"ab\">;\
+         declare const j: ReturnType<() => boolean>; declare const k: Awaited<Promise<number>>;",
+        &[
+            "a: \"y\"",
+            "b: \"n\" | \"y\"",
+            "c: number",
+            "d: Partial<{ a: string; b: number; }>",
+            "e: Record<\"k\", number>",
+            "g: Pick<{ a: string; b: number; }, \"a\">",
+            "h: \"id-1\" | \"id-2\"",
+            "i: \"AB\"",
+            "j: boolean",
+            "k: number",
+        ],
+    );
+}

@@ -62,6 +62,7 @@ impl<'a> Checker<'a> {
                 let m = self.mapper(Mapper::Array { sources, targets });
                 self.instantiate_resolved(&declared, m)
             }
+            TypeData::Object(ObjectKind::Mapped { .. }) => self.resolve_mapped_type_members(t),
             TypeData::Object(ObjectKind::Anonymous { mapper, .. }) => {
                 let Some(sym) = ty.symbol else { return Resolved::default() };
                 let flags = self.symbols.get(sym).flags;
@@ -447,35 +448,6 @@ impl<'a> Checker<'a> {
         Some(self.get_declared_type_of_symbol(s))
     }
 
-    /// `getApparentType`: a primitive as its wrapper interface, a type
-    /// parameter as its constraint.
-    pub fn apparent_type(&mut self, t: TypeId) -> TypeId {
-        let f = self.flags(t);
-        let wrapper = if f.intersects(TypeFlags::STRING_LIKE) {
-            Some("String")
-        } else if f.intersects(TypeFlags::NUMBER_LIKE) {
-            Some("Number")
-        } else if f.intersects(TypeFlags::BIG_INT_LIKE) {
-            Some("BigInt")
-        } else if f.intersects(TypeFlags::BOOLEAN_LIKE) {
-            Some("Boolean")
-        } else if f.intersects(TypeFlags::ES_SYMBOL_LIKE) {
-            Some("Symbol")
-        } else if f.intersects(TypeFlags::NON_PRIMITIVE) {
-            Some("Object")
-        } else {
-            None
-        };
-        if let Some(w) = wrapper {
-            return self.global_type(w).unwrap_or(self.empty_object);
-        }
-        if f.intersects(TypeFlags::TYPE_PARAMETER) {
-            let c = self.constraint_of_type_parameter(t).unwrap_or(self.unknown);
-            return if c == t { self.unknown } else { self.apparent_type(c) };
-        }
-        t
-    }
-
     // ------------------------------------------------- getTypeOfSymbol
 
     pub fn get_type_of_symbol(&mut self, s: SymbolId) -> TypeId {
@@ -483,6 +455,15 @@ impl<'a> Checker<'a> {
             return t;
         }
         let sym = self.symbols.get(s).clone();
+        if sym.check_flags.intersects(CheckFlags::MAPPED) {
+            if !self.push_resolution(Resolving::Type(s)) {
+                return self.error;
+            }
+            let t = self.type_of_mapped_symbol(s);
+            self.pop_resolution();
+            self.links(s).ty = Some(t);
+            return t;
+        }
         if sym.check_flags.intersects(CheckFlags::INSTANTIATED) {
             let (target, mapper) = {
                 let l = self.links(s);

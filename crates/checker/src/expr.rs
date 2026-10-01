@@ -65,22 +65,20 @@ impl<'a> Checker<'a> {
             let members = self.ty(contextual).types().to_vec();
             return members.into_iter().any(|m| self.is_literal_of_contextual_type(candidate, m));
         }
-        if cf.intersects(TypeFlags::INSTANTIABLE) {
-            let constraint = self.base_constraint_of_type(contextual).unwrap_or(self.unknown);
-            let k = self.flags(constraint);
-            return k.intersects(TypeFlags::STRING) && self.flags(candidate).intersects(TypeFlags::STRING_LIKE)
-                || k.intersects(TypeFlags::NUMBER) && self.flags(candidate).intersects(TypeFlags::NUMBER_LIKE)
-                || k.intersects(TypeFlags::BIG_INT) && self.flags(candidate).intersects(TypeFlags::BIG_INT_LIKE)
-                || k.intersects(TypeFlags::BOOLEAN) && self.flags(candidate).intersects(TypeFlags::BOOLEAN_LIKE)
-                || self.is_literal_of_contextual_type(candidate, constraint);
+        if cf.intersects(TypeFlags::INSTANTIABLE_NON_PRIMITIVE) {
+            let c = self.base_constraint_of_type(contextual).unwrap_or(self.unknown);
+            return (self.maybe_type_of_kind(c, TypeFlags::STRING) && self.maybe_type_of_kind(candidate, TypeFlags::STRING_LITERAL))
+                || (self.maybe_type_of_kind(c, TypeFlags::NUMBER) && self.maybe_type_of_kind(candidate, TypeFlags::NUMBER_LITERAL))
+                || (self.maybe_type_of_kind(c, TypeFlags::BIG_INT) && self.maybe_type_of_kind(candidate, TypeFlags::BIG_INT_LITERAL))
+                || (self.maybe_type_of_kind(c, TypeFlags::ES_SYMBOL) && self.maybe_type_of_kind(candidate, TypeFlags::UNIQUE_ES_SYMBOL))
+                || self.is_literal_of_contextual_type(candidate, c);
         }
-        let k = self.flags(candidate);
-        cf.intersects(TypeFlags::STRING_LITERAL | TypeFlags::INDEX | TypeFlags::TEMPLATE_LITERAL | TypeFlags::STRING_MAPPING)
-            && k.intersects(TypeFlags::STRING_LITERAL)
-            || cf.intersects(TypeFlags::NUMBER_LITERAL) && k.intersects(TypeFlags::NUMBER_LITERAL)
-            || cf.intersects(TypeFlags::BIG_INT_LITERAL) && k.intersects(TypeFlags::BIG_INT_LITERAL)
-            || cf.intersects(TypeFlags::BOOLEAN_LITERAL) && k.intersects(TypeFlags::BOOLEAN_LITERAL)
-            || cf.intersects(TypeFlags::UNIQUE_ES_SYMBOL) && k.intersects(TypeFlags::UNIQUE_ES_SYMBOL)
+        (cf.intersects(TypeFlags::STRING_LITERAL | TypeFlags::INDEX | TypeFlags::TEMPLATE_LITERAL | TypeFlags::STRING_MAPPING)
+            && self.maybe_type_of_kind(candidate, TypeFlags::STRING_LITERAL))
+            || (cf.intersects(TypeFlags::NUMBER_LITERAL) && self.maybe_type_of_kind(candidate, TypeFlags::NUMBER_LITERAL))
+            || (cf.intersects(TypeFlags::BIG_INT_LITERAL) && self.maybe_type_of_kind(candidate, TypeFlags::BIG_INT_LITERAL))
+            || (cf.intersects(TypeFlags::BOOLEAN_LITERAL) && self.maybe_type_of_kind(candidate, TypeFlags::BOOLEAN_LITERAL))
+            || (cf.intersects(TypeFlags::UNIQUE_ES_SYMBOL) && self.maybe_type_of_kind(candidate, TypeFlags::UNIQUE_ES_SYMBOL))
     }
 
     pub fn check_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {

@@ -14,6 +14,14 @@ use crate::facts::TypeFacts;
 use crate::symbol::SymbolFlags;
 use crate::types::*;
 
+/// `SignatureCheckMode`.
+const SC_BIVARIANT_CALLBACK: u8 = 1 << 0;
+const SC_STRICT_CALLBACK: u8 = 1 << 1;
+const SC_IGNORE_RETURN_TYPES: u8 = 1 << 2;
+const SC_STRICT_ARITY: u8 = 1 << 3;
+const SC_STRICT_TOP_SIGNATURE: u8 = 1 << 4;
+const SC_CALLBACK: u8 = SC_BIVARIANT_CALLBACK | SC_STRICT_CALLBACK;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Relation {
     Identity,
@@ -573,31 +581,6 @@ impl Checker<'_> {
         }
     }
 
-    /// `isDeeplyNestedType`: the same recursion identity three or more
-    /// times on the stack, each deeper than the last.
-    fn is_deeply_nested_type(&self, t: TypeId, stack: &[TypeId], max: usize) -> bool {
-        if stack.len() < max {
-            return false;
-        }
-        let Some(id) = self.recursion_identity(t) else { return false };
-        stack.iter().filter(|s| self.recursion_identity(**s) == Some(id)).count() >= max
-    }
-
-    fn recursion_identity(&self, t: TypeId) -> Option<u64> {
-        let ty = self.ty(t);
-        match &ty.data {
-            TypeData::Object(ObjectKind::Reference { target, .. }) => {
-                if let Some(s) = ty.symbol {
-                    return Some(u64::from(s.0) << 1);
-                }
-                Some((u64::from(target.0) << 1) | 1)
-            }
-            TypeData::Object(ObjectKind::Anonymous { .. }) => ty.symbol.map(|s| u64::from(s.0) << 1),
-            TypeData::IndexedAccess { object, .. } => self.recursion_identity(*object),
-            _ => None,
-        }
-    }
-
     /// `structuredTypeRelatedTo` and its worker, to the depth the ported
     /// type forms reach.
     fn structured_type_related_to(&mut self, r: &mut Relater, source: TypeId, target: TypeId, is: u8) -> Ternary {
@@ -801,22 +784,6 @@ impl Checker<'_> {
         if self.flags(t).intersects(TypeFlags::TYPE_PARAMETER) { self.constraint_of_type_parameter(t) } else { None }
     }
 
-    /// `getConstraintOfType` for a type variable.
-    fn constraint_of_type(&mut self, t: TypeId) -> Option<TypeId> {
-        match self.ty(t).data.clone() {
-            TypeData::TypeParameter { .. } => self.constraint_of_type_parameter(t),
-            TypeData::IndexedAccess { object, index } => {
-                let o = self.base_constraint_of_type(object).unwrap_or(object);
-                let i = self.base_constraint_of_type(index).unwrap_or(index);
-                if o == object && i == index {
-                    return None;
-                }
-                Some(self.get_indexed_access_type(o, i))
-            }
-            _ => None,
-        }
-    }
-
     fn type_arguments_related_to(&mut self, r: &mut Relater, sources: &[TypeId], targets: &[TypeId], is: u8) -> Ternary {
         let variances = vec![Variance::Covariant; sources.len()];
         self.type_arguments_related_to_with(r, sources, targets, &variances, is)
@@ -993,11 +960,12 @@ impl Checker<'_> {
         }
         let mut result = TRUE;
         if ss.len() == 1 && ts.len() == 1 {
-            return self.compare_signatures_related(r, ss[0], ts[0], false);
+            let erase = r.relation == Relation::Comparable;
+            return self.signature_related_to(r, ss[0], ts[0], erase);
         }
         'outer: for t in &ts {
             for s in &ss {
-                let related = self.compare_signatures_related(r, *s, *t, true);
+                let related = self.signature_related_to(r, *s, *t, true);
                 if related != FALSE {
                     result &= related;
                     continue 'outer;
@@ -1008,45 +976,133 @@ impl Checker<'_> {
         result
     }
 
+    /// `signatureRelatedTo`.
+    fn signature_related_to(&mut self, r: &mut Relater, source: SignatureId, target: SignatureId, erase: bool) -> Ternary {
+        let mode = match r.relation {
+            Relation::Subtype => SC_STRICT_TOP_SIGNATURE,
+            Relation::StrictSubtype => SC_STRICT_TOP_SIGNATURE | SC_STRICT_ARITY,
+            _ => 0,
+        };
+        let (source, target) = if erase { (self.erased_signature(source), self.erased_signature(target)) } else { (source, target) };
+        self.compare_signatures_related(r, source, target, mode)
+    }
+
+    /// `isTopSignature`: `(...args: any) => unknown` and its kin.
+    fn is_top_signature(&mut self, s: SignatureId) -> bool {
+        let sig = self.signature(s).clone();
+        if !sig.type_parameters.is_empty() || sig.parameters.len() != 1 || !sig.has_rest {
+            return false;
+        }
+        if let Some(this) = sig.this_parameter {
+            let t = self.get_type_of_symbol(this);
+            if !self.flags(t).intersects(TypeFlags::ANY) {
+                return false;
+            }
+        }
+        let param = self.get_type_of_symbol(sig.parameters[0]);
+        let rest = self.array_element_type(param).unwrap_or(param);
+        let ret = self.return_type_of_signature(s);
+        self.flags(rest).intersects(TypeFlags::ANY | TypeFlags::NEVER) && self.flags(ret).intersects(TypeFlags::ANY_OR_UNKNOWN)
+    }
+
+    fn has_effective_rest_parameter(&mut self, s: SignatureId) -> bool {
+        let sig = self.signature(s).clone();
+        if !sig.has_rest || sig.parameters.is_empty() {
+            return false;
+        }
+        let rest = self.get_type_of_symbol(*sig.parameters.last().expect("rest"));
+        match &self.ty(rest).data {
+            TypeData::Object(ObjectKind::Reference { target, .. }) => match &self.ty(*target).data {
+                TypeData::Object(ObjectKind::TupleTarget { element_flags, .. }) => element_flags.iter().any(|f| f.intersects(ElementFlags::VARIABLE)),
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+
+    /// `getNonArrayRestType`.
+    fn non_array_rest_type(&mut self, s: SignatureId) -> Option<TypeId> {
+        let r = self.effective_rest_type(s)?;
+        if self.array_element_type(r).is_some() || self.flags(r).intersects(TypeFlags::ANY) { None } else { Some(r) }
+    }
+
+    /// `getRestOrAnyTypeAtPosition`.
+    fn rest_or_any_type_at_position(&mut self, s: SignatureId, pos: usize) -> TypeId {
+        let r = self.rest_type_at_position(s, pos, false);
+        match self.array_element_type(r) {
+            Some(e) if self.flags(e).intersects(TypeFlags::ANY) => self.any,
+            _ => r,
+        }
+    }
+
+    /// `getSingleCallSignature`: the one call signature of a type that has
+    /// nothing else.
+    fn single_call_signature(&mut self, t: TypeId) -> Option<SignatureId> {
+        if !self.flags(t).intersects(TypeFlags::OBJECT) {
+            return None;
+        }
+        let r = self.resolve_structured_type_members(t);
+        if r.properties.is_empty() && r.index_infos.is_empty() && r.call_signatures.len() == 1 && r.construct_signatures.is_empty() {
+            return Some(r.call_signatures[0]);
+        }
+        None
+    }
+
+    fn is_instantiated_generic_parameter(&mut self, s: SignatureId, pos: usize) -> bool {
+        let Some(target) = self.signature(s).target else { return false };
+        match self.try_type_at_position(target, pos) {
+            Some(t) => self.is_generic_type(t),
+            None => false,
+        }
+    }
+
+    fn this_type_of_signature(&mut self, s: SignatureId) -> Option<TypeId> {
+        let this = self.signature(s).this_parameter?;
+        Some(self.get_type_of_symbol(this))
+    }
+
     /// `compareSignaturesRelated`.
-    fn compare_signatures_related(&mut self, r: &mut Relater, source: SignatureId, target: SignatureId, erase: bool) -> Ternary {
+    fn compare_signatures_related(&mut self, r: &mut Relater, source: SignatureId, target: SignatureId, mode: u8) -> Ternary {
         if source == target {
             return TRUE;
         }
-        let tsig = self.signature(target).clone();
-        let target_count = tsig.parameters.len();
-        if !tsig.has_rest && self.signature(source).min_argument_count > target_count {
+        let source_top = self.is_top_signature(source);
+        let target_top = self.is_top_signature(target);
+        if !(mode & SC_STRICT_TOP_SIGNATURE != 0 && source_top) && target_top {
+            return TRUE;
+        }
+        if mode & SC_STRICT_TOP_SIGNATURE != 0 && source_top && !target_top {
             return FALSE;
         }
-        let mut source = source;
-        if !self.signature(source).type_parameters.is_empty() {
-            source = if erase || r.relation == Relation::Comparable {
-                self.erased_signature(source)
+        let target_count = self.parameter_count(target);
+        if !self.has_effective_rest_parameter(target) {
+            let more = if mode & SC_STRICT_ARITY != 0 {
+                self.has_effective_rest_parameter(source) || self.parameter_count(source) > target_count
             } else {
-                self.instantiate_signature_in_context_of(source, target)
+                self.min_argument_count(source) > target_count
             };
-        }
-        let ssig = self.signature(source).clone();
-        // Parameters of a method are compared both ways; of anything else
-        // contravariantly, under strictFunctionTypes.
-        let method_like = tsig.declaration.is_some_and(|d| {
-            matches!(
-                self.kind(d),
-                oxc_ast::AstKind::MethodDefinition(_) | oxc_ast::AstKind::TSMethodSignature(_)
-            )
-        });
-        let strict = !method_like;
-        let source_count = ssig.parameters.len();
-        let has_rest = ssig.has_rest || tsig.has_rest;
-        let count = if has_rest { source_count.min(target_count).max(source_count.max(target_count)) } else { source_count.max(target_count) };
-        let mut result = TRUE;
-        for i in 0..count {
-            let (Some(st), Some(tt)) = (self.signature_parameter_type(source, i), self.signature_parameter_type(target, i)) else { continue };
-            if st == tt {
-                continue;
+            if more {
+                return FALSE;
             }
+        }
+        let mut source = source;
+        let mut target = target;
+        let (stp, ttp) = (self.signature(source).type_parameters.clone(), self.signature(target).type_parameters.clone());
+        if !stp.is_empty() && stp != ttp {
+            target = self.canonical_signature(target);
+            source = self.instantiate_signature_in_context_of(source, target);
+        }
+        let source_count = self.parameter_count(source);
+        let source_rest = self.non_array_rest_type(source);
+        let target_rest = self.non_array_rest_type(target);
+        let strict_variance = mode & SC_CALLBACK == 0 && !self.is_method_like_signature(target);
+        let mut result = TRUE;
+        if let Some(st) = self.this_type_of_signature(source)
+            && st != self.void
+            && let Some(tt) = self.this_type_of_signature(target)
+        {
             let mut related = FALSE;
-            if !strict {
+            if !strict_variance {
                 related = self.is_related_to(r, st, tt, RF_BOTH, IS_NONE);
             }
             if related == FALSE {
@@ -1057,13 +1113,130 @@ impl Checker<'_> {
             }
             result &= related;
         }
-        let tr = self.return_type_of_signature(target);
-        if tr == self.void || tr == self.any {
-            return result;
+        let has_rest = source_rest.is_some() || target_rest.is_some();
+        let param_count = if has_rest { source_count.min(target_count) } else { source_count.max(target_count) };
+        let rest_index = if has_rest { param_count.checked_sub(1) } else { None };
+        for i in 0..param_count {
+            let st = if Some(i) == rest_index { Some(self.rest_or_any_type_at_position(source, i)) } else { self.try_type_at_position(source, i) };
+            let tt = if Some(i) == rest_index { Some(self.rest_or_any_type_at_position(target, i)) } else { self.try_type_at_position(target, i) };
+            let (Some(st), Some(tt)) = (st, tt) else { continue };
+            if st == tt && mode & SC_STRICT_ARITY == 0 {
+                continue;
+            }
+            let source_sig = if mode & SC_CALLBACK == 0 && !self.is_instantiated_generic_parameter(source, i) {
+                let n = self.get_non_nullable_type(st);
+                self.single_call_signature(n)
+            } else {
+                None
+            };
+            let target_sig = if mode & SC_CALLBACK == 0 && !self.is_instantiated_generic_parameter(target, i) {
+                let n = self.get_non_nullable_type(tt);
+                self.single_call_signature(n)
+            } else {
+                None
+            };
+            let callbacks = match (source_sig, target_sig) {
+                (Some(a), Some(b)) => {
+                    self.get_type_predicate_of_signature(a).is_none()
+                        && self.get_type_predicate_of_signature(b).is_none()
+                        && self.get_type_facts(st, crate::facts::TypeFacts::IS_UNDEFINED_OR_NULL) == self.get_type_facts(tt, crate::facts::TypeFacts::IS_UNDEFINED_OR_NULL)
+                }
+                _ => false,
+            };
+            let mut related = FALSE;
+            if callbacks {
+                let (a, b) = (source_sig.expect("callback"), target_sig.expect("callback"));
+                let callback_mode = (mode & SC_STRICT_ARITY) | if strict_variance { SC_STRICT_CALLBACK } else { SC_BIVARIANT_CALLBACK };
+                related = self.compare_signatures_related(r, b, a, callback_mode);
+            } else {
+                if mode & SC_CALLBACK == 0 && !strict_variance {
+                    related = self.is_related_to(r, st, tt, RF_BOTH, IS_NONE);
+                }
+                if related == FALSE {
+                    related = self.is_related_to(r, tt, st, RF_BOTH, IS_NONE);
+                }
+            }
+            if related != FALSE && mode & SC_STRICT_ARITY != 0 {
+                let (smin, tmin) = (self.min_argument_count(source), self.min_argument_count(target));
+                if i >= smin && i < tmin && self.is_related_to(r, st, tt, RF_BOTH, IS_NONE) != FALSE {
+                    related = FALSE;
+                }
+            }
+            if related == FALSE {
+                return FALSE;
+            }
+            result &= related;
         }
-        let sr = self.return_type_of_signature(source);
-        let related = self.is_related_to(r, sr, tr, RF_BOTH, IS_NONE);
-        result & related
+        if mode & SC_IGNORE_RETURN_TYPES == 0 {
+            let tr = self.return_type_of_signature(target);
+            if tr == self.void || tr == self.any {
+                return result;
+            }
+            let sr = self.return_type_of_signature(source);
+            if let Some(tp) = self.get_type_predicate_of_signature(target) {
+                match self.get_type_predicate_of_signature(source) {
+                    Some(sp) => {
+                        if sp.kind != tp.kind || sp.parameter_index != tp.parameter_index {
+                            return FALSE;
+                        }
+                        let related = match (sp.ty, tp.ty) {
+                            (a, b) if a == b => TRUE,
+                            (Some(a), Some(b)) => self.is_related_to(r, a, b, RF_BOTH, IS_NONE),
+                            _ => FALSE,
+                        };
+                        result &= related;
+                    }
+                    None => {
+                        if matches!(tp.kind, crate::flow::PredicateKind::Identifier | crate::flow::PredicateKind::This) {
+                            return FALSE;
+                        }
+                    }
+                }
+            } else {
+                let mut related = FALSE;
+                if mode & SC_BIVARIANT_CALLBACK != 0 {
+                    related = self.is_related_to(r, tr, sr, RF_BOTH, IS_NONE);
+                }
+                if related == FALSE {
+                    related = self.is_related_to(r, sr, tr, RF_BOTH, IS_NONE);
+                }
+                result &= related;
+            }
+        }
+        result
+    }
+
+    /// A method, method signature or constructor, whose parameters relate
+    /// both ways.
+    fn is_method_like_signature(&self, s: SignatureId) -> bool {
+        self.signature(s).declaration.is_some_and(|d| match self.kind(d) {
+            oxc_ast::AstKind::MethodDefinition(_) | oxc_ast::AstKind::TSMethodSignature(_) => true,
+            oxc_ast::AstKind::Function(_) => matches!(self.sem(d.file).nodes().parent_kind(d.node), oxc_ast::AstKind::MethodDefinition(_)),
+            _ => false,
+        })
+    }
+
+    /// `getCanonicalSignature`: unconstrained cloned type parameters as
+    /// their originals.
+    fn canonical_signature(&mut self, s: SignatureId) -> SignatureId {
+        let params = self.signature(s).type_parameters.clone();
+        if params.is_empty() {
+            return s;
+        }
+        let args: Vec<TypeId> = params
+            .iter()
+            .map(|tp| {
+                let target = match self.ty(*tp).data {
+                    TypeData::TypeParameter { target, .. } => target,
+                    _ => None,
+                };
+                match target {
+                    Some(t) if self.constraint_of_type_parameter(t).is_none() => t,
+                    _ => *tp,
+                }
+            })
+            .collect();
+        self.get_signature_instantiation(s, args)
     }
 
     /// `getErasedSignature`: type parameters replaced by `any`.
@@ -1076,14 +1249,17 @@ impl Checker<'_> {
     }
 
     /// `instantiateSignatureInContextOf`: a generic source's type parameters
-    /// inferred from the target's parameter types.
+    /// inferred from the target's parameter and return types.
     fn instantiate_signature_in_context_of(&mut self, source: SignatureId, target: SignatureId) -> SignatureId {
         let params = self.signature(source).type_parameters.clone();
         let mut ctx = self.new_inference_context(&params, Some(source));
-        let n = self.signature(source).parameters.len().min(self.signature(target).parameters.len());
-        for i in 0..n {
-            let (Some(s), Some(t)) = (self.signature_parameter_type(source, i), self.signature_parameter_type(target, i)) else { continue };
-            self.infer_types(&mut ctx, t, s, 0, false);
+        for (s, t) in self.parameter_type_pairs(target, source) {
+            self.infer_types(&mut ctx, s, t, 0, false);
+        }
+        let tr = self.return_type_of_signature(source);
+        if self.could_contain_type_variables(tr, &mut rustc_hash::FxHashMap::default()) {
+            let sr = self.return_type_of_signature(target);
+            self.infer_types(&mut ctx, sr, tr, crate::inference::P_RETURN_TYPE, false);
         }
         let targets = self.get_inferred_types(&mut ctx);
         self.get_signature_instantiation(source, targets)

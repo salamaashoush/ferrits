@@ -43,6 +43,13 @@ pub struct SymbolLinks {
     /// mapper it went through.
     pub target: Option<SymbolId>,
     pub mapper: Option<MapperId>,
+    /// A mapped type's property: the literal type it is named by, the key
+    /// it was made for, the mapped type it is in and the property of the
+    /// modifiers type it copies.
+    pub name_type: Option<TypeId>,
+    pub key_type: Option<TypeId>,
+    pub containing_type: Option<TypeId>,
+    pub synthetic_origin: Option<SymbolId>,
 }
 
 /// `UnionReduction`.
@@ -132,6 +139,13 @@ pub struct Checker<'a> {
     /// where no path reaches.
     pub(crate) silent_never: TypeId,
     pub(crate) unreachable_never: TypeId,
+    /// The type every type parameter is in a permissive instantiation, which
+    /// relates to everything both ways.
+    pub(crate) wildcard: TypeId,
+    pub(crate) no_constraint: TypeId,
+    pub(crate) circular_constraint: TypeId,
+    pub(crate) string_number_symbol: TypeId,
+    pub(crate) generic: crate::generic::GenericCaches,
 }
 
 impl<'a> Checker<'a> {
@@ -196,6 +210,11 @@ impl<'a> Checker<'a> {
             any_array_type: placeholder,
             silent_never: placeholder,
             unreachable_never: placeholder,
+            wildcard: placeholder,
+            no_constraint: placeholder,
+            circular_constraint: placeholder,
+            string_number_symbol: placeholder,
+            generic: crate::generic::GenericCaches::default(),
         };
         // In the order `checker.go` makes them, which is the order the
         // intrinsics sort in where their flags agree.
@@ -224,6 +243,10 @@ impl<'a> Checker<'a> {
         c.auto_type = c.intrinsic(TypeFlags::ANY, "any");
         c.types[c.auto_type.0 as usize].object_flags = ObjectFlags::NON_INFERRABLE_TYPE;
         c.silent_never = c.intrinsic(TypeFlags::NEVER, "never");
+        c.wildcard = c.intrinsic(TypeFlags::ANY, "any");
+        c.no_constraint = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
+        c.circular_constraint = c.add(Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper: None, decl: None, target: None })));
+        c.string_number_symbol = c.get_union_type(&[c.string, c.number, c.es_symbol]);
         c.unreachable_never = c.intrinsic(TypeFlags::NEVER, "never");
         c.any_array_type = c.create_array_type(c.any, false);
         c.auto_array_type = c.create_array_type(c.auto_type, false);

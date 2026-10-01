@@ -193,6 +193,8 @@ pub enum ObjectKind {
     /// The array a `let x = []` holds as pushes and index assignments grow
     /// it, which flow analysis finalizes and nothing else sees.
     EvolvingArray { element: TypeId },
+    /// `{ [P in K]: T }`, read from its declaration under a mapper.
+    Mapped { decl: crate::symbol::Decl, mapper: Option<crate::mapper::MapperId>, target: Option<TypeId> },
 }
 
 #[derive(Clone, Debug)]
@@ -206,6 +208,15 @@ pub enum TypeData {
     TypeParameter { constraint: Option<TypeId>, is_this: bool, target: Option<TypeId>, mapper: Option<crate::mapper::MapperId> },
     Index { target: TypeId },
     IndexedAccess { object: TypeId, index: TypeId },
+    /// `T extends U ? X : Y` left unresolved: its root names the syntax and
+    /// what it was resolved against, the mapper what it is instantiated with.
+    Conditional { root: u32, check: TypeId, extends: TypeId, mapper: Option<crate::mapper::MapperId>, combined: Option<crate::mapper::MapperId> },
+    /// `T` known to be a `U` where it is read, in a conditional's true branch.
+    Substitution { base: TypeId, constraint: TypeId },
+    /// `` `a${T}b` ``: one more text than types.
+    TemplateLiteral { texts: Vec<String>, types: Vec<TypeId> },
+    /// `Uppercase<T>` and the other intrinsic string mappings of a generic.
+    StringMapping { symbol: SymbolId, target: TypeId },
 }
 
 /// A type alias a type was reached through, which is what it prints as.

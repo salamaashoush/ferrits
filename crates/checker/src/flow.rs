@@ -2394,7 +2394,7 @@ impl<'a> Checker<'a> {
     /// `getControlFlowContainer`.
     pub(crate) fn control_flow_container(&self, f: FileId, node: NodeId) -> Option<NodeId> {
         let nodes = self.sem(f).nodes();
-        for a in nodes.ancestor_ids(nodes.parent_id(node)) {
+        for a in nodes.ancestor_ids(node) {
             match nodes.kind(a) {
                 AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) if !self.is_iife(f, a) => return Some(a),
                 AstKind::TSModuleBlock(_) | AstKind::Program(_) | AstKind::PropertyDefinition(_) => return Some(a),
@@ -2467,7 +2467,7 @@ impl<'a> Checker<'a> {
         }
         self.flow.assignments_marked.insert(key);
         let nodes = self.sem(d.file).nodes();
-        let marked_parent = nodes.ancestor_ids(nodes.parent_id(root)).any(|a| {
+        let marked_parent = nodes.ancestor_ids(root).any(|a| {
             matches!(nodes.kind(a), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::Program(_))
                 && self.flow.assignments_marked.contains(&Self::decl(d.file, a))
         });
@@ -2478,7 +2478,7 @@ impl<'a> Checker<'a> {
 
     fn function_or_source_file(&self, f: FileId, node: NodeId) -> Option<NodeId> {
         let nodes = self.sem(f).nodes();
-        nodes.ancestor_ids(node).find(|a| matches!(nodes.kind(*a), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::Program(_)))
+        std::iter::once(node).chain(nodes.ancestor_ids(node)).find(|a| matches!(nodes.kind(*a), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::Program(_)))
     }
 
     /// `markNodeAssignments`: every identifier under `root` that is
