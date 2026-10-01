@@ -2736,6 +2736,17 @@ pub struct ExportVal {
     pub var: Option<SymbolId>,
 }
 
+/// The built-in modules node also puts on the global object, which a program
+/// may hold as a value: `const proc = globalThis.process`.
+pub fn global_module(name: &str) -> Option<&'static str> {
+    match name {
+        "process" => Some("process"),
+        "performance" => Some("performance"),
+        "crypto" => Some("crypto"),
+        _ => None,
+    }
+}
+
 pub(crate) struct DeferredJoin<'a> {
     at: u32,
     parts: Vec<Ty>,

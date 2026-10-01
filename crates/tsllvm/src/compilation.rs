@@ -201,7 +201,17 @@ impl Eval<'_, '_> {
         {
             return Some("object");
         }
-        match self.member(expression)?.lower {
+        // A built-in module node puts on the global object.
+        if crate::infer::global_module(&path).is_some() {
+            return Some("object");
+        }
+        let member = self.member(expression)?;
+        // A function of a built-in module, which is a function whatever
+        // lowers it: `typeof globalThis.process?.getBuiltinModule`.
+        if !member.is_property && api::normalise(member.surface) == Some(member.surface) {
+            return Some("function");
+        }
+        match member.lower {
             Lower::Query(_) => Some("function"),
             Lower::Config(field) => Some(match self.compilation.value(field) {
                 Lit::Str(_) => "string",

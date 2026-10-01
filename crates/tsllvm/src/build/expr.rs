@@ -2260,6 +2260,9 @@ impl<'a> Builder<'a> {
             return Ok((RValue::Load(Place::Global(g.slot)), g.ty, g.repr));
         }
         let Some(sym) = self.sym_of_ref(id) else {
+            if let Some(module) = crate::infer::global_module(id.name.as_str()) {
+                return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Module(module), Repr::F64));
+            }
             return err(self.file, 
                 id.span,
                 format!("`{}` is not supported yet in the MIR builder", id.name),
@@ -4238,6 +4241,10 @@ impl<'a> Builder<'a> {
                 Ty::Bool,
                 Repr::Int,
             );
+        }
+        // A module is an object, and the word that holds one is empty.
+        if let Ty::Module(_) = ty {
+            return Operand::Const(Const::Bool(true));
         }
         // A tagged value is whichever member the tag says, and each is asked
         // its own question. Comparing the word against the null pointer

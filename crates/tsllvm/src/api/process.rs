@@ -16,6 +16,10 @@ members! {
         // is the process that failed.
         fn abort() -> Never = Lower::Rt("ts_abort", &[]);
         fn uptime() -> Num = Lower::Rt("ts_process_uptime", &[]);
+        // The module named at the call, as a value: one per module, so which
+        // one is the string written there and the word carries nothing.
+        fn getBuiltinModule(Str) -> _ from builtin_module_ty =
+            Lower::Custom(crate::build::lower::process::builtin_module);
 
         prop argv() -> [Str] = Lower::Value("ts_argv");
         // The name the program was invoked by, which is not the path it
@@ -196,6 +200,22 @@ members! {
     "process.memoryUsage" {
         fn rss() -> Num = Lower::Rt("ts_rss", &[]);
     }
+}
+
+/// What `getBuiltinModule` answers: the module its specifier names, or
+/// `undefined` for one node does not have.
+fn builtin_module_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(spec) = r.written_name(0) else {
+        return Err(
+            "`getBuiltinModule` answers the module its argument names, so the specifier has to be \
+             written at the call"
+                .into(),
+        );
+    };
+    Ok(match crate::api::normalise_specifier(&spec) {
+        Some(m) => Ty::Module(m),
+        None => Ty::Undef,
+    })
 }
 
 fn memory_ty(r: &mut dyn Ret) -> Result<Ty, String> {

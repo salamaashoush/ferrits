@@ -121,6 +121,9 @@ impl<'a> Infer<'a> {
         if let Some(g) = self.a.ext_globals.get(name) {
             return g.ty.clone();
         }
+        if let Some(m) = crate::infer::global_module(name) {
+            return Ty::Module(m);
+        }
         if let Some(module) = crate::api::exported_by(name) {
             self.err(
                 span,

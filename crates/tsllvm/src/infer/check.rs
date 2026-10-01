@@ -2174,6 +2174,22 @@ impl<'a> Infer<'a> {
                 self.check_assign(ap.right.span(), &got, &inner);
                 self.bind_pattern(&ap.left, inner, mutable);
             }
+            // `const { join, sep } = builtin.path`: a module's members taken
+            // out by name, which is what `import { join, sep }` binds.
+            BindingPattern::ObjectPattern(op) if let Ty::Module(m) = ty.inner() && op.rest.is_none() => {
+                let m = *m;
+                for prop in &op.properties {
+                    let (Some(name), BindingPattern::BindingIdentifier(id)) = (prop_name(&prop.key), &prop.value) else {
+                        self.err(prop.span, format!("a member of `node:{m}` is taken out by its name, to a name"));
+                        continue;
+                    };
+                    if mutable {
+                        self.err(prop.span, format!("`{}` is a member of `node:{m}`, which a `const` takes out", id.name));
+                        continue;
+                    }
+                    self.bind_import(Dep::Builtin(m), &name, id.name.as_str(), id, prop.span, false);
+                }
+            }
             BindingPattern::ObjectPattern(op) => {
                 // `const { x, ...rest } = p`: what is left is known here as
                 // exactly as `p` is, its own properties less the ones named,

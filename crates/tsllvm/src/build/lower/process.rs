@@ -19,6 +19,16 @@ pub fn next_tick<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
 
+/// `process.getBuiltinModule("node:fs")`: the module the checker typed the
+/// call as, which is a value with nothing in it.
+pub fn builtin_module<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    if let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        let (rv, t, r) = b.expr(e)?;
+        let _ = b.materialise(rv, t, r);
+    }
+    Ok((RValue::Use(Operand::Const(Const::Undef)), cx.ty, Repr::F64))
+}
+
 /// `process.cpuUsage()` and `process.cpuUsage(previous)`.
 ///
 /// The previous reading is an object this same member answered, so its two

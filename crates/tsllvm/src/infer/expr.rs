@@ -3721,6 +3721,13 @@ impl<'a> Infer<'a> {
         if let Some(t) = self.ext_global_ty(&m.object, &prop) {
             return t;
         }
+        if let Expression::Identifier(g) = &m.object
+            && g.name == "globalThis"
+            && self.sym_of(g).is_none()
+            && let Some(module) = crate::infer::global_module(&prop)
+        {
+            return Ty::Module(module);
+        }
         if is_import_meta(&m.object) {
             if self.graph.unit(self.file).meta(&prop).is_none() {
                 self.err(m.span, format!("`import.meta.{prop}` is not supported"));
@@ -4639,7 +4646,7 @@ impl<'a> Infer<'a> {
     /// What a path through a class's member was declared as: a field's
     /// type, or a getter's, which is a declaration too, found in the class
     /// or the nearest base that has it.
-    fn class_path_member(&self, class: &str, prop: &str) -> Option<Ty> {
+    pub(super) fn class_path_member(&self, class: &str, prop: &str) -> Option<Ty> {
         let mut cur = Some(class.to_string());
         for _ in 0..64 {
             let info = self.a.classes.get(cur.as_deref()?)?;

@@ -194,6 +194,11 @@ impl<'a> Builder<'a> {
             let node = call.node_id();
             let ty = self.node_ty(node);
             let repr = self.node_repr(node);
+            // A module held as a value: the call is the module's own.
+            if let Some(dep @ Dep::Builtin(_)) = self.module_of(&m.object) {
+                let _ = base;
+                return self.module_call(dep, m.property.name.as_str(), call, ty, repr);
+            }
             return self.method_on(base, m.property.name.as_str(), call, ty, repr, m.span);
         }
         // `f?.(x)`, where the callee is the optional link rather than
@@ -383,6 +388,15 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        // `globalThis.process`, a module held as a value: one per module, so
+        // the word carries nothing and what reads it reads the type.
+        if let Expression::Identifier(g) = &m.object
+            && g.name == "globalThis"
+            && self.sym_of_ref(g).is_none()
+            && let Some(module) = crate::infer::global_module(m.property.name.as_str())
+        {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Module(module), Repr::F64));
+        }
         // A worklet node's or processor's `port`, which the library declares
         // once for every node and the checker typed by the processor's name.
         // The value is the same pointer either way.

@@ -497,6 +497,9 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Assign(Place::Local(l), rv));
                 Ok(())
             }
+            // A module's members taken out by name are imports, which the
+            // checker bound as such: nothing is stored.
+            BindingPattern::ObjectPattern(_) if matches!(src_ty.inner(), Ty::Module(_)) => Ok(()),
             BindingPattern::ObjectPattern(o) => {
                 for prop in &o.properties {
                     let Some(name) = crate::infer::prop_name(&prop.key) else {

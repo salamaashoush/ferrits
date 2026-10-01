@@ -286,7 +286,7 @@ impl<'a> Infer<'a> {
     }
 
     /// Binds one imported name into the importing file's scopes.
-    fn bind_import(
+    pub(super) fn bind_import(
         &mut self,
         dep: Dep,
         name: &str,
@@ -1075,6 +1075,9 @@ impl<'a> Infer<'a> {
         if let Some(spec) = crate::loader::module_specifier(crate::loader::see_parens(e)) {
             return self.graph.unit(self.file).dep(spec);
         }
+        if let Some(m) = self.module_value(crate::loader::see_parens(e)) {
+            return Some(Dep::Builtin(m));
+        }
         let Expression::Identifier(id) = crate::loader::see_parens(e) else { return None };
         match self.sym_of(id) {
             Some(s) => self.a.namespaces.get(&s).copied(),
@@ -1108,6 +1111,53 @@ impl<'a> Infer<'a> {
                     .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(name))),
             },
         }
+    }
+
+    /// A module held as a value, `Ty::Module`: `globalThis.process`, a name
+    /// bound to one, or a property declared as one, `builtin.fs` where
+    /// `builtin` is `{ fs: typeof import("node:fs") }`.
+    pub fn module_value(&self, e: &Expression<'_>) -> Option<&'static str> {
+        let module = |t: &Ty| match t.inner() {
+            Ty::Module(m) => Some(*m),
+            _ => None,
+        };
+        match e {
+            Expression::Identifier(id) => module(self.var_ty_of(self.sym_of(id)?)?),
+            Expression::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str();
+                let Expression::Identifier(o) = crate::loader::see_parens(&m.object) else {
+                    return self.a.ty.get(&e.node_id()).and_then(module);
+                };
+                let Some(s) = self.sym_of(o) else {
+                    return (o.name == "globalThis").then(|| crate::infer::global_module(prop)).flatten();
+                };
+                let field = match self.var_ty_of(s)?.inner() {
+                    Ty::Shape(i) | Ty::Iface(i) => self.a.shapes[*i as usize].field(prop).map(|(_, f)| f.ty.clone()),
+                    Ty::Class(c) => self.class_path_member(c, prop),
+                    _ => None,
+                };
+                module(&field?)
+            }
+            Expression::CallExpression(c) => self.builtin_module_call(c),
+            Expression::ChainExpression(ch) => match &ch.expression {
+                ChainElement::CallExpression(c) => self.builtin_module_call(c),
+                _ => None,
+            },
+            _ => self.a.ty.get(&e.node_id()).and_then(module),
+        }
+    }
+
+    /// `process.getBuiltinModule("node:os")`, which is the module written at
+    /// the call.
+    fn builtin_module_call(&self, c: &CallExpression<'_>) -> Option<&'static str> {
+        let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else { return None };
+        if m.property.name != "getBuiltinModule" || self.module_value(&m.object) != Some("process") {
+            return None;
+        }
+        let Some(Expression::StringLiteral(spec)) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            return None;
+        };
+        crate::api::normalise_specifier(spec.value.as_str())
     }
 
     /// The surface a chain of names reaches, where the table has one.
@@ -6542,6 +6592,20 @@ impl<'a> Infer<'a> {
                 }
             }
             TSType::TSTypeQuery(q) => {
+                // `typeof import("node:fs")`, the module itself as a value.
+                if let TSTypeQueryExprName::TSImportType(it) = &q.expr_name
+                    && it.qualifier.is_none()
+                    && let Some(m) = crate::api::normalise_specifier(it.source.value.as_str())
+                {
+                    return Ty::Module(m);
+                }
+                // `typeof process`, a module node puts on the global object.
+                if let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name
+                    && self.sym_of(id).is_none()
+                    && let Some(m) = crate::infer::global_module(id.name.as_str())
+                {
+                    return Ty::Module(m);
+                }
                 let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name else {
                     // `typeof JSON.parse`, which names a signature the table
                     // already has rather than writing it out.
@@ -6994,6 +7058,15 @@ impl<'a> Infer<'a> {
                     return Ty::Error;
                 };
                 let spec = it.source.value.as_str();
+                // `import("node:fs").Dirent`, a type a built-in module exports.
+                if let Some(m) = crate::api::normalise_specifier(spec) {
+                    return match crate::api::builtin_type(m, name.name.as_str()) {
+                        Some(t) => t,
+                        // A type the module exports under the name every
+                        // builtin type is known by, `Dirent` and `Stats`.
+                        None => self.type_ref(it.span, it.type_arguments.as_deref(), name.name.as_str(), self.file),
+                    };
+                }
                 let home = match self.dep_of(spec) {
                     Some(Dep::File(f)) => f,
                     Some(Dep::Napi(_, dts)) => dts,

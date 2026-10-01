@@ -415,6 +415,11 @@ pub enum Ty {
     /// what makes the rest of this safe; the alternative would be a cif built
     /// at run time, which is what was measured and rejected.
     Foreign(Box<ForeignSig>),
+    /// A built-in module's namespace held as a value: `globalThis.process`,
+    /// `typeof import("node:fs")`, a field of an object of them. Each module
+    /// is one value, so the type says everything and the word holds nothing;
+    /// a member is the module's own, read and called as through an import.
+    Module(&'static str),
     /// `DatabaseSync`: one sqlite connection, opened by a constructor and
     /// belonging to the thread that opened it.
     Database,
@@ -1815,6 +1820,7 @@ impl Ty {
             Ty::Indexed { object, value } => object.refused() || value.refused(),
             // The class it names was declared, so nothing about it was refused.
             Ty::Addon(_) => false,
+            Ty::Module(_) => false,
             Ty::Array(t)
             | Ty::ArrayMin(t, _)
             | Ty::Opt(t, _)
@@ -2264,6 +2270,7 @@ impl std::fmt::Display for Ty {
                 let ps: Vec<&str> = sig.params.iter().map(|p| p.name()).collect();
                 write!(f, "({}) => {}", ps.join(", "), sig.ret.name())
             }
+            Ty::Module(m) => write!(f, "typeof import(\"node:{m}\")"),
             Ty::Statement(_) => f.write_str("StatementSync"),
             Ty::Sql => f.write_str("SQL"),
             Ty::SqlConn => f.write_str("SQLConnection"),
