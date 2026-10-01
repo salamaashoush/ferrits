@@ -16,11 +16,12 @@ it answers every question this checker does: the type at a node, the resolved
 signature, the contextual type, whether one type is assignable to another.
 Four things decided against making it the source of types.
 
-- **Types and layouts are decided together.** A slot here holds one
-  representation, and a value that cannot be held in it is a compile error at
-  the line that wrote it. `tsc`'s types are unsound by design (`any`, method
-  bivariance, casts), so every place its answer and a layout disagreed would
-  need a check or a dynamic fallback, and that boundary would be everywhere.
+- **A layout is decided from the types, in the same process.** A slot here
+  holds one representation, and a value that cannot be held in it is a
+  compile error at the line that wrote it. `tsc`'s types are unsound by
+  design (`any`, method bivariance, casts), so the lowering has to see every
+  node the checker typed, which a pipe to another process makes a second
+  syntax tree and a mapping between the two.
 - **The surface says more than TypeScript can.** A statement's row is read
   from the schema, a member's result can depend on a literal argument
   (`readdirSync(p, { withFileTypes: true })`, `process.on("exit", ...)`), a
@@ -100,13 +101,47 @@ oxc's syntax, and `getFlowTypeOfReference` over this checker's types, with the
 narrowing rules that already exist moved from writing the map to answering
 for one type at one condition.
 
-## What is left
+## The port
 
-- The flow graph above, and the map and its save-and-restore code removed.
-- The type a program writes and the layout it is held in are one `Ty` today,
-  so a rule about representation is enforced as if it were a rule about
-  types: two `Map`s whose value types merely relate are refused as invariant
-  before any question of layout arises. Separating the two is the larger
-  change, and the measurement above is what shows whether it is worth it.
-- Inference and assignability ported the same way, against `inference.go` and
-  `relater.go`, where the measurement points at them.
+Ported rules on top of a type model `tsc` does not have converge slowly: the
+same question ("what does position `i` hold", "is this a string") was being
+answered in five places, one per syntax, because `Ty` is a layout and the
+answers differ by layout. So the checker is being ported whole, as two
+stages with a boundary between them.
+
+**`crates/checker` is `tsc`'s checker**, over oxc's syntax and nothing of
+this compiler's: types are `tsc`'s (`TypeFlags`, `ObjectFlags`, unions kept
+sorted and interned, references to generic targets, type parameters,
+indexed access, conditional and mapped types), symbols are `tsc`'s with
+declaration merging, and every answer is computed on demand as `tsc`'s is
+(`getTypeOfSymbol`, `getTypeFromTypeNode`, `checkExpression` under a
+contextual type, `inferTypes`, `isTypeRelatedTo`, `getFlowTypeOfReference`).
+Each file follows its Go counterpart in `internal/checker/` closely enough
+that a rule can be found in both by name. It has no `unsafe`, no layouts and
+no runtime: it answers what TypeScript answers and nothing else, which is
+what makes "same as `tsc`" a property of one crate that can be tested.
+
+**The builtins are `tsc`'s too.** A program is checked against the lib
+declaration files `tsc` uses (`lib.es*.d.ts`, `lib.dom.d.ts` where the
+program uses the DOM, and `@types/node`), so `Array.prototype.map`'s type
+is the one in `lib.es5.d.ts` and not a line here that says the same thing
+differently. They are bundled from the Go source's `internal/bundled/libs`
+and parsed once per cache; types in them are resolved only where a program
+reaches them, as `tsc` resolves them.
+
+**Layout is the second stage.** `crates/tsllvm` lowers each checked type to
+the representation it is held in (`ty::Ty`, as now), and a type with no
+representation is the compile error naming it, so the contract's refusals
+stay where they are. The API table keeps saying how a member *lowers*,
+keyed by the lib declaration it implements, and stops saying what its type
+is. A table entry and a lib declaration that disagree about arity cannot
+both exist, because the table no longer has a signature to disagree with.
+
+**How it lands.** The new crate grows beside `infer/`, which stays what the
+builder reads until the switch. Progress is `tsdiff` with the comparison
+tightened from kinds of value to `typeToString` equality, against `tsc` on
+`tests/` and `unjs/upm`, and `tsc`'s own diagnostics: a program `tsc`
+accepts has to check clean. The order follows what everything else stands
+on: types and symbols; declared types and type nodes; relations; expression
+checking with contextual types and signature resolution; inference; flow
+narrowing moved onto the new types; then lowering, and `infer/` removed.

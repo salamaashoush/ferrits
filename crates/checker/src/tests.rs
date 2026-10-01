@@ -1,0 +1,123 @@
+//! Each case is a program and what `tsc` prints for the type of each name it
+//! declares at its top level, taken from `tsc` itself.
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_parser::Parser;
+use oxc_semantic::SemanticBuilder;
+use oxc_span::SourceType;
+
+use crate::{Checker, SourceFile};
+
+/// The type of every top-level `const`, `let`, `var` and function, as
+/// `name: type`, in order.
+fn types_of(src: &str) -> Vec<String> {
+    let alloc: &'static Allocator = Box::leak(Box::default());
+    let mut files = Vec::new();
+    for (name, text) in crate::libs::closure("es2024") {
+        let program = Parser::new(alloc, text, SourceType::d_ts()).parse().program;
+        let program: &'static Program<'static> = alloc.alloc(program);
+        let semantic = Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
+        files.push(SourceFile { name: format!("lib.{name}.d.ts"), program, semantic });
+    }
+    let text: &'static str = alloc.alloc_str(src);
+    let program = Parser::new(alloc, text, SourceType::ts()).parse().program;
+    let program: &'static Program<'static> = alloc.alloc(program);
+    let semantic = Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
+    files.push(SourceFile { name: "main.ts".into(), program, semantic });
+    let me = (files.len() - 1) as u32;
+    let mut c = Checker::new(files);
+    let mut out = Vec::new();
+    for stmt in &program.body {
+        let ids: Vec<&BindingIdentifier<'_>> = match stmt {
+            Statement::VariableDeclaration(v) => v.declarations.iter().flat_map(|d| d.id.get_binding_identifiers()).collect(),
+            Statement::FunctionDeclaration(f) => f.id.iter().collect(),
+            _ => continue,
+        };
+        for id in ids {
+            let s = c.binding_symbol(me, id).expect("a declared name has a symbol");
+            let t = c.get_type_of_symbol(s);
+            out.push(format!("{}: {}", id.name, c.type_to_string(t)));
+        }
+    }
+    out
+}
+
+fn check(src: &str, want: &[&str]) {
+    let got = types_of(src);
+    assert_eq!(got, want, "\nsource:\n{src}");
+}
+
+#[test]
+fn primitives_and_literals() {
+    check(
+        "declare const a: string; declare const b: number | undefined; const c = 1; let d = 1; const e = \"x\"; let f = true; declare const g: 1 | 2 | \"z\";",
+        &["a: string", "b: number | undefined", "c: 1", "d: number", "e: \"x\"", "f: boolean", "g: \"z\" | 1 | 2"],
+    );
+}
+
+#[test]
+fn unions_order_and_boolean() {
+    check(
+        "declare const a: undefined | string | null | number; declare const b: true | false | string; declare const c: boolean | undefined;",
+        &["a: string | number | null | undefined", "b: string | boolean", "c: boolean | undefined"],
+    );
+}
+
+#[test]
+fn arrays_and_tuples() {
+    check(
+        "declare const a: string[]; declare const b: Array<number | string>; declare const c: [number, string?]; declare const d: readonly string[]; declare const e: [a: number, ...rest: string[]]; const f = [1, 2];",
+        &[
+            "a: string[]",
+            "b: (string | number)[]",
+            "c: [number, string?]",
+            "d: readonly string[]",
+            "e: [a: number, ...rest: string[]]",
+            "f: number[]",
+        ],
+    );
+}
+
+#[test]
+fn object_and_function_types() {
+    check(
+        "declare const a: { x: number; y?: string }; declare const b: (x: number, y?: string) => void; declare const c: {}; function f(a: number, b = \"s\"): string { return \"\"; }",
+        &["a: { x: number; y?: string; }", "b: (x: number, y?: string) => void", "c: {}", "f: (a: number, b?: string) => string"],
+    );
+}
+
+#[test]
+fn interfaces_aliases_and_generics() {
+    check(
+        "interface Box<T> { value: T } type Pair<A, B> = [A, B]; type Opt<T> = T | undefined; declare const a: Box<string>; declare const b: Pair<number, string>; declare const c: Opt<number>; declare const d: Map<string, number>; declare const e: Promise<void>;",
+        &["a: Box<string>", "b: Pair<number, string>", "c: Opt<number>", "d: Map<string, number>", "e: Promise<void>"],
+    );
+}
+
+#[test]
+fn indexed_access_and_keyof() {
+    check(
+        "interface P { a: string; b: number } declare const a: P[\"a\"]; declare const b: keyof P; declare const c: P[keyof P];",
+        &["a: string", "b: keyof P", "c: string | number"],
+    );
+}
+
+#[test]
+fn lib_globals() {
+    let alloc: &'static Allocator = Box::leak(Box::default());
+    let mut files = Vec::new();
+    for (name, text) in crate::libs::closure("es2024") {
+        let program = Parser::new(alloc, text, SourceType::d_ts()).parse().program;
+        let program: &'static Program<'static> = alloc.alloc(program);
+        let semantic = Box::leak(Box::new(SemanticBuilder::new().with_build_nodes(true).build(program).semantic));
+        files.push(SourceFile { name: format!("lib.{name}.d.ts"), program, semantic });
+    }
+    let n = files.len();
+    let c = Checker::new(files);
+    let array = c.symbols.globals.get("Array").copied();
+    assert!(n > 10, "{n} lib files");
+    let a = array.expect("Array is a global");
+    let s = c.symbols.get(a);
+    assert!(s.flags.intersects(crate::SymbolFlags::INTERFACE), "{:?} with {} declarations", s.flags, s.declarations.len());
+}

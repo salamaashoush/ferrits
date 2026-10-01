@@ -1,0 +1,462 @@
+//! The symbols `binder.go` makes, over the scoping oxc already built.
+//!
+//! oxc's semantic pass is `tsc`'s binder for locals: the same flags, the same
+//! exclusions and the same hoisting, and it resolves every reference. What it
+//! does not make is everything that is not a binding: the members of a class,
+//! an interface, a type or object literal, the exports of a module, the
+//! members of an enum, and the one global table every script file declares
+//! into. Those are made here, so a symbol is `tsc`'s whatever made it.
+
+use oxc_ast::AstKind;
+use oxc_ast::ast::*;
+use oxc_semantic::Semantic;
+use oxc_syntax::symbol::SymbolFlags as OxcFlags;
+use rustc_hash::FxHashMap;
+
+use crate::symbol::{Decl, FileId, Symbol, SymbolFlags, SymbolId, SymbolTable, internal};
+
+/// One file the checker reads.
+pub struct SourceFile<'a> {
+    pub name: String,
+    pub program: &'a Program<'a>,
+    pub semantic: &'a Semantic<'a>,
+}
+
+impl SourceFile<'_> {
+    /// A file with an `import` or an `export` is a module, and its top level
+    /// is its own; any other declares into the global scope.
+    pub fn is_module(&self) -> bool {
+        self.program.body.iter().any(|s| {
+            matches!(
+                s,
+                Statement::ImportDeclaration(_)
+                    | Statement::ExportAllDeclaration(_)
+                    | Statement::ExportDefaultDeclaration(_)
+                    | Statement::ExportDeclaration(_)
+                    | Statement::ExportNamedDeclaration(_)
+                    | Statement::ExportFromDeclaration(_)
+                    | Statement::TSExportAssignment(_)
+                    | Statement::TSNamespaceExportDeclaration(_)
+            )
+        })
+    }
+}
+
+/// Every symbol of the program and the tables they live in.
+#[derive(Default)]
+pub struct Symbols {
+    pub symbols: Vec<Symbol>,
+    /// Per file, the checker's symbol for each of oxc's, by oxc's index.
+    pub locals: Vec<Vec<SymbolId>>,
+    /// What every script file declared at its top level, merged by name.
+    pub globals: SymbolTable,
+    /// Per file, the symbol of a module file, holding its exports.
+    pub file_symbols: Vec<Option<SymbolId>>,
+    /// The symbol a declaration made where it is not a binding: a member, a
+    /// signature, an anonymous type or object literal.
+    pub declared: FxHashMap<Decl, SymbolId>,
+}
+
+impl Symbols {
+    pub fn get(&self, id: SymbolId) -> &Symbol {
+        &self.symbols[id.0 as usize]
+    }
+
+    pub fn get_mut(&mut self, id: SymbolId) -> &mut Symbol {
+        &mut self.symbols[id.0 as usize]
+    }
+
+    pub fn add(&mut self, symbol: Symbol) -> SymbolId {
+        let id = SymbolId(self.symbols.len() as u32);
+        self.symbols.push(symbol);
+        id
+    }
+
+    /// `declareSymbol` into a member or export table: the existing symbol of
+    /// that name where the two may merge, a fresh one otherwise.
+    fn declare_in(&mut self, owner: SymbolId, exports: bool, name: &str, decl: Decl, flags: SymbolFlags) -> SymbolId {
+        let table = {
+            let owner = self.get(owner);
+            if exports { owner.exports.as_ref() } else { owner.members.as_ref() }
+        };
+        let existing = table.and_then(|t| t.get(name)).copied();
+        let id = match existing {
+            Some(id) if !self.get(id).flags.intersects(crate::symbol::excludes(flags)) => id,
+            _ => {
+                let id = self.add(Symbol::new(SymbolFlags::NONE, name));
+                self.get_mut(id).parent = Some(owner);
+                let owner = self.get_mut(owner);
+                let table = if exports { owner.exports.get_or_insert_default() } else { owner.members.get_or_insert_default() };
+                table.insert(name.to_string(), id);
+                id
+            }
+        };
+        self.get_mut(id).add_declaration(decl, flags);
+        self.declared.insert(decl, id);
+        id
+    }
+}
+
+/// The checker's flags for a binding oxc made.
+fn translate(f: OxcFlags) -> SymbolFlags {
+    let mut out = SymbolFlags::NONE;
+    let pairs = [
+        (OxcFlags::FunctionScopedVariable, SymbolFlags::FUNCTION_SCOPED_VARIABLE),
+        (OxcFlags::CatchVariable, SymbolFlags::FUNCTION_SCOPED_VARIABLE),
+        (OxcFlags::BlockScopedVariable, SymbolFlags::BLOCK_SCOPED_VARIABLE),
+        (OxcFlags::Class, SymbolFlags::CLASS),
+        (OxcFlags::Function, SymbolFlags::FUNCTION),
+        (OxcFlags::Import, SymbolFlags::ALIAS),
+        (OxcFlags::TypeImport, SymbolFlags::ALIAS),
+        (OxcFlags::TypeAlias, SymbolFlags::TYPE_ALIAS),
+        (OxcFlags::Interface, SymbolFlags::INTERFACE),
+        (OxcFlags::RegularEnum, SymbolFlags::REGULAR_ENUM),
+        (OxcFlags::ConstEnum, SymbolFlags::CONST_ENUM),
+        (OxcFlags::EnumMember, SymbolFlags::ENUM_MEMBER),
+        (OxcFlags::TypeParameter, SymbolFlags::TYPE_PARAMETER),
+        (OxcFlags::NamespaceModule, SymbolFlags::NAMESPACE_MODULE),
+        (OxcFlags::ValueModule, SymbolFlags::VALUE_MODULE),
+    ];
+    for (from, to) in pairs {
+        if f.contains(from) {
+            out |= to;
+        }
+    }
+    out
+}
+
+/// The flags one declaration node gives the symbol it declares.
+fn declaration_flags(kind: &AstKind<'_>, binding: SymbolFlags) -> SymbolFlags {
+    match kind {
+        AstKind::Class(_) => SymbolFlags::CLASS,
+        AstKind::Function(_) => SymbolFlags::FUNCTION,
+        AstKind::TSInterfaceDeclaration(_) => SymbolFlags::INTERFACE,
+        AstKind::TSTypeAliasDeclaration(_) => SymbolFlags::TYPE_ALIAS,
+        AstKind::TSEnumDeclaration(e) if e.r#const => SymbolFlags::CONST_ENUM,
+        AstKind::TSEnumDeclaration(_) => SymbolFlags::REGULAR_ENUM,
+        AstKind::TSNamespaceDeclaration(_) => binding & SymbolFlags::MODULE,
+        _ => binding,
+    }
+}
+
+pub fn bind(files: &[SourceFile<'_>]) -> Symbols {
+    let mut s = Symbols::default();
+    for (i, file) in files.iter().enumerate() {
+        bind_locals(&mut s, i as FileId, file);
+    }
+    for (i, file) in files.iter().enumerate() {
+        let mut members = Members { s: &mut s, file: i as FileId };
+        oxc_ast_visit::Visit::visit_program(&mut members, file.program);
+        bind_exports(&mut s, i as FileId, file);
+    }
+    s
+}
+
+/// One checker symbol per oxc binding. A script file's top-level ones merge
+/// into the globals by name, which is how `interface Array<T>` in eleven lib
+/// files is one interface.
+fn bind_locals(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
+    let scoping = f.semantic.scoping();
+    let nodes = f.semantic.nodes();
+    let root = scoping.root_scope_id();
+    let global = !f.is_module();
+    let mut map = Vec::with_capacity(scoping.symbols_len());
+    for id in scoping.symbol_ids() {
+        let name = scoping.symbol_name(id);
+        let binding = translate(scoping.symbol_flags(id));
+        let at_top = scoping.symbol_scope_id(id) == root;
+        let existing = if global && at_top { s.globals.get(name).copied() } else { None };
+        let sid = match existing {
+            Some(g) => g,
+            None => {
+                let sid = s.add(Symbol::new(SymbolFlags::NONE, name));
+                if global && at_top {
+                    s.globals.insert(name.to_string(), sid);
+                }
+                sid
+            }
+        };
+        for node in scoping.symbol_declarations(id) {
+            let flags = declaration_flags(&nodes.kind(node), binding);
+            let decl = Decl { file, node };
+            s.get_mut(sid).add_declaration(decl, if flags.is_empty() { binding } else { flags });
+            s.declared.insert(decl, sid);
+        }
+        map.push(sid);
+    }
+    if s.locals.len() <= file as usize {
+        s.locals.resize_with(file as usize + 1, Vec::new);
+    }
+    s.locals[file as usize] = map;
+}
+
+/// A module file's exports, each the local it names: `export const x` is the
+/// local `x`, `export { a as b }` is `a` under `b`.
+fn bind_exports(s: &mut Symbols, file: FileId, f: &SourceFile<'_>) {
+    if s.file_symbols.len() <= file as usize {
+        s.file_symbols.resize(file as usize + 1, None);
+    }
+    if !f.is_module() {
+        return;
+    }
+    let module = s.add(Symbol::new(SymbolFlags::VALUE_MODULE, format!("\"{}\"", f.name)));
+    s.get_mut(module).exports = Some(SymbolTable::default());
+    s.file_symbols[file as usize] = Some(module);
+    let scoping = f.semantic.scoping();
+    let local_of = |s: &Symbols, id: &BindingIdentifier<'_>| -> Option<SymbolId> {
+        Some(s.locals[file as usize][id.symbol_id.get()?.index()])
+    };
+    let referenced = |s: &Symbols, r: &IdentifierReference<'_>| -> Option<SymbolId> {
+        let sym = scoping.get_reference(r.reference_id.get()?).symbol_id()?;
+        Some(s.locals[file as usize][sym.index()])
+    };
+    let put = |s: &mut Symbols, name: &str, id: SymbolId| {
+        if let Some(table) = s.get_mut(module).exports.as_mut() {
+            table.insert(name.to_string(), id);
+        }
+    };
+    for stmt in &f.program.body {
+        match stmt {
+            Statement::ExportDeclaration(e) => {
+                for id in declared_bindings(&e.declaration) {
+                    if let Some(sym) = local_of(s, id) {
+                        put(s, id.name.as_str(), sym);
+                    }
+                }
+            }
+            Statement::ExportNamedDeclaration(e) => {
+                for spec in &e.specifiers {
+                    if let ModuleExportName::IdentifierReference(r) = &spec.local
+                        && let Some(sym) = referenced(s, r)
+                    {
+                        put(s, spec.exported.name().as_str(), sym);
+                    }
+                }
+            }
+            Statement::ExportDefaultDeclaration(e) => {
+                let named = match &e.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => f.id.as_ref().and_then(|i| local_of(s, i)),
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => c.id.as_ref().and_then(|i| local_of(s, i)),
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(i) => local_of(s, &i.id),
+                    ExportDefaultDeclarationKind::Identifier(i) => referenced(s, i),
+                    _ => None,
+                };
+                if let Some(id) = named {
+                    put(s, internal::DEFAULT, id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The bindings a declaration makes, which an `export` exports.
+fn declared_bindings<'x>(d: &'x Declaration<'x>) -> Vec<&'x BindingIdentifier<'x>> {
+    match d {
+        Declaration::VariableDeclaration(v) => v.declarations.iter().flat_map(|d| d.id.get_binding_identifiers()).collect(),
+        Declaration::FunctionDeclaration(f) => f.id.iter().collect(),
+        Declaration::ClassDeclaration(c) => c.id.iter().collect(),
+        Declaration::TSTypeAliasDeclaration(t) => vec![&t.id],
+        Declaration::TSInterfaceDeclaration(i) => vec![&i.id],
+        Declaration::TSEnumDeclaration(e) => vec![&e.id],
+        Declaration::TSNamespaceDeclaration(m) => vec![&m.id],
+        _ => Vec::new(),
+    }
+}
+
+/// The name a member declares, or the internal one a signature is filed
+/// under (`getDeclarationName`).
+pub fn property_key_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(i) => Some(i.name.to_string()),
+        PropertyKey::StringLiteral(s) => Some(s.value.to_string()),
+        PropertyKey::NumericLiteral(n) => Some(number_name(n.value)),
+        PropertyKey::PrivateIdentifier(p) => Some(format!("#{}", p.name)),
+        _ => None,
+    }
+}
+
+/// A numeric property name as JavaScript spells it.
+pub fn number_name(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e21 { format!("{}", v as i64) } else { format!("{v}") }
+}
+
+/// The walk that files members under their owners.
+struct Members<'s> {
+    s: &'s mut Symbols,
+    file: FileId,
+}
+
+impl<'a> Members<'_> {
+    fn decl(&self, node: oxc_syntax::node::NodeId) -> Decl {
+        Decl { file: self.file, node }
+    }
+
+    /// The symbol a class, interface, enum or namespace declared, which oxc
+    /// made as a binding.
+    fn owner_of(&self, node: oxc_syntax::node::NodeId) -> Option<SymbolId> {
+        self.s.declared.get(&self.decl(node)).copied()
+    }
+
+    /// An anonymous symbol for a type or object literal, keyed by its node.
+    fn anonymous(&mut self, node: oxc_syntax::node::NodeId, name: &str, flags: SymbolFlags) -> SymbolId {
+        let decl = self.decl(node);
+        if let Some(id) = self.s.declared.get(&decl) {
+            return *id;
+        }
+        let id = self.s.add(Symbol::new(SymbolFlags::NONE, name));
+        self.s.get_mut(id).add_declaration(decl, flags);
+        self.s.declared.insert(decl, id);
+        id
+    }
+
+    fn signature_member(&mut self, owner: SymbolId, sig: &TSSignature<'a>) {
+        match sig {
+            TSSignature::TSPropertySignature(p) => {
+                if let Some(name) = property_key_name(&p.key) {
+                    let flags = if p.optional { SymbolFlags::PROPERTY | SymbolFlags::OPTIONAL } else { SymbolFlags::PROPERTY };
+                    self.s.declare_in(owner, false, &name, self.decl(p.node_id()), flags);
+                }
+            }
+            TSSignature::TSMethodSignature(m) => {
+                if let Some(name) = property_key_name(&m.key) {
+                    let flags = match m.kind {
+                        TSMethodSignatureKind::Get => SymbolFlags::GET_ACCESSOR,
+                        TSMethodSignatureKind::Set => SymbolFlags::SET_ACCESSOR,
+                        TSMethodSignatureKind::Method => SymbolFlags::METHOD,
+                    };
+                    let flags = if m.optional { flags | SymbolFlags::OPTIONAL } else { flags };
+                    self.s.declare_in(owner, false, &name, self.decl(m.node_id()), flags);
+                }
+            }
+            TSSignature::TSCallSignatureDeclaration(c) => {
+                self.s.declare_in(owner, false, internal::CALL, self.decl(c.node_id()), SymbolFlags::SIGNATURE);
+            }
+            TSSignature::TSConstructSignatureDeclaration(c) => {
+                self.s.declare_in(owner, false, internal::NEW, self.decl(c.node_id()), SymbolFlags::SIGNATURE);
+            }
+            TSSignature::TSIndexSignature(i) => {
+                self.s.declare_in(owner, false, internal::INDEX, self.decl(i.node_id()), SymbolFlags::SIGNATURE);
+            }
+        }
+    }
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for Members<'_> {
+    fn visit_ts_interface_declaration(&mut self, it: &TSInterfaceDeclaration<'a>) {
+        if let Some(owner) = self.owner_of(it.node_id()) {
+            for sig in &it.body.body {
+                self.signature_member(owner, sig);
+            }
+        }
+        oxc_ast_visit::walk::walk_ts_interface_declaration(self, it);
+    }
+
+    fn visit_ts_type_literal(&mut self, it: &TSTypeLiteral<'a>) {
+        let owner = self.anonymous(it.node_id(), internal::TYPE, SymbolFlags::TYPE_LITERAL);
+        for sig in &it.members {
+            self.signature_member(owner, sig);
+        }
+        oxc_ast_visit::walk::walk_ts_type_literal(self, it);
+    }
+
+    fn visit_object_expression(&mut self, it: &ObjectExpression<'a>) {
+        let owner = self.anonymous(it.node_id(), internal::OBJECT, SymbolFlags::OBJECT_LITERAL);
+        for p in &it.properties {
+            if let ObjectPropertyKind::ObjectProperty(p) = p
+                && let Some(name) = property_key_name(&p.key)
+            {
+                let flags = match p.kind {
+                    PropertyKind::Get => SymbolFlags::GET_ACCESSOR,
+                    PropertyKind::Set => SymbolFlags::SET_ACCESSOR,
+                    PropertyKind::Init if p.method => SymbolFlags::METHOD,
+                    PropertyKind::Init => SymbolFlags::PROPERTY,
+                };
+                self.s.declare_in(owner, false, &name, self.decl(p.node_id()), flags);
+            }
+        }
+        oxc_ast_visit::walk::walk_object_expression(self, it);
+    }
+
+    fn visit_class(&mut self, it: &Class<'a>) {
+        let owner = match self.owner_of(it.node_id()) {
+            Some(o) => o,
+            None => self.anonymous(it.node_id(), internal::CLASS, SymbolFlags::CLASS),
+        };
+        for el in &it.body.body {
+            let (name, node, flags, is_static) = match el {
+                ClassElement::PropertyDefinition(p) => {
+                    let flags = if p.optional { SymbolFlags::PROPERTY | SymbolFlags::OPTIONAL } else { SymbolFlags::PROPERTY };
+                    (property_key_name(&p.key), p.node_id(), flags, p.r#static)
+                }
+                ClassElement::AccessorProperty(p) => (property_key_name(&p.key), p.node_id(), SymbolFlags::PROPERTY, p.r#static),
+                ClassElement::MethodDefinition(m) => {
+                    let flags = match m.kind {
+                        MethodDefinitionKind::Constructor => SymbolFlags::CONSTRUCTOR,
+                        MethodDefinitionKind::Get => SymbolFlags::GET_ACCESSOR,
+                        MethodDefinitionKind::Set => SymbolFlags::SET_ACCESSOR,
+                        MethodDefinitionKind::Method => SymbolFlags::METHOD,
+                    };
+                    let flags = if m.optional { flags | SymbolFlags::OPTIONAL } else { flags };
+                    let name = if m.kind == MethodDefinitionKind::Constructor {
+                        Some(internal::CONSTRUCTOR.to_string())
+                    } else {
+                        property_key_name(&m.key)
+                    };
+                    (name, m.node_id(), flags, m.r#static)
+                }
+                ClassElement::TSIndexSignature(i) => (Some(internal::INDEX.to_string()), i.node_id(), SymbolFlags::SIGNATURE, i.r#static),
+                ClassElement::StaticBlock(_) => continue,
+            };
+            let Some(name) = name else { continue };
+            self.s.declare_in(owner, is_static || flags == SymbolFlags::CONSTRUCTOR, &name, self.decl(node), flags);
+            // A parameter property is a member too.
+            if let ClassElement::MethodDefinition(m) = el
+                && m.kind == MethodDefinitionKind::Constructor
+            {
+                for p in &m.value.params.items {
+                    if p.has_modifier()
+                        && let BindingPattern::BindingIdentifier(id) = &p.pattern
+                    {
+                        self.s.declare_in(owner, false, id.name.as_str(), self.decl(p.node_id()), SymbolFlags::PROPERTY);
+                    }
+                }
+            }
+        }
+        oxc_ast_visit::walk::walk_class(self, it);
+    }
+
+    fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+        if let Some(owner) = self.owner_of(it.node_id()) {
+            for m in &it.body.members {
+                let name = match &m.id {
+                    TSEnumMemberName::Identifier(i) => i.name.to_string(),
+                    TSEnumMemberName::String(s) | TSEnumMemberName::ComputedString(s) => s.value.to_string(),
+                    TSEnumMemberName::ComputedTemplateString(_) => continue,
+                };
+                self.s.declare_in(owner, true, &name, self.decl(m.node_id()), SymbolFlags::ENUM_MEMBER);
+            }
+        }
+        oxc_ast_visit::walk::walk_ts_enum_declaration(self, it);
+    }
+
+    fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
+        // A namespace's exported declarations are its exports; oxc made each
+        // as a binding of the namespace's scope.
+        if let Some(owner) = self.owner_of(it.node_id())
+            && let TSNamespaceDeclarationBody::TSModuleBlock(block) = &it.body
+        {
+            for stmt in &block.body {
+                let Statement::ExportDeclaration(e) = stmt else { continue };
+                for id in declared_bindings(&e.declaration) {
+                    let Some(local) = id.symbol_id.get() else { continue };
+                    let sym = self.s.locals[self.file as usize][local.index()];
+                    if let Some(t) = self.s.get_mut(owner).exports.as_mut() {
+                        t.insert(id.name.to_string(), sym);
+                    }
+                }
+            }
+        }
+        oxc_ast_visit::walk::walk_ts_namespace_declaration(self, it);
+    }
+}

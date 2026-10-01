@@ -1,0 +1,38 @@
+//! TypeScript's type checker, ported from the Go source
+//! (`internal/checker/` in typescript-go) over oxc's syntax.
+//!
+//! It answers what `tsc` answers and holds nothing of the compiler: no
+//! layouts, no runtime, no API table. `docs/design/checker.md` is why it is
+//! a crate of its own and how it replaces `crates/tsllvm/src/infer/`.
+//!
+//! Each file follows its Go counterpart closely enough that a rule can be
+//! found in both by name: `binder.rs` the symbols `binder.go` makes,
+//! `types.rs` `types.go`, `checker.rs` the constructors in `checker.go`,
+//! `declared.rs` `getTypeFromTypeNode` and the declared types, `members.rs`
+//! `resolveStructuredTypeMembers` and `getTypeOfSymbol`, `instantiate.rs`
+//! `instantiateType`, `relater.rs` `relater.go`, `print.rs` `typeToString`.
+
+mod binder;
+mod checker;
+mod declared;
+mod expr;
+mod flags;
+mod instantiate;
+mod libs;
+mod mapper;
+mod members;
+mod ops;
+mod print;
+mod relater;
+mod symbol;
+mod types;
+
+pub use binder::SourceFile;
+pub use libs::{closure as lib_closure, lib};
+pub use checker::{Checker, Diagnostic};
+pub use relater::Relation;
+pub use symbol::{Decl, FileId, Symbol, SymbolFlags, SymbolId};
+pub use types::{TypeFlags, TypeId};
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,809 @@
+//! Types read off syntax: `getTypeFromTypeNode`, the declared types of
+//! classes, interfaces, type aliases and type parameters, and references to
+//! generic ones (`createTypeReference`, `getTypeAliasInstantiation`).
+
+use oxc_ast::AstKind;
+use oxc_ast::ast::*;
+use oxc_semantic::Semantic;
+
+use crate::checker::{Checker, Resolving};
+use crate::mapper::Mapper;
+use crate::symbol::{Decl, FileId, SymbolFlags, SymbolId};
+use crate::types::*;
+
+impl<'a> Checker<'a> {
+    pub fn sem(&self, f: FileId) -> &'a Semantic<'a> {
+        self.files[f as usize].semantic
+    }
+
+    pub fn kind(&self, d: Decl) -> AstKind<'a> {
+        self.sem(d.file).nodes().kind(d.node)
+    }
+
+    pub(crate) fn decl(f: FileId, node: oxc_syntax::node::NodeId) -> Decl {
+        Decl { file: f, node }
+    }
+
+    /// The checker's symbol for one of oxc's.
+    pub fn local(&self, f: FileId, s: oxc_syntax::symbol::SymbolId) -> SymbolId {
+        self.symbols.locals[f as usize][s.index()]
+    }
+
+    /// What a name read in a file names: the binding oxc resolved it to, or
+    /// the global of that name (`resolveName` past the last scope).
+    pub fn resolve_reference(&self, f: FileId, id: &IdentifierReference<'a>) -> Option<SymbolId> {
+        let scoping = self.sem(f).scoping();
+        match id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) {
+            Some(s) => Some(self.local(f, s)),
+            None => self.symbols.globals.get(id.name.as_str()).copied(),
+        }
+    }
+
+    /// The symbol a binding identifier declares.
+    pub fn binding_symbol(&self, f: FileId, id: &BindingIdentifier<'a>) -> Option<SymbolId> {
+        id.symbol_id.get().map(|s| self.local(f, s))
+    }
+
+    /// An import's target, followed to the declaration it names
+    /// (`resolveAlias`), or the symbol itself where it is not one.
+    pub fn resolve_alias(&mut self, s: SymbolId) -> SymbolId {
+        if !self.symbols.get(s).flags.intersects(SymbolFlags::ALIAS) {
+            return s;
+        }
+        if let Some(t) = self.links.get(&s).and_then(|l| l.target) {
+            return t;
+        }
+        let target = self.alias_target(s).unwrap_or(s);
+        self.links(s).target = Some(target);
+        target
+    }
+
+    fn alias_target(&self, s: SymbolId) -> Option<SymbolId> {
+        let d = *self.symbols.get(s).declarations.first()?;
+        let sem = self.sem(d.file);
+        let nodes = sem.nodes();
+        // The specifier's import declaration names the module.
+        let mut at = d.node;
+        let (spec, imported) = loop {
+            match nodes.kind(at) {
+                AstKind::ImportSpecifier(sp) => {
+                    let decl = nodes.parent_id(at);
+                    break (decl, Some(sp.imported.name().to_string()));
+                }
+                AstKind::ImportDefaultSpecifier(_) => break (nodes.parent_id(at), Some("default".to_string())),
+                AstKind::ImportNamespaceSpecifier(_) => break (nodes.parent_id(at), None),
+                AstKind::Program(_) => return None,
+                _ => at = nodes.parent_id(at),
+            }
+        };
+        let AstKind::ImportDeclaration(import) = nodes.kind(spec) else { return None };
+        let file = self.module_file(d.file, import.source.value.as_str())?;
+        let module = self.symbols.file_symbols[file as usize]?;
+        match imported {
+            None => Some(module),
+            Some(name) => self.symbols.get(module).exports.as_ref()?.get(&name).copied(),
+        }
+    }
+
+    /// The file a relative specifier names among the program's files.
+    fn module_file(&self, from: FileId, spec: &str) -> Option<FileId> {
+        let base = std::path::Path::new(&self.files[from as usize].name).parent()?.to_path_buf();
+        let wanted = base.join(spec);
+        let wanted = normalize(&wanted);
+        let candidates = [wanted.clone(), format!("{wanted}.ts"), format!("{wanted}.d.ts"), format!("{wanted}/index.ts")];
+        self.files
+            .iter()
+            .position(|f| candidates.iter().any(|c| normalize(std::path::Path::new(&f.name)) == *c))
+            .map(|i| i as FileId)
+    }
+
+    /// A type name's symbol, in the type meaning: `T`, `NS.T`.
+    pub fn resolve_type_name(&mut self, f: FileId, name: &TSTypeName<'a>) -> Option<SymbolId> {
+        match name {
+            TSTypeName::IdentifierReference(id) => {
+                let s = self.resolve_reference(f, id)?;
+                Some(self.resolve_alias(s))
+            }
+            TSTypeName::QualifiedName(q) => {
+                let left = self.resolve_type_name(f, &q.left)?;
+                self.symbols.get(left).exports.as_ref()?.get(q.right.name.as_str()).copied()
+            }
+            TSTypeName::ThisExpression(_) => None,
+        }
+    }
+
+    // ------------------------------------------------------- type syntax
+
+    pub fn get_type_from_type_node(&mut self, f: FileId, node: &'a TSType<'a>) -> TypeId {
+        use oxc_span::GetSpan;
+        let key = Self::decl(f, ts_type_node_id(node));
+        if let Some(t) = self.node_types.get(&key) {
+            return *t;
+        }
+        let t = self.type_from_type_node_worker(f, node);
+        if !matches!(node, TSType::TSTypeReference(_)) || !self.node_types.contains_key(&key) {
+            self.node_types.insert(key, t);
+        }
+        let _ = node.span();
+        t
+    }
+
+    fn type_from_type_node_worker(&mut self, f: FileId, node: &'a TSType<'a>) -> TypeId {
+        match node {
+            TSType::TSAnyKeyword(_) => self.any,
+            TSType::TSUnknownKeyword(_) => self.unknown,
+            TSType::TSStringKeyword(_) => self.string,
+            TSType::TSNumberKeyword(_) => self.number,
+            TSType::TSBigIntKeyword(_) => self.bigint,
+            TSType::TSBooleanKeyword(_) => self.boolean,
+            TSType::TSSymbolKeyword(_) => self.es_symbol,
+            TSType::TSVoidKeyword(_) => self.void,
+            TSType::TSUndefinedKeyword(_) => self.undefined,
+            TSType::TSNullKeyword(_) => self.null,
+            TSType::TSNeverKeyword(_) => self.never,
+            TSType::TSObjectKeyword(_) => self.non_primitive,
+            TSType::TSIntrinsicKeyword(_) => self.any,
+            TSType::TSParenthesizedType(p) => self.get_type_from_type_node(f, &p.type_annotation),
+            TSType::TSLiteralType(l) => self.type_from_literal_type(&l.literal),
+            TSType::TSUnionType(u) => {
+                let types: Vec<TypeId> = u.types.iter().map(|t| self.get_type_from_type_node(f, t)).collect();
+                self.get_union_type(&types)
+            }
+            TSType::TSIntersectionType(i) => {
+                let types: Vec<TypeId> = i.types.iter().map(|t| self.get_type_from_type_node(f, t)).collect();
+                self.get_intersection_type(&types, None)
+            }
+            TSType::TSArrayType(a) => {
+                let e = self.get_type_from_type_node(f, &a.element_type);
+                self.create_array_type(e, false)
+            }
+            TSType::TSTupleType(t) => self.type_from_tuple_node(f, t, false),
+            TSType::TSTypeOperatorType(op) => match op.operator {
+                TSTypeOperatorOperator::Readonly => match &op.type_annotation {
+                    TSType::TSArrayType(a) => {
+                        let e = self.get_type_from_type_node(f, &a.element_type);
+                        self.create_array_type(e, true)
+                    }
+                    TSType::TSTupleType(t) => self.type_from_tuple_node(f, t, true),
+                    other => self.get_type_from_type_node(f, other),
+                },
+                TSTypeOperatorOperator::Keyof => {
+                    let t = self.get_type_from_type_node(f, &op.type_annotation);
+                    self.get_index_type(t)
+                }
+                TSTypeOperatorOperator::Unique => self.es_symbol,
+            },
+            TSType::TSTypeReference(r) => self.type_from_type_reference(f, r),
+            TSType::TSTypeLiteral(l) => {
+                let sym = self.symbols.declared.get(&Self::decl(f, l.node_id())).copied();
+                self.create_anonymous_type(sym, None)
+            }
+            TSType::TSFunctionType(ft) => {
+                let sig = self.signature_from_parts(
+                    f,
+                    Some(Self::decl(f, ft.node_id())),
+                    ft.type_parameters.as_deref(),
+                    &ft.params,
+                    Some(&ft.return_type.type_annotation),
+                    false,
+                );
+                self.anonymous_with_signatures(vec![sig], Vec::new())
+            }
+            TSType::TSConstructorType(ct) => {
+                let sig = self.signature_from_parts(
+                    f,
+                    Some(Self::decl(f, ct.node_id())),
+                    ct.type_parameters.as_deref(),
+                    &ct.params,
+                    Some(&ct.return_type.type_annotation),
+                    true,
+                );
+                self.anonymous_with_signatures(Vec::new(), vec![sig])
+            }
+            TSType::TSIndexedAccessType(i) => {
+                let object = self.get_type_from_type_node(f, &i.object_type);
+                let index = self.get_type_from_type_node(f, &i.index_type);
+                self.get_indexed_access_type(object, index)
+            }
+            TSType::TSTypePredicate(p) => {
+                if p.asserts { self.void } else { self.boolean }
+            }
+            TSType::TSThisType(t) => self.this_type_at(f, t.node_id()),
+            TSType::TSTypeQuery(q) => self.type_from_type_query(f, q),
+            TSType::TSNamedTupleMember(m) => match m.element_type.as_ts_type() {
+                Some(t) => self.get_type_from_type_node(f, t),
+                None => self.error,
+            },
+            _ => self.error,
+        }
+    }
+
+    fn type_from_literal_type(&mut self, lit: &TSLiteral<'a>) -> TypeId {
+        match lit {
+            TSLiteral::BooleanLiteral(b) => if b.value { self.true_ } else { self.false_ },
+            TSLiteral::NumericLiteral(n) => self.get_literal_type(Literal::num(n.value)),
+            TSLiteral::StringLiteral(s) => self.get_literal_type(Literal::Str(s.value.to_string())),
+            TSLiteral::BigIntLiteral(b) => self.get_literal_type(Literal::BigInt(b.value.to_string())),
+            TSLiteral::TemplateLiteral(t) if t.expressions.is_empty() => {
+                let text = t.quasis.iter().map(|q| q.value.cooked.as_ref().map_or_else(|| q.value.raw.to_string(), ToString::to_string)).collect::<String>();
+                self.get_literal_type(Literal::Str(text))
+            }
+            TSLiteral::UnaryExpression(u) => match (&u.operator, &u.argument) {
+                (oxc_syntax::operator::UnaryOperator::UnaryNegation, Expression::NumericLiteral(n)) => {
+                    self.get_literal_type(Literal::num(-n.value))
+                }
+                (oxc_syntax::operator::UnaryOperator::UnaryNegation, Expression::BigIntLiteral(b)) => {
+                    self.get_literal_type(Literal::BigInt(format!("-{}", b.value)))
+                }
+                _ => self.error,
+            },
+            TSLiteral::TemplateLiteral(_) => self.string,
+        }
+    }
+
+    fn type_from_type_query(&mut self, f: FileId, q: &'a TSTypeQuery<'a>) -> TypeId {
+        let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name else { return self.error };
+        match self.resolve_reference(f, id) {
+            Some(s) => {
+                let s = self.resolve_alias(s);
+                self.get_type_of_symbol(s)
+            }
+            None => self.error,
+        }
+    }
+
+    // --------------------------------------------------------- references
+
+    fn type_from_type_reference(&mut self, f: FileId, r: &'a TSTypeReference<'a>) -> TypeId {
+        let Some(sym) = self.resolve_type_name(f, &r.type_name) else {
+            return self.error;
+        };
+        let args: Vec<TypeId> = match &r.type_arguments {
+            Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(f, t)).collect(),
+            None => Vec::new(),
+        };
+        self.type_reference_to_symbol(sym, args)
+    }
+
+    /// `getTypeReferenceType`: a class or interface instantiated with the
+    /// arguments, an alias instantiated, or the declared type.
+    pub fn type_reference_to_symbol(&mut self, sym: SymbolId, args: Vec<TypeId>) -> TypeId {
+        let flags = self.symbols.get(sym).flags;
+        if flags.intersects(SymbolFlags::CLASS | SymbolFlags::INTERFACE) {
+            let declared = self.get_declared_type_of_symbol(sym);
+            let params = self.interface_type_parameters(declared);
+            if params.is_empty() {
+                return declared;
+            }
+            let args = self.fill_missing_type_arguments(&params, args);
+            return self.create_type_reference(declared, args);
+        }
+        if flags.intersects(SymbolFlags::TYPE_ALIAS) {
+            let declared = self.get_declared_type_of_symbol(sym);
+            let params = self.links(sym).type_parameters.clone();
+            if params.is_empty() {
+                return declared;
+            }
+            let args = self.fill_missing_type_arguments(&params, args);
+            return self.type_alias_instantiation(sym, declared, &params, args);
+        }
+        if flags.intersects(SymbolFlags::TYPE_PARAMETER | SymbolFlags::ENUM) {
+            return self.get_declared_type_of_symbol(sym);
+        }
+        self.error
+    }
+
+    fn type_alias_instantiation(&mut self, sym: SymbolId, declared: TypeId, params: &[TypeId], args: Vec<TypeId>) -> TypeId {
+        let m = self.mapper(Mapper::Array { sources: params.to_vec(), targets: args.clone() });
+        let t = self.instantiate_type(declared, Some(m));
+        if self.ty(t).alias.is_none() || self.ty(t).alias.as_ref().is_some_and(|a| a.symbol == sym) {
+            // The instantiation prints as the alias with its arguments.
+            let alias = Alias { symbol: sym, args };
+            return self.with_alias(t, alias);
+        }
+        t
+    }
+
+    /// A copy of a type under an alias, interned where the type is.
+    pub(crate) fn with_alias(&mut self, t: TypeId, alias: Alias) -> TypeId {
+        if self.ty(t).alias.as_ref() == Some(&alias) {
+            return t;
+        }
+        match self.ty(t).data.clone() {
+            TypeData::Union { types, origin } => {
+                let object_flags = self.object_flags(t);
+                self.get_union_type_from_sorted_list(types, object_flags, Some(alias), origin)
+            }
+            TypeData::Intersection { types } => self.get_intersection_type(&types, Some(alias)),
+            TypeData::Object(ObjectKind::Anonymous { .. } | ObjectKind::Reference { .. }) => {
+                let mut copy = self.ty(t).clone();
+                copy.alias = Some(alias);
+                let id = self.add(copy);
+                if let Some(r) = self.resolved.get(&t).cloned() {
+                    self.resolved.insert(id, r);
+                }
+                id
+            }
+            _ => t,
+        }
+    }
+
+    /// `fillMissingTypeArguments`: each argument not written is its
+    /// parameter's default, instantiated over the ones before it, or
+    /// `unknown` where there is none.
+    pub(crate) fn fill_missing_type_arguments(&mut self, params: &[TypeId], mut args: Vec<TypeId>) -> Vec<TypeId> {
+        while args.len() < params.len() {
+            let i = args.len();
+            let d = self.default_of_type_parameter(params[i]);
+            let t = match d {
+                Some(d) => {
+                    let m = self.mapper(Mapper::Array { sources: params[..i].to_vec(), targets: args.clone() });
+                    self.instantiate_type(d, Some(m))
+                }
+                None => self.unknown,
+            };
+            args.push(t);
+        }
+        args.truncate(params.len());
+        args
+    }
+
+    /// `createTypeReference`, interned on its target and arguments.
+    pub fn create_type_reference(&mut self, target: TypeId, args: Vec<TypeId>) -> TypeId {
+        let key = (target, args.clone());
+        if let Some(t) = self.references.get(&key) {
+            return *t;
+        }
+        let symbol = self.ty(target).symbol;
+        let mut t = Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Reference { target, args: args.clone() }));
+        t.object_flags = ObjectFlags::REFERENCE;
+        for a in &args {
+            t.object_flags |= self.object_flags(*a) & ObjectFlags::PROPAGATING_FLAGS;
+        }
+        t.symbol = symbol;
+        let id = self.add(t);
+        self.references.insert(key, id);
+        id
+    }
+
+    pub fn global_symbol(&self, name: &str) -> Option<SymbolId> {
+        self.symbols.globals.get(name).copied()
+    }
+
+    /// `Array<T>` or `ReadonlyArray<T>`, from the lib.
+    pub fn create_array_type(&mut self, element: TypeId, readonly: bool) -> TypeId {
+        let name = if readonly { "ReadonlyArray" } else { "Array" };
+        match self.global_symbol(name) {
+            Some(s) => {
+                let target = self.get_declared_type_of_symbol(s);
+                self.create_type_reference(target, vec![element])
+            }
+            None => self.error,
+        }
+    }
+
+    // -------------------------------------------------------------- tuples
+
+    fn type_from_tuple_node(&mut self, f: FileId, t: &'a TSTupleType<'a>, readonly: bool) -> TypeId {
+        let mut flags = Vec::new();
+        let mut types = Vec::new();
+        let mut labels: Vec<Option<String>> = Vec::new();
+        for el in &t.element_types {
+            let mut pending_label: Option<String> = None;
+            let (el, label, named_optional) = match el {
+                TSTupleElement::TSNamedTupleMember(m) => (&m.element_type, Some(m.label.name.to_string()), m.optional),
+                other => (other, None, false),
+            };
+            match el {
+                TSTupleElement::TSOptionalType(o) => {
+                    flags.push(ElementFlags::OPTIONAL);
+                    types.push(self.get_type_from_type_node(f, &o.type_annotation));
+                }
+                TSTupleElement::TSRestType(r) => {
+                    // `...rest: T[]` is a named member inside the rest.
+                    let annotation = match &r.type_annotation {
+                        TSType::TSNamedTupleMember(m) => {
+                            pending_label = Some(m.label.name.to_string());
+                            match m.element_type.as_ts_type() {
+                                Some(t) => t,
+                                None => &r.type_annotation,
+                            }
+                        }
+                        other => other,
+                    };
+                    let rest = self.get_type_from_type_node(f, annotation);
+                    match self.array_element_type(rest) {
+                        Some(e) => {
+                            flags.push(ElementFlags::REST);
+                            types.push(e);
+                        }
+                        None => {
+                            flags.push(ElementFlags::VARIADIC);
+                            types.push(rest);
+                        }
+                    }
+                }
+                other => {
+                    let ty = match other.as_ts_type() {
+                        Some(t) => self.get_type_from_type_node(f, t),
+                        None => self.error,
+                    };
+                    flags.push(if named_optional { ElementFlags::OPTIONAL } else { ElementFlags::REQUIRED });
+                    types.push(ty);
+                }
+            }
+            labels.push(pending_label.or(label));
+        }
+        self.create_tuple_type(types, flags, readonly, labels)
+    }
+
+    /// The element type of an array type, where `t` is one.
+    pub fn array_element_type(&self, t: TypeId) -> Option<TypeId> {
+        let TypeData::Object(ObjectKind::Reference { target, args }) = &self.ty(t).data else { return None };
+        let s = self.ty(*target).symbol?;
+        let name = &self.symbols.get(s).name;
+        ((name == "Array" || name == "ReadonlyArray") && self.global_symbol(name) == Some(s)).then(|| args[0])
+    }
+
+    pub fn create_tuple_type(&mut self, types: Vec<TypeId>, flags: Vec<ElementFlags>, readonly: bool, labels: Vec<Option<String>>) -> TypeId {
+        let target = self.tuple_target(&flags, readonly, labels);
+        self.create_type_reference(target, types)
+    }
+
+    fn tuple_target(&mut self, flags: &[ElementFlags], readonly: bool, labels: Vec<Option<String>>) -> TypeId {
+        let key = (flags.to_vec(), readonly);
+        if let Some(t) = self.tuple_targets.get(&key) {
+            return *t;
+        }
+        let mut params = Vec::with_capacity(flags.len());
+        for _ in flags {
+            params.push(self.add(Type::new(TypeFlags::TYPE_PARAMETER, TypeData::TypeParameter { constraint: None, is_this: false, target: None, mapper: None })));
+        }
+        let min_length = flags.iter().filter(|f| f.intersects(ElementFlags::REQUIRED)).count();
+        let fixed_length = flags.iter().take_while(|f| f.intersects(ElementFlags::FIXED)).count();
+        let mut t = Type::new(
+            TypeFlags::OBJECT,
+            TypeData::Object(ObjectKind::TupleTarget {
+                element_flags: flags.to_vec(),
+                min_length,
+                fixed_length,
+                readonly,
+                type_parameters: params,
+                labels,
+            }),
+        );
+        t.object_flags = ObjectFlags::TUPLE | ObjectFlags::REFERENCE;
+        let id = self.add(t);
+        self.tuple_targets.insert(key, id);
+        id
+    }
+
+    // ------------------------------------------------------- declared types
+
+    /// `getDeclaredTypeOfSymbol`.
+    pub fn get_declared_type_of_symbol(&mut self, sym: SymbolId) -> TypeId {
+        if let Some(t) = self.links.get(&sym).and_then(|l| l.declared) {
+            return t;
+        }
+        let flags = self.symbols.get(sym).flags;
+        let t = if flags.intersects(SymbolFlags::CLASS | SymbolFlags::INTERFACE) {
+            self.declared_type_of_class_or_interface(sym)
+        } else if flags.intersects(SymbolFlags::TYPE_ALIAS) {
+            self.declared_type_of_type_alias(sym)
+        } else if flags.intersects(SymbolFlags::TYPE_PARAMETER) {
+            self.declared_type_of_type_parameter(sym)
+        } else if flags.intersects(SymbolFlags::ENUM) {
+            self.number
+        } else {
+            self.error
+        };
+        self.links(sym).declared = Some(t);
+        t
+    }
+
+    fn declared_type_of_class_or_interface(&mut self, sym: SymbolId) -> TypeId {
+        let is_class = self.symbols.get(sym).flags.intersects(SymbolFlags::CLASS);
+        let mut t = Type::new(
+            TypeFlags::OBJECT,
+            TypeData::Object(ObjectKind::Interface {
+                type_parameters: Vec::new(),
+                outer_type_parameters: Vec::new(),
+                local_type_parameters: Vec::new(),
+                this_type: None,
+            }),
+        );
+        t.object_flags = if is_class { ObjectFlags::CLASS } else { ObjectFlags::INTERFACE };
+        t.symbol = Some(sym);
+        let id = self.add(t);
+        self.links(sym).declared = Some(id);
+        // Every declaration's type parameters are one list: an interface
+        // merged from eleven lib files has one `T`.
+        let mut locals: Vec<TypeId> = Vec::new();
+        let decls = self.symbols.get(sym).declarations.clone();
+        for d in decls {
+            let params = match self.kind(d) {
+                AstKind::TSInterfaceDeclaration(i) => i.type_parameters.as_deref(),
+                AstKind::Class(c) => c.type_parameters.as_deref(),
+                _ => None,
+            };
+            let Some(params) = params else { continue };
+            for (i, p) in params.params.iter().enumerate() {
+                let Some(ps) = self.binding_symbol(d.file, &p.name) else { continue };
+                match locals.get(i) {
+                    Some(existing) => {
+                        self.links(ps).declared = Some(*existing);
+                    }
+                    None => {
+                        let tp = self.declared_type_of_type_parameter(ps);
+                        locals.push(tp);
+                    }
+                }
+            }
+        }
+        let this = self.add(Type::new(TypeFlags::TYPE_PARAMETER, TypeData::TypeParameter { constraint: Some(id), is_this: true, target: None, mapper: None }));
+        self.types[this.0 as usize].symbol = Some(sym);
+        if let TypeData::Object(ObjectKind::Interface { type_parameters, local_type_parameters, this_type, .. }) = &mut self.types[id.0 as usize].data {
+            type_parameters.clone_from(&locals);
+            *local_type_parameters = locals;
+            *this_type = Some(this);
+        }
+        id
+    }
+
+    /// A class's or interface's type parameters, the `this` type excluded.
+    pub fn interface_type_parameters(&self, t: TypeId) -> Vec<TypeId> {
+        match &self.ty(t).data {
+            TypeData::Object(ObjectKind::Interface { type_parameters, .. }) => type_parameters.clone(),
+            TypeData::Object(ObjectKind::TupleTarget { type_parameters, .. }) => type_parameters.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn declared_type_of_type_alias(&mut self, sym: SymbolId) -> TypeId {
+        if !self.push_resolution(Resolving::Declared(sym)) {
+            return self.error;
+        }
+        let Some(d) = self.symbols.get(sym).declarations.first().copied() else {
+            self.pop_resolution();
+            return self.error;
+        };
+        let AstKind::TSTypeAliasDeclaration(decl) = self.kind(d) else {
+            self.pop_resolution();
+            return self.error;
+        };
+        let params = self.type_parameters_of(d.file, decl.type_parameters.as_deref());
+        self.links(sym).type_parameters = params.clone();
+        let t = self.get_type_from_type_node(d.file, &decl.type_annotation);
+        self.pop_resolution();
+        // A union, an intersection or an anonymous type is named by the alias
+        // that declared it; anything else keeps its own name.
+        // An array or tuple written as the alias's whole type is a deferred
+        // reference in `tsc`, which carries the alias too.
+        let deferred = matches!(
+            &decl.type_annotation,
+            TSType::TSTupleType(_) | TSType::TSArrayType(_)
+        ) || matches!(&decl.type_annotation, TSType::TSTypeOperatorType(op) if matches!(op.type_annotation, TSType::TSTupleType(_) | TSType::TSArrayType(_)));
+        let named = deferred
+            || matches!(self.ty(t).data, TypeData::Union { .. } | TypeData::Intersection { .. } | TypeData::Object(ObjectKind::Anonymous { .. }));
+        if named && self.ty(t).alias.is_none() {
+            return self.with_alias(t, Alias { symbol: sym, args: params });
+        }
+        t
+    }
+
+    pub(crate) fn declared_type_of_type_parameter(&mut self, sym: SymbolId) -> TypeId {
+        if let Some(t) = self.links.get(&sym).and_then(|l| l.declared) {
+            return t;
+        }
+        let mut t = Type::new(TypeFlags::TYPE_PARAMETER, TypeData::TypeParameter { constraint: None, is_this: false, target: None, mapper: None });
+        t.symbol = Some(sym);
+        let id = self.add(t);
+        self.links(sym).declared = Some(id);
+        id
+    }
+
+    /// The type parameters a declaration list declares.
+    pub(crate) fn type_parameters_of(&mut self, f: FileId, params: Option<&'a TSTypeParameterDeclaration<'a>>) -> Vec<TypeId> {
+        let Some(params) = params else { return Vec::new() };
+        let symbols: Vec<SymbolId> = params.params.iter().filter_map(|p| self.binding_symbol(f, &p.name)).collect();
+        symbols.into_iter().map(|s| self.get_declared_type_of_symbol(s)).collect()
+    }
+
+    fn type_parameter_declaration(&self, tp: TypeId) -> Option<(FileId, &'a TSTypeParameter<'a>)> {
+        let sym = self.ty(tp).symbol?;
+        let d = *self.symbols.get(sym).declarations.first()?;
+        match self.kind(d) {
+            AstKind::TSTypeParameter(p) => Some((d.file, p)),
+            _ => None,
+        }
+    }
+
+    /// `getConstraintOfTypeParameter`.
+    pub fn constraint_of_type_parameter(&mut self, tp: TypeId) -> Option<TypeId> {
+        match &self.ty(tp).data {
+            TypeData::TypeParameter { constraint: Some(c), .. } => return Some(*c),
+            TypeData::TypeParameter { target: Some(target), mapper, .. } => {
+                let (target, mapper) = (*target, *mapper);
+                let c = self.constraint_of_type_parameter(target)?;
+                return Some(self.instantiate_type(c, mapper));
+            }
+            _ => {}
+        }
+        let (f, decl) = self.type_parameter_declaration(tp)?;
+        let c = self.get_type_from_type_node(f, decl.constraint.as_ref()?);
+        if let TypeData::TypeParameter { constraint, .. } = &mut self.types[tp.0 as usize].data {
+            *constraint = Some(c);
+        }
+        Some(c)
+    }
+
+    pub fn default_of_type_parameter(&mut self, tp: TypeId) -> Option<TypeId> {
+        let (f, decl) = self.type_parameter_declaration(tp)?;
+        let d = decl.default.as_ref()?;
+        Some(self.get_type_from_type_node(f, d))
+    }
+
+    /// The `this` type where `this` is written as a type.
+    fn this_type_at(&mut self, f: FileId, node: oxc_syntax::node::NodeId) -> TypeId {
+        let nodes = self.sem(f).nodes();
+        for ancestor in nodes.ancestor_ids(node) {
+            match nodes.kind(ancestor) {
+                AstKind::TSInterfaceDeclaration(_) | AstKind::Class(_) => {
+                    let Some(sym) = self.symbols.declared.get(&Self::decl(f, ancestor)).copied() else { break };
+                    let declared = self.get_declared_type_of_symbol(sym);
+                    if let TypeData::Object(ObjectKind::Interface { this_type: Some(t), .. }) = &self.ty(declared).data {
+                        return *t;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        self.error
+    }
+
+    // -------------------------------------------------------- object types
+
+    /// An anonymous object type named by the symbol whose members it has.
+    pub fn create_anonymous_type(&mut self, symbol: Option<SymbolId>, mapper: Option<crate::mapper::MapperId>) -> TypeId {
+        let mut t = Type::new(TypeFlags::OBJECT, TypeData::Object(ObjectKind::Anonymous { mapper }));
+        t.object_flags = ObjectFlags::ANONYMOUS;
+        t.symbol = symbol;
+        self.add(t)
+    }
+
+    /// An anonymous type whose members are known here, a function type's.
+    pub fn anonymous_with_signatures(&mut self, calls: Vec<SignatureId>, constructs: Vec<SignatureId>) -> TypeId {
+        let id = self.create_anonymous_type(None, None);
+        self.resolved.insert(id, Resolved { call_signatures: calls, construct_signatures: constructs, ..Resolved::default() });
+        id
+    }
+
+    /// `getSignatureFromDeclaration` over the parts every signature-shaped
+    /// declaration has.
+    pub fn signature_from_parts(
+        &mut self,
+        f: FileId,
+        decl: Option<Decl>,
+        type_params: Option<&'a TSTypeParameterDeclaration<'a>>,
+        params: &'a FormalParameters<'a>,
+        ret: Option<&'a TSType<'a>>,
+        is_construct: bool,
+    ) -> SignatureId {
+        if let Some(d) = decl
+            && let Some(s) = self.signature_of.get(&d)
+        {
+            return *s;
+        }
+        let type_parameters = self.type_parameters_of(f, type_params);
+        let mut parameters = Vec::new();
+        let mut min = 0;
+        for (i, p) in params.items.iter().enumerate() {
+            if let Some(s) = self.parameter_symbol(f, p) {
+                parameters.push(s);
+            }
+            let optional = p.optional || p.initializer.is_some();
+            if !optional {
+                min = i + 1;
+            }
+        }
+        let has_rest = params.rest.is_some();
+        if let Some(rest) = &params.rest
+            && let Some(id) = rest.rest.argument.get_binding_identifier()
+            && let Some(s) = self.binding_symbol(f, id)
+        {
+            parameters.push(s);
+        }
+        let resolved_return = ret.map(|r| self.get_type_from_type_node(f, r));
+        let sig = Signature {
+            declaration: decl,
+            type_parameters,
+            parameters,
+            min_argument_count: min,
+            has_rest,
+            resolved_return,
+            is_construct,
+            ..Signature::default()
+        };
+        let id = self.add_signature(sig);
+        if let Some(d) = decl {
+            self.signature_of.insert(d, id);
+        }
+        id
+    }
+
+    /// A parameter's symbol: its binding, or for a destructured one a symbol
+    /// of its own named for its position.
+    fn parameter_symbol(&mut self, f: FileId, p: &'a FormalParameter<'a>) -> Option<SymbolId> {
+        if let Some(id) = p.pattern.get_binding_identifier() {
+            return self.binding_symbol(f, id);
+        }
+        let decl = Self::decl(f, p.node_id());
+        if let Some(s) = self.symbols.declared.get(&decl) {
+            return Some(*s);
+        }
+        let mut sym = crate::symbol::Symbol::new(SymbolFlags::FUNCTION_SCOPED_VARIABLE, "__0");
+        sym.add_declaration(decl, SymbolFlags::FUNCTION_SCOPED_VARIABLE);
+        let id = self.symbols.add(sym);
+        self.symbols.declared.insert(decl, id);
+        Some(id)
+    }
+}
+
+/// The node a type was written at, for the cache.
+fn ts_type_node_id(t: &TSType<'_>) -> oxc_syntax::node::NodeId {
+    use oxc_ast::ast::TSType as T;
+    match t {
+        T::TSAnyKeyword(x) => x.node_id(),
+        T::TSBigIntKeyword(x) => x.node_id(),
+        T::TSBooleanKeyword(x) => x.node_id(),
+        T::TSIntrinsicKeyword(x) => x.node_id(),
+        T::TSNeverKeyword(x) => x.node_id(),
+        T::TSNullKeyword(x) => x.node_id(),
+        T::TSNumberKeyword(x) => x.node_id(),
+        T::TSObjectKeyword(x) => x.node_id(),
+        T::TSStringKeyword(x) => x.node_id(),
+        T::TSSymbolKeyword(x) => x.node_id(),
+        T::TSUndefinedKeyword(x) => x.node_id(),
+        T::TSUnknownKeyword(x) => x.node_id(),
+        T::TSVoidKeyword(x) => x.node_id(),
+        T::TSArrayType(x) => x.node_id(),
+        T::TSConditionalType(x) => x.node_id(),
+        T::TSConstructorType(x) => x.node_id(),
+        T::TSFunctionType(x) => x.node_id(),
+        T::TSImportType(x) => x.node_id(),
+        T::TSIndexedAccessType(x) => x.node_id(),
+        T::TSInferType(x) => x.node_id(),
+        T::TSIntersectionType(x) => x.node_id(),
+        T::TSLiteralType(x) => x.node_id(),
+        T::TSMappedType(x) => x.node_id(),
+        T::TSNamedTupleMember(x) => x.node_id(),
+        T::TSTemplateLiteralType(x) => x.node_id(),
+        T::TSThisType(x) => x.node_id(),
+        T::TSTupleType(x) => x.node_id(),
+        T::TSTypeLiteral(x) => x.node_id(),
+        T::TSTypeOperatorType(x) => x.node_id(),
+        T::TSTypePredicate(x) => x.node_id(),
+        T::TSTypeQuery(x) => x.node_id(),
+        T::TSTypeReference(x) => x.node_id(),
+        T::TSUnionType(x) => x.node_id(),
+        T::TSParenthesizedType(x) => x.node_id(),
+        T::JSDocNullableType(x) => x.node_id(),
+        T::JSDocNonNullableType(x) => x.node_id(),
+        T::JSDocUnknownType(x) => x.node_id(),
+    }
+}
+
+fn normalize(p: &std::path::Path) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str().to_string_lossy().to_string()),
+        }
+    }
+    out.join("/").replace("//", "/")
+}

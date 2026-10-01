@@ -1,8 +1,10 @@
-# The workspace: four crates under `crates/`, and what they share.
+# The workspace: five crates under `crates/`, and what they share.
 #
 # `tsllvm` is the compiler and the only default member, so `cargo build
-# --release` at the root builds it and nothing else; `gate` is the runner
-# behind `just check`, run through the `cargo gate` alias in `.cargo/`. The
+# --release` at the root builds it and nothing else; `checker` is TypeScript's
+# type checker ported over oxc's syntax, holding nothing of the compiler, so
+# that answering what `tsc` answers is a property of one crate; `gate` is the
+# runner behind `just check`, run through the `cargo gate` alias in `.cargo/`. The
 # two small ones exist so that `unsafe_code = "forbid"` below can stay exactly
 # what it says: checking a program's SQL while compiling means calling sqlite
 # and postgres's own parser, and a `forbid` cannot be lifted by an `allow`, so
@@ -11,7 +13,7 @@
 # Every version is pinned here, once, and a member writes `workspace = true`.
 [workspace]
 resolver = "3"
-members = ["crates/tsllvm", "crates/sqlcheck", "crates/pgcheck", "crates/gate"]
+members = ["crates/tsllvm", "crates/checker", "crates/sqlcheck", "crates/pgcheck", "crates/gate"]
 default-members = ["crates/tsllvm"]
 exclude = ["crates/tsllvm/vendor/oxc-resolver"]
 
@@ -61,6 +63,7 @@ miniz_oxide = "=0.8.9"
 usage = { package = "usage-rs", version = "=6.6.1" }
 sqlcheck = { path = "crates/sqlcheck" }
 pgcheck = { path = "crates/pgcheck" }
+checker = { path = "crates/checker" }
 tsllvm = { path = "crates/tsllvm" }
 
 # The compiler contains no `unsafe`, and this is what keeps it that way. Every
