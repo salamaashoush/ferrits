@@ -2732,6 +2732,14 @@ pub struct ExportVal {
     pub var: Option<SymbolId>,
 }
 
+pub(crate) struct DeferredJoin<'a> {
+    at: u32,
+    parts: Vec<Ty>,
+    written: Vec<&'a TSType<'a>>,
+    span: Span,
+    file: FileId,
+}
+
 /// A structural object type.
 ///
 /// Fields are held in name order so that two object
@@ -3295,6 +3303,13 @@ pub struct Infer<'a> {
     /// Plain interface bodies remain available while recursive callable headers
     /// are discovered, before their member layouts are filled.
     interface_declarations: HashMap<u32, (FileId, String, &'a TSInterfaceDeclaration<'a>)>,
+    /// The interfaces whose layouts are whole: their own members read and
+    /// their bases merged in. One that is not yet cannot be joined by `&`.
+    interfaces_done: HashSet<u32>,
+    /// `I & J` read before `I` or `J` was whole, which happens to a member of
+    /// one interface naming two others whose `extends` is merged later. The
+    /// layout is reserved where it is written and filled once both are.
+    deferred_joins: Vec<DeferredJoin<'a>>,
     interface_headers: HashMap<u32, InterfaceHeaderState>,
     interface_projections: HashSet<(u32, String)>,
     /// A `function f<T>(...)`, by name. It has no signature until a call site
@@ -3787,6 +3802,8 @@ fn analyze_once<'a>(
         generic_aliases: vec![HashMap::default(); n],
         generic_shapes: vec![HashMap::default(); n],
         interface_declarations: HashMap::default(),
+        interfaces_done: HashSet::default(),
+        deferred_joins: Vec::new(),
         interface_headers: HashMap::default(),
         interface_projections: HashSet::default(),
         generic_fns: vec![HashMap::default(); n],
@@ -4050,6 +4067,7 @@ fn analyze_once<'a>(
         inf.declare_napi(f);
         inf.empties |= inf.has_empty();
     }
+    inf.fill_deferred_joins(true);
     // A `.d.ts` has no bodies to check and nothing to run. Its types are
     // collected above; its values are an error at whichever import reaches
     // for one, which `bind_import` reports against the import rather than

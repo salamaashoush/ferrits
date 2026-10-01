@@ -1737,6 +1737,55 @@ impl<'a> Infer<'a> {
             self.ns_scope = outer;
         }
         self.defer_done();
+        let here = self.file;
+        let whole: Vec<u32> = self
+            .interface_declarations
+            .iter()
+            .filter(|(_, (home, ..))| *home == here)
+            .map(|(idx, _)| *idx)
+            .collect();
+        self.interfaces_done.extend(whole);
+        self.fill_deferred_joins(false);
+    }
+
+    fn interface_pending(&self, idx: u32) -> bool {
+        self.interface_declarations.contains_key(&idx) && !self.interfaces_done.contains(&idx)
+    }
+
+    /// The joins `join_shapes` reserved, filled now that what they join is
+    /// whole. `last` is after every file, where nothing can still be pending.
+    pub(super) fn fill_deferred_joins(&mut self, last: bool) {
+        let mut pending = std::mem::take(&mut self.deferred_joins);
+        loop {
+            let (ready, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|j| {
+                last || !j.parts.iter().any(|p| matches!(p.inner(), Ty::Shape(i) | Ty::Iface(i) if self.interface_pending(*i)))
+            });
+            pending = rest;
+            if ready.is_empty() {
+                break;
+            }
+            for j in ready {
+                let outer = std::mem::replace(&mut self.file, j.file);
+                if last {
+                    self.interfaces_done.extend(j.parts.iter().filter_map(|p| match p.inner() {
+                        Ty::Shape(i) | Ty::Iface(i) => Some(*i),
+                        _ => None,
+                    }));
+                }
+                let joined = self.join_shapes(&j.parts, &j.written, j.span);
+                self.file = outer;
+                match joined.inner() {
+                    Ty::Shape(k) | Ty::Iface(k) if *k != j.at => {
+                        let mut sh = self.a.shapes[*k as usize].clone();
+                        sh.name = None;
+                        self.a.shapes[j.at as usize] = sh;
+                    }
+                    Ty::Shape(_) | Ty::Iface(_) => {}
+                    _ => self.err(j.span, "this intersection is not a layout once the interfaces it joins are whole"),
+                }
+            }
+        }
+        self.deferred_joins.extend(pending);
     }
 
     /// The fields the bases contribute, merged in front of the ones the
@@ -7074,6 +7123,18 @@ impl<'a> Infer<'a> {
     /// once per member: the union itself is not a layout and each of its
     /// members is, which is the whole of what `(A | B) & C` means.
     fn join_shapes(&mut self, parts: &[Ty], written: &[&'a TSType<'a>], span: Span) -> Ty {
+        if parts.iter().any(|p| matches!(p.inner(), Ty::Shape(i) | Ty::Iface(i) if self.interface_pending(*i))) {
+            let at = self.a.shapes.len() as u32;
+            self.a.shapes.push(Shape::default());
+            self.deferred_joins.push(crate::infer::DeferredJoin {
+                at,
+                parts: parts.to_vec(),
+                written: written.to_vec(),
+                span,
+                file: self.file,
+            });
+            return Ty::Shape(at);
+        }
         let mut fields: Vec<Field> = Vec::new();
         let mut signatures = Vec::new();
         // The index signatures among the parts, and how many parts named their
