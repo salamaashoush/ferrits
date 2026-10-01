@@ -1908,12 +1908,23 @@ impl<'a> Infer<'a> {
                 self.throwable(&ty);
             }
             Statement::TryStatement(t) => {
-                // A `try` may stop anywhere in it, so what it assigned is not
-                // what holds after; the same for a handler, which may not run
-                // at all.
-                self.tc_maybe(|me| me.tc_seq(&t.block.body));
-                if let Some(f) = &t.finalizer {
-                    self.tc_seq(&f.body);
+                // Past a `try` with a handler, either the block ran to its end
+                // or the handler did, which is two branches joined the way an
+                // `if`'s are: `let p; try { p = a() } catch { p = "" }` leaves
+                // `p` assigned, and a handler that returns leaves what the
+                // block proved. The handler starts from what held before,
+                // less anything the block changed, since it may have stopped
+                // anywhere.
+                let before = self.narrowed.clone();
+                if t.handler.is_none() {
+                    self.tc_maybe(|me| me.tc_seq(&t.block.body));
+                } else {
+                    self.tc_seq(&t.block.body);
+                }
+                let after_block = std::mem::replace(&mut self.narrowed, before.clone());
+                let block_exits = always_returns(&t.block.body, &|_| false);
+                if t.handler.is_some() {
+                    self.narrowed.retain(|k, v| after_block.get(k) == Some(v));
                 }
                 if let Some(h) = &t.handler {
                     if let Some(param) = &h.param {
@@ -1960,7 +1971,13 @@ impl<'a> Infer<'a> {
                             self.a.var_mut.insert(sym, false);
                         }
                     }
-                    self.tc_maybe(|me| me.tc_seq(&h.body.body));
+                    self.tc_seq(&h.body.body);
+                    let after_handler = std::mem::replace(&mut self.narrowed, before.clone());
+                    let handler_exits = always_returns(&h.body.body, &|_| false);
+                    self.narrowed = join_branches(&before, after_block, block_exits, after_handler, handler_exits);
+                }
+                if let Some(f) = &t.finalizer {
+                    self.tc_seq(&f.body);
                 }
             }
             Statement::SwitchStatement(s) => {
@@ -2644,6 +2661,16 @@ impl<'a> Infer<'a> {
                     );
                 }
                 let ty = self.with_expando(s, ty);
+                if decl.kind == VariableDeclarationKind::Const
+                    && ty.is_bool()
+                    && let Some(init) = &d.init
+                    && matches!(
+                        init.without_parentheses(),
+                        Expression::BinaryExpression(_) | Expression::LogicalExpression(_) | Expression::UnaryExpression(_)
+                    )
+                {
+                    self.condition_aliases.insert(s, init);
+                }
                 self.set_var_ty(s, ty);
                 self.a
                     .var_mut

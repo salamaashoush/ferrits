@@ -5012,6 +5012,18 @@ impl<'a> Infer<'a> {
     /// `if (x)`, `if (x !== null)`, and their negations.
     pub(super) fn narrow(&mut self, test: &'a Expression<'a>, positive: bool) -> Vec<(String, Option<Ty>)> {
         use BinaryOperator as B;
+        // A `const` holding a test narrows as the test does, where every name
+        // the test reads is a `const` too, so nothing it proved can have been
+        // reassigned since: `const again = own !== undefined; again ? own : r`.
+        if let Expression::Identifier(id) = test.without_parentheses()
+            && let Some(s) = self.sym_of(id)
+            && let Some(alias) = self.condition_aliases.get(&s).copied()
+            && self.reads_only_consts(alias)
+        {
+            let mut out = self.narrow(alias, positive);
+            out.extend(self.narrow_core(test, positive));
+            return out;
+        }
         // `a?.b === x` where `x` cannot be absent: the chain reached its end
         // on the branch where the two are equal, so every base in front of it
         // is there. `state?.hash === hash && state.complete` is the shape.
@@ -5034,6 +5046,36 @@ impl<'a> Infer<'a> {
             }
         }
         self.narrow_core(test, positive)
+    }
+
+    /// Whether every name an expression reads is bound once: a `const`, or a
+    /// parameter nothing assigns.
+    fn reads_only_consts(&self, e: &Expression<'_>) -> bool {
+        use oxc_ast_visit::Visit;
+        struct Names<'s, 'a> {
+            me: &'s Infer<'a>,
+            ok: bool,
+        }
+        impl<'s, 'a, 'b> Visit<'b> for Names<'s, 'a> {
+            fn visit_identifier_reference(&mut self, id: &IdentifierReference<'b>) {
+                let scoping = self.me.sem().scoping();
+                let Some(local) = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()) else {
+                    return;
+                };
+                if !scoping.get_resolved_references(local).any(|r| r.is_write()) {
+                    return;
+                }
+                let s = self.me.a.aliased(self.me.global_sym(local));
+                if self.me.a.var_mut.get(&s).copied().unwrap_or(true) {
+                    self.ok = false;
+                }
+            }
+            fn visit_function(&mut self, _: &Function<'b>, _: oxc_syntax::scope::ScopeFlags) {}
+            fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'b>) {}
+        }
+        let mut names = Names { me: self, ok: true };
+        names.visit_expression(e);
+        names.ok
     }
 
     /// Whether a compared value is one that cannot be `undefined`, or under
