@@ -16,6 +16,19 @@ members! {
         // is the process that failed.
         fn abort() -> Never = Lower::Rt("ts_abort", &[]);
         fn uptime() -> Num = Lower::Rt("ts_process_uptime", &[]);
+        // A signal by its name, or `exit`, which are the events node's
+        // `process` emits that this runtime does. The name may be computed, a
+        // signal's listener taking the same one argument whichever it is.
+        fn on(Str, _) -> _ hint process_listener from process_on_ty =
+            Lower::Custom(crate::build::lower::process::on);
+        fn once(Str, _) -> _ hint process_listener from process_on_ty =
+            Lower::Custom(crate::build::lower::process::on);
+        fn off(Str, _) -> _ hint process_listener from process_on_ty =
+            Lower::Custom(crate::build::lower::process::on);
+        fn addListener(Str, _) -> _ hint process_listener from process_on_ty =
+            Lower::Custom(crate::build::lower::process::on);
+        fn removeListener(Str, _) -> _ hint process_listener from process_on_ty =
+            Lower::Custom(crate::build::lower::process::on);
         // The module named at the call, as a value: one per module, so which
         // one is the string written there and the word carries nothing.
         fn getBuiltinModule(Str) -> _ from builtin_module_ty =
@@ -200,6 +213,28 @@ members! {
     "process.memoryUsage" {
         fn rss() -> Num = Lower::Rt("ts_rss", &[]);
     }
+}
+
+/// A listener takes the signal's name, or for `exit` the status.
+fn process_listener(before: &[Ty], _: &[Ty]) -> Vec<Ty> {
+    let exit = matches!(before.first(), Some(Ty::StrLit(n)) if n == "exit");
+    let takes = if exit { Ty::Num } else { Ty::Str };
+    vec![Ty::Void, Ty::Fn(Box::new(crate::ty::FnTy::new(vec![takes], Ty::Never)))]
+}
+
+/// The listener `process.on` was handed, against the event it named, and
+/// `process` itself, which registrations chain off.
+fn process_on_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let exit = r.written_name(0).as_deref() == Some("exit");
+    let Some(Ty::Fn(f)) = r.args().get(1).map(|t| t.inner().clone()) else {
+        return Err("a `process` event needs a listener".into());
+    };
+    let takes = if exit { Ty::Num } else { Ty::Str };
+    if f.params.len() > 1 || f.params.first().is_some_and(|p| !r.compatible(&takes, p)) {
+        let what = if exit { "the status the process exits with" } else { "the signal's name" };
+        return Err(format!("this listener is handed {what}, a `{takes}`, and nothing else"));
+    }
+    Ok(Ty::Module("process"))
 }
 
 /// What `getBuiltinModule` answers: the module its specifier names, or

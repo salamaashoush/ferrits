@@ -1597,6 +1597,9 @@ TS_WEB_EXPORT("tsllvm_stack_alloc") uint32_t tsi_web_stack_alloc(uint32_t size) 
 }
 #endif
 
+// Whether a watched descriptor keeps the loop up, which a weak one does not.
+static int watched_live(const TsLoop *lp) { return lp->poll.watched > lp->poll.weak; }
+
 static void await_settled(TsPromise *p) {
   TsLoop *lp = cur_loop();
   while (!p->state) {
@@ -1607,7 +1610,7 @@ static void await_settled(TsPromise *p) {
     }
 #else
     if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
-        && !lp->poll.watched && !lp->handles && !tsi_pool_outstanding(&lp->pool))
+        && !watched_live(lp) && !lp->handles && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
 #endif
@@ -2007,6 +2010,13 @@ int tsi_loop_watch(int fd, int was, int mask, void *tag) {
   return tsi_poll_set(&cur_loop()->poll, fd, was, mask, tag);
 }
 
+int tsi_loop_watch_weak(int fd, int was, int mask, void *tag) {
+  TsLoop *lp = cur_loop();
+  if (!tsi_poll_set(&lp->poll, fd, was, mask, tag)) return 0;
+  lp->poll.weak += (mask != 0) - (was != 0);
+  return 1;
+}
+
 // One batch of events, handed to whoever the tags belong to.
 //
 // The hazard this shape exists for: an event can name a watcher that an
@@ -2073,6 +2083,8 @@ static void deliver(TsPollEvent *evs, int n) {
       // case for it: both answer nothing for a persistent object before they
       // look at the kind. Do not add one thinking it was forgotten.
       case TS_OBJ_CHILD_WAIT: tsi_child_reap(evs[i].tag, evs[i].what); break;
+      // The same for the signal pipe's.
+      case TS_OBJ_PROC_SIGNAL: tsi_procsig_ready(evs[i].tag, evs[i].what); break;
 #endif
       case TS_OBJ_READLINE: tsi_readline_ready(evs[i].tag, evs[i].what); break;
       case TS_OBJ_PIPE_SRC: tsi_pipe_source_ready(evs[i].tag, evs[i].what); break;
@@ -2214,7 +2226,7 @@ static void pump_once(int block) {
   if (lp->imm_head && run_one_immediate(lp)) return;
   if (run_one_closing(lp)) return;
   if (finish_source_turn(lp)) return;
-  if (!lp->tick_head && !immediates_live(lp) && !timers_live(lp) && !lp->poll.watched
+  if (!lp->tick_head && !immediates_live(lp) && !timers_live(lp) && !watched_live(lp)
       && !lp->handles && !tsi_pool_outstanding(&lp->pool))
     return;
   if (run_one_source(lp)) {
@@ -2440,7 +2452,7 @@ void ts_loop_pump(double ms) {
 int32_t tsi_loop_alive(void) {
   TsLoop *lp = cur_loop();
   return lp->tick_head || lp->ready_head || immediates_live(lp) || lp->closing_head
-         || timers_live(lp) || lp->handles || lp->poll.watched
+         || timers_live(lp) || lp->handles || watched_live(lp)
          || tsi_pool_outstanding(&lp->pool);
 }
 
@@ -2813,7 +2825,7 @@ int64_t ts_promise_any_wait(TsArray *ps) {
     }
 #else
     if (!lp->tick_head && !lp->ready_head && !immediates_live(lp) && !timers_live(lp)
-        && !lp->poll.watched && !lp->handles && !tsi_pool_outstanding(&lp->pool))
+        && !watched_live(lp) && !lp->handles && !tsi_pool_outstanding(&lp->pool))
       exit(13);
     pump_once(1);
 #endif

@@ -62,6 +62,9 @@ typedef struct TsPoll {
   // call, because kqueue registers a read and a write separately and a socket
   // that is watched both ways is still one thing that can wake the loop.
   int64_t watched;
+  // How many of those wake the loop without keeping it up: a signal's
+  // listener, which node lets a program exit past.
+  int64_t weak;
 } TsPoll;
 
 // Opens the poller if it is not open already.

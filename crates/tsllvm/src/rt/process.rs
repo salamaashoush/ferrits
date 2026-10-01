@@ -9,6 +9,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_exec_path", "ptr", &[], Flag::NOUNWIND),
     rt("ts_env", "ptr", &[], Flag::NOUNWIND),
     rt("ts_exit", "void", &["double"], f(Flag::NORETURN, Flag::NOUNWIND)),
+    // `runtime/procsig.c`: a listener for a signal by name, or `exit`.
+    rt("ts_process_on", "void", &["ptr", "ptr", "double"], Flag::NONE),
     rt("ts_abort", "void", &[], f(Flag::NORETURN, Flag::NOUNWIND)),
     rt("ts_cwd", "ptr", &[], Flag::NOUNWIND),
     // The one here that reports what the kernel refused, as a thrown `Error`.

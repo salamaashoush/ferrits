@@ -19,6 +19,33 @@ pub fn next_tick<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
 }
 
+/// `process.on(event, listener)` and its four siblings: a signal by its
+/// name, which may be computed, or `exit`.
+pub fn on<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let mode = match cx.name() {
+        "once" => 1.0,
+        "off" | "removeListener" => 2.0,
+        _ => 0.0,
+    };
+    let (Some(ne), Some(le)) = (
+        cx.call.arguments.first().and_then(|a| a.as_expression()),
+        cx.call.arguments.get(1).and_then(|a| a.as_expression()),
+    ) else {
+        return err(b.file, cx.span, "a `process` event needs a name and a listener");
+    };
+    let exit = matches!(ne.without_parentheses(), Expression::StringLiteral(s) if s.value == "exit");
+    let (rv, t, r) = b.expr_as(ne, &Ty::Str, Repr::F64)?;
+    let name = b.materialise(rv, t, r);
+    let takes = if exit { Ty::Num } else { Ty::Str };
+    let want = Ty::Fn(Box::new(crate::ty::FnTy::new(vec![takes], Ty::Void)));
+    let (rv, t, r) = b.expr_as(le, &want, Repr::F64)?;
+    let cb = b.materialise(rv, t, r);
+    let mode = Operand::Const(Const::F64(f64::to_bits(mode)));
+    let call = b.rt_call("ts_process_on", vec![name, cb, mode], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(call));
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Module("process"), Repr::F64))
+}
+
 /// `process.getBuiltinModule("node:fs")`: the module the checker typed the
 /// call as, which is a value with nothing in it.
 pub fn builtin_module<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

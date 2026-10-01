@@ -804,7 +804,10 @@ TsMap *ts_env(void) {
   return env_cache;
 }
 
-[[noreturn]] void ts_exit(double code) { exit((int)code); }
+[[noreturn]] void ts_exit(double code) {
+  tsi_procsig_exit((int)code);
+  exit((int)code);
+}
 
 TsString *ts_cwd(void) {
   char buf[4096];
@@ -1541,7 +1544,8 @@ int32_t ts_exit_status(void) {
 
 // The signal names node accepts where a number is not written. Only the ones
 // this platform has: a name it does not is what the error names.
-static int signal_number(const char *name) {
+int tsi_signal_number(const char *name);
+int tsi_signal_number(const char *name) {
   static const struct { const char *n; int v; } table[] = {
     {"SIGHUP", SIGHUP},   {"SIGINT", SIGINT},   {"SIGQUIT", SIGQUIT},
     {"SIGILL", SIGILL},   {"SIGTRAP", SIGTRAP}, {"SIGABRT", SIGABRT},
@@ -1577,7 +1581,7 @@ static int signal_number(const char *name) {
 #endif
 void ts_kill(double pid, TsString *sig) {
   const char *name = tsi_cstr(sig);
-  int n = signal_number(name);
+  int n = tsi_signal_number(name);
   if (n < 0) {
     char buf[128];
     snprintf(buf, sizeof buf, "Unknown signal: %s", name);

@@ -20,6 +20,12 @@ TsQueue *tsi_loop_queue(void);
 // The socket layer is the only caller and holds `was` itself, which is what
 // keeps the loop free of a table keyed on descriptors.
 int tsi_loop_watch(int fd, int was, int mask, void *tag);
+// The same for a descriptor that wakes the loop and does not keep it up.
+int tsi_loop_watch_weak(int fd, int was, int mask, void *tag);
+// A signal arrived for a `process.on` listener: see `runtime/procsig.c`.
+void tsi_procsig_ready(void *tag, int32_t what);
+// `process.on("exit")`'s listeners, run once as the process exits.
+void tsi_procsig_exit(int code);
 
 typedef struct TsPromise TsPromise;
 

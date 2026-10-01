@@ -4036,6 +4036,9 @@ impl<'a> Infer<'a> {
         // A variadic member repeats its last parameter, which
         // is what lets one line describe any number of them.
         let tail_fn = self.tail_is_callback(c);
+        // What a `hint` rule reads: the arguments before the one it hints,
+        // a string written out as the literal it is.
+        let mut before: Vec<Ty> = Vec::new();
         for (i, arg) in c.arguments.iter().enumerate() {
             // A spread stands for however many arguments it
             // holds, so only a variadic member can take one.
@@ -4055,15 +4058,21 @@ impl<'a> Infer<'a> {
                 let want = crate::api::param_at(&sig.params, n, i, tail_fn)
                     .or_else(|| sig.params.last())
                     .cloned();
+                let written = |t: Ty| match e.without_parentheses() {
+                    Expression::StringLiteral(l) => Ty::StrLit(l.value.to_string()),
+                    _ => t,
+                };
                 let Some(want) = want.filter(|w| *w != Ty::Void) else {
-                    self.tc_expr(e, None);
+                    let t = self.tc_expr(e, None);
+                    before.push(written(t));
                     continue;
                 };
                 // What the argument is typed against may say more than what
                 // it is checked against: a member's `hint` is where a callback
                 // learns of a receiver, which the table's `Fn(..)` cannot spell.
-                let hint = member.params_from.and_then(|rule| rule(&[], &[]).get(i).cloned()).unwrap_or_else(|| want.clone());
+                let hint = member.params_from.and_then(|rule| rule(&before, &[]).get(i).cloned()).unwrap_or_else(|| want.clone());
                 let t = self.tc_expr(e, Some(&hint));
+                before.push(written(t.clone()));
                 // The same assignability the rest of the checker uses. This
                 // was `is_num()` when only `Math` and `String` reached here,
                 // which read "expected `string`, found `string`" the first
@@ -4208,6 +4217,9 @@ impl<'a> Infer<'a> {
             m.params_from.is_some() && !type_args.is_empty() && !matches!(t, Ty::Undef | Ty::Void)
         };
         let mut args: Vec<Ty> = Vec::new();
+        // What a `hint` rule reads, a string written out being the literal it
+        // is: `process.on("exit", (code) => ...)` hands its listener a status.
+        let mut before: Vec<Ty> = Vec::new();
         for arg in &c.arguments {
             // A spread is typed for what it holds, which the builder reads,
             // and is not a position a rule reads by index.
@@ -4220,7 +4232,7 @@ impl<'a> Infer<'a> {
             }
             let Some(e) = arg.as_expression() else { continue };
             let shape = match m.params_from {
-                Some(rule) => rule(&args, &type_args),
+                Some(rule) => rule(&before, &type_args),
                 None => want.clone(),
             };
             let hint = shape
@@ -4242,6 +4254,10 @@ impl<'a> Infer<'a> {
             let t = self.tc_expr(e, hint.as_ref());
             self.tuple_context = previous_tuple;
             self.this_dropped = prev;
+            before.push(match e.without_parentheses() {
+                Expression::StringLiteral(l) => Ty::StrLit(l.value.to_string()),
+                _ => t.clone(),
+            });
             args.push(t);
         }
         let names: Vec<Option<String>> = c
