@@ -5,7 +5,7 @@
 use oxc_ast::ast::*;
 
 use crate::checker::Checker;
-use crate::symbol::FileId;
+use crate::symbol::{Decl, FileId};
 
 impl<'a> Checker<'a> {
     pub fn check_source_file(&mut self, f: FileId) {
@@ -14,9 +14,27 @@ impl<'a> Checker<'a> {
         }
         let program: &'a Program<'a> = self.files[f as usize].program;
         self.check_statements(f, &program.body);
-        while let Some(d) = self.deferred.pop() {
-            self.check_function_expression_body(d);
+        self.check_deferred_nodes();
+    }
+
+    /// `checkNodeDeferred`: a node checked once, after the statements
+    /// around it.
+    pub(crate) fn check_node_deferred(&mut self, d: Decl) {
+        if self.deferred_seen.insert(d) {
+            self.deferred.push(d);
         }
+    }
+
+    /// `checkDeferredNodes`, in the order they were deferred, including
+    /// those deferred while checking them.
+    fn check_deferred_nodes(&mut self) {
+        let mut i = 0;
+        while i < self.deferred.len() {
+            let d = self.deferred[i];
+            self.check_function_expression_body(d);
+            i += 1;
+        }
+        self.deferred.clear();
     }
 
     fn check_statements(&mut self, f: FileId, list: &'a [Statement<'a>]) {
@@ -33,7 +51,7 @@ impl<'a> Checker<'a> {
         self.instantiation_count = 0;
         match s {
             Statement::ExpressionStatement(e) => {
-                self.check_expression_cached(f, &e.expression);
+                self.check_expression(f, &e.expression);
             }
             Statement::BlockStatement(b) => self.check_statements(f, &b.body),
             Statement::ReturnStatement(r) => {
@@ -42,7 +60,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Statement::IfStatement(i) => {
-                self.check_expression_cached(f, &i.test);
+                self.check_expression(f, &i.test);
                 self.check_statement(f, &i.consequent);
                 if let Some(a) = &i.alternate {
                     self.check_statement(f, a);
@@ -54,39 +72,39 @@ impl<'a> Checker<'a> {
                         ForStatementInit::VariableDeclaration(v) => self.check_variable_declaration(f, v),
                         other => {
                             if let Some(e) = other.as_expression() {
-                                self.check_expression_cached(f, e);
+                                self.check_expression(f, e);
                             }
                         }
                     }
                 }
                 if let Some(t) = &x.test {
-                    self.check_expression_cached(f, t);
+                    self.check_expression(f, t);
                 }
                 if let Some(u) = &x.update {
-                    self.check_expression_cached(f, u);
+                    self.check_expression(f, u);
                 }
                 self.check_statement(f, &x.body);
             }
             Statement::ForInStatement(x) => {
-                self.check_expression_cached(f, &x.right);
+                self.check_expression(f, &x.right);
                 self.check_for_left(f, &x.left);
                 self.check_statement(f, &x.body);
             }
             Statement::ForOfStatement(x) => {
-                self.check_expression_cached(f, &x.right);
+                self.check_expression(f, &x.right);
                 self.check_for_left(f, &x.left);
                 self.check_statement(f, &x.body);
             }
             Statement::WhileStatement(w) => {
-                self.check_expression_cached(f, &w.test);
+                self.check_expression(f, &w.test);
                 self.check_statement(f, &w.body);
             }
             Statement::DoWhileStatement(w) => {
                 self.check_statement(f, &w.body);
-                self.check_expression_cached(f, &w.test);
+                self.check_expression(f, &w.test);
             }
             Statement::ThrowStatement(t) => {
-                self.check_expression_cached(f, &t.argument);
+                self.check_expression(f, &t.argument);
             }
             Statement::TryStatement(t) => {
                 self.check_statements(f, &t.block.body);
@@ -98,10 +116,10 @@ impl<'a> Checker<'a> {
                 }
             }
             Statement::SwitchStatement(sw) => {
-                self.check_expression_cached(f, &sw.discriminant);
+                self.check_expression(f, &sw.discriminant);
                 for c in &sw.cases {
                     if let Some(t) = &c.test {
-                        self.check_expression_cached(f, t);
+                        self.check_expression(f, t);
                     }
                     self.check_statements(f, &c.consequent);
                 }
@@ -213,7 +231,7 @@ impl<'a> Checker<'a> {
 
     pub(crate) fn check_class(&mut self, f: FileId, c: &'a Class<'a>) {
         if let Some(h) = &c.heritage {
-            self.check_expression_cached(f, &h.expression);
+            self.check_expression(f, &h.expression);
         }
         for el in &c.body.body {
             match el {
@@ -252,7 +270,7 @@ impl<'a> Checker<'a> {
         for m in &e.body.members {
             self.enum_member_value(Self::decl(f, m.node_id()));
             if let Some(init) = &m.initializer {
-                self.check_expression_cached(f, init);
+                self.check_expression(f, init);
             }
         }
     }

@@ -2591,7 +2591,7 @@ impl Checker<'_> {
 
     /// `getNonCircularReturnTypeOfSignature`.
     fn non_circular_return_type_of_signature(&mut self, s: SignatureId) -> TypeId {
-        if self.signature(s).resolved_return.is_none() && self.resolving.contains(&crate::checker::Resolving::Return(s)) {
+        if self.signature(s).resolved_return.is_none() && self.find_resolution_cycle_start(crate::checker::Resolving::Return(s)).is_some() {
             return self.any;
         }
         self.return_type_of_signature(s)
@@ -2966,6 +2966,10 @@ impl Checker<'_> {
         let stack_index = self.relation_caches.variance_stack.iter().position(|(s, _)| *s == sym);
         match stack_index {
             None => {
+                let save_resolution_start = self.resolution_start;
+                if self.relation_caches.variance_stack.is_empty() {
+                    self.resolution_start = self.resolving.len();
+                }
                 self.relation_caches.variance_stack.push((sym, params.clone()));
                 let mut variances = Vec::with_capacity(params.len());
                 for &tp in &params {
@@ -2984,6 +2988,7 @@ impl Checker<'_> {
                     self.relation_caches.variances.insert(sym, variances);
                 }
                 self.relation_caches.variance_stack.pop();
+                self.resolution_start = save_resolution_start;
             }
             Some(index) => {
                 // A circularity: restart from the generic type with the

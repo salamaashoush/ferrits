@@ -120,16 +120,7 @@ impl Checker<'_> {
             copy.data = TypeData::Object(ObjectKind::Anonymous { mapper: Some(new_mapper), decl: Some(decl), target: Some(target) });
             copy.object_flags |= ObjectFlags::INSTANTIATED;
             copy.alias = alias;
-            let id = self.add(copy);
-            // Members known where the type was made, a function type's, are
-            // instantiated now: there is no symbol to read them from again.
-            if self.ty(target).symbol.is_none()
-                && let Some(r) = self.resolved.get(&target).cloned()
-            {
-                let r = self.instantiate_resolved(&r, new_mapper);
-                self.resolved.insert(id, r);
-            }
-            id
+            self.add(copy)
         };
         self.object_instantiations.insert(key, id);
         id

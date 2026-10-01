@@ -1838,11 +1838,7 @@ impl<'a> Checker<'a> {
                 if !self.is_constant_reference(f, object) {
                     return false;
                 }
-                let Some(name) = self.accessed_property_name(f, node) else { return false };
-                let ot = self.check_expression_cached_node(f, object);
-                let Some(ot) = ot else { return false };
-                let apparent = self.apparent_type(ot);
-                match self.get_property_of_type(apparent, &name) {
+                match self.resolved_symbols.get(&Self::decl(f, node)).copied() {
                     Some(p) => self.is_readonly_symbol(p),
                     None => false,
                 }
@@ -2250,8 +2246,6 @@ impl<'a> Checker<'a> {
 
     // ------------------------------------------------- the expression type
 
-    /// `getTypeOfExpression`: a type for flow analysis, cached across one
-    /// loop's analysis where computing it needed flow analysis itself.
     /// `getTypeOfExpression`: an expression's type computed afresh, kept
     /// only where control flow analysis went into it.
     pub(crate) fn get_type_of_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
@@ -2272,7 +2266,7 @@ impl<'a> Checker<'a> {
 
     /// `getQuickTypeOfExpression`: a type that needs no flow analysis and
     /// no look at the arguments.
-    fn get_quick_type_of_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> Option<TypeId> {
+    pub(crate) fn get_quick_type_of_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> Option<TypeId> {
         let expr = e.without_parentheses();
         match expr {
             Expression::AwaitExpression(a) => {
@@ -2358,11 +2352,6 @@ impl<'a> Checker<'a> {
             return n;
         }
         t
-    }
-
-    /// The type of the expression a node is, where it has been checked.
-    fn check_expression_cached_node(&self, f: FileId, id: NodeId) -> Option<TypeId> {
-        self.node_types.get(&Self::decl(f, id)).copied()
     }
 
     // --------------------------------------------------- assignment kinds

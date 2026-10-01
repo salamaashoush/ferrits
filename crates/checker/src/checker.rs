@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::binder::{SourceFile, Symbols};
 use crate::mapper::{Mapper, MapperId};
@@ -69,7 +69,6 @@ pub enum UnionReduction {
 pub(crate) enum Resolving {
     Type(SymbolId),
     Declared(SymbolId),
-    Members(TypeId),
     Return(SignatureId),
 }
 
@@ -82,7 +81,15 @@ pub struct Checker<'a> {
     pub links: FxHashMap<SymbolId, SymbolLinks>,
     pub diagnostics: Vec<Diagnostic>,
     pub(crate) resolved: FxHashMap<TypeId, Resolved>,
-    pub(crate) resolving: Vec<Resolving>,
+    /// `typeResolutions`: what is being resolved, and whether it has met
+    /// itself since it started.
+    pub(crate) resolving: Vec<(Resolving, bool)>,
+    /// `resolutionStart`: the stack below it belongs to a resolution a call
+    /// or a variance measurement set aside.
+    pub(crate) resolution_start: usize,
+    /// Types whose members are being resolved, which `tsc` never needs: a
+    /// guard against a member list that reaches itself.
+    pub(crate) resolving_members: Vec<TypeId>,
     /// Types resolved from type syntax, by the node they were written at.
     pub(crate) node_types: FxHashMap<Decl, TypeId>,
     /// Every expression checked, by its node, for `getTypeOfNode`.
@@ -114,6 +121,13 @@ pub struct Checker<'a> {
     pub(crate) checked_files: rustc_hash::FxHashSet<u32>,
     /// Function expression bodies waiting to be checked (`checkNodeDeferred`).
     pub(crate) deferred: Vec<Decl>,
+    pub(crate) deferred_seen: FxHashSet<Decl>,
+    /// `NodeCheckFlagsContextChecked`.
+    pub(crate) context_checked: FxHashSet<Decl>,
+    /// `checkComputedPropertyName`'s answer per name.
+    pub(crate) computed_names: FxHashMap<Decl, TypeId>,
+    /// `resolvedSymbol` of an access expression: the property it read.
+    pub(crate) resolved_symbols: FxHashMap<Decl, SymbolId>,
     /// The signature each call picked, `None` while it is being resolved.
     pub(crate) resolved_signatures: FxHashMap<Decl, Option<SignatureId>>,
     pub(crate) effects_signatures: FxHashMap<Decl, Option<SignatureId>>,
@@ -173,6 +187,8 @@ impl<'a> Checker<'a> {
             diagnostics: Vec::new(),
             resolved: FxHashMap::default(),
             resolving: Vec::new(),
+            resolution_start: 0,
+            resolving_members: Vec::new(),
             node_types: FxHashMap::default(),
             expressions: FxHashMap::default(),
             signature_of: FxHashMap::default(),
@@ -199,6 +215,10 @@ impl<'a> Checker<'a> {
             options: Options::default(),
             checked_files: rustc_hash::FxHashSet::default(),
             deferred: Vec::new(),
+            deferred_seen: FxHashSet::default(),
+            context_checked: FxHashSet::default(),
+            computed_names: FxHashMap::default(),
+            resolved_symbols: FxHashMap::default(),
             resolved_signatures: FxHashMap::default(),
             effects_signatures: FxHashMap::default(),
             flow: crate::flow::FlowCaches::default(),
@@ -337,15 +357,44 @@ impl<'a> Checker<'a> {
     /// `pushTypeResolution`: false where `what` is already being resolved,
     /// which is a circularity the caller reports.
     pub(crate) fn push_resolution(&mut self, what: Resolving) -> bool {
-        if self.resolving.contains(&what) {
+        if let Some(start) = self.find_resolution_cycle_start(what) {
+            for r in &mut self.resolving[start..] {
+                r.1 = false;
+            }
             return false;
         }
-        self.resolving.push(what);
+        self.resolving.push((what, true));
         true
     }
 
-    pub(crate) fn pop_resolution(&mut self) {
-        self.resolving.pop();
+    /// `popTypeResolution`: false where the resolution met itself, so what
+    /// it computed rests on a placeholder.
+    pub(crate) fn pop_resolution(&mut self) -> bool {
+        self.resolving.pop().is_none_or(|(_, ok)| ok)
+    }
+
+    /// `findResolutionCycleStartIndex`. A resolution whose answer is already
+    /// known ends the search, since nothing above it can be a cycle.
+    pub(crate) fn find_resolution_cycle_start(&self, what: Resolving) -> Option<usize> {
+        for i in (self.resolution_start..self.resolving.len()).rev() {
+            let r = self.resolving[i].0;
+            if self.resolution_has_property(r) {
+                return None;
+            }
+            if r == what {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// `typeResolutionHasProperty`.
+    fn resolution_has_property(&self, r: Resolving) -> bool {
+        match r {
+            Resolving::Type(s) => self.links.get(&s).is_some_and(|l| l.ty.is_some()),
+            Resolving::Declared(s) => self.links.get(&s).is_some_and(|l| l.declared.is_some()),
+            Resolving::Return(s) => self.signature(s).resolved_return.is_some(),
+        }
     }
 
     // ------------------------------------------------------------- literals

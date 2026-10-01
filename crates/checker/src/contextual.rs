@@ -6,6 +6,7 @@
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
 use oxc_syntax::node::NodeId;
+use oxc_syntax::operator::AssignmentOperator;
 
 use crate::checker::Checker;
 use crate::symbol::{Decl, FileId};
@@ -80,8 +81,14 @@ impl<'a> Checker<'a> {
                 let index = c.arguments.iter().position(|a| argument_node(a) == Some(node))?;
                 self.contextual_argument_type(f, parent, index)
             }
-            AstKind::AssignmentExpression(a) if a.right.node_id() == node => {
-                Some(self.node_types.get(&Self::decl(f, a.left.node_id())).copied().unwrap_or(self.any))
+            AstKind::AssignmentExpression(a)
+                if a.right.node_id() == node
+                    && matches!(
+                        a.operator,
+                        AssignmentOperator::Assign | AssignmentOperator::LogicalAnd | AssignmentOperator::LogicalOr | AssignmentOperator::LogicalNullish
+                    ) =>
+            {
+                Some(self.check_assignment_target(f, &a.left))
             }
             AstKind::ConditionalExpression(c) if c.test.node_id() != node => self.get_contextual_type(f, parent),
             AstKind::LogicalExpression(l) if l.right.node_id() == node => self.get_contextual_type(f, parent),

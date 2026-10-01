@@ -17,11 +17,12 @@ impl<'a> Checker<'a> {
         if let Some(r) = self.resolved.get(&t) {
             return r.clone();
         }
-        if !self.push_resolution(Resolving::Members(t)) {
+        if self.resolving_members.contains(&t) {
             return Resolved::default();
         }
+        self.resolving_members.push(t);
         let r = self.resolve_members_worker(t);
-        self.pop_resolution();
+        self.resolving_members.pop();
         self.resolved.insert(t, r.clone());
         r
     }
@@ -64,6 +65,10 @@ impl<'a> Checker<'a> {
             }
             TypeData::Object(ObjectKind::Mapped { .. }) => self.resolve_mapped_type_members(t),
             TypeData::Object(ObjectKind::ReverseMapped { .. }) => self.resolve_reverse_mapped_type_members(t),
+            TypeData::Object(ObjectKind::Anonymous { mapper: Some(m), target: Some(target), .. }) => {
+                let base = self.resolve_structured_type_members(*target);
+                self.instantiate_resolved(&base, *m)
+            }
             TypeData::Object(ObjectKind::Anonymous { mapper, .. }) => {
                 let Some(sym) = ty.symbol else { return Resolved::default() };
                 let flags = self.symbols.get(sym).flags;
@@ -431,8 +436,13 @@ impl<'a> Checker<'a> {
         if !self.push_resolution(Resolving::Type(s)) {
             return self.any;
         }
-        let t = self.type_of_symbol_worker(s, &sym);
-        self.pop_resolution();
+        let mut t = self.type_of_symbol_worker(s, &sym);
+        if !self.pop_resolution() && sym.flags.intersects(SymbolFlags::VARIABLE | SymbolFlags::PROPERTY | SymbolFlags::ACCESSOR) {
+            t = self.any;
+        }
+        if let Some(t) = self.links.get(&s).and_then(|l| l.ty) {
+            return t;
+        }
         self.links(s).ty = Some(t);
         t
     }
@@ -633,7 +643,7 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            AstKind::ObjectProperty(p) => self.check_expression_for_mutable_location(f, &p.value),
+            AstKind::ObjectProperty(p) => self.check_expression_for_mutable_location(f, &p.value, crate::expr::CheckMode::NORMAL),
             AstKind::CatchParameter(_) => self.unknown,
             _ => self.any,
         }
@@ -787,15 +797,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `checkDeclarationInitializer`, computed from a known point: a
-    /// declared type must not rest on a loop's incomplete types.
+    /// `checkDeclarationInitializer`: the quick type where there is one,
+    /// which is what lets `let y = await f(x)` have a type while `x`'s
+    /// flow in a loop still needs `y`.
     fn check_declaration_initializer(&mut self, f: crate::symbol::FileId, init: &'a Expression<'a>) -> TypeId {
-        let save_stack = std::mem::take(&mut self.flow.loop_stack);
-        let save_cache = self.flow.type_cache.take();
-        let t = self.check_expression_cached(f, init);
-        self.flow.loop_stack = save_stack;
-        self.flow.type_cache = save_cache;
-        t
+        match self.get_quick_type_of_expression(f, init) {
+            Some(t) => t,
+            None => self.check_expression_cached(f, init),
+        }
     }
 
     /// `autoType` for a `let x;` and `autoArrayType` for a `let x = []`,

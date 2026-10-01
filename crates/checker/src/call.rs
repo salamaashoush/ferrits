@@ -18,7 +18,7 @@ impl<'a> Checker<'a> {
             self.check_arguments_plain(f, &c.arguments);
             return self.void;
         }
-        let callee = self.check_expression_cached(f, &c.callee);
+        let callee = self.check_expression(f, &c.callee);
         let type_args: Vec<TypeId> = match &c.type_arguments {
             Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(f, t)).collect(),
             None => Vec::new(),
@@ -33,7 +33,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn check_new_expression(&mut self, f: FileId, n: &'a NewExpression<'a>) -> TypeId {
-        let callee = self.check_expression_cached(f, &n.callee);
+        let callee = self.check_expression(f, &n.callee);
         let type_args: Vec<TypeId> = match &n.type_arguments {
             Some(a) => a.params.iter().map(|t| self.get_type_from_type_node(f, t)).collect(),
             None => Vec::new(),
@@ -50,11 +50,11 @@ impl<'a> Checker<'a> {
         for a in args {
             match a {
                 Argument::SpreadElement(s) => {
-                    self.check_expression_cached(f, &s.argument);
+                    self.check_expression(f, &s.argument);
                 }
                 other => {
                     if let Some(e) = other.as_expression() {
-                        self.check_expression_cached(f, e);
+                        self.check_expression(f, e);
                     }
                 }
             }
@@ -91,8 +91,28 @@ impl<'a> Checker<'a> {
             return *s;
         }
         // Resolving: an argument asking for its contextual type while the
-        // call is being resolved gets the uninstantiated candidate.
+        // call is being resolved gets the uninstantiated candidate. The
+        // resolutions under way are set aside, so a symbol whose type the
+        // call needs through its own argument is resolved afresh rather than
+        // read as a circularity (`getResolvedSignature`).
         self.resolved_signatures.insert(key, None);
+        let save_resolution_start = self.resolution_start;
+        self.resolution_start = self.resolving.len();
+        let result = self.resolve_call_worker(f, node, callee, args, type_args, is_new);
+        self.resolution_start = save_resolution_start;
+        result
+    }
+
+    fn resolve_call_worker(
+        &mut self,
+        f: FileId,
+        node: NodeId,
+        callee: TypeId,
+        args: &'a [Argument<'a>],
+        type_args: &[TypeId],
+        is_new: bool,
+    ) -> Option<SignatureId> {
+        let key = Self::decl(f, node);
         let apparent = {
             let t = self.get_non_nullable_type(callee);
             self.apparent_type(t)
@@ -123,7 +143,7 @@ impl<'a> Checker<'a> {
             if self.is_context_sensitive(e) {
                 arg_types.push(None);
             } else {
-                arg_types.push(Some(self.check_expression_cached(f, e)));
+                arg_types.push(Some(self.check_expression(f, e)));
             }
         }
         let candidates: Vec<SignatureId> = sigs.iter().copied().filter(|s| self.has_correct_arity(*s, args.len())).collect();
@@ -156,7 +176,7 @@ impl<'a> Checker<'a> {
             }) else {
                 continue;
             };
-            arg_types[i] = Some(self.check_expression_cached(f, e));
+            arg_types[i] = Some(self.check_expression(f, e));
             changed = true;
         }
         if changed && !self.signature(cand).type_parameters.is_empty() && type_args.is_empty() {

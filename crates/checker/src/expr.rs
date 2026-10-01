@@ -6,26 +6,50 @@ use std::fmt::Write as _;
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
-use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator};
+use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator};
 
 use crate::checker::{Checker, UnionReduction};
 use crate::facts::TypeFacts;
 use crate::symbol::{Decl, FileId, SymbolFlags};
 use crate::types::*;
 
+/// `CheckMode`: how an expression is being checked, which decides what a
+/// context sensitive part of it may assume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct CheckMode(u32);
+
+impl CheckMode {
+    pub(crate) const NORMAL: Self = Self(0);
+    pub(crate) const INFERENTIAL: Self = Self(2);
+
+    /// `mode & bits`.
+    pub(crate) fn only(self, bits: Self) -> Self {
+        Self(self.0 & bits.0)
+    }
+}
+
 impl<'a> Checker<'a> {
-    /// An expression's type, kept per node. While a loop is being
-    /// analysed a type may rest on an incomplete one, so it is computed and
-    /// not kept, which is `tsc` checking a child rather than caching it.
+    /// `checkExpressionCached`: an expression's type, kept per node. The
+    /// loop analysis under way is set aside while it is computed, so a type
+    /// resting on a loop's incomplete state is never what is kept.
     pub fn check_expression_cached(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
+        self.check_expression_cached_ex(f, e, CheckMode::NORMAL)
+    }
+
+    /// `checkExpressionCachedEx`.
+    pub(crate) fn check_expression_cached_ex(&mut self, f: FileId, e: &'a Expression<'a>, mode: CheckMode) -> TypeId {
+        if mode != CheckMode::NORMAL {
+            return self.check_expression_ex(f, e, mode);
+        }
         let key = Self::decl(f, e.node_id());
         if let Some(t) = self.node_types.get(&key) {
             return *t;
         }
-        if !self.flow.loop_stack.is_empty() {
-            return self.get_type_of_expression(f, e);
-        }
-        let t = self.check_expression(f, e);
+        let save_stack = std::mem::take(&mut self.flow.loop_stack);
+        let save_cache = self.flow.type_cache.take();
+        let t = self.check_expression_ex(f, e, mode);
+        self.flow.type_cache = save_cache;
+        self.flow.loop_stack = save_stack;
         self.node_types.insert(key, t);
         t
     }
@@ -38,10 +62,13 @@ impl<'a> Checker<'a> {
 
     /// `checkExpressionForMutableLocation`: a literal widened unless the
     /// position's contextual type asks for literals.
-    pub fn check_expression_for_mutable_location(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
-        let t = self.check_expression_cached(f, e);
+    pub(crate) fn check_expression_for_mutable_location(&mut self, f: FileId, e: &'a Expression<'a>, mode: CheckMode) -> TypeId {
+        let t = self.check_expression_ex(f, e, mode);
         if self.is_const_context(f, e.node_id()) {
             return self.get_regular_type(t);
+        }
+        if matches!(e.without_parentheses(), Expression::TSAsExpression(_) | Expression::TSTypeAssertion(_)) {
+            return t;
         }
         let contextual = self.get_contextual_type(f, e.node_id());
         self.widened_literal_like_for_contextual(t, contextual)
@@ -82,8 +109,18 @@ impl<'a> Checker<'a> {
     }
 
     pub fn check_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
+        self.check_expression_ex(f, e, CheckMode::NORMAL)
+    }
+
+    /// `checkExpressionEx`.
+    pub(crate) fn check_expression_ex(&mut self, f: FileId, e: &'a Expression<'a>, mode: CheckMode) -> TypeId {
         self.instantiation_count = 0;
         self.expressions.insert(Self::decl(f, e.node_id()), e);
+        self.check_expression_worker(f, e, mode)
+    }
+
+    /// `checkExpressionWorker`.
+    fn check_expression_worker(&mut self, f: FileId, e: &'a Expression<'a>, mode: CheckMode) -> TypeId {
         match e {
             Expression::StringLiteral(s) => self.fresh_literal(Literal::Str(s.value.to_string())),
             Expression::NumericLiteral(n) => self.fresh_literal(Literal::num(n.value)),
@@ -91,68 +128,62 @@ impl<'a> Checker<'a> {
             Expression::BooleanLiteral(b) => if b.value { self.true_fresh } else { self.false_fresh },
             Expression::NullLiteral(_) => self.null,
             Expression::RegExpLiteral(_) => self.global_type("RegExp").unwrap_or(self.error),
-            Expression::TemplateLiteral(t) => {
-                for x in &t.expressions {
-                    self.check_expression_cached(f, x);
-                }
-                if t.expressions.is_empty() {
-                    let text = template_text(t);
-                    self.fresh_literal(Literal::Str(text))
-                } else {
-                    self.string
-                }
-            }
+            Expression::TemplateLiteral(t) if t.expressions.is_empty() => self.fresh_literal(Literal::Str(template_text(t))),
+            Expression::TemplateLiteral(t) => self.check_template_expression(f, e, t),
             Expression::TaggedTemplateExpression(t) => {
                 for x in &t.quasi.expressions {
-                    self.check_expression_cached(f, x);
+                    self.check_expression(f, x);
                 }
-                let tag = self.check_expression_cached(f, &t.tag);
+                let tag = self.check_expression(f, &t.tag);
                 self.call_result_of_type(tag, &[])
             }
-            Expression::ParenthesizedExpression(p) => self.check_expression_cached(f, &p.expression),
+            Expression::ParenthesizedExpression(p) => self.check_expression_ex(f, &p.expression, mode),
             Expression::Identifier(id) => self.check_identifier(f, id),
             Expression::ThisExpression(t) => self.check_this_type(f, t.node_id()),
             Expression::Super(s) => self.check_super(f, s.node_id()),
             Expression::UnaryExpression(u) => self.check_unary(f, u),
             Expression::UpdateExpression(u) => {
                 let t = self.check_simple_assignment_target(f, &u.argument);
-                let _ = u.operator == UpdateOperator::Increment;
-                if self.maybe_type_of_kind(t, TypeFlags::BIG_INT_LIKE) { self.bigint } else { self.number }
+                if t == self.silent_never {
+                    return t;
+                }
+                self.check_non_null_type(t);
+                self.get_unary_result_type(t)
             }
-            Expression::BinaryExpression(b) => self.check_binary(f, b),
-            Expression::LogicalExpression(l) => self.check_logical(f, l),
-            Expression::AssignmentExpression(a) => self.check_assignment(f, a),
+            Expression::BinaryExpression(b) => self.check_binary(f, b, mode),
+            Expression::LogicalExpression(l) => self.check_logical(f, l, mode),
+            Expression::AssignmentExpression(a) => self.check_assignment(f, a, mode),
             Expression::ConditionalExpression(c) => {
-                self.check_expression_cached(f, &c.test);
-                let t1 = self.check_expression_cached(f, &c.consequent);
-                let t2 = self.check_expression_cached(f, &c.alternate);
+                self.check_expression_ex(f, &c.test, mode);
+                let t1 = self.check_expression_ex(f, &c.consequent, mode);
+                let t2 = self.check_expression_ex(f, &c.alternate, mode);
                 self.get_union_type_ex(&[t1, t2], UnionReduction::Subtype, None, None)
             }
             Expression::SequenceExpression(s) => {
                 let mut last = self.undefined;
                 for x in &s.expressions {
-                    last = self.check_expression_cached(f, x);
+                    last = self.check_expression_ex(f, x, mode);
                 }
                 last
             }
-            Expression::ArrayExpression(a) => self.check_array_literal(f, a),
-            Expression::ObjectExpression(o) => self.check_object_literal(f, o),
+            Expression::ArrayExpression(a) => self.check_array_literal(f, a, mode),
+            Expression::ObjectExpression(o) => self.check_object_literal(f, o, mode),
             Expression::StaticMemberExpression(m) => {
-                let object = self.check_expression_cached(f, &m.object);
+                let object = self.check_non_null_expression(f, &m.object);
                 let t = self.check_property_access(f, object, m.property.name.as_str(), e.node_id(), false);
                 self.record(f, m.property.node_id(), t);
                 t
             }
             Expression::PrivateFieldExpression(m) => {
-                let object = self.check_expression_cached(f, &m.object);
+                let object = self.check_non_null_expression(f, &m.object);
                 let name = format!("#{}", m.field.name);
                 let t = self.check_property_access(f, object, &name, e.node_id(), false);
                 self.record(f, m.field.node_id(), t);
                 t
             }
             Expression::ComputedMemberExpression(m) => {
-                let object = self.check_expression_cached(f, &m.object);
-                let index = self.check_expression_cached(f, &m.expression);
+                let object = self.check_non_null_expression(f, &m.object);
+                let index = self.check_expression(f, &m.expression);
                 self.check_element_access(f, object, index, e.node_id(), false)
             }
             Expression::ChainExpression(c) => self.check_chain(f, c),
@@ -167,41 +198,34 @@ impl<'a> Checker<'a> {
                 let sym = self.symbols.declared.get(&Self::decl(f, c.node_id())).copied();
                 self.create_anonymous_type(sym, None)
             }
-            Expression::TSAsExpression(a) => {
-                let is_const = is_const_reference(&a.type_annotation);
-                let inner = self.check_expression_cached(f, &a.expression);
-                if is_const { self.get_regular_type(inner) } else { self.get_type_from_type_node(f, &a.type_annotation) }
-            }
-            Expression::TSTypeAssertion(a) => {
-                self.check_expression_cached(f, &a.expression);
-                self.get_type_from_type_node(f, &a.type_annotation)
-            }
+            Expression::TSAsExpression(a) => self.check_assertion(f, &a.expression, &a.type_annotation, mode),
+            Expression::TSTypeAssertion(a) => self.check_assertion(f, &a.expression, &a.type_annotation, mode),
             Expression::TSSatisfiesExpression(s) => {
-                let t = self.check_expression_cached(f, &s.expression);
-                self.get_type_from_type_node(f, &s.type_annotation);
-                t
+                let t = self.check_expression(f, &s.expression);
+                let target = self.get_type_from_type_node(f, &s.type_annotation);
+                if target == self.error { target } else { t }
             }
             Expression::TSNonNullExpression(n) => {
-                let t = self.check_expression_cached(f, &n.expression);
+                let t = self.check_expression(f, &n.expression);
                 self.get_non_nullable_type(t)
             }
             Expression::TSInstantiationExpression(i) => {
-                let t = self.check_expression_cached(f, &i.expression);
+                let t = self.check_expression(f, &i.expression);
                 let args: Vec<TypeId> = i.type_arguments.params.iter().map(|x| self.get_type_from_type_node(f, x)).collect();
                 self.instantiate_type_with_type_arguments(t, &args)
             }
             Expression::AwaitExpression(a) => {
-                let t = self.check_expression_cached(f, &a.argument);
+                let t = self.check_expression(f, &a.argument);
                 self.get_awaited_type(t)
             }
             Expression::YieldExpression(y) => {
                 if let Some(a) = &y.argument {
-                    self.check_expression_cached(f, a);
+                    self.check_expression(f, a);
                 }
                 self.any
             }
             Expression::ImportExpression(i) => {
-                self.check_expression_cached(f, &i.source);
+                self.check_expression(f, &i.source);
                 let promise = self.global_symbol("Promise");
                 match promise {
                     Some(p) => self.type_reference_to_symbol(p, vec![self.any]),
@@ -212,6 +236,82 @@ impl<'a> Checker<'a> {
             Expression::NewTarget(_) => self.any,
             _ => self.any,
         }
+    }
+
+    /// `checkTemplateExpression`: a placeholder that cannot sit in a
+    /// template literal type is `string`; the whole is its value where it
+    /// evaluates, a template literal type where a literal is wanted, and
+    /// `string` otherwise.
+    fn check_template_expression(&mut self, f: FileId, e: &'a Expression<'a>, t: &'a TemplateLiteral<'a>) -> TypeId {
+        let constraint = self.template_constraint_type();
+        let mut types = Vec::with_capacity(t.expressions.len());
+        for x in &t.expressions {
+            let xt = self.check_expression(f, x);
+            types.push(if self.is_type_assignable_to(xt, constraint) { xt } else { self.string });
+        }
+        let parent = self.nparent(f, e.node_id());
+        if !matches!(self.sem(f).nodes().kind(parent), AstKind::TaggedTemplateExpression(_))
+            && let Some(Literal::Str(text)) = self.evaluate(f, e, Some(Self::decl(f, e.node_id())))
+        {
+            return self.fresh_literal(Literal::Str(text));
+        }
+        let contextual = self.get_contextual_type(f, e.node_id()).unwrap_or(self.unknown);
+        if self.is_const_context(f, e.node_id()) || self.is_template_literal_context(f, e.node_id()) || self.some_type(contextual, |c, t| c.is_template_literal_contextual_type(t)) {
+            let texts: Vec<String> = t.quasis.iter().map(|q| q.value.cooked.as_ref().map_or_else(|| q.value.raw.to_string(), ToString::to_string)).collect();
+            return self.get_template_literal_type(texts, types);
+        }
+        self.string
+    }
+
+    /// `templateConstraintType`.
+    fn template_constraint_type(&mut self) -> TypeId {
+        self.get_union_type(&[self.string, self.number, self.boolean, self.bigint, self.null, self.undefined])
+    }
+
+    /// `isTemplateLiteralContext`: the key of an element access, through
+    /// parentheses.
+    fn is_template_literal_context(&self, f: FileId, node: oxc_syntax::node::NodeId) -> bool {
+        let nodes = self.sem(f).nodes();
+        let parent = nodes.parent_id(node);
+        match nodes.kind(parent) {
+            AstKind::ParenthesizedExpression(_) => self.is_template_literal_context(f, parent),
+            AstKind::ComputedMemberExpression(m) => m.expression.node_id() == node,
+            _ => false,
+        }
+    }
+
+    /// `isTemplateLiteralContextualType`.
+    fn is_template_literal_contextual_type(&mut self, t: TypeId) -> bool {
+        let flags = self.flags(t);
+        if flags.intersects(TypeFlags::STRING_LITERAL | TypeFlags::TEMPLATE_LITERAL) {
+            return true;
+        }
+        if flags.intersects(TypeFlags::INSTANTIABLE_NON_PRIMITIVE) {
+            let c = self.base_constraint_of_type(t).unwrap_or(self.unknown);
+            return self.maybe_type_of_kind(c, TypeFlags::STRING_LIKE);
+        }
+        false
+    }
+
+    /// `checkAssertion`: the asserted type, or under `as const` the
+    /// expression's own type made regular.
+    fn check_assertion(&mut self, f: FileId, e: &'a Expression<'a>, type_node: &'a TSType<'a>, mode: CheckMode) -> TypeId {
+        let t = self.check_expression_ex(f, e, mode);
+        if is_const_reference(type_node) {
+            return self.get_regular_type(t);
+        }
+        self.get_type_from_type_node(f, type_node)
+    }
+
+    /// `getUnaryResultType`.
+    fn get_unary_result_type(&mut self, t: TypeId) -> TypeId {
+        if self.maybe_type_of_kind(t, TypeFlags::BIG_INT_LIKE) {
+            if self.is_type_assignable_to_kind(t, TypeFlags::ANY_OR_UNKNOWN, false) || self.maybe_type_of_kind(t, TypeFlags::NUMBER_LIKE) {
+                return self.get_union_type(&[self.number, self.bigint]);
+            }
+            return self.bigint;
+        }
+        self.number
     }
 
     fn fresh_literal(&mut self, v: Literal) -> TypeId {
@@ -455,7 +555,7 @@ impl<'a> Checker<'a> {
         if let Some(t) = self.node_types.get(&key) {
             return *t;
         }
-        let t = self.check_object_literal(f, o);
+        let t = self.check_object_literal(f, o, CheckMode::NORMAL);
         self.node_types.insert(key, t);
         t
     }
@@ -474,36 +574,49 @@ impl<'a> Checker<'a> {
 
     // ------------------------------------------------------------ unary
 
+    /// `checkPrefixUnaryExpression`, and `typeof`, `void` and `delete`,
+    /// which are their own nodes in `tsc`.
     fn check_unary(&mut self, f: FileId, u: &'a UnaryExpression<'a>) -> TypeId {
-        // `-1` is the literal `-1`, not the negation of one.
-        if u.operator == UnaryOperator::UnaryNegation {
-            match &u.argument {
-                Expression::NumericLiteral(n) => {
-                    self.check_expression_cached(f, &u.argument);
-                    return self.fresh_literal(Literal::num(-n.value));
-                }
-                Expression::BigIntLiteral(b) => {
-                    self.check_expression_cached(f, &u.argument);
-                    return self.fresh_literal(Literal::BigInt(format!("-{}", bigint_text(b.value.as_str()))));
-                }
-                _ => {}
-            }
-        }
-        if u.operator == UnaryOperator::UnaryPlus
-            && let Expression::NumericLiteral(n) = &u.argument
-        {
-            self.check_expression_cached(f, &u.argument);
-            return self.fresh_literal(Literal::num(n.value));
-        }
-        let t = self.check_expression_cached(f, &u.argument);
+        let operand = self.check_expression(f, &u.argument);
         match u.operator {
-            UnaryOperator::Typeof => self.typeof_type(),
-            UnaryOperator::Delete | UnaryOperator::LogicalNot => self.boolean,
-            UnaryOperator::Void => self.undefined,
-            UnaryOperator::UnaryPlus => self.number,
-            UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot => {
-                if self.maybe_type_of_kind(t, TypeFlags::BIG_INT_LIKE) { self.bigint } else { self.number }
+            UnaryOperator::Typeof => return self.typeof_type(),
+            UnaryOperator::Void => return self.undefined,
+            UnaryOperator::Delete => return self.boolean,
+            _ => {}
+        }
+        if operand == self.silent_never {
+            return operand;
+        }
+        match (&u.argument, u.operator) {
+            (Expression::NumericLiteral(n), UnaryOperator::UnaryNegation) => return self.fresh_literal(Literal::num(-n.value)),
+            (Expression::NumericLiteral(n), UnaryOperator::UnaryPlus) => return self.fresh_literal(Literal::num(n.value)),
+            (Expression::BigIntLiteral(b), UnaryOperator::UnaryNegation) => {
+                let digits = bigint_text(b.value.as_str());
+                let text = if digits == "0" { digits } else { format!("-{digits}") };
+                return self.fresh_literal(Literal::BigInt(text));
             }
+            _ => {}
+        }
+        match u.operator {
+            UnaryOperator::UnaryPlus => {
+                self.check_non_null_type(operand);
+                self.number
+            }
+            UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot => {
+                self.check_non_null_type(operand);
+                self.get_unary_result_type(operand)
+            }
+            UnaryOperator::LogicalNot => {
+                let facts = self.get_type_facts(operand, TypeFacts::TRUTHY | TypeFacts::FALSY);
+                if facts == TypeFacts::TRUTHY {
+                    self.false_fresh
+                } else if facts == TypeFacts::FALSY {
+                    self.true_fresh
+                } else {
+                    self.boolean
+                }
+            }
+            _ => self.error,
         }
     }
 
@@ -548,9 +661,9 @@ impl<'a> Checker<'a> {
 
     // ----------------------------------------------------------- binary
 
-    fn check_binary(&mut self, f: FileId, b: &'a BinaryExpression<'a>) -> TypeId {
-        let left = self.check_expression_cached(f, &b.left);
-        let right = self.check_expression_cached(f, &b.right);
+    fn check_binary(&mut self, f: FileId, b: &'a BinaryExpression<'a>, mode: CheckMode) -> TypeId {
+        let left = self.check_expression_ex(f, &b.left, mode);
+        let right = self.check_expression_ex(f, &b.right, mode);
         self.binary_result(b.operator, left, right)
     }
 
@@ -603,9 +716,9 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_logical(&mut self, f: FileId, l: &'a LogicalExpression<'a>) -> TypeId {
-        let left = self.check_expression_cached(f, &l.left);
-        let right = self.check_expression_cached(f, &l.right);
+    fn check_logical(&mut self, f: FileId, l: &'a LogicalExpression<'a>, mode: CheckMode) -> TypeId {
+        let left = self.check_expression_ex(f, &l.left, mode);
+        let right = self.check_expression_ex(f, &l.right, mode);
         self.logical_result(l.operator, left, right)
     }
 
@@ -639,9 +752,9 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_assignment(&mut self, f: FileId, a: &'a AssignmentExpression<'a>) -> TypeId {
+    fn check_assignment(&mut self, f: FileId, a: &'a AssignmentExpression<'a>, mode: CheckMode) -> TypeId {
         let left = self.check_assignment_target(f, &a.left);
-        let right = self.check_expression_cached(f, &a.right);
+        let right = self.check_expression_ex(f, &a.right, mode);
         match a.operator {
             AssignmentOperator::Assign => right,
             AssignmentOperator::LogicalAnd => self.logical_result(LogicalOperator::And, left, right),
@@ -656,7 +769,7 @@ impl<'a> Checker<'a> {
 
     /// The type an assignment target holds before the store: what a read of
     /// it would give, recorded for its node.
-    fn check_assignment_target(&mut self, f: FileId, t: &'a AssignmentTarget<'a>) -> TypeId {
+    pub(crate) fn check_assignment_target(&mut self, f: FileId, t: &'a AssignmentTarget<'a>) -> TypeId {
         match t {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
                 let ty = self.check_identifier(f, id);
@@ -664,21 +777,21 @@ impl<'a> Checker<'a> {
                 ty
             }
             AssignmentTarget::StaticMemberExpression(m) => {
-                let object = self.check_expression_cached(f, &m.object);
+                let object = self.check_non_null_expression(f, &m.object);
                 let ty = self.check_property_access(f, object, m.property.name.as_str(), m.node_id(), true);
                 self.record(f, m.node_id(), ty);
                 self.record(f, m.property.node_id(), ty);
                 ty
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
-                let object = self.check_expression_cached(f, &m.object);
-                let index = self.check_expression_cached(f, &m.expression);
+                let object = self.check_non_null_expression(f, &m.object);
+                let index = self.check_expression(f, &m.expression);
                 let ty = self.check_element_access(f, object, index, m.node_id(), true);
                 self.record(f, m.node_id(), ty);
                 ty
             }
             AssignmentTarget::PrivateFieldExpression(m) => {
-                let object = self.check_expression_cached(f, &m.object);
+                let object = self.check_non_null_expression(f, &m.object);
                 let name = format!("#{}", m.field.name);
                 let ty = self.check_property_access(f, object, &name, m.node_id(), true);
                 self.record(f, m.node_id(), ty);
@@ -693,7 +806,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_assignment_target_expr(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
-        self.check_expression_cached(f, e)
+        self.check_expression(f, e)
     }
 
     fn check_simple_assignment_target(&mut self, f: FileId, t: &'a SimpleAssignmentTarget<'a>) -> TypeId {
@@ -703,27 +816,27 @@ impl<'a> Checker<'a> {
                 self.record(f, id.node_id(), ty);
                 ty
             }
-            SimpleAssignmentTarget::TSAsExpression(a) => self.check_expression_cached(f, &a.expression),
-            SimpleAssignmentTarget::TSSatisfiesExpression(a) => self.check_expression_cached(f, &a.expression),
-            SimpleAssignmentTarget::TSNonNullExpression(a) => self.check_expression_cached(f, &a.expression),
-            SimpleAssignmentTarget::TSTypeAssertion(a) => self.check_expression_cached(f, &a.expression),
+            SimpleAssignmentTarget::TSAsExpression(a) => self.check_expression(f, &a.expression),
+            SimpleAssignmentTarget::TSSatisfiesExpression(a) => self.check_expression(f, &a.expression),
+            SimpleAssignmentTarget::TSNonNullExpression(a) => self.check_expression(f, &a.expression),
+            SimpleAssignmentTarget::TSTypeAssertion(a) => self.check_expression(f, &a.expression),
             other => match other.as_member_expression() {
                 Some(MemberExpression::StaticMemberExpression(m)) => {
-                    let object = self.check_expression_cached(f, &m.object);
+                    let object = self.check_non_null_expression(f, &m.object);
                     let ty = self.check_property_access(f, object, m.property.name.as_str(), m.node_id(), false);
                     self.record(f, m.node_id(), ty);
                     self.record(f, m.property.node_id(), ty);
                     ty
                 }
                 Some(MemberExpression::ComputedMemberExpression(m)) => {
-                    let object = self.check_expression_cached(f, &m.object);
-                    let index = self.check_expression_cached(f, &m.expression);
+                    let object = self.check_non_null_expression(f, &m.object);
+                    let index = self.check_expression(f, &m.expression);
                     let ty = self.check_element_access(f, object, index, m.node_id(), false);
                     self.record(f, m.node_id(), ty);
                     ty
                 }
                 Some(MemberExpression::PrivateFieldExpression(m)) => {
-                    let object = self.check_expression_cached(f, &m.object);
+                    let object = self.check_non_null_expression(f, &m.object);
                     let ty = self.check_property_access(f, object, &format!("#{}", m.field.name), m.node_id(), false);
                     self.record(f, m.node_id(), ty);
                     ty
@@ -744,6 +857,7 @@ impl<'a> Checker<'a> {
         }
         match self.get_property_of_type(apparent, name) {
             Some(p) => {
+                self.resolved_symbols.insert(Self::decl(f, node), p);
                 let t = self.get_type_of_symbol(p);
                 self.get_flow_type_of_access_expression(f, node, Some(p), t)
             }
@@ -831,29 +945,29 @@ impl<'a> Checker<'a> {
     fn check_chain(&mut self, f: FileId, c: &'a ChainExpression<'a>) -> TypeId {
         match &c.expression {
             ChainElement::StaticMemberExpression(m) => {
-                let object = self.check_expression_cached(f, &m.object);
+                let object = self.check_expression(f, &m.object);
                 let t = self.check_property_access(f, object, m.property.name.as_str(), m.node_id(), false);
                 self.record(f, m.property.node_id(), t);
                 self.optional_result(object, t, m.optional)
             }
             ChainElement::ComputedMemberExpression(m) => {
-                let object = self.check_expression_cached(f, &m.object);
-                let index = self.check_expression_cached(f, &m.expression);
+                let object = self.check_expression(f, &m.object);
+                let index = self.check_expression(f, &m.expression);
                 let t = self.check_element_access(f, object, index, m.node_id(), false);
                 self.optional_result(object, t, m.optional)
             }
             ChainElement::PrivateFieldExpression(m) => {
-                let object = self.check_expression_cached(f, &m.object);
+                let object = self.check_expression(f, &m.object);
                 let t = self.check_property_access(f, object, &format!("#{}", m.field.name), m.node_id(), false);
                 self.optional_result(object, t, m.optional)
             }
             ChainElement::CallExpression(call) => {
-                let callee = self.check_expression_cached(f, &call.callee);
+                let callee = self.check_expression(f, &call.callee);
                 let t = self.check_call_expression(f, call);
                 self.optional_result(callee, t, call.optional)
             }
             ChainElement::TSNonNullExpression(n) => {
-                let t = self.check_expression_cached(f, &n.expression);
+                let t = self.check_expression(f, &n.expression);
                 self.get_non_nullable_type(t)
             }
         }
@@ -873,7 +987,7 @@ impl<'a> Checker<'a> {
     /// `checkArrayLiteral`: the union of the elements, widened where the
     /// position is mutable, as an array; a tuple where the contextual type or
     /// a `const` context asks for one.
-    fn check_array_literal(&mut self, f: FileId, a: &'a ArrayExpression<'a>) -> TypeId {
+    fn check_array_literal(&mut self, f: FileId, a: &'a ArrayExpression<'a>, mode: CheckMode) -> TypeId {
         let in_const = self.is_const_context(f, a.node_id());
         let contextual = self.get_contextual_type(f, a.node_id());
         let tuple_like = in_const || contextual.is_some_and(|c| self.is_tuple_like(c));
@@ -882,7 +996,7 @@ impl<'a> Checker<'a> {
         for el in &a.elements {
             match el {
                 ArrayExpressionElement::SpreadElement(s) => {
-                    let t = self.check_expression_cached(f, &s.argument);
+                    let t = self.check_expression_ex(f, &s.argument, mode);
                     match self.array_element_type(t).or_else(|| self.iterated_type(t)) {
                         Some(e) => {
                             elements.push(e);
@@ -900,7 +1014,7 @@ impl<'a> Checker<'a> {
                 }
                 other => {
                     let Some(x) = other.as_expression() else { continue };
-                    let t = self.check_expression_for_mutable_location(f, x);
+                    let t = self.check_expression_for_mutable_location(f, x, mode);
                     elements.push(t);
                     flags.push(ElementFlags::REQUIRED);
                 }
@@ -946,83 +1060,41 @@ impl<'a> Checker<'a> {
         None
     }
 
-    /// `checkObjectLiteral`: an anonymous type named by the literal's symbol,
-    /// fresh, its properties typed from their values.
-    fn check_object_literal(&mut self, f: FileId, o: &'a ObjectExpression<'a>) -> TypeId {
-        for p in &o.properties {
-            match p {
-                ObjectPropertyKind::ObjectProperty(p) => {
-                    if p.computed
-                        && let Some(k) = p.key.as_expression()
-                    {
-                        self.check_expression_cached(f, k);
-                    }
-                    let t = self.check_expression_cached(f, &p.value);
-                    let _ = t;
-                }
-                ObjectPropertyKind::SpreadProperty(s) => {
-                    self.check_expression_cached(f, &s.argument);
-                }
-            }
-        }
-        let mut propagated = ObjectFlags::NONE;
-        for p in &o.properties {
-            if let ObjectPropertyKind::ObjectProperty(p) = p
-                && let Some(t) = self.node_types.get(&Self::decl(f, p.value.node_id()))
-            {
-                propagated |= self.object_flags(*t) & ObjectFlags::PROPAGATING_FLAGS;
-            }
-        }
-        let sym = self.symbols.declared.get(&Self::decl(f, o.node_id())).copied();
-        let spreads: Vec<&'a Expression<'a>> = o
-            .properties
-            .iter()
-            .filter_map(|p| match p {
-                ObjectPropertyKind::SpreadProperty(s) => Some(&s.argument),
-                ObjectPropertyKind::ObjectProperty(_) => None,
-            })
-            .collect();
-        let t = self.create_anonymous_type(sym, None);
-        self.types[t.0 as usize].object_flags |= ObjectFlags::OBJECT_LITERAL | ObjectFlags::FRESH_LITERAL | ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL | propagated;
-        if spreads.is_empty() {
-            return t;
-        }
-        // A spread contributes its properties before the ones written after
-        // it (`getSpreadType`), so the members are resolved here.
-        let mut props: Vec<crate::symbol::SymbolId> = Vec::new();
-        for p in &o.properties {
-            match p {
-                ObjectPropertyKind::SpreadProperty(s) => {
-                    let st = self.check_expression_cached(f, &s.argument);
-                    let st = self.get_non_nullable_type(st);
-                    for q in self.get_properties_of_type(st) {
-                        let name = self.symbols.get(q).name.clone();
-                        props.retain(|x| self.symbols.get(*x).name != name);
-                        props.push(q);
-                    }
-                }
-                ObjectPropertyKind::ObjectProperty(p) => {
-                    if let Some(id) = self.symbols.declared.get(&Self::decl(f, p.node_id())).copied() {
-                        let name = self.symbols.get(id).name.clone();
-                        props.retain(|x| self.symbols.get(*x).name != name);
-                        props.push(id);
-                    }
-                }
-            }
-        }
-        self.resolved.insert(t, Resolved { properties: props, ..Resolved::default() });
-        t
-    }
-
     // --------------------------------------------------------- functions
 
     /// A function expression or an arrow: an anonymous type with its one
     /// signature, the body checked.
     pub(crate) fn check_function_expression(&mut self, d: Decl) -> TypeId {
-        self.deferred.push(d);
-        match self.signature_of_declaration(d) {
-            Some(sig) => self.anonymous_for(d, vec![sig], Vec::new()),
-            None => self.error,
+        self.check_node_deferred(d);
+        let Some(sig) = self.signature_of_declaration(d) else { return self.error };
+        self.contextually_check_function_expression(d, sig);
+        self.anonymous_for(d, vec![sig], Vec::new())
+    }
+
+    /// `contextuallyCheckFunctionExpressionOrObjectLiteralMethod`: the
+    /// parameters typed and the return type taken from the body while the
+    /// contextual signature in force is the one the check was started
+    /// under, once per function. Read later, the contextual type may be an
+    /// instantiation inferred from this very function.
+    fn contextually_check_function_expression(&mut self, d: Decl, sig: SignatureId) {
+        if self.context_checked.contains(&d) {
+            return;
+        }
+        let contextual = self.contextual_signature(d);
+        if !self.context_checked.insert(d) {
+            return;
+        }
+        for p in self.signature(sig).parameters.clone() {
+            self.get_type_of_symbol(p);
+        }
+        let annotated = match self.kind(d) {
+            AstKind::Function(func) => func.return_type.is_some(),
+            AstKind::ArrowFunctionExpression(a) => a.return_type.is_some(),
+            _ => true,
+        };
+        if contextual.is_some() && !annotated && self.signature(sig).resolved_return.is_none() {
+            let r = self.inferred_return_type(sig);
+            self.signatures[sig.0 as usize].resolved_return.get_or_insert(r);
         }
     }
 
@@ -1039,7 +1111,7 @@ impl<'a> Checker<'a> {
                     }
                     other => {
                         if let Some(e) = other.as_expression() {
-                            self.check_expression_cached(d.file, e);
+                            self.check_expression(d.file, e);
                         }
                     }
                 }

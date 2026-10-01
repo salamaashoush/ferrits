@@ -34,6 +34,7 @@ mod libs;
 mod mapped;
 mod mapper;
 mod members;
+mod object_literal;
 mod ops;
 mod print;
 mod properties;

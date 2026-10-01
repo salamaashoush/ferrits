@@ -462,19 +462,19 @@ impl Checker<'_> {
             return r;
         }
         if !self.push_resolution(crate::checker::Resolving::Return(s)) {
-            // A return type that needs itself is `any`, as `tsc` reports it.
-            return self.any;
+            return self.error;
         }
-        let t = match (sig.target, sig.mapper) {
+        let mut t = match (sig.target, sig.mapper) {
             (Some(target), Some(m)) => {
                 let base = self.return_type_of_signature(target);
                 self.instantiate_type(base, Some(m))
             }
             _ => self.inferred_return_type(s),
         };
-        self.pop_resolution();
-        self.signatures[s.0 as usize].resolved_return = Some(t);
-        t
+        if !self.pop_resolution() {
+            t = self.any;
+        }
+        *self.signatures[s.0 as usize].resolved_return.get_or_insert(t)
     }
 }
 

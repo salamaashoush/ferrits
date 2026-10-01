@@ -105,7 +105,7 @@ impl<'a> Checker<'a> {
 
     /// `checkCrossProductUnion`: a template over unions whose product is too
     /// large is an error rather than a union of a hundred thousand strings.
-    fn check_cross_product_union(&self, types: &[TypeId]) -> bool {
+    pub(crate) fn check_cross_product_union(&self, types: &[TypeId]) -> bool {
         let size: usize = types
             .iter()
             .map(|t| match &self.ty(*t).data {
