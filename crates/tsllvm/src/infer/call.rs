@@ -6149,10 +6149,11 @@ impl<'a> Infer<'a> {
                 self.err(pf.span, format!("`{name}` is only on a class"));
                 return Ty::Error;
             };
+            // `this.#handler(c)` where `#handler` is a field holding a
+            // function: the field is read and called as any closure is.
             let Some(sig) = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned()
             else {
-                self.err(pf.span, format!("`{cls}` has no private method `{name}`"));
-                return Ty::Error;
+                return self.tc_value_call(c, hint);
             };
             let what = format!("`{cls}.{name}`");
             if c.arguments.len() < sig.min_args || c.arguments.len() > sig.params.len() {

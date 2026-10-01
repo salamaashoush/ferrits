@@ -815,16 +815,16 @@ impl<'a> Builder<'a> {
         // only from inside the class that declares it, so no subclass can
         // replace it and there is nothing to dispatch on.
         if let Expression::PrivateFieldExpression(pf) = &c.callee {
-            let (orv, ot, or_) = self.expr(&pf.object)?;
-            let recv = self.materialise(orv, ot.clone(), or_);
             let name = format!("#{}", pf.field.name);
-            let Ty::Class(cls) = ot.inner().clone() else {
+            let Ty::Class(cls) = self.node_ty(pf.object.node_id()).inner().clone() else {
                 return err(self.file, pf.span, format!("`{name}` is only on a class"));
             };
             let Some(sig) = self.a.classes.get(&cls).and_then(|ci| ci.methods.get(&name)).cloned()
             else {
-                return err(self.file, pf.span, format!("`{cls}` has no private method `{name}`"));
+                return self.value_call(c);
             };
+            let (orv, ot, or_) = self.expr(&pf.object)?;
+            let recv = self.materialise(orv, ot, or_);
             let mut args = vec![recv];
             args.extend(self.args_for(c, &sig)?);
             let rv = self.user_call(sig.ll_name.clone(), args, ty.clone(), repr);

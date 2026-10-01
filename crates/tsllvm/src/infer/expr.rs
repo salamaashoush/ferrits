@@ -1022,6 +1022,9 @@ impl<'a> Infer<'a> {
                     };
                 }
                 let obj = self.tc_expr(&p.object, None);
+                if let Some(t) = self.private_key(p).and_then(|k| self.narrowed.get(&k).cloned()) {
+                    return t;
+                }
                 self.tc_member_of(obj.inner().clone(), &name, p.span)
             }
             // A tagged template is an ordinary call: the strings are a constant
@@ -4564,12 +4567,14 @@ impl<'a> Infer<'a> {
             ),
             Expression::ThisExpression(_) => Some("this".into()),
             Expression::StaticMemberExpression(m) => self.member_key(m),
+            Expression::PrivateFieldExpression(p) => self.private_key(p),
             Expression::ParenthesizedExpression(p) => self.path_key(&p.expression),
             // `a?.b` names the same path `a.b` does. The `?.` is about what
             // happens when `a` is absent, not about which value is being
             // talked about, so a test on one narrows the other.
             Expression::ChainExpression(c) => match &c.expression {
                 ChainElement::StaticMemberExpression(m) => self.member_key(m),
+                ChainElement::PrivateFieldExpression(p) => self.private_key(p),
                 _ => None,
             },
             _ => None,
@@ -4624,6 +4629,11 @@ impl<'a> Infer<'a> {
         Some(format!("{base}.{}", m.property.name))
     }
 
+    pub(super) fn private_key(&self, p: &PrivateFieldExpression<'_>) -> Option<String> {
+        let base = self.path_key(&p.object)?;
+        Some(format!("{base}.#{}", p.field.name))
+    }
+
     /// A statement list, and the one place flow narrowing outlives the
     /// statement that produced it.
     ///
@@ -4662,6 +4672,11 @@ impl<'a> Infer<'a> {
                     self.clear_path(&k);
                 }
             }
+            AssignmentTarget::PrivateFieldExpression(p) => {
+                if let Some(k) = self.private_key(p) {
+                    self.clear_path(&k);
+                }
+            }
             _ => {}
         }
     }
@@ -4678,6 +4693,7 @@ impl<'a> Infer<'a> {
                 let base = self.path_key(&m.object)?;
                 Some(format!("{base}.{}", m.property.name))
             }
+            AssignmentTarget::PrivateFieldExpression(p) => self.private_key(p),
             _ => None,
         }
     }
@@ -5179,9 +5195,9 @@ impl<'a> Infer<'a> {
             return narrowed;
         }
         let (target, want_nonnull, remove) = match test {
-            Expression::Identifier(_) | Expression::StaticMemberExpression(_) => {
-                (test, true, Nullish::BOTH)
-            }
+            Expression::Identifier(_)
+            | Expression::StaticMemberExpression(_)
+            | Expression::PrivateFieldExpression(_) => (test, true, Nullish::BOTH),
             // `if (options?.make)` is true only where `options` is there and
             // `make` is, so the branch that took it has both: the path is the
             // one `options.make` names and the bases below narrow the chain.
@@ -5983,6 +5999,13 @@ impl<'a> Infer<'a> {
                 .unwrap_or(Ty::Num),
             Expression::ThisExpression(_) => {
                 self.this_sym.last().cloned().unwrap_or(Ty::Num)
+            }
+            Expression::PrivateFieldExpression(p) => {
+                let name = format!("#{}", p.field.name);
+                match self.path_ty(&p.object).inner() {
+                    Ty::Class(c) => self.class_path_member(c, &name).unwrap_or(Ty::Num),
+                    _ => Ty::Num,
+                }
             }
             Expression::StaticMemberExpression(m) => {
                 // A member is declared by whatever its base is here, which a
