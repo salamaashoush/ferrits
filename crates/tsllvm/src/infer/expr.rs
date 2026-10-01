@@ -1899,6 +1899,7 @@ impl<'a> Infer<'a> {
                 let mut fields: Vec<Field> = Vec::new();
                 let mut pending_methods: Vec<(String, &'a Function<'a>, Option<Ty>)> = Vec::new();
                 let mut spread_types: Vec<(usize, Ty)> = Vec::new();
+                let mut written_out: Vec<String> = Vec::new();
                 for (at_prop, prop) in o.properties.iter().enumerate() {
                     // `{ ...a, y: 2 }`. Every layout here is known at compile
                     // time, so a spread is the source's fields written out in
@@ -1977,6 +1978,7 @@ impl<'a> Infer<'a> {
                         );
                         continue;
                     }
+                    written_out.push(name.clone());
                     let fhint = want.as_ref().and_then(|w| w.field(&name)).map(|(_, f)| f.ty.clone());
                     // A method takes the object it is called on as `this`,
                     // which is the layout this literal is about to be, so
@@ -2070,6 +2072,20 @@ impl<'a> Infer<'a> {
                 // union: assignability takes it the rest of the way, and the
                 // narrower type is what a `const` should keep.
                 let target = want_shape.map(Ty::Shape);
+                // What a spread brings beyond the position's layout is not an
+                // excess property to `tsc`, which checks only the ones written
+                // out: `open({ ...options, log })` where `options` has more.
+                // The literal is then its own layout, and the assignment to
+                // the position is the structural one any wider value gets.
+                let spread_beyond = want.as_ref().is_some_and(|w| {
+                    let beyond: Vec<&Field> = fields.iter().filter(|g| w.field(&g.name).is_none()).collect();
+                    !beyond.is_empty() && beyond.iter().all(|g| !written_out.contains(&g.name))
+                });
+                if spread_beyond {
+                    let idx = self.intern_shape(fields);
+                    self.note_spread_variants(o.node_id(), idx, &variants);
+                    return Ty::Shape(idx);
+                }
                 if let (Some(w), Some(i)) = (&want, target.as_ref().or(hint.map(|h| h.inner()))) {
                     // Missing optional fields default to null, so the literal
                     // still has the declared layout. An `unknown` admits
