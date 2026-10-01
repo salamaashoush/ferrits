@@ -168,7 +168,7 @@ pub fn linux(ctx: &Ctx) -> Vec<Check> {
         }
         for u in &plan.units {
             let driver = if u.asm { "nasm" } else if u.cxx { "clang++" } else { "clang" };
-            let _ = write!(doc, "unit\t{}\t{driver}\t{}", u.kind, u.name);
+            let _ = write!(doc, "unit\t{}\t{driver}\t{}\t{}", u.kind, u.name, u.obj);
             for f in &u.flags {
                 doc.push('\t');
                 doc.push_str(&relative(f));

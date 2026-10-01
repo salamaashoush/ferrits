@@ -37,4 +37,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_codec_venc_encode", "double", &["ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_codec_venc_next", "double", &["ptr", "ptr"], Flag::NONE),
     rt("ts_codec_venc_take", "void", &["ptr", "ptr", "ptr"], Flag::NONE),
+    // `image_decode.c`: an `ImageDecoder`'s decoder.
+    rt("ts_image_decoder", "ptr", &["double", "double", "double", "double", "double"], Flag::NONE),
+    rt("ts_image_append", "void", &["ptr", "ptr", "double"], Flag::NONE),
+    rt("ts_image_metadata", "double", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_image_decode", "double", &["ptr", "double", "double", "ptr"], Flag::NONE),
+    rt("ts_image_take", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_image_reinitialize", "void", &["ptr", "double"], Flag::NONE),
+    rt("ts_image_clear", "void", &["ptr"], Flag::NONE),
 ];

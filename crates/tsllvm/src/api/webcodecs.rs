@@ -56,5 +56,17 @@ members! {
         fn videoEncodedNext(MediaValue, (Prim<F64>)) -> Num = Lower::Rt("ts_codec_venc_next", &[At(0), At(1)]);
         fn videoEncodedTake(MediaValue, (Prim<U8>), (Prim<U8>)) -> Void =
             Lower::Rt("ts_codec_venc_take", &[At(0), At(1), At(2)]);
+        // An `ImageDecoder`'s decoder: the MIME type's number, whether colour
+        // spaces are ignored, the animation option, and the desired size or
+        // 0 by 0. Null for a type with no decoder.
+        fn imageDecoder(Num, Num, Num, Num, Num) -> (Null<MediaValue>) =
+            Lower::Rt("ts_image_decoder", &[At(0), At(1), At(2), At(3), At(4)]);
+        fn imageAppend(MediaValue, (Prim<U8>), Num) -> Void = Lower::Rt("ts_image_append", &[At(0), At(1), At(2)]);
+        fn imageMetadata(MediaValue, (Prim<F64>)) -> Num = Lower::Rt("ts_image_metadata", &[At(0), At(1)]);
+        fn imageDecode(MediaValue, Num, Num, (Prim<F64>)) -> Num =
+            Lower::Rt("ts_image_decode", &[At(0), At(1), At(2), At(3)]);
+        fn imageTake(MediaValue) -> (Prim<U8>) = Lower::Rt("ts_image_take", &[At(0)]);
+        fn imageReinitialize(MediaValue, Num) -> Void = Lower::Rt("ts_image_reinitialize", &[At(0), At(1)]);
+        fn imageClear(MediaValue) -> Void = Lower::Rt("ts_image_clear", &[At(0)]);
     }
 }

@@ -7,6 +7,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "skcms.h"
+
 // The numbers `lib/@tsllvm/webcodecs/video_frame.ts` gives each member of
 // the standard's enums; nought is a member the frame does not know.
 enum {
@@ -35,5 +37,11 @@ bool tsi_color_is_target(const TsiColorSpace *cs, int target);
 // in RGBA order, converted from `cs` to `target`.
 void tsi_color_draw(const uint8_t *src, int src_stride, uint8_t *dst, int dst_stride, int w, int h, bool premul,
                     bool rgba, const TsiColorSpace *cs, int target);
+
+// `SkColorSpace::MakeRGB`: false for a transfer function skcms calls
+// invalid, and otherwise the space with a transfer function near sRGB's,
+// 2.2's or linear snapped to it, and near sRGB's gamut too to sRGB's.
+bool tsi_color_make_rgb(const skcms_TransferFunction *tf, const skcms_Matrix3x3 *gamut, skcms_TransferFunction *tf_out,
+                        skcms_Matrix3x3 *gamut_out);
 
 #endif

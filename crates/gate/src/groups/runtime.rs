@@ -32,6 +32,7 @@ pub const TEST_DEFINES: &[&str] = &["-DTS_STATS", "-DTS_RC_CHECK"];
 pub struct Unit {
     pub src: PathBuf,
     pub name: String,
+    pub obj: String,
     pub flags: Vec<String>,
     pub cxx: bool,
     pub asm: bool,
@@ -98,7 +99,7 @@ pub fn plan(defines: &[&str]) -> Plan {
     cflags.extend(defines.iter().map(|d| (*d).to_string()));
     let units = runtime_units(&cflags, "-O2", false, &[], false, false, &tc)
         .into_iter()
-        .map(|u| Unit { kind: u.kind(), src: u.src, name: u.name, flags: u.flags, cxx: u.cxx, asm: u.asm })
+        .map(|u| Unit { kind: u.kind(), src: u.src, name: u.name, obj: u.obj, flags: u.flags, cxx: u.cxx, asm: u.asm })
         .collect();
     Plan { runtime_dir: runtime_dir(), include: vendor_include(), cc: tc.cc, cxx: tc.cxx, units }
 }
@@ -210,7 +211,7 @@ fn compile_unit(ctx: &Ctx, plan: &Plan, u: &Unit, headers: u64) -> Result<PathBu
     {
         return Ok(p);
     }
-    let out = ctx.scratch.path(&format!("{}.o", u.name.replace('/', "_")));
+    let out = ctx.scratch.path(&u.obj);
     let mut cmd = if u.asm {
         // The assembler the compiler builds, from the runtime's root by the
         // unit's name, as the compiler runs it.

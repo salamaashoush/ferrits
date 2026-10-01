@@ -94,8 +94,8 @@ JOBS=$(nproc 2>/dev/null || echo 4)
 
 # The plan: `include` is the `-I` list, `meta` names the ICU data unit and
 # the defines the C tests are built with, and a `unit` line is its kind,
-# its driver, its path under `runtime/` and then the flags the compiler
-# gives it, one per field.
+# its driver, its path under `runtime/`, the object it makes and then the
+# flags the compiler gives it, one per field.
 INC=()
 ICU_DATA=""
 TEST_DEFINES=()
@@ -106,15 +106,15 @@ while IFS=$'\t' read -r -a f; do
   esac
 done < /src/runtime/tests/linux/stage/plan.tsv
 
-# One unit, with the flags the plan gave it. The object is named after the
-# path so the two `core` files ICU and this project both have stay apart.
+# One unit, with the flags the plan gave it. The object is the plan's, named
+# after the path so the two `core` files ICU and this project both have stay
+# apart, and a source compiled twice under other flags has one of each.
 # The runtime's own units are compiled twice, once as a program links them
 # and once with the test defines, because a program linked against
 # `TS_STATS` prints its allocation totals on exit.
 mkdir -p /tmp/objt
-compile() { # <kind> <driver> <name> <flags...>
-  local kind="$1" driver="$2" name="$3"; shift 3
-  local o="/tmp/obj/$(echo "$name" | tr '/' '_').o"
+compile() { # <kind> <driver> <name> <object> <flags...>
+  local kind="$1" driver="$2" name="$3" o="/tmp/obj/$4"; shift 4
   if [ "$driver" = nasm ]; then
     /tmp/nasm/nasm "$@" -o "$o" "runtime/$name" 2>"/tmp/obj/$(basename "$name").err" || return 1
     return 0
@@ -145,13 +145,13 @@ clang /tmp/nasm/*.o -o /tmp/nasm/nasm || { echo "FAIL  nasm did not build"; fail
 # with its first lines.
 while IFS=$'\t' read -r -a f; do
   [ "${f[0]}" = unit ] || continue
-  kind="${f[1]}"; driver="${f[2]}"; name="${f[3]}"; flags=("${f[@]:4}")
+  kind="${f[1]}"; driver="${f[2]}"; name="${f[3]}"; obj="${f[4]}"; flags=("${f[@]:5}")
   case "$kind" in
     boringssl|boringssl-asm|icu)
-      compile "$kind" "$driver" "$name" "${flags[@]}" &
+      compile "$kind" "$driver" "$name" "$obj" "${flags[@]}" &
       while [ "$(jobs -r | wc -l)" -ge "$JOBS" ]; do wait -n; done ;;
     *)
-      if ! compile "$kind" "$driver" "$name" "${flags[@]}"; then
+      if ! compile "$kind" "$driver" "$name" "$obj" "${flags[@]}"; then
         echo "FAIL  runtime/$name"; head -4 "/tmp/obj/$(basename "$name").err"; fail=1
       fi ;;
   esac

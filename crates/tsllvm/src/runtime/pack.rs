@@ -183,6 +183,7 @@ pub fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/opus/include").display()),
         format!("-I{}", dir.join("vendor/libyuv/include").display()),
         format!("-I{}", dir.join("vendor/skcms").display()),
+        format!("-I{}", dir.join("vendor/libjpeg-turbo/src").display()),
         // libvpx's, libaom's and dav1d's public headers, which the codec
         // units include; their private ones stay on their own units' path.
         format!("-I{}", dir.join("vendor/libvpx").display()),

@@ -45,6 +45,15 @@ impl Unit {
         }
     }
 
+    /// One source compiled a second time under other flags, as libjpeg-turbo
+    /// compiles its sample-precision sources at 12 and 16 bits beside 8: the
+    /// same name, and an object of its own.
+    pub fn variant(src: &Path, name: &str, tag: &str, flags: &[String]) -> Unit {
+        let mut unit = Unit::new(src, name, flags);
+        unit.obj = format!("{}.{tag}.o", name.replace('/', "_"));
+        unit
+    }
+
     /// Which of the six sets a unit belongs to, for a build of the runtime
     /// that is not this compiler's own: the C tests under `runtime/tests/`
     /// link the project's own units and take BoringSSL and ICU from the
@@ -610,6 +619,54 @@ pub fn runtime_units(
             units.push(Unit::new(&vendor_dir.join(name), name, &asm_flags));
         }
     }
+    // libjpeg-turbo as Chromium's `BUILD.gn` builds it for Blink's JPEG
+    // decoder: every exported name mangled to `chromium_jpeg_*`, so a system
+    // library a program also links is never the one called; the sources that
+    // depend on the sample precision compiled again at 12 and 16 bits, which
+    // the 8-bit core dispatches to by the file's precision; and the SIMD
+    // kernels, nasm's on x86-64 and Neon intrinsics on arm64, picked by the
+    // CPU at run time. The two wider builds carry no kernels, as Chromium's
+    // do not. The decompressor alone: Blink never compresses.
+    let jpeg_dir = super::pack::runtime_dir().join("vendor/libjpeg-turbo");
+    let jpeg_simd = x86_64 || aarch64;
+    let jpeg_flags = |bits: Option<&str>| -> Vec<String> {
+        [format!("-I{}", jpeg_dir.display()), format!("-I{}", jpeg_dir.join("src").display())]
+            .into_iter()
+            .chain(vendor_flags.iter().filter(|f| f.as_str() != "-DHAVE_CONFIG_H").cloned())
+            .chain(["-DMANGLE_JPEG_NAMES", "-DNO_GETENV", "-DNO_PUTENV", "-w"].map(String::from))
+            .chain(bits.map(|b| format!("-DBITS_IN_JSAMPLE={b}")))
+            .chain((bits.is_none() && jpeg_simd).then(|| "-DWITH_SIMD".to_string()))
+            .chain((bits.is_none() && aarch64).then(|| "-DNEON_INTRINSICS".to_string()))
+            .chain((bits.is_none() && x86_64).then(|| "-DUSE_CLZ_INTRINSIC".to_string()))
+            .collect()
+    };
+    let jpeg8 = jpeg_flags(None);
+    for name in JPEG_UNITS {
+        units.push(Unit::new(&vendor_dir.join(name), name, &jpeg8));
+    }
+    for (bits, list) in [("12", &JPEG_UNITS_12[..]), ("16", &JPEG_UNITS_16[..])] {
+        let flags = jpeg_flags(Some(bits));
+        for name in list {
+            units.push(Unit::variant(&vendor_dir.join(name), name, bits, &flags));
+        }
+    }
+    if x86_64 {
+        units.push(Unit::new(&vendor_dir.join(JPEG_X86_64_SIMD), JPEG_X86_64_SIMD, &jpeg8));
+        let asm_flags: Vec<String> = ["-DPIC", "-felf64", "-D__x86_64__", "-DELF"]
+            .map(String::from)
+            .into_iter()
+            .chain(["simd/nasm", "simd/x86_64"].iter().map(|d| format!("-I{}/", jpeg_dir.join(d).display())))
+            .collect();
+        for name in JPEG_X86_64_ASM {
+            units.push(Unit::new(&vendor_dir.join(name), name, &asm_flags));
+        }
+    }
+    if aarch64 {
+        let neon: Vec<String> = jpeg8.iter().cloned().chain([format!("-I{}", jpeg_dir.join("simd/arm").display())]).collect();
+        for name in JPEG_ARM64 {
+            units.push(Unit::new(&vendor_dir.join(name), name, &neon));
+        }
+    }
     // `cxxshim.cc` is the one unit that must not be bitcode. Its
     // `__throw_out_of_range_fmt` is weak so that libstdc++'s real one wins
     // wherever `ada` puts that library on the line, and weak resolution
@@ -854,6 +911,10 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("h264_parse.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("h264_decode.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("vaapi.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("image_decode.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("image_jpeg.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("image_color.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("image_png.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("video_convert.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
 ];
 
@@ -930,6 +991,7 @@ pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "ws_web.c", "dom.c", "dom_api
 pub const WASM_ABSENT_VENDOR: &[&str] = &[
     "vendor/raylib/", "vendor/raygui/", "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/",
     "vendor/libyuv/", "vendor/skcms/", "vendor/libvpx/", "vendor/dav1d/", "vendor/libaom/", "vendor/openh264/",
+    "vendor/libjpeg-turbo/",
 ];
 
 /// The ones a browser build leaves out too: a page has no terminal, and Web
@@ -937,7 +999,7 @@ pub const WASM_ABSENT_VENDOR: &[&str] = &[
 /// does not carry.
 pub const BROWSER_ABSENT_VENDOR: &[&str] = &[
     "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/", "vendor/libyuv/", "vendor/skcms/",
-    "vendor/libvpx/", "vendor/dav1d/", "vendor/libaom/", "vendor/openh264/",
+    "vendor/libvpx/", "vendor/dav1d/", "vendor/libaom/", "vendor/openh264/", "vendor/libjpeg-turbo/",
 ];
 
 /// The two that only the socket units read.
@@ -961,7 +1023,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 121] = [
+pub const RUNTIME_UNITS: [&str; 125] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -982,6 +1044,8 @@ pub const RUNTIME_UNITS: [&str; 121] = [
     // H.264 decoded on the machine's own decoder: Chrome's `H264Parser`,
     // its `H264Decoder` and the VA-API delegate that drives the hardware.
     "h264_parse.c", "h264_decode.c", "vaapi.c",
+    // `ImageDecoder`: Blink's `ImageDecoderCore` and each format's decoder.
+    "image_decode.c", "image_color.c", "image_jpeg.c", "image_png.c",
     // `media::SincResampler`, which `decodeAudioData` and the Opus encoder
     // both resample through.
     "sinc.c",
@@ -1477,6 +1541,127 @@ pub const AOM_ARM64_SVE: [&str; 5] = [
 pub const AOM_ARM64_SVE2: [&str; 1] = [
     "vendor/libaom/av1/common/arm/convolve_sve2.c",
 ];
+
+/// libjpeg-turbo's decompressor at eight bits a sample, which is Blink's.
+pub const JPEG_UNITS: [&str; 31] = [
+    "vendor/libjpeg-turbo/src/jcomapi.c",
+    "vendor/libjpeg-turbo/src/jdapimin.c",
+    "vendor/libjpeg-turbo/src/jdapistd.c",
+    "vendor/libjpeg-turbo/src/jdatasrc.c",
+    "vendor/libjpeg-turbo/src/jdcoefct.c",
+    "vendor/libjpeg-turbo/src/jdcolor.c",
+    "vendor/libjpeg-turbo/src/jddctmgr.c",
+    "vendor/libjpeg-turbo/src/jddiffct.c",
+    "vendor/libjpeg-turbo/src/jdhuff.c",
+    "vendor/libjpeg-turbo/src/jdicc.c",
+    "vendor/libjpeg-turbo/src/jdinput.c",
+    "vendor/libjpeg-turbo/src/jdlhuff.c",
+    "vendor/libjpeg-turbo/src/jdlossls.c",
+    "vendor/libjpeg-turbo/src/jdmainct.c",
+    "vendor/libjpeg-turbo/src/jdmarker.c",
+    "vendor/libjpeg-turbo/src/jdmaster.c",
+    "vendor/libjpeg-turbo/src/jdmerge.c",
+    "vendor/libjpeg-turbo/src/jdphuff.c",
+    "vendor/libjpeg-turbo/src/jdpostct.c",
+    "vendor/libjpeg-turbo/src/jdsample.c",
+    "vendor/libjpeg-turbo/src/jdtrans.c",
+    "vendor/libjpeg-turbo/src/jerror.c",
+    "vendor/libjpeg-turbo/src/jidctflt.c",
+    "vendor/libjpeg-turbo/src/jidctfst.c",
+    "vendor/libjpeg-turbo/src/jidctint.c",
+    "vendor/libjpeg-turbo/src/jidctred.c",
+    "vendor/libjpeg-turbo/src/jmemmgr.c",
+    "vendor/libjpeg-turbo/src/jmemnobs.c",
+    "vendor/libjpeg-turbo/src/jquant1.c",
+    "vendor/libjpeg-turbo/src/jquant2.c",
+    "vendor/libjpeg-turbo/src/jutils.c",
+];
+
+/// The sources compiled again at twelve bits a sample.
+pub const JPEG_UNITS_12: [&str; 17] = [
+    "vendor/libjpeg-turbo/src/jdapistd.c",
+    "vendor/libjpeg-turbo/src/jdcoefct.c",
+    "vendor/libjpeg-turbo/src/jdcolor.c",
+    "vendor/libjpeg-turbo/src/jddctmgr.c",
+    "vendor/libjpeg-turbo/src/jddiffct.c",
+    "vendor/libjpeg-turbo/src/jdlossls.c",
+    "vendor/libjpeg-turbo/src/jdmainct.c",
+    "vendor/libjpeg-turbo/src/jdmerge.c",
+    "vendor/libjpeg-turbo/src/jdpostct.c",
+    "vendor/libjpeg-turbo/src/jdsample.c",
+    "vendor/libjpeg-turbo/src/jidctflt.c",
+    "vendor/libjpeg-turbo/src/jidctfst.c",
+    "vendor/libjpeg-turbo/src/jidctint.c",
+    "vendor/libjpeg-turbo/src/jidctred.c",
+    "vendor/libjpeg-turbo/src/jquant1.c",
+    "vendor/libjpeg-turbo/src/jquant2.c",
+    "vendor/libjpeg-turbo/src/jutils.c",
+];
+
+/// And at sixteen.
+pub const JPEG_UNITS_16: [&str; 8] = [
+    "vendor/libjpeg-turbo/src/jdapistd.c",
+    "vendor/libjpeg-turbo/src/jdcolor.c",
+    "vendor/libjpeg-turbo/src/jddiffct.c",
+    "vendor/libjpeg-turbo/src/jdlossls.c",
+    "vendor/libjpeg-turbo/src/jdmainct.c",
+    "vendor/libjpeg-turbo/src/jdpostct.c",
+    "vendor/libjpeg-turbo/src/jdsample.c",
+    "vendor/libjpeg-turbo/src/jutils.c",
+];
+
+/// The x86-64 kernels, nasm's syntax.
+pub const JPEG_X86_64_ASM: [&str; 27] = [
+    "vendor/libjpeg-turbo/simd/x86_64/jccolor-avx2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jccolor-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jcgray-avx2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jcgray-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jchuff-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jcphuff-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jcsample-avx2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jcsample-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jdcolor-avx2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jdcolor-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jdmerge-avx2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jdmerge-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jdsample-avx2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jdsample-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jfdctflt-sse.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jfdctfst-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jfdctint-avx2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jfdctint-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jidctflt-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jidctfst-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jidctint-avx2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jidctint-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jidctred-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jquantf-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jquanti-avx2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jquanti-sse2.asm",
+    "vendor/libjpeg-turbo/simd/x86_64/jsimdcpu.asm",
+];
+
+/// The arm64 kernels, Neon intrinsics.
+pub const JPEG_ARM64: [&str; 15] = [
+    "vendor/libjpeg-turbo/simd/arm/aarch64/jchuff-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/aarch64/jsimd.c",
+    "vendor/libjpeg-turbo/simd/arm/jccolor-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jcgray-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jcphuff-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jcsample-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jdcolor-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jdmerge-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jdsample-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jfdctfst-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jfdctint-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jidctfst-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jidctint-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jidctred-neon.c",
+    "vendor/libjpeg-turbo/simd/arm/jquanti-neon.c",
+];
+
+/// The dispatch between the x86-64 kernels, which is C.
+pub const JPEG_X86_64_SIMD: &str = "vendor/libjpeg-turbo/simd/x86_64/jsimd.c";
 
 /// OpenH264's encoder, its preprocessing and what they share.
 pub const OPENH264_UNITS: [&str; 65] = [

@@ -96,6 +96,16 @@ static void make_rgb(const skcms_TransferFunction *tf, const skcms_Matrix3x3 *ga
   }
 }
 
+bool tsi_color_make_rgb(const skcms_TransferFunction *tf, const skcms_Matrix3x3 *gamut, skcms_TransferFunction *tf_out,
+                        skcms_Matrix3x3 *gamut_out) {
+  if (skcms_TransferFunction_getType(tf) == skcms_TFType_Invalid) return false;
+  Space space;
+  make_rgb(tf, gamut, &space);
+  *tf_out = space.tf;
+  *gamut_out = space.to_xyz;
+  return true;
+}
+
 // `VideoFrame::CompatRGBColorSpace` then `gfx::ColorSpace::ToSkColorSpace`.
 // A space with any member unknown is sRGB, and BT.601's primaries and
 // transfer are read as BT.709's and sRGB's.

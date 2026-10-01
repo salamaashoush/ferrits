@@ -31,6 +31,8 @@ export type {
   EncodedVideoChunkInit,
   EncodedVideoChunkType,
 } from "./chunk.ts";
+export { ImageDecoder, ImageTrack, ImageTrackList } from "./image_decoder.ts";
+export type { ImageBufferSource, ImageDecodeOptions, ImageDecodeResult, ImageDecoderInit } from "./image_decoder.ts";
 export { VideoColorSpace } from "./color_space.ts";
 export type {
   VideoColorPrimaries,

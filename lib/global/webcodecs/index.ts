@@ -7,8 +7,8 @@
 // a specifier, one implementation spelt twice.
 
 export {
-  AudioData, AudioDecoder, AudioEncoder, EncodedAudioChunk, EncodedVideoChunk, VideoColorSpace, VideoDecoder,
-  VideoEncoder, VideoFrame,
+  AudioData, AudioDecoder, AudioEncoder, EncodedAudioChunk, EncodedVideoChunk, ImageDecoder, ImageTrack,
+  ImageTrackList, VideoColorSpace, VideoDecoder, VideoEncoder, VideoFrame,
 } from "tsllvm:webcodecs";
 
 export type {
@@ -71,4 +71,8 @@ export type {
   VideoEncoderEncodeOptionsForVp9,
   VideoEncoderInit,
   VideoEncoderSupport,
+  ImageBufferSource,
+  ImageDecodeOptions,
+  ImageDecodeResult,
+  ImageDecoderInit,
 } from "tsllvm:webcodecs";
