@@ -91,8 +91,9 @@ members! {
         // One operation under two names, which is what node's are: either
         // name clears either kind, and clearing one that has already fired is
         // a no-op rather than an error.
-        fn clearTimeout(Timeout) -> Void = Lower::Rt("ts_clear_timeout", &[At(0)]);
-        fn clearInterval(Timeout) -> Void = Lower::Rt("ts_clear_timeout", &[At(0)]);
+        // `undefined` clears nothing, which is what a handle not set yet is.
+        fn clearTimeout((Opt<Timeout>)) -> Void = Lower::Rt("ts_clear_timeout", &[At(0)]);
+        fn clearInterval((Opt<Timeout>)) -> Void = Lower::Rt("ts_clear_timeout", &[At(0)]);
         // The check phase, which is a queue of its own rather than a timer
         // with no delay: what the name is for is running after the poll and
         // before the next batch of timers, and a timer would be ordered

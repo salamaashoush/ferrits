@@ -6671,6 +6671,14 @@ impl<'a> Infer<'a> {
                 if let Some(t) = self.query_value(id, q.span) {
                     return t;
                 }
+                // `typeof setTimeout`, a function on the global object, whose
+                // type is the line the table declares it with.
+                if self.sym_of(id).is_none()
+                    && let Some(entry) = crate::api::find("", &name)
+                    && !entry.is_property
+                {
+                    return self.api_query_type(entry, q.span);
+                }
                 self.err(q.span, format!("`typeof {name}` names nothing this file declares"));
                 Ty::Error
             }
