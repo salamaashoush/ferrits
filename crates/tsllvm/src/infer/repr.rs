@@ -462,6 +462,19 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Every instance of a generic function declared inside a body, each
+    /// under the scope it was typed in.
+    pub(super) fn rp_local_instances(&mut self) {
+        for (file, scope, f) in self.local_instance_fns.clone() {
+            let (save_file, save_scope) = (self.file, self.scope);
+            self.file = file;
+            self.scope = scope;
+            self.rp_function(f);
+            self.scope = save_scope;
+            self.file = save_file;
+        }
+    }
+
     /// Every instantiation of a generic class, each under the scope its bodies
     /// were typed in.
     ///

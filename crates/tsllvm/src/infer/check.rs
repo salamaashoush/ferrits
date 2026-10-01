@@ -1984,12 +1984,18 @@ impl<'a> Infer<'a> {
                     return;
                 };
                 let Some(sym) = self.binding_sym(id) else { return };
+                if f.type_parameters.is_some() {
+                    self.local_generics.insert(sym, (self.file, f));
+                }
                 if !self.a.var_ty.contains_key(&sym) {
-                    let params = self.param_types(&f.params);
-                    let ret = match &f.return_type {
-                        Some(a) => self.resolve(&a.type_annotation),
-                        None => Ty::Void,
-                    };
+                    let (params, ret) = self.in_own_type_params(f.type_parameters.as_deref(), |me| {
+                        let params = me.param_types(&f.params);
+                        let ret = match &f.return_type {
+                            Some(a) => me.resolve(&a.type_annotation),
+                            None => Ty::Void,
+                        };
+                        (params, ret)
+                    });
                     let t = self.with_expando(sym, Ty::Fn(Box::new(crate::ty::FnTy::new(params, ret))));
                     self.a.var_ty.insert(sym, t);
                 }

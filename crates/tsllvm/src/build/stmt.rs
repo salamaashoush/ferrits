@@ -73,6 +73,27 @@ impl<'a> Builder<'a> {
                 let v = self.materialise(rv, ty, repr);
                 let dest = if boxed { Place::Cell(local) } else { Place::Local(local) };
                 self.emit(StmtKind::Assign(dest, RValue::Use(v)));
+                // A generic one has a body per set of type arguments its calls
+                // gave it, each typed under a scope of its own. They capture
+                // what the declaration captures, so each is called with the
+                // environment of the closure just made rather than a closure
+                // of its own: a call inside another closure reaches it through
+                // the one binding it captured.
+                let instances = self.a.local_instances.get(&(self.scope, sym)).cloned().unwrap_or_default();
+                let declared = self.a.lambdas.get(&(self.scope, f.node_id())).map(|l| (l.captures.clone(), l.captures_this.is_some(), l.captures_arguments));
+                for s in instances {
+                    let instance = self.a.lambdas.get(&(s, f.node_id())).map(|l| (l.captures.clone(), l.captures_this.is_some(), l.captures_arguments));
+                    if instance != declared {
+                        return err(self.file, f.span, format!(
+                            "an instance of `{}` captures what its declaration does not, so it cannot share its environment",
+                            id.name
+                        ));
+                    }
+                    let outer = std::mem::replace(&mut self.scope, s);
+                    let built = self.lambda(f.node_id(), &f.params, LamBody::Block(fb), f.span);
+                    self.scope = outer;
+                    built?;
+                }
                 Ok(())
             }
             Statement::ExpressionStatement(e) => {

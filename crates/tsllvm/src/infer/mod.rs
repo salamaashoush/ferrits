@@ -1693,6 +1693,16 @@ pub enum ValueProducer {
     Generator,
 }
 
+/// A call to one instance of a generic function declared inside a body.
+#[derive(Clone)]
+pub struct LocalCall {
+    /// The scope the instance was typed in.
+    pub scope: u32,
+    /// The function's own node, which with the scope names its lambda.
+    pub node: NodeId,
+    pub sig: crate::ty::FnTy,
+}
+
 #[derive(Default)]
 pub struct Analysis {
     pub ty: HashMap<NodeId, Ty>,
@@ -2090,6 +2100,16 @@ pub struct Analysis {
     /// argument keep the type the annotation gives it where the identity's
     /// own instance could only answer `unknown` for an `any`.
     pub identity_calls: HashSet<(u32, NodeId)>,
+    /// A call to a generic function declared inside a body, by the scope it
+    /// was typed in and its node: the scope the instance it names was typed
+    /// in, and that instance's signature. Each set of type arguments is the
+    /// function's body typed again under a scope of its own, the way a
+    /// generic function's is, and a closure of its own made where the
+    /// function is declared.
+    pub local_calls: HashMap<(u32, NodeId), LocalCall>,
+    /// The instance scopes of each such function, by the scope its
+    /// declaration was typed in and its binding.
+    pub local_instances: HashMap<(u32, SymbolId), Vec<u32>>,
     pub class_base_signatures: HashMap<String, crate::ty::FnTy>,
     /// The wider layouts a slot of each layout may be holding: every pair the
     /// relation licensed by the prefix rule, keyed by the narrower one and
@@ -3605,6 +3625,17 @@ pub struct Infer<'a> {
     /// What each `yield` hands over, collected while a generator that did not
     /// say is read for it.
     yield_probe: Option<Vec<Ty>>,
+    /// Every generic function declared inside a body, by its binding.
+    local_generics: HashMap<SymbolId, (FileId, &'a Function<'a>)>,
+    /// Each one's instances, by the scope the call was typed in, the binding
+    /// and the type arguments: the instance's scope and signature.
+    local_generic_instances: HashMap<(u32, SymbolId, Vec<Ty>), (u32, crate::ty::FnTy)>,
+    /// The scope each instance's declaration was typed in, by the
+    /// instance's scope and the binding.
+    local_generic_owner: HashMap<(u32, SymbolId), u32>,
+    /// Each instance's body, the file it is in and its scope, for the passes
+    /// that walk bodies after typing.
+    local_instance_fns: Vec<(FileId, u32, &'a Function<'a>)>,
     /// Each file's flow graph, built the first time a read in it asks.
     flows: Vec<Option<std::rc::Rc<flow::Graph<'a>>>>,
     /// What each file's flow nodes write and read, worked out once per file.
@@ -3927,6 +3958,10 @@ fn typed<'a>(
         return_collect: None,
         yield_ty: None,
         yield_probe: None,
+        local_generics: HashMap::default(),
+        local_generic_instances: HashMap::default(),
+        local_generic_owner: HashMap::default(),
+        local_instance_fns: Vec::new(),
         flows: Vec::new(),
         flow_facts: Vec::new(),
         flow_refs: flow::Refs::default(),
@@ -4344,6 +4379,7 @@ fn analyze_once<'a>(
             // walked under the scope it was typed in, so two of them may hold
             // a number differently: which one they are is what decides it.
             inf.rp_fn_instances();
+            inf.rp_local_instances();
             inf.rp_ext_instances();
             inf.rp_class_instances();
             inf.rp_method_instances();
@@ -4358,6 +4394,7 @@ fn analyze_once<'a>(
     inf.begin_repr_round();
     inf.each_file(|inf, p| inf.repr_pass(p));
     inf.rp_fn_instances();
+    inf.rp_local_instances();
     inf.rp_ext_instances();
     inf.rp_class_instances();
     inf.rp_method_instances();

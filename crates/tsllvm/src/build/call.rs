@@ -730,6 +730,19 @@ impl<'a> Builder<'a> {
             return Ok(self.convert(rv, t, r, &ty, repr));
         }
 
+        // One instance of a generic function declared in a body: its own
+        // body, with the environment of the closure the declaration made.
+        if let Some(call) = self.a.local_calls.get(&(self.scope, node)).cloned()
+            && let Some(lam) = self.a.lambdas.get(&(call.scope, call.node))
+        {
+            let func = lam.ll_name.trim_start_matches('@').to_string();
+            let (rv, t, r) = self.expr(&c.callee)?;
+            let held = self.materialise(rv, t, r);
+            let (args, count) = self.closure_args(c, &call.sig)?;
+            let rv = self.closure_call_n(Callee::Lambda { func, closure: held }, args, count, call.sig.ret.clone(), Repr::F64);
+            return Ok(self.convert(rv, call.sig.ret.clone(), Repr::F64, &ty, repr));
+        }
+
         if self.a.static_alias_calls.contains(&(self.scope, node))
             && let Some(key) = self.a.call_target.get(&(self.scope, node))
             && let Some(sig) = self.a.fns.get(key).cloned()
@@ -956,6 +969,7 @@ impl<'a> Builder<'a> {
         if let Some(result) = self.direct_dynamic_call(c, &Ty::Unknown)? {
             return Ok(result);
         }
+
         let callee = self.node_ty(c.callee.node_id());
         if matches!(callee.inner(), Ty::Sum(_)) && self.fn_sum(&callee).is_some() {
             let (rv, t, r) = self.expr(&c.callee)?;

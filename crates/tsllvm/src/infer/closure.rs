@@ -910,3 +910,100 @@ impl<'a> Infer<'a> {
         Ty::Fn(Box::new(fty))
     }
 }
+
+impl<'a> Infer<'a> {
+    /// A call to a generic function declared inside a body.
+    ///
+    /// `tsc` reads its type parameters off each call. The body here is typed
+    /// again per set of them under a scope of its own, as a generic
+    /// function's is, and the builder makes a closure per instance where the
+    /// function is declared, so what a call answers is the instance's result
+    /// rather than the bound its declaration was erased to:
+    /// `again(name, () => view(name))` is a `Promise<View>`, not a
+    /// `Promise<unknown>`.
+    pub(super) fn tc_local_generic_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        sym: SymbolId,
+        file: FileId,
+        f: &'a Function<'a>,
+        hint: Option<&Ty>,
+    ) -> Ty {
+        let (Some(ps), Some(body)) = (f.type_parameters.as_deref(), &f.body) else {
+            return self.tc_value_call(c, hint);
+        };
+        let params = super::decl::type_params_of(ps);
+        let written: Vec<&'a TSType<'a>> = match &c.type_arguments {
+            Some(a) => a.params.iter().collect(),
+            None => Vec::new(),
+        };
+        let name = f.id.as_ref().map(|i| i.name.to_string()).unwrap_or_default();
+        let Some(args) = self.read_type_args(
+            c.span,
+            &name,
+            &params,
+            file,
+            &written,
+            Decl {
+                params: &f.params.items,
+                rest: f.params.rest.as_ref().and_then(|r| super::generic::rest_type(r)),
+                ret: f.return_type.as_ref().map(|a| &a.type_annotation),
+                on_value: false,
+            },
+            &c.arguments,
+            hint,
+        ) else {
+            return self.tc_value_call(c, hint);
+        };
+        let targs: Vec<Ty> = params.iter().map(|p| args.get(&p.name).cloned().unwrap_or(Ty::Unknown)).collect();
+        // Keyed by the scope the declaration was typed in: a call from inside
+        // one of its own instances is a call to the same set of instances.
+        let declared = self.local_generic_owner.get(&(self.scope, sym)).copied().unwrap_or(self.scope);
+        let at = (declared, sym, targs);
+        let (scope, ft) = match self.local_generic_instances.get(&at) {
+            Some(known) => known.clone(),
+            None => {
+                let outer = self.scope;
+                let declared_in = declared;
+                let scope = self.fresh_scope();
+                self.scope = scope;
+                self.type_params.push(args);
+                // Registered at what its declaration says before the body is
+                // typed, so a call to itself inside it finds this instance
+                // rather than making another.
+                let declared_sig = {
+                    let params = self.param_types(&f.params);
+                    let ret = match &f.return_type {
+                        Some(a) => self.resolve(&a.type_annotation),
+                        None => Ty::Unknown,
+                    };
+                    crate::ty::FnTy::new(params, ret)
+                };
+                self.local_generic_instances.insert(at.clone(), (scope, declared_sig));
+                self.local_generic_owner.insert((scope, sym), declared_in);
+                let t = self.tc_lambda(
+                    f.node_id(),
+                    &f.params,
+                    LamBody::Block(body),
+                    f.return_type.as_deref(),
+                    f.r#async,
+                    None,
+                    GenericSyntax::Fn(f).function_kind(),
+                    None,
+                );
+                self.type_params.pop();
+                self.scope = outer;
+                let Ty::Fn(ft) = t else { return Ty::Error };
+                let ft = *ft;
+                self.local_generic_instances.insert(at, (scope, ft.clone()));
+                self.a.local_instances.entry((declared_in, sym)).or_default().push(scope);
+                self.local_instance_fns.push((self.file, scope, f));
+                (scope, ft)
+            }
+        };
+        self.a.local_calls.insert((self.scope, c.node_id()), super::LocalCall { scope, node: f.node_id(), sig: ft.clone() });
+        self.tc_expr(&c.callee, None);
+        self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, "this function");
+        ft.ret.clone()
+    }
+}

@@ -6412,6 +6412,11 @@ impl<'a> Infer<'a> {
                     return sg.ret;
                 }
             }
+            if let Some(sym) = self.sym_of(id)
+                && let Some((file, f)) = self.local_generics.get(&sym).copied()
+            {
+                return self.tc_local_generic_call(c, sym, file, f, hint);
+            }
             let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
             // A generic function has no signature yet: which one this call
             // wants is decided from what it was given, and the body it names
@@ -6641,7 +6646,7 @@ impl<'a> Infer<'a> {
     /// closure in a variable, a field holding one, the answer of another call,
     /// or a `const` a module exported. It is the last thing `tc_call` tries
     /// and the first thing a module member reaching for one needs.
-    fn tc_value_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
+    pub(super) fn tc_value_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
         let callee = self.tc_expr(&c.callee, None);
         if callee == Ty::Any {
             let function = crate::ty::FnTy::any_fn();
