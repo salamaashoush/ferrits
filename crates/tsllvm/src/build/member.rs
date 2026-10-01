@@ -827,6 +827,9 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         let (o, ot, _or) = recv;
+        if let Ty::Module(dep) = ot.inner() {
+            return self.module_property(*dep, prop, span, node);
+        }
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
         // A literal type is its primitive at run time, so every surface below
@@ -1433,7 +1436,7 @@ impl<'a> Builder<'a> {
         // *type* rather than its syntax, because the case this exists for is
         // `get<T, K extends keyof T>(o, k)`, where the index is a parameter
         // and the literal is what this instantiation settled `K` on.
-        if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Fn(_)) {
+        if matches!(ot.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Fn(_) | Ty::Module(_)) {
             if let Some(crate::infer::IndexKey::Set(names)) = self.a.index_plan(self.scope, index.node_id()).cloned() {
                 let (rv, kt, kr) = self.expr(index)?;
                 let key = self.materialise(rv, kt, kr);

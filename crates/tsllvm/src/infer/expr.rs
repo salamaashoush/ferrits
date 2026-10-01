@@ -728,8 +728,7 @@ impl<'a> Infer<'a> {
                     && !indexed
                     && !crate::ty::reads_unknown_slots(&got, &want)
                     && got != want
-                    && !(got.is_num() && want.is_num())
-                    && !(got.is_str() && want.is_str())
+                    && !literal_narrowing(&got, &want)
                     && !self.compatible(&got, &want)
                     && !(matches!(got.inner(), Ty::Iface(_)) && self.compatible(&want, &got))
                     && !self.rebrand(&got, &want)
@@ -3912,6 +3911,25 @@ impl<'a> Infer<'a> {
                 return joined.opt();
             }
         }
+        // `process[to]` with `to: "stdout" | "stderr"`: each member the key
+        // may name, which the builder reads by comparing the key.
+        if let Ty::Module(dep) = obj.inner().clone() {
+            let (k, named) = self.keyed_name(&m.expression);
+            if let Some(name) = named {
+                return self.module_member_ty(dep, &name, m.span, m.node_id());
+            }
+            if let Ty::StrSet(names) = k.inner().clone() {
+                self.record_index_key(m.expression.node_id(), IndexKey::Set(names.clone()));
+                let mut members = UnionParts::default();
+                for name in names {
+                    let ty = self.module_member_ty(dep, &name, m.span, m.node_id());
+                    self.collect_member(ty, &mut members);
+                }
+                return self.assemble_union(m.span, members);
+            }
+            self.err(m.span, format!("indexing `{}` needs a key known here, found `{}`", self.a.show(&obj), self.a.show(&k)));
+            return Ty::Error;
+        }
         // `o[k]` where `k` is a key known at compile time: the same field a
         // dot would have named. This is what makes
         // `get<T, K extends keyof T>(o: T, k: K): T[K]` answer one field's
@@ -5189,5 +5207,29 @@ pub fn class_constructed(sig: &crate::ty::FnTy) -> Option<String> {
     match &sig.ret {
         Ty::Class(c) if sig.construct => Some(c.clone()),
         _ => None,
+    }
+}
+
+/// Whether `want` is `got` with a primitive narrowed to literals of it, at
+/// any depth: `string | undefined` as `"sha1" | "sha512" | undefined`,
+/// `Record<string, string>` as `Record<string, PeerKind>`. A literal is held
+/// as its primitive is, so the assertion reads the same bits, which is the
+/// part of `tsc`'s comparability that needs no conversion. An absence taken
+/// off inside a container is not in it: `Promise<T | undefined>` as
+/// `Promise<T>` would read an `undefined` as a `T` where node throws.
+fn literal_narrowing(got: &Ty, want: &Ty) -> bool {
+    if got == want {
+        return true;
+    }
+    match (got, want) {
+        (g, w) if g.is_str() && w.is_str() => true,
+        (g, w) if g.is_num() && w.is_num() => true,
+        (g, w) if g.is_bool() && w.is_bool() => true,
+        (Ty::Opt(g, gn), Ty::Opt(w, wn)) => gn == wn && literal_narrowing(g, w),
+        (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) | (Ty::Promise(g), Ty::Promise(w)) => {
+            literal_narrowing(g, w)
+        }
+        (Ty::Map(gk, gv), Ty::Map(wk, wv)) => literal_narrowing(gk, wk) && literal_narrowing(gv, wv),
+        _ => false,
     }
 }
