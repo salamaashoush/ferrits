@@ -133,6 +133,8 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     fn fields_of(&self, shape: u32) -> Vec<Field> {
         self.inf.a.shapes[shape as usize].fields.clone()
     }
+    fn tagged_members(&self, t: &Ty) -> Option<Vec<Ty>> { self.inf.a.tagged_members(t) }
+    fn show(&self, t: &Ty) -> String { self.inf.a.show(t).to_string() }
     fn keys_of(&self, shape: u32) -> Vec<String> {
         self.inf.a.shapes[shape as usize].keys.clone()
     }

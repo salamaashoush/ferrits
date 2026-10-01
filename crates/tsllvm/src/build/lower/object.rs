@@ -202,6 +202,13 @@ impl<'a> Builder<'a> {
         };
         let (rv, at, ar) = self.expr(arg)?;
         let o = self.materialise(rv, at.clone(), ar);
+        let (o, at) = match at.inner() {
+            Ty::Sum(_) if self.a.tagged_members(at.inner()).is_some_and(|ms| crate::api::object::open_object(&ms)) => {
+                let of = at.inner().clone();
+                (self.open_record(o, &of, c.span)?, Ty::Dict(Box::new(Ty::Unknown)))
+            }
+            _ => (o, at),
+        };
         // Array indices precede other strings in a record, unlike a Map.
         if let Ty::Dict(v) = at.inner() {
             let v = (**v).clone();
@@ -1199,6 +1206,63 @@ impl<'a> Builder<'a> {
             FieldOwner::Class(c) => self.a.classes.get(c.as_str()).map(|ci| ci.fields.clone()),
             _ => None,
         }
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// An object-narrowed `unknown` as the record of `unknown` it reads as: a
+    /// record as itself, a described box as the record of its layout's
+    /// fields, through the box's type id the way the JSON writer reads one.
+    fn open_record(&mut self, o: Operand, of: &Ty, span: Span) -> R<Operand> {
+        let record = Ty::Dict(Box::new(Ty::Unknown));
+        let out = self.temp(record.clone(), Repr::F64);
+        let done = self.fresh();
+        let members = self.a.tagged_members(of).unwrap_or_default();
+        let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+        let mut arms = Vec::new();
+        let mut plan = Vec::new();
+        for m in &members {
+            let Some((_, t)) = self.a.slot_of(of, m) else { continue };
+            let b = self.fresh();
+            arms.push((Const::Int(i64::from(t)), b));
+            plan.push((b, m.clone()));
+        }
+        let default = self.fresh();
+        self.terminate(Term::Switch { scrutinee: tag, arms, default });
+        for (b, m) in plan {
+            self.start(b);
+            if m == Ty::Described {
+                let desc = self.desc_tag(of);
+                let boxed: Vec<Ty> = self.a.described.iter().filter(|t| matches!(t, Ty::Shape(_))).cloned().collect();
+                for ty in boxed {
+                    let test = RValue::DescIs { value: o.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag: desc };
+                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                    let (found, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond, then: found, else_: next });
+                    self.start(found);
+                    let raw = RValue::SumGet { value: o.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
+                    let (rv, _, _) = self.convert(raw, ty.clone(), Repr::F64, &record, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(done));
+                    self.start(next);
+                }
+                let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                self.terminate(Term::Unreachable);
+            } else {
+                let rv = self.sum_get(of, &m, o.clone());
+                let (rv, _, _) = self.convert(rv, m.clone(), Repr::F64, &record, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(done));
+            }
+        }
+        self.start(default);
+        let _ = span;
+        let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        self.start(done);
+        Ok(Operand::Copy(Place::Local(out)))
     }
 }
 

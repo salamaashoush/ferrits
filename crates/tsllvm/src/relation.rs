@@ -228,6 +228,11 @@ impl TypeRelation<'_> {
                             || (*want == Ty::Unknown
                                 && crate::ty::unknown_member_for(m)
                                     .is_some_and(|u| ys.contains(&u)))
+                            // `object` names the described box whether or not
+                            // anything was put in one; an `unknown` has the
+                            // tag only where something was, and where nothing
+                            // was no value carries it.
+                            || (*m == Ty::Described && *want == Ty::Unknown && self.a.described.is_empty())
                             || self.member_widens(got, want, m, &ys)
                     }),
                     _ => false,

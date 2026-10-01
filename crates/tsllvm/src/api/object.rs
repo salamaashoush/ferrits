@@ -191,7 +191,7 @@ fn shape_of(r: &dyn Ret, what: &str) -> Result<Vec<crate::infer::Field>, String>
         return Err(format!("`Object.{what}` needs an argument"));
     };
     let Ty::Shape(i) = t.inner() else {
-        return Err(format!("`Object.{what}` needs an object, got `{t}`"));
+        return Err(format!("`Object.{what}` needs an object, got `{}`", r.show(t)));
     };
     Ok(r.fields_of(*i))
 }
@@ -216,6 +216,9 @@ fn one_field_ty(r: &dyn Ret, what: &str) -> Result<Ty, String> {
     if let Some(v) = dict_value(r) {
         return Ok(v);
     }
+    if open_arg(r) {
+        return Ok(Ty::Unknown);
+    }
     // A function's own properties are whatever a program set on it, which is
     // `tsc`'s `any` too.
     if matches!(r.args().first().map(Ty::inner), Some(Ty::Fn(_))) {
@@ -238,7 +241,7 @@ fn has_own_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         // A `Map` is not an object with those keys as properties, and node
         // answers `false` for every one of them. Refusing says so; answering
         // would be the wrong half of a divergence nobody would look for.
-        Some(t) => Err(format!("`Object.hasOwn` needs an object, got `{t}`")),
+        Some(t) => Err(format!("`Object.hasOwn` needs an object, got `{}`", r.show(t))),
         None => Err("`Object.hasOwn` needs an object and a property name".into()),
     }
 }
@@ -288,7 +291,22 @@ fn bind_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Fn(Box::new(out)))
 }
 
+/// An `unknown` narrowed to an object, or an `object`, without its arrays:
+/// a record or a described box, each read as a record of `unknown`.
+pub fn open_object(members: &[Ty]) -> bool {
+    !members.is_empty()
+        && members.iter().all(|m| matches!(m, Ty::Described) || matches!(m, Ty::Dict(v) if **v == Ty::Unknown))
+}
+
+fn open_arg(r: &dyn Ret) -> bool {
+    let Some(t) = r.args().first() else { return false };
+    matches!(t.inner(), Ty::Sum(_)) && r.tagged_members(t.inner()).is_some_and(|ms| open_object(&ms))
+}
+
 fn keys_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    if open_arg(r) {
+        return Ok(Ty::Array(Box::new(Ty::Str)));
+    }
     let class = if let Some(Ty::Class(name)) = r.args().first().map(Ty::inner).cloned() {
         if r.has_class(&name) {
             r.observe_class_properties(&name);
@@ -430,7 +448,7 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Ok(Ty::Dict(v.clone()));
     }
     let Ty::Array(e) = t.inner() else {
-        return Err(format!("`Object.fromEntries` needs an array of pairs, got `{t}`"));
+        return Err(format!("`Object.fromEntries` needs an array of pairs, got `{}`", r.show(t)));
     };
     // A pair written as an array literal with nothing to say it is a tuple is
     // an array of what its two elements join to, which is what `tsc` reads
@@ -440,10 +458,10 @@ fn from_entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Ok(Ty::Dict(both.clone()));
     }
     let Ty::Tuple(pair) = e.inner() else {
-        return Err(format!("`Object.fromEntries` needs an array of pairs, got `{t}`"));
+        return Err(format!("`Object.fromEntries` needs an array of pairs, got `{}`", r.show(t)));
     };
     let [k, v] = pair.as_slice() else {
-        return Err(format!("`Object.fromEntries` needs an array of pairs, got `{t}`"));
+        return Err(format!("`Object.fromEntries` needs an array of pairs, got `{}`", r.show(t)));
     };
     if !matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
         return Err(format!("`Object.fromEntries` needs string keys, got `{k}`"));

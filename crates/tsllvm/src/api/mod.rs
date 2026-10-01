@@ -242,6 +242,12 @@ pub trait Ret {
     fn written_opt(&self, n: usize, key: &str) -> Option<String>;
     /// The fields of a structural layout. `Object.entries` is why this exists.
     fn fields_of(&self, shape: u32) -> Vec<crate::infer::Field>;
+    /// The members of a tagged value, which `Object.keys` over an `unknown`
+    /// narrowed to an object reads to know it holds a record or a box.
+    fn tagged_members(&self, _t: &Ty) -> Option<Vec<Ty>> { None }
+    /// A type as a message names it, with the program's own names for its
+    /// layouts and unions rather than their numbers.
+    fn show(&self, t: &Ty) -> String { t.to_string() }
     fn uses_view(&self, _shape: u32) -> bool { false }
     fn require_dynamic_prototypes(&self) {}
     /// Check a conversion required by the runtime representation, recording
