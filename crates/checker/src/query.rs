@@ -14,6 +14,18 @@ impl Checker<'_> {
     pub fn type_at_node(&mut self, f: FileId, node: NodeId) -> Option<TypeId> {
         self.check_source_file(f);
         let d = Decl { file: f, node };
+        let parent = self.sem(f).nodes().parent_id(node);
+        // `getRegularTypeOfExpression`: the right side of a property access
+        // is the access.
+        let at = match self.sem(f).nodes().kind(parent) {
+            AstKind::StaticMemberExpression(m) if m.property.node_id() == node => Decl { file: f, node: parent },
+            AstKind::PrivateFieldExpression(m) if m.field.node_id() == node => Decl { file: f, node: parent },
+            _ => d,
+        };
+        if let Some(e) = self.expressions.get(&at).copied() {
+            let t = self.get_type_of_expression(f, e);
+            return Some(self.get_regular_type(t));
+        }
         match self.kind(d) {
             AstKind::BindingIdentifier(id) => {
                 let s = self.binding_symbol(f, id)?;

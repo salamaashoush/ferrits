@@ -82,6 +82,8 @@ pub struct Checker<'a> {
     pub(crate) resolving: Vec<Resolving>,
     /// Types resolved from type syntax, by the node they were written at.
     pub(crate) node_types: FxHashMap<Decl, TypeId>,
+    /// Every expression checked, by its node, for `getTypeOfNode`.
+    pub(crate) expressions: FxHashMap<Decl, &'a oxc_ast::ast::Expression<'a>>,
     pub(crate) signature_of: FxHashMap<Decl, SignatureId>,
     literals: FxHashMap<Literal, TypeId>,
     unions: FxHashMap<UnionKey, TypeId>,
@@ -167,6 +169,7 @@ impl<'a> Checker<'a> {
             resolved: FxHashMap::default(),
             resolving: Vec::new(),
             node_types: FxHashMap::default(),
+            expressions: FxHashMap::default(),
             signature_of: FxHashMap::default(),
             literals: FxHashMap::default(),
             unions: FxHashMap::default(),

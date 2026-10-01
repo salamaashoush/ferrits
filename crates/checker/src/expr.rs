@@ -83,6 +83,7 @@ impl<'a> Checker<'a> {
 
     pub fn check_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
         self.instantiation_count = 0;
+        self.expressions.insert(Self::decl(f, e.node_id()), e);
         match e {
             Expression::StringLiteral(s) => self.fresh_literal(Literal::Str(s.value.to_string())),
             Expression::NumericLiteral(n) => self.fresh_literal(Literal::num(n.value)),

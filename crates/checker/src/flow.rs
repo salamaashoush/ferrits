@@ -2252,11 +2252,13 @@ impl<'a> Checker<'a> {
 
     /// `getTypeOfExpression`: a type for flow analysis, cached across one
     /// loop's analysis where computing it needed flow analysis itself.
+    /// `getTypeOfExpression`: an expression's type computed afresh, kept
+    /// only where control flow analysis went into it.
     pub(crate) fn get_type_of_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
-        let key = Self::decl(f, e.node_id());
-        if let Some(t) = self.node_types.get(&key) {
-            return *t;
+        if let Some(t) = self.get_quick_type_of_expression(f, e) {
+            return t;
         }
+        let key = Self::decl(f, e.node_id());
         if let Some(t) = self.flow.type_cache.as_ref().and_then(|c| c.get(&key)) {
             return *t;
         }
@@ -2264,6 +2266,96 @@ impl<'a> Checker<'a> {
         let t = self.check_expression(f, e);
         if self.flow.invocation_count != start {
             self.flow.type_cache.get_or_insert_with(FxHashMap::default).insert(key, t);
+        }
+        t
+    }
+
+    /// `getQuickTypeOfExpression`: a type that needs no flow analysis and
+    /// no look at the arguments.
+    fn get_quick_type_of_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> Option<TypeId> {
+        let expr = e.without_parentheses();
+        match expr {
+            Expression::AwaitExpression(a) => {
+                let t = self.get_quick_type_of_expression(f, &a.argument)?;
+                Some(self.get_awaited_type(t))
+            }
+            Expression::CallExpression(c)
+                if !matches!(c.callee, Expression::Super(_)) && !self.is_symbol_or_symbol_for_call(f, c) && !c.optional && !self.is_optional_chain_node(f, c.node_id()) =>
+            {
+                let callee = self.check_non_null_expression(f, &c.callee);
+                self.return_type_of_single_non_generic_signature(callee, false)
+            }
+            Expression::NewExpression(n) => {
+                let callee = self.check_non_null_expression(f, &n.callee);
+                self.return_type_of_single_non_generic_signature(callee, true)
+            }
+            Expression::TSAsExpression(a) if !is_const_type_reference(&a.type_annotation) => Some(self.get_type_from_type_node(f, &a.type_annotation)),
+            Expression::TSTypeAssertion(a) if !is_const_type_reference(&a.type_annotation) => Some(self.get_type_from_type_node(f, &a.type_annotation)),
+            _ if matches!(
+                e,
+                Expression::StringLiteral(_)
+                    | Expression::NumericLiteral(_)
+                    | Expression::BigIntLiteral(_)
+                    | Expression::BooleanLiteral(_)
+                    | Expression::NullLiteral(_)
+                    | Expression::RegExpLiteral(_)
+                    | Expression::TemplateLiteral(_)
+            ) && !matches!(e, Expression::TemplateLiteral(t) if !t.expressions.is_empty()) =>
+            {
+                Some(self.check_expression(f, e))
+            }
+            _ => None,
+        }
+    }
+
+    /// `isSymbolOrSymbolForCall`: `Symbol()` and `Symbol.for()`.
+    fn is_symbol_or_symbol_for_call(&mut self, f: FileId, c: &'a CallExpression<'a>) -> bool {
+        let callee = c.callee.without_parentheses();
+        let left = match callee {
+            Expression::Identifier(id) if id.name == "Symbol" => callee,
+            Expression::StaticMemberExpression(m) if m.property.name == "for" => m.object.without_parentheses(),
+            _ => return false,
+        };
+        let Expression::Identifier(id) = left else { return false };
+        if id.name != "Symbol" {
+            return false;
+        }
+        self.resolve_reference(f, id).is_some_and(|s| self.global_symbol("Symbol") == Some(s))
+    }
+
+    /// `getReturnTypeOfSingleNonGenericSignature`.
+    fn return_type_of_single_non_generic_signature(&mut self, t: TypeId, construct: bool) -> Option<TypeId> {
+        if !self.flags(t).intersects(TypeFlags::OBJECT) {
+            return None;
+        }
+        let r = self.resolve_structured_type_members(t);
+        let s = match (construct, r.call_signatures.as_slice(), r.construct_signatures.as_slice()) {
+            (false, [s], []) | (true, [], [s]) => *s,
+            _ => return None,
+        };
+        if !self.signature(s).type_parameters.is_empty() {
+            return None;
+        }
+        Some(self.return_type_of_signature(s))
+    }
+
+    /// `checkNonNullExpression`.
+    pub(crate) fn check_non_null_expression(&mut self, f: FileId, e: &'a Expression<'a>) -> TypeId {
+        let t = self.check_expression(f, e);
+        self.check_non_null_type(t)
+    }
+
+    /// `checkNonNullType`, without the report.
+    pub(crate) fn check_non_null_type(&mut self, t: TypeId) -> TypeId {
+        if self.flags(t).intersects(TypeFlags::UNKNOWN) {
+            return self.error;
+        }
+        if self.get_type_facts(t, TypeFacts::IS_UNDEFINED_OR_NULL).intersects(TypeFacts::IS_UNDEFINED_OR_NULL) {
+            let n = self.get_non_nullable_type(t);
+            if self.flags(n).intersects(TypeFlags::NULLABLE | TypeFlags::NEVER) {
+                return self.error;
+            }
+            return n;
         }
         t
     }
@@ -3139,4 +3231,9 @@ fn literal_text(k: AstKind<'_>) -> String {
         AstKind::TemplateLiteral(t) => t.quasis.iter().map(|q| q.value.cooked.map(|c| c.to_string()).unwrap_or_default()).collect(),
         _ => String::new(),
     }
+}
+
+/// `isConstTypeReference`: `as const`.
+pub(crate) fn is_const_type_reference(t: &TSType<'_>) -> bool {
+    matches!(t, TSType::TSTypeReference(r) if matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name == "const"))
 }
