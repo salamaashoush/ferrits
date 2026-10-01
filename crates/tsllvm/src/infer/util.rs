@@ -348,10 +348,14 @@ impl<'a> Infer<'a> {
 
     pub(super) fn set_ty(&mut self, node: NodeId, t: Ty) -> Ty {
         let t = self.a.viewed_ty(&t);
-        if self.scope == 0 {
-            self.a.ty.insert(node, t.clone());
+        let prev = if self.scope == 0 {
+            self.a.ty.insert(node, t.clone())
         } else {
-            self.a.scoped_ty.insert((self.scope, node), t.clone());
+            self.a.scoped_ty.insert((self.scope, node), t.clone())
+        };
+        // What a flow walk read off this node is stale once it changes.
+        if prev.is_some_and(|p| p != t) {
+            self.flow_epoch += 1;
         }
         t
     }

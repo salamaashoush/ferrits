@@ -51,6 +51,7 @@ use fill::Empty;
 mod expando;
 mod keylog;
 pub mod probe;
+pub mod flow;
 
 // The pass files are where these live now; the crate has always named them
 // `infer::x`, so the module tree is not what callers see.
@@ -3615,6 +3616,23 @@ pub struct Infer<'a> {
     yield_probe: Option<Vec<Ty>>,
     /// Flow-narrowed types, keyed by a canonical access path.
     narrowed: Narrowed,
+    /// Each file's flow graph, built the first time a read in it asks.
+    flows: Vec<Option<std::rc::Rc<flow::Graph<'a>>>>,
+    /// What each flow node writes and reads, by file and node, worked out
+    /// once rather than at every read whose walk passes the node; the
+    /// bindings every test in a file reads; and the ids the two are in.
+    flow_facts: Vec<Vec<Option<std::rc::Rc<flow::Facts>>>>,
+    flow_file_reads: HashMap<FileId, std::rc::Rc<HashSet<u32>>>,
+    flow_root_ids: HashMap<String, u32>,
+    /// What a reference held at a join, by file, node, scope, reference and
+    /// declared type, for the walks of later reads that pass the same join.
+    /// Valid while `flow_epoch` is what it was when the entry was made, which
+    /// is until a node's recorded type changes.
+    flow_cache: HashMap<flow::CacheKey, (u64, Option<Ty>)>,
+    flow_epoch: u64,
+    /// `TSLLVM_FLOW_SHADOW`: every read the narrowing map answers is asked
+    /// of the flow graph too, and where the two differ it is printed.
+    flow_shadow: bool,
     /// `const ok = x !== undefined && ...`: a test held in a `const`, which
     /// narrows where the name is tested as it would have where it was written.
     condition_aliases: HashMap<SymbolId, (FileId, &'a Expression<'a>)>,
@@ -3915,6 +3933,13 @@ fn typed<'a>(
         yield_ty: None,
         yield_probe: None,
         narrowed: Narrowed::default(),
+        flows: Vec::new(),
+        flow_facts: Vec::new(),
+        flow_file_reads: HashMap::default(),
+        flow_root_ids: HashMap::default(),
+        flow_cache: HashMap::default(),
+        flow_epoch: 0,
+        flow_shadow: std::env::var_os("TSLLVM_FLOW_SHADOW").is_some(),
         condition_aliases: HashMap::default(),
         unify_nested: 0,
         recording: false,

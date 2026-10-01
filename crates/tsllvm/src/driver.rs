@@ -1517,7 +1517,7 @@ fn napi_link(graph: &loader::Graph<'_>) -> Vec<String> {
     out
 }
 
-fn line_col(src: &str, offset: usize) -> (usize, usize) {
+pub(crate) fn line_col(src: &str, offset: usize) -> (usize, usize) {
     let mut line = 1;
     let mut col = 1;
     for (i, ch) in src.char_indices() {

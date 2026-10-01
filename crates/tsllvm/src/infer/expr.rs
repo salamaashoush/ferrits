@@ -277,7 +277,37 @@ impl<'a> Infer<'a> {
         // came out a `string[]` and then did not fit.
         let refined = hint.and_then(|h| self.member_hint(e, h));
         let t = self.tc_expr_inner(e, refined.as_ref().or(hint));
+        if self.flow_shadow {
+            self.shadow_flow(e, &t);
+        }
         self.set_ty(id, t)
+    }
+
+    fn shadow_flow(&mut self, e: &'a Expression<'a>, got: &Ty) {
+        if self.quiet {
+            return;
+        }
+        let Expression::Identifier(id) = e else { return };
+        let Some(s) = self.sym_of(id) else { return };
+        let Some(declared) = self.var_ty_of(s).cloned() else { return };
+        let key = format!("v{}", s.index());
+        if !self.narrowed.contains_key(&key) && *got != declared {
+            return;
+        }
+        let Some(new) = self.flow_ty(e, &declared) else { return };
+        let (line, col) = crate::driver::line_col(self.graph.unit(self.file).source, id.span.start as usize);
+        if new == *got {
+            eprintln!("FLOWSAME");
+        } else {
+            eprintln!(
+                "FLOWDIFF {}:{line}:{col} {} old={} new={} declared={}",
+                self.graph.unit(self.file).display(),
+                id.name,
+                self.a.show(got),
+                self.a.show(&new),
+                self.a.show(&declared)
+            );
+        }
     }
 
     /// Whether an optional link on this chain can stop it before the end.
@@ -766,8 +796,14 @@ impl<'a> Infer<'a> {
                     if let Some(t) = self.scope_port(id, s) {
                         return t;
                     }
-                    if let Some(t) = self.narrowed.get(&format!("v{}", s.index())) {
-                        return t.clone();
+                    // What the binding holds here, read off the flow graph:
+                    // its declared type, narrowed by every test and store on
+                    // the paths into this read.
+                    if let Some(declared) = self.var_ty_of(s).cloned()
+                        && let Some(t) = self.flow_ty(e, &declared)
+                        && t != declared
+                    {
+                        return t;
                     }
                     if let Some(t) = self.destructured_ty(s) {
                         return t;
@@ -2457,6 +2493,9 @@ impl<'a> Infer<'a> {
                 // A runtime value asked whether it is a program's class over
                 // that value, which is what a listener handed an `Event` asks.
                 other if Self::native_of(&self.a, &target).is_some_and(|n| n == *other) => {}
+                // A nullable object narrowed to its absence, which answers
+                // false the way the null half of `T | null` does.
+                Ty::Null | Ty::Undef => {}
                 other => {
                     let shown = self.a.show(other);
                     self.err(
