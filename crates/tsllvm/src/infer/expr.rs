@@ -277,37 +277,7 @@ impl<'a> Infer<'a> {
         // came out a `string[]` and then did not fit.
         let refined = hint.and_then(|h| self.member_hint(e, h));
         let t = self.tc_expr_inner(e, refined.as_ref().or(hint));
-        if self.flow_shadow {
-            self.shadow_flow(e, &t);
-        }
         self.set_ty(id, t)
-    }
-
-    fn shadow_flow(&mut self, e: &'a Expression<'a>, got: &Ty) {
-        if self.quiet {
-            return;
-        }
-        let Expression::Identifier(id) = e else { return };
-        let Some(s) = self.sym_of(id) else { return };
-        let Some(declared) = self.var_ty_of(s).cloned() else { return };
-        let key = format!("v{}", s.index());
-        if !self.narrowed.contains_key(&key) && *got != declared {
-            return;
-        }
-        let Some(new) = self.flow_ty(e, &declared) else { return };
-        let (line, col) = crate::driver::line_col(self.graph.unit(self.file).source, id.span.start as usize);
-        if new == *got {
-            eprintln!("FLOWSAME");
-        } else {
-            eprintln!(
-                "FLOWDIFF {}:{line}:{col} {} old={} new={} declared={}",
-                self.graph.unit(self.file).display(),
-                id.name,
-                self.a.show(got),
-                self.a.show(&new),
-                self.a.show(&declared)
-            );
-        }
     }
 
     /// Whether an optional link on this chain can stop it before the end.
@@ -805,7 +775,7 @@ impl<'a> Infer<'a> {
                     {
                         return t;
                     }
-                    if let Some(t) = self.destructured_ty(s) {
+                    if let Some(t) = self.destructured_ty(s, e) {
                         return t;
                     }
                     if let Some((module, member)) = self.a.imports.get(&s).cloned() {
@@ -1058,10 +1028,8 @@ impl<'a> Infer<'a> {
                     };
                 }
                 let obj = self.tc_expr(&p.object, None);
-                if let Some(t) = self.private_key(p).and_then(|k| self.narrowed.get(&k).cloned()) {
-                    return t;
-                }
-                self.tc_member_of(obj.inner().clone(), &name, p.span)
+                let t = self.tc_member_of(obj.inner().clone(), &name, p.span);
+                self.flow_ty(e, &t).unwrap_or(t)
             }
             // A tagged template is an ordinary call: the strings are a constant
             // this compiler knows, so the only arguments that survive to run
@@ -1089,7 +1057,6 @@ impl<'a> Infer<'a> {
                 if u.operator == UnaryOperator::Delete
                     && let Some((sym, name)) = self.deleted_off_local(&u.argument)
                 {
-                    self.clear_path(&format!("v{}.{}", sym.index(), name));
                     self.deleted.entry(sym).or_default().insert(name);
                     return Ty::Bool;
                 }
@@ -1160,9 +1127,6 @@ impl<'a> Infer<'a> {
                                 "`delete` is only defined on a declared property here",
                             ),
                         }
-                        if let Some(key) = self.path_key(&u.argument) {
-                            self.clear_path(&key);
-                        }
                         Ty::Bool
                     }
                 }
@@ -1206,17 +1170,7 @@ impl<'a> Infer<'a> {
                     LogicalOperator::And => lt.clone(),
                     _ => lt.inner().clone(),
                 };
-                // The right operand is only reached when the left decided
-                // it, so it is typed knowing that: `s && s.length` reaches the
-                // property because `s` was truthy, and `a ?? b` reaches `b`
-                // because `a` was not there.
-                let saved = match l.operator {
-                    LogicalOperator::And => self.narrow(&l.left, true),
-                    LogicalOperator::Or => self.narrow(&l.left, false),
-                    LogicalOperator::Coalesce => Vec::new(),
-                };
                 let rt = self.tc_expr(&l.right, Some(&narrowed));
-                self.unnarrow(saved);
                 // A refused left contributes no half to the answer. It was
                 // reported where it was written, and `a ?? 0` over one is the
                 // `0` rather than the refusal carried on into whatever reads
@@ -1296,7 +1250,6 @@ impl<'a> Infer<'a> {
                     return self.tc_expr(taken, hint);
                 }
                 self.tc_cond(&c.test);
-                let saved = self.narrow(&c.test, true);
                 // An arm that is an empty list says nothing about what it
                 // holds, and the other arm is what a reader reads it from:
                 // `cond ? [] : [x]` is a list of whatever `x` is. So the arm
@@ -1306,18 +1259,15 @@ impl<'a> Infer<'a> {
                 if empty_first {
                     let alt = self.tc_expr(&c.alternate, None);
                     a = self.tc_expr(&c.consequent, Some(&alt));
-                    self.unnarrow(saved);
                     b = alt;
                     return if self.compatible(&a, &b) { b } else { self.either(c.span, &a, &b) };
                 }
                 let a = self.tc_expr(&c.consequent, hint);
-                self.unnarrow(saved);
                 if hint.is_none()
                     && let Some(joined) = self.joined_literal_arms(c, &a)
                 {
                     return joined;
                 }
-                let saved = self.narrow(&c.test, false);
                 // Both arms answer to the same context, so the second is typed
                 // against the hint rather than against the first arm wherever
                 // literal types are in play. Otherwise the first arm has
@@ -1338,7 +1288,6 @@ impl<'a> Infer<'a> {
                 // `ok ? undefined : { version: (v) => v }` as a `View | undefined`.
                 let after_absent = hint.filter(|_| matches!(a, Ty::Undef | Ty::Null));
                 let b = self.tc_expr(&c.alternate, after_absent.or(lit_hint).or(Some(&a)));
-                self.unnarrow(saved);
                 if let Some(j) = join_str_lits(&a, &b) {
                     return j;
                 }
@@ -1431,29 +1380,12 @@ impl<'a> Infer<'a> {
                         {
                             self.check(a.right.span(), &target, &Ty::Unknown);
                         }
-                        // A store is what a path holds from here on, which is
-                        // the same kind of fact a test proves and is recorded
-                        // the same way. It is what makes a variable given a
-                        // value on the branch where it had none readable after
-                        // the branch rejoins.
                         // The expression is worth what was stored, which `tsc`
                         // types as the right side: `set(k, (v = f()))` hands
                         // over a `string` where `v` may also be absent.
                         let present = target.inner();
                         let worth = (target.is_opt() && !got.is_opt() && got.widen_lits() == *present)
                             .then(|| present.clone());
-                        match self.assign_key(&a.left) {
-                            Some(key) => {
-                                self.clear_path(&key);
-                                // An `any` stored into a declared type leaves
-                                // the path at what it was declared, which is
-                                // `tsc`'s rule: `later = JSON.parse(text)` read
-                                // `later.n` off an `unknown` afterwards.
-                                let held = if *got.inner() == Ty::Unknown && *target.inner() != Ty::Unknown { target.clone() } else { got };
-                                self.narrowed.insert(key, held);
-                            }
-                            None => self.clear_target(&a.left),
-                        }
                         if let Some(worth) = worth {
                             return worth;
                         }
@@ -1498,7 +1430,6 @@ impl<'a> Infer<'a> {
                                     a.operator.as_str()),
                             );
                         }
-                        self.clear_target(&a.left);
                     }
                     // `a ??= b` stores only when the test fails, and the
                     // value it produces is whatever the target holds after.
@@ -1519,22 +1450,7 @@ impl<'a> Infer<'a> {
                                     && !self.a.unchecked.contains(&m.node_id())
                                     && matches!(self.ty_at_opt(m.object.node_id()).as_ref().map(Ty::inner),
                                         Some(Ty::Array(_) | Ty::TypedArray(_))));
-                        // `a &&= b` reads `b` only where `a` was truthy, so
-                        // `n &&= n + 1` on a `number | null` adds to a number:
-                        // the right side is typed under that, as the right of
-                        // `a && b` is.
-                        let key = self.assign_key(&a.left);
-                        let truthy = (a.operator == AssignmentOperator::LogicalAnd && target.is_opt())
-                            .then(|| key.clone())
-                            .flatten()
-                            .map(|k| { let prev = self.narrowed.insert(k.clone(), target.inner().clone()); (k, prev) });
                         let got = self.tc_expr(&a.right, Some(&want));
-                        if let Some((k, prev)) = truthy {
-                            match prev {
-                                Some(t) => { self.narrowed.insert(k, t); }
-                                None => { self.narrowed.remove(&k); }
-                            }
-                        }
                         // What is stored has to fit the target as declared:
                         // `text ??= await read()` where `read` may answer
                         // nothing leaves `text` possibly absent, which is a
@@ -1544,24 +1460,9 @@ impl<'a> Infer<'a> {
                             && target.is_opt();
                         if stored_may_be_absent {
                             self.check(a.right.span(), &got, &target);
-                            self.clear_target(&a.left);
                             return target;
                         }
                         self.check(a.right.span(), &got, &want);
-                        self.clear_target(&a.left);
-                        // What the path holds afterwards, which is `tsc`'s
-                        // narrowing by assignment: `??=` and `||=` leave what
-                        // was there with its absence taken out, or what was
-                        // stored, so a store that cannot be absent leaves a
-                        // value that cannot be either.
-                        if a.operator != AssignmentOperator::LogicalAnd
-                            && target.is_opt()
-                            && !got.is_opt()
-                            && !matches!(got.inner(), Ty::Null | Ty::Undef | Ty::Void | Ty::Unknown | Ty::Error)
-                            && let Some(key) = key
-                        {
-                            self.narrowed.insert(key, target.inner().clone());
-                        }
                         return if past_end && !want.is_opt() { want.opt() } else { want };
                     }
                 }
@@ -1580,13 +1481,16 @@ impl<'a> Infer<'a> {
             }
             Expression::CallExpression(c) => self.tc_call(c, hint),
             Expression::NewExpression(n) => self.tc_new(n, hint),
-            Expression::StaticMemberExpression(m) => self.tc_static_member(m),
+            // A member read is its declared type, read off the object as the
+            // object is here, narrowed by the tests and stores on the path to
+            // the read.
+            Expression::StaticMemberExpression(m) => {
+                let t = self.tc_static_member(m);
+                self.flow_ty(e, &t).unwrap_or(t)
+            }
             Expression::ComputedMemberExpression(m) => {
                 let t = self.tc_computed_member(m, e.node_id());
-                match self.element_key(m).and_then(|k| self.narrowed.get(&k).cloned()) {
-                    Some(n) => n,
-                    None => t,
-                }
+                self.flow_ty(e, &t).unwrap_or(t)
             }
             Expression::ArrayExpression(a) => {
                 if self.tuple_context == Some(a.node_id()) && a.elements.iter().all(|element| element.as_expression().is_some()) {
@@ -2248,9 +2152,7 @@ impl<'a> Infer<'a> {
             && l.operator == LogicalOperator::And
         {
             self.tc_expr(&l.left, None);
-            let saved = self.narrow(&l.left, true);
             let b = self.tc_expr(&l.right, None);
-            self.unnarrow(saved);
             return (b, true);
         }
         let t = self.tc_expr(arg, None);
@@ -2280,9 +2182,7 @@ impl<'a> Infer<'a> {
         };
         let Ty::Shape(ai) = a.inner() else { return None };
         let quiet = std::mem::replace(&mut self.quiet, true);
-        let saved = self.narrow(&c.test, false);
         let b = self.tc_expr(&c.alternate, None);
-        self.unnarrow(saved);
         self.quiet = quiet;
         let Ty::Shape(bi) = b.inner() else { return None };
         let (left, right) = (self.a.shapes[*ai as usize].clone(), self.a.shapes[*bi as usize].clone());
@@ -2301,9 +2201,7 @@ impl<'a> Infer<'a> {
                 // typing the second against the first refused the value the
                 // program wrote for being the other arm's type.
                 (Some(_), Some(_)) => {
-                    let saved = self.narrow(&c.test, false);
                     let b = self.tc_expr(&c.alternate, None);
-                    self.unnarrow(saved);
                     return Some(self.either(c.span, a, &b));
                 }
                 (Some(t), None) | (None, Some(t)) => Field { optional: true, name: f.name.clone(), ty: t.opt(), repr: Repr::F64 },
@@ -2312,14 +2210,10 @@ impl<'a> Infer<'a> {
             fields.push(field);
         }
         let joined = Ty::Shape(self.intern_shape(fields));
-        let saved = self.narrow(&c.test, true);
         let got = self.tc_expr(&c.consequent, Some(&joined));
         self.check(c.consequent.span(), &got, &joined);
-        self.unnarrow(saved);
-        let saved = self.narrow(&c.test, false);
         let got = self.tc_expr(&c.alternate, Some(&joined));
         self.check(c.alternate.span(), &got, &joined);
-        self.unnarrow(saved);
         Some(joined)
     }
 
@@ -2879,9 +2773,6 @@ impl<'a> Infer<'a> {
                             };
                             let target = self.tc_ident_target(&pi.binding);
                             self.check(pi.span, &part, &target);
-                            if let Some(s) = self.sym_of(&pi.binding) {
-                                self.clear_path(&format!("v{}", s.index()));
-                            }
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp) => {
                             let Some(name) = prop_name(&pp.name).filter(|_| !pp.computed) else {
@@ -2913,7 +2804,6 @@ impl<'a> Infer<'a> {
             simple => {
                 let target = self.tc_target(simple);
                 self.check(simple.span(), &ty, &target);
-                self.clear_target(simple);
             }
         }
     }
@@ -3528,7 +3418,7 @@ impl<'a> Infer<'a> {
     /// is then the typed walk it would be anywhere else. Outside a replacer,
     /// and with several kinds in reach, the type stays `Map<any, any>` as
     /// `tsc` has it.
-    fn one_boxed(&self, named: Ty) -> Ty {
+    pub(super) fn one_boxed(&self, named: Ty) -> Ty {
         let Some(kinds) = &self.json_kinds else { return named };
         let same = |t: &&Ty| matches!((&named, t.inner()), (Ty::Map(..), Ty::Map(..)) | (Ty::Set(_), Ty::Set(_)));
         let mut kinds = kinds.iter().filter(same);
@@ -3773,29 +3663,6 @@ impl<'a> Infer<'a> {
         }
         if matches!(&m.object, Expression::Super(_)) {
             return self.tc_super_member(m, &prop);
-        }
-        if let Some(k) = self.member_key(m)
-            && let Some(t) = self.narrowed.get(&k).cloned()
-        {
-            // The object is typed anyway, and it is not for the answer.
-            // The builder reads this path by reading the object and then
-            // the field, so a narrowing recorded against the whole path
-            // and against nothing else left `b.d` looking `d` up on `b`'s
-            // *declared* type, which is exactly where the field is not:
-            // `if (b instanceof Sub && typeof b.d === "number")` typed and
-            // then refused to build.
-            //
-            // Only where the object is a value. A module, a namespace and
-            // an enum are names the compiler resolves rather than things
-            // to read, and typing one of those as a value is the error
-            // `process.exitCode` got: there is no `process`.
-            if self.module_of(&m.object).is_none()
-                && self.namespace_of(&m.object).is_none()
-                && self.enum_value(&m.object).is_none()
-            {
-                self.tc_expr(&m.object, None);
-            }
-            return t;
         }
         if let Some(dep) = self.module_of(&m.object) {
             return self.module_member_ty(dep, &prop, m.span, m.node_id());
@@ -4539,7 +4406,7 @@ impl<'a> Infer<'a> {
     /// there being no type here for `""` or for `0`. That is narrower than
     /// TypeScript, which has both, and it costs nothing that shows: what the
     /// result is used for is the value, and the value is the same one.
-    fn falsy_part(&mut self, t: &Ty) -> Option<Ty> {
+    pub(super) fn falsy_part(&mut self, t: &Ty) -> Option<Ty> {
         match t {
             Ty::Bool => Some(Ty::BoolLit(false)),
             Ty::BoolLit(false) => Some(t.clone()),
@@ -4562,7 +4429,7 @@ impl<'a> Infer<'a> {
     /// A name destructured with others out of one union of layouts, read
     /// where a test on one of the others has ruled members out: what the
     /// members still possible hold under this name.
-    fn destructured_ty(&mut self, s: SymbolId) -> Option<Ty> {
+    fn destructured_ty(&mut self, s: SymbolId, read: &'a Expression<'a>) -> Option<Ty> {
         let group = *self.destructured_in.get(&s)?;
         let (source, names) = self.destructure_groups[group].clone();
         let members = self.a.layout_members(&source)?;
@@ -4578,7 +4445,14 @@ impl<'a> Infer<'a> {
                 if *other == s {
                     continue;
                 }
-                let Some(narrowed) = self.narrowed.get(&format!("v{}", other.index())).cloned() else { continue };
+                let Some(declared) = self.var_ty_of(*other).cloned() else { continue };
+                let settled = crate::infer::flow::Settled::Known(!self.a.var_mut.get(other).copied().unwrap_or(true));
+                let Some(narrowed) = self
+                    .flow_ty_at(read, &format!("v{}", other.index()), &declared, settled)
+                    .filter(|t| *t != declared)
+                else {
+                    continue;
+                };
                 let Some(held) = field(self, member, name) else {
                     possible = false;
                     break;
@@ -4604,7 +4478,7 @@ impl<'a> Infer<'a> {
         Some(self.assemble_union(Span::default(), parts))
     }
 
-    fn truthy_part(&mut self, t: &Ty) -> Option<Ty> {
+    pub(super) fn truthy_part(&mut self, t: &Ty) -> Option<Ty> {
         match t {
             Ty::Bool => Some(Ty::BoolLit(true)),
             Ty::BoolLit(true) => Some(t.clone()),
@@ -4631,21 +4505,6 @@ impl<'a> Infer<'a> {
             1 => kept.into_iter().next(),
             _ if kept == members => Some(t.clone()),
             _ => Some(Ty::Sum(self.intern_sum(kept))),
-        }
-    }
-
-    /// What a path holds where the test is written, which is what the checker
-    /// worked out for that very expression.
-    ///
-    /// `path_ty` answers what the path was *declared* with, which is what a
-    /// comparison against `null` has to read; a narrowing wants the type here
-    /// and now. The two differ for a chain through a module: `process.stdout`
-    /// is a member of a surface rather than a binding, so walking it from the
-    /// name answers nothing and the node does.
-    fn current_ty(&mut self, e: &'a Expression<'a>) -> Ty {
-        match self.a.ty.get(&e.node_id()) {
-            Some(t) => t.clone(),
-            None => self.path_ty(e),
         }
     }
 
@@ -4745,51 +4604,6 @@ impl<'a> Infer<'a> {
         Some(format!("{base}.{key}"))
     }
 
-    /// Every base of an optional chain, narrowed to say it is there.
-    ///
-    /// `a?.b !== undefined` proves `a` is there as well: an absent base makes
-    /// the whole chain `undefined`, so a branch that ruled that out ruled out
-    /// both. Without this the false arm of
-    /// `opts?.key === undefined ? d : opts.key` read `opts` as still optional,
-    /// which is the one shape an options bag is written in.
-    fn narrow_chain_bases(
-        &mut self,
-        e: &'a Expression<'a>,
-        out: &mut Vec<(String, Option<Ty>)>,
-    ) {
-        let inner = match e {
-            Expression::ChainExpression(c) => match &c.expression {
-                ChainElement::StaticMemberExpression(m) => &m.object,
-                ChainElement::ComputedMemberExpression(m) => &m.object,
-                _ => return,
-            },
-            Expression::StaticMemberExpression(m) => &m.object,
-            Expression::ComputedMemberExpression(m) => &m.object,
-            Expression::ParenthesizedExpression(p) => {
-                return self.narrow_chain_bases(&p.expression, out)
-            }
-            _ => return,
-        };
-        let Some(key) = self.path_key(inner) else { return };
-        let cur = match self.narrowed.get(&key) {
-            Some(t) => t.clone(),
-            None => self.path_ty(inner),
-        };
-        if let Some(have) = cur.nullish()
-            && have.undef
-        {
-            let left = Nullish { null: have.null, undef: false };
-            let narrowed = if left.null {
-                cur.inner().clone().opt_with(left)
-            } else {
-                cur.inner().clone()
-            };
-            let prev = self.narrowed.insert(key.clone(), narrowed);
-            out.push((key, prev));
-        }
-        self.narrow_chain_bases(inner, out);
-    }
-
     pub(super) fn member_key(&self, m: &StaticMemberExpression<'_>) -> Option<String> {
         let base = self.path_key(&m.object)?;
         Some(format!("{base}.{}", m.property.name))
@@ -4800,101 +4614,11 @@ impl<'a> Infer<'a> {
         Some(format!("{base}.#{}", p.field.name))
     }
 
-    /// A statement list, and the one place flow narrowing outlives the
-    /// statement that produced it.
-    ///
-    /// `if (x === null) return;` proves something about the rest of the list
-    /// rather than about the `if`, and that is the shape every nullable member
-    /// is reached through: `req.body`, `headers.get`, anything the table
-    /// spells `Null<T>`. Without it the early return is the one form that does
-    /// not work, and the error even suggests it.
-    ///
-    /// What makes keeping it safe is that it is kept *here*. The list puts
-    /// back everything it narrowed when it ends, so what an early return
-    /// proved never escapes the block it was written in, and a list that does
-    /// not go through this simply does not get the narrowing rather than
-    /// getting it wrongly.
-    /// Forgets what was proved about the place an assignment writes.
-    ///
-    /// After the right side has been typed, never before: `d = d.next` reads
-    /// `d` to compute what it stores, and at that point `d` is still whatever
-    /// the test above the assignment proved it was. Clearing first made
-    /// `while (d !== null) { d = d.next }` report the very null the loop had
-    /// just ruled out.
-    fn clear_path(&mut self, key: &str) {
-        let children = format!("{key}.");
-        self.narrowed.retain(|path, _| path != key && !path.starts_with(&children));
-    }
-
-    fn clear_target(&mut self, t: &'a AssignmentTarget<'a>) {
-        match t {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                if let Some(s) = self.sym_of(id) {
-                    self.clear_path(&format!("v{}", s.index()));
-                }
-            }
-            AssignmentTarget::StaticMemberExpression(m) => {
-                if let Some(k) = self.member_key(m) {
-                    self.clear_path(&k);
-                }
-            }
-            AssignmentTarget::PrivateFieldExpression(p) => {
-                if let Some(k) = self.private_key(p) {
-                    self.clear_path(&k);
-                }
-            }
-            // A store through a computed key may land on any element, so
-            // every element of the base that was narrowed is forgotten.
-            AssignmentTarget::ComputedMemberExpression(m) => {
-                if let Some(base) = self.path_key(&m.object) {
-                    let children = format!("{base}.");
-                    self.narrowed.retain(|path, _| !path.starts_with(&children));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// The path an assignment target names, where it is one a test could have
-    /// narrowed. Only a name and a chain of properties: anything computed is
-    /// not a path a later read can be matched against.
-    fn assign_key(&mut self, t: &'a AssignmentTarget<'a>) -> Option<String> {
-        match t {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                self.sym_of(id).map(|s| format!("v{}", s.index()))
-            }
-            AssignmentTarget::StaticMemberExpression(m) => {
-                let base = self.path_key(&m.object)?;
-                Some(format!("{base}.{}", m.property.name))
-            }
-            AssignmentTarget::PrivateFieldExpression(p) => self.private_key(p),
-            _ => None,
-        }
-    }
-
     pub(super) fn tc_seq(&mut self, stmts: &'a [Statement<'a>]) {
-        // Nothing is undone here. A statement that narrows does its own
-        // undoing and an `if` joins its branches, and an assignment is not a
-        // hypothesis to undo at all: it is what the variable holds from there
-        // on, and restoring the whole map at every block boundary threw that
-        // away.
         for st in stmts {
             self.tc_stmt(st);
         }
     }
-
-    /// A body that may run any number of times, including none.
-    ///
-    /// What it assigns is therefore not what the variable holds afterwards, so
-    /// nothing it proves leaves it. Without this a `while` that assigns on
-    /// some iteration would have narrowed the variable for the code after the
-    /// loop, which is the one place assignment narrowing is unsound.
-    pub(super) fn tc_maybe(&mut self, f: impl FnOnce(&mut Self)) {
-        let saved = self.narrowed.clone();
-        f(self);
-        self.narrowed = saved;
-    }
-
 
     /// Which member of a tagged type this type is, for an assertion that
     /// narrows one. `unknown`'s array member stands for any array and its
@@ -4933,7 +4657,6 @@ impl<'a> Infer<'a> {
         if !matches!(want.inner(), Ty::Shape(_)) {
             return None;
         }
-        let saved = self.narrow(&c.test, first);
         let quiet = std::mem::replace(&mut self.quiet, true);
         let again = self.tc_expr(arm, Some(want));
         self.quiet = quiet;
@@ -4941,150 +4664,12 @@ impl<'a> Infer<'a> {
         if !fits {
             self.tc_expr(arm, started);
         }
-        self.unnarrow(saved);
         fits.then(|| want.clone())
-    }
-
-    /// One string literal ruled in or out of a set of them.
-    ///
-    /// `keep` is whether this branch is the one where the value equals the
-    /// literal. Equal leaves exactly that literal and rules the absent case
-    /// out with it, a value that is `undefined` not being equal to a string;
-    /// unequal leaves the rest of the set and keeps whatever option the
-    /// declaration had, `undefined !== "help"` being true.
-    fn narrow_str_set(
-        &mut self,
-        target: &'a Expression<'a>,
-        want: &str,
-        keep: bool,
-    ) -> Option<Vec<(String, Option<Ty>)>> {
-        self.narrow_str_lits(target, std::slice::from_ref(&want.to_string()), keep)
-    }
-
-    /// The same for a set of literals rather than one, which is what a
-    /// `switch` arm names and what its `default` rules out.
-    fn narrow_str_lits(
-        &mut self,
-        target: &'a Expression<'a>,
-        want: &[String],
-        keep: bool,
-    ) -> Option<Vec<(String, Option<Ty>)>> {
-        let key = self.path_key(target)?;
-        let cur = match self.narrowed.get(&key) {
-            Some(t) => t.clone(),
-            None => self.path_ty(target),
-        };
-        let members: Vec<String> = match cur.inner() {
-            Ty::StrSet(ms) => ms.clone(),
-            Ty::StrLit(l) => vec![l.clone()],
-            _ => return None,
-        };
-        if !want.iter().any(|w| members.iter().any(|m| m == w)) {
-            return None;
-        }
-        let left: Vec<String> =
-            members.into_iter().filter(|m| want.contains(m) == keep).collect();
-        let inner = match left.len() {
-            // Nothing left to be. That is what the `default` of a switch
-            // naming every member reaches, and what `const n: never = k`
-            // there is asserting, so answering `never` is what makes an
-            // exhaustiveness check compile.
-            //
-            // Only where the type had no absent case: `undefined` is a value
-            // no member ever covered, so ruling out every string leaves it
-            // rather than nothing.
-            0 if cur.nullish().is_none() => Ty::Never,
-            0 => return None,
-            1 => Ty::StrLit(left.into_iter().next().expect("one member")),
-            _ => Ty::StrSet(left),
-        };
-        let t = match (keep, cur.nullish()) {
-            (false, Some(n)) => Ty::Opt(Box::new(inner), n),
-            _ => inner,
-        };
-        let prev = self.narrowed.insert(key.clone(), t);
-        Some(vec![(key, prev)])
-    }
-
-    /// What two branches of a `||` agree on, for the branch that took it.
-    ///
-    /// Each side is narrowed on its own and undone, so neither is standing
-    /// while the other is measured; a name only one side narrows is left
-    /// alone, that side not having been the one that decided it.
-    fn narrow_either(
-        &mut self,
-        left: &'a Expression<'a>,
-        right: &'a Expression<'a>,
-        positive: bool,
-    ) -> Vec<(String, Option<Ty>)> {
-        let proved = |inf: &mut Self, e: &'a Expression<'a>| {
-            let undo = inf.narrow(e, positive);
-            let got: Vec<(String, Ty)> = undo
-                .iter()
-                .filter_map(|(k, _)| inf.narrowed.get(k).map(|t| (k.clone(), t.clone())))
-                .collect();
-            inf.unnarrow(undo);
-            got
-        };
-        let l = proved(self, left);
-        if l.is_empty() {
-            return Vec::new();
-        }
-        let r = proved(self, right);
-        let mut saved = Vec::new();
-        for (k, lt) in l {
-            let Some((_, rt)) = r.iter().find(|(rk, _)| *rk == k) else { continue };
-            let joined = self.either(right.span(), &lt, rt);
-            let prev = self.narrowed.insert(k.clone(), joined);
-            saved.push((k, prev));
-        }
-        saved
-    }
-
-    /// Flow narrowing for the shapes that actually appear in code:
-    /// `if (x)`, `if (x !== null)`, and their negations.
-    pub(super) fn narrow(&mut self, test: &'a Expression<'a>, positive: bool) -> Vec<(String, Option<Ty>)> {
-        use BinaryOperator as B;
-        // A `const` holding a test narrows as the test does, where every name
-        // the test reads is a `const` too, so nothing it proved can have been
-        // reassigned since: `const again = own !== undefined; again ? own : r`.
-        if let Expression::Identifier(id) = test.without_parentheses()
-            && let Some(s) = self.sym_of(id)
-            && let Some((home, alias)) = self.condition_aliases.get(&s).copied()
-            && home == self.file
-            && self.reads_only_consts(alias)
-        {
-            let mut out = self.narrow(alias, positive);
-            out.extend(self.narrow_core(test, positive));
-            return out;
-        }
-        // `a?.b === x` where `x` cannot be absent: the chain reached its end
-        // on the branch where the two are equal, so every base in front of it
-        // is there. `state?.hash === hash && state.complete` is the shape.
-        if let Expression::BinaryExpression(b) = test.without_parentheses()
-            && matches!(b.operator, B::StrictEquality | B::Equality | B::StrictInequality | B::Inequality)
-            && matches!(b.operator, B::StrictEquality | B::Equality) == positive
-        {
-            let loose = matches!(b.operator, B::Equality | B::Inequality);
-            let mut bases = Vec::new();
-            for (chain, other) in [(&b.left, &b.right), (&b.right, &b.left)] {
-                if matches!(chain.without_parentheses(), Expression::ChainExpression(_))
-                    && self.never_absent(other, loose)
-                {
-                    self.narrow_chain_bases(chain.without_parentheses(), &mut bases);
-                }
-            }
-            if !bases.is_empty() {
-                bases.extend(self.narrow_core(test, positive));
-                return bases;
-            }
-        }
-        self.narrow_core(test, positive)
     }
 
     /// Whether every name an expression reads is bound once: a `const`, or a
     /// parameter nothing assigns.
-    fn reads_only_consts(&self, e: &Expression<'_>) -> bool {
+    pub(super) fn reads_only_consts(&self, e: &Expression<'_>) -> bool {
         use oxc_ast_visit::Visit;
         struct Names<'s, 'a> {
             me: &'s Infer<'a>,
@@ -5114,7 +4699,7 @@ impl<'a> Infer<'a> {
 
     /// Whether a compared value is one that cannot be `undefined`, or under
     /// `==` cannot be `null` either.
-    fn never_absent(&self, e: &Expression<'_>, loose: bool) -> bool {
+    pub(super) fn never_absent(&self, e: &Expression<'_>, loose: bool) -> bool {
         match e.without_parentheses() {
             Expression::StringLiteral(_)
             | Expression::NumericLiteral(_)
@@ -5132,517 +4717,10 @@ impl<'a> Infer<'a> {
         }
     }
 
-    fn narrow_core(&mut self, test: &'a Expression<'a>, positive: bool) -> Vec<(String, Option<Ty>)> {
-        use BinaryOperator as B;
-        // Parentheses are a node here, and every test below asks what kind of
-        // expression it has. `a && (b || c)` reached this with the `||` behind
-        // one and proved nothing at all.
-        if let Expression::ParenthesizedExpression(p) = test {
-            return self.narrow(&p.expression, positive);
-        }
-        // `a && b` is true only where both are, so the branch that took it
-        // knows everything either side proved. `a || b` is false only where
-        // both are, which is the same rule read from the other end.
-        //
-        // The left is narrowed first and stays narrowed while the right is,
-        // which is what makes `c !== undefined && typeof c === "number"` reach
-        // the second test with an option already ruled out.
-        if let Expression::LogicalExpression(l) = test {
-            let both = match l.operator {
-                LogicalOperator::And => positive,
-                LogicalOperator::Or => !positive,
-                LogicalOperator::Coalesce => false,
-            };
-            if both {
-                let mut saved = self.narrow(&l.left, positive);
-                saved.extend(self.narrow(&l.right, positive));
-                return saved;
-            }
-            // The other way round, one side decided it and which one is not
-            // known. Nothing follows in general, but where both sides narrow
-            // the same name what holds there is the union of what each proved,
-            // which is what a chain of equality tests against one key is:
-            // `a === "x" || a === "y"` leaves `a` one of the two.
-            return self.narrow_either(&l.left, &l.right, positive);
-        }
-        // `remove` is which nullish members the true branch rules out.
-        // `x instanceof C` proves `x` is a `C` on the branch that took it, which
-        // is the only way to reach a subclass's own members from a base-typed
-        // value.
-        if let Expression::BinaryExpression(b) = test {
-            if b.operator == B::Instanceof {
-                if let Some(named) = self.builtin_value(&b.right) {
-                    let Some(key) = self.path_key(&b.left) else { return Vec::new() };
-                    let cur = match self.narrowed.get(&key) {
-                        Some(t) => t.clone(),
-                        None => self.path_ty(&b.left),
-                    };
-                    let of = cur.inner().clone();
-                    // One `TsEvent` under five surfaces, so a value declared
-                    // `Event` may be any of them and the test is a read of the
-                    // event rather than a constant. Only the true branch says
-                    // anything: ruling one of five out leaves four, which is
-                    // not a type here.
-                    if of == Ty::Event && crate::ty::event_subtype_test(&named).is_some() {
-                        if !positive {
-                            return Vec::new();
-                        }
-                        let prev = self.narrowed.insert(key.clone(), named);
-                        return vec![(key, prev)];
-                    }
-                    // A described box holds its type rather than being one of
-                    // the tags, so the test proves it outright the way it does
-                    // for a class, and the branch that failed proves nothing:
-                    // the box can hold anything else the program boxes.
-                    let boxed = matches!(of, Ty::Unknown | Ty::Iface(_))
-                        || self
-                            .a
-                            .tagged_members(&of)
-                            .is_some_and(|m| m.iter().any(|ty| matches!(ty, Ty::Described | Ty::Iface(_))));
-                    if boxed && crate::ty::boxable(&named) {
-                        // The branch that failed rules out the members that
-                        // are the type named, as it does for a class: a box or
-                        // an interface in the sum may still hold one, so those
-                        // stay.
-                        if !positive {
-                            return self
-                                .narrow_shape(&b.left, false, |t| crate::ty::is_builtin_instance(t, &named))
-                                .unwrap_or_default();
-                        }
-                        let prev = self.narrowed.insert(key.clone(), self.one_boxed(named));
-                        return vec![(key, prev)];
-                    }
-                    // Otherwise the members are the set the sum was declared
-                    // with, so both branches narrow the way `typeof` does:
-                    // ruling one out leaves the rest rather than leaving
-                    // nothing said.
-                    return self
-                        .narrow_shape(&b.left, positive, |t| {
-                            crate::ty::is_builtin_instance(t, &named)
-                        })
-                        .unwrap_or_default();
-                }
-                let Some(to) = self.class_value(&b.right) else { return Vec::new() };
-                let Some(key) = self.path_key(&b.left) else { return Vec::new() };
-                let cur = match self.narrowed.get(&key) {
-                    Some(t) => t.clone(),
-                    None => self.path_ty(&b.left),
-                };
-                // A sum carrying the described box proves the class outright,
-                // the way an `unknown` does: no member of it is a class, so
-                // the box is where the value went in and the id it records is
-                // exactly what was asked. Falling into the branch below
-                // instead left no member matching and narrowed to whichever
-                // one was standing there, which for `object` is its array.
-                if let Some(members) = self.a.tagged_members(cur.inner())
-                    && (crate::ty::shape_tagged(cur.inner(), &members)
-                        || members.iter().any(|member| matches!(member, Ty::Iface(_))))
-                        && cur.inner() != &Ty::Unknown
-                    {
-                        // The branch that failed rules out the members that
-                        // are the class or derive from it, which is what an
-                        // early return after the test leaves the rest of the
-                        // body with. A box or an interface in the sum may still
-                        // hold one, so those stay.
-                        if !positive {
-                            let hits: Vec<Ty> = members
-                                .iter()
-                                .filter(|m| matches!(m, Ty::Class(c) if *c == to || Self::derives_from(&self.a, c, &to)))
-                                .cloned()
-                                .collect();
-                            if hits.is_empty() {
-                                return Vec::new();
-                            }
-                            return self.narrow_shape(&b.left, false, move |m| hits.contains(m)).unwrap_or_default();
-                        }
-                        let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
-                        return vec![(key, prev)];
-                    }
-                // A sum of classes is decided by its tag, so both branches
-                // narrow: the members that are the class named, or derive from
-                // it, are the ones a `true` leaves and a `false` removes.
-                if matches!(cur.inner(), Ty::Sum(_)) {
-                    let of = cur.inner().clone();
-                    let members = self.a.tagged_members(&of).unwrap_or_default();
-                    let hits: Vec<Ty> = members
-                        .iter()
-                        .filter(|m| match m {
-                            Ty::Class(c) => {
-                                *c == to || Self::derives_from(&self.a, c, &to)
-                            }
-                            _ => false,
-                        })
-                        .cloned()
-                        .collect();
-                    return self
-                        .narrow_shape(&b.left, positive, move |m| hits.contains(m))
-                        .unwrap_or_default();
-                }
-                if !positive {
-                    return Vec::new();
-                }
-                // An `unknown` narrows to the class outright: what the test
-                // asked is exactly what the box records, so there is no
-                // hierarchy to walk and no declared type to compare against.
-                if matches!(cur.inner(), Ty::Unknown | Ty::Shape(_) | Ty::Iface(_)) {
-                    let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
-                    return vec![(key, prev)];
-                }
-                // The runtime value a program's class extends, narrowed to the
-                // class: the same pointer, now with the class's members.
-                if Self::native_of(&self.a, &to).is_some_and(|n| n == *cur.inner()) {
-                    let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
-                    return vec![(key, prev)];
-                }
-                let Ty::Class(from) = cur.inner().clone() else { return Vec::new() };
-                // Only a downcast tells us anything the declared type did not.
-                if from == to || !Self::derives_from(&self.a, &to, &from) {
-                    return Vec::new();
-                }
-                let prev = self.narrowed.insert(key.clone(), Ty::Class(to));
-                return vec![(key, prev)];
-            }
-            // `typeof x === "string"` is what makes a sum usable: it decides
-            // which member is in the cell, so the value can be read out of it
-            // at that member's own type. The branch that took the test keeps
-            // the members answering that word and the other branch keeps the
-            // rest, so an `else` narrows too.
-            if matches!(
-                b.operator,
-                B::StrictEquality | B::StrictInequality | B::Equality | B::Inequality
-            ) {
-                let eq = matches!(b.operator, B::StrictEquality | B::Equality);
-                let pair = typeof_test(&b.left, &b.right)
-                    .or_else(|| typeof_test(&b.right, &b.left));
-                if let Some((target, word)) = pair
-                    && let Some(r) = self.narrow_typeof(target, &word, eq == positive)
-                {
-                    return r;
-                }
-            }
-            // `r.status === "fulfilled"` is what makes a discriminated union
-            // usable: it decides which member `r` is, so `r.value` becomes
-            // reachable and `r.reason` becomes an error. This is the whole
-            // point of the discriminant.
-            if matches!(b.operator, B::StrictEquality | B::StrictInequality) {
-                let eq = b.operator == B::StrictEquality;
-                let boolean = |e: &Expression<'_>| match e.without_parentheses() {
-                    Expression::BooleanLiteral(b) => Some(b.value),
-                    _ => None,
-                };
-                let pair = boolean(&b.right).and_then(|v| union_tag_of(&b.left).map(|(o, p)| (o, p, v)))
-                    .or_else(|| boolean(&b.left).and_then(|v| union_tag_of(&b.right).map(|(o, p)| (o, p, v))));
-                if let Some((obj, prop, value)) = pair
-                    && let Some(r) = self.narrow_boolean_property(obj, &prop, Some(value), eq == positive)
-                {
-                    return r;
-                }
-                let pair = union_tag_test(&b.left, &b.right)
-                    .or_else(|| union_tag_test(&b.right, &b.left));
-                if let Some((obj, prop, lit)) = pair
-                    && let Some(r) = self.narrow_union_tags(
-                        obj,
-                        &prop,
-                        std::slice::from_ref(&lit),
-                        eq == positive,
-                    ) {
-                        return r;
-                    }
-            }
-        }
-        // `a === "help"` decides a set of string literals the way a
-        // discriminant decides a union of shapes: the branch that took it
-        // keeps the one member and the other branch keeps the rest. Without
-        // it a set stayed whole through a test that had already settled it,
-        // and a chain of them proved nothing at all.
-        if let Expression::BinaryExpression(b) = test
-            && matches!(b.operator, B::StrictEquality | B::StrictInequality)
-        {
-            let eq = b.operator == B::StrictEquality;
-            let lit = |e: &Expression<'_>| match e {
-                Expression::StringLiteral(s) => Some(s.value.to_string()),
-                _ => None,
-            };
-            let pair = lit(&b.right)
-                .map(|l| (&b.left, l))
-                .or_else(|| lit(&b.left).map(|l| (&b.right, l)));
-            if let Some((target, want)) = pair
-                && let Some(r) = self.narrow_str_set(target, &want, eq == positive)
-            {
-                return r;
-            }
-        }
-        // `x === k` where `k` is a unique symbol decides a member of a sum
-        // the way a string literal decides a set: `take(list) === Empty` is
-        // how a sentinel is told from the element beside it. The other
-        // branch keeps a plain `symbol`, which may be any symbol at all.
-        if let Expression::BinaryExpression(b) = test
-            && matches!(b.operator, B::StrictEquality | B::StrictInequality)
-        {
-            let keep = (b.operator == B::StrictEquality) == positive;
-            let unique = |me: &Self, e: &Expression<'a>| {
-                me.written_key(e).filter(|k| k.starts_with("@@sym:") || k.starts_with("@@unique:"))
-            };
-            let pair = unique(self, &b.right)
-                .map(|k| (&b.left, k))
-                .or_else(|| unique(self, &b.left).map(|k| (&b.right, k)));
-            if let Some((target, k)) = pair
-                && let Some(r) = self.narrow_shape(target, keep, |t| {
-                    matches!(t, Ty::UniqueSym(n) if *n == k) || (keep && *t == Ty::Symbol)
-                })
-            {
-                return r;
-            }
-        }
-        // `"a" in x`, which is the test for a union whose members differ by
-        // what they carry rather than by a discriminant they all have. The
-        // branch that took it keeps the members with that property and the
-        // other keeps the rest, so an `else` narrows too.
-        if let Expression::BinaryExpression(b) = test
-            && b.operator == B::In
-            && let Some(name) = string_literal(&b.left)
-            && let Some(r) = self.narrow_in(&b.right, &name, positive)
-        {
-            return r;
-        }
-        // `isThing(x)`, where `isThing` declares `v is T`. What a `true` from
-        // it proves is the annotation's, which is the one thing `typeof`
-        // cannot say: the six words it knows are not every type a program has,
-        // and everything the allocator hands out answers `"object"`.
-        if let Expression::CallExpression(c) = test
-            && let Some(r) = self.narrow_predicate(c, positive)
-        {
-            return r;
-        }
-        // `Array.isArray(x)` decides one member the way `typeof` decides the
-        // rest, and it is the only test that tells an array from an object.
-        if let Expression::CallExpression(c) = test
-            && let Expression::StaticMemberExpression(m) = &c.callee
-        {
-            let is_array = m.property.name == "isArray"
-                && matches!(&m.object, Expression::Identifier(i) if i.name == "Array");
-            let is_view = m.property.name == "isView"
-                && matches!(&m.object, Expression::Identifier(i) if i.name == "ArrayBuffer" && self.sym_of(i).is_none());
-            if is_view
-                && let Some(arg) = c.arguments.first().and_then(|a| a.as_expression())
-            {
-                let cur = self.path_key(arg).and_then(|key| self.narrowed.get(&key).cloned())
-                    .unwrap_or_else(|| self.path_ty(arg));
-                let known = self.a.tagged_members(cur.inner());
-                if matches!(cur.inner(), Ty::Iface(_)) {
-                    if positive && let Some(r) = self.narrow_to(arg, cur.inner(), true) { return r; }
-                } else if cur.inner() != &Ty::Unknown && !known.as_ref().is_some_and(|members| members.contains(&Ty::Described)) {
-                    // A structural witness can hold a real view or a lookalike.
-                    // Its runtime brand test can therefore take either branch.
-                    if let Some(r) = self.narrow_shape(arg, positive, |t| {
-                        if matches!(t, Ty::Iface(_)) { positive }
-                        else { matches!(t, Ty::TypedArray(_) | Ty::DataView) }
-                    }) {
-                        return r;
-                    }
-                } else if positive {
-                    let view = self.array_buffer_view_ty(None);
-                    if let Some(r) = self.narrow_to(arg, &view, true) { return r; }
-                }
-            }
-            if is_array
-                && let Some(arg) = c.arguments.first().and_then(|a| a.as_expression())
-                && let Some(r) = self.narrow_shape(arg, positive, |t| matches!(t, Ty::Array(_)))
-            {
-                return r;
-            }
-        }
-        if let Some((obj, prop)) = union_tag_of(test)
-            && let Some(narrowed) = self.narrow_boolean_property(obj, &prop, None, positive)
-        {
-            return narrowed;
-        }
-        let (target, want_nonnull, remove) = match test {
-            Expression::Identifier(_)
-            | Expression::StaticMemberExpression(_)
-            | Expression::PrivateFieldExpression(_)
-            | Expression::ComputedMemberExpression(_) => (test, true, Nullish::BOTH),
-            // `if (options?.make)` is true only where `options` is there and
-            // `make` is, so the branch that took it has both: the path is the
-            // one `options.make` names and the bases below narrow the chain.
-            Expression::ChainExpression(c)
-                if matches!(c.expression, ChainElement::StaticMemberExpression(_)) =>
-            {
-                (test, true, Nullish::BOTH)
-            }
-            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
-                return self.narrow(&u.argument, !positive)
-            }
-            Expression::BinaryExpression(b) => {
-                let (nn, strict) = match b.operator {
-                    B::StrictInequality => (true, true),
-                    B::Inequality => (true, false),
-                    B::StrictEquality => (false, true),
-                    B::Equality => (false, false),
-                    _ => return Vec::new(),
-                };
-                // `x !== null` rules out only null; `x != null` is loose and
-                // rules out undefined as well, exactly as JavaScript does.
-                let kind = |e: &Expression<'_>| -> Option<Nullish> {
-                    if matches!(e, Expression::NullLiteral(_)) {
-                        Some(if strict { Nullish::NULL } else { Nullish::BOTH })
-                    } else if matches!(e, Expression::Identifier(i) if i.name == "undefined") {
-                        Some(if strict { Nullish::UNDEF } else { Nullish::BOTH })
-                    } else {
-                        None
-                    }
-                };
-                if let Some(k) = kind(&b.right) {
-                    (&b.left, nn, k)
-                } else if let Some(k) = kind(&b.left) {
-                    (&b.right, nn, k)
-                } else {
-                    return Vec::new();
-                }
-            }
-            _ => return Vec::new(),
-        };
-        let Some(key) = self.path_key(target) else { return Vec::new() };
-        let cur = match self.narrowed.get(&key) {
-            Some(t) => t.clone(),
-            None => self.path_ty(target),
-        };
-        // A tagged value carries `null` as one of its shapes rather than as an
-        // option around it, so `x !== null` is the same narrowing
-        // `Array.isArray` is: it keeps that shape or drops it. Without this a
-        // `JSON.parse` result could be narrowed by `typeof` and by
-        // `Array.isArray` and never by the test that tells `null` from an
-        // object, which is the one JavaScript needs, `typeof null` being
-        // `"object"`.
-        //
-        let explicit_nullish_test = matches!(test, Expression::BinaryExpression(_));
-        // A truth test on a boolean says which of the two it is: `true` where
-        // it passed and `false`, or whatever absence it may also be, where it
-        // failed. `const { done, value } = r; if (done) return;` is how the
-        // rest of the block knows the result it read was the one with a value.
-        //
-        // Only of a binding nothing writes. The builder takes the literal at
-        // its word, and a property can change under a call between the test
-        // and the read: `window.close()` makes `window.closed` true inside
-        // `while (!window.closed)`.
-        let settled = matches!(target, Expression::Identifier(id)
-            if self.sym_of(id).is_some_and(|s| !self.written(s)));
-        if !explicit_nullish_test && settled && matches!(cur.inner(), Ty::Bool) {
-            let part = if positive { self.truthy_part(&cur) } else { self.falsy_part(&cur) };
-            if let Some(t) = part
-                && t != cur
-            {
-                let prev = self.narrowed.insert(key.clone(), t);
-                return vec![(key, prev)];
-            }
-        }
-        // A failed truthiness test can still be zero, false, or an empty
-        // string. Only an explicit equality test proves a nullish value.
-        let keep_nullish = want_nonnull != positive;
-        let tagged_nullish_test = matches!(cur.inner(), Ty::Sum(_)) || cur == Ty::Unknown;
-        if tagged_nullish_test && (!keep_nullish || explicit_nullish_test) {
-            let keep = keep_nullish;
-            if let Some(mut narrowed) = self.narrow_shape(target, keep, |t| {
-                (*t == Ty::Null && remove.null) || (*t == Ty::Undef && remove.undef)
-            }) {
-                if !keep && remove.undef {
-                    self.narrow_chain_bases(target, &mut narrowed);
-                }
-                return narrowed;
-            }
-        }
-        if want_nonnull != positive {
-            return Vec::new();
-        }
-        // This is the branch on which the value is not absent, so every base
-        // of the chain that reached it is not absent either. Before the tests
-        // below, which are about the value itself: a required property is not
-        // optional and still says something about the object it is on.
-        let mut bases: Vec<(String, Option<Ty>)> = Vec::new();
-        if remove.undef {
-            self.narrow_chain_bases(target, &mut bases);
-        }
-        if !cur.is_opt() || matches!(cur, Ty::Null | Ty::Undef) {
-            return bases;
-        }
-        let Some(have) = cur.nullish() else { return bases };
-        let left = Nullish {
-            null: have.null && !remove.null,
-            undef: have.undef && !remove.undef,
-        };
-        let narrowed = if left.null || left.undef {
-            cur.inner().clone().opt_with(left)
-        } else {
-            cur.inner().clone()
-        };
-        if narrowed == cur {
-            return bases;
-        }
-        let prev = self.narrowed.insert(key.clone(), narrowed);
-        bases.push((key, prev));
-        bases
-    }
-
-    /// Narrowing a sum by the word `typeof` answered.
-    ///
-    /// `keep` is whether the branch being typed is the one where the answer
-    /// matched: `typeof x === "string"` keeps the string members on the true
-    /// branch, and `typeof x !== "string"` keeps them on the false one.
-    ///
-    /// `undefined` is not a member of the sum but of the option around it, so
-    /// it is answered from the nullish part; every other word is a set of
-    /// members, and a set with nothing in it means the branch is unreachable
-    /// rather than that there is nothing to say, which is why it narrows to
-    /// `never`.
-    /// Narrowing a tagged type to the members a predicate keeps.
-    ///
-    /// `keep` is whether the branch being typed is the one the predicate was
-    /// true on, so the same call types both halves of an `if`.
-    fn narrow_shape(
-        &mut self,
-        target: &'a Expression<'a>,
-        keep: bool,
-        pred: impl Fn(&Ty) -> bool,
-    ) -> Option<Vec<(String, Option<Ty>)>> {
-        let key = self.path_key(target)?;
-        let cur = match self.narrowed.get(&key) {
-            Some(t) => t.clone(),
-            None => self.path_ty(target),
-        };
-        let of = cur.inner().clone();
-        // A type that is not a union at all is its own one member on the
-        // branch the test took, and that branch cannot be reached where it
-        // does not match: `Array.isArray(c)` on a `Set` proves nothing there.
-        // Answering the `Set` made `Array.isArray(c) ? c : Array.from(c)` a
-        // union of the two, which is the shape a library writes to accept
-        // either. The other branch keeps what it had, because ruling one
-        // shape out of a type that is not a union rules nothing out, which is
-        // `tsc`'s own rule and what leaves `Array.from(c)` a call.
-        let members = match self.a.tagged_members(&of) {
-            Some(m) => m,
-            None if keep || cur.nullish().is_some() => vec![of.clone()],
-            None => return None,
-        };
-        let kept: Vec<Ty> = members.iter().filter(|m| pred(m) == keep).cloned().collect();
-        let nullish = cur.nullish().unwrap_or(Nullish { null: false, undef: of == Ty::Unknown });
-        // Nullish values obey the same predicate whether carried in the
-        // tagged members or in an option around them.
-        let left = Nullish {
-            null: nullish.null && pred(&Ty::Null) == keep,
-            undef: nullish.undef && pred(&Ty::Undef) == keep,
-        };
-        let narrowed = self.tagged_of(kept, &members, &of, left);
-        if narrowed == cur {
-            return None;
-        }
-        let prev = self.narrowed.insert(key.clone(), narrowed);
-        Some(vec![(key, prev)])
-    }
-
     /// The type a surviving set of members makes: the whole type when nothing
     /// was ruled out, that member when one is left, a sum of them when several
     /// are, and `never` when the branch cannot be reached at all.
-    fn tagged_of(&mut self, kept: Vec<Ty>, all: &[Ty], of: &Ty, left: Nullish) -> Ty {
+    pub(super) fn tagged_of(&mut self, kept: Vec<Ty>, all: &[Ty], of: &Ty, left: Nullish) -> Ty {
         let base = match kept.len() {
             0 if !left.null && !left.undef => Ty::Never,
             0 if left.null && !left.undef => Ty::Null,
@@ -5654,221 +4732,9 @@ impl<'a> Infer<'a> {
         if left.null || left.undef { base.opt_with(left) } else { base }
     }
 
-    /// Keep every variant whose property can take this branch. An optional
-    /// boolean may survive both branches; absence is falsy, not a false tag.
-    fn narrow_boolean_property(
-        &mut self,
-        obj: &'a Expression<'a>,
-        prop: &str,
-        expected: Option<bool>,
-        positive: bool,
-    ) -> Option<Vec<(String, Option<Ty>)>> {
-        let key = self.path_key(obj)?;
-        let cur = self.narrowed.get(&key).cloned().unwrap_or_else(|| self.path_ty(obj));
-        let Ty::Sum(_) = cur.inner() else { return None };
-        let members = self.a.tagged_members(cur.inner())?;
-        let mut kept = Vec::new();
-        for member in &members {
-            let field = self.a.declared_field(member, prop)?.ty.clone();
-            // Boolean discriminants have exact truth halves. Other property
-            // types stay possible until their truth partition is modeled.
-            let possible = if !matches!(field.inner(), Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef) {
-                true
-            } else if let Some(expected) = expected {
-                let present = field.inner();
-                let truthy = self.truthy_part(present).is_some();
-                let falsy = !matches!(present, Ty::Null | Ty::Undef)
-                    && self.falsy_part(present).is_some();
-                let absent = field.nullish().is_some();
-                if positive {
-                    if expected { truthy } else { falsy }
-                } else {
-                    absent || if expected { falsy } else { truthy }
-                }
-            } else if positive {
-                self.truthy_part(&field).is_some()
-            } else {
-                self.falsy_part(&field).is_some()
-            };
-            if possible {
-                kept.push(member.clone());
-            }
-        }
-        let left = if positive {
-            Nullish { null: false, undef: false }
-        } else {
-            cur.nullish().unwrap_or(Nullish { null: false, undef: false })
-        };
-        let narrowed = self.tagged_of(kept, &members, cur.inner(), left);
-        if narrowed == cur { return None; }
-        let prev = self.narrowed.insert(key.clone(), narrowed);
-        Some(vec![(key, prev)])
-    }
-
-    /// Which members of a discriminated union a set of tag literals leaves.
-    ///
-    /// `keep` says whether the branch being typed is the one that matched, so
-    /// the same call types both halves of an `if` and both a `switch` arm and
-    /// its `default`: the arm names one literal and keeps it, and the default
-    /// names every arm's and keeps the rest.
-    fn narrow_union_tags(
-        &mut self,
-        obj: &'a Expression<'a>,
-        prop: &str,
-        lits: &[String],
-        keep: bool,
-    ) -> Option<Vec<(String, Option<Ty>)>> {
-        let key = self.path_key(obj)?;
-        let cur = match self.narrowed.get(&key) {
-            Some(t) => t.clone(),
-            None => self.path_ty(obj),
-        };
-        let Ty::Union(u) = cur.inner() else { return None };
-        let info = self.a.unions.get(*u as usize)?.clone();
-        if prop != info.tag {
-            return None;
-        }
-        let left: Vec<(String, crate::mir::FieldOwner)> = info
-            .members
-            .iter()
-            .filter(|(l, _)| lits.contains(l) == keep)
-            .cloned()
-            .collect();
-        let t = self.union_of(&info.tag, left)?;
-        let prev = self.narrowed.insert(key.clone(), t);
-        Some(vec![(key, prev)])
-    }
-
-    /// The members of a discriminated union that carry a named property.
-    ///
-    /// `keep` is whether the branch being typed is the one the test was true
-    /// on, so the same call types both halves of an `if`.
-    fn narrow_in(
-        &mut self,
-        target: &'a Expression<'a>,
-        name: &str,
-        keep: bool,
-    ) -> Option<Vec<(String, Option<Ty>)>> {
-        let key = self.path_key(target)?;
-        let cur = match self.narrowed.get(&key) {
-            Some(t) => t.clone(),
-            None => self.path_ty(target),
-        };
-        if matches!(cur.inner(), Ty::Sum(_)) {
-            let of = cur.inner().clone();
-            let members = self.a.tagged_members(&of)?;
-            let with: Vec<Ty> = members
-                .iter()
-                .filter(|m| self.a.property_branch_possible(m, name, keep))
-                .cloned()
-                .collect();
-            return self.narrow_shape(target, true, move |m| with.contains(m));
-        }
-        // A class without the field holds one of the classes below it that
-        // declares it where the test passes, which is a type only where one
-        // class does.
-        if let Ty::Class(c) = cur.inner()
-            && self.a.classes.get(c).is_some_and(|ci| ci.field(name).is_none())
-        {
-            if !keep {
-                return None;
-            }
-            let roots = Infer::field_roots(&self.a, c, name, false);
-            let [root] = roots.as_slice() else { return None };
-            let narrowed = if cur.is_opt() { Ty::Class(root.clone()).opt() } else { Ty::Class(root.clone()) };
-            let prev = self.narrowed.insert(key.clone(), narrowed);
-            return Some(vec![(key, prev)]);
-        }
-        let Ty::Union(u) = cur.inner() else { return None };
-        let info = self.a.unions.get(*u as usize)?.clone();
-        let left: Vec<(String, crate::mir::FieldOwner)> = info
-            .members
-            .iter()
-            .filter(|(_, o)| {
-                let ty = match o {
-                    crate::mir::FieldOwner::Shape(id) => Ty::Shape(*id),
-                    crate::mir::FieldOwner::Class(name) => Ty::Class(name.clone()),
-                    _ => unreachable!("union member is an object layout"),
-                };
-                self.a.property_branch_possible(&ty, name, keep)
-            })
-            .cloned()
-            .collect();
-        let t = self.union_of(&info.tag, left)?;
-        let prev = self.narrowed.insert(key.clone(), t);
-        Some(vec![(key, prev)])
-    }
-
-    /// The narrowing a `switch` arm makes, which is the one a chain of `===`
-    /// against the same discriminant makes.
-    ///
-    /// `lits` is what this arm matches and `keep` whether it is the arm that
-    /// matched, so a `default` is the same call carrying every arm's literal
-    /// with `keep` false. Three discriminants reach it and they are the three
-    /// `===` already narrows on: `typeof x`, a union's tag, and a value whose
-    /// type is a set of string literals.
-    pub(super) fn narrow_case(
-        &mut self,
-        disc: &'a Expression<'a>,
-        lits: &[String],
-        keep: bool,
-    ) -> Vec<(String, Option<Ty>)> {
-        if lits.is_empty() {
-            return Vec::new();
-        }
-        if let Some(target) = typeof_arg(disc) {
-            // One word at a time, because that is what `typeof` decides. An
-            // arm naming one keeps it; a `default` naming several rules out
-            // each in turn, which leaves what no arm asked for.
-            if keep && lits.len() > 1 {
-                return Vec::new();
-            }
-            let mut out = Vec::new();
-            for w in lits {
-                out.extend(self.narrow_typeof(target, w, keep).unwrap_or_default());
-            }
-            return out;
-        }
-        if let Some((obj, prop)) = union_tag_of(disc)
-            && let Some(r) = self.narrow_union_tags(obj, &prop, lits, keep)
-        {
-            return r;
-        }
-        self.narrow_str_lits(disc, lits, keep).unwrap_or_default()
-    }
-
-    /// The narrowing a user-written type guard makes.
-    ///
-    /// The signature carries which parameter it is about and what a `true`
-    /// proves, so this is the argument at that position narrowed to that type.
-    /// An `asserts` guard is not one of these: it proves its answer from the
-    /// statement on rather than on a branch, and `tc_stmt` is where that is.
-    pub(super) fn narrow_predicate(
-        &mut self,
-        c: &'a CallExpression<'a>,
-        keep: bool,
-    ) -> Option<Vec<(String, Option<Ty>)>> {
-        let p = self.call_predicate(c)?;
-        if p.asserts {
-            return None;
-        }
-        // `this is T` proves something about the object the call was made on
-        // rather than about an argument, so what it narrows is the receiver.
-        let arg = if p.on_this {
-            let Expression::StaticMemberExpression(m) = &c.callee else { return None };
-            &m.object
-        } else {
-            c.arguments.get(p.param)?.as_expression()?
-        };
-        self.note_predicate_target(arg);
-        // Typed before it is narrowed, because the call is an ordinary one and
-        // its arguments are checked wherever this test appears.
-        self.narrow_to(arg, &p.ty, keep)
-    }
-
     /// The binding a program's guard is about, for the builder to keep the
     /// tag test on: `Analysis::predicate_narrowed`.
-    fn note_predicate_target(&mut self, arg: &'a Expression<'a>) {
+    pub(super) fn note_predicate_target(&mut self, arg: &'a Expression<'a>) {
         if let Expression::Identifier(id) = arg.without_parentheses()
             && let Some(sym) = self.sym_of(id)
         {
@@ -5881,7 +4747,7 @@ impl<'a> Infer<'a> {
     /// Three shapes carry one: a `function` declaration, whose `FnSig` holds
     /// it; a closure in a variable, where the binding does; and a method,
     /// where the class's own table does.
-    fn call_predicate(&mut self, call: &'a CallExpression<'a>) -> Option<Predicate> {
+    pub(super) fn call_predicate(&mut self, call: &'a CallExpression<'a>) -> Option<Predicate> {
         if let Some(predicate) = self.call_predicates.get(&(self.scope, call.node_id())) {
             return Some(predicate.clone());
         }
@@ -5951,201 +4817,6 @@ impl<'a> Infer<'a> {
             Expression::ParenthesizedExpression(p) => self.callee_predicate(&p.expression),
             _ => None,
         }
-    }
-
-    /// The narrowing an assertion function makes, which holds from the call
-    /// on rather than on a branch.
-    ///
-    /// `asserts v` with no type asserts only that the value is there, which is
-    /// the `v != null` narrowing; with one it is the same narrowing a guard
-    /// makes on the branch it proved.
-    pub(super) fn narrow_assertion(
-        &mut self,
-        c: &'a CallExpression<'a>,
-    ) -> Vec<(String, Option<Ty>)> {
-        let Some(p) = self.call_predicate(c) else { return Vec::new() };
-        if !p.asserts {
-            return Vec::new();
-        }
-        let recv = match &c.callee {
-            Expression::StaticMemberExpression(m) if p.on_this => Some(&m.object),
-            _ => None,
-        };
-        let arg = match recv {
-            Some(o) => o,
-            None => {
-                let Some(a) = c.arguments.get(p.param).and_then(|a| a.as_expression()) else {
-                    return Vec::new();
-                };
-                a
-            }
-        };
-        self.note_predicate_target(arg);
-        if p.bare {
-            return self.narrow_present(arg);
-        }
-        self.narrow_to(arg, &p.ty, true).unwrap_or_default()
-    }
-
-    /// A path narrowed to what it is when it is there at all, which is what
-    /// `asserts v` says and what an `if (v == null) return` leaves behind.
-    fn narrow_present(
-        &mut self,
-        target: &'a Expression<'a>,
-    ) -> Vec<(String, Option<Ty>)> {
-        let Some(key) = self.path_key(target) else { return Vec::new() };
-        let cur = match self.narrowed.get(&key) {
-            Some(t) => t.clone(),
-            None => self.path_ty(target),
-        };
-        // A tagged value carries `null` as a member rather than as an option
-        // around it, so what goes is that member and the option both.
-        if matches!(cur.inner(), Ty::Sum(_) | Ty::Unknown) {
-            return self
-                .narrow_shape(target, false, |t| matches!(t, Ty::Null | Ty::Undef))
-                .unwrap_or_default();
-        }
-        if !cur.is_opt() {
-            return Vec::new();
-        }
-        let prev = self.narrowed.insert(key.clone(), cur.inner().clone());
-        vec![(key, prev)]
-    }
-
-    /// A path narrowed to a named type, which is what a type guard and an
-    /// assertion both come down to.
-    ///
-    /// Three shapes, and they are the three `instanceof` already has: a
-    /// described box proves its type outright and its other branch proves
-    /// nothing; a tagged value keeps the members the type admits and the other
-    /// branch keeps the rest; and anything else is the declared type on the
-    /// branch the guard proved and unchanged on the other.
-    pub(super) fn narrow_to(
-        &mut self,
-        target: &'a Expression<'a>,
-        want: &Ty,
-        keep: bool,
-    ) -> Option<Vec<(String, Option<Ty>)>> {
-        let key = self.path_key(target)?;
-        let cur = match self.narrowed.get(&key) {
-            Some(t) => t.clone(),
-            None => self.path_ty(target),
-        };
-        let of = cur.inner().clone();
-        let members = self.a.tagged_members(&of);
-        let boxed = of == Ty::Unknown
-            || members.as_ref().is_some_and(|m| m.contains(&Ty::Described));
-        if boxed && crate::ty::boxable(want.inner()) {
-            if !keep {
-                return None;
-            }
-            let prev = self.narrowed.insert(key.clone(), want.clone());
-            return Some(vec![(key, prev)]);
-        }
-        if members.is_some() || cur.nullish().is_some() {
-            // The type may itself be a union, in which case every member of it
-            // survives: `v is string | number` keeps both.
-            let mut wants: Vec<Ty> = match self.a.tagged_members(want.inner()) {
-                Some(ms) => ms,
-                None => vec![want.inner().clone()],
-            };
-            if let Some(nullish) = want.nullish() {
-                if nullish.null { wants.push(Ty::Null); }
-                if nullish.undef { wants.push(Ty::Undef); }
-            }
-            return self.narrow_shape(target, keep, |m| {
-                wants.iter().any(|w| m.assignable_to(w))
-            });
-        }
-        if !keep || cur.inner() == want.inner() {
-            return None;
-        }
-        let prev = self.narrowed.insert(key.clone(), want.clone());
-        Some(vec![(key, prev)])
-    }
-
-    fn narrow_typeof(
-        &mut self,
-        target: &'a Expression<'a>,
-        word: &str,
-        keep: bool,
-    ) -> Option<Vec<(String, Option<Ty>)>> {
-        let key = self.path_key(target)?;
-        let cur = match self.narrowed.get(&key) {
-            Some(t) => t.clone(),
-            None => self.current_ty(target),
-        };
-        let of = cur.inner().clone();
-        let members = match self.a.tagged_members(&of) {
-            Some(m) => m,
-            // A plain option is one member and its absence. `number |
-            // undefined` is not a sum, so nothing here narrowed it at all and
-            // `typeof x === "number"` left it optional; a `string | undefined`
-            // survived only because a pointer read tolerates the null.
-            //
-            // Only where there is an option to remove: a type with no nullish
-            // part has nothing this can say that the declaration did not, and
-            // narrowing one to `never` on the branch a redundant test proves
-            // impossible would refuse programs that are fine today.
-            None if cur.nullish().is_some() => vec![of.clone()],
-            None => return None,
-        };
-        let nullish = cur.nullish().unwrap_or(Nullish { null: false, undef: false });
-        // An `unknown` is `undefined` when its pointer is null, so the option
-        // it carries is not in the annotation the way a sum's is.
-        let nullish = if of == Ty::Unknown {
-            Nullish { null: nullish.null, undef: true }
-        } else {
-            nullish
-        };
-
-        // `typeof null` is `"object"` and `typeof undefined` is its own word,
-        // so which of the two the option admits follows the same rule the
-        // members do.
-        let left = Nullish {
-            null: nullish.null && (("object" == word) == keep),
-            undef: nullish.undef && (("undefined" == word) == keep),
-        };
-        let kept: Vec<Ty> = members
-            .iter()
-            .filter(|m| (crate::ty::type_of_name(m) == word) == keep)
-            .cloned()
-            .collect();
-        // A described box is one member however many types it holds, so a
-        // word naming one of them is not answerable by filtering the member
-        // list: every type in the box answers its own word and the member
-        // answers none. What the box can hold is known here, so the branch
-        // that keeps the word narrows to the types that answer it.
-        //
-        // Only where the ordinary filter found nothing, which is what keeps
-        // `"object"` out of this: that word is `Array`'s, `Dict`'s and
-        // `Null`'s as well, and they are members in their own right.
-        if keep && kept.is_empty() && members.contains(&Ty::Described) {
-            let hit: Vec<Ty> = self
-                .a
-                .described
-                .iter()
-                .filter(|t| crate::ty::type_of_name(t) == word)
-                .cloned()
-                .collect();
-            if !hit.is_empty() {
-                let narrowed = match hit.len() {
-                    1 => hit.into_iter().next().unwrap_or(Ty::Error),
-                    _ => Ty::Sum(self.intern_sum(hit)),
-                };
-                if narrowed == cur {
-                    return None;
-                }
-                let prev = self.narrowed.insert(key.clone(), narrowed);
-                return Some(vec![(key, prev)]);
-            }
-        }
-        let narrowed = self.tagged_of(kept, &members, &of, left);
-        if narrowed == cur {
-            return None;
-        }
-        let prev = self.narrowed.insert(key.clone(), narrowed);
-        Some(vec![(key, prev)])
     }
 
     /// The type a subset of a union's members makes: one member is that
@@ -6273,12 +4944,11 @@ impl<'a> Infer<'a> {
                 }
             }
             Expression::StaticMemberExpression(m) => {
-                // A member is declared by whatever its base is here, which a
-                // test may have narrowed: `x.count` after `typeof x ===
+                // A member is declared by whatever its base was read as, which
+                // a test may have narrowed: `x.count` after `typeof x ===
                 // "number"` ruled the number out is `Opts`'s field, where the
                 // base's own declaration is a union that has no such field.
-                let narrowed_base = self.path_key(&m.object).and_then(|k| self.narrowed.get(&k).cloned());
-                let obj = match narrowed_base {
+                let obj = match self.ty_at_opt(m.object.node_id()) {
                     Some(t) => t,
                     None => self.path_ty(&m.object),
                 };
@@ -6345,25 +5015,6 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// Undoing what a test narrowed, in the order an undo log has to be
-    /// replayed: last first.
-    ///
-    /// `a && b` narrows twice, and both may be about the same name. Replaying
-    /// forwards would restore what the left test found and then overwrite it
-    /// with what the right one did, leaving the name narrowed after the branch
-    /// it was narrowed in.
-    pub(super) fn unnarrow(&mut self, saved: Vec<(String, Option<Ty>)>) {
-        for (k, t) in saved.into_iter().rev() {
-            match t {
-                Some(t) => self.narrowed.insert(k, t),
-                None => self.narrowed.remove(&k),
-            };
-        }
-    }
-
-
-
-
 }
 
 /// The union of two string literal types, or `None` if either is something
@@ -6405,7 +5056,7 @@ fn object_literal_str(o: &ObjectExpression<'_>, name: &str) -> Option<String> {
 
 /// `x.tag === "lit"` decomposed into the object, the property and the literal.
 /// `typeof e` compared against a string literal, as the pair a narrowing needs.
-fn typeof_test<'x>(
+pub(super) fn typeof_test<'x>(
     a: &'x Expression<'x>,
     b: &'x Expression<'x>,
 ) -> Option<(&'x Expression<'x>, String)> {
@@ -6417,7 +5068,7 @@ fn typeof_test<'x>(
     Some((&u.argument, sl.value.as_str().to_string()))
 }
 
-fn union_tag_test<'a>(
+pub(super) fn union_tag_test<'a>(
     member: &'a Expression<'a>,
     lit: &Expression<'a>,
 ) -> Option<(&'a Expression<'a>, String, String)> {
@@ -6435,14 +5086,14 @@ fn union_tag_test<'a>(
 
 /// The value a `typeof` is asking about, for a `switch` whose discriminant is
 /// one: `switch (typeof x)` decides the same thing a chain of `===` does.
-fn typeof_arg<'x>(e: &'x Expression<'x>) -> Option<&'x Expression<'x>> {
+pub(super) fn typeof_arg<'x>(e: &'x Expression<'x>) -> Option<&'x Expression<'x>> {
     let Expression::UnaryExpression(u) = e else { return None };
     (u.operator == UnaryOperator::Typeof).then(|| &u.argument)
 }
 
 /// `x.kind` on its own, for a `switch` discriminant: the `===` form pairs it
 /// with the literal, and a `switch` has the literals one per arm instead.
-fn union_tag_of<'a>(e: &'a Expression<'a>) -> Option<(&'a Expression<'a>, String)> {
+pub(super) fn union_tag_of<'a>(e: &'a Expression<'a>) -> Option<(&'a Expression<'a>, String)> {
     let Expression::StaticMemberExpression(m) = e else { return None };
     Some((&m.object, m.property.name.as_str().to_string()))
 }

@@ -1033,7 +1033,7 @@ impl<'a> Binder<'a> {
                 if u.operator == UnaryOperator::Delete
                     && let Some(m) = u.argument.without_parentheses().as_member_expression()
                 {
-                    self.mutation(Target::Member(m), Source::Computed);
+                    self.mutation(Target::Member(m), Source::Deleted);
                 }
             }
             Expression::UpdateExpression(u) => {

@@ -5786,13 +5786,14 @@ impl<'a> Infer<'a> {
         // the function half of a union the layout still declares both
         // halves of, so the narrowed type of the path is asked before the
         // declaration.
-        let proved = self
-            .member_key(m)
-            .and_then(|k| self.narrowed.get(&k).cloned())
-            .and_then(|t| match t.inner() {
-                Ty::Fn(f) => Some((f.clone(), t.is_opt())),
-                _ => None,
-            });
+        let declared = self.a.declared_field(&recv, &prop).map(|f| f.ty.clone());
+        let narrowed = declared
+            .as_ref()
+            .and_then(|d| self.flow_ty(&c.callee, d).filter(|t| t != d));
+        let proved = narrowed.clone().and_then(|t| match t.inner() {
+            Ty::Fn(f) => Some((f.clone(), t.is_opt())),
+            _ => None,
+        });
         if let Some((ft, declared_opt)) = proved.or_else(|| self.callable_field(&recv, &prop)) {
             if ft.construct && !ft.callable_constructor {
                 self.err(c.span, "a constructor must be invoked with `new`");
@@ -5803,7 +5804,7 @@ impl<'a> Infer<'a> {
             // path rather than what the layout declares. Reading only the
             // declaration meant `if (c.f === undefined) return;` did not
             // let `c.f()` through.
-            let optional = match self.member_key(m).and_then(|k| self.narrowed.get(&k)) {
+            let optional = match &narrowed {
                 Some(t) => t.nullish().is_some_and(|n| n.undef),
                 None => declared_opt,
             };

@@ -110,7 +110,6 @@ impl<'a> Infer<'a> {
         let saved_fn = self.cur_fn.take();
         let saved_class = self.cur_class.take();
         let saved_this = std::mem::take(&mut self.this_sym);
-        let saved_narrowed = std::mem::take(&mut self.narrowed);
         let properties = self.type_expando(sym);
         if let Some(key) = self.fn_key(name).cloned()
             && let Some(sig) = self.a.fns.get_mut(&key)
@@ -120,7 +119,6 @@ impl<'a> Infer<'a> {
         self.cur_fn = saved_fn;
         self.cur_class = saved_class;
         self.this_sym = saved_this;
-        self.narrowed = saved_narrowed;
         self.file = saved_file;
         self.scope = saved_scope;
         self.type_params = saved_types;

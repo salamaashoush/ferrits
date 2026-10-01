@@ -202,12 +202,10 @@ impl<'a> Infer<'a> {
         let saved_fn = self.cur_fn.take();
         let saved_class = self.cur_class.take();
         let saved_this = std::mem::take(&mut self.this_sym);
-        let saved_narrowed = std::mem::take(&mut self.narrowed);
         let result = resolve(self, initializer);
         self.cur_fn = saved_fn;
         self.cur_class = saved_class;
         self.this_sym = saved_this;
-        self.narrowed = saved_narrowed;
         self.file = saved_file;
         self.scope = saved_scope;
         self.type_params = saved_types;
@@ -392,9 +390,7 @@ impl<'a> Infer<'a> {
     pub(super) fn body_return_ty(&mut self, stmts: &'a [Statement<'a>]) -> Option<Ty> {
         let quiet = std::mem::replace(&mut self.quiet, true);
         let outer = self.return_collect.replace((self.cur_fn.clone(), Vec::new()));
-        let narrowed = self.narrowed.clone();
         self.tc_seq(stmts);
-        self.narrowed = narrowed;
         let mut found = std::mem::replace(&mut self.return_collect, outer).map(|(_, all)| all).unwrap_or_default();
         self.quiet = quiet;
         // A path off the end answers `undefined` as a bare `return` does.
@@ -692,11 +688,9 @@ impl<'a> Infer<'a> {
                     let prev_yield = self.yield_ty.replace(Ty::Unknown);
                     let probe = self.yield_probe.replace(Vec::new());
                     let prev_async = std::mem::replace(&mut self.in_async, is_async);
-                    let outer = self.narrowed.clone();
                     if let LamBody::Block(b) = &body {
                         self.tc_seq(&b.statements);
                     }
-                    self.narrowed = outer;
                     self.in_async = prev_async;
                     let seen = std::mem::replace(&mut self.yield_probe, probe).unwrap_or_default();
                     self.yield_ty = prev_yield;
@@ -854,10 +848,6 @@ impl<'a> Infer<'a> {
         let prev_yield = std::mem::replace(&mut self.yield_ty, is_generator.then(|| yields.clone()));
         let prev_hinted =
             std::mem::replace(&mut self.ret_hinted, ret_ann.is_none() && inner_ret == Ty::Bool);
-        // What a lambda's body proves is about that body. It runs whenever it
-        // is called rather than where it is written, so nothing it establishes
-        // holds for the code after it.
-        let outer = self.narrowed.clone();
         match &body {
             LamBody::Block(b) => self.tc_seq(&b.statements),
             LamBody::Expr(e) => {
@@ -881,7 +871,6 @@ impl<'a> Infer<'a> {
         self.in_async = prev_async;
         self.yield_ty = prev_yield;
         self.ret_hinted = prev_hinted;
-        self.narrowed = outer;
 
         // `this` inside an arrow is the enclosing method's receiver, which is
         // a value the lifted body cannot otherwise reach. A body with a

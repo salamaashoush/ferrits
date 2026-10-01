@@ -1389,15 +1389,6 @@ impl Analysis {
     }
 }
 
-/// Keeps a name to what an LLVM identifier accepts.
-/// What is known about each path beyond its declared type, by the key
-/// `path_key` gives it.
-///
-/// A fact in here is either a test that proved something or a store that made
-/// it so. The two are the same kind of fact and join the same way, which is
-/// what `join_branches` does at every `if`.
-pub(crate) type Narrowed = HashMap<String, Ty>;
-
 /// The name a class member is filed under, including one a computed key gave
 /// it.
 ///
@@ -3614,25 +3605,19 @@ pub struct Infer<'a> {
     /// What each `yield` hands over, collected while a generator that did not
     /// say is read for it.
     yield_probe: Option<Vec<Ty>>,
-    /// Flow-narrowed types, keyed by a canonical access path.
-    narrowed: Narrowed,
     /// Each file's flow graph, built the first time a read in it asks.
     flows: Vec<Option<std::rc::Rc<flow::Graph<'a>>>>,
-    /// What each flow node writes and reads, by file and node, worked out
-    /// once rather than at every read whose walk passes the node; the
-    /// bindings every test in a file reads; and the ids the two are in.
-    flow_facts: Vec<Vec<Option<std::rc::Rc<flow::Facts>>>>,
-    flow_file_reads: HashMap<FileId, std::rc::Rc<HashSet<u32>>>,
-    flow_root_ids: HashMap<String, u32>,
-    /// What a reference held at a join, by file, node, scope, reference and
-    /// declared type, for the walks of later reads that pass the same join.
-    /// Valid while `flow_epoch` is what it was when the entry was made, which
-    /// is until a node's recorded type changes.
-    flow_cache: HashMap<flow::CacheKey, (u64, Option<Ty>)>,
-    flow_epoch: u64,
-    /// `TSLLVM_FLOW_SHADOW`: every read the narrowing map answers is asked
-    /// of the flow graph too, and where the two differ it is printed.
-    flow_shadow: bool,
+    /// What each file's flow nodes write and read, worked out once per file.
+    flow_facts: Vec<Option<std::rc::Rc<flow::FileFacts>>>,
+    /// Every reference a flow question has named, interned.
+    flow_refs: flow::Refs,
+    /// The reference each node reads, where its path has no computed key.
+    flow_ref_at: HashMap<(FileId, NodeId), Option<u32>>,
+    /// Whether a stored value reads an `any`, by file, scope and node.
+    flow_any: HashMap<(FileId, u32, NodeId), bool>,
+    /// Whether a binding is written from another function, by file and the
+    /// file's own symbol.
+    flow_elsewhere: HashMap<(FileId, SymbolId), bool>,
     /// `const ok = x !== undefined && ...`: a test held in a `const`, which
     /// narrows where the name is tested as it would have where it was written.
     condition_aliases: HashMap<SymbolId, (FileId, &'a Expression<'a>)>,
@@ -3932,14 +3917,12 @@ fn typed<'a>(
         return_collect: None,
         yield_ty: None,
         yield_probe: None,
-        narrowed: Narrowed::default(),
         flows: Vec::new(),
         flow_facts: Vec::new(),
-        flow_file_reads: HashMap::default(),
-        flow_root_ids: HashMap::default(),
-        flow_cache: HashMap::default(),
-        flow_epoch: 0,
-        flow_shadow: std::env::var_os("TSLLVM_FLOW_SHADOW").is_some(),
+        flow_refs: flow::Refs::default(),
+        flow_ref_at: HashMap::default(),
+        flow_any: HashMap::default(),
+        flow_elsewhere: HashMap::default(),
         condition_aliases: HashMap::default(),
         unify_nested: 0,
         recording: false,
@@ -4292,6 +4275,7 @@ fn typed<'a>(
 
 /// The types `typed` settled, and every error it reported on the way.
 pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) {
+
     crate::rc::set_native_classes(HashMap::default());
     match typed(graph, opts, &[], true) {
         Ok(inf) => (inf.a, inf.errors),
@@ -4305,6 +4289,7 @@ fn analyze_once<'a>(
     described: &[Ty],
     boxed_out: &mut Vec<Ty>,
 ) -> Result<Analysis, Vec<Error>> {
+
     let strict_f64 = opts.strict_f64;
     let mut inf = match typed(graph, opts, described, false) {
         Ok(inf) => inf,

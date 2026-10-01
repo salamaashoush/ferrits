@@ -10,9 +10,15 @@
 //! source is the reference, and the names here are its names.
 
 mod bind;
+mod facts;
+mod join;
+mod narrow;
 mod query;
+mod refs;
 
-pub(in crate::infer) use query::Facts;
+pub(in crate::infer) use facts::FileFacts;
+pub(in crate::infer) use query::Settled;
+pub(in crate::infer) use refs::Refs;
 
 use oxc_ast::ast::*;
 use oxc_syntax::node::NodeId;
@@ -22,10 +28,6 @@ use rustc_hash::FxHashMap as HashMap;
 pub use bind::bind;
 
 pub type FlowId = u32;
-
-/// A join's answer for one reference: the file, the join, the scope the
-/// walk read node types under, the reference's key and its declared type.
-pub type CacheKey = (u32, FlowId, u32, std::rc::Rc<str>, crate::ty::Ty);
 
 /// The node every path that cannot be taken ends at.
 pub const UNREACHABLE: FlowId = 0;
@@ -78,6 +80,8 @@ pub enum Source<'a> {
     Computed,
     /// A part of a destructured value, or an element a loop takes.
     Part,
+    /// `delete o.k`, which leaves `undefined`.
+    Deleted,
 }
 
 #[derive(Default)]

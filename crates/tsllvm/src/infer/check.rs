@@ -152,9 +152,7 @@ impl<'a> Infer<'a> {
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
         let prev_yield = self.yield_ty.replace(Ty::Unknown);
         let probe = self.yield_probe.replace(Vec::new());
-        let outer = self.narrowed.clone();
         self.tc_seq(&block.statements);
-        self.narrowed = outer;
         let seen = std::mem::replace(&mut self.yield_probe, probe).unwrap_or_default();
         self.yield_ty = prev_yield;
         self.in_async = prev_async;
@@ -665,10 +663,6 @@ impl<'a> Infer<'a> {
         let name = name.to_string();
         let sig = sig.clone();
         self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span());
-        // A body knows nothing about the paths another body narrowed, and a
-        // block no longer unwinds what it proved, so this is where the slate
-        // is cleared.
-        let outer = std::mem::take(&mut self.narrowed);
         self.bind_params(f.params(), &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name));
         let prev_yield = std::mem::replace(
@@ -703,7 +697,6 @@ impl<'a> Infer<'a> {
         self.yield_ty = prev_yield;
         self.in_async = prev_async;
         self.cur_fn = prev;
-        self.narrowed = outer;
         self.binds_arguments.pop();
     }
 
@@ -738,7 +731,6 @@ impl<'a> Infer<'a> {
         let f = &m.value;
         let Some(b) = &f.body else { return };
         self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span());
-        let outer = std::mem::take(&mut self.narrowed);
         self.this_sym.push(Ty::Class(cname.to_string()));
         self.cur_class = Some(cname.to_string());
         self.bind_params(&f.params, &sig.params);
@@ -763,21 +755,11 @@ impl<'a> Infer<'a> {
         self.cur_fn = prev;
         self.cur_class = None;
         self.this_sym.pop();
-        self.narrowed = outer;
         self.binds_arguments.pop();
     }
 
     pub(super) fn tc_class_body(&mut self, class: &'a Class<'a>, cname: &str) {
         let cname = cname.to_string();
-        // What one member proved about `this` says nothing about the next: a
-        // method runs when it is called, not after whichever member happens to
-        // be written above it. Without this, `set(x) { this.v = x }` narrowed
-        // `this.v` to a `string` and every member after it read one, so a
-        // sibling returning `this.v` as a `string` was accepted and answered
-        // null. A body of its own clears the slate the same way in
-        // `tc_body_of`; a class member had no such place until there were two
-        // instantiations of one class to walk and the leak crossed them.
-        let outer = std::mem::take(&mut self.narrowed);
         for el in &class.body.body {
             if let ClassElement::PropertyDefinition(p) = el
                 && let Some(v) = &p.value
@@ -820,11 +802,8 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let ClassElement::MethodDefinition(m) = el else { continue };
-            let saved = std::mem::take(&mut self.narrowed);
             self.tc_class_member(m, &cname);
-            self.narrowed = saved;
         }
-        self.narrowed = outer;
     }
 
     fn tc_class_member(&mut self, m: &'a MethodDefinition<'a>, cname: &str) {
@@ -1533,14 +1512,6 @@ impl<'a> Infer<'a> {
             Statement::ExpressionStatement(e) => {
                 if crate::loader::side_effect_import(&e.expression) { return; }
                 self.tc_expr(&e.expression, None);
-                // `assertIsString(v)`, whose annotation says what holds if it
-                // returns at all. It narrows from here to the end of the
-                // block rather than on a branch, which is the difference
-                // between `asserts v is T` and `v is T`, so the undo is
-                // dropped rather than run.
-                if let Expression::CallExpression(c) = &e.expression {
-                    let _ = self.narrow_assertion(c);
-                }
             }
             Statement::ReturnStatement(r) => {
                 if self.return_collect.as_ref().is_some_and(|(owner, _)| *owner == self.cur_fn) {
@@ -1617,40 +1588,17 @@ impl<'a> Infer<'a> {
                     return;
                 }
                 self.tc_cond(&s.test);
-                let before = self.narrowed.clone();
-
-                let saved = self.narrow(&s.test, true);
                 self.tc_stmt(&s.consequent);
-                let after_then = std::mem::replace(&mut self.narrowed, before.clone());
-                let then_exits = stmt_exits(&s.consequent);
-                drop(saved);
-
-                let saved = self.narrow(&s.test, false);
-                let mut else_exits = false;
                 if let Some(a) = &s.alternate {
                     self.tc_stmt(a);
-                    else_exits = stmt_exits(a);
                 }
-                let after_else = std::mem::replace(&mut self.narrowed, before.clone());
-                drop(saved);
-
-                // What a path holds past the `if` is what the branch that ran
-                // left it as. Where both can run and they disagree, nothing is
-                // known that was not known before, and a branch that cannot
-                // fall through says nothing about what follows: that last case
-                // is what makes `if (x === undefined) return;` narrow the rest
-                // of the function.
-                self.narrowed =
-                    join_branches(&before, after_then, then_exits, after_else, else_exits);
             }
             Statement::WhileStatement(s) => {
                 self.tc_cond(&s.test);
-                let saved = self.narrow(&s.test, true);
-                self.tc_maybe(|me| me.tc_stmt(&s.body));
-                self.unnarrow(saved);
+                self.tc_stmt(&s.body);
             }
             Statement::DoWhileStatement(s) => {
-                self.tc_maybe(|me| me.tc_stmt(&s.body));
+                self.tc_stmt(&s.body);
                 self.tc_cond(&s.test);
             }
             Statement::ForStatement(s) => {
@@ -1666,12 +1614,10 @@ impl<'a> Infer<'a> {
                 if let Some(t) = &s.test {
                     self.tc_cond(t);
                 }
-                self.tc_maybe(|me| {
-                    me.tc_stmt(&s.body);
-                    if let Some(u) = &s.update {
-                        me.tc_expr(u, None);
-                    }
-                });
+                self.tc_stmt(&s.body);
+                if let Some(u) = &s.update {
+                    self.tc_expr(u, None);
+                }
             }
             Statement::ForOfStatement(s) => {
                 // `for (using x of xs)` disposes at the end of every turn, and
@@ -1866,7 +1812,7 @@ impl<'a> Infer<'a> {
                 } else {
                     self.err(s.span, "`for...of` needs a `const`/`let` binding");
                 }
-                self.tc_maybe(|me| me.tc_stmt(&s.body));
+                self.tc_stmt(&s.body);
             }
             // `for...in` enumerates property names, which for a layout are
             // the ones it declares and for an array are its indices written
@@ -1892,7 +1838,7 @@ impl<'a> Infer<'a> {
                 } else {
                     self.err(s.span, "`for...in` needs a `const`/`let` binding");
                 }
-                self.tc_maybe(|me| me.tc_stmt(&s.body));
+                self.tc_stmt(&s.body);
             }
             Statement::ThrowStatement(t) => {
                 let ty = self.tc_expr(&t.argument, None);
@@ -1908,24 +1854,7 @@ impl<'a> Infer<'a> {
                 self.throwable(&ty);
             }
             Statement::TryStatement(t) => {
-                // Past a `try` with a handler, either the block ran to its end
-                // or the handler did, which is two branches joined the way an
-                // `if`'s are: `let p; try { p = a() } catch { p = "" }` leaves
-                // `p` assigned, and a handler that returns leaves what the
-                // block proved. The handler starts from what held before,
-                // less anything the block changed, since it may have stopped
-                // anywhere.
-                let before = self.narrowed.clone();
-                if t.handler.is_none() {
-                    self.tc_maybe(|me| me.tc_seq(&t.block.body));
-                } else {
-                    self.tc_seq(&t.block.body);
-                }
-                let after_block = std::mem::replace(&mut self.narrowed, before.clone());
-                let block_exits = always_returns(&t.block.body, &|_| false);
-                if t.handler.is_some() {
-                    self.narrowed.retain(|k, v| after_block.get(k) == Some(v));
-                }
+                self.tc_seq(&t.block.body);
                 if let Some(h) = &t.handler {
                     if let Some(param) = &h.param {
                         let BindingPattern::BindingIdentifier(id) = &param.pattern else {
@@ -1972,9 +1901,6 @@ impl<'a> Infer<'a> {
                         }
                     }
                     self.tc_seq(&h.body.body);
-                    let after_handler = std::mem::replace(&mut self.narrowed, before.clone());
-                    let handler_exits = always_returns(&h.body.body, &|_| false);
-                    self.narrowed = join_branches(&before, after_block, block_exits, after_handler, handler_exits);
                 }
                 if let Some(f) = &t.finalizer {
                     self.tc_seq(&f.body);
@@ -2004,16 +1930,6 @@ impl<'a> Infer<'a> {
                         self.exhaustive.insert((self.file, s.span.start));
                     }
                 }
-                // Every literal an arm names, which is what a `default`
-                // rules out: the arm that runs is the one no other matched.
-                let named: Vec<String> = s
-                    .cases
-                    .iter()
-                    .filter_map(|c| match c.test.as_ref() {
-                        Some(Expression::StringLiteral(l)) => Some(l.value.to_string()),
-                        _ => None,
-                    })
-                    .collect();
                 for case in &s.cases {
                     if let Some(t) = &case.test {
                         let got = self.tc_expr(t, Some(&d));
@@ -2022,26 +1938,9 @@ impl<'a> Infer<'a> {
                             self.err(t.span(), format!("cannot compare `{}` with `{}`", g, dd));
                         }
                     }
-                    // An arm narrows what the switch is on, exactly as the
-                    // chain of `===` it stands for would: the arm keeps the
-                    // member its literal names and the `default` keeps the
-                    // ones no arm did.
-                    let undo = match case.test.as_ref() {
-                        Some(Expression::StringLiteral(l)) => {
-                            let lit = [l.value.to_string()];
-                            self.narrow_case(&s.discriminant, &lit, true)
-                        }
-                        Some(_) => Vec::new(),
-                        None => self.narrow_case(&s.discriminant, &named, false),
-                    };
-                    // One arm of several, so what it assigned is not what
-                    // holds after the switch.
-                    self.tc_maybe(|me| {
-                        for st in &case.consequent {
-                            me.tc_stmt(st);
-                        }
-                    });
-                    self.unnarrow(undo);
+                    for st in &case.consequent {
+                        self.tc_stmt(st);
+                    }
                 }
             }
             Statement::LabeledStatement(l) => self.tc_stmt(&l.body),
@@ -2682,40 +2581,6 @@ impl<'a> Infer<'a> {
     }
 }
 
-/// What is known after an `if`, from what each branch left known.
-///
-/// A fact here is either a test that proved something or a store that made it
-/// so, and the two join the same way: a path both branches agree about keeps
-/// the agreement, and one they do not falls back to what was known before
-/// them. A branch that cannot fall through contributes nothing at all.
-fn join_branches(
-    before: &Narrowed,
-    then_side: Narrowed,
-    then_exits: bool,
-    else_side: Narrowed,
-    else_exits: bool,
-) -> Narrowed {
-    match (then_exits, else_exits) {
-        (true, true) => before.clone(),
-        (true, false) => else_side,
-        (false, true) => then_side,
-        (false, false) => {
-            let mut out: Narrowed = Narrowed::default();
-            for (k, v) in &then_side {
-                if else_side.get(k) == Some(v) {
-                    out.insert(k.clone(), v.clone());
-                } else if let Some(b) = before.get(k) {
-                    out.insert(k.clone(), b.clone());
-                }
-            }
-            for (k, b) in before {
-                out.entry(k.clone()).or_insert_with(|| b.clone());
-            }
-            out
-        }
-    }
-}
-
 /// A container written with nothing in it and nothing said about what it
 /// holds, which is a question rather than a type.
 fn empty_container(e: &Expression<'_>) -> bool {
@@ -2759,26 +2624,6 @@ pub(super) fn always_returns(stmts: &[Statement<'_>], ex: Exhaustive<'_>) -> boo
     stmts.iter().any(|s| stmt_returns(s, ex))
 }
 
-/// Whether nothing after this statement in its block can be reached.
-///
-/// Wider than `stmt_returns`, and for a different question: that one asks
-/// whether a function answered, which `continue` does not, and this asks
-/// whether the rest of the block runs, which it does not. It is what makes
-/// `if (x === undefined) continue;` narrow the rest of a loop body the way an
-/// early `return` narrows the rest of a function.
-pub(super) fn stmt_exits(s: &Statement<'_>) -> bool {
-    match s {
-        Statement::BreakStatement(_) | Statement::ContinueStatement(_) => true,
-        Statement::BlockStatement(b) => b.body.iter().any(stmt_exits),
-        Statement::IfStatement(i) => {
-            i.alternate.as_ref().is_some_and(|a| stmt_exits(&i.consequent) && stmt_exits(a))
-        }
-        Statement::LabeledStatement(l) => stmt_exits(&l.body),
-        // Whether the rest of a block runs is not a question about types, so
-        // a switch here is read by its `default` alone.
-        other => stmt_returns(other, &|_| false),
-    }
-}
 
 pub(super) fn stmt_returns(s: &Statement<'_>, ex: Exhaustive<'_>) -> bool {
     match s {
