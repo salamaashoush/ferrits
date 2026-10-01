@@ -2864,14 +2864,14 @@ impl<'a> Checker<'a> {
         let ret = self.return_type_node_of(d)?;
         let TSType::TSTypePredicate(p) = ret else { return None };
         let ty = p.type_annotation.as_ref().map(|a| self.get_type_from_type_node(d.file, &a.type_annotation));
-        let (kind, parameter_index) = match &p.parameter_name {
-            TSTypePredicateName::This(_) => (if p.asserts { PredicateKind::AssertsThis } else { PredicateKind::This }, None),
+        let (kind, parameter_name, parameter_index) = match &p.parameter_name {
+            TSTypePredicateName::This(_) => (if p.asserts { PredicateKind::AssertsThis } else { PredicateKind::This }, None, None),
             TSTypePredicateName::Identifier(id) => {
                 let index = self.parameter_index_of(d, id.name.as_str());
-                (if p.asserts { PredicateKind::AssertsIdentifier } else { PredicateKind::Identifier }, index)
+                (if p.asserts { PredicateKind::AssertsIdentifier } else { PredicateKind::Identifier }, Some(id.name.to_string()), index)
             }
         };
-        Some(TypePredicate { kind, parameter_index, ty })
+        Some(TypePredicate { kind, parameter_name, parameter_index, ty })
     }
 
     fn return_type_from_annotation(&mut self, s: SignatureId) -> Option<TypeId> {
@@ -3133,6 +3133,7 @@ impl<'a> Checker<'a> {
 #[derive(Clone, Debug)]
 pub(crate) struct TypePredicate {
     pub kind: PredicateKind,
+    pub parameter_name: Option<String>,
     pub parameter_index: Option<usize>,
     pub ty: Option<TypeId>,
 }

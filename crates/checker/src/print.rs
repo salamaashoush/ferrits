@@ -373,10 +373,7 @@ impl Checker<'_> {
             let name = self.symbols.get(*p).name.clone();
             let rest = sig.has_rest && i + 1 == n;
             let optional = !rest && i >= sig.min_argument_count;
-            let mut t = self.get_type_of_symbol(*p);
-            if optional {
-                t = self.remove_undefined(t);
-            }
+            let t = self.parameter_type_for_printing(*p);
             let text = self.print(t, Ctx::Top, seen);
             params.push(if rest {
                 format!("...{name}: {text}")
@@ -387,8 +384,13 @@ impl Checker<'_> {
             });
         }
         let _ = write!(out, "({})", params.join(", "));
-        let ret = self.return_type_of_signature(s);
-        let ret = self.print(ret, Ctx::Top, seen);
+        let ret = match self.get_type_predicate_of_signature(s) {
+            Some(p) => self.type_predicate_to_string(&p, seen),
+            None => {
+                let r = self.return_type_of_signature(s);
+                self.print(r, Ctx::Top, seen)
+            }
+        };
         if arrow {
             let _ = write!(out, " => {ret}");
         } else {
@@ -397,11 +399,50 @@ impl Checker<'_> {
         out
     }
 
+    /// `serializeTypeForDeclaration` for a parameter: the type its
+    /// annotation says where the symbol's type is still that, which keeps
+    /// the alias it was written with and leaves out the `undefined` an
+    /// optional parameter adds; the symbol's own type otherwise.
+    fn parameter_type_for_printing(&mut self, p: SymbolId) -> TypeId {
+        let actual = self.get_type_of_symbol(p);
+        let Some(d) = self.symbols.get(p).value_declaration else { return actual };
+        let (annotation, optional) = match self.kind(d) {
+            oxc_ast::AstKind::FormalParameter(fp) => (fp.type_annotation.as_deref(), fp.optional),
+            oxc_ast::AstKind::FormalParameterRest(r) => (r.type_annotation.as_deref(), false),
+            _ => (None, false),
+        };
+        let Some(annotation) = annotation else { return actual };
+        let written = self.get_type_from_type_node(d.file, &annotation.type_annotation);
+        if actual == written || (optional && actual == self.get_optional_type(written)) {
+            return written;
+        }
+        actual
+    }
+
+    /// `typeParameterToDeclaration`: the name, its constraint and its
+    /// default.
     fn type_parameter_to_string(&mut self, tp: TypeId, seen: &mut Vec<TypeId>) -> String {
-        let name = self.ty(tp).symbol.map(|s| self.symbols.get(s).name.clone()).unwrap_or_else(|| "T".into());
-        match self.constraint_of_type_parameter(tp) {
-            Some(c) => format!("{name} extends {}", self.print(c, Ctx::Top, seen)),
-            None => name,
+        let mut out = self.ty(tp).symbol.map(|s| self.symbols.get(s).name.clone()).unwrap_or_else(|| "T".into());
+        if let Some(c) = self.constraint_of_type_parameter(tp) {
+            let _ = write!(out, " extends {}", self.print(c, Ctx::Top, seen));
+        }
+        if let Some(d) = self.default_of_type_parameter(tp) {
+            let _ = write!(out, " = {}", self.print(d, Ctx::Top, seen));
+        }
+        out
+    }
+
+    /// `typePredicateToTypePredicateNode`.
+    fn type_predicate_to_string(&mut self, p: &crate::flow::TypePredicate, seen: &mut Vec<TypeId>) -> String {
+        use crate::flow::PredicateKind as K;
+        let asserts = if matches!(p.kind, K::AssertsIdentifier | K::AssertsThis) { "asserts " } else { "" };
+        let name = match p.kind {
+            K::Identifier | K::AssertsIdentifier => p.parameter_name.clone().unwrap_or_default(),
+            K::This | K::AssertsThis => "this".to_string(),
+        };
+        match p.ty {
+            Some(t) => format!("{asserts}{name} is {}", self.print(t, Ctx::Top, seen)),
+            None => format!("{asserts}{name}"),
         }
     }
 
