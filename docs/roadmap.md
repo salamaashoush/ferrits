@@ -24,33 +24,33 @@ ES2027 is tracked against a pinned draft until publication.
 <!-- ledger:counts -->
 
 ```
-compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.0
+compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    738        78           9       44          0       83    952
-Web APIs                      220        17          74      127          0      146    584
-node modules and globals      835        99        1381      167        165      488   3135
-tsllvm: modules              3410       919           0        0          0        0   4329
+ECMAScript                    744        77           4       44          0       83    952
+Web APIs                      223        17          74      124          0      146    584
+node modules and globals      837        98        1380      167        165      488   3135
+tsllvm: modules              3420       919           0        0          0        0   4339
 
-wasm32-wasip1               1610 of 1743 built members compile, 133 refused by name, 0 failed
-wasm32-wasip2               1708 of 1743 built members compile, 35 refused by name, 0 failed
-wasm32-wasip3               1708 of 1743 built members compile, 35 refused by name, 0 failed
-wasm32-wasip1-threads       1630 of 1743 built members compile, 113 refused by name, 0 failed
+wasm32-wasip1               1616 of 1749 built members compile, 133 refused by name, 0 failed
+wasm32-wasip2               1714 of 1749 built members compile, 35 refused by name, 0 failed
+wasm32-wasip3               1714 of 1749 built members compile, 35 refused by name, 0 failed
+wasm32-wasip1-threads       1636 of 1749 built members compile, 113 refused by name, 0 failed
 
 ES2015                    23 of 25 built
 ES2016                     1 of 1 built
 ES2017                     3 of 3 built
-ES2018                     4 of 6 built
+ES2018                     6 of 6 built
 ES2019                     2 of 2 built
 ES2020                     6 of 7 built
 ES2021                     2 of 2 built
 ES2022                     4 of 6 built
 ES2023                     2 of 2 built
-ES2024                     0 of 1 built
-ES2025                     1 of 3 built
+ES2024                     1 of 1 built
+ES2025                     3 of 3 built
 ES2026                    16 of 17 built
 ES2027                   239 of 269 built
-standard library through ES2025   435 of 608 built
+standard library through ES2025   436 of 608 built
 
 globals                        2 of 3 built
 node:assert                   14 of 41 built
@@ -68,7 +68,7 @@ node:dns/promises             13 of 61 built
 node:domain                    0 of 12 built
 node:events                    0 of 33 built
 node:ffi                       2 of 65 built
-node:fs                      123 of 187 built
+node:fs                      124 of 187 built
 node:fs/promises              28 of 32 built
 node:http                     31 of 150 built
 node:http2                     3 of 316 built
@@ -78,7 +78,7 @@ node:inspector/promises        0 of 7 built
 node:module                    2 of 33 built
 node:net                      29 of 55 built
 node:os                      145 of 146 built
-node:path                     12 of 28 built
+node:path                     13 of 28 built
 node:perf_hooks                0 of 40 built
 node:process                  73 of 244 built
 node:punycode                  0 of 7 built
@@ -139,8 +139,8 @@ tsllvm:sql                    20 of 21 built
 tsllvm:tui                    37 of 37 built
 tsllvm:tui/editor             12 of 12 built
 tsllvm:tui/widgets            60 of 60 built
-tsllvm:webcodecs               9 of 9 built
-tsllvm:webcodecs/raw          27 of 27 built
+tsllvm:webcodecs              12 of 12 built
+tsllvm:webcodecs/raw          34 of 34 built
 tsllvm:webgpu                 42 of 42 built
 tsllvm:webgpu/browser          2 of 2 built
 tsllvm:webgpu/raw             90 of 90 built

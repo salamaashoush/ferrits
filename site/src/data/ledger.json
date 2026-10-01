@@ -5,7 +5,7 @@
   },
   "engines": [
     "node 26.10.0",
-    "bun 1.4.0"
+    "bun 1.4.2"
   ],
   "verdicts": [
     {
@@ -35,50 +35,50 @@
   ],
   "counts": {
     "all": {
-      "built": 5203,
-      "declared": 1113,
-      "undeclared": 1464,
-      "no-type": 338,
+      "built": 5224,
+      "declared": 1111,
+      "undeclared": 1458,
+      "no-type": 335,
       "no-module": 165,
       "unclear": 717,
-      "total": 9000
+      "total": 9010
     },
     "realms": {
       "ecmascript": {
-        "built": 738,
-        "declared": 78,
-        "undeclared": 9,
+        "built": 744,
+        "declared": 77,
+        "undeclared": 4,
         "no-type": 44,
         "no-module": 0,
         "unclear": 83,
         "total": 952
       },
       "web": {
-        "built": 220,
+        "built": 223,
         "declared": 17,
         "undeclared": 74,
-        "no-type": 127,
+        "no-type": 124,
         "no-module": 0,
         "unclear": 146,
         "total": 584
       },
       "node": {
-        "built": 835,
-        "declared": 99,
-        "undeclared": 1381,
+        "built": 837,
+        "declared": 98,
+        "undeclared": 1380,
         "no-type": 167,
         "no-module": 165,
         "unclear": 488,
         "total": 3135
       },
       "tsllvm": {
-        "built": 3410,
+        "built": 3420,
         "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 4329
+        "total": 4339
       }
     },
     "editions": {
@@ -95,7 +95,7 @@
         "total": 3
       },
       "ES2018": {
-        "built": 4,
+        "built": 6,
         "total": 6
       },
       "ES2019": {
@@ -119,11 +119,11 @@
         "total": 2
       },
       "ES2024": {
-        "built": 0,
+        "built": 1,
         "total": 1
       },
       "ES2025": {
-        "built": 1,
+        "built": 3,
         "total": 3
       },
       "ES2026": {
@@ -135,34 +135,34 @@
         "total": 269
       },
       "standard library through ES2025": {
-        "built": 435,
+        "built": 436,
         "total": 608
       }
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 1610,
+        "built": 1616,
         "refused": 133,
         "failed": 0,
-        "probed": 1743
+        "probed": 1749
       },
       "wasm32-wasip2": {
-        "built": 1708,
+        "built": 1714,
         "refused": 35,
         "failed": 0,
-        "probed": 1743
+        "probed": 1749
       },
       "wasm32-wasip3": {
-        "built": 1708,
+        "built": 1714,
         "refused": 35,
         "failed": 0,
-        "probed": 1743
+        "probed": 1749
       },
       "wasm32-wasip1-threads": {
-        "built": 1630,
+        "built": 1636,
         "refused": 113,
         "failed": 0,
-        "probed": 1743
+        "probed": 1749
       }
     }
   },
@@ -473,8 +473,7 @@
       "surface": "(syntax)",
       "name": "duplicate named groups",
       "kind": "syntax",
-      "verdict": "undeclared",
-      "reason": "this pattern is not supported: two groups are both named `n`",
+      "verdict": "built",
       "edition": 2025,
       "proposal": "regexp",
       "source": "probe"
@@ -596,8 +595,7 @@
       "surface": "(syntax)",
       "name": "lookbehind",
       "kind": "syntax",
-      "verdict": "undeclared",
-      "reason": "this pattern is not supported: a lookbehind `(?<` needs a backtracking stack, which this compiler does not have yet",
+      "verdict": "built",
       "edition": 2018,
       "proposal": "regexp",
       "source": "probe"
@@ -709,8 +707,7 @@
       "surface": "(syntax)",
       "name": "pattern modifiers (?i:)",
       "kind": "syntax",
-      "verdict": "undeclared",
-      "reason": "this pattern is not supported: this group form is not supported",
+      "verdict": "built",
       "edition": 2025,
       "proposal": "regexp",
       "source": "probe"
@@ -821,8 +818,7 @@
       "surface": "(syntax)",
       "name": "unicode property escapes",
       "kind": "syntax",
-      "verdict": "undeclared",
-      "reason": "this pattern is not supported: the `u` flag is not supported yet",
+      "verdict": "built",
       "edition": 2018,
       "proposal": "regexp",
       "source": "probe"
@@ -833,8 +829,7 @@
       "surface": "(syntax)",
       "name": "unicode sets flag v",
       "kind": "syntax",
-      "verdict": "undeclared",
-      "reason": "this pattern is not supported: the `v` flag is not supported yet",
+      "verdict": "built",
       "edition": 2024,
       "proposal": "regexp",
       "source": "probe"
@@ -9674,13 +9669,18 @@
       "surface": "RegExp.prototype",
       "name": "unicodeSets",
       "kind": "accessor",
-      "verdict": "declared",
-      "reason": "`RegExp.prototype.unicodeSets` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -29800,12 +29800,17 @@
       "surface": "node:fs",
       "name": "futimesSync",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -43679,12 +43684,17 @@
       "surface": "node:path",
       "name": "matchesGlob",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`path.matchesGlob` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -44902,8 +44912,8 @@
       "surface": "node:process",
       "name": "getBuiltinModule",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`process.getBuiltinModule` is not supported",
+      "verdict": "unclear",
+      "reason": "`getBuiltinModule` answers the module its argument names, so the specifier has to be written at the call",
       "engines": [
         "node"
       ],
@@ -100354,6 +100364,33 @@
       "realm": "tsllvm",
       "group": "tsllvm:webcodecs",
       "surface": "tsllvm:webcodecs",
+      "name": "ImageDecoder",
+      "kind": "export",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs",
+      "surface": "tsllvm:webcodecs",
+      "name": "ImageTrack",
+      "kind": "export",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs",
+      "surface": "tsllvm:webcodecs",
+      "name": "ImageTrackList",
+      "kind": "export",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs",
+      "surface": "tsllvm:webcodecs",
       "name": "VideoColorSpace",
       "kind": "export",
       "verdict": "built",
@@ -100472,6 +100509,69 @@
       "group": "tsllvm:webcodecs/raw",
       "surface": "tsllvm:webcodecs/raw",
       "name": "frameToRGB",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "imageAppend",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "imageClear",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "imageDecode",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "imageDecoder",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "imageMetadata",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "imageReinitialize",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:webcodecs/raw",
+      "surface": "tsllvm:webcodecs/raw",
+      "name": "imageTake",
       "kind": "method",
       "verdict": "built",
       "source": "table"
@@ -109912,12 +110012,17 @@
       "surface": "globals",
       "name": "Crypto",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "`crypto` is a type here rather than a value: there is no `crypto` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110167,12 +110272,17 @@
       "surface": "globals",
       "name": "Performance",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "`performance` is a type here rather than a value: there is no `performance` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110759,12 +110869,17 @@
       "surface": "globals",
       "name": "performance",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`performance` is a type here rather than a value: there is no `performance` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
