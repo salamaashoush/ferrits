@@ -36,6 +36,8 @@ measurements that decided them.
   semantics needed for cumulative ECMAScript compatibility.
 - [design/types.md](design/types.md): the type system, measured against
   clap-ts, Hono and zod.
+- [design/checker.md](design/checker.md): why the checker is this project's
+  own, how far it is from `tsc` site by site, and how it is brought closer.
 - [design/classes.md](design/classes.md): classes, vtables, devirtualisation,
   and what the closed world is worth.
 - [design/generics.md](design/generics.md): monomorphisation, constraints, and

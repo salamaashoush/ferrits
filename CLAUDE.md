@@ -12,7 +12,8 @@ compatibility contract, every named divergence, and the invariants that
 produce a wrong answer rather than an error when broken.
 
 The areas, by document. `types.md`, `classes.md` and `generics.md` are the
-type system and what the closed world is worth. `refcount.md`,
+type system and what the closed world is worth; `checker.md` is how the
+checker producing it is held to `tsc`, measured by `just tsdiff`. `refcount.md`,
 `optimisations.md` and `unwinding.md` are the MIR passes: Perceus-style
 counting, what the types buy, and table-driven unwinding with the project's
 own personality. `concurrency.md` is async as state machines and the loop's
