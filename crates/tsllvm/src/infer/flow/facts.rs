@@ -203,7 +203,14 @@ impl<'i> Visit<'i> for Find<'_, 'i> {
 /// `o[0]` and `o["k"]` keyed as an element whatever `o` was typed, a test's
 /// paths being gathered before every object in the file is.
 fn literal_element_key(inf: &Infer<'_>, e: &Expression<'_>) -> Option<String> {
-    let Expression::ComputedMemberExpression(m) = e else { return None };
+    let m = match e {
+        Expression::ComputedMemberExpression(m) => m,
+        Expression::ChainExpression(c) => match &c.expression {
+            ChainElement::ComputedMemberExpression(m) => m,
+            _ => return None,
+        },
+        _ => return None,
+    };
     let key = match m.expression.without_parentheses() {
         Expression::NumericLiteral(n) if n.value >= 0.0 && n.value.fract() == 0.0 => format!("{}", n.value as u64),
         Expression::StringLiteral(l) => l.value.to_string(),

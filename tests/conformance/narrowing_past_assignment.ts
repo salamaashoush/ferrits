@@ -74,3 +74,10 @@ let high = 0;
 [low, high = 9] = [1, undefined];
 const [left, right = "default"] = ["given", undefined];
 console.log(low, high, left, right);
+
+function firstLength(o: { list?: string[] } | undefined): number {
+  if (o?.list?.[0]) return o.list[0].length;
+  return -1;
+}
+
+console.log(firstLength({ list: ["four"] }), firstLength({ list: [""] }), firstLength(undefined));
